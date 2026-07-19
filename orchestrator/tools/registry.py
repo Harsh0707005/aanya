@@ -11,6 +11,10 @@ def all_schemas() -> list[dict]:
     return [t.schema() for t in _REGISTRY.values()]
 
 
+def registered_names() -> set[str]:
+    return set(_REGISTRY)
+
+
 def execute(name: str, arguments: dict) -> str:
     try:
         tool = _REGISTRY[name]

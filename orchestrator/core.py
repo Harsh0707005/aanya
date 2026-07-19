@@ -6,7 +6,7 @@ from .providers.base import Message
 from .system_prompt import load_system_prompt
 from .tools import all_schemas, execute
 
-MAX_TOOL_TURNS = 8
+MAX_TOOL_TURNS = 12
 
 
 def _status(msg: str) -> None:
@@ -27,10 +27,11 @@ def run(query: str) -> str:
     provider = load_provider()
     provider_name = type(provider).__name__
     messages = [Message(role="user", content=query)]
-    tools = all_schemas() or None
     system = load_system_prompt()
 
     for _ in range(MAX_TOOL_TURNS):
+        # Re-read each turn: a tool built by create_tool mid-run must appear here.
+        tools = all_schemas() or None
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=system)
 
