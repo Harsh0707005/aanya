@@ -3,6 +3,7 @@ import sys
 from .config import load_provider
 from .logging_store import log_exchange
 from .providers.base import Message
+from .system_prompt import load_system_prompt
 from .tools import all_schemas, execute
 
 MAX_TOOL_TURNS = 8
@@ -27,10 +28,11 @@ def run(query: str) -> str:
     provider_name = type(provider).__name__
     messages = [Message(role="user", content=query)]
     tools = all_schemas() or None
+    system = load_system_prompt()
 
     for _ in range(MAX_TOOL_TURNS):
         _status(f"thinking ({provider_name})...")
-        response = provider.complete(messages, tools=tools)
+        response = provider.complete(messages, tools=tools, system=system)
 
         if not response.tool_calls:
             log_exchange(

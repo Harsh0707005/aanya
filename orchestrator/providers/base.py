@@ -33,5 +33,10 @@ class ModelProvider(ABC):
     """
 
     @abstractmethod
-    def complete(self, messages: list[Message], tools: list[dict] | None = None) -> Response:
+    def complete(
+        self,
+        messages: list[Message],
+        tools: list[dict] | None = None,
+        system: str | None = None,
+    ) -> Response:
         ...

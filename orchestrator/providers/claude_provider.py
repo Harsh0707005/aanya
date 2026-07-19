@@ -44,10 +44,17 @@ class ClaudeProvider(ModelProvider):
         self._client = Anthropic(api_key=api_key)
         self._model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
 
-    def complete(self, messages: list[Message], tools: list[dict] | None = None) -> Response:
+    def complete(
+        self,
+        messages: list[Message],
+        tools: list[dict] | None = None,
+        system: str | None = None,
+    ) -> Response:
         kwargs = {}
         if tools:
             kwargs["tools"] = _to_anthropic_tools(tools)
+        if system:
+            kwargs["system"] = system
 
         result = self._client.messages.create(
             model=self._model,

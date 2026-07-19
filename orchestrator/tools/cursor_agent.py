@@ -100,13 +100,21 @@ register(
     Tool(
         name="cursor_agent",
         description=(
-            "Delegate a technical/development task to Cursor's autonomous coding agent. "
-            "Use this whenever the request involves creating, updating, deleting, or reading "
-            "files; implementing new code, features, or functionality; installing or "
-            "uninstalling applications or packages on the device; or any other "
-            "software-development or dev-tooling task. The agent has full read/write/shell "
-            "access to the target workspace and carries out the task autonomously with no "
-            "further confirmation, so give it a clear, complete instruction."
+            "Delegate ANY technical or device-related task to Cursor's autonomous coding "
+            "agent. This is the general-purpose tool for anything involving this machine's "
+            "filesystem, code, shell, or operating system — not just writing code. Use it for: "
+            "creating, updating, deleting, reading, listing, searching, or inspecting files and "
+            "directories (including things like 'what files are here', 'how many files in X', "
+            "'find files matching Y'); implementing new code, features, or functionality; "
+            "running shell commands; installing, uninstalling, updating, or configuring "
+            "applications, packages, or system settings; checking system/device state (disk "
+            "space, running processes, OS/hardware info, etc.); or any other software "
+            "development, sysadmin, or dev-tooling task. If a request needs information from or "
+            "action on this actual device, use this tool to get it done yourself rather than "
+            "asking the user to do it or describing how they'd do it. The agent has full "
+            "read/write/shell access to the target workspace and carries out the task "
+            "autonomously with no further confirmation, so give it a clear, complete "
+            "instruction."
         ),
         parameters={
             "type": "object",

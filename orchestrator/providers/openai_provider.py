@@ -53,15 +53,24 @@ class OpenAIProvider(ModelProvider):
         self._client = OpenAI(api_key=api_key)
         self._model = os.environ.get("OPENAI_MODEL", "gpt-4o")
 
-    def complete(self, messages: list[Message], tools: list[dict] | None = None) -> Response:
+    def complete(
+        self,
+        messages: list[Message],
+        tools: list[dict] | None = None,
+        system: str | None = None,
+    ) -> Response:
         kwargs = {}
         if tools:
             kwargs["tools"] = _to_openai_tools(tools)
             kwargs["tool_choice"] = "auto"
 
+        openai_messages = _to_openai_messages(messages)
+        if system:
+            openai_messages.insert(0, {"role": "system", "content": system})
+
         result = self._client.chat.completions.create(
             model=self._model,
-            messages=_to_openai_messages(messages),
+            messages=openai_messages,
             **kwargs,
         )
 
