@@ -42,6 +42,7 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
                 "stream-json",
                 "--stream-partial-output",
                 "--trust",
+                "--force",
             ],
             cwd=cwd,
             stdout=subprocess.PIPE,
