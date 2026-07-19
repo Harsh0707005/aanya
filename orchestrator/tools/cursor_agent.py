@@ -1,10 +1,29 @@
+import json
 import subprocess
+import sys
+import threading
 from pathlib import Path
 
 from .base import Tool
 from .registry import register
 
 _TIMEOUT_SECONDS = 900
+
+
+def _describe(event: dict) -> str | None:
+    for kind, details in (event.get("tool_call") or {}).items():
+        if not isinstance(details, dict):
+            continue
+        if details.get("description"):
+            return details["description"]
+        args = details.get("args") or {}
+        if args.get("command"):
+            return args["command"]
+        if args.get("path"):
+            verb = "reading" if "read" in kind.lower() else "editing"
+            return f"{verb} {args['path']}"
+        return kind
+    return None
 
 
 def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
@@ -16,22 +35,66 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
         cwd = str(cwd)
 
     try:
-        result = subprocess.run(
-            ["cursor-agent", "-p", prompt, "--output-format", "text", "--trust"],
+        proc = subprocess.Popen(
+            [
+                "cursor-agent",
+                "-p",
+                prompt,
+                "--output-format",
+                "stream-json",
+                "--stream-partial-output",
+                "--trust",
+            ],
             cwd=cwd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=_TIMEOUT_SECONDS,
+            bufsize=1,
         )
-    except subprocess.TimeoutExpired:
-        return f"error: cursor-agent timed out after {_TIMEOUT_SECONDS}s"
     except FileNotFoundError:
         return "error: cursor-agent is not installed or not on PATH"
 
-    if result.returncode != 0:
-        return f"error: cursor-agent exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}"
+    timed_out = False
 
-    return result.stdout.strip()
+    def _kill_on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        proc.kill()
+
+    timer = threading.Timer(_TIMEOUT_SECONDS, _kill_on_timeout)
+    timer.start()
+
+    result_text = None
+    is_error = False
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            if event.get("type") == "tool_call" and event.get("subtype") == "started":
+                desc = _describe(event)
+                if desc:
+                    print(f"    ↳ cursor-agent: {desc}", file=sys.stderr, flush=True)
+            elif event.get("type") == "result":
+                result_text = event.get("result", "")
+                is_error = bool(event.get("is_error"))
+
+        proc.wait()
+    finally:
+        timer.cancel()
+
+    if timed_out:
+        return f"error: cursor-agent timed out after {_TIMEOUT_SECONDS}s"
+    if result_text is None:
+        return f"error: cursor-agent exited {proc.returncode} with no result"
+    if is_error:
+        return f"error: {result_text}"
+    return result_text
 
 
 register(
