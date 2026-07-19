@@ -27,12 +27,10 @@ def _describe(event: dict) -> str | None:
 
 
 def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
-    cwd = None
-    if workspace:
-        cwd = Path(workspace).expanduser()
-        if not cwd.is_dir():
-            return f"error: no such directory: {workspace}"
-        cwd = str(cwd)
+    cwd = Path(workspace).expanduser() if workspace else Path.home()
+    if not cwd.is_dir():
+        return f"error: no such directory: {workspace}"
+    cwd = str(cwd)
 
     try:
         proc = subprocess.Popen(
@@ -118,7 +116,7 @@ register(
                 },
                 "workspace": {
                     "type": "string",
-                    "description": "Absolute path to the directory to operate in. Defaults to the current working directory if omitted.",
+                    "description": "Absolute path to the directory to operate in. Defaults to the user's home directory if omitted — pass this explicitly whenever the task targets a specific project or folder.",
                 },
             },
             "required": ["prompt"],
