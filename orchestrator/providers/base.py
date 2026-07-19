@@ -3,15 +3,25 @@ from dataclasses import dataclass, field
 
 
 @dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict
+
+
+@dataclass
 class Message:
-    role: str
-    content: str
+    role: str  # "user" | "assistant" | "tool"
+    content: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)  # set on assistant messages that invoked tools
+    tool_call_id: str | None = None  # set on "tool" messages, references the ToolCall.id being answered
 
 
 @dataclass
 class Response:
     content: str
     model: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
 
 

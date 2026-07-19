@@ -1,8 +1,48 @@
+import json
 import os
 
 from openai import OpenAI
 
-from .base import Message, ModelProvider, Response
+from .base import Message, ModelProvider, Response, ToolCall
+
+
+def _to_openai_tools(tools: list[dict]) -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"],
+            },
+        }
+        for t in tools
+    ]
+
+
+def _to_openai_messages(messages: list[Message]) -> list[dict]:
+    out = []
+    for m in messages:
+        if m.role == "tool":
+            out.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content})
+        elif m.role == "assistant" and m.tool_calls:
+            out.append(
+                {
+                    "role": "assistant",
+                    "content": m.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                        }
+                        for tc in m.tool_calls
+                    ],
+                }
+            )
+        else:
+            out.append({"role": m.role, "content": m.content})
+    return out
 
 
 class OpenAIProvider(ModelProvider):
@@ -16,13 +56,24 @@ class OpenAIProvider(ModelProvider):
     def complete(self, messages: list[Message], tools: list[dict] | None = None) -> Response:
         kwargs = {}
         if tools:
-            kwargs["tools"] = tools
+            kwargs["tools"] = _to_openai_tools(tools)
+            kwargs["tool_choice"] = "auto"
 
         result = self._client.chat.completions.create(
             model=self._model,
-            messages=[{"role": m.role, "content": m.content} for m in messages],
+            messages=_to_openai_messages(messages),
             **kwargs,
         )
 
         choice = result.choices[0]
-        return Response(content=choice.message.content or "", model=result.model, raw=result.model_dump())
+        tool_calls = [
+            ToolCall(id=tc.id, name=tc.function.name, arguments=json.loads(tc.function.arguments))
+            for tc in (choice.message.tool_calls or [])
+        ]
+
+        return Response(
+            content=choice.message.content or "",
+            model=result.model,
+            tool_calls=tool_calls,
+            raw=result.model_dump(),
+        )
