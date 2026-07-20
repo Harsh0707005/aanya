@@ -3,6 +3,8 @@ from typing import Callable
 
 from .config import load_provider
 from .logging_store import log_exchange
+from .memory import history, retrieval
+from .memory.consolidate import should_consolidate, trigger_background_consolidation
 from .providers.base import Message
 from .system_prompt import load_system_prompt
 from .tools import all_schemas, execute
@@ -77,8 +79,11 @@ def run(
 ) -> str:
     provider = load_provider()
     provider_name = type(provider).__name__
-    messages = [Message(role="user", content=query)]
+    messages = history.recent_turns() + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice)
+    memory_context = retrieval.relevant_memories(query)
+    if memory_context:
+        system += "\n\nRelevant things you already know about the user/project, from past sessions:\n" + memory_context
     unlocked_tools: set[str] = set()
 
     for _ in range(MAX_TOOL_TURNS):
@@ -94,6 +99,8 @@ def run(
                 query=query,
                 response=response.content,
             )
+            if should_consolidate():
+                trigger_background_consolidation()
             return response.content
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
