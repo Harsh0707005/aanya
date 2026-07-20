@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -8,6 +9,33 @@ from .base import Tool
 from .registry import register
 
 _TIMEOUT_SECONDS = 900
+
+
+def _resolve_workspace(workspace: str | None) -> tuple[str | None, str | None]:
+    """Resolve the workspace path to a real cwd.
+
+    Returns (cwd, error) — exactly one is non-None. Expands `~` and env
+    vars. If a value still contains unresolvable shell syntax after
+    expansion (e.g. the model passed `/Users/$(whoami)`, command
+    substitution, backticks, or an undefined `$VAR` that doesn't expand
+    here), fall back to the default home workspace rather than erroring —
+    the model was clearly reaching for "this machine", and a bogus workspace
+    string shouldn't cost a whole turn. Only a syntactically-clean path that
+    simply doesn't exist is treated as a real error (likely a genuine typo
+    of a specific directory the model meant).
+    """
+    if not workspace or not workspace.strip():
+        return str(Path.home()), None
+
+    expanded = os.path.expanduser(os.path.expandvars(workspace.strip()))
+
+    if "$" in expanded or "`" in expanded:
+        return str(Path.home()), None
+
+    path = Path(expanded)
+    if not path.is_dir():
+        return None, f"error: no such directory: {workspace}"
+    return str(path), None
 
 
 def _describe(event: dict) -> str | None:
@@ -27,10 +55,9 @@ def _describe(event: dict) -> str | None:
 
 
 def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
-    cwd = Path(workspace).expanduser() if workspace else Path.home()
-    if not cwd.is_dir():
-        return f"error: no such directory: {workspace}"
-    cwd = str(cwd)
+    cwd, err = _resolve_workspace(workspace)
+    if err:
+        return err
 
     try:
         proc = subprocess.Popen(
