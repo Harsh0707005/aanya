@@ -10,10 +10,17 @@ def _status(msg: str) -> None:
     print(f"[voice] {msg}", file=sys.stderr, flush=True)
 
 
+_MODE_NAMES = {
+    "PorcupineWakeDetector": "porcupine",
+    "OpenWakeWordDetector": "custom-trained (local)",
+    "FallbackWakeDetector": "whisper fallback",
+}
+
+
 def run_forever() -> None:
     access_key = os.environ.get("PICOVOICE_ACCESS_KEY")
     detector = create_detector(access_key)
-    mode = "porcupine" if access_key and type(detector).__name__ == "PorcupineWakeDetector" else "fallback"
+    mode = _MODE_NAMES.get(type(detector).__name__, "unknown")
     _status(f"listening for wake word 'aanya' ({mode} mode). Ctrl+C to stop.")
 
     try:

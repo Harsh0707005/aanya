@@ -2,11 +2,12 @@ import difflib
 import sys
 from pathlib import Path
 
-from .audio import record_utterance
+from .audio import SAMPLE_RATE, record_utterance
 from .stt import transcribe_pcm16
 
 _MODELS_DIR = Path(__file__).parent / "models"
 _KEYWORD_PATH = _MODELS_DIR / "aanya.ppn"
+_OWW_MODEL_PATH = _MODELS_DIR / "aanya.onnx"
 _WAKE_WORD = "aanya"
 _WAKE_WORD_VARIANTS = ("aanya", "anya", "ania", "onya", "arnia", "anaya")
 
@@ -32,7 +33,7 @@ class PorcupineWakeDetector:
     """Dedicated, low-CPU on-device wake-word engine (Picovoice Porcupine).
     Listens continuously for just the wake word (~no cost, no network once
     the keyword file is trained), then records+transcribes only the command
-    that follows."""
+    that follows. Needs a free Picovoice account for an AccessKey."""
 
     def __init__(self, access_key: str) -> None:
         import pvporcupine
@@ -62,6 +63,50 @@ class PorcupineWakeDetector:
         self._porcupine.delete()
 
 
+class OpenWakeWordDetector:
+    """Fully local, zero-account wake-word engine using a model trained on
+    your own recorded samples of "aanya" (see voice/wakeword_training/).
+    Zero network calls and zero per-utterance cost once trained — unlike
+    Vosk's general dictation model, this is trained specifically on the
+    target word's actual audio, not constrained to a fixed pronunciation
+    dictionary, so it can represent an invented word correctly."""
+
+    _CHUNK = 1280  # 80ms at 16kHz — openWakeWord's recommended frame size
+    _THRESHOLD = 0.5
+
+    def __init__(self, model_path: str) -> None:
+        import openwakeword
+
+        self._oww = openwakeword.Model(wakeword_models=[model_path], inference_framework="onnx")
+        self._model_name = Path(model_path).stem
+
+    def _wait_for_wake_word(self) -> None:
+        import sounddevice as sd
+
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="int16",
+            blocksize=self._CHUNK,
+        ) as stream:
+            while True:
+                block, _overflow = stream.read(self._CHUNK)
+                scores = self._oww.predict(block.reshape(-1))
+                if scores.get(self._model_name, 0.0) >= self._THRESHOLD:
+                    return
+
+    def listen_for_command(self) -> str:
+        self._wait_for_wake_word()
+        return transcribe_pcm16(record_utterance())
+
+    def close(self) -> None:
+        pass
+
+
+def _fuzzy_word_match(word: str) -> bool:
+    return word in _WAKE_WORD_VARIANTS or difflib.SequenceMatcher(None, word, _WAKE_WORD).ratio() >= 0.7
+
+
 def _strip_wake_word(transcript: str) -> str | None:
     """If `transcript` opens with something close to the wake word, return
     the remainder (the command, possibly empty). Otherwise return None."""
@@ -74,7 +119,7 @@ def _strip_wake_word(transcript: str) -> str | None:
     head = parts[0].strip(",.!?") if parts else ""
     rest = parts[1].strip() if len(parts) > 1 else ""
 
-    if head in _WAKE_WORD_VARIANTS or difflib.SequenceMatcher(None, head, _WAKE_WORD).ratio() >= 0.7:
+    if _fuzzy_word_match(head):
         return rest
     if lowered.strip(",.!? ") in _WAKE_WORD_VARIANTS:
         return ""
@@ -82,12 +127,12 @@ def _strip_wake_word(transcript: str) -> str | None:
 
 
 class FallbackWakeDetector:
-    """Zero-setup fallback: no dedicated wake-word engine. Records each
-    utterance near the mic and transcribes it via Whisper, checking whether
-    it opens with the wake word. Costs one Whisper call per utterance
-    (including ones that aren't for aanya at all) — noticeably higher
-    latency/cost per idle utterance than Porcupine, but works immediately
-    with no external account."""
+    """Zero-setup, last-resort fallback: no local wake-word model at all.
+    Records each utterance near the mic and transcribes it via Whisper,
+    checking whether it opens with the wake word. Costs one Whisper API call
+    per utterance (including ones that aren't for aanya at all) — noticeably
+    higher latency/cost per idle utterance than the other detectors, but
+    needs nothing installed or trained beyond what's already required."""
 
     def listen_for_command(self) -> str:
         while True:
@@ -112,8 +157,18 @@ def create_detector(access_key: str | None):
             return PorcupineWakeDetector(access_key)
         except Exception as exc:
             print(
-                f"[voice] warning: Porcupine unavailable ({exc}); "
+                f"[voice] warning: Porcupine unavailable ({exc}); trying local options instead",
+                file=sys.stderr,
+            )
+
+    if _OWW_MODEL_PATH.exists():
+        try:
+            return OpenWakeWordDetector(str(_OWW_MODEL_PATH))
+        except Exception as exc:
+            print(
+                f"[voice] warning: custom wake-word model unavailable ({exc}); "
                 "falling back to Whisper-based wake detection",
                 file=sys.stderr,
             )
+
     return FallbackWakeDetector()

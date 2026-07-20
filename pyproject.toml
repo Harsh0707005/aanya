@@ -12,11 +12,19 @@ dependencies = [
     "sounddevice>=0.5",
     "numpy>=2.0",
     "pvporcupine>=3.0",
+    "openwakeword>=0.6.0",
+    "onnxruntime>=1.15",
 ]
+
+[project.optional-dependencies]
+# Only needed to (re)train the custom "aanya" wake-word model — not for
+# day-to-day use of aanya/aanya-voice. Install with: pip install -e .[training]
+training = ["torch>=2.0", "datasets>=2.0", "scipy>=1.10"]
 
 [project.scripts]
 aanya = "orchestrator.cli:main"
 aanya-voice = "orchestrator.voice_cli:main"
+aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
 
 [build-system]
 requires = ["setuptools>=68"]

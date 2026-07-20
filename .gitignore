@@ -5,3 +5,6 @@ __pycache__/
 .venv/
 *.egg-info/
 orchestrator/voice/models/*.ppn
+orchestrator/voice/models/*.onnx
+orchestrator/voice/wakeword_training/positive_samples/
+orchestrator/voice/wakeword_training/training_data/
