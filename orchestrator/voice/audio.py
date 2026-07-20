@@ -1,0 +1,76 @@
+import io
+import wave
+
+import numpy as np
+import sounddevice as sd
+
+SAMPLE_RATE = 16000
+_DTYPE = "int16"
+
+# Energy-based endpointing tuning. RMS is on int16 samples (0-32767 scale).
+_SILENCE_RMS_THRESHOLD = 300
+_SILENCE_DURATION_S = 1.0
+_MAX_UTTERANCE_S = 15.0
+_MIN_UTTERANCE_S = 0.3
+
+
+def _rms(block: np.ndarray) -> float:
+    if block.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(block.astype(np.float64)))))
+
+
+def record_utterance(block_ms: int = 30) -> bytes:
+    """Record from the default mic until a pause in speech, return PCM16 mono bytes.
+
+    Waits for speech to start (RMS above threshold), then keeps recording
+    until RMS stays below threshold for _SILENCE_DURATION_S, or the hard cap
+    _MAX_UTTERANCE_S is hit. Returns raw PCM16 samples (no WAV header).
+    """
+    block_size = int(SAMPLE_RATE * block_ms / 1000)
+    silence_blocks_needed = int(_SILENCE_DURATION_S * 1000 / block_ms)
+    max_blocks = int(_MAX_UTTERANCE_S * 1000 / block_ms)
+    min_blocks = int(_MIN_UTTERANCE_S * 1000 / block_ms)
+
+    frames: list[np.ndarray] = []
+    speech_started = False
+    silence_run = 0
+
+    with sd.InputStream(
+        samplerate=SAMPLE_RATE,
+        channels=1,
+        dtype=_DTYPE,
+        blocksize=block_size,
+    ) as stream:
+        while len(frames) < max_blocks:
+            block, _overflow = stream.read(block_size)
+            block = block.reshape(-1)
+            energy = _rms(block)
+
+            if not speech_started:
+                if energy >= _SILENCE_RMS_THRESHOLD:
+                    speech_started = True
+                    frames.append(block)
+                continue
+
+            frames.append(block)
+            if energy < _SILENCE_RMS_THRESHOLD:
+                silence_run += 1
+                if silence_run >= silence_blocks_needed and len(frames) >= min_blocks:
+                    break
+            else:
+                silence_run = 0
+
+    if not frames:
+        return b""
+    return np.concatenate(frames).astype(np.int16).tobytes()
+
+
+def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)  # int16
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()

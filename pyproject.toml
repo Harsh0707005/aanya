@@ -9,10 +9,14 @@ dependencies = [
     "psycopg[binary]>=3.1",
     "python-dotenv>=1.0",
     "pytest>=8.0",
+    "sounddevice>=0.5",
+    "numpy>=2.0",
+    "pvporcupine>=3.0",
 ]
 
 [project.scripts]
 aanya = "orchestrator.cli:main"
+aanya-voice = "orchestrator.voice_cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]

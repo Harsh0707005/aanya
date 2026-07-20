@@ -23,11 +23,11 @@ def _preview(arguments: dict) -> str:
     return ", ".join(parts)
 
 
-def run(query: str) -> str:
+def run(query: str, voice: bool = False) -> str:
     provider = load_provider()
     provider_name = type(provider).__name__
     messages = [Message(role="user", content=query)]
-    system = load_system_prompt()
+    system = load_system_prompt(voice=voice)
 
     for _ in range(MAX_TOOL_TURNS):
         # Re-read each turn: a tool built by create_tool mid-run must appear here.
