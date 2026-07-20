@@ -7,6 +7,7 @@ from openai import OpenAI
 
 _MODEL = "gpt-4o-mini-tts"
 _DEFAULT_VOICE = "sage"
+_SPEED = 1.25  # OpenAI TTS playback speed (0.25–4.0; 1.0 is normal)
 _SAMPLE_RATE = 24000  # fixed rate for OpenAI TTS's "pcm" response_format
 
 # Accumulate this much audio before starting playback. The first network
@@ -45,6 +46,7 @@ def speak(text: str) -> None:
             voice=voice,
             input=text,
             response_format="pcm",
+            speed=_SPEED,
         ) as response:
             pending = bytearray()  # buffered bytes not yet written to the device
 
