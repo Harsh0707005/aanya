@@ -5,15 +5,28 @@ from dotenv import load_dotenv
 from .core import run
 
 _BOLD_GREEN = "\033[1;32m"
+_GREEN = "\033[32m"
+_BOLD_WHITE = "\033[1;97m"
 _RESET = "\033[0m"
+
+_RULE_WIDTH = 12
 
 
 def _print_answer(answer: str) -> None:
-    if sys.stdout.isatty():
-        print(f"\n{_BOLD_GREEN}── answer ──{_RESET}")
-    else:
+    if not sys.stdout.isatty():
         print()
-    print(answer)
+        print(answer)
+        return
+
+    top = f"{_BOLD_GREEN}┏━ ANSWER {'━' * _RULE_WIDTH}{_RESET}"
+    bottom = f"{_BOLD_GREEN}┗{'━' * (_RULE_WIDTH + 10)}{_RESET}"
+
+    print(f"\n{top}")
+    print(f"{_GREEN}┃{_RESET}")
+    for line in answer.splitlines() or [""]:
+        print(f"{_GREEN}┃{_RESET}  {_BOLD_WHITE}{line}{_RESET}")
+    print(f"{_GREEN}┃{_RESET}")
+    print(f"{bottom}\n")
 
 
 def main() -> None:
