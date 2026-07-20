@@ -1,4 +1,5 @@
 import sys
+from typing import Callable
 
 from .config import load_provider
 from .logging_store import log_exchange
@@ -23,7 +24,11 @@ def _preview(arguments: dict) -> str:
     return ", ".join(parts)
 
 
-def run(query: str, voice: bool = False) -> str:
+def run(
+    query: str,
+    voice: bool = False,
+    on_tool_start: Callable[[str], None] | None = None,
+) -> str:
     provider = load_provider()
     provider_name = type(provider).__name__
     messages = [Message(role="user", content=query)]
@@ -47,6 +52,8 @@ def run(query: str, voice: bool = False) -> str:
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
         for call in response.tool_calls:
             _status(f"using tool: {call.name}({_preview(call.arguments)})")
+            if on_tool_start:
+                on_tool_start(call.name)
             result = execute(call.name, call.arguments)
             _status(f"tool {call.name} done")
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
