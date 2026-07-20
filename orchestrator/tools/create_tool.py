@@ -10,8 +10,9 @@ _TEMPLATE_PATH = _TOOLS_DIR / "read_file.py"
 _VENV_PYTHON = _REPO_ROOT / ".venv" / "bin" / "python"
 
 
-def _build_prompt(name: str, description: str, specification: str) -> str:
+def _build_prompt(name: str, description: str, specification: str, example_requests: list[str]) -> str:
     template = _TEMPLATE_PATH.read_text()
+    examples_block = "\n".join(f"{i}. {req}" for i, req in enumerate(example_requests, 1))
     return f"""\
 You are extending a Python project: a self-extending LLM orchestrator located at {_REPO_ROOT}.
 
@@ -29,7 +30,8 @@ Rules the new tool MUST follow:
 - Define a handler function that accepts the tool's parameters as keyword arguments and RETURNS A STRING (the text the LLM will see). Never return a non-string.
 - Handle errors internally: catch exceptions and return them as a string starting with `error: ` — do NOT let the handler raise.
 - Call `register(Tool(name=..., description=..., parameters=<JSON Schema dict>, handler=<your function>))` at module level (top level, runs on import).
-- `parameters` is a JSON Schema object of type "object" describing the arguments, with a "required" list. If the tool takes no arguments, use an empty properties object and an empty required list.
+- `parameters` is a JSON Schema object of type "object" describing the arguments, with a "required" list — and the "required" list must be accurate: if your handler unconditionally needs a value to do anything useful, it belongs in "required", not left optional. A caller only has the schema to go on; an optional-looking parameter that's actually mandatory will get called incorrectly.
+- If the tool takes no arguments, use an empty properties object and an empty required list.
 - `description` is what the LLM reads to decide when to use the tool — make it clear and specific.
 - Import `Tool` from `.base` and `register` from `.registry`, exactly as the template does.
 
@@ -41,6 +43,12 @@ Rules the new tool MUST follow:
 - Behavior specification:
 {specification}
 
+## Concrete requests this tool must actually satisfy
+
+These are the real (or representative) requests that prompted building this tool — not just an abstract capability description. Before you consider this done, walk through EACH one below and confirm your implementation actually handles it end-to-end. If satisfying one requires a capability you hadn't otherwise planned for — e.g. the spec talks about looking up one specific item, but an example here asks for "all of them" or "a list of everything" — add that as its own explicit action now. A tool that covers the abstract spec but misses one of these concrete examples is not done.
+
+{examples_block}
+
 ## Requirements
 
 1. Create `orchestrator/tools/{name}.py` implementing the tool per the contract above.
@@ -48,21 +56,24 @@ Rules the new tool MUST follow:
    a. Add it to the `dependencies` array in `{_REPO_ROOT}/pyproject.toml` (this is the ONE existing file you may edit, and only for this purpose).
    b. Install it into this project's virtualenv: `{_VENV_PYTHON} -m pip install <package>`.
    A tool that imports a package which isn't recorded in pyproject.toml is broken — it will silently fail to load whenever the virtualenv is rebuilt. Recording the dependency is mandatory, not optional.
-3. Create a test at `orchestrator/tools/tests/test_{name}.py` that imports the handler function directly, calls it with representative inputs, and asserts on the returned string. Also create `orchestrator/tools/tests/__init__.py` if it does not exist. Keep tests hermetic — use temp files/dirs, avoid network or external state unless the tool's entire purpose requires it.
-4. Run the test and make it pass, using this project's virtualenv:
+3. Create a test at `orchestrator/tools/tests/test_{name}.py` that imports the handler function directly and includes at least one case per concrete request above (not just generic happy-path cases), asserting on the returned string. Also create `orchestrator/tools/tests/__init__.py` if it does not exist. Keep tests hermetic — use temp files/dirs, avoid network or external state unless the tool's entire purpose requires it.
+4. Before running tests, re-read the "Concrete requests" section above one more time and confirm your action list actually covers each one — add anything missing now, not after.
+5. Run the test and make it pass, using this project's virtualenv:
    `{_VENV_PYTHON} -m pytest orchestrator/tools/tests/test_{name}.py -q`
    Iterate until it passes.
-5. Besides the pyproject.toml dependency edit allowed in step 2, do NOT modify any other existing files. Tools are auto-discovered from the folder, so you otherwise only ADD your new tool file and its test. Do not touch `__init__.py`, `registry.py`, `base.py`, `core.py`, `cursor_agent.py`, or any provider file.
-6. When done, briefly report what you built, whether you added any dependency, and confirm the test passed.
+6. Besides the pyproject.toml dependency edit allowed in step 2, do NOT modify any other existing files. Tools are auto-discovered from the folder, so you otherwise only ADD your new tool file and its test. Do not touch `__init__.py`, `registry.py`, `base.py`, `core.py`, `cursor_agent.py`, or any provider file.
+7. When done, briefly report what you built, which concrete request each action maps to, whether you added any dependency, and confirm the test passed.
 """
 
 
-def _create_tool(name: str, description: str, specification: str) -> str:
+def _create_tool(name: str, description: str, specification: str, example_requests: list[str]) -> str:
     name = name.strip()
     if not name.isidentifier():
         return f"error: '{name}' is not a valid tool/module name (must be a valid Python identifier)"
+    if not example_requests:
+        return "error: at least one example_requests entry is required — the specific request that prompted building this tool"
 
-    output = _cursor_agent(_build_prompt(name, description, specification), workspace=str(_REPO_ROOT))
+    output = _cursor_agent(_build_prompt(name, description, specification, example_requests), workspace=str(_REPO_ROOT))
     if output.startswith("error:"):
         return f"error: tool build failed before registration: {output}"
 
@@ -143,8 +154,21 @@ register(
                     "type": "string",
                     "description": "Detailed spec of the tool's behavior: what it should do, its input parameters (names, types, meaning), what string it returns, and important edge cases.",
                 },
+                "example_requests": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "1-3 concrete example requests, ideally close to the user's own words, that this tool "
+                        "must actually be able to satisfy. ALWAYS include the specific request that made you "
+                        "decide to build this tool right now — not a paraphrase or generalization of it. Add 1-2 "
+                        "more plausible nearby requests if you can think of them (e.g. if the triggering request "
+                        "was 'get board X's cards', also consider 'list all my boards' — don't build a tool that "
+                        "only covers the one narrow case if related, equally-obvious cases exist). These are used "
+                        "to verify the tool actually works for real use, not just an abstract spec."
+                    ),
+                },
             },
-            "required": ["name", "description", "specification"],
+            "required": ["name", "description", "specification", "example_requests"],
         },
         handler=_create_tool,
     )

@@ -9,6 +9,22 @@ from .tools import all_schemas, execute
 
 MAX_TOOL_TURNS = 12
 
+# Tools whose schemas are always sent in full, regardless of how many other
+# tools exist — they're the mechanism for the lightweight-disclosure path
+# itself (get_tool_schema) or otherwise small/always-relevant (create_tool).
+_ALWAYS_FULL_TOOLS = {"create_tool", "get_tool_schema"}
+
+# Below this many non-meta tools, just send every schema in full every turn
+# (today's behavior) — the extra prompt size is negligible and it avoids an
+# extra call+response round trip for the common case. At or above it, tools
+# not yet "unlocked" this run are listed name+description only, and the
+# model must call get_tool_schema to see their real parameters before
+# calling them — the same list-then-fetch-schema pattern Anthropic's own
+# server-side tool search uses, done here in a provider-agnostic way so it
+# works identically on Claude and OpenAI. Exists so this system stays fast
+# at today's tool count and still holds up if create_tool grows it a lot.
+_LIGHTWEIGHT_DISCLOSURE_THRESHOLD = 10
+
 
 def _status(msg: str) -> None:
     print(f"→ {msg}", file=sys.stderr, flush=True)
@@ -24,6 +40,36 @@ def _preview(arguments: dict) -> str:
     return ", ".join(parts)
 
 
+def _build_tool_list(unlocked: set[str]) -> list[dict] | None:
+    full = all_schemas()
+    if not full:
+        return None
+
+    meta = [s for s in full if s["name"] in _ALWAYS_FULL_TOOLS]
+    content = [s for s in full if s["name"] not in _ALWAYS_FULL_TOOLS]
+
+    if len(content) <= _LIGHTWEIGHT_DISCLOSURE_THRESHOLD:
+        return full
+
+    result = list(meta)
+    for schema in content:
+        if schema["name"] in unlocked:
+            result.append(schema)
+            continue
+        result.append(
+            {
+                "name": schema["name"],
+                "description": (
+                    schema["description"]
+                    + f" Call get_tool_schema(['{schema['name']}']) first to see its exact parameters "
+                    "before calling it."
+                ),
+                "parameters": {"type": "object", "properties": {}},
+            }
+        )
+    return result
+
+
 def run(
     query: str,
     voice: bool = False,
@@ -33,10 +79,11 @@ def run(
     provider_name = type(provider).__name__
     messages = [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice)
+    unlocked_tools: set[str] = set()
 
     for _ in range(MAX_TOOL_TURNS):
         # Re-read each turn: a tool built by create_tool mid-run must appear here.
-        tools = all_schemas() or None
+        tools = _build_tool_list(unlocked_tools)
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=system)
 
@@ -55,6 +102,8 @@ def run(
             if on_tool_start:
                 on_tool_start(call.name)
             result = execute(call.name, call.arguments)
+            if call.name == "get_tool_schema":
+                unlocked_tools.update(call.arguments.get("tool_names") or [])
             _status(f"tool {call.name} done")
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
 
