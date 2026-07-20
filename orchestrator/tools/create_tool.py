@@ -44,12 +44,16 @@ Rules the new tool MUST follow:
 ## Requirements
 
 1. Create `orchestrator/tools/{name}.py` implementing the tool per the contract above.
-2. Create a test at `orchestrator/tools/tests/test_{name}.py` that imports the handler function directly, calls it with representative inputs, and asserts on the returned string. Also create `orchestrator/tools/tests/__init__.py` if it does not exist. Keep tests hermetic — use temp files/dirs, avoid network or external state unless the tool's entire purpose requires it.
-3. Run the test and make it pass, using this project's virtualenv:
+2. DEPENDENCIES — strongly prefer the Python standard library (e.g. use `urllib.request` for HTTP, not `requests`; `json`, `hashlib`, `datetime`, etc.). Do NOT add a third-party package if the standard library can do the job. Only if a third-party package is genuinely required:
+   a. Add it to the `dependencies` array in `{_REPO_ROOT}/pyproject.toml` (this is the ONE existing file you may edit, and only for this purpose).
+   b. Install it into this project's virtualenv: `{_VENV_PYTHON} -m pip install <package>`.
+   A tool that imports a package which isn't recorded in pyproject.toml is broken — it will silently fail to load whenever the virtualenv is rebuilt. Recording the dependency is mandatory, not optional.
+3. Create a test at `orchestrator/tools/tests/test_{name}.py` that imports the handler function directly, calls it with representative inputs, and asserts on the returned string. Also create `orchestrator/tools/tests/__init__.py` if it does not exist. Keep tests hermetic — use temp files/dirs, avoid network or external state unless the tool's entire purpose requires it.
+4. Run the test and make it pass, using this project's virtualenv:
    `{_VENV_PYTHON} -m pytest orchestrator/tools/tests/test_{name}.py -q`
    Iterate until it passes.
-4. Do NOT modify any existing files. Tools are auto-discovered from the folder, so you only need to ADD your new tool file and its test. Do not touch `__init__.py`, `registry.py`, `base.py`, `core.py`, `cursor_agent.py`, or any provider file.
-5. When done, briefly report what you built and confirm the test passed.
+5. Besides the pyproject.toml dependency edit allowed in step 2, do NOT modify any other existing files. Tools are auto-discovered from the folder, so you otherwise only ADD your new tool file and its test. Do not touch `__init__.py`, `registry.py`, `base.py`, `core.py`, `cursor_agent.py`, or any provider file.
+6. When done, briefly report what you built, whether you added any dependency, and confirm the test passed.
 """
 
 
