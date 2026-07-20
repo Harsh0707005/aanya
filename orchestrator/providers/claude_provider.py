@@ -46,7 +46,7 @@ class ClaudeProvider(ModelProvider):
         # The Anthropic API requires max_tokens (it can't be omitted), so
         # "no cap" means the model's maximum output — 128K for claude-sonnet-5.
         # Overridable for models with a different ceiling (e.g. Haiku is 64K).
-        self._max_tokens = int(os.environ.get("ANTHROPIC_MAX_TOKENS", "128000"))
+        self._max_tokens = int(os.environ.get("ANTHROPIC_MAX_TOKENS", "64000"))
 
     def complete(
         self,
