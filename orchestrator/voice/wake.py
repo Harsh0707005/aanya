@@ -91,6 +91,12 @@ class OpenWakeWordDetector:
     _STEP_SECONDS = 0.25
     _STEP_SAMPLES = int(_STEP_SECONDS * SAMPLE_RATE)
     _THRESHOLD = 0.5
+    # Detection fires ~0.7-1.2s after the word ends (the model needs it
+    # positioned near the end of its training window) — so by the time it
+    # fires, the buffer's tail already contains part of whatever the user
+    # said right after "aanya". Carrying this forward instead of discarding
+    # it is what actually fixes commands getting cut off at the start.
+    _LEAD_IN_SECONDS = 2.0
 
     def __init__(self, model_path: str) -> None:
         import onnxruntime as ort
@@ -106,11 +112,16 @@ class OpenWakeWordDetector:
         embedding = self._features.embed_clips(np.stack([window]), batch_size=1).astype("float32")
         return float(self._session.run(None, {self._input_name: embedding})[0].flatten()[0])
 
-    def _wait_for_wake_word(self) -> None:
+    def _wait_for_wake_word(self) -> bytes:
+        """Blocks until the wake word fires; returns the trailing
+        `_LEAD_IN_SECONDS` of the rolling buffer at that moment, as raw
+        PCM16 bytes — this is the part that would otherwise be silently
+        lost."""
         import numpy as np
         import sounddevice as sd
 
         buffer = np.zeros(self._WINDOW_SAMPLES, dtype=np.int16)
+        lead_in_samples = int(self._LEAD_IN_SECONDS * SAMPLE_RATE)
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
@@ -122,11 +133,17 @@ class OpenWakeWordDetector:
                 block = block.reshape(-1)
                 buffer = np.concatenate([buffer[len(block):], block])
                 if self._score(buffer) >= self._THRESHOLD:
-                    return
+                    return buffer[-lead_in_samples:].tobytes()
 
     def listen_for_command(self) -> str:
-        self._wait_for_wake_word()
-        return transcribe_pcm16(record_utterance())
+        lead_in = self._wait_for_wake_word()
+        rest = record_utterance()
+        transcript = transcribe_pcm16(lead_in + rest)
+        # The lead-in usually still contains a trailing fragment of "aanya"
+        # itself (e.g. Whisper hearing it as "Anya") — strip it if present,
+        # same cleanup FallbackWakeDetector does for its own transcripts.
+        stripped = _strip_wake_word(transcript)
+        return stripped if stripped is not None else transcript
 
     def close(self) -> None:
         pass

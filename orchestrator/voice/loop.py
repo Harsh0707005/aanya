@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 
 from ..core import run
 from .tts import speak
@@ -15,6 +16,16 @@ _MODE_NAMES = {
     "OpenWakeWordDetector": "custom-trained (local)",
     "FallbackWakeDetector": "whisper fallback",
 }
+
+# No acoustic echo cancellation here — without a pause after speaking, the
+# mic picks up the tail/room reverb of aanya's own voice as if it were new
+# input, and Whisper turns that into a plausible-looking (wrong) transcript.
+_POST_SPEECH_SETTLE_SECONDS = 0.8
+
+
+def _speak_and_settle(text: str) -> None:
+    speak(text)
+    time.sleep(_POST_SPEECH_SETTLE_SECONDS)
 
 
 def run_forever() -> None:
@@ -35,11 +46,11 @@ def run_forever() -> None:
                 answer = run(command, voice=True)
             except Exception as exc:
                 _status(f"error: {exc}")
-                speak("Sorry, something went wrong with that.")
+                _speak_and_settle("Sorry, something went wrong with that.")
                 continue
 
             _status(f"answer: {answer}")
-            speak(answer)
+            _speak_and_settle(answer)
     except KeyboardInterrupt:
         _status("stopping.")
     finally:
