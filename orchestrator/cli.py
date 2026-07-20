@@ -39,11 +39,54 @@ def _print_answer(answer: str) -> None:
     print(f"{bottom}\n")
 
 
+def _forget_everything(skip_confirm: bool) -> None:
+    from .memory.store import clear_all, counts
+
+    preview = counts()
+    if preview is None:
+        print("error: could not connect to the database (check DATABASE_URL).", file=sys.stderr)
+        sys.exit(1)
+    exchange_count, memory_count = preview
+
+    if exchange_count == 0 and memory_count == 0:
+        print("Nothing to delete — no saved chat history or memories.")
+        return
+
+    if not skip_confirm:
+        prompt = (
+            f"This will permanently delete {exchange_count} exchange(s) and "
+            f"{memory_count} memor{'y' if memory_count == 1 else 'ies'}. Type 'yes' to confirm: "
+        )
+        try:
+            answer = input(prompt)
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() != "yes":
+            print("Cancelled — nothing was deleted.")
+            return
+
+    result = clear_all()
+    if result is None:
+        print("error: could not connect to the database (check DATABASE_URL).", file=sys.stderr)
+        sys.exit(1)
+    deleted_exchanges, deleted_memories = result
+    print(
+        f"Deleted {deleted_exchanges} exchange(s) and {deleted_memories} "
+        f"memor{'y' if deleted_memories == 1 else 'ies'}."
+    )
+
+
 def main() -> None:
     load_dotenv()
 
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--forget-everything", "--forget"):
+        skip_confirm = any(a in ("-y", "--yes") for a in sys.argv[2:])
+        _forget_everything(skip_confirm)
+        return
+
     if len(sys.argv) < 2:
         print('usage: aanya "<query>"', file=sys.stderr)
+        print('       aanya --forget-everything [-y]   (delete all saved chat history and memories)', file=sys.stderr)
         sys.exit(1)
 
     query = " ".join(sys.argv[1:])

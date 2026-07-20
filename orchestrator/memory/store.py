@@ -7,6 +7,18 @@ except ImportError:
     psycopg = None
 
 _SCHEMA = """
+-- Also defined in logging_store.py — IF NOT EXISTS makes creating it here
+-- too harmless, and lets clear_all() below work even if that module has
+-- never run in this process (e.g. DATABASE_URL was only just configured).
+CREATE TABLE IF NOT EXISTS exchanges (
+    id SERIAL PRIMARY KEY,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    query TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS memories (
     id SERIAL PRIMARY KEY,
     type TEXT NOT NULL,
@@ -150,5 +162,51 @@ def advance_consolidation_marker(through_id: int) -> None:
         conn.commit()
     except Exception as exc:
         print(f"[orchestrator] warning: failed to advance consolidation marker: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def counts() -> tuple[int, int] | None:
+    """(exchange_count, memory_count), or None if the DB is unavailable —
+    used to show what a clear_all() call would delete before doing it."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM exchanges")
+            exchange_count = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM memories")
+            memory_count = cur.fetchone()[0]
+        return exchange_count, memory_count
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to count exchanges/memories: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def clear_all() -> tuple[int, int] | None:
+    """Permanently deletes every exchange and memory, and resets the
+    consolidation marker. Returns (exchanges_deleted, memories_deleted), or
+    None if the DB is unavailable. Irreversible — callers are responsible
+    for confirming with the user before calling this."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM exchanges")
+            exchange_count = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM memories")
+            memory_count = cur.fetchone()[0]
+            cur.execute("DELETE FROM exchanges")
+            cur.execute("DELETE FROM memories")
+            cur.execute("UPDATE memory_state SET consolidated_through_id = 0 WHERE id = 1")
+        conn.commit()
+        return exchange_count, memory_count
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to clear exchanges/memories: {exc}", file=sys.stderr)
+        return None
     finally:
         conn.close()
