@@ -43,6 +43,10 @@ class ClaudeProvider(ModelProvider):
             raise RuntimeError("ANTHROPIC_API_KEY is not set")
         self._client = Anthropic(api_key=api_key)
         self._model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
+        # The Anthropic API requires max_tokens (it can't be omitted), so
+        # "no cap" means the model's maximum output — 128K for claude-sonnet-5.
+        # Overridable for models with a different ceiling (e.g. Haiku is 64K).
+        self._max_tokens = int(os.environ.get("ANTHROPIC_MAX_TOKENS", "128000"))
 
     def complete(
         self,
@@ -56,12 +60,17 @@ class ClaudeProvider(ModelProvider):
         if system:
             kwargs["system"] = system
 
-        result = self._client.messages.create(
+        # Stream and collect the final message: at the model's max output the
+        # SDK refuses a non-streaming request (it estimates the response would
+        # exceed the HTTP timeout). Streaming avoids that while giving the same
+        # final Message object.
+        with self._client.messages.stream(
             model=self._model,
-            max_tokens=1024,
+            max_tokens=self._max_tokens,
             messages=_to_anthropic_messages(messages),
             **kwargs,
-        )
+        ) as stream:
+            result = stream.get_final_message()
 
         text_parts = []
         tool_calls = []
@@ -70,6 +79,16 @@ class ClaudeProvider(ModelProvider):
                 text_parts.append(block.text)
             elif block.type == "tool_use":
                 tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=block.input))
+
+        # A tool call truncated by the token cap has incomplete/invalid
+        # arguments — do not return it as if it were a real call, or the
+        # orchestrator will execute a broken call and (worse) retry it into a
+        # loop. Fail loudly with actionable guidance instead.
+        if result.stop_reason == "max_tokens" and tool_calls:
+            raise RuntimeError(
+                f"model response was truncated at the {self._max_tokens}-token cap while emitting a "
+                f"tool call, so its arguments are incomplete. Raise ANTHROPIC_MAX_TOKENS and retry."
+            )
 
         return Response(
             content="".join(text_parts),
