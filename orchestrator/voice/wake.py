@@ -69,30 +69,59 @@ class OpenWakeWordDetector:
     Zero network calls and zero per-utterance cost once trained — unlike
     Vosk's general dictation model, this is trained specifically on the
     target word's actual audio, not constrained to a fixed pronunciation
-    dictionary, so it can represent an invented word correctly."""
+    dictionary, so it can represent an invented word correctly.
 
-    _CHUNK = 1280  # 80ms at 16kHz — openWakeWord's recommended frame size
+    Deliberately does NOT use openwakeword.Model's own streaming inference
+    path. That path computes audio features incrementally (a different code
+    path than the batch AudioFeatures.embed_clips() our training script
+    uses — openwakeword's own source notes "slight numerical issues"
+    between the two) and was confirmed, by direct testing, to make the
+    trained model fire on nearly everything indiscriminately even though
+    the exact same model scored correctly (0.97 positive vs 0.006 negative)
+    when evaluated with the same batch feature computation used in
+    training. So here we maintain our own rolling audio buffer and score it
+    with plain onnxruntime + AudioFeatures.embed_clips() directly — the same
+    computation training used, guaranteeing consistency, at the cost of
+    slightly higher latency/CPU than true incremental streaming (rescoring
+    a 3-second window from scratch each step instead of updating
+    incrementally)."""
+
+    _WINDOW_SECONDS = 3.0
+    _WINDOW_SAMPLES = int(_WINDOW_SECONDS * SAMPLE_RATE)
+    _STEP_SECONDS = 0.25
+    _STEP_SAMPLES = int(_STEP_SECONDS * SAMPLE_RATE)
     _THRESHOLD = 0.5
 
     def __init__(self, model_path: str) -> None:
-        import openwakeword
+        import onnxruntime as ort
+        import openwakeword.utils
 
-        self._oww = openwakeword.Model(wakeword_models=[model_path], inference_framework="onnx")
-        self._model_name = Path(model_path).stem
+        self._features = openwakeword.utils.AudioFeatures()
+        self._session = ort.InferenceSession(model_path)
+        self._input_name = self._session.get_inputs()[0].name
+
+    def _score(self, window) -> float:
+        import numpy as np
+
+        embedding = self._features.embed_clips(np.stack([window]), batch_size=1).astype("float32")
+        return float(self._session.run(None, {self._input_name: embedding})[0].flatten()[0])
 
     def _wait_for_wake_word(self) -> None:
+        import numpy as np
         import sounddevice as sd
 
+        buffer = np.zeros(self._WINDOW_SAMPLES, dtype=np.int16)
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
             dtype="int16",
-            blocksize=self._CHUNK,
+            blocksize=self._STEP_SAMPLES,
         ) as stream:
             while True:
-                block, _overflow = stream.read(self._CHUNK)
-                scores = self._oww.predict(block.reshape(-1))
-                if scores.get(self._model_name, 0.0) >= self._THRESHOLD:
+                block, _overflow = stream.read(self._STEP_SAMPLES)
+                block = block.reshape(-1)
+                buffer = np.concatenate([buffer[len(block):], block])
+                if self._score(buffer) >= self._THRESHOLD:
                     return
 
     def listen_for_command(self) -> str:

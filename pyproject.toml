@@ -19,7 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 # Only needed to (re)train the custom "aanya" wake-word model — not for
 # day-to-day use of aanya/aanya-voice. Install with: pip install -e .[training]
-training = ["torch>=2.0", "datasets>=2.0", "scipy>=1.10"]
+training = ["torch>=2.0", "datasets>=2.0", "scipy>=1.10", "soundfile>=0.12", "onnxscript>=0.1"]
 
 [project.scripts]
 aanya = "orchestrator.cli:main"

@@ -28,11 +28,14 @@ _OUTPUT_MODEL = _MODELS_DIR / "aanya.onnx"
 
 _FMA_URL = "https://f002.backblazeb2.com/file/openwakeword-resources/data/fma_sample.zip"
 _FSD50K_URL = "https://f002.backblazeb2.com/file/openwakeword-resources/data/fsd50k_sample.zip"
+# Common Voice on HuggingFace is gated (requires auth) — LibriSpeech test-clean
+# is plain HTTP, no account, and serves the same purpose: negative speech data.
+_LIBRISPEECH_URL = "https://www.openslr.org/resources/12/test-clean.tar.gz"
 
 _SAMPLE_RATE = 16000
 _WINDOW_SECONDS = 3.0
 _WINDOW_SAMPLES = int(_WINDOW_SECONDS * _SAMPLE_RATE)
-_COMMON_VOICE_CLIPS = 1500  # capped slice — lighter than the reference notebook's 5000
+_SPEECH_NEGATIVE_CLIPS = 1200  # capped slice of LibriSpeech test-clean to actually use
 _AUGMENTED_COPIES_PER_RECORDING = 8  # noise-mixed variants generated per recorded "aanya" clip
 
 
@@ -50,34 +53,48 @@ def _download_and_extract(url: str, name: str) -> Path:
     return target
 
 
-def _download_common_voice_negatives() -> Path:
-    import datasets
+def _download_librispeech_negatives() -> Path:
+    """Plain-HTTP, no-account negative speech data (LibriSpeech test-clean),
+    converted from FLAC to 16kHz mono WAV. Capped to _SPEECH_NEGATIVE_CLIPS
+    files — no need to convert all ~2600 in the archive."""
+    import soundfile as sf
     import scipy.io.wavfile
 
-    out_dir = _DATA_DIR / "common_voice_negatives"
+    out_dir = _DATA_DIR / "librispeech_negatives"
     if out_dir.is_dir() and any(out_dir.iterdir()):
         return out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"streaming {_COMMON_VOICE_CLIPS} Common Voice clips for negative speech data...")
-    cv = datasets.load_dataset("mozilla-foundation/common_voice_11_0", "en", split="test", streaming=True)
-    cv = cv.cast_column("audio", datasets.Audio(sampling_rate=_SAMPLE_RATE, mono=True))
-    it = iter(cv)
+    raw_dir = _DATA_DIR / "librispeech_raw"
+    if not (raw_dir / "LibriSpeech").is_dir():
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        tar_path = _DATA_DIR / "test-clean.tar.gz"
+        print(f"downloading LibriSpeech test-clean ({_LIBRISPEECH_URL})...")
+        urllib.request.urlretrieve(_LIBRISPEECH_URL, tar_path)
+        print("extracting...")
+        import tarfile
+
+        with tarfile.open(tar_path) as tf:
+            tf.extractall(raw_dir)
+        tar_path.unlink()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    flac_paths = sorted((raw_dir / "LibriSpeech").rglob("*.flac"))[:_SPEECH_NEGATIVE_CLIPS]
+    print(f"converting {len(flac_paths)} LibriSpeech clips to 16kHz WAV...")
     saved = 0
-    for i in range(_COMMON_VOICE_CLIPS):
+    for i, flac_path in enumerate(flac_paths):
         try:
-            example = next(it)
-        except StopIteration:
-            break
-        audio = np.asarray(example["audio"]["array"])
-        if len(audio) < _WINDOW_SAMPLES:
+            audio, rate = sf.read(flac_path, dtype="int16")
+        except Exception:
             continue
-        pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
-        scipy.io.wavfile.write(out_dir / f"cv_{i:05d}.wav", _SAMPLE_RATE, pcm16)
+        if audio.ndim > 1:
+            audio = audio[:, 0]
+        if rate != _SAMPLE_RATE or len(audio) < _WINDOW_SAMPLES:
+            continue
+        scipy.io.wavfile.write(out_dir / f"ls_{i:05d}.wav", _SAMPLE_RATE, audio)
         saved += 1
         if saved % 200 == 0:
-            print(f"  {saved} clips saved...")
-    print(f"  {saved} usable Common Voice clips saved")
+            print(f"  {saved} clips converted...")
+    print(f"  {saved} usable LibriSpeech clips saved")
     return out_dir
 
 
@@ -154,16 +171,21 @@ def main() -> None:
 
     fma_dir = _download_and_extract(_FMA_URL, "fma_sample")
     fsd_dir = _download_and_extract(_FSD50K_URL, "fsd50k_sample")
-    cv_dir = _download_common_voice_negatives()
+    speech_dir = _download_librispeech_negatives()
 
     print("indexing negative background audio...")
-    negative_clips = _collect_negative_clips(fma_dir, fsd_dir, cv_dir)
+    negative_clips = _collect_negative_clips(fma_dir, fsd_dir, speech_dir)
     print(f"  {len(negative_clips)} usable negative clips")
     if not negative_clips:
         print("error: no usable negative clips found — downloads may have failed.")
         sys.exit(1)
 
     positive_clips = [_load_wav_mono16k(p) for p in positive_paths]
+
+    # openwakeword's pip package doesn't bundle its pretrained feature-extractor
+    # models — fetch them (idempotent: skips files that already exist).
+    print("ensuring openWakeWord's pretrained feature-extractor models are present...")
+    openwakeword.utils.download_models()
 
     features = openwakeword.utils.AudioFeatures()
     n_frames, embedding_dim = features.get_embedding_shape(_WINDOW_SECONDS)
