@@ -73,6 +73,19 @@ def _create_tool(name: str, description: str, specification: str, example_reques
     if not example_requests:
         return "error: at least one example_requests entry is required — the specific request that prompted building this tool"
 
+    # Guard: never rebuild an existing tool from scratch. create_tool is only
+    # for brand-NEW tools. If a tool with this name already exists, the caller
+    # wants to CHANGE it (refactor, add/adjust an action, change its env-var
+    # scheme, fix a bug) — that must go through cursor_agent editing the
+    # existing file, which is faster, cheaper, and preserves the working code.
+    if name in registered_names():
+        return (
+            f"refused: a tool named '{name}' already exists — do NOT rebuild it with create_tool. "
+            f"To change, extend, refactor, or fix it, use the cursor_agent tool to edit the existing "
+            f"file orchestrator/tools/{name}.py (pass workspace='{_REPO_ROOT}') with a precise "
+            f"description of the change. create_tool is only for building a tool that does not exist yet."
+        )
+
     output = _cursor_agent(_build_prompt(name, description, specification, example_requests), workspace=str(_REPO_ROOT))
     if output.startswith("error:"):
         return f"error: tool build failed before registration: {output}"
@@ -137,6 +150,9 @@ register(
             "register it into this orchestrator's codebase; on success the new tool becomes available "
             "to call immediately and on every future run. Do NOT use this for one-off questions you "
             "can just answer, or for tasks an existing tool (like cursor_agent) already handles well. "
+            "This is ONLY for a tool that does not exist yet: to change, refactor, extend, or fix a tool "
+            "that already exists, use cursor_agent to edit its file instead — create_tool will refuse a "
+            "name that is already registered. "
             "After successfully creating a tool, call it to actually complete the user's original request."
         ),
         parameters={
