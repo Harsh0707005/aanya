@@ -10,7 +10,12 @@ _DTYPE = "int16"
 # Energy-based endpointing tuning. RMS is on int16 samples (0-32767 scale).
 _SILENCE_RMS_THRESHOLD = 300
 _SILENCE_DURATION_S = 1.0
-_MAX_UTTERANCE_S = 15.0
+# Hard cap on a single utterance. This is a RUNAWAY SAFETY NET only (stuck mic,
+# endless background noise) — NOT the normal way a recording ends. Normal
+# commands end on _SILENCE_DURATION_S of silence, so this must be generous
+# enough to never truncate someone who is still actively speaking. 15s was too
+# low: it cut off long spoken commands mid-sentence even with no pause.
+_MAX_UTTERANCE_S = 60.0
 _MIN_UTTERANCE_S = 0.3
 
 
