@@ -1,0 +1,370 @@
+"""Hermetic tests for google_integration (HTTP/browser mocked; no live network)."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from orchestrator.tools import google_integration as gi
+from orchestrator.tools.google_integration import (
+    _clear_token_cache,
+    _google_integration,
+    _persist_tokens,
+)
+from orchestrator.tools.registry import registered_names
+
+_SHARED_ENV = {
+    "GOOGLE_CLIENT_ID": "client.apps.googleusercontent.com",
+    "GOOGLE_CLIENT_SECRET": "secret-shared",
+}
+
+
+def _clear_google_env() -> dict[str, str]:
+    """Blank any GOOGLE_* credential vars so tests see a clean slate."""
+    return {
+        k: ""
+        for k in list(os.environ)
+        if k.startswith("GOOGLE_")
+        and (
+            k.endswith("_CLIENT_ID")
+            or k.endswith("_CLIENT_SECRET")
+            or k.endswith("_REDIRECT_URI")
+            or k
+            in (
+                "GOOGLE_CLIENT_ID",
+                "GOOGLE_CLIENT_SECRET",
+                "GOOGLE_REDIRECT_URI",
+            )
+        )
+    }
+
+
+def _seed_tokens(account: str, **extra: Any) -> None:
+    entry = {
+        "access_token": f"token-{account}",
+        "refresh_token": f"refresh-{account}",
+        "expires_at": time.time() + 3600,
+    }
+    entry.update(extra)
+    _persist_tokens(account, entry)
+
+
+def _mock_urlopen(route: Callable[..., Any]):
+    def _urlopen(req, timeout=30):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        method = getattr(req, "get_method", lambda: "GET")()
+        payload = route(method, url, req)
+        if isinstance(payload, Exception):
+            raise payload
+        body = json.dumps(payload).encode("utf-8")
+        resp = MagicMock()
+        resp.read.return_value = body
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    return _urlopen
+
+
+def _msg_detail(
+    mid: str,
+    *,
+    subject: str,
+    sender: str,
+    date: str,
+    snippet: str,
+    label_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": mid,
+        "threadId": f"thread-{mid}",
+        "snippet": snippet,
+        "labelIds": label_ids or ["INBOX"],
+        "payload": {
+            "headers": [
+                {"name": "From", "value": sender},
+                {"name": "Subject", "value": subject},
+                {"name": "Date", "value": date},
+            ]
+        },
+    }
+
+
+def _is_message_list(url: str) -> bool:
+    """True for .../users/me/messages or .../messages?..., not .../messages/{id}."""
+    if "/users/me/messages/" in url:
+        return False
+    return "/users/me/messages" in url
+
+
+def _message_id_from_url(url: str) -> str:
+    return url.split("/messages/")[1].split("?")[0]
+
+
+@pytest.fixture(autouse=True)
+def _reset_tokens(tmp_path: Path):
+    _clear_token_cache()
+    with patch.object(gi, "_TOKEN_DIR", tmp_path / "google_tokens"):
+        yield
+    _clear_token_cache()
+
+
+def test_tool_registered():
+    assert "google_integration" in registered_names()
+
+
+# --- Concrete request 1: list my Google accounts and show which ones are logged in ---
+
+
+def test_list_google_accounts_and_auth_status():
+    """list_accounts shows signed-in accounts and which are authenticated."""
+    _seed_tokens("work")
+    # personal has a token file but no usable tokens → listed, not authenticated
+    _persist_tokens(
+        "personal",
+        {
+            "access_token": "expired",
+            "expires_at": time.time() - 100,
+        },
+    )
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(action="list_accounts")
+
+    assert not result.startswith("error:"), result
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    data = wrapped["data"]
+    assert data["oauth_client_configured"] is True
+    by_name = {a["account_name"]: a for a in data["accounts"]}
+    assert "personal" in by_name
+    assert "work" in by_name
+    assert by_name["work"]["authenticated"] is True
+    assert by_name["personal"]["authenticated"] is False
+    assert data["count"] >= 2
+
+
+# --- Concrete request 2: get my last 15 emails from my work Google account ---
+
+
+def test_get_last_15_emails_from_work_account():
+    """get_emails with account_name=work and limit=15 returns 15 messages."""
+    _seed_tokens("work")
+
+    def route(method, url, req):
+        if "oauth2.googleapis.com/token" in url:
+            raise AssertionError("should use cached access token")
+        if _is_message_list(url):
+            assert "maxResults=15" in url or "maxResults%3D15" in url
+            decoded = urllib.parse.unquote(url)
+            assert "labelIds=INBOX" in decoded
+            return {
+                "messages": [
+                    {"id": f"w{i}", "threadId": f"tw{i}"} for i in range(1, 16)
+                ]
+            }
+        if "/users/me/messages/" in url:
+            mid = _message_id_from_url(url)
+            n = int(mid[1:])
+            return _msg_detail(
+                mid,
+                subject=f"Work email {n}",
+                sender=f"colleague{n}@work.example",
+                date="Mon, 21 Jul 2026 10:00:00 +0000",
+                snippet=f"Snippet for work email {n}",
+            )
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="get_emails",
+            account_name="work",
+            limit=15,
+        )
+
+    assert not result.startswith("error:"), result
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    data = wrapped["data"]
+    assert data["account"] == "work"
+    assert data["folder"] == "INBOX"
+    assert data["count"] == 15
+    assert len(data["emails"]) == 15
+    assert data["emails"][0]["subject"] == "Work email 1"
+    assert "from" in data["emails"][0]
+    assert "snippet" in data["emails"][0]
+    assert "date" in data["emails"][0]
+
+
+# --- Concrete request 3: search my Gmail for emails about the project deadline ---
+
+
+def test_search_gmail_for_project_deadline():
+    """search_emails with a project-deadline query returns matching messages."""
+    _seed_tokens("personal")
+
+    subjects = {
+        "d1": "Project deadline approaching",
+        "d2": "Re: project deadline reminder",
+    }
+
+    def route(method, url, req):
+        if _is_message_list(url):
+            decoded = urllib.parse.unquote(url).lower()
+            assert "q=" in decoded
+            assert "project" in decoded
+            assert "deadline" in decoded
+            return {
+                "messages": [
+                    {"id": "d1", "threadId": "td1"},
+                    {"id": "d2", "threadId": "td2"},
+                ]
+            }
+        if "/users/me/messages/" in url:
+            mid = _message_id_from_url(url)
+            return _msg_detail(
+                mid,
+                subject=subjects.get(mid, "deadline"),
+                sender="pm@example.com",
+                date="Sun, 20 Jul 2026 09:00:00 +0000",
+                snippet="Please review the project deadline by Friday",
+            )
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="search_emails",
+            account_name="personal",
+            query="project deadline",
+        )
+
+    assert not result.startswith("error:"), result
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    data = wrapped["data"]
+    assert data["query"] == "project deadline"
+    assert data["count"] == 2
+    assert "deadline" in data["emails"][0]["subject"].lower()
+    assert data["emails"][0]["snippet"]
+
+
+def test_search_requires_query():
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(action="search_emails", account_name="work")
+    assert result.startswith("error:")
+    assert "query is required" in result
+
+
+def test_get_calendar_includes_attendees():
+    _seed_tokens("work")
+
+    def route(method, url, req):
+        if "calendar/v3/calendars/primary/events" in url:
+            return {
+                "items": [
+                    {
+                        "id": "evt1",
+                        "summary": "Sprint planning",
+                        "start": {"dateTime": "2026-07-22T10:00:00Z"},
+                        "end": {"dateTime": "2026-07-22T11:00:00Z"},
+                        "attendees": [
+                            {"email": "alice@work.example"},
+                            {"email": "bob@work.example"},
+                        ],
+                        "hangoutLink": "https://meet.google.com/abc-defg-hij",
+                        "htmlLink": "https://calendar.google.com/event?eid=evt1",
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(action="get_calendar", account_name="work")
+
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    ev = wrapped["data"]["events"][0]
+    assert ev["title"] == "Sprint planning"
+    assert ev["attendees"] == ["alice@work.example", "bob@work.example"]
+    assert "meet.google.com" in (ev["meet_link"] or "")
+
+
+def test_get_profile():
+    _seed_tokens("personal")
+
+    def route(method, url, req):
+        if "oauth2/v2/userinfo" in url:
+            return {
+                "id": "123",
+                "name": "Ada Lovelace",
+                "email": "ada@personal.example",
+                "picture": "https://example.com/ada.jpg",
+            }
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(action="get_profile", account_name="personal")
+
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    profile = wrapped["data"]["profile"]
+    assert profile["name"] == "Ada Lovelace"
+    assert profile["email"] == "ada@personal.example"
+    assert profile["picture"]
+
+
+def test_logout_clears_tokens():
+    _seed_tokens("work")
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(action="logout", account_name="work")
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    assert wrapped["data"]["status"] == "logged_out"
+    assert gi._load_cached_tokens("work") is None
+
+
+def test_unsigned_in_account_needs_login():
+    """Any account_name is valid; without tokens, reads return not_authenticated."""
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(action="get_emails", account_name="missing")
+    assert result.startswith("error:")
+    assert "not_authenticated" in result
+    assert "missing" in result
+
+
+def test_missing_shared_credentials():
+    """Without GOOGLE_CLIENT_ID/SECRET, actions that need auth fail clearly."""
+    with patch.dict("os.environ", _clear_google_env(), clear=False):
+        result = _google_integration(action="get_emails")
+    assert result.startswith("error:")
+    assert "GOOGLE_CLIENT_ID" in result
+    assert "GOOGLE_CLIENT_SECRET" in result
+
+
+def test_default_account_name_when_omitted():
+    """Omitting account_name with no sign-ins falls back to 'default'."""
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(action="get_emails")
+    assert result.startswith("error:")
+    assert "not_authenticated" in result
+    assert "default" in result
+
+
+def test_invalid_action():
+    result = _google_integration(action="send_email")
+    assert result.startswith("error:")
+    assert "invalid action" in result
