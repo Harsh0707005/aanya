@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,32 +12,35 @@ from orchestrator.tools.trello_integration import _trello_integration
 
 _FAKE_BOARDS = [
     {
-        "id": "board1",
-        "name": "Personal Tasks",
-        "desc": "My stuff",
+        "id": "board-old",
+        "name": "Old Project",
+        "desc": "legacy",
         "closed": False,
-        "url": "https://trello.com/b/board1",
-        "shortUrl": "https://trello.com/b/board1",
+        "url": "https://trello.com/b/board-old",
+        "shortUrl": "https://trello.com/b/board-old",
     },
     {
-        "id": "board2",
+        "id": "board-work",
         "name": "Work",
         "desc": "",
         "closed": False,
-        "url": "https://trello.com/b/board2",
-        "shortUrl": "https://trello.com/b/board2",
+        "url": "https://trello.com/b/board-work",
+        "shortUrl": "https://trello.com/b/board-work",
+    },
+    {
+        "id": "board-inbox",
+        "name": "Inbox",
+        "desc": "incoming",
+        "closed": False,
+        "url": "https://trello.com/b/board-inbox",
+        "shortUrl": "https://trello.com/b/board-inbox",
     },
 ]
 
-_FAKE_LISTS = [
-    {"id": "list1", "name": "To Do", "closed": False, "pos": 1},
-    {"id": "list2", "name": "Done", "closed": False, "pos": 2},
-]
-
-_FAKE_CARDS = [
+_FAKE_INBOX_CARDS = [
     {
         "id": "card1",
-        "name": "Buy milk",
+        "name": "Triage email",
         "desc": "",
         "closed": False,
         "idList": "list1",
@@ -48,8 +50,8 @@ _FAKE_CARDS = [
     },
     {
         "id": "card2",
-        "name": "Write report",
-        "desc": "Q3",
+        "name": "Buy groceries",
+        "desc": "",
         "closed": False,
         "idList": "list1",
         "url": "https://trello.com/c/card2",
@@ -58,21 +60,33 @@ _FAKE_CARDS = [
     },
 ]
 
+_FAKE_LISTS = [
+    {"id": "list1", "name": "To Do", "closed": False, "pos": 1},
+    {"id": "list2", "name": "Done", "closed": False, "pos": 2},
+]
 
-def _mock_urlopen_factory(responses: dict[str, object]):
-    """Return a urlopen stand-in keyed by path substring in the request URL."""
+
+def _mock_urlopen_factory(responses: dict[str, object], methods: dict[str, str] | None = None):
+    """Return a urlopen stand-in keyed by path substring (and optional HTTP method)."""
+
+    methods = methods or {}
 
     def _urlopen(req, timeout=30):
         url = req.full_url if hasattr(req, "full_url") else str(req)
+        method = getattr(req, "get_method", lambda: "GET")()
         for needle, payload in responses.items():
-            if needle in url:
-                body = json.dumps(payload).encode("utf-8")
-                resp = MagicMock()
-                resp.read.return_value = body
-                resp.__enter__.return_value = resp
-                resp.__exit__.return_value = False
-                return resp
-        raise AssertionError(f"unexpected URL in test: {url}")
+            if needle not in url:
+                continue
+            expected_method = methods.get(needle)
+            if expected_method and expected_method != method:
+                continue
+            body = json.dumps(payload).encode("utf-8")
+            resp = MagicMock()
+            resp.read.return_value = body
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+        raise AssertionError(f"unexpected {method} URL in test: {url}")
 
     return _urlopen
 
@@ -86,15 +100,157 @@ def trello_env(monkeypatch):
 def test_missing_credentials(monkeypatch):
     monkeypatch.delenv("TRELLO_API_KEY", raising=False)
     monkeypatch.delenv("TRELLO_API_TOKEN", raising=False)
-    result = _trello_integration(action="get_board", board_name="Personal Tasks")
+    result = _trello_integration(action="list_boards")
     assert result.startswith("error:")
     assert "TRELLO_API_KEY" in result and "TRELLO_API_TOKEN" in result
 
 
 def test_invalid_action(trello_env):
-    result = _trello_integration(action="delete_board", board_name="Work")
+    result = _trello_integration(action="explode_board")
     assert result.startswith("error:")
     assert "invalid action" in result
+
+
+def test_list_all_boards(trello_env):
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory({"/members/me/boards": _FAKE_BOARDS}),
+    ):
+        result = _trello_integration(action="list_boards")
+    assert not result.startswith("error:")
+    data = json.loads(result)
+    assert data["count"] == 3
+    names = {b["name"] for b in data["boards"]}
+    assert names == {"Old Project", "Work", "Inbox"}
+
+
+def test_delete_board_by_name_old_project(trello_env):
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory(
+            {
+                "/members/me/boards": _FAKE_BOARDS,
+                "/boards/board-old": {"_value": None},
+            },
+            methods={
+                "/members/me/boards": "GET",
+                "/boards/board-old": "DELETE",
+            },
+        ),
+    ):
+        result = _trello_integration(action="delete_board", board_name="Old Project")
+    assert not result.startswith("error:")
+    data = json.loads(result)
+    assert data["deleted"] is True
+    assert data["board_id"] == "board-old"
+
+
+def test_update_board_work_description(trello_env):
+    updated = {
+        "id": "board-work",
+        "name": "Work",
+        "desc": "Current tasks",
+        "closed": False,
+        "url": "https://trello.com/b/board-work",
+        "shortUrl": "https://trello.com/b/board-work",
+    }
+
+    def _urlopen(req, timeout=30):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        method = getattr(req, "get_method", lambda: "GET")()
+        if "/members/me/boards" in url and method == "GET":
+            payload = _FAKE_BOARDS
+        elif "/boards/board-work" in url and method == "PUT":
+            payload = updated
+        else:
+            raise AssertionError(f"unexpected {method} URL: {url}")
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen):
+        result = _trello_integration(
+            action="update_board",
+            board_name="Work",
+            description="Current tasks",
+        )
+    assert not result.startswith("error:")
+    data = json.loads(result)
+    assert data["updated"] is True
+    assert data["board"]["name"] == "Work"
+    assert data["board"]["desc"] == "Current tasks"
+
+
+def test_get_all_cards_in_inbox(trello_env):
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory(
+            {
+                "/members/me/boards": _FAKE_BOARDS,
+                "/boards/board-inbox/cards": _FAKE_INBOX_CARDS,
+            }
+        ),
+    ):
+        result = _trello_integration(action="get_board_cards", board_name="Inbox")
+    assert not result.startswith("error:")
+    data = json.loads(result)
+    assert data["board_id"] == "board-inbox"
+    assert data["count"] == 2
+    assert {c["name"] for c in data["cards"]} == {"Triage email", "Buy groceries"}
+
+
+def test_create_board_q1_planning(trello_env):
+    created = {
+        "id": "board-q1",
+        "name": "Q1 Planning",
+        "desc": "",
+        "closed": False,
+        "url": "https://trello.com/b/board-q1",
+        "shortUrl": "https://trello.com/b/board-q1",
+    }
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory(
+            {"/boards": created},
+            methods={"/boards": "POST"},
+        ),
+    ):
+        result = _trello_integration(action="create_board", name="Q1 Planning")
+    assert not result.startswith("error:")
+    data = json.loads(result)
+    assert data["created"] is True
+    assert data["board"]["name"] == "Q1 Planning"
+    assert data["board"]["id"] == "board-q1"
+
+
+def test_create_board_requires_name(trello_env):
+    result = _trello_integration(action="create_board")
+    assert result.startswith("error:")
+    assert "name is required" in result
+
+
+def test_board_id_takes_precedence_over_board_name(trello_env):
+    board = {
+        "id": "board-work",
+        "name": "Work",
+        "desc": "",
+        "closed": False,
+        "url": "https://trello.com/b/board-work",
+    }
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory({"/boards/board-work": board}),
+    ):
+        result = _trello_integration(
+            action="get_board",
+            board_id="board-work",
+            board_name="Inbox",
+        )
+    data = json.loads(result)
+    assert data["id"] == "board-work"
+    assert data["name"] == "Work"
 
 
 def test_board_not_found(trello_env):
@@ -107,86 +263,65 @@ def test_board_not_found(trello_env):
     assert "board not found" in result
 
 
-def test_get_board(trello_env):
-    with patch(
-        "urllib.request.urlopen",
-        side_effect=_mock_urlopen_factory({"/members/me/boards": _FAKE_BOARDS}),
-    ):
-        result = _trello_integration(action="get_board", board_name="Personal Tasks")
-    assert not result.startswith("error:")
-    data = json.loads(result)
-    assert data["id"] == "board1"
-    assert data["name"] == "Personal Tasks"
-
-
-def test_search_board(trello_env):
-    with patch(
-        "urllib.request.urlopen",
-        side_effect=_mock_urlopen_factory({"/members/me/boards": _FAKE_BOARDS}),
-    ):
-        result = _trello_integration(action="search_board", board_name="work")
-    data = json.loads(result)
-    assert data["id"] == "board2"
-    assert data["name"] == "Work"
-
-
 def test_get_board_lists(trello_env):
     with patch(
         "urllib.request.urlopen",
         side_effect=_mock_urlopen_factory(
             {
                 "/members/me/boards": _FAKE_BOARDS,
-                "/boards/board1/lists": _FAKE_LISTS,
+                "/boards/board-inbox/lists": _FAKE_LISTS,
             }
         ),
     ):
-        result = _trello_integration(
-            action="get_board_lists", board_name="Personal Tasks"
-        )
+        result = _trello_integration(action="get_board_lists", board_name="Inbox")
     data = json.loads(result)
     assert data["count"] == 2
     assert data["lists"][0]["name"] == "To Do"
 
 
-def test_get_board_cards_with_count(trello_env):
-    with patch(
-        "urllib.request.urlopen",
-        side_effect=_mock_urlopen_factory(
-            {
-                "/members/me/boards": _FAKE_BOARDS,
-                "/boards/board1/cards": _FAKE_CARDS,
-            }
-        ),
-    ):
-        result = _trello_integration(
-            action="get_board_cards",
-            board_name="Personal Tasks",
-            query_type="open",
-        )
-    data = json.loads(result)
-    assert data["total_cards"] == 2
-    assert data["total_tasks"] == 2
-    assert data["query_type"] == "open"
-    assert len(data["cards"]) == 2
-
-
-def test_empty_cards(trello_env):
-    with patch(
-        "urllib.request.urlopen",
-        side_effect=_mock_urlopen_factory(
-            {
-                "/members/me/boards": _FAKE_BOARDS,
-                "/boards/board2/cards": [],
-            }
-        ),
-    ):
-        result = _trello_integration(action="get_board_cards", board_name="Work")
-    data = json.loads(result)
-    assert data["cards"] == []
-    assert data["total_tasks"] == 0
-
-
 def test_missing_board_name(trello_env):
     result = _trello_integration(action="get_board", board_name="")
     assert result.startswith("error:")
-    assert "board_name" in result
+    assert "board_id or board_name" in result
+
+
+def test_search_boards(trello_env):
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory({"/members/me/boards": _FAKE_BOARDS}),
+    ):
+        result = _trello_integration(action="search_boards", query="work")
+    data = json.loads(result)
+    assert data["count"] == 1
+    assert data["boards"][0]["name"] == "Work"
+
+
+def test_close_board(trello_env):
+    closed = {
+        "id": "board-work",
+        "name": "Work",
+        "desc": "",
+        "closed": True,
+        "url": "https://trello.com/b/board-work",
+    }
+
+    def _urlopen(req, timeout=30):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        method = getattr(req, "get_method", lambda: "GET")()
+        if "/members/me/boards" in url and method == "GET":
+            payload = _FAKE_BOARDS
+        elif "/boards/board-work" in url and method == "PUT":
+            payload = closed
+        else:
+            raise AssertionError(f"unexpected {method} URL: {url}")
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen):
+        result = _trello_integration(action="close_board", board_name="Work")
+    data = json.loads(result)
+    assert data["closed"] is True
+    assert data["board"]["closed"] is True
