@@ -19,6 +19,11 @@ from .registry import register
 
 _TIMEOUT_SECONDS = 900
 
+# Claude Code's own default is Opus 4.8 (capable but pricey). We pin Sonnet 5
+# as the default for delegated dev work; a different model is used only when
+# the caller passes `model` explicitly (i.e. the user asked for one).
+_DEFAULT_MODEL = "claude-sonnet-5"
+
 
 def _describe(event: dict) -> str | None:
     """Pull a one-line 'what it's doing now' from a Claude Code assistant event.
@@ -47,10 +52,12 @@ def _describe(event: dict) -> str | None:
     return None
 
 
-def _claude_code(prompt: str, workspace: str | None = None) -> str:
+def _claude_code(prompt: str, workspace: str | None = None, model: str | None = None) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
         return err
+
+    chosen_model = (model or "").strip() or _DEFAULT_MODEL
 
     try:
         proc = subprocess.Popen(
@@ -58,6 +65,8 @@ def _claude_code(prompt: str, workspace: str | None = None) -> str:
                 "claude",
                 "-p",
                 prompt,
+                "--model",
+                chosen_model,
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -131,7 +140,8 @@ register(
             "code to ...', 'do this with claude code'). If the user did not name Claude Code, use "
             "cursor_agent, not this. Give a clear, complete instruction, and pass workspace "
             "explicitly whenever the task targets a specific project or folder (defaults to the "
-            "user's home directory)."
+            "user's home directory). By default it runs on Claude Sonnet 5; only pass the `model` "
+            "argument if the user explicitly asks for a specific/different model."
         ),
         parameters={
             "type": "object",
@@ -143,6 +153,10 @@ register(
                 "workspace": {
                     "type": "string",
                     "description": "Absolute path to the directory to operate in. Defaults to the user's home directory if omitted — pass this explicitly whenever the task targets a specific project or folder.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Which model Claude Code should run on. Defaults to claude-sonnet-5. ONLY set this when the user explicitly asks for a specific/different model (e.g. 'use opus', 'use claude-opus-4-8') — otherwise omit it and the default Sonnet 5 is used.",
                 },
             },
             "required": ["prompt"],
