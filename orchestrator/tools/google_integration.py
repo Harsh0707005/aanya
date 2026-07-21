@@ -16,7 +16,7 @@ under ~/.aanya/google_tokens/<account>.json. Google's consent screen lets the
 user pick which Google identity to sign in as.
 
 Google Cloud OAuth client must allow the redirect URI and enable Gmail API +
-Google Calendar API. Scopes requested: gmail.readonly, calendar.readonly,
+Google Calendar API. Scopes requested: gmail.readonly, calendar (read/write),
 userinfo.email, userinfo.profile (openid).
 """
 
@@ -27,6 +27,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -34,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,7 @@ _SCOPES = " ".join(
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/userinfo.profile",
         "https://www.googleapis.com/auth/gmail.readonly",
-        "https://www.googleapis.com/auth/calendar.readonly",
+        "https://www.googleapis.com/auth/calendar",
     ]
 )
 
@@ -72,8 +73,14 @@ _VALID_ACTIONS = frozenset(
         "get_calendar",
         "get_profile",
         "search_emails",
+        "create_calendar_event",
+        "list_meetings_by_day",
+        "list_all_meetings",
     }
 )
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TZ_SUFFIX_RE = re.compile(r"(Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
 
 # Gmail label aliases (user-facing folder names → Gmail labelIds).
 _FOLDER_LABELS = {
@@ -184,11 +191,15 @@ def _http_json(
     *,
     headers: dict[str, str] | None = None,
     form: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
     timeout: float = 30,
 ) -> Any:
     body: bytes | None = None
     req_headers = dict(headers or {})
-    if form is not None:
+    if json_body is not None:
+        body = json.dumps(json_body).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    elif form is not None:
         body = urllib.parse.urlencode(form).encode("utf-8")
         req_headers.setdefault(
             "Content-Type", "application/x-www-form-urlencoded"
@@ -525,6 +536,7 @@ def _google_request(
     url: str,
     *,
     query: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
     _retried: bool = False,
 ) -> Any:
     token = _get_access_token(account_name, creds, interactive=False)
@@ -538,7 +550,9 @@ def _google_request(
     }
 
     try:
-        return _http_json(method, full_url, headers=headers)
+        return _http_json(
+            method, full_url, headers=headers, json_body=json_body
+        )
     except RuntimeError as exc:
         msg = str(exc)
         if (msg.startswith("HTTP 401") or msg.startswith("HTTP 403")) and not _retried:
@@ -549,6 +563,7 @@ def _google_request(
                 method,
                 url,
                 query=query,
+                json_body=json_body,
                 _retried=True,
             )
         raise
@@ -688,22 +703,115 @@ def _get_emails(
     }
 
 
+def _meet_link_from_event(ev: dict[str, Any]) -> str | None:
+    hangout = ev.get("hangoutLink")
+    if hangout:
+        return hangout
+    conference = ev.get("conferenceData") or {}
+    for entry in conference.get("entryPoints") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("entryPointType") == "video" and entry.get("uri"):
+            return entry["uri"]
+        if entry.get("uri") and "meet.google.com" in str(entry.get("uri")):
+            return entry["uri"]
+    entry_points = conference.get("entryPoints") or []
+    if entry_points and isinstance(entry_points[0], dict):
+        return entry_points[0].get("uri")
+    return None
+
+
+def _summarize_calendar_event(ev: dict[str, Any]) -> dict[str, Any]:
+    start = ev.get("start") or {}
+    end = ev.get("end") or {}
+    attendees_raw = ev.get("attendees") or []
+    attendees = [
+        a.get("email") or a.get("displayName")
+        for a in attendees_raw
+        if isinstance(a, dict)
+    ]
+    return {
+        "id": ev.get("id"),
+        "title": ev.get("summary") or "(no title)",
+        "description": ev.get("description") or "",
+        "start": start.get("dateTime") or start.get("date"),
+        "end": end.get("dateTime") or end.get("date"),
+        "attendees": [a for a in attendees if a],
+        "location": ev.get("location"),
+        "meet_link": _meet_link_from_event(ev),
+        "htmlLink": ev.get("htmlLink"),
+        "status": ev.get("status"),
+    }
+
+
+def _list_calendar_events(
+    account_name: str,
+    creds: dict[str, str],
+    *,
+    limit: int,
+    time_min: str | None = None,
+    time_max: str | None = None,
+) -> list[dict[str, Any]]:
+    query: dict[str, str] = {
+        "maxResults": str(limit),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+    }
+    if time_min:
+        query["timeMin"] = time_min
+    if time_max:
+        query["timeMax"] = time_max
+
+    data = _google_request(
+        account_name,
+        creds,
+        "GET",
+        f"{_CALENDAR_BASE}/calendars/primary/events",
+        query=query,
+    )
+    items = data.get("items") if isinstance(data, dict) else None
+    if not items:
+        return []
+    return [
+        _summarize_calendar_event(ev)
+        for ev in items
+        if isinstance(ev, dict)
+    ]
+
+
+def _normalize_datetime(value: str) -> str:
+    """Normalize a datetime string for Calendar API dateTime fields.
+
+    Accepts ISO 8601 (with or without timezone). Bare local datetimes get a
+    trailing Z so Google treats them as UTC.
+    """
+    raw = (value or "").strip().replace(" ", "T", 1)
+    if not raw:
+        raise ValueError("datetime value is empty")
+    if _TZ_SUFFIX_RE.search(raw):
+        return raw
+    # Allow trailing 'Z' already handled; otherwise assume UTC.
+    return raw + "Z"
+
+
+def _parse_attendees(attendees: str | None) -> list[dict[str, str]]:
+    if not attendees or not str(attendees).strip():
+        return []
+    emails: list[dict[str, str]] = []
+    for part in str(attendees).split(","):
+        email = part.strip()
+        if email:
+            emails.append({"email": email})
+    return emails
+
+
 def _get_calendar(
     account_name: str, creds: dict[str, str], limit: int
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
-        data = _google_request(
-            account_name,
-            creds,
-            "GET",
-            f"{_CALENDAR_BASE}/calendars/primary/events",
-            query={
-                "maxResults": str(limit),
-                "singleEvents": "true",
-                "orderBy": "startTime",
-                "timeMin": now,
-            },
+        events = _list_calendar_events(
+            account_name, creds, limit=limit, time_min=now
         )
     except RuntimeError as exc:
         if "HTTP 404" in str(exc):
@@ -715,41 +823,6 @@ def _get_calendar(
             }
         raise
 
-    items = data.get("items") if isinstance(data, dict) else None
-    if items is None:
-        items = []
-
-    events: list[dict[str, Any]] = []
-    for ev in items:
-        if not isinstance(ev, dict):
-            continue
-        start = ev.get("start") or {}
-        end = ev.get("end") or {}
-        attendees_raw = ev.get("attendees") or []
-        attendees = [
-            a.get("email") or a.get("displayName")
-            for a in attendees_raw
-            if isinstance(a, dict)
-        ]
-        meet_link = (
-            ev.get("hangoutLink")
-            or ((ev.get("conferenceData") or {}).get("entryPoints") or [{}])[0].get(
-                "uri"
-            )
-        )
-        events.append(
-            {
-                "id": ev.get("id"),
-                "title": ev.get("summary") or "(no title)",
-                "start": start.get("dateTime") or start.get("date"),
-                "end": end.get("dateTime") or end.get("date"),
-                "attendees": [a for a in attendees if a],
-                "location": ev.get("location"),
-                "meet_link": meet_link,
-                "htmlLink": ev.get("htmlLink"),
-            }
-        )
-
     result: dict[str, Any] = {
         "account": account_name,
         "count": len(events),
@@ -757,6 +830,128 @@ def _get_calendar(
     }
     if not events:
         result["message"] = "No upcoming calendar events found."
+    return result
+
+
+def _create_calendar_event(
+    account_name: str,
+    creds: dict[str, str],
+    title: str,
+    description: str | None,
+    start_time: str,
+    end_time: str,
+    attendees: str | None,
+) -> dict[str, Any]:
+    start_iso = _normalize_datetime(start_time)
+    end_iso = _normalize_datetime(end_time)
+    body: dict[str, Any] = {
+        "summary": title.strip(),
+        "start": {"dateTime": start_iso},
+        "end": {"dateTime": end_iso},
+        "conferenceData": {
+            "createRequest": {
+                "requestId": secrets.token_hex(16),
+                "conferenceSolutionKey": {"type": "hangoutsMeet"},
+            }
+        },
+    }
+    if description is not None and str(description).strip():
+        body["description"] = str(description).strip()
+    attendee_list = _parse_attendees(attendees)
+    if attendee_list:
+        body["attendees"] = attendee_list
+
+    data = _google_request(
+        account_name,
+        creds,
+        "POST",
+        f"{_CALENDAR_BASE}/calendars/primary/events",
+        query={"conferenceDataVersion": "1", "sendUpdates": "all"},
+        json_body=body,
+    )
+    if not isinstance(data, dict):
+        raise RuntimeError("unexpected response creating calendar event")
+
+    event = _summarize_calendar_event(data)
+    return {
+        "account": account_name,
+        "status": "created",
+        "message": "Calendar event created with Google Meet link.",
+        "event": event,
+    }
+
+
+def _list_meetings_by_day(
+    account_name: str,
+    creds: dict[str, str],
+    date: str,
+    limit: int,
+) -> dict[str, Any]:
+    day = (date or "").strip()
+    if not _DATE_RE.match(day):
+        raise ValueError(
+            "date must be in YYYY-MM-DD format for list_meetings_by_day"
+        )
+    day_start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    day_end = day_start + timedelta(days=1)
+    time_min = day_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+    time_max = day_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        events = _list_calendar_events(
+            account_name,
+            creds,
+            limit=limit,
+            time_min=time_min,
+            time_max=time_max,
+        )
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc):
+            return {
+                "account": account_name,
+                "date": day,
+                "count": 0,
+                "events": [],
+                "message": f"No meetings found on {day}.",
+            }
+        raise
+
+    result: dict[str, Any] = {
+        "account": account_name,
+        "date": day,
+        "count": len(events),
+        "events": events,
+    }
+    if not events:
+        result["message"] = f"No meetings found on {day}."
+    return result
+
+
+def _list_all_meetings(
+    account_name: str, creds: dict[str, str], limit: int
+) -> dict[str, Any]:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        events = _list_calendar_events(
+            account_name, creds, limit=limit, time_min=now
+        )
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc):
+            return {
+                "account": account_name,
+                "count": 0,
+                "events": [],
+                "message": "No upcoming meetings found.",
+            }
+        raise
+
+    result: dict[str, Any] = {
+        "account": account_name,
+        "count": len(events),
+        "events": events,
+    }
+    if not events:
+        result["message"] = "No upcoming meetings found."
     return result
 
 
@@ -865,6 +1060,12 @@ def _google_integration(
     folder: str | None = "INBOX",
     limit: int | str | None = 10,
     query: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    attendees: str | None = None,
+    date: str | None = None,
 ) -> str:
     try:
         act = (action or "").strip()
@@ -900,6 +1101,28 @@ def _google_integration(
             if not (query or "").strip():
                 return "error: query is required for search_emails"
             result = _search_emails(name, creds, query or "", lim)
+        elif act == "create_calendar_event":
+            if not (title or "").strip():
+                return "error: title is required for create_calendar_event"
+            if not (start_time or "").strip():
+                return "error: start_time is required for create_calendar_event"
+            if not (end_time or "").strip():
+                return "error: end_time is required for create_calendar_event"
+            result = _create_calendar_event(
+                name,
+                creds,
+                title or "",
+                description,
+                start_time or "",
+                end_time or "",
+                attendees,
+            )
+        elif act == "list_meetings_by_day":
+            if not (date or "").strip():
+                return "error: date is required for list_meetings_by_day (YYYY-MM-DD)"
+            result = _list_meetings_by_day(name, creds, date or "", lim)
+        elif act == "list_all_meetings":
+            result = _list_all_meetings(name, creds, lim)
         else:
             return f"error: unhandled action: {act}"
 
@@ -920,8 +1143,8 @@ register(
             "GOOGLE_CLIENT_SECRET) for all accounts; pass account_name to "
             "distinguish which Google identity to use. Supports OAuth 2.0 "
             "delegated login, listing signed-in accounts, getting emails, "
-            "calendar events, and searching Gmail. Tokens cached under "
-            "~/.aanya/google_tokens/."
+            "calendar events, creating meetings with Google Meet links, and "
+            "searching Gmail. Tokens cached under ~/.aanya/google_tokens/."
         ),
         parameters={
             "type": "object",
@@ -935,7 +1158,12 @@ register(
                         "messages in a folder, default INBOX), 'get_calendar' "
                         "(list upcoming calendar events), 'get_profile' "
                         "(signed-in user profile), 'search_emails' (search "
-                        "Gmail across folders; requires query)."
+                        "Gmail across folders; requires query), "
+                        "'create_calendar_event' (create event with optional "
+                        "attendees and auto Google Meet link; requires title, "
+                        "start_time, end_time), 'list_meetings_by_day' (events "
+                        "for a YYYY-MM-DD date; requires date), "
+                        "'list_all_meetings' (list upcoming meetings/events)."
                     ),
                 },
                 "account_name": {
@@ -957,7 +1185,8 @@ register(
                 "limit": {
                     "type": "integer",
                     "description": (
-                        "Max results to return for get_emails or get_calendar "
+                        "Max results for get_emails, get_calendar, "
+                        "list_meetings_by_day, or list_all_meetings "
                         "(default 10, max 100)."
                     ),
                 },
@@ -966,6 +1195,47 @@ register(
                     "description": (
                         "Search text for search_emails (searches across all "
                         "Gmail folders)."
+                    ),
+                },
+                "title": {
+                    "type": "string",
+                    "description": (
+                        "Event title for create_calendar_event (required)."
+                    ),
+                },
+                "description": {
+                    "type": "string",
+                    "description": (
+                        "Optional event description for create_calendar_event."
+                    ),
+                },
+                "start_time": {
+                    "type": "string",
+                    "description": (
+                        "Event start for create_calendar_event. ISO 8601 "
+                        "(e.g. '2024-01-15T10:00:00' or with timezone)."
+                    ),
+                },
+                "end_time": {
+                    "type": "string",
+                    "description": (
+                        "Event end for create_calendar_event. ISO 8601 "
+                        "(e.g. '2024-01-15T11:00:00' or with timezone)."
+                    ),
+                },
+                "attendees": {
+                    "type": "string",
+                    "description": (
+                        "Optional comma-separated attendee emails for "
+                        "create_calendar_event "
+                        "(e.g. 'alice@example.com,bob@example.com')."
+                    ),
+                },
+                "date": {
+                    "type": "string",
+                    "description": (
+                        "Day to list for list_meetings_by_day, as YYYY-MM-DD "
+                        "(required for that action)."
                     ),
                 },
             },

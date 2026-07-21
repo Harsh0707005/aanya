@@ -368,3 +368,188 @@ def test_invalid_action():
     result = _google_integration(action="send_email")
     assert result.startswith("error:")
     assert "invalid action" in result
+
+
+def test_create_calendar_event_with_meet_and_attendees():
+    _seed_tokens("work")
+    captured: dict[str, Any] = {}
+
+    def route(method, url, req):
+        if method == "POST" and "calendar/v3/calendars/primary/events" in url:
+            assert "conferenceDataVersion=1" in url
+            raw = req.data.decode("utf-8") if req.data else "{}"
+            body = json.loads(raw)
+            captured["body"] = body
+            assert body["summary"] == "Design sync"
+            assert body["start"]["dateTime"].endswith("Z")
+            assert body["end"]["dateTime"].endswith("Z")
+            assert body["attendees"] == [
+                {"email": "alice@work.example"},
+                {"email": "bob@work.example"},
+            ]
+            assert body["conferenceData"]["createRequest"]["conferenceSolutionKey"][
+                "type"
+            ] == "hangoutsMeet"
+            return {
+                "id": "evt-new",
+                "summary": body["summary"],
+                "description": body.get("description", ""),
+                "start": body["start"],
+                "end": body["end"],
+                "attendees": body["attendees"],
+                "hangoutLink": "https://meet.google.com/xyz-abcd-efg",
+                "htmlLink": "https://calendar.google.com/event?eid=evt-new",
+                "conferenceData": {
+                    "entryPoints": [
+                        {
+                            "entryPointType": "video",
+                            "uri": "https://meet.google.com/xyz-abcd-efg",
+                        }
+                    ]
+                },
+            }
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="create_calendar_event",
+            account_name="work",
+            title="Design sync",
+            description="Weekly design review",
+            start_time="2026-07-25T10:00:00",
+            end_time="2026-07-25T11:00:00",
+            attendees="alice@work.example, bob@work.example",
+        )
+
+    assert not result.startswith("error:"), result
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    data = wrapped["data"]
+    assert data["status"] == "created"
+    ev = data["event"]
+    assert ev["title"] == "Design sync"
+    assert "meet.google.com" in (ev["meet_link"] or "")
+    assert ev["attendees"] == ["alice@work.example", "bob@work.example"]
+    assert captured["body"]["description"] == "Weekly design review"
+
+
+def test_create_calendar_event_requires_fields():
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        missing_title = _google_integration(
+            action="create_calendar_event",
+            start_time="2026-07-25T10:00:00",
+            end_time="2026-07-25T11:00:00",
+        )
+        missing_start = _google_integration(
+            action="create_calendar_event",
+            title="Sync",
+            end_time="2026-07-25T11:00:00",
+        )
+        missing_end = _google_integration(
+            action="create_calendar_event",
+            title="Sync",
+            start_time="2026-07-25T10:00:00",
+        )
+    assert "title is required" in missing_title
+    assert "start_time is required" in missing_start
+    assert "end_time is required" in missing_end
+
+
+def test_list_meetings_by_day():
+    _seed_tokens("personal")
+
+    def route(method, url, req):
+        if "calendar/v3/calendars/primary/events" in url:
+            decoded = urllib.parse.unquote(url)
+            assert "timeMin=2026-07-22T00:00:00Z" in decoded
+            assert "timeMax=2026-07-23T00:00:00Z" in decoded
+            return {
+                "items": [
+                    {
+                        "id": "m1",
+                        "summary": "Standup",
+                        "start": {"dateTime": "2026-07-22T09:00:00Z"},
+                        "end": {"dateTime": "2026-07-22T09:30:00Z"},
+                        "hangoutLink": "https://meet.google.com/aaa-bbbb-ccc",
+                    },
+                    {
+                        "id": "m2",
+                        "summary": "1:1",
+                        "start": {"dateTime": "2026-07-22T15:00:00Z"},
+                        "end": {"dateTime": "2026-07-22T15:30:00Z"},
+                    },
+                ]
+            }
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="list_meetings_by_day",
+            account_name="personal",
+            date="2026-07-22",
+            limit=20,
+        )
+
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    data = wrapped["data"]
+    assert data["date"] == "2026-07-22"
+    assert data["count"] == 2
+    assert data["events"][0]["title"] == "Standup"
+    assert "meet.google.com" in (data["events"][0]["meet_link"] or "")
+
+
+def test_list_meetings_by_day_requires_date():
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(action="list_meetings_by_day")
+    assert result.startswith("error:")
+    assert "date is required" in result
+
+
+def test_list_all_meetings():
+    _seed_tokens("work")
+
+    def route(method, url, req):
+        if "calendar/v3/calendars/primary/events" in url:
+            assert "timeMin=" in url
+            assert "orderBy=startTime" in urllib.parse.unquote(url)
+            return {
+                "items": [
+                    {
+                        "id": "u1",
+                        "summary": "All-hands",
+                        "start": {"dateTime": "2026-07-30T17:00:00Z"},
+                        "end": {"dateTime": "2026-07-30T18:00:00Z"},
+                        "attendees": [{"email": "team@work.example"}],
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="list_all_meetings",
+            account_name="work",
+            limit=5,
+        )
+
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    data = wrapped["data"]
+    assert data["count"] == 1
+    assert data["events"][0]["title"] == "All-hands"
+    assert data["events"][0]["attendees"] == ["team@work.example"]
+
+
+def test_calendar_write_scope_present():
+    assert "https://www.googleapis.com/auth/calendar" in gi._SCOPES
+    assert "calendar.readonly" not in gi._SCOPES
+    assert "create_calendar_event" in gi._VALID_ACTIONS
+    assert "list_meetings_by_day" in gi._VALID_ACTIONS
+    assert "list_all_meetings" in gi._VALID_ACTIONS
