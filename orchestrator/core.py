@@ -98,6 +98,7 @@ def run(
             "treat a remembered inventory as current."
         )
     unlocked_tools: set[str] = set()
+    actions_taken: list[str] = []  # tool calls made this run, for introspection later
 
     for _ in range(MAX_TOOL_TURNS):
         # Re-read each turn: a tool built by create_tool mid-run must appear here.
@@ -111,6 +112,7 @@ def run(
                 model=response.model,
                 query=query,
                 response=response.content,
+                actions="; ".join(actions_taken) or None,
             )
             if should_consolidate():
                 trigger_background_consolidation()
@@ -122,8 +124,11 @@ def run(
             if on_tool_start:
                 on_tool_start(call.name)
             result = execute(call.name, call.arguments)
+            # get_tool_schema is bookkeeping, not a real action — don't record it.
             if call.name == "get_tool_schema":
                 unlocked_tools.update(call.arguments.get("tool_names") or [])
+            else:
+                actions_taken.append(f"{call.name}({_preview(call.arguments)})")
             _status(f"tool {call.name} done")
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
 

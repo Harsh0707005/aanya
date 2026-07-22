@@ -15,10 +15,16 @@ CREATE TABLE IF NOT EXISTS exchanges (
     response TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- `actions` records a short summary of the tool calls made during the run, so
+-- a later turn can recall what aanya actually DID, not just what it said.
+-- ADD COLUMN IF NOT EXISTS self-migrates a table created before this column.
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
 """
 
 
-def log_exchange(provider: str, model: str, query: str, response: str) -> None:
+def log_exchange(
+    provider: str, model: str, query: str, response: str, actions: str | None = None
+) -> None:
     """Best-effort logging: a missing/unreachable DB must never break the CLI."""
     dsn = os.environ.get("DATABASE_URL")
     if not dsn or psycopg is None:
@@ -28,8 +34,9 @@ def log_exchange(provider: str, model: str, query: str, response: str) -> None:
             with conn.cursor() as cur:
                 cur.execute(_SCHEMA)
                 cur.execute(
-                    "INSERT INTO exchanges (provider, model, query, response) VALUES (%s, %s, %s, %s)",
-                    (provider, model, query, response),
+                    "INSERT INTO exchanges (provider, model, query, response, actions) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (provider, model, query, response, actions or None),
                 )
             conn.commit()
     except Exception as exc:

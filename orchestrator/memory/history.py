@@ -22,5 +22,12 @@ def recent_turns() -> list[Message]:
     messages: list[Message] = []
     for ex in exchanges:
         messages.append(Message(role="user", content=_truncate(ex["query"])))
-        messages.append(Message(role="assistant", content=_truncate(ex["response"])))
+        content = _truncate(ex["response"])
+        # Replay not just what aanya SAID but what it actually DID that turn, so
+        # a follow-up like "what did you just change?" can be answered from the
+        # real tool calls instead of the model guessing about its own past.
+        actions = ex.get("actions")
+        if actions:
+            content += f"\n\n[Actions I took this turn: {_truncate(actions)}]"
+        messages.append(Message(role="assistant", content=content))
     return messages

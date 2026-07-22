@@ -29,11 +29,43 @@ def registered_names() -> set[str]:
     return set(_REGISTRY)
 
 
+def _validate_arguments(name: str, tool: Tool, arguments: dict) -> str | None:
+    """Reject a call whose arguments don't match the tool's declared schema,
+    returning a corrective error (or None if valid). This is the hard guarantee
+    that aanya never runs a tool with GUESSED parameter names: a wrong/unknown
+    or missing-required argument never executes — the model is handed the exact
+    real parameter list and must call again correctly. Works regardless of
+    whether the full schema was disclosed up front or fetched on demand."""
+    params = tool.schema().get("parameters") or {}
+    props = params.get("properties")
+    if props is None:
+        return None  # tool declares no parameter schema — nothing to validate
+    required = params.get("required") or []
+    unknown = [k for k in arguments if k not in props]
+    missing = [r for r in required if arguments.get(r) is None]
+    if not unknown and not missing:
+        return None
+    valid = ", ".join(f"{k} (required)" if k in required else k for k in props) or "(no parameters)"
+    problems = []
+    if unknown:
+        problems.append(f"unknown parameter(s): {', '.join(unknown)}")
+    if missing:
+        problems.append(f"missing required parameter(s): {', '.join(missing)}")
+    return (
+        f"error: invalid arguments for '{name}' — {'; '.join(problems)}. "
+        f"Do NOT guess parameter names. This tool's exact parameters are: {valid}. "
+        "If unsure, call get_tool_schema(['" + name + "']) to see the full schema, then call it correctly."
+    )
+
+
 def execute(name: str, arguments: dict) -> str:
     try:
         tool = _REGISTRY[name]
     except KeyError:
         return f"error: unknown tool '{name}'"
+    validation_error = _validate_arguments(name, tool, arguments)
+    if validation_error is not None:
+        return validation_error
     try:
         return tool.handler(**arguments)
     except Exception as exc:
