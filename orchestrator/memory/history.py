@@ -21,12 +21,26 @@ def recent_turns() -> list[Message]:
     exchanges = store.recent_exchanges(limit=_RECENT_LIMIT, within_minutes=_RECENT_WINDOW_MINUTES)
     messages: list[Message] = []
     for ex in exchanges:
+        actions = ex.get("actions")
+        source = ex.get("source") or ""
+
+        if source.startswith("task:"):
+            # A background worker ran this — it was NOT something the user said in
+            # conversation, so replay it as a single attributed assistant note
+            # (not a user/assistant pair), so aanya can correctly say "that was
+            # done by a background task" when asked later.
+            title = source.split(":", 2)[2] if source.count(":") >= 2 else "background task"
+            note = f"[Background task '{title}' that I ran completed. Result: {_truncate(ex['response'])}]"
+            if actions:
+                note += f"\n[Actions it took: {_truncate(actions)}]"
+            messages.append(Message(role="assistant", content=note))
+            continue
+
         messages.append(Message(role="user", content=_truncate(ex["query"])))
         content = _truncate(ex["response"])
         # Replay not just what aanya SAID but what it actually DID that turn, so
         # a follow-up like "what did you just change?" can be answered from the
         # real tool calls instead of the model guessing about its own past.
-        actions = ex.get("actions")
         if actions:
             content += f"\n\n[Actions I took this turn: {_truncate(actions)}]"
         messages.append(Message(role="assistant", content=content))

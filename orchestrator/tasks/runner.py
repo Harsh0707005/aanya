@@ -1,0 +1,113 @@
+"""Runs dispatched tasks as background worker threads.
+
+Each worker just runs the normal agent loop (core.run) on the task's request,
+in its own thread, so the manager/voice loop never blocks. At most _MAX_PARALLEL
+run at once; extras stay QUEUED until a slot frees.
+
+Supervision is event-driven, not polled: a task fires an event on finish,
+failure, or (once) if it runs past the watchdog threshold. IMPORTANT: the
+watchdog only NOTIFIES — it never cancels. A task is cancelled only when the
+user explicitly asks (cancel_task -> task.cancel_event.set()).
+"""
+
+import sys
+import threading
+from typing import Callable
+
+from .registry import Task, TaskRegistry, TaskStatus
+
+_MAX_PARALLEL = 5
+_WATCHDOG_SECONDS = 240  # 4 min: fire a one-shot "still working" notice, do NOT cancel
+
+# Names of the manager-only tools workers must NOT see (no nested task-spawning).
+MANAGER_ONLY_TOOLS = {"start_task", "list_tasks", "task_status", "cancel_task"}
+
+_registry = TaskRegistry()
+_slots = threading.BoundedSemaphore(_MAX_PARALLEL)
+
+# Event kinds passed to the sink: "done", "failed", "slow", "cancelled".
+EventSink = Callable[[str, Task], None]
+
+
+def _default_sink(kind: str, task: Task) -> None:
+    print(f"[tasks] event: {kind} — {task.id} '{task.title}'", file=sys.stderr, flush=True)
+
+
+_event_sink: EventSink = _default_sink
+
+
+def set_event_sink(sink: EventSink) -> None:
+    """Install the callback that reacts to task events (the voice loop uses this
+    to queue spoken announcements). Runs on the worker's thread — keep it quick
+    and thread-safe (e.g. just enqueue)."""
+    global _event_sink
+    _event_sink = sink
+
+
+def registry() -> TaskRegistry:
+    return _registry
+
+
+def _emit(kind: str, task: Task) -> None:
+    try:
+        _event_sink(kind, task)
+    except Exception as exc:  # a bad sink must never take down a worker
+        print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
+
+
+def dispatch(title: str, request: str, voice: bool = True) -> Task:
+    """Create a task and start it in the background. Returns immediately."""
+    task = _registry.create(title=title, request=request)
+    thread = threading.Thread(target=_run_task, args=(task, voice), daemon=True)
+    thread.start()
+    return task
+
+
+def _run_task(task: Task, voice: bool) -> None:
+    import time
+
+    # Blocks here (task stays QUEUED) until a slot frees.
+    _slots.acquire()
+    try:
+        # If the user cancelled while it was queued, abort before doing any work.
+        if task.cancel_event.is_set():
+            _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
+            _emit("cancelled", task)
+            return
+
+        _registry.update(task.id, status=TaskStatus.RUNNING, started_at=time.time())
+
+        watchdog = threading.Timer(_WATCHDOG_SECONDS, _emit, args=("slow", task))
+        watchdog.daemon = True
+        watchdog.start()
+
+        # Imported lazily to avoid a circular import (core -> tools -> runner).
+        from ..core import run as core_run
+
+        try:
+            result = core_run(
+                task.request,
+                voice=voice,
+                source=f"task:{task.id}:{task.title}",
+                cancel_event=task.cancel_event,
+                exclude_tools=MANAGER_ONLY_TOOLS,
+            )
+        except Exception as exc:
+            watchdog.cancel()
+            _registry.update(
+                task.id, status=TaskStatus.FAILED, error=str(exc), finished_at=time.time()
+            )
+            _emit("failed", task)
+            return
+
+        watchdog.cancel()
+        if task.cancel_event.is_set():
+            _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
+            _emit("cancelled", task)
+        else:
+            _registry.update(
+                task.id, status=TaskStatus.DONE, result=result, finished_at=time.time()
+            )
+            _emit("done", task)
+    finally:
+        _slots.release()

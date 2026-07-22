@@ -17,13 +17,22 @@ CREATE TABLE IF NOT EXISTS exchanges (
 );
 -- `actions` records a short summary of the tool calls made during the run, so
 -- a later turn can recall what aanya actually DID, not just what it said.
--- ADD COLUMN IF NOT EXISTS self-migrates a table created before this column.
+-- `source` records where the exchange came from — NULL/'manager' for a normal
+-- (foreground) turn, or 'task:<id>:<title>' when it was run by a background
+-- worker — so aanya can later say whether something was done by a sub-worker.
+-- ADD COLUMN IF NOT EXISTS self-migrates a table created before these columns.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 """
 
 
 def log_exchange(
-    provider: str, model: str, query: str, response: str, actions: str | None = None
+    provider: str,
+    model: str,
+    query: str,
+    response: str,
+    actions: str | None = None,
+    source: str | None = None,
 ) -> None:
     """Best-effort logging: a missing/unreachable DB must never break the CLI."""
     dsn = os.environ.get("DATABASE_URL")
@@ -34,9 +43,9 @@ def log_exchange(
             with conn.cursor() as cur:
                 cur.execute(_SCHEMA)
                 cur.execute(
-                    "INSERT INTO exchanges (provider, model, query, response, actions) "
-                    "VALUES (%s, %s, %s, %s, %s)",
-                    (provider, model, query, response, actions or None),
+                    "INSERT INTO exchanges (provider, model, query, response, actions, source) "
+                    "VALUES (%s, %s, %s, %s, %s, %s)",
+                    (provider, model, query, response, actions or None, source or None),
                 )
             conn.commit()
     except Exception as exc:

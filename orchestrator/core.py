@@ -1,4 +1,5 @@
 import sys
+import threading
 from typing import Callable
 
 from .config import load_provider
@@ -7,6 +8,7 @@ from .memory import history, retrieval
 from .memory.consolidate import should_consolidate, trigger_background_consolidation
 from .providers.base import Message
 from .system_prompt import load_system_prompt
+from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute
 
 MAX_TOOL_TURNS = 12
@@ -48,8 +50,8 @@ def _preview(arguments: dict) -> str:
     return ", ".join(parts)
 
 
-def _build_tool_list(unlocked: set[str]) -> list[dict] | None:
-    full = all_schemas()
+def _build_tool_list(unlocked: set[str], exclude: set[str]) -> list[dict] | None:
+    full = [s for s in all_schemas() if s["name"] not in exclude]
     if not full:
         return None
 
@@ -82,11 +84,21 @@ def run(
     query: str,
     voice: bool = False,
     on_tool_start: Callable[[str], None] | None = None,
+    manager: bool = False,
+    source: str | None = None,
+    cancel_event: "threading.Event | None" = None,
+    exclude_tools: set[str] | None = None,
 ) -> str:
     provider = load_provider()
     provider_name = type(provider).__name__
+    # Manager-only tools (start_task, etc.) are hidden from ordinary runs and
+    # from workers — only the manager loop (manager=True) sees them, so a
+    # background worker can't recursively spawn more tasks.
+    excluded = set(exclude_tools or set())
+    if not manager:
+        excluded |= MANAGER_ONLY_TOOLS
     messages = history.recent_turns() + [Message(role="user", content=query)]
-    system = load_system_prompt(voice=voice)
+    system = load_system_prompt(voice=voice, manager=manager)
     memory_context = retrieval.relevant_memories(query)
     if memory_context:
         system += (
@@ -101,8 +113,13 @@ def run(
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
 
     for _ in range(MAX_TOOL_TURNS):
+        # Cooperative cancellation (workers only): a task the user cancelled
+        # stops at the next step boundary rather than mid-tool.
+        if cancel_event is not None and cancel_event.is_set():
+            return "(cancelled)"
+
         # Re-read each turn: a tool built by create_tool mid-run must appear here.
-        tools = _build_tool_list(unlocked_tools)
+        tools = _build_tool_list(unlocked_tools, excluded)
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=system)
 
@@ -113,6 +130,7 @@ def run(
                 query=query,
                 response=response.content,
                 actions="; ".join(actions_taken) or None,
+                source=source,
             )
             if should_consolidate():
                 trigger_background_consolidation()

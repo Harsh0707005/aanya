@@ -18,8 +18,9 @@ CREATE TABLE IF NOT EXISTS exchanges (
     response TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- self-migrate the actions column (see logging_store.py) for older tables.
+-- self-migrate the actions/source columns (see logging_store.py) for older tables.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 
 CREATE TABLE IF NOT EXISTS memories (
     id SERIAL PRIMARY KEY,
@@ -69,7 +70,7 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT query, response, actions FROM exchanges
+                SELECT query, response, actions, source FROM exchanges
                 WHERE created_at >= now() - (%s || ' minutes')::interval
                 ORDER BY created_at DESC
                 LIMIT %s
@@ -77,7 +78,10 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
                 (within_minutes, limit),
             )
             rows = cur.fetchall()
-        return [{"query": q, "response": r, "actions": a} for q, r, a in reversed(rows)]
+        return [
+            {"query": q, "response": r, "actions": a, "source": s}
+            for q, r, a, s in reversed(rows)
+        ]
     except Exception as exc:
         print(f"[orchestrator] warning: failed to read recent exchanges: {exc}", file=sys.stderr)
         return []
