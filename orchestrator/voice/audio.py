@@ -1,4 +1,5 @@
 import io
+import threading
 import wave
 
 import numpy as np
@@ -6,6 +7,11 @@ import sounddevice as sd
 
 SAMPLE_RATE = 16000
 _DTYPE = "int16"
+
+# Set while a command utterance is being captured from the mic. The voice
+# announcer checks this and holds any background-task announcement until it's
+# clear, so a task finishing never speaks over the user mid-command.
+capture_active = threading.Event()
 
 # Energy-based endpointing tuning. RMS is on int16 samples (0-32767 scale).
 _SILENCE_RMS_THRESHOLD = 300
@@ -41,30 +47,34 @@ def record_utterance(block_ms: int = 30) -> bytes:
     speech_started = False
     silence_run = 0
 
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype=_DTYPE,
-        blocksize=block_size,
-    ) as stream:
-        while len(frames) < max_blocks:
-            block, _overflow = stream.read(block_size)
-            block = block.reshape(-1)
-            energy = _rms(block)
+    capture_active.set()  # tell the announcer not to speak over the user
+    try:
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype=_DTYPE,
+            blocksize=block_size,
+        ) as stream:
+            while len(frames) < max_blocks:
+                block, _overflow = stream.read(block_size)
+                block = block.reshape(-1)
+                energy = _rms(block)
 
-            if not speech_started:
-                if energy >= _SILENCE_RMS_THRESHOLD:
-                    speech_started = True
-                    frames.append(block)
-                continue
+                if not speech_started:
+                    if energy >= _SILENCE_RMS_THRESHOLD:
+                        speech_started = True
+                        frames.append(block)
+                    continue
 
-            frames.append(block)
-            if energy < _SILENCE_RMS_THRESHOLD:
-                silence_run += 1
-                if silence_run >= silence_blocks_needed and len(frames) >= min_blocks:
-                    break
-            else:
-                silence_run = 0
+                frames.append(block)
+                if energy < _SILENCE_RMS_THRESHOLD:
+                    silence_run += 1
+                    if silence_run >= silence_blocks_needed and len(frames) >= min_blocks:
+                        break
+                else:
+                    silence_run = 0
+    finally:
+        capture_active.clear()
 
     if not frames:
         return b""

@@ -1,0 +1,93 @@
+"""Terminal rendering helpers: colored, grouped status output so foreground
+(manager) work and each background task's work are visually distinguishable.
+
+All coloring is gated on the stream being a real TTY, so piped/redirected
+output stays plain.
+"""
+
+import sys
+
+_RESET = "\033[0m"
+_DIM = "\033[2m"
+_BOLD = "\033[1m"
+
+_NAMED = {
+    "cyan": "\033[36m",
+    "magenta": "\033[35m",
+    "yellow": "\033[33m",
+    "blue": "\033[34m",
+    "green": "\033[32m",
+    "red": "\033[31m",
+    "bold_green": "\033[1;32m",
+    "bold_red": "\033[1;31m",
+    "bold_yellow": "\033[1;33m",
+}
+
+# Per-task colors, cycled by the task number, so t1/t2/t3 are visually distinct.
+_TASK_PALETTE = [
+    "\033[36m",  # cyan
+    "\033[35m",  # magenta
+    "\033[33m",  # yellow
+    "\033[34m",  # blue
+    "\033[92m",  # bright green
+    "\033[95m",  # bright magenta
+]
+
+
+def supports_color(stream=None) -> bool:
+    stream = stream or sys.stderr
+    return bool(getattr(stream, "isatty", None) and stream.isatty())
+
+
+def _wrap(text: str, code: str, stream) -> str:
+    return f"{code}{text}{_RESET}" if supports_color(stream) else text
+
+
+def c(text: str, color: str, stream=None) -> str:
+    return _wrap(text, _NAMED.get(color, ""), stream or sys.stderr)
+
+
+def dim(text: str, stream=None) -> str:
+    return _wrap(text, _DIM, stream or sys.stderr)
+
+
+def _task_code(task_id: str) -> str:
+    digits = "".join(ch for ch in task_id if ch.isdigit())
+    idx = (int(digits) if digits else 0) % len(_TASK_PALETTE)
+    return _TASK_PALETTE[idx]
+
+
+def status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str:
+    """Format one core.run status line. label=(task_id, title) for a background
+    worker (indented + a per-task colored bar so its lines group together), or
+    None for foreground/manager work (a plain arrow)."""
+    stream = stream or sys.stderr
+    if label is None:
+        return f"{c('→', 'cyan', stream)} {msg}"
+    task_id, title = label
+    bar = _wrap(f"┃ {task_id}", _task_code(task_id), stream)
+    short = dim(title[:26], stream)
+    return f"  {bar} {short}  {msg}"
+
+
+_EVENT_STYLE = {
+    "started": ("▶", "cyan"),
+    "done": ("✓", "bold_green"),
+    "failed": ("✗", "bold_red"),
+    "slow": ("⏳", "bold_yellow"),
+    "cancelled": ("⊘", "yellow"),
+}
+
+
+def print_task_event(kind: str, task, stream=None) -> None:
+    """Print a colored, grouped one-line banner for a task lifecycle event,
+    including its result/error so the terminal shows what actually happened."""
+    stream = stream or sys.stderr
+    glyph, color = _EVENT_STYLE.get(kind, ("•", "cyan"))
+    bar = _wrap(f"{glyph} [{task.id}]", _task_code(task.id), stream)
+    head = c(f"{kind}", color, stream)
+    line = f"{bar} {head} — {task.title}"
+    detail = task.result if kind == "done" else task.error if kind == "failed" else None
+    if detail:
+        line += f"\n  {dim(str(detail), stream)}"
+    print(line, file=stream, flush=True)

@@ -13,17 +13,16 @@ import sys
 
 from dotenv import load_dotenv
 
+from . import ui
 from .core import run
-from .manager import format_announcement
 from .tasks import runner
 
 
 def _announce(kind, task) -> None:
-    text = format_announcement(kind, task)
-    if text:
-        # \r clears the current prompt line so the announcement is readable,
-        # then we let the user keep typing.
-        print(f"\n🔔 {text}", flush=True)
+    # Colored, grouped banner (started/done/failed/slow/cancelled) with the
+    # result/error, printed inline so you see what each task did — the same
+    # rendering the voice terminal uses.
+    ui.print_task_event(kind, task, stream=sys.stdout)
 
 
 def main() -> None:

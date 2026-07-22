@@ -4,9 +4,11 @@ import sys
 import threading
 import time
 
+from .. import ui
 from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
+from .audio import capture_active
 from .tts import speak
 from .wake import create_detector
 
@@ -71,8 +73,10 @@ def _speak_progress(tool_name: str) -> None:
 
 
 def _enqueue_announcement(kind, task) -> None:
-    """Runner event sink (called from a worker thread): queue a spoken
-    announcement. Kept trivial/thread-safe — the announcer thread speaks it."""
+    """Runner event sink (called from a worker thread): show a colored terminal
+    banner for the event, and queue a SPOKEN announcement for the ones that
+    warrant one ('started' is terminal-only). Kept trivial/thread-safe."""
+    ui.print_task_event(kind, task)
     text = format_announcement(kind, task)
     if text:
         _announcements.put(text)
@@ -80,9 +84,15 @@ def _enqueue_announcement(kind, task) -> None:
 
 def _announcer_worker() -> None:
     """Speaks queued task announcements (done/failed/slow/cancelled) as they
-    arrive, serialized through _speaker_lock so they never overlap a reply."""
+    arrive. Serialized with replies via _speaker_lock, and — the fix for
+    talking over the user — it waits until no command is being captured
+    (capture_active) before speaking, so a finishing task never cuts you off
+    mid-command."""
     while True:
         text = _announcements.get()
+        # Hold the announcement until the user isn't mid-command.
+        while capture_active.is_set():
+            time.sleep(0.05)
         try:
             _speak_locked(text)
         except Exception as exc:  # never let a bad announcement kill the thread

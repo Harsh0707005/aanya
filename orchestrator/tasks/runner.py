@@ -76,6 +76,7 @@ def _run_task(task: Task, voice: bool) -> None:
             return
 
         _registry.update(task.id, status=TaskStatus.RUNNING, started_at=time.time())
+        _emit("started", task)  # terminal-only banner (not spoken); groups the worker's output
 
         watchdog = threading.Timer(_WATCHDOG_SECONDS, _emit, args=("slow", task))
         watchdog.daemon = True
