@@ -34,6 +34,7 @@ Rules the new tool MUST follow:
 - If the tool takes no arguments, use an empty properties object and an empty required list.
 - `description` is what the LLM reads to decide when to use the tool — make it clear and specific.
 - Import `Tool` from `.base` and `register` from `.registry`, exactly as the template does.
+- Multi-account or multi-resource integrations (OAuth accounts, boards, workspaces, etc.) MUST expose a live inventory action — conventionally `list_accounts` for named accounts, or `list_boards` / equivalent for resources — that discovers current state from env/tokens/API at call time. Never hardcode an account/resource list in the tool or its description; the orchestrator will call this action whenever the user asks what's available.
 
 ## The tool to build
 

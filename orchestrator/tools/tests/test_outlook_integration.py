@@ -541,33 +541,21 @@ def test_logout_clears_cached_tokens():
     assert oi._load_cached_tokens("zentra") is None
 
 
-def test_auto_login_when_no_cached_token():
-    """Graph call with no cache triggers interactive auth-code flow."""
+def test_read_without_token_returns_not_authenticated_and_never_pops_browser():
+    """A read with no cached token must NOT silently open a browser. It returns
+    a clean not_authenticated error (interactive=False) that the orchestrator
+    reacts to by calling action='login' itself — verified by asserting the
+    interactive auth-code flow is never invoked."""
     env = _env_for("zentra")
 
-    def fake_auth_flow(creds):
-        return _TOKEN_RESPONSE
-
-    def route(method, url, req):
-        if "oauth2/v2.0/token" in url:
-            raise AssertionError("token exchange should happen inside auth flow mock")
-        if "/me/mailFolders/inbox/messages" in url:
-            auth = req.headers.get("Authorization") or req.get_header("Authorization")
-            assert "fake-access-token" in str(auth)
-            return _ZENTRA_EMAILS
-        raise AssertionError(f"unexpected request: {method} {url}")
-
     with patch.dict("os.environ", env, clear=False), patch.object(
-        oi, "_run_auth_code_flow", side_effect=fake_auth_flow
-    ) as mock_flow, patch(
-        "urllib.request.urlopen", _mock_urlopen(route)
-    ):
+        oi, "_run_auth_code_flow"
+    ) as mock_flow:
         result = _outlook_integration(action="get_emails", account_name="zentra")
 
-    assert not result.startswith("error:"), result
-    mock_flow.assert_called_once()
-    data = json.loads(result)
-    assert data["count"] == 2
+    assert result.startswith("error:"), result
+    assert "not_authenticated" in result
+    mock_flow.assert_not_called()
 
 
 def test_never_uses_client_credentials_grant():

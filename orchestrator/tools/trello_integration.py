@@ -428,6 +428,8 @@ register(
         name="trello_integration",
         description=(
             "Comprehensive Trello integration for managing boards and cards. "
+            "ALWAYS call action='list_boards' first when the user asks which "
+            "boards exist or are available — never answer from memory. "
             "List all boards, get board details, create/update/delete boards, "
             "manage cards and lists, and search across boards. Requires "
             "TRELLO_API_KEY and TRELLO_API_TOKEN environment variables."

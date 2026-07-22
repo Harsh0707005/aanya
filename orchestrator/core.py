@@ -83,7 +83,14 @@ def run(
     system = load_system_prompt(voice=voice)
     memory_context = retrieval.relevant_memories(query)
     if memory_context:
-        system += "\n\nRelevant things you already know about the user/project, from past sessions:\n" + memory_context
+        system += (
+            "\n\nRelevant things you already know about the user/project, from past sessions:\n"
+            + memory_context
+            + "\n\nThese memories are background context only. For live integration "
+            "state (linked accounts, boards, auth status, current emails/events/"
+            "contents), always call the relevant tool's list/fetch action — do not "
+            "treat a remembered inventory as current."
+        )
     unlocked_tools: set[str] = set()
 
     for _ in range(MAX_TOOL_TURNS):

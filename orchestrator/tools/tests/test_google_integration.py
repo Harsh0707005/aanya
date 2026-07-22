@@ -337,6 +337,28 @@ def test_logout_clears_tokens():
     assert gi._load_cached_tokens("work") is None
 
 
+def test_delink_account_removes_tokens():
+    _seed_tokens("default")
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(
+            action="delink_account", account_name="default"
+        )
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    assert wrapped["data"]["status"] == "delinked"
+    assert wrapped["data"]["account"] == "default"
+    assert "delinked" in wrapped["data"]["message"].lower()
+    assert gi._load_cached_tokens("default") is None
+    assert not gi._token_path("default").is_file()
+
+
+def test_delink_account_requires_account_name():
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        result = _google_integration(action="delink_account")
+    assert result.startswith("error:")
+    assert "account_name is required" in result
+
+
 def test_unsigned_in_account_needs_login():
     """Any account_name is valid; without tokens, reads return not_authenticated."""
     with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
@@ -553,3 +575,4 @@ def test_calendar_write_scope_present():
     assert "create_calendar_event" in gi._VALID_ACTIONS
     assert "list_meetings_by_day" in gi._VALID_ACTIONS
     assert "list_all_meetings" in gi._VALID_ACTIONS
+    assert "delink_account" in gi._VALID_ACTIONS

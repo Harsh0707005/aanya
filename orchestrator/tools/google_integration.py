@@ -69,6 +69,7 @@ _VALID_ACTIONS = frozenset(
         "list_accounts",
         "login",
         "logout",
+        "delink_account",
         "get_emails",
         "get_calendar",
         "get_profile",
@@ -486,6 +487,24 @@ def _logout(account_name: str) -> dict[str, Any]:
         "account": account_name,
         "status": "logged_out",
         "message": f"Cleared cached tokens for '{account_name}'.",
+    }
+
+
+def _delink_account(account_name: str) -> dict[str, Any]:
+    """Remove a named account's token file and in-memory cache entry."""
+    path = _token_path(account_name)
+    had_file = path.is_file()
+    had_cache = account_name in _token_cache
+    _delete_cached_tokens(account_name)
+    return {
+        "account": account_name,
+        "status": "delinked",
+        "message": (
+            f"Account '{account_name}' has been delinked. "
+            "Cached tokens and local data for this account have been removed."
+        ),
+        "token_file_removed": had_file,
+        "cache_cleared": had_cache or had_file,
     }
 
 
@@ -1081,6 +1100,11 @@ def _google_integration(
         if act == "list_accounts":
             return _ok(_list_accounts(creds))
 
+        if act == "delink_account":
+            if account_name is None or not str(account_name).strip():
+                return "error: account_name is required for delink_account"
+            return _ok(_delink_account(str(account_name).strip().lower()))
+
         if creds is None:
             return creds_or_err  # error string from _load_credentials
 
@@ -1141,7 +1165,10 @@ register(
             "Google integration for managing Gmail, Calendar, and Meet across "
             "multiple accounts. Uses one OAuth client (GOOGLE_CLIENT_ID / "
             "GOOGLE_CLIENT_SECRET) for all accounts; pass account_name to "
-            "distinguish which Google identity to use. Supports OAuth 2.0 "
+            "distinguish which Google identity to use. ALWAYS call "
+            "action='list_accounts' first when the user asks which Google "
+            "accounts are linked/available, or before mapping a vague account "
+            "label to a real one — never answer from memory. Supports OAuth 2.0 "
             "delegated login, listing signed-in accounts, getting emails, "
             "calendar events, creating meetings with Google Meet links, and "
             "searching Gmail. Tokens cached under ~/.aanya/google_tokens/."
@@ -1154,16 +1181,18 @@ register(
                     "description": (
                         "One of: 'list_accounts' (show signed-in accounts and "
                         "auth status), 'login' (open browser for OAuth sign-in), "
-                        "'logout' (clear cached tokens), 'get_emails' (list "
-                        "messages in a folder, default INBOX), 'get_calendar' "
-                        "(list upcoming calendar events), 'get_profile' "
-                        "(signed-in user profile), 'search_emails' (search "
-                        "Gmail across folders; requires query), "
-                        "'create_calendar_event' (create event with optional "
-                        "attendees and auto Google Meet link; requires title, "
-                        "start_time, end_time), 'list_meetings_by_day' (events "
-                        "for a YYYY-MM-DD date; requires date), "
-                        "'list_all_meetings' (list upcoming meetings/events)."
+                        "'logout' (clear cached tokens), 'delink_account' "
+                        "(remove a named account's token file and cache; "
+                        "requires account_name), 'get_emails' (list messages "
+                        "in a folder, default INBOX), 'get_calendar' (list "
+                        "upcoming calendar events), 'get_profile' (signed-in "
+                        "user profile), 'search_emails' (search Gmail across "
+                        "folders; requires query), 'create_calendar_event' "
+                        "(create event with optional attendees and auto Google "
+                        "Meet link; requires title, start_time, end_time), "
+                        "'list_meetings_by_day' (events for a YYYY-MM-DD date; "
+                        "requires date), 'list_all_meetings' (list upcoming "
+                        "meetings/events)."
                     ),
                 },
                 "account_name": {

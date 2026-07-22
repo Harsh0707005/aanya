@@ -31,6 +31,7 @@ Do NOT extract:
 - One-off answers to factual questions (e.g. "user asked what 5*5 is") — not durable, not about the user.
 - Anything already obvious from general knowledge or easily re-derived by running a tool again.
 - Ephemeral task state (something being "in progress" right now, with no lasting relevance).
+- Live inventories from integrations: lists of linked/configured accounts, boards, calendars, auth/login status, or "what's currently connected" for Google/Outlook/Trello/etc. Those change when accounts are added or delinked and must be re-fetched via the tool's list_accounts / list_boards (or equivalent) action — never stored as memory.
 - Anything you'd already reasonably expect to be captured by an existing, similar memory.
 
 If nothing in this batch is worth remembering, return an empty list — that is the common case, don't force an entry that isn't there.

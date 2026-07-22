@@ -865,11 +865,15 @@ register(
             "Outlook / Microsoft Graph integration using OAuth 2.0 delegated "
             "(browser login) auth across multiple named accounts. Auto-discovers "
             "accounts from OUTLOOK_<ACCOUNT>_TENANT_ID / CLIENT_ID env vars "
-            "(optional CLIENT_SECRET, REDIRECT_URI). Tokens are cached under "
-            "~/.aanya/outlook_tokens/ and refreshed automatically. Use "
-            "action='login' to sign in via browser (also auto-triggers when a "
-            "Graph call needs auth). Actions: list_accounts, login, logout, "
-            "get_emails, get_calendar, get_profile, search_emails."
+            "(optional CLIENT_SECRET, REDIRECT_URI). ALWAYS call "
+            "action='list_accounts' first when the user asks which Outlook "
+            "accounts are configured/available, or before mapping a vague "
+            "account label to a real one — never answer from memory. Tokens "
+            "are cached under ~/.aanya/outlook_tokens/ and refreshed "
+            "automatically. Use action='login' to sign in via browser (also "
+            "auto-triggers when a Graph call needs auth). Actions: "
+            "list_accounts, login, logout, get_emails, get_calendar, "
+            "get_profile, search_emails."
         ),
         parameters={
             "type": "object",
