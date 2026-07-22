@@ -25,7 +25,13 @@ _ALWAYS_FULL_TOOLS = {"create_tool", "get_tool_schema"}
 # server-side tool search uses, done here in a provider-agnostic way so it
 # works identically on Claude and OpenAI. Exists so this system stays fast
 # at today's tool count and still holds up if create_tool grows it a lot.
-_LIGHTWEIGHT_DISCLOSURE_THRESHOLD = 10
+# Raised 10 -> 25: at ~11-13 tools the full schemas are still small, and
+# lightweight mode was adding a real cost — the model would guess a tool's
+# params, call it wrong, fail, THEN fetch the schema and retry (an extra
+# round trip that shows up as "it took multiple tries"). Full disclosure
+# stays snappy well past the current count; only switch to fetch-on-demand
+# once the set is genuinely large.
+_LIGHTWEIGHT_DISCLOSURE_THRESHOLD = 25
 
 
 def _status(msg: str) -> None:
