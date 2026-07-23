@@ -13,6 +13,11 @@ _DTYPE = "int16"
 # clear, so a task finishing never speaks over the user mid-command.
 capture_active = threading.Event()
 
+# Set while aanya is SPEAKING (a reply, progress phrase, or announcement). The
+# wake detector ignores mic input while this is set, so aanya never hears its
+# own voice and mis-captures it as a command (self-capture / echo).
+speaking = threading.Event()
+
 # Energy-based endpointing tuning. RMS is on int16 samples (0-32767 scale).
 _SILENCE_RMS_THRESHOLD = 300
 _SILENCE_DURATION_S = 2.0

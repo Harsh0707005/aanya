@@ -10,14 +10,16 @@ _DEFAULT_VOICE = "sage"
 _SPEED = 1.25  # OpenAI TTS playback speed (0.25–4.0; 1.0 is normal)
 _SAMPLE_RATE = 24000  # fixed rate for OpenAI TTS's "pcm" response_format
 
-# Accumulate this much audio before starting playback. The first network
-# chunk takes ~1s and the early chunks trickle in, but steady-state
-# generation runs several times faster than realtime — so starting playback
-# on the very first chunk underruns instantly (you hear the first fragment
-# glitch/repeat before real speech begins), while a small cushion lets the
-# rest of the stream stay comfortably ahead of playback. ~0.7s costs only a
-# couple hundred ms of extra startup latency and removes the glitch.
-_PREBUFFER_BYTES = int(_SAMPLE_RATE * 0.7) * 2  # int16 mono = 2 bytes/sample
+# gpt-4o-mini-tts takes free-form `instructions` steering delivery — tone,
+# emotion, pacing, pronunciation. Default to a natural, human, conversational
+# style so aanya doesn't sound like it's reading a document. Override per-call
+# (e.g. to emphasize a word or set an emotion) or globally via
+# VOICE_TTS_INSTRUCTIONS.
+_DEFAULT_INSTRUCTIONS = (
+    "Speak in a warm, natural, conversational tone — like a helpful friend talking to you, "
+    "not reading a report. Relaxed, clear, and friendly, with natural intonation and pacing. "
+    "Don't sound robotic or list-like."
+)
 
 _client: OpenAI | None = None
 
@@ -32,51 +34,40 @@ def _get_client() -> OpenAI:
     return _client
 
 
-def speak(text: str) -> None:
-    """Speak text aloud via OpenAI's TTS API, streamed to the speakers with a
-    small prebuffer so playback doesn't underrun at the start."""
+def speak(text: str, instructions: str | None = None) -> None:
+    """Speak text aloud via OpenAI's TTS API.
+
+    The full clip is generated and buffered before playback, then played in one
+    shot — this avoids the mid-stream buffer underruns that produced the
+    crackle/clicks (old-radio spikes) the streaming version had. `instructions`
+    steers delivery (tone/emotion/pronunciation); falls back to
+    VOICE_TTS_INSTRUCTIONS then a natural conversational default.
+    """
     text = text.strip()
     if not text:
         return
     voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)
-    stream: sd.OutputStream | None = None
+    instr = instructions or os.environ.get("VOICE_TTS_INSTRUCTIONS") or _DEFAULT_INSTRUCTIONS
     try:
+        buf = bytearray()
         with _get_client().audio.speech.with_streaming_response.create(
             model=_MODEL,
             voice=voice,
             input=text,
             response_format="pcm",
             speed=_SPEED,
+            instructions=instr,
         ) as response:
-            pending = bytearray()  # buffered bytes not yet written to the device
+            for chunk in response.iter_bytes(chunk_size=8192):
+                if chunk:
+                    buf += chunk
 
-            def _flush() -> None:
-                # Write only whole int16 samples; a chunk can split a sample
-                # across boundaries, so the trailing odd byte waits for more.
-                usable = len(pending) - (len(pending) % 2)
-                if usable:
-                    stream.write(np.frombuffer(bytes(pending[:usable]), dtype=np.int16))
-                    del pending[:usable]
-
-            for chunk in response.iter_bytes(chunk_size=4096):
-                if not chunk:
-                    continue
-                pending += chunk
-                if stream is None:
-                    if len(pending) < _PREBUFFER_BYTES:
-                        continue  # keep filling the cushion before playback starts
-                    stream = sd.OutputStream(samplerate=_SAMPLE_RATE, channels=1, dtype="int16")
-                    stream.start()
-                _flush()
-
-            # Clip shorter than the prebuffer threshold: playback never started.
-            if pending and stream is None:
-                stream = sd.OutputStream(samplerate=_SAMPLE_RATE, channels=1, dtype="int16")
-                stream.start()
-                _flush()
+        usable = len(buf) - (len(buf) % 2)  # whole int16 samples only
+        if not usable:
+            return
+        audio = np.frombuffer(bytes(buf[:usable]), dtype=np.int16)
+        # Play the whole buffer at once — no underruns, so no crackle.
+        sd.play(audio, samplerate=_SAMPLE_RATE)
+        sd.wait()  # block until playback finishes (same contract as before)
     except Exception as exc:
         print(f"[voice] warning: TTS failed: {exc}", file=sys.stderr)
-    finally:
-        if stream is not None:
-            stream.stop()  # blocks until queued audio has finished playing
-            stream.close()

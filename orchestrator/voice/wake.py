@@ -2,7 +2,7 @@ import difflib
 import sys
 from pathlib import Path
 
-from .audio import SAMPLE_RATE, record_utterance
+from .audio import SAMPLE_RATE, record_utterance, speaking
 from .stt import transcribe_pcm16
 
 _MODELS_DIR = Path(__file__).parent / "models"
@@ -131,6 +131,13 @@ class OpenWakeWordDetector:
             while True:
                 block, _overflow = stream.read(self._STEP_SAMPLES)
                 block = block.reshape(-1)
+                # While aanya is speaking, drain the mic but keep the buffer
+                # clean and don't score — so aanya's own voice (a reply or a
+                # task announcement) can never trigger the wake word or get
+                # captured as a command.
+                if speaking.is_set():
+                    buffer[:] = 0
+                    continue
                 buffer = np.concatenate([buffer[len(block):], block])
                 if self._score(buffer) >= self._THRESHOLD:
                     return buffer[-lead_in_samples:].tobytes()

@@ -8,7 +8,7 @@ from .. import ui
 from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
-from .audio import capture_active
+from .audio import capture_active, speaking
 from .tts import speak
 from .wake import create_detector
 
@@ -34,13 +34,17 @@ _POST_SPEECH_SETTLE_SECONDS = 0.8
 # capturing a command — see the note in _announcer_worker. That's the known v1
 # limitation of not rewriting the blocking wake detector.)
 _speaker_lock = threading.Lock()
-_announcements: "queue.Queue[str]" = queue.Queue()
+_announcements: "queue.Queue" = queue.Queue()
 
 
 def _speak_locked(text: str) -> None:
     with _speaker_lock:
-        speak(text)
-        time.sleep(_POST_SPEECH_SETTLE_SECONDS)
+        speaking.set()  # wake detector ignores the mic while we talk
+        try:
+            speak(text)
+            time.sleep(_POST_SPEECH_SETTLE_SECONDS)
+        finally:
+            speaking.clear()
 
 
 def _speak_and_settle(text: str) -> None:
@@ -69,7 +73,11 @@ def _speak_progress(tool_name: str) -> None:
         # detail or fall back to something generic.
         phrase = f"Using {tool_name.replace('_', ' ')}."
     with _speaker_lock:
-        speak(phrase)
+        speaking.set()
+        try:
+            speak(phrase)
+        finally:
+            speaking.clear()
 
 
 def _enqueue_announcement(kind, task) -> None:
@@ -77,19 +85,26 @@ def _enqueue_announcement(kind, task) -> None:
     banner for the event, and queue a SPOKEN announcement for the ones that
     warrant one ('started' is terminal-only). Kept trivial/thread-safe."""
     ui.print_task_event(kind, task)
-    text = format_announcement(kind, task)
-    if text:
-        _announcements.put(text)
+    if format_announcement(kind, task):
+        _announcements.put((kind, task))
 
 
 def _announcer_worker() -> None:
-    """Speaks queued task announcements (done/failed/slow/cancelled) as they
-    arrive. Serialized with replies via _speaker_lock, and — the fix for
-    talking over the user — it waits until no command is being captured
-    (capture_active) before speaking, so a finishing task never cuts you off
-    mid-command."""
+    """Speaks queued task announcements as they arrive. Serialized with replies
+    via _speaker_lock; waits until no command is being captured (capture_active)
+    so it never cuts the user off; and drops STALE announcements — a queued
+    'slow' (still-working) notice is skipped if the task has since finished, so
+    a completed task doesn't first say 'still working' then immediately 'done'.
+    Only the latest meaningful state is spoken."""
     while True:
-        text = _announcements.get()
+        kind, task = _announcements.get()
+        # Drop a superseded interim notice: if the task already finished, its
+        # earlier "still working" announcement is stale — skip it.
+        if kind == "slow" and task.is_terminal():
+            continue
+        text = format_announcement(kind, task)
+        if not text:
+            continue
         # Hold the announcement until the user isn't mid-command.
         while capture_active.is_set():
             time.sleep(0.05)
