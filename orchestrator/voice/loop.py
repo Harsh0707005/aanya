@@ -112,6 +112,9 @@ def run_forever() -> None:
 
     try:
         while True:
+            # Distinct highlighted banner so you can tell at a glance that aanya
+            # is idle and ready for the wake word (vs. busy working on something).
+            print(ui.listening_indicator(), file=sys.stderr, flush=True)
             command = detector.listen_for_command()
             if not command.strip():
                 _status("heard the wake word but no command — listening again.")

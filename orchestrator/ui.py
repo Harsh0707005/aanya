@@ -79,6 +79,18 @@ _EVENT_STYLE = {
 }
 
 
+def listening_indicator(stream=None) -> str:
+    """A distinct, highlighted 'ready — waiting for the wake word' banner, shown
+    each time the voice loop returns to listening so you can tell at a glance it
+    is idle and ready for you to say 'aanya'. Plain text when not a TTY."""
+    stream = stream or sys.stderr
+    if not supports_color(stream):
+        return '● listening — say "aanya"'
+    # bold white on green = a clearly highlighted bar, distinct from the
+    # per-task colors and the plain '→' work lines.
+    return '\033[1;97;42m  ● LISTENING — say "aanya"  \033[0m'
+
+
 def print_task_event(kind: str, task, stream=None) -> None:
     """Print a colored, grouped one-line banner for a task lifecycle event,
     including its result/error so the terminal shows what actually happened."""
