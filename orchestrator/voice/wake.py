@@ -90,7 +90,12 @@ class OpenWakeWordDetector:
     _WINDOW_SAMPLES = int(_WINDOW_SECONDS * SAMPLE_RATE)
     _STEP_SECONDS = 0.25
     _STEP_SAMPLES = int(_STEP_SECONDS * SAMPLE_RATE)
-    _THRESHOLD = 0.5
+    # Raised 0.5 -> 0.8 to cut ambient false-triggers. At 0.5 the detector was
+    # firing on background speech/TV/other people, and aanya then captured and
+    # acted on whatever was said in the room (e.g. it gave 911 instructions to a
+    # random overheard phrase). A higher bar means you may occasionally need to
+    # say "aanya" a touch more clearly, but it stops responding to noise.
+    _THRESHOLD = 0.8
     # Detection fires ~0.7-1.2s after the word ends (the model needs it
     # positioned near the end of its training window) — so by the time it
     # fires, the buffer's tail already contains part of whatever the user

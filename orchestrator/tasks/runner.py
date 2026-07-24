@@ -106,8 +106,17 @@ def _run_task(task: Task, voice: bool) -> None:
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _emit("cancelled", task)
         else:
+            # Independent reviewer sub-agent: an unbiased second pass over the
+            # result to catch hallucination/failure before it's reported.
+            from .review import review
+
+            review_verdict = review(task.request, result)
             _registry.update(
-                task.id, status=TaskStatus.DONE, result=result, finished_at=time.time()
+                task.id,
+                status=TaskStatus.DONE,
+                result=result,
+                review=review_verdict,
+                finished_at=time.time(),
             )
             _emit("done", task)
     finally:

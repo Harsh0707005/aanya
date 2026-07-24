@@ -30,6 +30,9 @@ class Task:
     status: TaskStatus = TaskStatus.QUEUED
     result: str | None = None
     error: str | None = None
+    # Set by the independent reviewer sub-agent after a task completes:
+    # (verdict, note) where verdict is 'ok' or 'concerns'.
+    review: tuple[str, str] | None = None
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None

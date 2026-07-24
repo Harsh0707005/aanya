@@ -6,6 +6,13 @@ output stays plain.
 """
 
 import sys
+import threading
+
+# Per-thread status label: None on the foreground/manager thread, (task_id,
+# title) on a background worker thread. Lives here (not in core) so cursor_agent
+# / claude_code can label their own sub-progress lines under the same task
+# without importing core (which would be circular).
+_run_ctx = threading.local()
 
 _RESET = "\033[0m"
 _DIM = "\033[2m"
@@ -57,6 +64,22 @@ def _task_code(task_id: str) -> str:
     return _TASK_PALETTE[idx]
 
 
+def set_run_label(source: str | None) -> None:
+    """Set the current thread's status label from a run's `source`: None for
+    foreground/manager, (task_id, title) for a background worker."""
+    label = None
+    if source and source.startswith("task:"):
+        parts = source.split(":", 2)
+        task_id = parts[1] if len(parts) > 1 else "task"
+        title = parts[2] if len(parts) > 2 else ""
+        label = (task_id, title)
+    _run_ctx.label = label
+
+
+def current_label() -> tuple[str, str] | None:
+    return getattr(_run_ctx, "label", None)
+
+
 def status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str:
     """Format one core.run status line. label=(task_id, title) for a background
     worker (indented + a per-task colored bar so its lines group together), or
@@ -68,6 +91,17 @@ def status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str:
     bar = _wrap(f"┃ {task_id}", _task_code(task_id), stream)
     short = dim(title[:26], stream)
     return f"  {bar} {short}  {msg}"
+
+
+def sub_status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str:
+    """A nested sub-progress line (e.g. cursor_agent's own steps), labeled under
+    the same task so it doesn't float free when several tasks run at once."""
+    stream = stream or sys.stderr
+    if label is None:
+        return f"    {c('↳', 'cyan', stream)} {msg}"
+    task_id, title = label
+    bar = _wrap(f"┃ {task_id}", _task_code(task_id), stream)
+    return f"  {bar} {dim('↳', stream)} {msg}"
 
 
 _EVENT_STYLE = {
@@ -102,4 +136,12 @@ def print_task_event(kind: str, task, stream=None) -> None:
     detail = task.result if kind == "done" else task.error if kind == "failed" else None
     if detail:
         line += f"\n  {dim(str(detail), stream)}"
+    # Show the independent reviewer's verdict on completed tasks.
+    review = getattr(task, "review", None)
+    if kind == "done" and review:
+        verdict, note = review
+        if verdict == "concerns":
+            line += "\n  " + c(f"⚠ reviewer: {note}", "bold_yellow", stream)
+        else:
+            line += "\n  " + dim("✓ reviewer: ok", stream)
     print(line, file=stream, flush=True)

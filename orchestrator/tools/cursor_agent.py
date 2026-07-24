@@ -105,7 +105,13 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
             if event.get("type") == "tool_call" and event.get("subtype") == "started":
                 desc = _describe(event)
                 if desc:
-                    print(f"    ↳ cursor-agent: {desc}", file=sys.stderr, flush=True)
+                    from .. import ui
+
+                    print(
+                        ui.sub_status_line(ui.current_label(), f"cursor-agent: {desc}"),
+                        file=sys.stderr,
+                        flush=True,
+                    )
             elif event.get("type") == "result":
                 result_text = event.get("result", "")
                 is_error = bool(event.get("is_error"))

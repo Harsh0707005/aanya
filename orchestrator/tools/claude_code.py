@@ -108,7 +108,13 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
             if etype == "assistant":
                 desc = _describe(event)
                 if desc:
-                    print(f"    ↳ claude-code: {desc}", file=sys.stderr, flush=True)
+                    from .. import ui
+
+                    print(
+                        ui.sub_status_line(ui.current_label(), f"claude-code: {desc}"),
+                        file=sys.stderr,
+                        flush=True,
+                    )
             elif etype == "result":
                 result_text = event.get("result", "")
                 subtype = str(event.get("subtype", ""))

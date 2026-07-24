@@ -18,6 +18,10 @@ def format_announcement(kind: str, task: Task) -> str | None:
         msg = f"Your task, {title}, is done."
         if task.result:
             msg += f" {task.result}"
+        # If the independent reviewer flagged a concern, pass it on so the user
+        # hears the caveat rather than a confidently-wrong result.
+        if task.review and task.review[0] == "concerns" and task.review[1]:
+            msg += f" One caveat though — {task.review[1]}"
         return msg
     if kind == "failed":
         msg = f"Heads up — the task {title} ran into a problem."

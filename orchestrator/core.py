@@ -11,7 +11,13 @@ from .system_prompt import load_system_prompt
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute
 
-MAX_TOOL_TURNS = 12
+# Raised 12 -> 30: a real background task (fix a scraper and verify it, do
+# multi-source research, build+test a tool) legitimately needs many steps, and
+# at 12 a worker was hard-failing with "exceeded tool-call turns" mid-task. The
+# manager loop dispatches quickly and never approaches this; only workers use
+# the headroom. Paired with anti-thrash guidance so a stuck worker stops and
+# reports a limitation rather than grinding all the way to the cap.
+MAX_TOOL_TURNS = 30
 
 # Tools whose schemas are always sent in full, regardless of how many other
 # tools exist — they're the mechanism for the lightweight-disclosure path
@@ -35,26 +41,10 @@ _ALWAYS_FULL_TOOLS = {"create_tool", "get_tool_schema"}
 # once the set is genuinely large.
 _LIGHTWEIGHT_DISCLOSURE_THRESHOLD = 25
 
-# Per-thread status label: None on the foreground/manager thread, (task_id,
-# title) on a background worker thread — so a worker's status lines are printed
-# grouped and colored under its task instead of blending into manager output.
-_run_ctx = threading.local()
-
-
-def _set_status_label(source: str | None) -> None:
-    label = None
-    if source and source.startswith("task:"):
-        parts = source.split(":", 2)
-        task_id = parts[1] if len(parts) > 1 else "task"
-        title = parts[2] if len(parts) > 2 else ""
-        label = (task_id, title)
-    _run_ctx.label = label
-
-
 def _status(msg: str) -> None:
     from . import ui
 
-    print(ui.status_line(getattr(_run_ctx, "label", None), msg), file=sys.stderr, flush=True)
+    print(ui.status_line(ui.current_label(), msg), file=sys.stderr, flush=True)
 
 
 def _preview(arguments: dict) -> str:
@@ -106,7 +96,9 @@ def run(
     cancel_event: "threading.Event | None" = None,
     exclude_tools: set[str] | None = None,
 ) -> str:
-    _set_status_label(source)  # group this run's status lines (worker vs manager)
+    from . import ui
+
+    ui.set_run_label(source)  # group this run's status lines (worker vs manager)
     provider = load_provider()
     provider_name = type(provider).__name__
     # Manager-only tools (start_task, etc.) are hidden from ordinary runs and
