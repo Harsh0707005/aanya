@@ -125,6 +125,27 @@ def listening_indicator(stream=None) -> str:
     return '\033[1;97;42m  ● LISTENING — say "aanya"  \033[0m'
 
 
+def capturing_indicator(stream=None) -> str:
+    """Shown the moment the wake word fires and aanya starts actively
+    recording — distinct from the idle 'ready' banner, so it's clear a command
+    is now being captured. Plain text when not a TTY."""
+    stream = stream or sys.stderr
+    if not supports_color(stream):
+        return "● capturing — go ahead, I'm listening..."
+    # bold white on blue = clearly distinct from the green idle bar and from
+    # per-task colors.
+    return "\033[1;97;44m  ● CAPTURING — go ahead, I'm listening...  \033[0m"
+
+
+def capture_stopped_indicator(stream=None) -> str:
+    """Shown the instant capture ends (silence detected / cap hit), before
+    transcription/processing, so it's clear aanya stopped recording."""
+    stream = stream or sys.stderr
+    if not supports_color(stream):
+        return "○ stopped listening — processing..."
+    return dim("○ stopped listening — processing...", stream)
+
+
 def print_task_event(kind: str, task, stream=None) -> None:
     """Print a colored, grouped one-line banner for a task lifecycle event,
     including its result/error so the terminal shows what actually happened."""

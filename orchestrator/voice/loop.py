@@ -114,11 +114,29 @@ def _announcer_worker() -> None:
             _status(f"announcement error: {exc}")
 
 
+def _capture_watcher() -> None:
+    """Watches audio.capture_active and prints a distinct indicator on each
+    transition: the moment the wake word fires and recording actually starts
+    ('CAPTURING'), and the moment it stops (silence detected / cap hit). Works
+    uniformly across all wake detectors since they all record commands via
+    audio.record_utterance()."""
+    was_active = False
+    while True:
+        active = capture_active.is_set()
+        if active and not was_active:
+            print(ui.capturing_indicator(), file=sys.stderr, flush=True)
+        elif not active and was_active:
+            print(ui.capture_stopped_indicator(), file=sys.stderr, flush=True)
+        was_active = active
+        time.sleep(0.05)
+
+
 def run_forever() -> None:
     # Wire background-task events to spoken announcements, and start the
     # announcer thread that delivers them.
     runner.set_event_sink(_enqueue_announcement)
     threading.Thread(target=_announcer_worker, daemon=True).start()
+    threading.Thread(target=_capture_watcher, daemon=True).start()
 
     access_key = os.environ.get("PICOVOICE_ACCESS_KEY")
     detector = create_detector(access_key)
