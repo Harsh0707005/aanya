@@ -22,6 +22,12 @@ _WATCHDOG_SECONDS = 240  # 4 min: fire a one-shot "still working" notice, do NOT
 # Names of the manager-only tools workers must NOT see (no nested task-spawning).
 MANAGER_ONLY_TOOLS = {"start_task", "list_tasks", "task_status", "cancel_task"}
 
+# The reviewer + adjudication loop runs ONLY for code-specific tasks — ones
+# that built a tool or changed/updated code. Those are where an independent
+# review catches real bugs; running it on research/lookup answers adds cost for
+# little gain. A task counts as code work if the worker used one of these.
+CODE_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
+
 _registry = TaskRegistry()
 _slots = threading.BoundedSemaphore(_MAX_PARALLEL)
 
@@ -85,6 +91,9 @@ def _run_task(task: Task, voice: bool) -> None:
         # Imported lazily to avoid a circular import (core -> tools -> runner).
         from ..core import run as core_run
 
+        # Track which tools the worker used, so review runs only on code tasks.
+        used_tools: set[str] = set()
+
         try:
             result = core_run(
                 task.request,
@@ -92,6 +101,7 @@ def _run_task(task: Task, voice: bool) -> None:
                 source=f"task:{task.id}:{task.title}",
                 cancel_event=task.cancel_event,
                 exclude_tools=MANAGER_ONLY_TOOLS,
+                on_tool_start=used_tools.add,
             )
         except Exception as exc:
             watchdog.cancel()
@@ -105,9 +115,14 @@ def _run_task(task: Task, voice: bool) -> None:
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _emit("cancelled", task)
+        elif not (used_tools & CODE_TOOLS):
+            # Not a code task (no tool-build / code change) — skip review; it's
+            # only worth the cost on generated/changed code.
+            _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
+            _emit("done", task)
         else:
-            # Independent reviewer sub-agent: an unbiased second pass over the
-            # result to catch hallucination/failure before it's reported.
+            # Code task: independent reviewer sub-agent — an unbiased pass over
+            # the generated/changed code to catch bugs/failure before reporting.
             from .review import SEVERE, adjudicate, review
 
             verdict, severity, note = review(task.request, result)
