@@ -141,6 +141,12 @@ def run(
         response = provider.complete(messages, tools=tools, system=system)
 
         if not response.tool_calls:
+            # Re-check right before committing the answer: narrows (does not
+            # fully close — an in-flight provider call above can't be
+            # interrupted) the race where cancellation lands just as the
+            # response arrives. A cancelled run is never logged to memory.
+            if cancel_event is not None and cancel_event.is_set():
+                return "(cancelled)"
             log_exchange(
                 provider=provider_name,
                 model=response.model,

@@ -143,6 +143,7 @@ def _run_task(task: Task, voice: bool) -> None:
             # the generated/changed code to catch bugs/failure before reporting.
             from .review import SEVERE, adjudicate, review
 
+            _emit("reviewing", task)  # visible + spoken: the reviewer is now checking this
             verdict, severity, note = review(task.request, result)
             rechecked = False
             # Severe concern -> hand it back to aanya (developer answering a

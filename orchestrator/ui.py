@@ -120,6 +120,7 @@ def sub_status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str
 
 _EVENT_STYLE = {
     "started": ("▶", "cyan"),
+    "reviewing": ("»", "magenta"),
     "done": ("✓", "bold_green"),
     "failed": ("✗", "bold_red"),
     "slow": ("⏳", "bold_yellow"),

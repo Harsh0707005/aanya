@@ -9,8 +9,14 @@ from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
 from .audio import capture_active, speaking
+from .keys import EscListener
 from .tts import speak
 from .wake import create_detector
+
+# How long to wait for a cooperatively-cancelled run to actually wind down
+# before giving up on the join (it stops at the next loop-turn boundary, not
+# instantly — see core.run's cancel_event handling).
+_CANCEL_JOIN_TIMEOUT_SECONDS = 8
 
 
 def _status(msg: str) -> None:
@@ -150,27 +156,75 @@ def run_forever() -> None:
     _status(f"listening for wake word 'aanya' ({mode} mode, manager). Ctrl+C to stop.")
 
     try:
-        while True:
-            # Distinct highlighted banner so you can tell at a glance that aanya
-            # is idle and ready for the wake word (vs. busy working on something).
-            print(ui.listening_indicator(), file=sys.stderr, flush=True)
-            command = detector.listen_for_command()
-            if not command.strip():
-                _status("heard the wake word but no command — listening again.")
-                continue
+        with EscListener() as esc:
+            while True:
+                # Distinct highlighted banner so you can tell at a glance that
+                # aanya is idle and ready for the wake word (vs. busy working).
+                print(ui.listening_indicator(), file=sys.stderr, flush=True)
+                command = detector.listen_for_command()
+                if not command.strip():
+                    _status("heard the wake word but no command — listening again.")
+                    continue
 
-            _status(f"heard: {command}")
-            try:
-                # manager=True: heavy requests are dispatched as background
-                # tasks so the loop stays responsive; the reply is a quick ack.
-                answer = run(command, voice=True, manager=True, on_tool_start=_speak_progress)
-            except Exception as exc:
-                _status(f"error: {exc}")
-                _speak_and_settle("Sorry, something went wrong with that.")
-                continue
+                _status(f"heard: {command}")
+                if esc.enabled:
+                    _status("(press ESC now to discard this instead of responding)")
 
-            _status(f"answer: {answer}")
-            _speak_and_settle(answer)
+                # Run the manager call in its own thread so this thread is free
+                # to poll for ESC — pressing it during processing discards the
+                # response entirely: nothing is spoken and nothing is logged to
+                # memory (core.run checks cancel_event before it ever logs, so
+                # a discarded command leaves no trace, as if it were never
+                # said — the point being it might have been misheard or not
+                # actually meant for aanya).
+                cancel_event = threading.Event()
+                outcome: dict = {}
+
+                def _process() -> None:
+                    try:
+                        outcome["answer"] = run(
+                            command,
+                            voice=True,
+                            manager=True,
+                            on_tool_start=_speak_progress,
+                            cancel_event=cancel_event,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        outcome["error"] = exc
+
+                thread = threading.Thread(target=_process, daemon=True)
+                thread.start()
+
+                discarded = False
+                while thread.is_alive():
+                    if esc.esc_pressed():
+                        discarded = True
+                        cancel_event.set()
+                        _status("⎋ discarded — cancelled before responding, nothing saved.")
+                        break
+                    time.sleep(0.03)
+
+                if discarded:
+                    thread.join(timeout=_CANCEL_JOIN_TIMEOUT_SECONDS)
+                    continue  # back to listening — no speaking, no logging
+
+                thread.join()
+
+                if "error" in outcome:
+                    exc = outcome["error"]
+                    _status(f"error: {exc}")
+                    _speak_and_settle("Sorry, something went wrong with that.")
+                    continue
+
+                answer = outcome.get("answer", "")
+                if answer == "(cancelled)":
+                    # Rare race: ESC landed right at a loop-turn boundary inside
+                    # core.run and it self-cancelled before we noticed. Same
+                    # outcome as the explicit-discard path above.
+                    continue
+
+                _status(f"answer: {answer}")
+                _speak_and_settle(answer)
     except KeyboardInterrupt:
         _status("stopping.")
     finally:

@@ -14,6 +14,8 @@ def format_announcement(kind: str, task: Task, detail: str = "") -> str | None:
     Generalized — the human phrasing comes from the task's own title, which the
     manager wrote from the user's request, so no per-integration hardcoding."""
     title = task.title
+    if kind == "reviewing":
+        return f"Now reviewing the work on {title}."
     if kind == "tool_failed":
         # detail is the failed tool's name — humanize it, don't read a raw
         # identifier. Generic phrasing works for any tool, not hardcoded.
