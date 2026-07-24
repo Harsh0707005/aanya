@@ -97,6 +97,7 @@ def run(
     query: str,
     voice: bool = False,
     on_tool_start: Callable[[str], None] | None = None,
+    on_tool_result: Callable[[str, str], None] | None = None,
     manager: bool = False,
     source: str | None = None,
     cancel_event: "threading.Event | None" = None,
@@ -173,6 +174,8 @@ def run(
                 _status_failed(call.name, result)
             else:
                 _status(f"tool {call.name} done")
+            if on_tool_result:
+                on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
 
     raise RuntimeError(f"exceeded {MAX_TOOL_TURNS} tool-call turns without a final answer")

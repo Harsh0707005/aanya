@@ -31,12 +31,16 @@ CODE_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
 _registry = TaskRegistry()
 _slots = threading.BoundedSemaphore(_MAX_PARALLEL)
 
-# Event kinds passed to the sink: "done", "failed", "slow", "cancelled".
-EventSink = Callable[[str, Task], None]
+# Event kinds passed to the sink: "started", "done", "failed", "slow",
+# "cancelled", "tool_failed" (a tool call inside the task errored — fired at
+# most once per task so a retry loop doesn't spam repeated notices). `detail`
+# carries extra context for the kind (e.g. the failed tool's name for
+# "tool_failed"); empty string when not applicable.
+EventSink = Callable[[str, Task, str], None]
 
 
-def _default_sink(kind: str, task: Task) -> None:
-    print(f"[tasks] event: {kind} — {task.id} '{task.title}'", file=sys.stderr, flush=True)
+def _default_sink(kind: str, task: Task, detail: str = "") -> None:
+    print(f"[tasks] event: {kind} — {task.id} '{task.title}' {detail}".rstrip(), file=sys.stderr, flush=True)
 
 
 _event_sink: EventSink = _default_sink
@@ -54,9 +58,9 @@ def registry() -> TaskRegistry:
     return _registry
 
 
-def _emit(kind: str, task: Task) -> None:
+def _emit(kind: str, task: Task, detail: str = "") -> None:
     try:
-        _event_sink(kind, task)
+        _event_sink(kind, task, detail)
     except Exception as exc:  # a bad sink must never take down a worker
         print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
 
@@ -93,6 +97,19 @@ def _run_task(task: Task, voice: bool) -> None:
 
         # Track which tools the worker used, so review runs only on code tasks.
         used_tools: set[str] = set()
+        # A worker can silently try a bad/nonexistent tool, hit "error:", and
+        # switch approach with nothing audible to show for it. Speak the FIRST
+        # such failure per task (a heads-up, not a play-by-play — a retry loop
+        # failing repeatedly shouldn't spam the user with the same notice).
+        failure_announced = False
+
+        def _on_tool_result(tool_name: str, result: str) -> None:
+            nonlocal failure_announced
+            if failure_announced:
+                return
+            if result.startswith("error:") or result.startswith("refused:"):
+                failure_announced = True
+                _emit("tool_failed", task, tool_name)
 
         try:
             result = core_run(
@@ -102,6 +119,7 @@ def _run_task(task: Task, voice: bool) -> None:
                 cancel_event=task.cancel_event,
                 exclude_tools=MANAGER_ONLY_TOOLS,
                 on_tool_start=used_tools.add,
+                on_tool_result=_on_tool_result,
             )
         except Exception as exc:
             watchdog.cancel()

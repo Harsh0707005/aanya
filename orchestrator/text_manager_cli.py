@@ -18,10 +18,13 @@ from .core import run
 from .tasks import runner
 
 
-def _announce(kind, task) -> None:
+def _announce(kind, task, detail: str = "") -> None:
     # Colored, grouped banner (started/done/failed/slow/cancelled) with the
     # result/error, printed inline so you see what each task did — the same
-    # rendering the voice terminal uses.
+    # rendering the voice terminal uses. 'tool_failed' is already shown inline
+    # by core._status_failed as it happens, so skip a redundant banner for it.
+    if kind == "tool_failed":
+        return
     ui.print_task_event(kind, task, stream=sys.stdout)
 
 

@@ -9,11 +9,16 @@ spoken), so that's abstracted behind an event sink the caller installs.
 from .tasks.registry import Task
 
 
-def format_announcement(kind: str, task: Task) -> str | None:
+def format_announcement(kind: str, task: Task, detail: str = "") -> str | None:
     """Turn a task event into a short, human sentence naming the actual work.
     Generalized — the human phrasing comes from the task's own title, which the
     manager wrote from the user's request, so no per-integration hardcoding."""
     title = task.title
+    if kind == "tool_failed":
+        # detail is the failed tool's name — humanize it, don't read a raw
+        # identifier. Generic phrasing works for any tool, not hardcoded.
+        what = detail.replace("_", " ") if detail else "something"
+        return f"Quick note on {title} — {what} didn't work, trying a different approach."
     if kind == "done":
         msg = f"Your task, {title}, is done."
         if task.result:

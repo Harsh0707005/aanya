@@ -80,13 +80,19 @@ def _speak_progress(tool_name: str) -> None:
             speaking.clear()
 
 
-def _enqueue_announcement(kind, task) -> None:
+def _enqueue_announcement(kind, task, detail: str = "") -> None:
     """Runner event sink (called from a worker thread): show a colored terminal
     banner for the event, and queue a SPOKEN announcement for the ones that
-    warrant one ('started' is terminal-only). Kept trivial/thread-safe."""
-    ui.print_task_event(kind, task)
-    if format_announcement(kind, task):
-        _announcements.put((kind, task))
+    warrant one ('started' is terminal-only). Kept trivial/thread-safe.
+
+    'tool_failed' is a mid-task heads-up (a tool call inside the task errored
+    and it's switching approach) — the terminal side of this is already shown
+    inline by core._status_failed as it happens, so only queue the SPOKEN
+    version here rather than also printing a task-level banner for it."""
+    if kind != "tool_failed":
+        ui.print_task_event(kind, task)
+    if format_announcement(kind, task, detail):
+        _announcements.put((kind, task, detail))
 
 
 def _announcer_worker() -> None:
@@ -97,12 +103,12 @@ def _announcer_worker() -> None:
     a completed task doesn't first say 'still working' then immediately 'done'.
     Only the latest meaningful state is spoken."""
     while True:
-        kind, task = _announcements.get()
+        kind, task, detail = _announcements.get()
         # Drop a superseded interim notice: if the task already finished, its
         # earlier "still working" announcement is stale — skip it.
         if kind == "slow" and task.is_terminal():
             continue
-        text = format_announcement(kind, task)
+        text = format_announcement(kind, task, detail)
         if not text:
             continue
         # Hold the announcement until the user isn't mid-command.
