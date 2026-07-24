@@ -11,4 +11,9 @@ IMPORTANT — an honest "I couldn't get this" is a GOOD outcome, not a concern. 
 
 Respond with EXACTLY ONE line, nothing else:
 - `OK` — if the result soundly and honestly accomplishes the request with no meaningful red flags.
-- `CONCERNS: <one short, specific sentence>` — if there is a likely hallucination, error, unfounded claim, contradiction, or incompleteness, or it doesn't really answer the request. Name the single most important concern, briefly.
+- `CONCERNS [severity]: <one short, specific sentence>` — if there is a likely hallucination, error, unfounded claim, contradiction, or incompleteness. Name the single most important concern, briefly, and classify its severity:
+  - `minor` — a small caveat worth noting, but the result is basically sound and usable as-is.
+  - `major` — a significant problem that should be re-checked or corrected before the user relies on it.
+  - `critical` — a serious problem: a likely fabrication, a clearly wrong result, or a failure being presented as success.
+
+Example: `CONCERNS [critical]: States a precise arrival time and gate with no evidence of an actual live lookup; likely fabricated.`

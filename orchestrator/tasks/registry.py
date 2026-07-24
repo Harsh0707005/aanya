@@ -31,8 +31,12 @@ class Task:
     result: str | None = None
     error: str | None = None
     # Set by the independent reviewer sub-agent after a task completes:
-    # (verdict, note) where verdict is 'ok' or 'concerns'.
-    review: tuple[str, str] | None = None
+    # (verdict, severity, note) — verdict 'ok'|'concerns', severity
+    # ''|'minor'|'major'|'critical'.
+    review: tuple[str, str, str] | None = None
+    # True if a severe concern was handed back to aanya and the result was
+    # re-checked (fixed or defended) before being reported.
+    rechecked: bool = False
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None

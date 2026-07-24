@@ -136,12 +136,17 @@ def print_task_event(kind: str, task, stream=None) -> None:
     detail = task.result if kind == "done" else task.error if kind == "failed" else None
     if detail:
         line += f"\n  {dim(str(detail), stream)}"
-    # Show the independent reviewer's verdict on completed tasks.
+    # Show the independent reviewer's verdict (and any re-check) on completed tasks.
     review = getattr(task, "review", None)
     if kind == "done" and review:
-        verdict, note = review
+        verdict = review[0]
+        severity = review[1] if len(review) > 1 else ""
+        note = review[2] if len(review) > 2 else ""
         if verdict == "concerns":
-            line += "\n  " + c(f"⚠ reviewer: {note}", "bold_yellow", stream)
+            color = "bold_red" if severity == "critical" else "bold_yellow"
+            line += "\n  " + c(f"⚠ reviewer [{severity}]: {note}", color, stream)
+            if getattr(task, "rechecked", False):
+                line += "\n  " + c("↺ re-checked by aanya after review flag", "cyan", stream)
         else:
             line += "\n  " + dim("✓ reviewer: ok", stream)
     print(line, file=stream, flush=True)

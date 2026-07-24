@@ -108,14 +108,27 @@ def _run_task(task: Task, voice: bool) -> None:
         else:
             # Independent reviewer sub-agent: an unbiased second pass over the
             # result to catch hallucination/failure before it's reported.
-            from .review import review
+            from .review import SEVERE, adjudicate, review
 
-            review_verdict = review(task.request, result)
+            verdict, severity, note = review(task.request, result)
+            rechecked = False
+            # Severe concern -> hand it back to aanya (developer answering a
+            # reviewer) to fix or push back before the user hears the result.
+            if verdict == "concerns" and severity in SEVERE:
+                if task.cancel_event.is_set():
+                    _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
+                    _emit("cancelled", task)
+                    return
+                result = adjudicate(
+                    task.request, result, note, source=f"task:{task.id}:{task.title}"
+                )
+                rechecked = True
             _registry.update(
                 task.id,
                 status=TaskStatus.DONE,
                 result=result,
-                review=review_verdict,
+                review=(verdict, severity, note),
+                rechecked=rechecked,
                 finished_at=time.time(),
             )
             _emit("done", task)

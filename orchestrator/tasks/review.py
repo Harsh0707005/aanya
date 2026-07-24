@@ -1,17 +1,27 @@
-"""The reviewer sub-agent: an independent, unbiased pass over a completed
-task's result to catch hallucinations / failures before it's reported.
+"""The reviewer sub-agent + the developer-style adjudication loop.
 
-Deliberately a FRESH provider call with only the reviewer prompt — no aanya
-persona, no memory, no tools — so it reviews with genuinely independent eyes
-rather than the worker rationalizing its own output. Best-effort: any failure
-here returns "ok" and never blocks the task.
+review(): an independent, unbiased pass over a completed task's result (a fresh
+provider call with only the reviewer prompt — no aanya persona, memory, or
+tools) to catch hallucinations/failures. Returns (verdict, severity, note).
+
+adjudicate(): when the reviewer raises a SEVERE concern, this hands the result
+back to aanya — like a developer responding to a code review — to decide
+whether the concern is valid and FIX the result, or push back if the reviewer
+is wrong. It's a full worker pass (has tools) so it can actually re-verify/redo.
+
+Both are best-effort: any failure degrades gracefully and never blocks a task.
 """
 
+import re
 import sys
 from pathlib import Path
 
 _REVIEWER_PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "reviewer.md"
 _MAX_CHARS = 6000  # cap what we feed the reviewer so a huge result stays cheap
+
+# Severities that are "severe" enough to hand back to aanya to adjudicate.
+SEVERE = {"major", "critical"}
+_SEVERITY_RE = re.compile(r"\[\s*(minor|major|critical)\s*\]", re.IGNORECASE)
 
 
 def _clip(text: str) -> str:
@@ -19,9 +29,9 @@ def _clip(text: str) -> str:
     return text if len(text) <= _MAX_CHARS else text[:_MAX_CHARS] + "\n...[truncated]"
 
 
-def review(request: str, result: str) -> tuple[str, str]:
-    """Return (verdict, note): verdict is 'ok' or 'concerns'; note is a short
-    reason when there are concerns (empty otherwise)."""
+def review(request: str, result: str) -> tuple[str, str, str]:
+    """Return (verdict, severity, note): verdict is 'ok' or 'concerns';
+    severity is '', 'minor', 'major', or 'critical'; note is a short reason."""
     try:
         from ..config import load_provider
         from ..providers.base import Message
@@ -33,10 +43,44 @@ def review(request: str, result: str) -> tuple[str, str]:
         )
         response = load_provider().complete([Message(role="user", content=content)], system=system)
         text = (response.content or "").strip()
-        if text.upper().startswith("CONCERNS"):
-            note = text.split(":", 1)[1].strip() if ":" in text else text
-            return "concerns", note
-        return "ok", ""
+        if not text.upper().startswith("CONCERNS"):
+            return "ok", "", ""
+        match = _SEVERITY_RE.search(text)
+        severity = match.group(1).lower() if match else "major"  # unlabeled concern -> treat as major
+        note = text.split(":", 1)[1].strip() if ":" in text else text
+        return "concerns", severity, note
     except Exception as exc:
         print(f"[review] warning: review pass failed: {exc}", file=sys.stderr)
-        return "ok", ""
+        return "ok", "", ""
+
+
+def adjudicate(request: str, result: str, concern: str, source: str | None = None) -> str:
+    """Hand a severely-flagged result back to aanya to resolve, developer-vs-
+    reviewer style. Returns the final result (corrected, or the original
+    defended with a brief justification). Falls back to the original result on
+    any failure."""
+    try:
+        from ..core import run as core_run
+        from .runner import MANAGER_ONLY_TOOLS
+
+        prompt = (
+            "You completed a task and an independent reviewer flagged a concern with your result. "
+            "Respond the way a good developer responds to a code review: take it seriously, but judge "
+            "it on the merits — neither defensively dismissing it nor blindly accepting it.\n\n"
+            f"THE TASK:\n{_clip(request)}\n\n"
+            f"YOUR RESULT:\n{_clip(result)}\n\n"
+            f'THE REVIEWER\'S CONCERN:\n"{concern}"\n\n'
+            "Decide: is the concern valid? If YES, fix it — re-check the facts with your tools, redo "
+            "whatever's needed, and produce a corrected result. If the reviewer is WRONG, keep your "
+            "result and briefly say why the concern doesn't apply. Then give ONLY your final answer "
+            "for the user (corrected or defended) — not a meta-discussion of the review."
+        )
+        return core_run(
+            prompt,
+            voice=True,
+            source=source,
+            exclude_tools=MANAGER_ONLY_TOOLS,
+        )
+    except Exception as exc:
+        print(f"[review] warning: adjudication failed: {exc}", file=sys.stderr)
+        return result
