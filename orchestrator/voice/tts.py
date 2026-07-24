@@ -1,8 +1,9 @@
 import os
+import subprocess
 import sys
+import tempfile
+import wave
 
-import numpy as np
-import sounddevice as sd
 from openai import OpenAI
 
 _MODEL = "gpt-4o-mini-tts"
@@ -13,8 +14,7 @@ _SAMPLE_RATE = 24000  # fixed rate for OpenAI TTS's "pcm" response_format
 # gpt-4o-mini-tts takes free-form `instructions` steering delivery — tone,
 # emotion, pacing, pronunciation. Default to a natural, human, conversational
 # style so aanya doesn't sound like it's reading a document. Override per-call
-# (e.g. to emphasize a word or set an emotion) or globally via
-# VOICE_TTS_INSTRUCTIONS.
+# or globally via VOICE_TTS_INSTRUCTIONS.
 _DEFAULT_INSTRUCTIONS = (
     "Speak in a warm, natural, conversational tone — like a helpful friend talking to you, "
     "not reading a report. Relaxed, clear, and friendly, with natural intonation and pacing. "
@@ -37,17 +37,20 @@ def _get_client() -> OpenAI:
 def speak(text: str, instructions: str | None = None) -> None:
     """Speak text aloud via OpenAI's TTS API.
 
-    The full clip is generated and buffered before playback, then played in one
-    shot — this avoids the mid-stream buffer underruns that produced the
-    crackle/clicks (old-radio spikes) the streaming version had. `instructions`
-    steers delivery (tone/emotion/pronunciation); falls back to
-    VOICE_TTS_INSTRUCTIONS then a natural conversational default.
+    The full clip is generated, written to a temp WAV, and played by macOS's
+    native `afplay` — NOT via an in-process audio stream. This matters: an
+    in-process (sounddevice) player runs a Python audio callback, which the GIL
+    starves whenever background task threads are busy (LLM calls, JSON, cursor
+    subprocesses) — producing the crackle/stutter/radio-interference. `afplay`
+    plays in its own process, so playback stays perfectly smooth no matter what
+    Python is doing. `instructions` steers delivery (tone/emotion/pronunciation).
     """
     text = text.strip()
     if not text:
         return
     voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)
     instr = instructions or os.environ.get("VOICE_TTS_INSTRUCTIONS") or _DEFAULT_INSTRUCTIONS
+    path: str | None = None
     try:
         buf = bytearray()
         with _get_client().audio.speech.with_streaming_response.create(
@@ -65,9 +68,23 @@ def speak(text: str, instructions: str | None = None) -> None:
         usable = len(buf) - (len(buf) % 2)  # whole int16 samples only
         if not usable:
             return
-        audio = np.frombuffer(bytes(buf[:usable]), dtype=np.int16)
-        # Play the whole buffer at once — no underruns, so no crackle.
-        sd.play(audio, samplerate=_SAMPLE_RATE)
-        sd.wait()  # block until playback finishes (same contract as before)
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            path = tmp.name
+        with wave.open(path, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)  # int16
+            wav.setframerate(_SAMPLE_RATE)
+            wav.writeframes(bytes(buf[:usable]))
+
+        # Native out-of-process playback: smooth regardless of Python/GIL load.
+        # Blocks until playback finishes (same contract callers rely on).
+        subprocess.run(["afplay", path], check=False)
     except Exception as exc:
         print(f"[voice] warning: TTS failed: {exc}", file=sys.stderr)
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
