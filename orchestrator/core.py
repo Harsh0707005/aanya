@@ -47,6 +47,12 @@ def _status(msg: str) -> None:
     print(ui.status_line(ui.current_label(), msg), file=sys.stderr, flush=True)
 
 
+def _status_failed(tool_name: str, error_result: str) -> None:
+    from . import ui
+
+    print(ui.status_line_failed(ui.current_label(), tool_name, error_result), file=sys.stderr, flush=True)
+
+
 def _preview(arguments: dict) -> str:
     parts = []
     for key, value in arguments.items():
@@ -157,7 +163,16 @@ def run(
                 unlocked_tools.update(call.arguments.get("tool_names") or [])
             else:
                 actions_taken.append(f"{call.name}({_preview(call.arguments)})")
-            _status(f"tool {call.name} done")
+            # A tool call can fail (unknown tool, bad args, a raised exception —
+            # execute() turns all of these into a string starting "error:" or
+            # "refused:") without raising, so "tool X done" was printed even on
+            # failure, hiding it — this showed up as a worker calling a
+            # nonexistent tool with no visible sign anything went wrong. Now the
+            # status line honestly reflects success vs. failure.
+            if result.startswith("error:") or result.startswith("refused:"):
+                _status_failed(call.name, result)
+            else:
+                _status(f"tool {call.name} done")
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
 
     raise RuntimeError(f"exceeded {MAX_TOOL_TURNS} tool-call turns without a final answer")

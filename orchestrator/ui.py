@@ -93,6 +93,20 @@ def status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str:
     return f"  {bar} {short}  {msg}"
 
 
+def status_line_failed(label: tuple[str, str] | None, tool_name: str, error_result: str, stream=None) -> str:
+    """Like status_line, but for a tool call that FAILED (execute() returned an
+    'error:'/'refused:' string without raising). Previously this printed
+    'tool X done' — indistinguishable from success — hiding failures like the
+    model calling a nonexistent tool. Rendered distinctly (red ✗) so a failure
+    is never mistaken for success, grouped under the same task label."""
+    stream = stream or sys.stderr
+    snippet = error_result.strip()
+    if len(snippet) > 100:
+        snippet = snippet[:97] + "..."
+    msg = c(f"✗ tool {tool_name} failed", "bold_red", stream) + f" — {dim(snippet, stream)}"
+    return status_line(label, msg, stream)
+
+
 def sub_status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str:
     """A nested sub-progress line (e.g. cursor_agent's own steps), labeled under
     the same task so it doesn't float free when several tasks run at once."""
