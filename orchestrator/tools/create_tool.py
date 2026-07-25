@@ -50,6 +50,16 @@ These are the real (or representative) requests that prompted building this tool
 
 {examples_block}
 
+## Scope: for an API/service integration, build comprehensive coverage — not just today's ask
+
+If this tool integrates with an external API or service (a REST/HTTP API, a cloud platform, a SaaS product, etc.) — as opposed to a self-contained utility with no broader "service" behind it — do NOT limit it to only the specific action(s) implied by the example requests above. Research that service's actual API (its official docs; use web search if you need to) and implement the FULL set of its commonly-useful, reasonable operations for its main resource types: listing/getting/searching, creating/updating/deleting, and any other standard actions it exposes — not just the one narrow operation that happened to trigger this build right now. The example requests above are the MINIMUM bar to satisfy, not the ceiling on what to build.
+
+Follow the same pattern this project already uses for other multi-action integrations: one tool, one `action` parameter (an enum of operation names) that dispatches to many operations, rather than a narrow single-purpose tool built one request at a time. The goal is that a future related request (e.g. "delete that", "update X", "list all Y", "search for Z") is already supported instead of needing this tool rebuilt or another one created.
+
+Use judgement on "reasonable": cover the service's standard, documented capabilities for its main resource types — you don't need every obscure or rarely-used endpoint, but don't stop at just today's one action. If the service needs credentials, read them from clearly-named environment variables per this project's existing convention (never hardcode a secret or ask the user for its value in conversation).
+
+This comprehensiveness requirement does NOT apply to a simple, self-contained utility with no external API/service behind it (e.g. a text/encoding transform, a local file operation) — for those, the example requests above already define the right scope.
+
 ## Requirements
 
 1. Create `orchestrator/tools/{name}.py` implementing the tool per the contract above.
@@ -57,7 +67,7 @@ These are the real (or representative) requests that prompted building this tool
    a. Add it to the `dependencies` array in `{_REPO_ROOT}/pyproject.toml` (this is the ONE existing file you may edit, and only for this purpose).
    b. Install it into this project's virtualenv: `{_VENV_PYTHON} -m pip install <package>`.
    A tool that imports a package which isn't recorded in pyproject.toml is broken — it will silently fail to load whenever the virtualenv is rebuilt. Recording the dependency is mandatory, not optional.
-3. Create a test at `orchestrator/tools/tests/test_{name}.py` that imports the handler function directly and includes at least one case per concrete request above (not just generic happy-path cases), asserting on the returned string. Also create `orchestrator/tools/tests/__init__.py` if it does not exist. Keep tests hermetic — use temp files/dirs, avoid network or external state unless the tool's entire purpose requires it.
+3. Create a test at `orchestrator/tools/tests/test_{name}.py` that imports the handler function directly and includes at least one case per concrete request above (not just generic happy-path cases), PLUS at least one case per additional action you built for comprehensive coverage per the Scope section above, asserting on the returned string. Also create `orchestrator/tools/tests/__init__.py` if it does not exist. Keep tests hermetic — use temp files/dirs, avoid network or external state unless the tool's entire purpose requires it.
 4. Before running tests, re-read the "Concrete requests" section above one more time and confirm your action list actually covers each one — add anything missing now, not after.
 5. Run the test and make it pass, using this project's virtualenv:
    `{_VENV_PYTHON} -m pytest orchestrator/tools/tests/test_{name}.py -q`
@@ -169,7 +179,7 @@ register(
                 },
                 "specification": {
                     "type": "string",
-                    "description": "Detailed spec of the tool's behavior: what it should do, its input parameters (names, types, meaning), what string it returns, and important edge cases.",
+                    "description": "Detailed spec of the tool's behavior: what it should do, its input parameters (names, types, meaning), what string it returns, and important edge cases. If this is an API/service integration, do NOT scope it to only today's request — describe it as covering that service's full set of commonly-useful operations (list/get/search, create/update/delete, etc. for its main resource types), so related future requests don't need a rebuild. (The build itself is also separately instructed to research and cover the service comprehensively, but a broader specification here helps it build the right thing.)",
                 },
                 "example_requests": {
                     "type": "array",
