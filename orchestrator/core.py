@@ -53,12 +53,19 @@ def _status_failed(tool_name: str, error_result: str) -> None:
     print(ui.status_line_failed(ui.current_label(), tool_name, error_result), file=sys.stderr, flush=True)
 
 
-def _preview(arguments: dict) -> str:
+def _preview(arguments: dict, max_len: int | None = 60) -> str:
+    """Render tool-call arguments for display. max_len=None means no
+    truncation — used for the live terminal status line, so the user can
+    actually see what a tool (e.g. cursor_agent's full prompt) is being asked
+    to do rather than an ellipsed fragment. The default 60-char truncation is
+    still used for the introspection/memory log (actions_taken), since that
+    text gets replayed into every future LLM call's context — untruncated
+    there would bloat every subsequent prompt over time."""
     parts = []
     for key, value in arguments.items():
         text = str(value)
-        if len(text) > 60:
-            text = text[:57] + "..."
+        if max_len is not None and len(text) > max_len:
+            text = text[: max_len - 3] + "..."
         parts.append(f"{key}={text}")
     return ", ".join(parts)
 
@@ -161,7 +168,7 @@ def run(
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
         for call in response.tool_calls:
-            _status(f"using tool: {call.name}({_preview(call.arguments)})")
+            _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
             if on_tool_start:
                 on_tool_start(call.name)
             result = execute(call.name, call.arguments)
