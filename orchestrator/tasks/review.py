@@ -70,10 +70,14 @@ def adjudicate(request: str, result: str, concern: str, source: str | None = Non
             f"THE TASK:\n{_clip(request)}\n\n"
             f"YOUR RESULT:\n{_clip(result)}\n\n"
             f'THE REVIEWER\'S CONCERN:\n"{concern}"\n\n'
-            "Decide: is the concern valid? If YES, fix it — re-check the facts with your tools, redo "
-            "whatever's needed, and produce a corrected result. If the reviewer is WRONG, keep your "
-            "result and briefly say why the concern doesn't apply. Then give ONLY your final answer "
-            "for the user (corrected or defended) — not a meta-discussion of the review."
+            "Decide: is the concern valid? Treat YOUR RESULT above as already-established work — "
+            "do NOT redo the whole investigation from scratch or re-run every tool call you already "
+            "made to get here. If the concern is valid, do the MINIMUM additional work needed to "
+            "address that SPECIFIC issue (e.g. re-check just the one fact in question, or fetch just "
+            "the one piece of evidence the reviewer says is missing), then produce a corrected result. "
+            "If the reviewer is WRONG, keep your result and briefly say why the concern doesn't apply — "
+            "that case needs no extra tool calls at all. Then give ONLY your final answer for the user "
+            "(corrected or defended) — not a meta-discussion of the review."
         )
         return core_run(
             prompt,
