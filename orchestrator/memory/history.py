@@ -24,13 +24,14 @@ def recent_turns() -> list[Message]:
         actions = ex.get("actions")
         source = ex.get("source") or ""
 
-        if source.startswith("task:"):
-            # A background worker ran this — it was NOT something the user said in
-            # conversation, so replay it as a single attributed assistant note
-            # (not a user/assistant pair), so aanya can correctly say "that was
-            # done by a background task" when asked later.
-            title = source.split(":", 2)[2] if source.count(":") >= 2 else "background task"
-            note = f"[Background task '{title}' that I ran completed. Result: {_truncate(ex['response'])}]"
+        if source.startswith("task:") or source.startswith("schedule:"):
+            # A background worker OR a scheduled job ran this — it was NOT
+            # something the user said in conversation, so replay it as a single
+            # attributed assistant note (not a user/assistant pair), so aanya
+            # can correctly say "that ran as a scheduled/background task" later.
+            kind = "Scheduled task" if source.startswith("schedule:") else "Background task"
+            title = source.split(":", 2)[2] if source.count(":") >= 2 else kind.lower()
+            note = f"[{kind} '{title}' that I ran completed. Result: {_truncate(ex['response'])}]"
             if actions:
                 note += f"\n[Actions it took: {_truncate(actions)}]"
             messages.append(Message(role="assistant", content=note))

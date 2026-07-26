@@ -31,6 +31,11 @@ def _announce(kind, task, detail: str = "") -> None:
 def main() -> None:
     load_dotenv()
     runner.set_event_sink(_announce)
+    # Fire due scheduled tasks while this session is up (safe alongside the
+    # standalone daemon; the store claims each job exactly once).
+    from .schedules import runner as sched_runner
+
+    sched_runner.start_background()
     print("aanya — interactive manager mode. Type a request; 'exit' or Ctrl-C to quit.")
     while True:
         try:

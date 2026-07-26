@@ -25,6 +25,7 @@ training = ["torch>=2.0", "datasets>=2.0", "scipy>=1.10", "soundfile>=0.12", "on
 aanya = "orchestrator.cli:main"
 aanya-chat = "orchestrator.text_manager_cli:main"
 aanya-voice = "orchestrator.voice_cli:main"
+aanya-scheduler = "orchestrator.scheduler_cli:main"
 aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
 
 [build-system]

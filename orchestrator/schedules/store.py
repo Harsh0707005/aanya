@@ -1,0 +1,158 @@
+"""Durable schedule store (Postgres) — schedules must survive restarts, so
+unlike in-memory background tasks they live in the DB.
+
+Best-effort like the rest of the DB layer: a missing/unreachable DB degrades to
+empty/no-op rather than crashing. The one operation that must be exactly-once
+is claim_due(), which uses SELECT ... FOR UPDATE SKIP LOCKED so the standalone
+`aanya-scheduler` daemon and an interactive process (voice/chat) can both run
+the scheduler loop without ever double-firing a job.
+"""
+
+import json
+import os
+import sys
+
+try:
+    import psycopg
+except ImportError:
+    psycopg = None
+
+from .spec import compute_next_run, describe
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schedules (
+    id SERIAL PRIMARY KEY,
+    title TEXT NOT NULL,
+    request TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    spec TEXT NOT NULL DEFAULT '{}',
+    next_run_at TIMESTAMPTZ,
+    last_run_at TIMESTAMPTZ,
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+
+def _connect():
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        conn = psycopg.connect(dsn)
+        with conn.cursor() as cur:
+            cur.execute(_SCHEMA)
+        conn.commit()
+        return conn
+    except Exception as exc:
+        print(f"[schedules] warning: store unavailable: {exc}", file=sys.stderr)
+        return None
+
+
+def create(title: str, request: str, kind: str, spec: dict, next_run_at) -> int | None:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO schedules (title, request, kind, spec, next_run_at) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (title, request, kind, json.dumps(spec), next_run_at),
+            )
+            new_id = cur.fetchone()[0]
+        conn.commit()
+        return new_id
+    except Exception as exc:
+        print(f"[schedules] warning: failed to create schedule: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def all_schedules() -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled "
+                "FROM schedules ORDER BY enabled DESC, next_run_at ASC NULLS LAST"
+            )
+            rows = cur.fetchall()
+        out = []
+        for r in rows:
+            spec = json.loads(r[4] or "{}")
+            out.append({
+                "id": r[0], "title": r[1], "request": r[2], "kind": r[3],
+                "spec": spec, "cadence": describe(r[3], spec),
+                "next_run_at": r[5], "last_run_at": r[6], "enabled": r[7],
+            })
+        return out
+    except Exception as exc:
+        print(f"[schedules] warning: failed to list schedules: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def cancel(schedule_id: int) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM schedules WHERE id = %s", (schedule_id,))
+            deleted = cur.rowcount > 0
+        conn.commit()
+        return deleted
+    except Exception as exc:
+        print(f"[schedules] warning: failed to cancel schedule: {exc}", file=sys.stderr)
+        return False
+    finally:
+        conn.close()
+
+
+def claim_due() -> dict | None:
+    """Atomically claim the single most-overdue enabled schedule and advance its
+    next_run_at (or disable it if it's a 'once'), returning the claimed job to
+    run — or None if nothing is due. SKIP LOCKED means concurrent schedulers
+    never grab the same job."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, request, kind, spec FROM schedules "
+                "WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= now() "
+                "ORDER BY next_run_at FOR UPDATE SKIP LOCKED LIMIT 1"
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            sid, title, request, kind, spec_json = row
+            spec = json.loads(spec_json or "{}")
+            nxt = compute_next_run(kind, spec) if kind != "once" else None
+            if nxt is None:
+                cur.execute(
+                    "UPDATE schedules SET enabled = false, last_run_at = now() WHERE id = %s", (sid,)
+                )
+            else:
+                cur.execute(
+                    "UPDATE schedules SET next_run_at = %s, last_run_at = now() WHERE id = %s",
+                    (nxt, sid),
+                )
+        conn.commit()
+        return {"id": sid, "title": title, "request": request, "kind": kind, "next_run_at": nxt}
+    except Exception as exc:
+        print(f"[schedules] warning: failed to claim due schedule: {exc}", file=sys.stderr)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    finally:
+        conn.close()

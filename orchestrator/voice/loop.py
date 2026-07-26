@@ -110,11 +110,16 @@ def _announcer_worker() -> None:
     Only the latest meaningful state is spoken."""
     while True:
         kind, task, detail = _announcements.get()
-        # Drop a superseded interim notice: if the task already finished, its
-        # earlier "still working" announcement is stale — skip it.
-        if kind == "slow" and task.is_terminal():
-            continue
-        text = format_announcement(kind, task, detail)
+        # A pre-formatted spoken line (e.g. a finished scheduled task) — speak
+        # `detail` verbatim, no Task/format_announcement involved.
+        if kind == "_text":
+            text = detail
+        else:
+            # Drop a superseded interim notice: if the task already finished,
+            # its earlier "still working" announcement is stale — skip it.
+            if kind == "slow" and task.is_terminal():
+                continue
+            text = format_announcement(kind, task, detail)
         if not text:
             continue
         # Hold the announcement until the user isn't mid-command.
@@ -203,6 +208,20 @@ def run_forever() -> None:
     threading.Thread(target=_announcer_worker, daemon=True).start()
     threading.Thread(target=_capture_watcher, daemon=True).start()
     threading.Thread(target=_snip_watcher, daemon=True).start()
+
+    # Fire due scheduled tasks while voice mode is up (safe alongside the
+    # standalone daemon — the store claims each job exactly once). A finished
+    # scheduled run is spoken, like a background-task announcement.
+    from ..schedules import runner as sched_runner
+
+    def _speak_schedule(job, result):
+        summary = (result or "").strip().replace("\n", " ")
+        if len(summary) > 240:
+            summary = summary[:240] + "…"
+        _announcements.put(("_text", None, f"Your scheduled task, {job['title']}, just ran. {summary}"))
+
+    sched_runner.set_notifier(_speak_schedule)
+    sched_runner.start_background()
 
     access_key = os.environ.get("PICOVOICE_ACCESS_KEY")
     detector = create_detector(access_key)
