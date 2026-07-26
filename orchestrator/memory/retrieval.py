@@ -171,6 +171,26 @@ def relevant_episodes(query: str, seed_entities: list[dict] | None = None, top_k
     return [ep for _s, ep in scored[:top_k]]
 
 
+def learned_workflows(min_support: int = 3, limit: int = 5) -> str:
+    """A compact hint listing tool-workflows you've repeated often enough to be
+    worth anticipating (e.g. after editing code you usually run the tests).
+    Empty string when nothing has crossed the support threshold yet — so it's
+    silent until there's a real, learned pattern, never speculative."""
+    import json
+
+    procs = store.top_procedures(min_support=min_support, limit=limit)
+    lines = []
+    for p in procs:
+        try:
+            steps = json.loads(p["steps"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(steps, list) or len(steps) < 2:
+            continue
+        lines.append(f"- {' → '.join(steps)} (seen {p['support_count']}×)")
+    return "\n".join(lines)
+
+
 def relevant_memories(query: str) -> str:
     """Formatted block for the system prompt: relevant entity summaries (a cheap
     'what is this thing'), the specific memories, and any relevant past episodes

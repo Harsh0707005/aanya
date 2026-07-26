@@ -134,6 +134,8 @@ CREATE TABLE IF NOT EXISTS memory_state (
     CONSTRAINT single_row CHECK (id = 1)
 );
 
+ALTER TABLE memory_state ADD COLUMN IF NOT EXISTS mined_through_action_id INTEGER NOT NULL DEFAULT 0;
+
 INSERT INTO memory_state (id, consolidated_through_id)
 VALUES (1, 0)
 ON CONFLICT (id) DO NOTHING;
@@ -680,6 +682,55 @@ def action_tool_counts(since_minutes: int | None = None) -> list[tuple[str, int]
             return [(r[0], r[1]) for r in cur.fetchall()]
     except Exception:
         return []
+    finally:
+        conn.close()
+
+
+def actions_since_mined() -> tuple[list[dict], int]:
+    """Actions logged since the last procedure-mining pass, oldest-first, with
+    the max id seen — so mining processes each action exactly once (no double-
+    counting a sequence's support). Returns ([], 0) if the DB is unavailable."""
+    conn = _connect()
+    if conn is None:
+        return [], 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT mined_through_action_id FROM memory_state WHERE id = 1")
+            row = cur.fetchone()
+            marker = row[0] if row else 0
+            cur.execute(
+                "SELECT id, exchange_id, tool_name, status FROM actions "
+                "WHERE id > %s ORDER BY id ASC",
+                (marker,),
+            )
+            rows = cur.fetchall()
+        if not rows:
+            return [], marker
+        records = [
+            {"id": r[0], "exchange_id": r[1], "tool_name": r[2], "status": r[3]}
+            for r in rows
+        ]
+        return records, rows[-1][0]
+    except Exception as exc:
+        print(f"[orchestrator] warning: actions_since_mined failed: {exc}", file=sys.stderr)
+        return [], 0
+    finally:
+        conn.close()
+
+
+def advance_mined_marker(through_id: int) -> None:
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_state SET mined_through_action_id = %s WHERE id = 1",
+                (through_id,),
+            )
+        conn.commit()
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to advance mined marker: {exc}", file=sys.stderr)
     finally:
         conn.close()
 

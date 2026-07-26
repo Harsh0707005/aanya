@@ -134,6 +134,13 @@ def run(
             "contents), always call the relevant tool's list/fetch action — do not "
             "treat a remembered inventory as current."
         )
+    workflows = retrieval.learned_workflows()
+    if workflows:
+        system += (
+            "\n\nTool-workflows you've repeated often before (use as a hint to "
+            "anticipate the natural next step, not a rule to follow blindly):\n"
+            + workflows
+        )
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
     action_records: list[dict] = []  # structured, one per tool call, for the actions table

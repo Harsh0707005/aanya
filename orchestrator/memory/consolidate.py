@@ -202,6 +202,43 @@ def _attach_entities(memory_id: int | None, fact: dict) -> set[int]:
     return entity_ids
 
 
+def mine_procedures() -> int:
+    """Learn recurring workflows from the structured action log: within each
+    exchange, the ordered run of SUCCESSFUL tool calls is a mini-workflow; its
+    consecutive 2- and 3-step sub-sequences get their support bumped in the
+    procedures table. Over time, a genuinely repeated pattern (e.g. edit-code
+    then run-tests) accrues support and rises to the top; one-offs stay at 1.
+
+    Marker-gated so each action is counted once ever. Returns how many
+    sub-sequences it recorded this pass. No LLM call — pure counting."""
+    records, max_id = store.actions_since_mined()
+    if not records:
+        return 0
+
+    # Group successful tool calls by exchange, preserving order.
+    by_exchange: dict[int, list[str]] = {}
+    for r in records:
+        if r["status"] != "ok" or r["exchange_id"] is None:
+            continue
+        by_exchange.setdefault(r["exchange_id"], []).append(r["tool_name"])
+
+    recorded = 0
+    for _eid, seq in by_exchange.items():
+        # Collapse immediate repeats — "cursor_agent, cursor_agent" is the same
+        # step, not a two-step workflow.
+        collapsed = [t for i, t in enumerate(seq) if i == 0 or t != seq[i - 1]]
+        if len(collapsed) < 2:
+            continue
+        for n in (2, 3):
+            for i in range(len(collapsed) - n + 1):
+                window = collapsed[i : i + n]
+                store.record_procedure(json.dumps(window))
+                recorded += 1
+
+    store.advance_mined_marker(max_id)
+    return recorded
+
+
 def main() -> None:
     exchanges, max_id = store.exchanges_since_marker()
     if not exchanges:
@@ -273,6 +310,9 @@ def main() -> None:
     # rolling per-entity summaries
     for eid, name in touched_entities.items():
         _refresh_entity_summary(provider, eid, name)
+
+    # procedural learning — mine recurring tool-workflows from the action log
+    mine_procedures()
 
     store.advance_consolidation_marker(max_id)
     print(
