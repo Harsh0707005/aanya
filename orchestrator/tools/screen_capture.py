@@ -2,8 +2,26 @@ from ..vision import capture_and_analyze
 from .base import Tool
 from .registry import register
 
+# Words that signal the user genuinely wants to hand-select a part of the
+# screen. If region='region' is requested but the question shows no such
+# intent, we fall back to a full capture — a safety net so a stray region
+# choice never pops the disruptive crosshair on a plain "what is this".
+_SELECT_INTENT = (
+    "select", "selection", "highlight", "draw a box", "draw box", "crop",
+    "this part", "this area", "this region", "this section", "just this",
+    "only this", "point at", "point to", "box around", "let me choose",
+    "let me pick", "i'll select", "i will select", "mark",
+)
+
 
 def _screen_capture(question: str = "", region: str = "full") -> str:
+    region = (region or "full").strip().lower()
+    if region != "full":
+        q = (question or "").lower()
+        if not any(kw in q for kw in _SELECT_INTENT):
+            # Model asked for a region without the user actually asking to
+            # select one — don't interrupt them with the crosshair.
+            region = "full"
     return capture_and_analyze(question=question, region=region)
 
 
@@ -16,9 +34,14 @@ register(
             "error on my screen', 'what's this app', 'read this to me', 'what does this say where my "
             "cursor is' — anything that needs eyes on the current screen. It captures the screen "
             "(and the frontmost app + page URL as context), sends it to a vision model with the "
-            "user's question, and returns the answer. Set region='full' (default) for the whole "
-            "screen, or region='region' to let the USER drag-select a specific part first (a native "
-            "macOS crosshair appears — use this when they want to point at one specific thing). "
+            "user's question, and returns the answer. "
+            "ALMOST ALWAYS use region='full' (the default): it captures the whole screen instantly "
+            "with no interruption to the user. ONLY use region='region' when the user EXPLICITLY asks "
+            "to select or point at a specific part of the screen (e.g. 'let me select an area', 'just "
+            "this part', 'I'll draw a box around it') — because region='region' interrupts them with a "
+            "native crosshair they have to drag, which is disruptive if they didn't ask for it. A "
+            "general question like 'what is this on my screen' or 'explain these two things' is NOT a "
+            "request to select a region — capture full and answer. When in doubt, use full. "
             "Requires macOS Screen Recording permission (the OS prompts once)."
         ),
         parameters={
@@ -31,7 +54,7 @@ register(
                 "region": {
                     "type": "string",
                     "enum": ["full", "region"],
-                    "description": "'full' captures the whole screen. 'region' brings up a native drag-to-select crosshair so the user picks a specific part first — use it when they want to point at one specific thing.",
+                    "description": "Defaults to 'full' (whole screen, instant, no interruption) — use this for essentially every request. Use 'region' ONLY when the user explicitly asked to select/point at a specific part; it pops a native drag-to-select crosshair that interrupts them, so never choose it on your own for a general 'what is this' question.",
                 },
             },
             "required": ["question"],
