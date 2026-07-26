@@ -83,6 +83,51 @@ CREATE TABLE IF NOT EXISTS relations (
     UNIQUE (from_entity_id, to_entity_id, kind)
 );
 
+-- Episodic memory: a session/work-arc summarized as a narrative unit — the
+-- "remember when we fixed that payment thing" layer, between raw turns and
+-- atomic facts. Embedded for semantic recall; linked to the entities it touched.
+CREATE TABLE IF NOT EXISTS episodes (
+    id SERIAL PRIMARY KEY,
+    title TEXT NOT NULL,
+    narrative TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT '',
+    embedding FLOAT4[],
+    started_at TIMESTAMPTZ,
+    ended_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS episode_entities (
+    episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+    entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    PRIMARY KEY (episode_id, entity_id)
+);
+
+-- Structured action history: one row per tool call (was only a semicolon
+-- string on exchanges). Makes "how many times did you touch X this week",
+-- "did that call succeed", "what did you do while I was out" real queries.
+CREATE TABLE IF NOT EXISTS actions (
+    id SERIAL PRIMARY KEY,
+    exchange_id INTEGER,
+    tool_name TEXT NOT NULL,
+    args_preview TEXT,
+    status TEXT NOT NULL DEFAULT 'ok',
+    duration_ms INTEGER,
+    source TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS actions_tool_idx ON actions (tool_name);
+CREATE INDEX IF NOT EXISTS actions_created_idx ON actions (created_at);
+
+-- Learned procedures: frequently-repeated successful tool sequences, mined
+-- from the action log (e.g. deploy -> check logs).
+CREATE TABLE IF NOT EXISTS procedures (
+    id SERIAL PRIMARY KEY,
+    steps TEXT NOT NULL,
+    support_count INTEGER NOT NULL DEFAULT 1,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (steps)
+);
+
 CREATE TABLE IF NOT EXISTS memory_state (
     id INTEGER PRIMARY KEY DEFAULT 1,
     consolidated_through_id INTEGER NOT NULL DEFAULT 0,
@@ -548,6 +593,214 @@ def advance_consolidation_marker(through_id: int) -> None:
         conn.close()
 
 
+# ---------------- structured actions ----------------
+
+def log_actions(exchange_id: int | None, records: list[dict], source: str | None) -> None:
+    """Bulk-insert one row per tool call for the just-logged exchange. Each
+    record: {tool_name, args_preview, status, duration_ms}. Best-effort."""
+    if not records:
+        return
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO actions (exchange_id, tool_name, args_preview, status, duration_ms, source) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                [
+                    (exchange_id, r.get("tool_name"), r.get("args_preview"),
+                     r.get("status", "ok"), r.get("duration_ms"), source)
+                    for r in records
+                ],
+            )
+        conn.commit()
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to log actions: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def query_actions(
+    tool_name: str | None = None,
+    since_minutes: int | None = None,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    """Query the structured action log with optional filters."""
+    conn = _connect()
+    if conn is None:
+        return []
+    clauses, params = [], []
+    if tool_name:
+        clauses.append("tool_name = %s")
+        params.append(tool_name)
+    if status:
+        clauses.append("status = %s")
+        params.append(status)
+    if since_minutes:
+        clauses.append("created_at >= now() - (%s || ' minutes')::interval")
+        params.append(since_minutes)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT tool_name, args_preview, status, duration_ms, source, created_at "
+                f"FROM actions{where} ORDER BY created_at DESC LIMIT %s",
+                (*params, limit),
+            )
+            rows = cur.fetchall()
+        return [
+            {"tool_name": r[0], "args_preview": r[1], "status": r[2],
+             "duration_ms": r[3], "source": r[4], "created_at": r[5]}
+            for r in rows
+        ]
+    except Exception as exc:
+        print(f"[orchestrator] warning: query_actions failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def action_tool_counts(since_minutes: int | None = None) -> list[tuple[str, int]]:
+    """(tool_name, count) grouped, most-used first — for 'what have you been doing'."""
+    conn = _connect()
+    if conn is None:
+        return []
+    where, params = "", []
+    if since_minutes:
+        where = " WHERE created_at >= now() - (%s || ' minutes')::interval"
+        params.append(since_minutes)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT tool_name, count(*) FROM actions{where} GROUP BY tool_name ORDER BY 2 DESC",
+                tuple(params),
+            )
+            return [(r[0], r[1]) for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+# ---------------- episodes ----------------
+
+def insert_episode(title, narrative, outcome, embedding, entity_ids, started_at, ended_at) -> int | None:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO episodes (title, narrative, outcome, embedding, started_at, ended_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (title, narrative, outcome, embedding, started_at, ended_at),
+            )
+            eid = cur.fetchone()[0]
+            for ent in entity_ids or []:
+                cur.execute(
+                    "INSERT INTO episode_entities (episode_id, entity_id) VALUES (%s, %s) "
+                    "ON CONFLICT DO NOTHING",
+                    (eid, ent),
+                )
+        conn.commit()
+        return eid
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to save episode: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def all_episodes() -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, narrative, outcome, embedding, created_at FROM episodes"
+            )
+            rows = cur.fetchall()
+        return [
+            {"id": r[0], "title": r[1], "narrative": r[2], "outcome": r[3],
+             "embedding": r[4], "created_at": r[5]}
+            for r in rows
+        ]
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to read episodes: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def episodes_for_entities(entity_ids: list[int]) -> list[dict]:
+    if not entity_ids:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT e.id, e.title, e.narrative, e.outcome, e.embedding, e.created_at "
+                "FROM episodes e JOIN episode_entities ee ON ee.episode_id = e.id "
+                "WHERE ee.entity_id = ANY(%s)",
+                (list(entity_ids),),
+            )
+            rows = cur.fetchall()
+        return [
+            {"id": r[0], "title": r[1], "narrative": r[2], "outcome": r[3],
+             "embedding": r[4], "created_at": r[5]}
+            for r in rows
+        ]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+# ---------------- procedures ----------------
+
+def record_procedure(steps_json: str) -> None:
+    """Upsert a mined tool-sequence, bumping its support count."""
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO procedures (steps, support_count, last_seen_at) VALUES (%s, 1, now()) "
+                "ON CONFLICT (steps) DO UPDATE SET support_count = procedures.support_count + 1, "
+                "last_seen_at = now()",
+                (steps_json,),
+            )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def top_procedures(min_support: int = 3, limit: int = 20) -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT steps, support_count FROM procedures WHERE support_count >= %s "
+                "ORDER BY support_count DESC LIMIT %s",
+                (min_support, limit),
+            )
+            return [{"steps": r[0], "support_count": r[1]} for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
 def counts() -> tuple[int, int] | None:
     """(exchange_count, memory_count), or None if the DB is unavailable —
     used to show what a clear_all() call would delete before doing it."""
@@ -584,8 +837,11 @@ def clear_all() -> tuple[int, int] | None:
             memory_count = cur.fetchone()[0]
             cur.execute("DELETE FROM exchanges")
             cur.execute("DELETE FROM memories")
-            # entities cascade to aliases / memory_entities / relations
+            # entities cascade to aliases / memory_entities / relations / episode_entities
             cur.execute("DELETE FROM entities")
+            cur.execute("DELETE FROM episodes")
+            cur.execute("DELETE FROM actions")
+            cur.execute("DELETE FROM procedures")
             cur.execute("UPDATE memory_state SET consolidated_through_id = 0 WHERE id = 1")
         conn.commit()
         return exchange_count, memory_count

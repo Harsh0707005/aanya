@@ -33,20 +33,25 @@ def log_exchange(
     response: str,
     actions: str | None = None,
     source: str | None = None,
-) -> None:
-    """Best-effort logging: a missing/unreachable DB must never break the CLI."""
+) -> int | None:
+    """Best-effort logging: a missing/unreachable DB must never break the CLI.
+    Returns the new exchange id (so structured actions can be linked to it), or
+    None if not written."""
     dsn = os.environ.get("DATABASE_URL")
     if not dsn or psycopg is None:
-        return
+        return None
     try:
         with psycopg.connect(dsn) as conn:
             with conn.cursor() as cur:
                 cur.execute(_SCHEMA)
                 cur.execute(
                     "INSERT INTO exchanges (provider, model, query, response, actions, source) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)",
+                    "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
                     (provider, model, query, response, actions or None, source or None),
                 )
+                new_id = cur.fetchone()[0]
             conn.commit()
+            return new_id
     except Exception as exc:
         print(f"[orchestrator] warning: failed to log exchange: {exc}", file=sys.stderr)
+        return None

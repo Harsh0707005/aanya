@@ -1,5 +1,6 @@
 import sys
 import threading
+import time
 from typing import Callable
 
 from .config import load_provider
@@ -135,6 +136,7 @@ def run(
         )
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
+    action_records: list[dict] = []  # structured, one per tool call, for the actions table
 
     for _ in range(MAX_TOOL_TURNS):
         # Cooperative cancellation (workers only): a task the user cancelled
@@ -157,7 +159,7 @@ def run(
             return "(cancelled)"
 
         if not response.tool_calls:
-            log_exchange(
+            exchange_id = log_exchange(
                 provider=provider_name,
                 model=response.model,
                 query=query,
@@ -165,6 +167,11 @@ def run(
                 actions="; ".join(actions_taken) or None,
                 source=source,
             )
+            # Structured, queryable action history (one row per tool call).
+            if action_records:
+                from .memory import store as _mem_store
+
+                _mem_store.log_actions(exchange_id, action_records, source)
             if should_consolidate():
                 trigger_background_consolidation()
             return response.content
@@ -177,12 +184,25 @@ def run(
             _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
             if on_tool_start:
                 on_tool_start(call.name)
+            _t0 = time.monotonic()
             result = execute(call.name, call.arguments)
+            _duration_ms = int((time.monotonic() - _t0) * 1000)
             # get_tool_schema is bookkeeping, not a real action — don't record it.
             if call.name == "get_tool_schema":
                 unlocked_tools.update(call.arguments.get("tool_names") or [])
             else:
                 actions_taken.append(f"{call.name}({_preview(call.arguments)})")
+                _status_word = (
+                    "error" if result.startswith("error:")
+                    else "refused" if result.startswith("refused:")
+                    else "ok"
+                )
+                action_records.append({
+                    "tool_name": call.name,
+                    "args_preview": _preview(call.arguments),
+                    "status": _status_word,
+                    "duration_ms": _duration_ms,
+                })
             # A tool call can fail (unknown tool, bad args, a raised exception —
             # execute() turns all of these into a string starting "error:" or
             # "refused:") without raising, so "tool X done" was printed even on
