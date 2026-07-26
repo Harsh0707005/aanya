@@ -8,10 +8,14 @@ alongside them — the store's SKIP LOCKED claim guarantees a job fires once.
 from dotenv import load_dotenv
 
 from .schedules import runner
+from .tasks import runner as task_runner
 
 
 def main() -> None:
     load_dotenv()
+    # Scheduled jobs run as background workers; in this standalone daemon (no
+    # voice/chat UI listening) surface their results as macOS notifications.
+    task_runner.set_event_sink(runner.notification_sink)
     runner.run_forever()
 
 

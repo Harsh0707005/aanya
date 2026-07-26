@@ -210,17 +210,12 @@ def run_forever() -> None:
     threading.Thread(target=_snip_watcher, daemon=True).start()
 
     # Fire due scheduled tasks while voice mode is up (safe alongside the
-    # standalone daemon — the store claims each job exactly once). A finished
-    # scheduled run is spoken, like a background-task announcement.
+    # standalone daemon — the store claims each job exactly once). Scheduled
+    # jobs run as background workers and surface through the SAME task event
+    # sink as any background task (spoken via _enqueue_announcement above), so
+    # no separate notifier is needed.
     from ..schedules import runner as sched_runner
 
-    def _speak_schedule(job, result):
-        summary = (result or "").strip().replace("\n", " ")
-        if len(summary) > 240:
-            summary = summary[:240] + "…"
-        _announcements.put(("_text", None, f"Your scheduled task, {job['title']}, just ran. {summary}"))
-
-    sched_runner.set_notifier(_speak_schedule)
     sched_runner.start_background()
 
     access_key = os.environ.get("PICOVOICE_ACCESS_KEY")

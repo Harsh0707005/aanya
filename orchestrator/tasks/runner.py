@@ -65,15 +65,17 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
         print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
 
 
-def dispatch(title: str, request: str, voice: bool = True) -> Task:
-    """Create a task and start it in the background. Returns immediately."""
+def dispatch(title: str, request: str, voice: bool = True, source_kind: str = "task") -> Task:
+    """Create a task and start it in the background. Returns immediately.
+    source_kind tags the run's `source` (default 'task'; the scheduler passes
+    'schedule' so scheduled runs are attributed as scheduled, not conversation)."""
     task = _registry.create(title=title, request=request)
-    thread = threading.Thread(target=_run_task, args=(task, voice), daemon=True)
+    thread = threading.Thread(target=_run_task, args=(task, voice, source_kind), daemon=True)
     thread.start()
     return task
 
 
-def _run_task(task: Task, voice: bool) -> None:
+def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
     import time
 
     # Blocks here (task stays QUEUED) until a slot frees.
@@ -111,11 +113,12 @@ def _run_task(task: Task, voice: bool) -> None:
                 failure_announced = True
                 _emit("tool_failed", task, tool_name)
 
+        run_source = f"{source_kind}:{task.id}:{task.title}"
         try:
             result = core_run(
                 task.request,
                 voice=voice,
-                source=f"task:{task.id}:{task.title}",
+                source=run_source,
                 cancel_event=task.cancel_event,
                 exclude_tools=MANAGER_ONLY_TOOLS,
                 on_tool_start=used_tools.add,
@@ -153,9 +156,7 @@ def _run_task(task: Task, voice: bool) -> None:
                     _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
                     _emit("cancelled", task)
                     return
-                result = adjudicate(
-                    task.request, result, note, source=f"task:{task.id}:{task.title}"
-                )
+                result = adjudicate(task.request, result, note, source=run_source)
                 rechecked = True
             _registry.update(
                 task.id,

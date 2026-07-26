@@ -11,67 +11,47 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable
 
 from . import store
 
 _POLL_SECONDS = 20
-# Scheduled runs get the full toolset EXCEPT manager/task tools — a scheduled
-# job runs the work itself, it doesn't dispatch background tasks or nest.
-_EXCLUDE = {"start_task", "list_tasks", "task_status", "cancel_task"}
-
-# notifier(job: dict, result: str) — how a finished scheduled run is surfaced.
-Notifier = Callable[[dict, str], None]
 
 
-def _mac_notify(title: str, message: str) -> None:
-    msg = (message or "").strip().replace("\n", " ")[:200] or "(done)"
+def _run_job(job: dict) -> None:
+    """Fire a due schedule as a BACKGROUND WORKER (via the task runner) rather
+    than running it inline — so a long scheduled job never blocks the poll loop
+    or anything else, multiple due jobs run concurrently (capped by the worker
+    pool), and it gets the worker infrastructure (cancellation, review, and
+    result surfacing through whatever's listening). Tagged source_kind='schedule'
+    so it's attributed as a scheduled run, and returns immediately."""
+    from ..tasks import runner as task_runner
+
+    print(f"[schedule] dispatching '{job['title']}' (#{job['id']}) as a background worker",
+          file=sys.stderr, flush=True)
+    task_runner.dispatch(title=job["title"], request=job["request"], source_kind="schedule")
+
+
+def notification_sink(kind: str, task, detail: str = "") -> None:
+    """A task-runner event sink for the standalone daemon: post a macOS
+    notification when a scheduled worker finishes/fails (the interactive
+    processes set their own sinks — speak / print — so this is daemon-only)."""
+    if kind not in ("done", "failed"):
+        return
+    body = (task.result if kind == "done" else task.error) or ""
+    body = body.strip().replace("\n", " ")[:200] or "(done)"
     try:
         subprocess.run(
             ["osascript", "-e",
-             f"display notification {json.dumps(msg)} with title {json.dumps(title)}"],
+             f"display notification {json.dumps(body)} with title {json.dumps('aanya · ' + task.title)}"],
             capture_output=True, timeout=6,
         )
     except Exception:
         pass
-
-
-def _default_notifier(job: dict, result: str) -> None:
-    _mac_notify(f"aanya · {job['title']}", result)
-    print(f"[schedule] ran '{job['title']}' (#{job['id']}): "
-          f"{(result or '').strip()[:200]}", file=sys.stderr, flush=True)
-
-
-_notifier: Notifier = _default_notifier
-
-
-def set_notifier(notifier: Notifier) -> None:
-    """Install how finished scheduled runs are surfaced (e.g. the voice loop
-    speaks them). Defaults to a macOS notification + stderr line."""
-    global _notifier
-    _notifier = notifier
-
-
-def _run_job(job: dict) -> None:
-    from ..core import run as core_run
-
-    print(f"[schedule] firing '{job['title']}' (#{job['id']})", file=sys.stderr, flush=True)
-    try:
-        result = core_run(
-            job["request"],
-            source=f"schedule:{job['id']}:{job['title']}",
-            exclude_tools=_EXCLUDE,
-        )
-    except Exception as exc:  # a job failing must never take down the loop
-        result = f"error: the scheduled task failed: {exc}"
-    try:
-        _notifier(job, result)
-    except Exception as exc:
-        print(f"[schedule] notifier error: {exc}", file=sys.stderr, flush=True)
+    print(f"[schedule] '{task.title}' {kind}: {body}", file=sys.stderr, flush=True)
 
 
 def tick() -> int:
-    """Run every job that's currently due. Returns how many fired."""
+    """Dispatch every job that's currently due (non-blocking). Returns how many."""
     fired = 0
     while True:
         job = store.claim_due()
