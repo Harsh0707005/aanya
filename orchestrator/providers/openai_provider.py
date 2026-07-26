@@ -40,6 +40,16 @@ def _to_openai_messages(messages: list[Message]) -> list[dict]:
                     ],
                 }
             )
+        elif m.role == "user" and m.images:
+            # Vision: text part plus image_url data-URI part(s).
+            content = []
+            if m.content:
+                content.append({"type": "text", "text": m.content})
+            for img in m.images:
+                content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}}
+                )
+            out.append({"role": "user", "content": content})
         else:
             out.append({"role": m.role, "content": m.content})
     return out

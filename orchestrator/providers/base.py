@@ -15,6 +15,10 @@ class Message:
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)  # set on assistant messages that invoked tools
     tool_call_id: str | None = None  # set on "tool" messages, references the ToolCall.id being answered
+    # Base64-encoded PNG images attached to a "user" message (e.g. a screenshot).
+    # Each provider adapter translates these into its own vision-content format.
+    # Requires the configured model to support image input.
+    images: list[str] = field(default_factory=list)
 
 
 @dataclass

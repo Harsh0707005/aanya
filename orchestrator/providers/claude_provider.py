@@ -31,6 +31,18 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict]:
             for tc in m.tool_calls:
                 blocks.append({"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.arguments})
             out.append({"role": "assistant", "content": blocks})
+        elif m.role == "user" and m.images:
+            # Vision: image block(s) followed by the text question.
+            blocks = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": img},
+                }
+                for img in m.images
+            ]
+            if m.content:
+                blocks.append({"type": "text", "text": m.content})
+            out.append({"role": "user", "content": blocks})
         else:
             out.append({"role": m.role, "content": m.content})
     return out

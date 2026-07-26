@@ -126,6 +126,59 @@ def _announcer_worker() -> None:
             _status(f"announcement error: {exc}")
 
 
+# ---- screen-snip trigger (Part 1) --------------------------------------
+# A macOS Shortcut (or any global hotkey) that does `touch ~/.aanya/snip` (full
+# screen) or `touch ~/.aanya/snip_region` (drag-select a part) primes a
+# screenshot; the NEXT thing you say is answered about that screenshot. This
+# file-watch approach means aanya doesn't need a fragile global keyboard hook —
+# the OS owns the hotkey, aanya just watches for the trigger.
+from pathlib import Path  # noqa: E402
+
+_SNIP_DIR = Path.home() / ".aanya"
+_SNIP_TRIGGERS = {"snip": "full", "snip_region": "region"}
+_pending_snip: dict = {}
+_pending_lock = threading.Lock()
+
+
+def _take_pending_snip() -> dict | None:
+    """Pop the primed screenshot, if any, so the next command answers about it."""
+    with _pending_lock:
+        if not _pending_snip:
+            return None
+        snip = dict(_pending_snip)
+        _pending_snip.clear()
+        return snip
+
+
+def _snip_watcher() -> None:
+    from ..vision import capture_screen, on_screen_context
+
+    try:
+        _SNIP_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    while True:
+        for fname, region in _SNIP_TRIGGERS.items():
+            trigger = _SNIP_DIR / fname
+            if not trigger.exists():
+                continue
+            try:
+                trigger.unlink()
+            except OSError:
+                pass
+            _status(f"snip trigger: capturing {region} screen...")
+            image_b64, err = capture_screen(region)
+            if err:
+                _status(f"snip: {err}")
+                _speak_and_settle("I couldn't grab your screen — check screen recording permission.")
+                continue
+            with _pending_lock:
+                _pending_snip.clear()
+                _pending_snip.update({"image": image_b64, "context": on_screen_context()})
+            _speak_and_settle("Got your screenshot. What would you like to know about it?")
+        time.sleep(0.2)
+
+
 def _capture_watcher() -> None:
     """Watches audio.capture_active and prints a distinct indicator on each
     transition: the moment the wake word fires and recording actually starts
@@ -149,6 +202,7 @@ def run_forever() -> None:
     runner.set_event_sink(_enqueue_announcement)
     threading.Thread(target=_announcer_worker, daemon=True).start()
     threading.Thread(target=_capture_watcher, daemon=True).start()
+    threading.Thread(target=_snip_watcher, daemon=True).start()
 
     access_key = os.environ.get("PICOVOICE_ACCESS_KEY")
     detector = create_detector(access_key)
@@ -167,6 +221,21 @@ def run_forever() -> None:
                     continue
 
                 _status(f"heard: {command}")
+
+                # If a screenshot was just primed via a snip hotkey, answer this
+                # command about that screenshot (a direct vision Q&A) instead of
+                # the normal manager flow — this is the "snip, then ask about it"
+                # path. Consumed once, then back to normal.
+                snip = _take_pending_snip()
+                if snip is not None:
+                    from ..vision import analyze
+
+                    _status("answering about your screenshot...")
+                    answer = analyze(snip["image"], command, snip["context"])
+                    _status(f"answer: {answer}")
+                    _speak_and_settle(answer)
+                    continue
+
                 if esc.enabled:
                     _status("(press ESC now to discard this instead of responding)")
 
