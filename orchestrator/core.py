@@ -145,6 +145,31 @@ def run(
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
     action_records: list[dict] = []  # structured, one per tool call, for the actions table
 
+    # Per-task working scratchpad: give this run its own key so the task_note
+    # tool appends to the right pad, and wipe it when the run ends (ephemeral).
+    import uuid
+    from .memory import scratchpad
+    scratch_key = source or f"run:{uuid.uuid4().hex}"
+    scratchpad.set_current(scratch_key)
+
+    try:
+        return _run_loop(
+            provider, provider_name, messages, system, query, source,
+            voice, on_tool_start, on_tool_result, cancel_event, excluded,
+            unlocked_tools, actions_taken, action_records, scratch_key,
+        )
+    finally:
+        scratchpad.clear(scratch_key)
+        scratchpad.set_current(None)
+
+
+def _run_loop(
+    provider, provider_name, messages, system, query, source,
+    voice, on_tool_start, on_tool_result, cancel_event, excluded,
+    unlocked_tools, actions_taken, action_records, scratch_key,
+) -> str:
+    from .memory import scratchpad
+
     for _ in range(MAX_TOOL_TURNS):
         # Cooperative cancellation (workers only): a task the user cancelled
         # stops at the next step boundary rather than mid-tool.
@@ -153,8 +178,20 @@ def run(
 
         # Re-read each turn: a tool built by create_tool mid-run must appear here.
         tools = _build_tool_list(unlocked_tools, excluded)
+        # Re-surface the working scratchpad at the top of every turn so the
+        # agent's own notes (failed approaches, findings) never scroll out of
+        # view as tool output accumulates.
+        turn_system = system
+        pad = scratchpad.render(scratch_key)
+        if pad:
+            turn_system = (
+                system
+                + "\n\nYour working notes for THIS task so far (things you chose to "
+                "remember while working — don't re-tread failed approaches):\n"
+                + pad
+            )
         _status(f"thinking ({provider_name})...")
-        response = provider.complete(messages, tools=tools, system=system)
+        response = provider.complete(messages, tools=tools, system=turn_system)
 
         # Re-check the instant the response arrives, BEFORE doing anything with
         # it — this is the key discard point. The provider call above can't be
