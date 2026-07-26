@@ -1,42 +1,169 @@
+"""Hybrid, entity-aware memory retrieval.
+
+Replaces pure cosine-only recall with a fusion of complementary signals, so a
+vague query ("how's the food thing going") or one with an exact token
+("zqfwplonk_config") both surface the right memories — something neither
+semantic nor keyword search does well alone:
+
+  1. Entity resolution — if the query names/aliases an entity, pull EVERYTHING
+     attached to it plus everything one hop away in the graph (the "connect the
+     dots" path), regardless of raw similarity to the vague phrasing.
+  2. Semantic — cosine similarity of the query embedding vs. every current
+     memory (in Python, numpy — same as before).
+  3. Keyword — Postgres full-text over memory content (catches exact tokens).
+  4. Recency & confidence — newer, higher-confidence, and previously-useful
+     memories get a boost.
+
+Scores from each signal are min-max normalized and combined with weights, then
+the top-K are returned. Everything degrades gracefully: no embeddings key, no
+DB, or no entities each just drops that signal.
+"""
+
 import numpy as np
 
 from . import store
 from .embeddings import embed
 
-_TOP_K = 5
-_MIN_SIMILARITY = 0.3
+_TOP_K = 6
+_MIN_SCORE = 0.18  # combined-score floor to include a memory at all
+
+# Signal weights (do not need to sum to 1 — they're relative).
+_W_SEMANTIC = 1.0
+_W_KEYWORD = 0.7
+_W_ENTITY = 1.1   # a graph hit is a strong signal of relevance
+_W_RECENCY = 0.25
+_W_CONFIDENCE = 0.35
+
+
+def _cosine_scores(query_embedding, memories: dict) -> dict:
+    """memory_id -> cosine similarity in [0,1]-ish, for memories that have a
+    usable embedding."""
+    q = np.asarray(query_embedding, dtype=np.float32)
+    qn = np.linalg.norm(q)
+    if qn == 0:
+        return {}
+    out = {}
+    for m in memories.values():
+        emb = m.get("embedding")
+        if not emb:
+            continue
+        v = np.asarray(emb, dtype=np.float32)
+        vn = np.linalg.norm(v)
+        if vn == 0:
+            continue
+        out[m["id"]] = float(np.dot(q, v) / (qn * vn))
+    return out
+
+
+def _normalize(scores: dict) -> dict:
+    if not scores:
+        return {}
+    vals = list(scores.values())
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-9:
+        return {k: 1.0 for k in scores}
+    return {k: (v - lo) / (hi - lo) for k, v in scores.items()}
+
+
+def _recency_scores(memories: dict) -> dict:
+    """More-recent memories score higher; unknown timestamps score neutral."""
+    out = {}
+    times = []
+    for m in memories.values():
+        ts = m.get("created_at")
+        if ts is not None:
+            times.append(ts.timestamp())
+    if not times:
+        return {}
+    lo, hi = min(times), max(times)
+    span = hi - lo
+    for m in memories.values():
+        ts = m.get("created_at")
+        if ts is None:
+            out[m["id"]] = 0.5
+        elif span < 1e-9:
+            out[m["id"]] = 1.0
+        else:
+            out[m["id"]] = (ts.timestamp() - lo) / span
+    return out
+
+
+def retrieve(query: str, top_k: int = _TOP_K) -> list[dict]:
+    """Return the most relevant current memories for `query` as dicts (with a
+    'score'), fusing all signals. Empty if the store is unavailable/empty."""
+    all_mem = store.all_memories()
+    if not all_mem:
+        return []
+    by_id = {m["id"]: m for m in all_mem}
+
+    # --- signal 1: entity graph ---
+    entity_hits: set[int] = set()
+    seed_entities = store.resolve_entities(query)
+    matched_entity_ids = [e["id"] for e in seed_entities]
+    if matched_entity_ids:
+        _all_ids, graph_mems = store.entity_neighborhood(matched_entity_ids)
+        for m in graph_mems:
+            by_id.setdefault(m["id"], m)  # ensure it's scorable even if edge-case-filtered
+            entity_hits.add(m["id"])
+
+    # --- signal 2: semantic ---
+    q_emb = embed(query)
+    semantic = _normalize(_cosine_scores(q_emb, by_id)) if q_emb is not None else {}
+
+    # --- signal 3: keyword ---
+    kw_rows = store.keyword_search(query)
+    for m in kw_rows:
+        by_id.setdefault(m["id"], m)
+    keyword = _normalize({m["id"]: m.get("text_rank", 0.0) for m in kw_rows})
+
+    # --- signals 4/5: recency & confidence ---
+    recency = _recency_scores(by_id)
+    confidence = {m["id"]: float(m.get("confidence") or 0.7) for m in by_id.values()}
+
+    # --- fuse ---
+    scored: dict[int, float] = {}
+    for mid, m in by_id.items():
+        s = (
+            _W_SEMANTIC * semantic.get(mid, 0.0)
+            + _W_KEYWORD * keyword.get(mid, 0.0)
+            + _W_ENTITY * (1.0 if mid in entity_hits else 0.0)
+            + _W_RECENCY * recency.get(mid, 0.0)
+            + _W_CONFIDENCE * confidence.get(mid, 0.0)
+        )
+        scored[mid] = s
+
+    ranked = sorted(scored.items(), key=lambda kv: kv[1], reverse=True)
+    # Entity-graph hits are always worth including even below the generic floor;
+    # otherwise apply the floor so unrelated queries surface nothing.
+    picked = [
+        (mid, sc) for mid, sc in ranked
+        if sc >= _MIN_SCORE or mid in entity_hits
+    ][:top_k]
+
+    store.touch_memories([mid for mid, _ in picked])
+    return [{**by_id[mid], "score": sc} for mid, sc in picked]
 
 
 def relevant_memories(query: str) -> str:
-    """Formatted block of the most relevant stored memories for `query`, or
-    an empty string if there are none yet / embeddings are unavailable —
-    always safe to append to a prompt with no special-casing by the caller."""
-    memories = store.all_memories()
-    if not memories:
+    """Formatted block for the system prompt: relevant entity summaries (a cheap
+    'what is this thing') followed by the specific memories. Empty string when
+    there's nothing — always safe to append with no special-casing."""
+    hits = retrieve(query)
+    if not hits:
         return ""
 
-    query_embedding = embed(query)
-    if query_embedding is None:
-        return ""
+    lines: list[str] = []
 
-    q = np.array(query_embedding, dtype=np.float32)
-    q_norm = np.linalg.norm(q)
-    if q_norm == 0:
-        return ""
+    # Lead with entity summaries for any entities these memories touch — the
+    # rolling "what is X" paragraph, so the model gets the gestalt cheaply.
+    seed = store.resolve_entities(query)
+    summaries = store.entity_summaries([e["id"] for e in seed]) if seed else []
+    for e in summaries:
+        lines.append(f"- [{e['type']}] {e['name']}: {e['summary']}")
 
-    scored = []
-    for mem in memories:
-        v = np.array(mem["embedding"], dtype=np.float32)
-        v_norm = np.linalg.norm(v)
-        if v_norm == 0:
-            continue
-        similarity = float(np.dot(q, v) / (q_norm * v_norm))
-        if similarity >= _MIN_SIMILARITY:
-            scored.append((similarity, mem))
+    for m in hits:
+        conf = m.get("confidence") or 0.7
+        tag = m["type"] if conf >= 0.85 else f"{m['type']}, unconfirmed"
+        lines.append(f"- ({tag}) {m['content']}")
 
-    if not scored:
-        return ""
-
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    lines = [f"- ({mem['type']}) {mem['content']}" for _sim, mem in scored[:_TOP_K]]
     return "\n".join(lines)
