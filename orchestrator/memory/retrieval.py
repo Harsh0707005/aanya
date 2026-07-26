@@ -144,19 +144,47 @@ def retrieve(query: str, top_k: int = _TOP_K) -> list[dict]:
     return [{**by_id[mid], "score": sc} for mid, sc in picked]
 
 
+def relevant_episodes(query: str, seed_entities: list[dict] | None = None, top_k: int = 2) -> list[dict]:
+    """The most relevant past episodes (stories) for `query`: semantic match on
+    the episode embedding, boosted for episodes touching a resolved entity."""
+    episodes = store.all_episodes()
+    if not episodes:
+        return []
+    seed_ids = {e["id"] for e in (seed_entities or [])}
+    entity_eps = {e["id"] for e in store.episodes_for_entities(list(seed_ids))} if seed_ids else set()
+
+    q_emb = embed(query)
+    scored = []
+    q = np.asarray(q_emb, dtype=np.float32) if q_emb is not None else None
+    qn = np.linalg.norm(q) if q is not None else 0.0
+    for ep in episodes:
+        sem = 0.0
+        if qn > 0 and ep.get("embedding"):
+            v = np.asarray(ep["embedding"], dtype=np.float32)
+            vn = np.linalg.norm(v)
+            if vn > 0:
+                sem = float(np.dot(q, v) / (qn * vn))
+        score = sem + (0.5 if ep["id"] in entity_eps else 0.0)
+        if score >= 0.35 or ep["id"] in entity_eps:
+            scored.append((score, ep))
+    scored.sort(key=lambda p: p[0], reverse=True)
+    return [ep for _s, ep in scored[:top_k]]
+
+
 def relevant_memories(query: str) -> str:
     """Formatted block for the system prompt: relevant entity summaries (a cheap
-    'what is this thing') followed by the specific memories. Empty string when
-    there's nothing — always safe to append with no special-casing."""
+    'what is this thing'), the specific memories, and any relevant past episodes
+    (stories). Empty string when there's nothing — always safe to append."""
+    seed = store.resolve_entities(query)
     hits = retrieve(query)
-    if not hits:
+    episodes = relevant_episodes(query, seed_entities=seed)
+    if not hits and not episodes:
         return ""
 
     lines: list[str] = []
 
-    # Lead with entity summaries for any entities these memories touch — the
-    # rolling "what is X" paragraph, so the model gets the gestalt cheaply.
-    seed = store.resolve_entities(query)
+    # Lead with entity summaries for entities the query touches — the rolling
+    # "what is X" paragraph, so the model gets the gestalt cheaply.
     summaries = store.entity_summaries([e["id"] for e in seed]) if seed else []
     for e in summaries:
         lines.append(f"- [{e['type']}] {e['name']}: {e['summary']}")
@@ -165,5 +193,12 @@ def relevant_memories(query: str) -> str:
         conf = m.get("confidence") or 0.7
         tag = m["type"] if conf >= 0.85 else f"{m['type']}, unconfirmed"
         lines.append(f"- ({tag}) {m['content']}")
+
+    if episodes:
+        lines.append("")
+        lines.append("Relevant past episodes (things we did together):")
+        for ep in episodes:
+            outcome = f" Outcome: {ep['outcome']}" if ep.get("outcome") else ""
+            lines.append(f"- {ep['title']}: {ep['narrative']}{outcome}")
 
     return "\n".join(lines)

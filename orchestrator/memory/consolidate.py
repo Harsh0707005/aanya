@@ -48,6 +48,8 @@ Types:
 
 "relations": array of edges between entities you're confident about. Each: {"from": "Entity A", "to": "Entity B", "kind": "short verb phrase, e.g. uses / part_of / works_on / integrates_with"}. Omit (empty array) if none are clear.
 
+"episodes": array of coherent work-arcs / stories worth remembering AS a narrative — a debugging session, building a feature, making a decision, solving a problem together. Each: {"title": "self-explanatory short title", "narrative": "2-4 sentences telling what happened, with a beginning and an end", "outcome": "how it ended / what was achieved or decided", "entities": ["Entity", ...]}. This is the "remember when we fixed that payment thing" layer. ONLY include an episode when the exchanges genuinely form a memorable arc — for casual or trivial Q&A, return an empty array. Most small batches have no episode.
+
 Do NOT extract:
 - One-off factual answers ("user asked what 5*5 is") — not durable, not about the user.
 - Anything easily re-derived by running a tool again.
@@ -249,6 +251,25 @@ def main() -> None:
         if ea and eb:
             store.add_relation(ea, eb, str(rel.get("kind") or "related_to").strip())
 
+    # episodes — narrative arcs worth remembering as stories
+    episodes_saved = 0
+    for ep in parsed.get("episodes", []):
+        if not isinstance(ep, dict):
+            continue
+        title = (ep.get("title") or "").strip()
+        narrative = (ep.get("narrative") or "").strip()
+        if not title or not narrative:
+            continue
+        outcome = (ep.get("outcome") or "").strip()
+        ent_ids = []
+        for name in ep.get("entities") or []:
+            eid = store.get_or_create_entity(str(name).strip())
+            if eid is not None:
+                ent_ids.append(eid)
+        emb = embed(f"{title}. {narrative} {outcome}")
+        if store.insert_episode(title, narrative, outcome, emb, ent_ids, None, None) is not None:
+            episodes_saved += 1
+
     # rolling per-entity summaries
     for eid, name in touched_entities.items():
         _refresh_entity_summary(provider, eid, name)
@@ -257,7 +278,7 @@ def main() -> None:
     print(
         f"[memory] consolidated {len(exchanges)} exchange(s): {saved} memor"
         f"{'y' if saved == 1 else 'ies'}, {len(touched_entities)} entit"
-        f"{'y' if len(touched_entities) == 1 else 'ies'} touched",
+        f"{'y' if len(touched_entities) == 1 else 'ies'} touched, {episodes_saved} episode(s)",
         file=sys.stderr,
     )
 
