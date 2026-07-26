@@ -267,6 +267,7 @@ def run_forever() -> None:
                 # actually meant for aanya).
                 cancel_event = threading.Event()
                 outcome: dict = {}
+                command_started_at = time.time()
 
                 def _process() -> None:
                     try:
@@ -293,6 +294,14 @@ def run_forever() -> None:
                     time.sleep(0.03)
 
                 if discarded:
+                    # Also stop any BACKGROUND TASK this command already dispatched
+                    # before ESC — otherwise a discarded "check my email" would
+                    # have kicked off a worker that keeps running and announces
+                    # its result. Cancel every non-terminal task spawned since
+                    # this command started (those are this command's).
+                    for t in runner.registry().all():
+                        if not t.is_terminal() and t.created_at >= command_started_at:
+                            t.cancel_event.set()
                     thread.join(timeout=_CANCEL_JOIN_TIMEOUT_SECONDS)
                     continue  # back to listening — no speaking, no logging
 

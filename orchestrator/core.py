@@ -147,13 +147,16 @@ def run(
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=system)
 
+        # Re-check the instant the response arrives, BEFORE doing anything with
+        # it — this is the key discard point. The provider call above can't be
+        # interrupted mid-flight, but if the user hit ESC while it was running
+        # we must NOT then execute the tool calls it returned (which would
+        # dispatch background tasks, run shell commands, or speak progress) or
+        # log the answer. Bail out cleanly and leave no trace.
+        if cancel_event is not None and cancel_event.is_set():
+            return "(cancelled)"
+
         if not response.tool_calls:
-            # Re-check right before committing the answer: narrows (does not
-            # fully close — an in-flight provider call above can't be
-            # interrupted) the race where cancellation lands just as the
-            # response arrives. A cancelled run is never logged to memory.
-            if cancel_event is not None and cancel_event.is_set():
-                return "(cancelled)"
             log_exchange(
                 provider=provider_name,
                 model=response.model,
@@ -168,6 +171,9 @@ def run(
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
         for call in response.tool_calls:
+            # Stop before executing/speaking the next tool if cancelled mid-turn.
+            if cancel_event is not None and cancel_event.is_set():
+                return "(cancelled)"
             _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
             if on_tool_start:
                 on_tool_start(call.name)
