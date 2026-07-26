@@ -29,6 +29,59 @@ CREATE TABLE IF NOT EXISTS memories (
     embedding FLOAT4[] NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Memory-quality columns (self-migrating for pre-existing rows).
+-- confidence: 1.0 = user stated it explicitly, lower = LLM-inferred.
+-- source_exchange_id: provenance — the exchange this fact came from.
+-- superseded_by: if a newer fact replaced this one, that memory's id (old row
+--   kept for history, but filtered out of normal retrieval).
+-- valid_until: soft expiry.
+-- last_accessed_at / access_count: usage-based ranking + eventual pruning.
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS confidence FLOAT4 NOT NULL DEFAULT 0.7;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_exchange_id INTEGER;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS superseded_by INTEGER;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_until TIMESTAMPTZ;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS access_count INTEGER NOT NULL DEFAULT 0;
+-- Full-text index for the keyword half of hybrid retrieval (built-in, no dep).
+CREATE INDEX IF NOT EXISTS memories_fts_idx ON memories USING gin (to_tsvector('english', content));
+
+-- Entities: first-class things memories attach to (a person, project, company,
+-- service, place, ...). `summary` is a rolling paragraph rewritten during
+-- consolidation — a cheap "what is this thing" without pulling every fact.
+CREATE TABLE IF NOT EXISTS entities (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'thing',
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS entities_name_lower_idx ON entities (lower(name));
+
+-- Aliases resolve a vague reference ("the food thing") to a canonical entity.
+CREATE TABLE IF NOT EXISTS entity_aliases (
+    id SERIAL PRIMARY KEY,
+    entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    alias TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS entity_aliases_lower_idx ON entity_aliases (lower(alias));
+
+-- Which memories are attached to which entities (many-to-many).
+CREATE TABLE IF NOT EXISTS memory_entities (
+    memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    PRIMARY KEY (memory_id, entity_id)
+);
+
+-- Directed edges between entities (the graph): "Bistro uses Stripe", etc.
+CREATE TABLE IF NOT EXISTS relations (
+    id SERIAL PRIMARY KEY,
+    from_entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    to_entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'related_to',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (from_entity_id, to_entity_id, kind)
+);
 
 CREATE TABLE IF NOT EXISTS memory_state (
     id INTEGER PRIMARY KEY DEFAULT 1,
@@ -89,15 +142,31 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
         conn.close()
 
 
-def all_memories() -> list[dict]:
+_MEMORY_COLS = "id, type, content, embedding, confidence, superseded_by, valid_until, created_at"
+
+
+def _row_to_memory(r) -> dict:
+    return {
+        "id": r[0], "type": r[1], "content": r[2], "embedding": r[3],
+        "confidence": r[4], "superseded_by": r[5], "valid_until": r[6], "created_at": r[7],
+    }
+
+
+def all_memories(include_superseded: bool = False) -> list[dict]:
+    """Every current memory. By default excludes superseded/expired ones so
+    retrieval only sees what's currently true; pass include_superseded to see
+    the full history."""
     conn = _connect()
     if conn is None:
         return []
     try:
+        where = "" if include_superseded else (
+            " WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now())"
+        )
         with conn.cursor() as cur:
-            cur.execute("SELECT id, type, content, embedding FROM memories")
+            cur.execute(f"SELECT {_MEMORY_COLS} FROM memories{where}")
             rows = cur.fetchall()
-        return [{"id": r[0], "type": r[1], "content": r[2], "embedding": r[3]} for r in rows]
+        return [_row_to_memory(r) for r in rows]
     except Exception as exc:
         print(f"[orchestrator] warning: failed to read memories: {exc}", file=sys.stderr)
         return []
@@ -105,19 +174,326 @@ def all_memories() -> list[dict]:
         conn.close()
 
 
-def insert_memory(type_: str, content: str, embedding: list[float]) -> None:
+def insert_memory(
+    type_: str,
+    content: str,
+    embedding: list[float],
+    confidence: float = 0.7,
+    source_exchange_id: int | None = None,
+) -> int | None:
+    """Insert a memory, returning its new id (needed to attach entities)."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO memories (type, content, embedding, confidence, source_exchange_id) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (type_, content, embedding, confidence, source_exchange_id),
+            )
+            new_id = cur.fetchone()[0]
+        conn.commit()
+        return new_id
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to save memory: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def supersede_memory(old_id: int, new_id: int) -> None:
+    """Mark old_id as replaced by new_id — kept for history, hidden from
+    normal retrieval (supersession over deletion)."""
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memories SET superseded_by = %s WHERE id = %s", (new_id, old_id))
+        conn.commit()
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to supersede memory: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def update_memory(memory_id: int, content: str, embedding: list[float]) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memories SET content = %s, embedding = %s WHERE id = %s",
+                (content, embedding, memory_id),
+            )
+            ok = cur.rowcount > 0
+        conn.commit()
+        return ok
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to update memory: {exc}", file=sys.stderr)
+        return False
+    finally:
+        conn.close()
+
+
+def delete_memory(memory_id: int) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM memories WHERE id = %s", (memory_id,))
+            ok = cur.rowcount > 0
+        conn.commit()
+        return ok
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to delete memory: {exc}", file=sys.stderr)
+        return False
+    finally:
+        conn.close()
+
+
+def touch_memories(memory_ids: list[int]) -> None:
+    """Record that these memories were just retrieved (usage-based ranking)."""
+    if not memory_ids:
+        return
     conn = _connect()
     if conn is None:
         return
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO memories (type, content, embedding) VALUES (%s, %s, %s)",
-                (type_, content, embedding),
+                "UPDATE memories SET last_accessed_at = now(), access_count = access_count + 1 "
+                "WHERE id = ANY(%s)",
+                (list(memory_ids),),
             )
         conn.commit()
+    except Exception:
+        pass  # best-effort telemetry; never worth surfacing
+    finally:
+        conn.close()
+
+
+def keyword_search(query_text: str, limit: int = 20) -> list[dict]:
+    """Postgres full-text (BM25-ish) search over current memory content — the
+    keyword half of hybrid retrieval, catching exact tokens semantic search
+    misses. Returns memories with a 'text_rank' score."""
+    conn = _connect()
+    if conn is None or not query_text.strip():
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_MEMORY_COLS}, "
+                "ts_rank(to_tsvector('english', content), plainto_tsquery('english', %s)) AS rank "
+                "FROM memories "
+                "WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now()) "
+                "AND to_tsvector('english', content) @@ plainto_tsquery('english', %s) "
+                "ORDER BY rank DESC LIMIT %s",
+                (query_text, query_text, limit),
+            )
+            rows = cur.fetchall()
+        out = []
+        for r in rows:
+            m = _row_to_memory(r)
+            m["text_rank"] = float(r[8])
+            out.append(m)
+        return out
     except Exception as exc:
-        print(f"[orchestrator] warning: failed to save memory: {exc}", file=sys.stderr)
+        print(f"[orchestrator] warning: keyword search failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+# ---------------- entity graph ----------------
+
+def get_or_create_entity(name: str, type_: str = "thing") -> int | None:
+    """Resolve a canonical entity by name (case-insensitive), creating it if
+    new. Returns its id."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM entities WHERE lower(name) = lower(%s)", (name,))
+            row = cur.fetchone()
+            if row:
+                return row[0]
+            cur.execute(
+                "INSERT INTO entities (name, type) VALUES (%s, %s) RETURNING id", (name, type_)
+            )
+            new_id = cur.fetchone()[0]
+        conn.commit()
+        return new_id
+    except Exception as exc:
+        print(f"[orchestrator] warning: get_or_create_entity failed: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def add_alias(entity_id: int, alias: str) -> None:
+    alias = (alias or "").strip()
+    if not alias:
+        return
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO entity_aliases (entity_id, alias) VALUES (%s, %s) "
+                "ON CONFLICT (lower(alias)) DO NOTHING",
+                (entity_id, alias),
+            )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def link_memory_entity(memory_id: int, entity_id: int) -> None:
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO memory_entities (memory_id, entity_id) VALUES (%s, %s) "
+                "ON CONFLICT DO NOTHING",
+                (memory_id, entity_id),
+            )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def add_relation(from_entity_id: int, to_entity_id: int, kind: str = "related_to") -> None:
+    if from_entity_id == to_entity_id:
+        return
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO relations (from_entity_id, to_entity_id, kind) VALUES (%s, %s, %s) "
+                "ON CONFLICT (from_entity_id, to_entity_id, kind) DO NOTHING",
+                (from_entity_id, to_entity_id, kind),
+            )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def update_entity_summary(entity_id: int, summary: str) -> None:
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE entities SET summary = %s, updated_at = now() WHERE id = %s",
+                (summary, entity_id),
+            )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def resolve_entities(text: str) -> list[dict]:
+    """Find entities referenced in `text` by matching their name OR any alias as
+    a substring (case-insensitive). Returns matched entities (id, name, type,
+    summary), longest-name-first so 'Bistro & Co.' wins over 'Bistro'."""
+    text = (text or "").strip().lower()
+    if not text:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT e.id, e.name, e.type, e.summary FROM entities e "
+                "LEFT JOIN entity_aliases a ON a.entity_id = e.id "
+                "WHERE position(lower(e.name) in %s) > 0 OR position(lower(a.alias) in %s) > 0 "
+                "ORDER BY 1",
+                (text, text),
+            )
+            rows = cur.fetchall()
+        ents = [{"id": r[0], "name": r[1], "type": r[2], "summary": r[3]} for r in rows]
+        ents.sort(key=lambda e: len(e["name"]), reverse=True)
+        return ents
+    except Exception as exc:
+        print(f"[orchestrator] warning: resolve_entities failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def entity_neighborhood(entity_ids: list[int]) -> tuple[list[int], list[dict]]:
+    """Given seed entity ids, return (all_entity_ids_incl_one_hop, current
+    memories attached to any of them). This is the graph traversal behind
+    'the food thing' surfacing everything one hop away."""
+    if not entity_ids:
+        return [], []
+    conn = _connect()
+    if conn is None:
+        return list(entity_ids), []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT to_entity_id FROM relations WHERE from_entity_id = ANY(%s) "
+                "UNION SELECT from_entity_id FROM relations WHERE to_entity_id = ANY(%s)",
+                (list(entity_ids), list(entity_ids)),
+            )
+            hops = [r[0] for r in cur.fetchall()]
+            all_ids = list(dict.fromkeys(list(entity_ids) + hops))
+            cur.execute(
+                f"SELECT DISTINCT {', '.join('m.' + c for c in _MEMORY_COLS.split(', '))} "
+                "FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
+                "WHERE me.entity_id = ANY(%s) AND m.superseded_by IS NULL "
+                "AND (m.valid_until IS NULL OR m.valid_until > now())",
+                (all_ids,),
+            )
+            mems = [_row_to_memory(r) for r in cur.fetchall()]
+        return all_ids, mems
+    except Exception as exc:
+        print(f"[orchestrator] warning: entity_neighborhood failed: {exc}", file=sys.stderr)
+        return list(entity_ids), []
+    finally:
+        conn.close()
+
+
+def entity_summaries(entity_ids: list[int]) -> list[dict]:
+    if not entity_ids:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name, type, summary FROM entities WHERE id = ANY(%s) AND summary <> ''",
+                (list(entity_ids),),
+            )
+            rows = cur.fetchall()
+        return [{"id": r[0], "name": r[1], "type": r[2], "summary": r[3]} for r in rows]
+    except Exception:
+        return []
     finally:
         conn.close()
 
@@ -208,6 +584,8 @@ def clear_all() -> tuple[int, int] | None:
             memory_count = cur.fetchone()[0]
             cur.execute("DELETE FROM exchanges")
             cur.execute("DELETE FROM memories")
+            # entities cascade to aliases / memory_entities / relations
+            cur.execute("DELETE FROM entities")
             cur.execute("UPDATE memory_state SET consolidated_through_id = 0 WHERE id = 1")
         conn.commit()
         return exchange_count, memory_count
