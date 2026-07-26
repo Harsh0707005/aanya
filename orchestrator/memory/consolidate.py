@@ -1,13 +1,20 @@
-"""Distills recent exchanges into durable long-term memory entries.
+"""Distills recent exchanges into durable long-term memory — now graph-aware.
 
-Not run inline with a normal aanya call — see trigger_background_consolidation().
-Can also be run directly: `python -m orchestrator.memory.consolidate`.
+Beyond extracting atomic facts, each pass: attaches facts to entities (creating
+entities/aliases/relations), dedups against existing memories (skip near-
+duplicates, supersede contradicted ones), records provenance + confidence, and
+rewrites each touched entity's rolling summary.
+
+Not run inline — see trigger_background_consolidation().
+Runnable directly: `python -m orchestrator.memory.consolidate`.
 """
 
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+import numpy as np
 
 from ..config import load_provider
 from ..providers.base import Message
@@ -18,25 +25,41 @@ _CONSOLIDATION_THRESHOLD = 5
 _MEMORY_TYPES = {"user", "project", "feedback", "reference"}
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-_EXTRACTION_SYSTEM_PROMPT = """\
-You review a batch of recent question/answer exchanges between a user and their personal assistant, and extract any durable, worth-remembering facts from them — the way a human assistant would jot notes about someone they're getting to know, not a transcript of what was said.
+_DEDUP_SIMILARITY = 0.90  # >= this vs an existing memory -> treat as duplicate
 
-Extract entries of these types only:
-- "user": facts about who the user is, their role, preferences, how they like to work.
-- "project": ongoing work, goals, decisions, or context that isn't obvious from the exchange alone and would help interpret a FUTURE request.
-- "feedback": corrections the user gave, or an approach that was confirmed as correct — durable guidance for how to work with them going forward.
-- "reference": pointers to where the user said other information lives (e.g. "bugs are tracked in X").
+_EXTRACTION_SYSTEM_PROMPT = """\
+You review recent question/answer exchanges between a user and their personal assistant and extract durable, worth-remembering knowledge — the way a sharp human assistant builds up a picture of someone and their world, connecting things over time rather than keeping a flat list.
+
+Return ONLY a JSON object (no prose before/after) with two keys: "facts" and "relations".
+
+"facts": array of durable facts. Each: {
+  "type": "user" | "project" | "feedback" | "reference",
+  "content": "the fact as a standalone sentence that makes sense without this conversation",
+  "confidence": 0.0-1.0  (1.0 = the user stated it explicitly; lower = you inferred it),
+  "entities": ["Canonical Name", ...]  (the real-world things this fact is about — a person, project, company, service, place, tool; use the fullest proper name you can, e.g. "Bistro & Co." not "the food thing"),
+  "aliases": {"Canonical Name": ["informal way the user referred to it", ...]}  (optional: casual/short references so a vague mention resolves later; omit if none)
+}
+
+Types:
+- "user": who the user is, their role, preferences, how they like to work.
+- "project": ongoing work, goals, decisions, context needed to interpret a FUTURE request.
+- "feedback": a correction the user gave, or an approach confirmed correct — durable guidance.
+- "reference": where other information lives ("bugs are tracked in X").
+
+"relations": array of edges between entities you're confident about. Each: {"from": "Entity A", "to": "Entity B", "kind": "short verb phrase, e.g. uses / part_of / works_on / integrates_with"}. Omit (empty array) if none are clear.
 
 Do NOT extract:
-- One-off answers to factual questions (e.g. "user asked what 5*5 is") — not durable, not about the user.
-- Anything already obvious from general knowledge or easily re-derived by running a tool again.
-- Ephemeral task state (something being "in progress" right now, with no lasting relevance).
-- Live inventories from integrations: lists of linked/configured accounts, boards, calendars, auth/login status, or "what's currently connected" for Google/Outlook/Trello/etc. Those change when accounts are added or delinked and must be re-fetched via the tool's list_accounts / list_boards (or equivalent) action — never stored as memory.
-- Anything you'd already reasonably expect to be captured by an existing, similar memory.
+- One-off factual answers ("user asked what 5*5 is") — not durable, not about the user.
+- Anything easily re-derived by running a tool again.
+- Ephemeral in-progress state with no lasting relevance.
+- Live integration inventories: which accounts/boards/calendars are linked, auth/login status, "what's currently connected" — those change and must be re-fetched live via the tool's list action, never stored.
+- Anything an existing similar memory already covers.
 
-If nothing in this batch is worth remembering, return an empty list — that is the common case, don't force an entry that isn't there.
+If nothing is worth remembering, return {"facts": [], "relations": []} — that's the common case, don't force entries.
+"""
 
-Respond with ONLY a JSON array, no other text before or after it. Each element: {"type": "user"|"project"|"feedback"|"reference", "content": "the memory, written as a standalone fact that makes sense without this conversation for context"}.
+_SUMMARY_SYSTEM_PROMPT = """\
+You maintain a one-paragraph running summary of a single entity (a person, project, company, service, etc.) for a personal assistant's memory. Given the entity's name and the current known facts about it, write a concise, up-to-date paragraph (2-4 sentences) capturing what it is and its current state — the kind of thing that answers "what's the deal with X" at a glance. Plain text only, no lists or preamble. If facts conflict, prefer the most recent/most confident.
 """
 
 
@@ -47,19 +70,29 @@ def _build_extraction_prompt(exchanges: list[dict]) -> str:
     return "Recent exchanges:\n\n" + "\n\n".join(parts)
 
 
-def _parse_json_array(text: str) -> list:
-    text = text.strip()
+def _parse_json(text: str):
+    text = (text or "").strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         pass
-    start, end = text.find("["), text.rfind("]")
-    if start != -1 and end != -1 and end > start:
-        try:
-            return json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
-            pass
-    return []
+    # tolerate wrapping/prose: grab the outermost object or array
+    for open_c, close_c in (("{", "}"), ("[", "]")):
+        start, end = text.find(open_c), text.rfind(close_c)
+        if start != -1 and end > start:
+            try:
+                return json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _cosine(a, b) -> float:
+    va, vb = np.asarray(a, dtype=np.float32), np.asarray(b, dtype=np.float32)
+    na, nb = np.linalg.norm(va), np.linalg.norm(vb)
+    if na == 0 or nb == 0:
+        return 0.0
+    return float(np.dot(va, vb) / (na * nb))
 
 
 def should_consolidate() -> bool:
@@ -68,8 +101,7 @@ def should_consolidate() -> bool:
 
 
 def trigger_background_consolidation() -> None:
-    """Spawns a fully detached background process to do the actual
-    consolidation, so the current call is never delayed by it."""
+    """Spawn a fully detached process so the current call is never delayed."""
     try:
         subprocess.Popen(
             [sys.executable, "-m", "orchestrator.memory.consolidate"],
@@ -81,6 +113,91 @@ def trigger_background_consolidation() -> None:
         )
     except Exception as exc:
         print(f"[memory] warning: failed to start background consolidation: {exc}", file=sys.stderr)
+
+
+def _refresh_entity_summary(provider, entity_id: int, entity_name: str) -> None:
+    """Rewrite an entity's rolling summary from its current attached facts."""
+    _ids, mems = store.entity_neighborhood([entity_id])
+    facts = [m["content"] for m in mems]
+    if not facts:
+        return
+    try:
+        resp = provider.complete(
+            messages=[Message(
+                role="user",
+                content=f"Entity: {entity_name}\nKnown facts:\n" + "\n".join(f"- {f}" for f in facts),
+            )],
+            system=_SUMMARY_SYSTEM_PROMPT,
+        )
+        summary = (resp.content or "").strip()
+        if summary:
+            store.update_entity_summary(entity_id, summary[:1000])
+    except Exception as exc:
+        print(f"[memory] summary refresh failed for {entity_name}: {exc}", file=sys.stderr)
+
+
+def _store_fact(existing: list[dict], fact: dict) -> tuple[int | None, set[int]]:
+    """Insert one fact with dedup + supersession. Returns (memory_id or None if
+    skipped as a pure duplicate, set of entity_ids it was attached to)."""
+    content = (fact.get("content") or "").strip()
+    type_ = fact.get("type")
+    if not content or type_ not in _MEMORY_TYPES:
+        return None, set()
+    try:
+        confidence = float(fact.get("confidence", 0.7))
+    except (TypeError, ValueError):
+        confidence = 0.7
+    confidence = max(0.0, min(1.0, confidence))
+
+    embedding = embed(content)
+    if embedding is None:
+        return None, set()
+
+    # Dedup / supersession against existing memories.
+    near = None
+    for m in existing:
+        if not m.get("embedding"):
+            continue
+        sim = _cosine(embedding, m["embedding"])
+        if sim >= _DEDUP_SIMILARITY:
+            near = (sim, m)
+            break
+    if near is not None:
+        sim, m = near
+        # Same content -> pure duplicate, skip. Different-but-very-close ->
+        # the new one supersedes the old (keep old for history).
+        if content.strip().lower() == (m["content"] or "").strip().lower():
+            return None, set()
+        new_id = store.insert_memory(type_, content, embedding, confidence)
+        if new_id is not None:
+            store.supersede_memory(m["id"], new_id)
+        _attach = _attach_entities(new_id, fact)
+        return new_id, _attach
+
+    new_id = store.insert_memory(type_, content, embedding, confidence)
+    if new_id is None:
+        return None, set()
+    existing.append({"id": new_id, "content": content, "embedding": embedding})
+    return new_id, _attach_entities(new_id, fact)
+
+
+def _attach_entities(memory_id: int | None, fact: dict) -> set[int]:
+    if memory_id is None:
+        return set()
+    entity_ids: set[int] = set()
+    aliases = fact.get("aliases") or {}
+    for name in fact.get("entities") or []:
+        name = str(name).strip()
+        if not name:
+            continue
+        eid = store.get_or_create_entity(name)
+        if eid is None:
+            continue
+        entity_ids.add(eid)
+        store.link_memory_entity(memory_id, eid)
+        for alias in aliases.get(name, []) or []:
+            store.add_alias(eid, str(alias))
+    return entity_ids
 
 
 def main() -> None:
@@ -98,23 +215,51 @@ def main() -> None:
         print(f"[memory] consolidation LLM call failed: {exc}", file=sys.stderr)
         return
 
-    entries = _parse_json_array(response.content)
+    parsed = _parse_json(response.content)
+    if isinstance(parsed, list):  # tolerate old bare-array shape
+        parsed = {"facts": parsed, "relations": []}
+    if not isinstance(parsed, dict):
+        store.advance_consolidation_marker(max_id)
+        return
+
+    existing = store.all_memories()  # for dedup (includes embeddings)
+    touched_entities: dict[int, str] = {}
     saved = 0
-    for entry in entries:
-        if not isinstance(entry, dict):
+
+    for fact in parsed.get("facts", []):
+        if not isinstance(fact, dict):
             continue
-        type_ = entry.get("type")
-        content = entry.get("content")
-        if type_ not in _MEMORY_TYPES or not content:
+        mem_id, ent_ids = _store_fact(existing, fact)
+        if mem_id is not None:
+            saved += 1
+        # remember entity names for summary refresh
+        for name in fact.get("entities") or []:
+            eid = store.get_or_create_entity(str(name).strip())
+            if eid is not None:
+                touched_entities[eid] = str(name).strip()
+
+    # relations between entities
+    for rel in parsed.get("relations", []):
+        if not isinstance(rel, dict):
             continue
-        embedding = embed(content)
-        if embedding is None:
+        a, b = rel.get("from"), rel.get("to")
+        if not a or not b:
             continue
-        store.insert_memory(type_, content, embedding)
-        saved += 1
+        ea, eb = store.get_or_create_entity(str(a).strip()), store.get_or_create_entity(str(b).strip())
+        if ea and eb:
+            store.add_relation(ea, eb, str(rel.get("kind") or "related_to").strip())
+
+    # rolling per-entity summaries
+    for eid, name in touched_entities.items():
+        _refresh_entity_summary(provider, eid, name)
 
     store.advance_consolidation_marker(max_id)
-    print(f"[memory] consolidated {len(exchanges)} exchange(s) into {saved} memor{'y' if saved == 1 else 'ies'}", file=sys.stderr)
+    print(
+        f"[memory] consolidated {len(exchanges)} exchange(s): {saved} memor"
+        f"{'y' if saved == 1 else 'ies'}, {len(touched_entities)} entit"
+        f"{'y' if len(touched_entities) == 1 else 'ies'} touched",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":
