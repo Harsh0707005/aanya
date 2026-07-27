@@ -141,6 +141,16 @@ def run(
             "anticipate the natural next step, not a rule to follow blindly):\n"
             + workflows
         )
+    from . import projects as _projects
+    project_block = _projects.prompt_block()
+    if project_block:
+        system += (
+            "\n\nKnown projects (registered code bases you work on — when a request "
+            "names one of these, even loosely or misspelled by voice transcription, "
+            "use its path as the `workspace` for cursor_agent/claude_code/run_shell; "
+            "never guess a different path):\n"
+            + project_block
+        )
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
     action_records: list[dict] = []  # structured, one per tool call, for the actions table
