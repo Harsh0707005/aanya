@@ -11,7 +11,8 @@ from .registry import register
 
 
 def _manage_projects(action: str = "", name: str = "", path: str = "",
-                     aliases=None, default_branch: str = "", notes: str = "") -> str:
+                     aliases=None, default_branch: str = "", notes: str = "",
+                     hint_dir: str = "") -> str:
     action = (action or "").strip().lower()
 
     if action == "list":
@@ -19,6 +20,20 @@ def _manage_projects(action: str = "", name: str = "", path: str = "",
         if not rows:
             return "No projects registered yet."
         return "Registered projects:\n" + projects.prompt_block()
+
+    if action == "find":
+        if not name:
+            return "error: 'find' needs the project name to search for."
+        cands = projects.find_on_disk(name, hint_dir=hint_dir or None)
+        if not cands:
+            where = f" under {hint_dir}" if hint_dir else " in the usual project locations"
+            return (f"No directory matching '{name}'{where}. Try a different hint_dir, "
+                    "or ask the user where the project lives.")
+        lines = [f"Candidates for '{name}' (best match first):"]
+        for c in cands:
+            lines.append(f"- {c['path']}  (name: {c['name']}, match {c['score']})")
+        lines.append("\nRegister the right one with action='add' (path = its full path).")
+        return "\n".join(lines)
 
     if action == "add":
         if not name or not path:
@@ -37,7 +52,7 @@ def _manage_projects(action: str = "", name: str = "", path: str = "",
             return f"Removed project '{name}' from the registry."
         return f"error: no registered project named '{name}'."
 
-    return "error: action must be one of: add, list, remove."
+    return "error: action must be one of: add, find, list, remove."
 
 
 register(Tool(
@@ -45,21 +60,28 @@ register(Tool(
     description=(
         "Manage the registry of the user's code projects (name -> folder path, plus aliases, "
         "default branch, notes). Registered projects appear in your 'Known projects' context, so "
-        "any future request naming a project resolves to its workspace instantly. Use action='add' "
-        "to register a project the first time you locate it on disk (include spoken-variant aliases "
-        "so voice references match, e.g. a repo 'fleetline' with alias 'fleet line'), "
-        "action='list' to show what's registered, action='remove' to drop one. Re-adding an "
-        "existing name updates it (e.g. the path moved or the default branch changed)."
+        "any future request naming a project resolves to its workspace instantly. "
+        "action='find' LOCATES a project on disk by name — use this instead of hand-writing "
+        "ls/find/mdfind: it's a deterministic fuzzy search that is case-insensitive and tolerant "
+        "of spelling drift (a spoken 'cadsync' finds a folder actually named 'Cadsynq'), and takes "
+        "an optional rough hint_dir (even mis-cased, e.g. 'desktop/work') to scope the search; it "
+        "returns ranked candidate paths. action='add' registers a project (use the full path from a "
+        "find result); include spoken-variant aliases so voice references match, e.g. a repo "
+        "'fleetline' with alias 'fleet line'. action='list' shows what's registered; "
+        "action='remove' drops one. Re-adding an existing name updates it (path moved, branch "
+        "changed). Typical first-time flow: find -> add."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["add", "list", "remove"],
+            "action": {"type": "string", "enum": ["add", "find", "list", "remove"],
                        "description": "What to do."},
             "name": {"type": "string",
-                     "description": "Project name (add/remove). Use the name the user calls it."},
+                     "description": "Project name (add/find/remove). Use the name the user calls it; find tolerates mis-spelling/casing."},
             "path": {"type": "string",
-                     "description": "Absolute path to the project's root folder (add). Must exist."},
+                     "description": "Absolute path to the project's root folder (add). Must exist — use a path returned by find."},
+            "hint_dir": {"type": "string",
+                         "description": "Optional rough directory to scope a find, even mis-cased (e.g. 'desktop/work'). Omit to search the usual project locations."},
             "aliases": {"type": "array", "items": {"type": "string"},
                         "description": "Other ways the user refers to it, incl. likely voice-transcription variants (add)."},
             "default_branch": {"type": "string",

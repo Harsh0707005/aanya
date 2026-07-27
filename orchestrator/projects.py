@@ -12,12 +12,21 @@ path as `workspace` — the same way it already writes the `workspace` argument
 for cursor_agent. Aliases exist precisely to give the model spoken-variant
 anchors to match against. This module is just durable storage + the prompt view.
 
+Locating a project on disk the first time is handled by `find_on_disk()` — a
+deterministic fuzzy search, NOT the model hand-writing `ls`/`find`. It's
+case-insensitive and tolerant of spelling drift (a spoken "cadsync" finds a
+folder actually named "Cadsynq"), and resolves a rough hint dir case-
+insensitively too ("desktop/work" → "Desktop/Work"), so the model never has to
+guess an exact path.
+
 Postgres-backed like the schedules store (projects must survive restarts) and
 best-effort like the rest of the DB layer: a missing/unreachable DB degrades to
 empty/no-op rather than crashing.
 """
 
+import difflib
 import os
+import re
 import sys
 
 try:
@@ -149,3 +158,158 @@ def prompt_block() -> str:
         suffix = f" ({'; '.join(extra)})" if extra else ""
         lines.append(f"- {p['name']} → {p['path']}{suffix}")
     return "\n".join(lines)
+
+
+# ---------------- fuzzy on-disk locator ----------------
+
+# Where projects usually live. Deliberately NOT bare "~" — walking the whole
+# home dir is slow and noisy; these targeted roots (each expanded + kept only
+# if it exists) cover the real cases and stay fast. If a project is somewhere
+# unusual, the caller passes hint_dir.
+_SEARCH_ROOTS = [
+    "~/Desktop", "~/Documents", "~/Projects", "~/projects", "~/Work", "~/work",
+    "~/code", "~/Code", "~/dev", "~/Developer", "~/src", "~/repos", "~/git",
+]
+# Dirs never worth descending into — heavy, and never a user's project root.
+_SKIP_DIRS = {
+    "node_modules", "Library", ".Trash", "venv", ".venv", "env", "__pycache__",
+    "site-packages", ".cache", "dist", "build", ".next", "target", "vendor",
+    "Pods", ".gradle", ".idea", "DerivedData", "Photos Library.photoslibrary",
+}
+_MAX_DEPTH = 4          # how deep under a root to look
+_MAX_SCAN = 40000       # hard cap on dirs scanned, so a huge tree can't hang
+_MATCH_THRESHOLD = 0.62  # min fuzzy score for a directory name to be a candidate
+
+
+def _norm(text: str) -> str:
+    """Fold case/spaces/punctuation so 'Fleet Line' == 'fleetline' and
+    'Bio Synq' == 'cadsynq'."""
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def _truecase(path: str) -> str:
+    """Rewrite an existing absolute path with each segment's real on-disk
+    casing (macOS's FS is case-insensitive but case-preserving, so an entry
+    that resolves may still be stored mis-cased). Returns the input unchanged
+    if a segment can't be listed."""
+    parts = [s for s in path.split(os.sep) if s]
+    cur = os.sep
+    for seg in parts:
+        try:
+            entries = os.listdir(cur)
+        except OSError:
+            return path
+        match = [e for e in entries if e == seg] or [e for e in entries if e.lower() == seg.lower()]
+        if not match:
+            return path
+        cur = os.path.join(cur, match[0])
+    return cur
+
+
+def _resolve_ci(path: str) -> str | None:
+    """Resolve a rough hint dir to a real, true-cased absolute path — so
+    '~/Desktop/work' or a bare 'desktop/work' finds the real '~/Desktop/Work'.
+    Returns None if no case-insensitive match exists at some segment."""
+    raw = (path or "").strip()
+    if not raw:
+        return None
+    p = os.path.expanduser(os.path.expandvars(raw))
+    # A bare relative hint ("desktop/work", "Work") means "under home", not the
+    # process's cwd — that's what the user intends when they gesture at a folder.
+    if not os.path.isabs(p):
+        p = os.path.join(os.path.expanduser("~"), p)
+    # The macOS FS resolves it case-insensitively; return it true-cased.
+    if os.path.isdir(p):
+        return _truecase(p)
+    # Otherwise resolve each segment case-insensitively (real case via listdir).
+    parts = [s for s in p.split(os.sep) if s]
+    cur = os.sep
+    for seg in parts:
+        try:
+            entries = os.listdir(cur)
+        except OSError:
+            return None
+        match = [e for e in entries if e == seg] or [e for e in entries if e.lower() == seg.lower()]
+        if not match:
+            return None
+        cur = os.path.join(cur, match[0])
+    return cur if os.path.isdir(cur) else None
+
+
+def _score(q: str, cand: str) -> float:
+    if not cand:
+        return 0.0
+    if q == cand:
+        return 1.0
+    ratio = difflib.SequenceMatcher(None, q, cand).ratio()
+    # Boost only when the candidate CONTAINS the whole query and the query is
+    # itself distinctive (>=4 chars) — e.g. query "cadsynq" inside a dir
+    # "cadsynq-backend". The reverse (a short candidate that happens to sit
+    # inside a longer query, e.g. "ios" within "cadsync") is NOT a real match
+    # and must not be boosted, so it's deliberately excluded.
+    if len(q) >= 4 and q in cand:
+        ratio = max(ratio, 0.9)
+    return ratio
+
+
+def _dedupe_roots(roots: list[str]) -> list[str]:
+    """Drop any root nested under another, so we never walk the same tree twice."""
+    roots = sorted(set(roots), key=len)
+    kept: list[str] = []
+    for r in roots:
+        if not any(r == k or r.startswith(k + os.sep) for k in kept):
+            kept.append(r)
+    return kept
+
+
+def find_on_disk(name: str, hint_dir: str | None = None, limit: int = 8) -> list[dict]:
+    """Locate directories on disk whose name fuzzy-matches `name` — the robust
+    replacement for the model hand-writing ls/find. Case-insensitive and
+    tolerant of spelling drift. If `hint_dir` is given (even roughly cased), the
+    search is rooted there (case-insensitively resolved); otherwise it scans the
+    usual project locations. Returns candidates [{path, score, name}] best-first."""
+    q = _norm(name)
+    if not q:
+        return []
+
+    roots: list[str] = []
+    if hint_dir:
+        r = _resolve_ci(hint_dir)
+        if r:
+            roots.append(r)
+    if not roots:
+        for r in _SEARCH_ROOTS:
+            rp = os.path.expanduser(r)
+            if os.path.isdir(rp):
+                roots.append(os.path.realpath(rp))
+    roots = _dedupe_roots(roots)
+
+    best: dict[str, float] = {}
+    scanned = 0
+    for root in roots:
+        for dirpath, dirnames, _files in os.walk(root):
+            scanned += len(dirnames)
+            if scanned > _MAX_SCAN:
+                break
+            depth = dirpath[len(root):].count(os.sep)
+            # Prune heavy/hidden dirs and stop descending past the depth cap.
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in _SKIP_DIRS and not d.startswith(".")
+            ]
+            if depth >= _MAX_DEPTH:
+                dirnames[:] = []
+            for d in dirnames:
+                score = _score(q, _norm(d))
+                if score >= _MATCH_THRESHOLD:
+                    rp = os.path.realpath(os.path.join(dirpath, d))
+                    if rp not in best or score > best[rp]:
+                        best[rp] = score
+        if scanned > _MAX_SCAN:
+            break
+
+    ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
+    return [
+        {"path": p, "score": round(s, 3), "name": os.path.basename(p)}
+        for p, s in ranked[:limit]
+    ]
