@@ -52,6 +52,20 @@ def _describe(event: dict) -> str | None:
     return None
 
 
+def _assistant_text(event: dict) -> str | None:
+    """The text content of a Claude Code `assistant` message event, or None —
+    the agent's own running summary, kept as a fallback for when no clean
+    terminal `result` event arrives."""
+    content = (event.get("message") or {}).get("content") or []
+    if not isinstance(content, list):
+        return None
+    text = "".join(
+        b.get("text", "") for b in content
+        if isinstance(b, dict) and b.get("type") == "text"
+    ).strip()
+    return text or None
+
+
 def _claude_code(prompt: str, workspace: str | None = None, model: str | None = None) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
@@ -93,6 +107,8 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
 
     result_text: str | None = None
     is_error = False
+    last_assistant = None  # claude-code's own running summary, as a fallback
+    last_raw = None        # last non-JSON stdout line, for diagnostics
     try:
         for line in proc.stdout:
             line = line.strip()
@@ -101,7 +117,8 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
-                # non-JSON lines (e.g. a stderr warning) — ignore
+                # non-JSON lines (e.g. a stderr warning) — keep as diagnostic
+                last_raw = line
                 continue
 
             etype = event.get("type")
@@ -115,6 +132,7 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
                         file=sys.stderr,
                         flush=True,
                     )
+                last_assistant = _assistant_text(event) or last_assistant
             elif etype == "result":
                 result_text = event.get("result", "")
                 subtype = str(event.get("subtype", ""))
@@ -126,11 +144,27 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
 
     if timed_out:
         return f"error: claude-code timed out after {_TIMEOUT_SECONDS}s"
-    if result_text is None:
-        return f"error: claude-code exited {proc.returncode} with no result"
-    if is_error:
-        return f"error: {result_text or 'claude-code reported an error'}"
-    return result_text
+    if result_text is not None:
+        return f"error: {result_text or 'claude-code reported an error'}" if is_error else result_text
+
+    # No terminal `result` event — but the work may well be done. Surface
+    # claude-code's own last message rather than a content-free error, so the
+    # caller verifies instead of redoing the whole task. (See cursor_agent for
+    # the full rationale — this mirrors it.)
+    rc = proc.returncode
+    if last_assistant:
+        if rc not in (0, None):
+            return (
+                f"claude-code exited with code {rc} without a final status line, but it "
+                f"DID run and reported the following about what it did:\n\n{last_assistant}\n\n"
+                "The work may already be complete. VERIFY the actual state before assuming "
+                "it failed — for a commit/push check `git status` and `git log -1`, otherwise "
+                "read the specific files it changed. Do NOT redo the whole task from scratch, "
+                "and do NOT hand-roll manual file searches to replicate its work."
+            )
+        return last_assistant
+    tail = f" Last output: {last_raw}" if last_raw else ""
+    return f"error: claude-code exited {rc} with no result.{tail}"
 
 
 register(

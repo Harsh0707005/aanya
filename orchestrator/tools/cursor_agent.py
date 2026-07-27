@@ -54,6 +54,20 @@ def _describe(event: dict) -> str | None:
     return None
 
 
+def _assistant_text(event: dict) -> str | None:
+    """The text of a cursor-agent `assistant` message event, or None. With
+    --stream-partial-output these arrive cumulatively, so the LAST non-empty
+    one is the agent's full final message (its own summary of what it did)."""
+    content = (event.get("message") or {}).get("content") or []
+    if not isinstance(content, list):
+        return None
+    text = "".join(
+        b.get("text", "") for b in content
+        if isinstance(b, dict) and b.get("type") == "text"
+    ).strip()
+    return text or None
+
+
 def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
@@ -92,6 +106,8 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
 
     result_text = None
     is_error = False
+    last_assistant = None  # cursor's own running summary, as a fallback
+    last_raw = None        # last non-JSON stdout line, for diagnostics
     try:
         for line in proc.stdout:
             line = line.strip()
@@ -100,9 +116,11 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                last_raw = line
                 continue
 
-            if event.get("type") == "tool_call" and event.get("subtype") == "started":
+            etype = event.get("type")
+            if etype == "tool_call" and event.get("subtype") == "started":
                 desc = _describe(event)
                 if desc:
                     from .. import ui
@@ -112,7 +130,9 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
                         file=sys.stderr,
                         flush=True,
                     )
-            elif event.get("type") == "result":
+            elif etype == "assistant":
+                last_assistant = _assistant_text(event) or last_assistant
+            elif etype == "result":
                 result_text = event.get("result", "")
                 is_error = bool(event.get("is_error"))
 
@@ -122,11 +142,30 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
 
     if timed_out:
         return f"error: cursor-agent timed out after {_TIMEOUT_SECONDS}s"
-    if result_text is None:
-        return f"error: cursor-agent exited {proc.returncode} with no result"
-    if is_error:
-        return f"error: {result_text}"
-    return result_text
+    if result_text is not None:
+        return f"error: {result_text}" if is_error else result_text
+
+    # No terminal `result` event. This does NOT mean nothing happened — cursor
+    # often does the work (edits, commit, push) and then exits without a clean
+    # result event (e.g. a final lint/build step fails, or it just exits
+    # non-zero). Discarding its own summary here is what made the caller think
+    # the tool "broke" and wastefully redo the whole task / fall back to manual
+    # shell searching. So surface cursor's last message instead of a
+    # content-free error, and tell the caller to VERIFY rather than redo.
+    rc = proc.returncode
+    if last_assistant:
+        if rc not in (0, None):
+            return (
+                f"cursor-agent exited with code {rc} without a final status line, but it "
+                f"DID run and reported the following about what it did:\n\n{last_assistant}\n\n"
+                "The work may already be complete. VERIFY the actual state before assuming "
+                "it failed — for a commit/push check `git status` and `git log -1`, otherwise "
+                "read the specific files it changed. Do NOT redo the whole task from scratch, "
+                "and do NOT hand-roll manual file searches to replicate its work."
+            )
+        return last_assistant
+    tail = f" Last output: {last_raw}" if last_raw else ""
+    return f"error: cursor-agent exited {rc} with no result.{tail}"
 
 
 register(
