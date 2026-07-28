@@ -1,4 +1,5 @@
 import os
+import sys
 
 from openai import OpenAI
 
@@ -6,6 +7,21 @@ from .audio import pcm16_to_wav_bytes
 
 _MODEL = "whisper-1"
 _client: OpenAI | None = None
+
+# Whisper reliably *invents* text from silence/room noise — the well-known
+# artifacts are "you", ". .", "Thank you for watching.", "Please subscribe to my
+# channel" (in assorted languages), etc. Without a guard those hallucinations
+# reach the manager as genuine spoken commands: one was acted on in real use and
+# re-dispatched a background task that was already running.
+#
+# Rather than blocklist phrases (endless, and language-specific), use Whisper's
+# OWN per-segment `no_speech_prob` from verbose_json — the model's judgement that
+# the audio contains no speech at all. Measured on this setup:
+#     real speech (incl. 10%-volume, and buried in heavy noise): 0.001 - 0.014
+#     room noise / pure digital silence:                         0.921 - 0.943
+# ~65x separation, so 0.6 sits in a very wide empty band — it cannot plausibly
+# discard real speech, while catching the non-speech hallucinations.
+_NO_SPEECH_THRESHOLD = 0.6
 
 
 def _get_client() -> OpenAI:
@@ -18,13 +34,45 @@ def _get_client() -> OpenAI:
     return _client
 
 
+def _is_non_speech(result) -> bool:
+    """True when Whisper itself reports the audio holds no speech, i.e. the
+    transcript is hallucinated. Best-effort: if the field is absent or the shape
+    is unexpected, return False so a real transcript is never dropped."""
+    segments = getattr(result, "segments", None) or []
+    probs = []
+    for seg in segments:
+        data = seg if isinstance(seg, dict) else getattr(seg, "__dict__", {})
+        prob = data.get("no_speech_prob")
+        if isinstance(prob, (int, float)):
+            probs.append(float(prob))
+    if not probs:
+        return False
+    # Require EVERY segment to look like non-speech, so a real command that
+    # happens to end with a silent segment still gets through.
+    return min(probs) > _NO_SPEECH_THRESHOLD
+
+
 def transcribe_pcm16(pcm: bytes) -> str:
-    """Transcribe raw PCM16 mono audio via the OpenAI transcription API."""
+    """Transcribe raw PCM16 mono audio via the OpenAI transcription API.
+
+    Returns "" for audio Whisper reports as non-speech, so text hallucinated
+    from silence/room noise never reaches the agent as a command. Every caller
+    already treats "" as 'nothing was said' and keeps listening.
+    """
     if not pcm:
         return ""
     wav_bytes = pcm16_to_wav_bytes(pcm)
     result = _get_client().audio.transcriptions.create(
         model=_MODEL,
         file=("utterance.wav", wav_bytes, "audio/wav"),
+        response_format="verbose_json",
     )
-    return (result.text or "").strip()
+    text = (result.text or "").strip()
+    if text and _is_non_speech(result):
+        print(
+            f"[voice] ignored non-speech audio (whisper hallucination): {text[:60]!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ""
+    return text
