@@ -88,6 +88,70 @@ def _preview(arguments: dict, max_len: int | None = 60) -> str:
     return ", ".join(parts)
 
 
+# How much of a tool call's arguments/result is persisted for later learning.
+# Much larger than the 60-char introspection preview because this is the raw
+# material consolidation mines; it never enters a prompt verbatim.
+_STORED_ARG_CHARS = 600
+_STORED_RESULT_CHARS = 800
+
+# Only these errors are worth learning from. A USAGE error is durable — the
+# call was malformed and always will be, so "don't call it that way" is a fact
+# worth keeping. A service error (rate limit, not found, auth, network) is
+# transient state; recording it would teach a false lesson that outlives the
+# outage. This distinction is the whole reason lesson capture is safe.
+_USAGE_ERROR_MARKERS = (
+    "invalid arguments",
+    "unknown parameter",
+    "missing required parameter",
+    "unknown tool",
+    "do not guess parameter names",
+)
+
+
+def _is_usage_error(result: str) -> bool:
+    lowered = (result or "").lower()
+    return lowered.startswith("error:") and any(m in lowered for m in _USAGE_ERROR_MARKERS)
+
+
+def _note_attempt(attempts: dict, tool_name: str, arguments: dict, status: str, result: str) -> None:
+    """Track, per tool, the usage errors seen and the first call that worked.
+
+    Recording happens later (_flush_lessons) rather than here, because the
+    lesson only exists once BOTH halves are known: what failed, and what
+    succeeded instead. A failure alone teaches nothing actionable."""
+    entry = attempts.setdefault(tool_name, {"failures": [], "success": None})
+    if status == "error" and _is_usage_error(result):
+        entry["failures"].append({
+            "args": _preview(arguments, max_len=200),
+            "error": result[:200],
+        })
+    elif status == "ok" and entry["success"] is None:
+        entry["success"] = _preview(arguments, max_len=200)
+
+
+def _flush_lessons(attempts: dict) -> None:
+    """Turn failure->success pairs from this run into durable tool lessons.
+
+    Written mechanically from what actually happened rather than by asking a
+    model to summarize it: no extra call, no latency, and the text can't
+    hallucinate a parameter that was never used. Best-effort — never allowed to
+    affect the answer that was already produced."""
+    try:
+        from .memory import store as _store
+
+        for tool_name, entry in attempts.items():
+            if not entry["failures"] or not entry["success"]:
+                continue
+            failure = entry["failures"][0]
+            _store.record_lesson(
+                tool_name,
+                f"Calling {tool_name} with ({failure['args']}) fails: {failure['error']} "
+                f"— the call that worked used ({entry['success']}).",
+            )
+    except Exception as exc:  # learning must never break the run
+        print(f"[memory] warning: failed to record tool lessons: {exc}", file=sys.stderr)
+
+
 def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str, int]]:
     """Execute a batch of independent tool calls concurrently.
 
@@ -201,6 +265,16 @@ def run(
             "anticipate the natural next step, not a rule to follow blindly):\n"
             + workflows
         )
+    # Lessons from calls that previously failed on a usage error. Scoped to the
+    # tools actually available this run, so the hint stays small no matter how
+    # many tools exist — and so a lesson only appears where it can be acted on.
+    lessons = retrieval.tool_lessons([s["name"] for s in (all_schemas() or []) if s["name"] not in excluded])
+    if lessons:
+        system += (
+            "\n\nThings you learned the hard way about calling these tools — you "
+            "already hit these errors before, so don't repeat them:\n"
+            + lessons
+        )
     from . import projects as _projects
     project_block = _projects.prompt_block()
     if project_block:
@@ -214,6 +288,9 @@ def run(
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
     action_records: list[dict] = []  # structured, one per tool call, for the actions table
+    # Per-tool usage failures + the call that worked, so a mistake made once
+    # becomes a durable lesson instead of being repeated every run.
+    attempts: dict[str, dict] = {}
 
     # Per-task working scratchpad: give this run its own key so the task_note
     # tool appends to the right pad, and wipe it when the run ends (ephemeral).
@@ -226,7 +303,7 @@ def run(
         return _run_loop(
             provider, provider_name, messages, system, query, source,
             voice, on_tool_start, on_tool_result, cancel_event, excluded,
-            unlocked_tools, actions_taken, action_records, scratch_key,
+            unlocked_tools, actions_taken, action_records, scratch_key, attempts,
         )
     finally:
         scratchpad.clear(scratch_key)
@@ -236,7 +313,7 @@ def run(
 def _run_loop(
     provider, provider_name, messages, system, query, source,
     voice, on_tool_start, on_tool_result, cancel_event, excluded,
-    unlocked_tools, actions_taken, action_records, scratch_key,
+    unlocked_tools, actions_taken, action_records, scratch_key, attempts,
 ) -> str:
     from .memory import scratchpad
 
@@ -286,6 +363,8 @@ def _run_loop(
                 from .memory import store as _mem_store
 
                 _mem_store.log_actions(exchange_id, action_records, source)
+            # Distil this run's tool mistakes into durable lessons.
+            _flush_lessons(attempts)
             if should_consolidate():
                 trigger_background_consolidation()
             return response.content
@@ -326,12 +405,20 @@ def _run_loop(
                     else "refused" if result.startswith("refused:")
                     else "ok"
                 )
+                # Stored args/results are far longer than the 60-char
+                # introspection preview: this row is what consolidation later
+                # mines for reusable knowledge, and a truncated argument list
+                # can't teach which parameters actually worked. (It never goes
+                # into a prompt verbatim, so the extra size costs nothing per
+                # turn, and store.log_actions redacts secrets on the way in.)
                 action_records.append({
                     "tool_name": call.name,
-                    "args_preview": _preview(call.arguments),
+                    "args_preview": _preview(call.arguments, max_len=_STORED_ARG_CHARS),
                     "status": _status_word,
                     "duration_ms": _duration_ms,
+                    "result_preview": result[:_STORED_RESULT_CHARS],
                 })
+                _note_attempt(attempts, call.name, call.arguments, _status_word, result)
             # A tool call can fail (unknown tool, bad args, a raised exception —
             # execute() turns all of these into a string starting "error:" or
             # "refused:") without raising, so "tool X done" was printed even on

@@ -10,6 +10,7 @@ Runnable directly: `python -m orchestrator.memory.consolidate`.
 """
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ from ..config import load_provider
 from ..providers.base import Message
 from . import store
 from .embeddings import embed
+from .redact import looks_volatile
 
 _CONSOLIDATION_THRESHOLD = 5
 _MEMORY_TYPES = {"user", "project", "feedback", "reference"}
@@ -50,6 +52,8 @@ Types:
 
 "episodes": array of coherent work-arcs / stories worth remembering AS a narrative — a debugging session, building a feature, making a decision, solving a problem together. Each: {"title": "self-explanatory short title", "narrative": "2-4 sentences telling what happened, with a beginning and an end", "outcome": "how it ended / what was achieved or decided", "entities": ["Entity", ...]}. This is the "remember when we fixed that payment thing" layer. ONLY include an episode when the exchanges genuinely form a memorable arc — for casual or trivial Q&A, return an empty array. Most small batches have no episode.
 
+"lessons": array of durable HOW-TO knowledge learned from the tool calls shown below — the pathway that finally worked, so it doesn't have to be rediscovered by trial and error next time. Each: {"tool": "the tool name it applies to", "lesson": "one imperative sentence: to do X with this tool, do Y"}. Extract one when the calls show a non-obvious multi-step pathway (call A to start something, then poll B for its result), a parameter shape that had to be gotten right, or an approach that failed and the one that replaced it. Write it GENERALLY — about the method, never about the one instance it happened to run against. Return an empty array if the calls were routine and taught nothing.
+
 Do NOT extract:
 - One-off factual answers ("user asked what 5*5 is") — not durable, not about the user.
 - Anything easily re-derived by running a tool again.
@@ -57,7 +61,9 @@ Do NOT extract:
 - Live integration inventories: which accounts/boards/calendars are linked, auth/login status, "what's currently connected" — those change and must be re-fetched live via the tool's list action, never stored.
 - Anything an existing similar memory already covers.
 
-If nothing is worth remembering, return {"facts": [], "relations": []} — that's the common case, don't force entries.
+CRITICAL — durable knowledge only, never live values. Record HOW something is done and WHAT things are (a method, a pathway, an identifier that persists, where an app is installed). NEVER record a value that is only true right now: API tokens, keys, passwords, IP addresses, session/command ids, current status (running/stopped/up/down), counts of unread things, or anything you would have to re-check to trust. Those go stale immediately and would later be reported as fact when they are wrong. If a fact would need re-verifying to be trusted, leave it out.
+
+If nothing is worth remembering, return {"facts": [], "relations": [], "episodes": [], "lessons": []} — that's the common case, don't force entries.
 """
 
 _SUMMARY_SYSTEM_PROMPT = """\
@@ -65,11 +71,38 @@ You maintain a one-paragraph running summary of a single entity (a person, proje
 """
 
 
+_MAX_ACTIONS_IN_PROMPT = 60
+
+
 def _build_extraction_prompt(exchanges: list[dict]) -> str:
+    """Show the extractor the tool calls, not just the question and answer.
+
+    The reusable knowledge — which pathway worked, which parameters were
+    required, what had to be polled — exists only in the calls. Feeding just
+    query/response (the original behaviour) meant every hard-won pathway was
+    invisible to memory and got rediscovered from scratch on the next request.
+    """
     parts = []
+    actions_by_exchange: dict[int, list[dict]] = {}
+    ids = [ex["id"] for ex in exchanges if ex.get("id") is not None]
+    if ids:
+        for a in store.actions_for_exchanges(ids):
+            actions_by_exchange.setdefault(a["exchange_id"], []).append(a)
+
+    shown = 0
     for i, ex in enumerate(exchanges, 1):
-        parts.append(f"{i}. User asked: {ex['query']}\n   Assistant answered: {ex['response']}")
-    return "Recent exchanges:\n\n" + "\n\n".join(parts)
+        block = [f"{i}. User asked: {ex['query']}\n   Assistant answered: {ex['response']}"]
+        for a in actions_by_exchange.get(ex.get("id"), []):
+            if shown >= _MAX_ACTIONS_IN_PROMPT:
+                break
+            shown += 1
+            flag = "" if a["status"] == "ok" else f" [{a['status']}]"
+            line = f"   - called {a['tool_name']}({a['args_preview'] or ''}){flag}"
+            if a.get("result_preview"):
+                line += f"\n     -> {a['result_preview'][:300]}"
+            block.append(line)
+        parts.append("\n".join(block))
+    return "Recent exchanges (with the tool calls made):\n\n" + "\n\n".join(parts)
 
 
 def _parse_json(text: str):
@@ -145,6 +178,13 @@ def _store_fact(existing: list[dict], fact: dict) -> tuple[int | None, set[int]]
     type_ = fact.get("type")
     if not content or type_ not in _MEMORY_TYPES:
         return None, set()
+    # Enforce the durable-only rule in code, not just in the prompt: a fact
+    # carrying a live value (token, IP, current status) must never be written,
+    # because it would later be recalled and stated as current fact when it has
+    # already changed. Erring toward forgetting costs one tool call; erring
+    # toward remembering costs a confidently wrong answer.
+    if looks_volatile(content):
+        return None, set()
     try:
         confidence = float(fact.get("confidence", 0.7))
     except (TypeError, ValueError):
@@ -202,6 +242,28 @@ def _attach_entities(memory_id: int | None, fact: dict) -> set[int]:
     return entity_ids
 
 
+_ACTION_RE = re.compile(r"\baction=([A-Za-z0-9_.\-]+)")
+_OPERATION_RE = re.compile(r"\boperation=([A-Za-z0-9_.\-]+)")
+
+
+def _step_label(record: dict) -> str:
+    """Name one step of a workflow.
+
+    The tool name alone is far too coarse: most real pathways run entirely
+    through a single multi-action tool, so a sequence of them looks like one
+    repeated step and carries no information. Including the specific operation
+    (`action=` / `operation=` in the recorded arguments) is what turns
+    "aws_integration, aws_integration" into a reusable recipe. Falls back to
+    the bare tool name for single-purpose tools.
+    """
+    tool = record.get("tool_name") or "tool"
+    args = record.get("args_preview") or ""
+    action = _ACTION_RE.search(args)
+    operation = _OPERATION_RE.search(args)
+    parts = [p.group(1) for p in (action, operation) if p]
+    return f"{tool}({'.'.join(parts)})" if parts else tool
+
+
 def mine_procedures() -> int:
     """Learn recurring workflows from the structured action log: within each
     exchange, the ordered run of SUCCESSFUL tool calls is a mini-workflow; its
@@ -220,12 +282,16 @@ def mine_procedures() -> int:
     for r in records:
         if r["status"] != "ok" or r["exchange_id"] is None:
             continue
-        by_exchange.setdefault(r["exchange_id"], []).append(r["tool_name"])
+        by_exchange.setdefault(r["exchange_id"], []).append(_step_label(r))
 
     recorded = 0
     for _eid, seq in by_exchange.items():
-        # Collapse immediate repeats — "cursor_agent, cursor_agent" is the same
-        # step, not a two-step workflow.
+        # Collapse immediate repeats of the SAME STEP — polling one operation
+        # four times is still one step. Because a step now carries its action,
+        # a genuine pathway through a single tool (send a command, then poll a
+        # different operation for the result) survives instead of collapsing to
+        # one useless entry, which is what made earlier mining produce nothing
+        # but bare tool names.
         collapsed = [t for i, t in enumerate(seq) if i == 0 or t != seq[i - 1]]
         if len(collapsed) < 2:
             continue
@@ -307,6 +373,23 @@ def main() -> None:
         if store.insert_episode(title, narrative, outcome, emb, ent_ids, None, None) is not None:
             episodes_saved += 1
 
+    # lessons — durable "how to actually do this" knowledge mined from the
+    # tool calls, so a pathway found once isn't rediscovered every time.
+    lessons_saved = 0
+    for lesson in parsed.get("lessons", []):
+        if not isinstance(lesson, dict):
+            continue
+        tool = (lesson.get("tool") or "").strip()
+        text = (lesson.get("lesson") or "").strip()
+        if not tool or not text:
+            continue
+        # Second line of defence behind the prompt rule: never persist a lesson
+        # that carries a live value (a token, an address, a current status).
+        if looks_volatile(text):
+            continue
+        store.record_lesson(tool, text)
+        lessons_saved += 1
+
     # rolling per-entity summaries
     for eid, name in touched_entities.items():
         _refresh_entity_summary(provider, eid, name)
@@ -318,7 +401,8 @@ def main() -> None:
     print(
         f"[memory] consolidated {len(exchanges)} exchange(s): {saved} memor"
         f"{'y' if saved == 1 else 'ies'}, {len(touched_entities)} entit"
-        f"{'y' if len(touched_entities) == 1 else 'ies'} touched, {episodes_saved} episode(s)",
+        f"{'y' if len(touched_entities) == 1 else 'ies'} touched, {episodes_saved} episode(s), "
+        f"{lessons_saved} lesson(s)",
         file=sys.stderr,
     )
 

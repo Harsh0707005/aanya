@@ -1,6 +1,8 @@
 import os
 import sys
 
+from .redact import redact
+
 try:
     import psycopg
 except ImportError:
@@ -127,6 +129,22 @@ CREATE TABLE IF NOT EXISTS procedures (
     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (steps)
 );
+
+-- Durable "how to use this tool correctly" knowledge, learned from a call that
+-- FAILED on a usage error followed by one that worked. Keyed per tool so it can
+-- be injected only when that tool is actually on the table.
+CREATE TABLE IF NOT EXISTS lessons (
+    id SERIAL PRIMARY KEY,
+    tool_name TEXT NOT NULL,
+    lesson TEXT NOT NULL,
+    support_count INTEGER NOT NULL DEFAULT 1,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tool_name, lesson)
+);
+CREATE INDEX IF NOT EXISTS lessons_tool_idx ON lessons (tool_name);
+
+ALTER TABLE actions ADD COLUMN IF NOT EXISTS result_preview TEXT;
 
 CREATE TABLE IF NOT EXISTS memory_state (
     id INTEGER PRIMARY KEY DEFAULT 1,
@@ -565,7 +583,7 @@ def exchanges_since_marker() -> tuple[list[dict], int]:
         if not rows:
             return [], marker
         max_id = max(r[0] for r in rows)
-        return [{"query": r[1], "response": r[2]} for r in rows], max_id
+        return [{"id": r[0], "query": r[1], "response": r[2]} for r in rows], max_id
     except Exception as exc:
         print(f"[orchestrator] warning: failed to read exchanges for consolidation: {exc}", file=sys.stderr)
         return [], 0
@@ -599,7 +617,12 @@ def advance_consolidation_marker(through_id: int) -> None:
 
 def log_actions(exchange_id: int | None, records: list[dict], source: str | None) -> None:
     """Bulk-insert one row per tool call for the just-logged exchange. Each
-    record: {tool_name, args_preview, status, duration_ms}. Best-effort."""
+    record: {tool_name, args_preview, status, duration_ms, result_preview}.
+
+    Arguments AND results are stored (redacted) because that's where the
+    reusable knowledge lives — which parameters actually worked, and what a
+    pathway returned. Without the result, consolidation can't tell a successful
+    approach from a useless one. Best-effort."""
     if not records:
         return
     conn = _connect()
@@ -608,17 +631,105 @@ def log_actions(exchange_id: int | None, records: list[dict], source: str | None
     try:
         with conn.cursor() as cur:
             cur.executemany(
-                "INSERT INTO actions (exchange_id, tool_name, args_preview, status, duration_ms, source) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
+                "INSERT INTO actions (exchange_id, tool_name, args_preview, status, "
+                "duration_ms, source, result_preview) VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 [
-                    (exchange_id, r.get("tool_name"), r.get("args_preview"),
-                     r.get("status", "ok"), r.get("duration_ms"), source)
+                    (exchange_id, r.get("tool_name"), redact(r.get("args_preview")),
+                     r.get("status", "ok"), r.get("duration_ms"), source,
+                     redact(r.get("result_preview")))
                     for r in records
                 ],
             )
         conn.commit()
     except Exception as exc:
         print(f"[orchestrator] warning: failed to log actions: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+# ---------------- tool-usage lessons ----------------
+
+def record_lesson(tool_name: str, lesson: str) -> None:
+    """Save (or reinforce) a durable 'how to call this tool correctly' note."""
+    tool_name, lesson = (tool_name or "").strip(), (lesson or "").strip()
+    if not tool_name or not lesson:
+        return
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO lessons (tool_name, lesson) VALUES (%s, %s) "
+                "ON CONFLICT (tool_name, lesson) DO UPDATE SET "
+                "support_count = lessons.support_count + 1, last_seen_at = now()",
+                (tool_name, redact(lesson)),
+            )
+        conn.commit()
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to record lesson: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
+    """Lessons for the given tools, most-reinforced first — injected into the
+    prompt only for tools actually available this run, so the hint stays small
+    and relevant however many tools exist."""
+    names = [n for n in (tool_names or []) if n]
+    if not names:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT tool_name, lesson, support_count FROM ("
+                "  SELECT tool_name, lesson, support_count,"
+                "         row_number() OVER (PARTITION BY tool_name"
+                "                            ORDER BY support_count DESC, last_seen_at DESC) AS rn"
+                "  FROM lessons WHERE tool_name = ANY(%s)"
+                ") ranked WHERE rn <= %s ORDER BY tool_name, support_count DESC",
+                (names, limit_per_tool),
+            )
+            return [{"tool_name": r[0], "lesson": r[1], "support_count": r[2]} for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def all_lessons() -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, tool_name, lesson, support_count FROM lessons "
+                "ORDER BY support_count DESC, last_seen_at DESC"
+            )
+            return [{"id": r[0], "tool_name": r[1], "lesson": r[2], "support_count": r[3]}
+                    for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def delete_lesson(lesson_id: int) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM lessons WHERE id = %s", (lesson_id,))
+            deleted = cur.rowcount > 0
+        conn.commit()
+        return deleted
+    except Exception:
+        return False
     finally:
         conn.close()
 
@@ -664,6 +775,35 @@ def query_actions(
         conn.close()
 
 
+def actions_for_exchanges(exchange_ids: list[int], limit: int = 200) -> list[dict]:
+    """The tool calls belonging to the given exchanges, oldest-first — the raw
+    material consolidation needs to learn HOW something was done. Without this,
+    extraction only ever sees the question and the final answer, and every
+    pathway, parameter and dead end is invisible to memory."""
+    ids = [i for i in (exchange_ids or []) if i is not None]
+    if not ids:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT exchange_id, tool_name, args_preview, status, result_preview "
+                "FROM actions WHERE exchange_id = ANY(%s) ORDER BY id ASC LIMIT %s",
+                (ids, limit),
+            )
+            return [
+                {"exchange_id": r[0], "tool_name": r[1], "args_preview": r[2],
+                 "status": r[3], "result_preview": r[4]}
+                for r in cur.fetchall()
+            ]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
 def action_tool_counts(since_minutes: int | None = None) -> list[tuple[str, int]]:
     """(tool_name, count) grouped, most-used first — for 'what have you been doing'."""
     conn = _connect()
@@ -698,8 +838,12 @@ def actions_since_mined() -> tuple[list[dict], int]:
             cur.execute("SELECT mined_through_action_id FROM memory_state WHERE id = 1")
             row = cur.fetchone()
             marker = row[0] if row else 0
+            # args_preview comes along so mining can key on the SPECIFIC
+            # operation (e.g. the `action=` within a multi-action tool), not
+            # just the tool name — otherwise a whole pathway through one tool
+            # is indistinguishable from a single step.
             cur.execute(
-                "SELECT id, exchange_id, tool_name, status FROM actions "
+                "SELECT id, exchange_id, tool_name, status, args_preview FROM actions "
                 "WHERE id > %s ORDER BY id ASC",
                 (marker,),
             )
@@ -707,7 +851,8 @@ def actions_since_mined() -> tuple[list[dict], int]:
         if not rows:
             return [], marker
         records = [
-            {"id": r[0], "exchange_id": r[1], "tool_name": r[2], "status": r[3]}
+            {"id": r[0], "exchange_id": r[1], "tool_name": r[2], "status": r[3],
+             "args_preview": r[4]}
             for r in rows
         ]
         return records, rows[-1][0]
@@ -834,6 +979,33 @@ def record_procedure(steps_json: str) -> None:
         conn.close()
 
 
+def reset_procedures() -> int:
+    """Drop every mined procedure and rewind the mining marker so the action
+    log is re-mined from scratch.
+
+    Needed when the definition of a "step" changes: rows mined under the old
+    definition (bare tool names) aren't comparable to the new ones (tool +
+    operation), and because they accumulated support first they would outrank
+    and hide the richer ones forever. Procedures are purely derived data —
+    everything here is rebuilt from `actions` — so this loses nothing.
+    Returns how many rows were removed."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM procedures")
+            removed = cur.rowcount
+            cur.execute("UPDATE memory_state SET mined_through_action_id = 0 WHERE id = 1")
+        conn.commit()
+        return removed
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to reset procedures: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
+
 def top_procedures(min_support: int = 3, limit: int = 20) -> list[dict]:
     conn = _connect()
     if conn is None:
@@ -893,6 +1065,7 @@ def clear_all() -> tuple[int, int] | None:
             cur.execute("DELETE FROM episodes")
             cur.execute("DELETE FROM actions")
             cur.execute("DELETE FROM procedures")
+            cur.execute("DELETE FROM lessons")
             cur.execute("UPDATE memory_state SET consolidated_through_id = 0 WHERE id = 1")
         conn.commit()
         return exchange_count, memory_count

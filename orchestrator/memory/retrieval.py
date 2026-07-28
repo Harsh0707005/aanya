@@ -191,6 +191,15 @@ def learned_workflows(min_support: int = 3, limit: int = 5) -> str:
     return "\n".join(lines)
 
 
+def tool_lessons(tool_names, limit: int = 8) -> str:
+    """Compact block of 'how to call this tool correctly' notes for the tools
+    available this run, learned from calls that previously failed on a usage
+    error. Empty when nothing has been learned — silent until there's something
+    real to say."""
+    rows = store.lessons_for_tools(tool_names)
+    return "\n".join(f"- {r['lesson']}" for r in rows[:limit])
+
+
 def relevant_memories(query: str) -> str:
     """Formatted block for the system prompt: relevant entity summaries (a cheap
     'what is this thing'), the specific memories, and any relevant past episodes
