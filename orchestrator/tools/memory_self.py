@@ -94,6 +94,9 @@ register(Tool(
         "required": ["content"],
     },
     handler=_remember,
+    # Not concurrency-safe: read-modify-write on shared memory (reads current
+    # memories, then writes) — parallel calls would defeat dedup/supersession.
+    parallel_safe=False,
 ))
 
 register(Tool(
@@ -128,6 +131,9 @@ register(Tool(
         "required": ["memory_id", "new_content"],
     },
     handler=_update_memory,
+    # Not concurrency-safe: read-modify-write on shared memory (reads current
+    # memories, then writes) — parallel calls would defeat dedup/supersession.
+    parallel_safe=False,
 ))
 
 register(Tool(
@@ -143,4 +149,7 @@ register(Tool(
         "required": ["memory_id"],
     },
     handler=_forget,
+    # Not concurrency-safe: read-modify-write on shared memory (reads current
+    # memories, then writes) — parallel calls would defeat dedup/supersession.
+    parallel_safe=False,
 ))

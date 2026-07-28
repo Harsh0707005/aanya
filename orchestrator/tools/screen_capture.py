@@ -60,5 +60,7 @@ register(
             "required": ["question"],
         },
         handler=_screen_capture,
+        # Not concurrency-safe: drives one exclusive resource (the screen / an interactive selector).
+        parallel_safe=False,
     )
 )

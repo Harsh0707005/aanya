@@ -207,5 +207,7 @@ register(
             "required": ["prompt"],
         },
         handler=_cursor_agent,
+        # Not concurrency-safe: spawns a long autonomous agent that mutates the workspace.
+        parallel_safe=False,
     )
 )

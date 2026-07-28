@@ -29,6 +29,15 @@ def registered_names() -> set[str]:
     return set(_REGISTRY)
 
 
+def parallel_safe(name: str) -> bool:
+    """Whether `name` may run concurrently with other tool calls (see
+    Tool.parallel_safe). An unknown tool is reported safe — execute() will
+    return its 'unknown tool' error anyway, and one bad name shouldn't
+    serialize an otherwise parallelizable batch."""
+    tool = _REGISTRY.get(name)
+    return True if tool is None else tool.parallel_safe
+
+
 def _validate_arguments(name: str, tool: Tool, arguments: dict) -> str | None:
     """Reject a call whose arguments don't match the tool's declared schema,
     returning a corrective error (or None if valid). This is the hard guarantee

@@ -13,6 +13,7 @@ from .providers.base import Message
 from .system_prompt import load_system_prompt
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute
+from .tools.registry import parallel_safe as tool_parallel_safe
 
 # Raised 12 -> 30: a real background task (fix a scraper and verify it, do
 # multi-source research, build+test a tool) legitimately needs many steps, and
@@ -46,19 +47,16 @@ _LIGHTWEIGHT_DISCLOSURE_THRESHOLD = 25
 
 # When a single model response requests several tool calls, they're independent
 # by construction (the model chose them without seeing each other's results), so
-# they can run concurrently instead of one-at-a-time. Observed motivating case:
-# listing EC2 instances across 18 AWS regions arrived as 18 calls in ONE
-# response and took 18 sequential round trips to the AWS API. Tool work here is
-# IO-bound (HTTP/subprocess), so threads are the right primitive — same
-# reasoning as the background-worker pool.
+# they can run concurrently instead of one-at-a-time. Tool work here is IO-bound
+# (HTTP/subprocess), so threads are the right primitive — same reasoning as the
+# background-worker pool. The cap also bounds how hard a fan-out hammers a
+# remote API, which matters for rate limits.
+#
+# Which tools may run concurrently is NOT decided here: each tool declares it
+# via Tool.parallel_safe, queried through the registry. The core deliberately
+# knows no tool names — tools are auto-discovered and can be machine-generated
+# at runtime, so any list kept here would be permanently incomplete.
 _MAX_PARALLEL_TOOLS = 8
-
-# Tools never run concurrently with anything else: autonomous coding agents and
-# the tool-builder. Each spawns a long subprocess that mutates the workspace or
-# the tool registry, so two at once can corrupt each other's work — exactly the
-# "two claude_code instances editing the same repo" failure seen before. A batch
-# containing any of these runs sequentially, as it always did.
-_SERIAL_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
 
 
 def _status(msg: str) -> None:
@@ -104,8 +102,8 @@ def _run_parallel(calls, source, on_tool_start) -> list[tuple[str, int]]:
         _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
     if on_tool_start:
         # Once per DISTINCT tool, not once per call: in voice mode this hook
-        # speaks a progress phrase, and 18 copies of "Using aws integration."
-        # would be unbearable.
+        # speaks a progress phrase, and a fan-out of N calls to one tool would
+        # otherwise say the same sentence N times.
         for name in dict.fromkeys(c.name for c in calls):
             on_tool_start(name)
 
@@ -300,7 +298,7 @@ def _run_loop(
         # (call, see result, decide next) and is unaffected.
         calls = response.tool_calls
         batch = None
-        if len(calls) > 1 and not any(c.name in _SERIAL_TOOLS for c in calls):
+        if len(calls) > 1 and all(tool_parallel_safe(c.name) for c in calls):
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
             batch = _run_parallel(calls, source, on_tool_start)

@@ -32,6 +32,7 @@ Rules the new tool MUST follow:
 - Call `register(Tool(name=..., description=..., parameters=<JSON Schema dict>, handler=<your function>))` at module level (top level, runs on import).
 - `parameters` is a JSON Schema object of type "object" describing the arguments, with a "required" list — and the "required" list must be accurate: if your handler unconditionally needs a value to do anything useful, it belongs in "required", not left optional. A caller only has the schema to go on; an optional-looking parameter that's actually mandatory will get called incorrectly.
 - If the tool takes no arguments, use an empty properties object and an empty required list.
+- `Tool(...)` also accepts `parallel_safe` (defaults to True). Several tool calls from one model response are executed CONCURRENTLY, which is what makes fan-out fast — so leave the default for ordinary independent work (HTTP/API calls, reads, lookups). Pass `parallel_safe=False` ONLY if two calls running at the same time could corrupt something: the tool spawns a long autonomous agent or subprocess that mutates a shared workspace, does a read-modify-write on shared state (reads current values, then writes them back), or drives a single exclusive resource (an interactive prompt, the screen). Most tools should keep the default.
 - `description` is what the LLM reads to decide when to use the tool — make it clear and specific.
 - Import `Tool` from `.base` and `register` from `.registry`, exactly as the template does.
 - Multi-account or multi-resource integrations (OAuth accounts, boards, workspaces, etc.) MUST expose a live inventory action — conventionally `list_accounts` for named accounts, or `list_boards` / equivalent for resources — that discovers current state from env/tokens/API at call time. Never hardcode an account/resource list in the tool or its description; the orchestrator will call this action whenever the user asks what's available.
@@ -198,5 +199,7 @@ register(
             "required": ["name", "description", "specification", "example_requests"],
         },
         handler=_create_tool,
+        # Not concurrency-safe: builds a tool via a long agent run and mutates the tool registry.
+        parallel_safe=False,
     )
 )
