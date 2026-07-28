@@ -1,3 +1,6 @@
+import inspect
+import threading
+
 from .base import Tool
 
 _REGISTRY: dict[str, Tool] = {}
@@ -67,7 +70,19 @@ def _validate_arguments(name: str, tool: Tool, arguments: dict) -> str | None:
     )
 
 
-def execute(name: str, arguments: dict) -> str:
+def _accepts_cancel_event(handler) -> bool:
+    """Whether `handler` opted into runtime cancellation by declaring a
+    `cancel_event` parameter. This is never something the MODEL passes (it's
+    not part of the tool's JSON-schema arguments) — it's plumbing execute()
+    injects only for handlers that ask for it, so ordinary tools are
+    unaffected and no tool names need to be known here."""
+    try:
+        return "cancel_event" in inspect.signature(handler).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def execute(name: str, arguments: dict, cancel_event: "threading.Event | None" = None) -> str:
     try:
         tool = _REGISTRY[name]
     except KeyError:
@@ -76,6 +91,8 @@ def execute(name: str, arguments: dict) -> str:
     if validation_error is not None:
         return validation_error
     try:
+        if cancel_event is not None and _accepts_cancel_event(tool.handler):
+            return tool.handler(**arguments, cancel_event=cancel_event)
         return tool.handler(**arguments)
     except Exception as exc:
         return f"error: tool '{name}' failed: {exc}"

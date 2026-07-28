@@ -2,6 +2,8 @@ import os
 import re
 import shlex
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 from .base import Tool
@@ -146,7 +148,7 @@ def _format_output(returncode: int, stdout: str, stderr: str) -> str:
     return body
 
 
-def _run_shell(command: str, cwd: str | None = None) -> str:
+def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
     command = (command or "").strip()
     if not command:
         return "error: no command given"
@@ -164,20 +166,53 @@ def _run_shell(command: str, cwd: str | None = None) -> str:
         return err
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             command,
             shell=True,
             cwd=workdir,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
-        return f"error: command timed out after {_TIMEOUT_SECONDS}s"
     except Exception as exc:
         return f"error: failed to run command: {exc}"
 
-    return _format_output(proc.returncode, proc.stdout, proc.stderr)
+    timed_out = False
+    cancelled = False
+
+    # Poll (not subprocess.run(timeout=...)) so a cancel_event set mid-command
+    # (the user cancelled the task this shell call belongs to) kills it
+    # promptly instead of only the fixed 60s timeout being able to stop it —
+    # same pattern as cursor_agent/claude_code, applied here since run_shell
+    # can also run something long (a build, a slow query) for the full 60s.
+    def _watchdog() -> None:
+        nonlocal timed_out, cancelled
+        deadline = time.monotonic() + _TIMEOUT_SECONDS
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                proc.kill()
+                return
+            if time.monotonic() >= deadline:
+                timed_out = True
+                proc.kill()
+                return
+            time.sleep(0.25)
+
+    watchdog = threading.Thread(target=_watchdog, daemon=True)
+    watchdog.start()
+
+    try:
+        stdout, stderr = proc.communicate()
+    except Exception as exc:
+        proc.kill()
+        return f"error: failed to run command: {exc}"
+
+    if cancelled:
+        return "(cancelled)"
+    if timed_out:
+        return f"error: command timed out after {_TIMEOUT_SECONDS}s"
+    return _format_output(proc.returncode, stdout, stderr)
 
 
 register(

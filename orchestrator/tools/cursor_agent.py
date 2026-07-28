@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from .base import Tool
@@ -68,7 +69,7 @@ def _assistant_text(event: dict) -> str | None:
     return text or None
 
 
-def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
+def _cursor_agent(prompt: str, workspace: str | None = None, cancel_event=None) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
         return err
@@ -95,51 +96,74 @@ def _cursor_agent(prompt: str, workspace: str | None = None) -> str:
         return "error: cursor-agent is not installed or not on PATH"
 
     timed_out = False
+    cancelled = False
 
-    def _kill_on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        proc.kill()
+    # A single polling watchdog thread, not a one-shot Timer, because it has to
+    # react to TWO independent stop conditions: the fixed timeout, and the
+    # task's cancel_event being set by the user mid-run (e.g. "cancel that,
+    # build with claude instead"). `for line in proc.stdout` below blocks on
+    # readline and cannot itself notice cancel_event if cursor-agent goes quiet
+    # between events — only something outside that loop, polling on its own
+    # schedule, can kill the process promptly regardless of how the subprocess
+    # is behaving. Checked every 0.25s so a cancellation takes effect almost
+    # immediately rather than only at the next event or the 900s timeout.
+    def _watchdog() -> None:
+        nonlocal timed_out, cancelled
+        deadline = time.monotonic() + _TIMEOUT_SECONDS
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                proc.kill()
+                return
+            if time.monotonic() >= deadline:
+                timed_out = True
+                proc.kill()
+                return
+            time.sleep(0.25)
 
-    timer = threading.Timer(_TIMEOUT_SECONDS, _kill_on_timeout)
-    timer.start()
+    watchdog = threading.Thread(target=_watchdog, daemon=True)
+    watchdog.start()
 
     result_text = None
     is_error = False
     last_assistant = None  # cursor's own running summary, as a fallback
     last_raw = None        # last non-JSON stdout line, for diagnostics
-    try:
-        for line in proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                last_raw = line
-                continue
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            last_raw = line
+            continue
 
-            etype = event.get("type")
-            if etype == "tool_call" and event.get("subtype") == "started":
-                desc = _describe(event)
-                if desc:
-                    from .. import ui
+        etype = event.get("type")
+        if etype == "tool_call" and event.get("subtype") == "started":
+            desc = _describe(event)
+            if desc:
+                from .. import ui
 
-                    print(
-                        ui.sub_status_line(ui.current_label(), f"cursor-agent: {desc}"),
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            elif etype == "assistant":
-                last_assistant = _assistant_text(event) or last_assistant
-            elif etype == "result":
-                result_text = event.get("result", "")
-                is_error = bool(event.get("is_error"))
+                print(
+                    ui.sub_status_line(ui.current_label(), f"cursor-agent: {desc}"),
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif etype == "assistant":
+            last_assistant = _assistant_text(event) or last_assistant
+        elif etype == "result":
+            result_text = event.get("result", "")
+            is_error = bool(event.get("is_error"))
 
-        proc.wait()
-    finally:
-        timer.cancel()
+    proc.wait()
 
+    if cancelled:
+        # Not an "error:"/"refused:" result — this was a deliberate user
+        # cancellation, not a failure, so it must not trigger the tool-failed
+        # status line/announcement. core.run's own cancel_event check (right
+        # after this call returns) is what actually stops the run; this string
+        # is mostly for the action log, since the model rarely sees it.
+        return "(cancelled)"
     if timed_out:
         return f"error: cursor-agent timed out after {_TIMEOUT_SECONDS}s"
     if result_text is not None:

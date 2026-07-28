@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 from .base import Tool
 from .cursor_agent import _resolve_workspace  # reuse identical workspace handling
@@ -66,7 +67,7 @@ def _assistant_text(event: dict) -> str | None:
     return text or None
 
 
-def _claude_code(prompt: str, workspace: str | None = None, model: str | None = None) -> str:
+def _claude_code(prompt: str, workspace: str | None = None, model: str | None = None, cancel_event=None) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
         return err
@@ -96,52 +97,70 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
         return "error: claude (Claude Code) is not installed or not on PATH"
 
     timed_out = False
+    cancelled = False
 
-    def _kill_on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        proc.kill()
+    # Polling watchdog, not a one-shot Timer — see cursor_agent.py for the full
+    # rationale (same pattern, mirrored here). It must react to two independent
+    # stop conditions (timeout, and cancel_event set mid-run by the user), and
+    # `for line in proc.stdout` below can't itself notice cancel_event while
+    # blocked on readline with the subprocess quiet.
+    def _watchdog() -> None:
+        nonlocal timed_out, cancelled
+        deadline = time.monotonic() + _TIMEOUT_SECONDS
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                proc.kill()
+                return
+            if time.monotonic() >= deadline:
+                timed_out = True
+                proc.kill()
+                return
+            time.sleep(0.25)
 
-    timer = threading.Timer(_TIMEOUT_SECONDS, _kill_on_timeout)
-    timer.start()
+    watchdog = threading.Thread(target=_watchdog, daemon=True)
+    watchdog.start()
 
     result_text: str | None = None
     is_error = False
     last_assistant = None  # claude-code's own running summary, as a fallback
     last_raw = None        # last non-JSON stdout line, for diagnostics
-    try:
-        for line in proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                # non-JSON lines (e.g. a stderr warning) — keep as diagnostic
-                last_raw = line
-                continue
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            # non-JSON lines (e.g. a stderr warning) — keep as diagnostic
+            last_raw = line
+            continue
 
-            etype = event.get("type")
-            if etype == "assistant":
-                desc = _describe(event)
-                if desc:
-                    from .. import ui
+        etype = event.get("type")
+        if etype == "assistant":
+            desc = _describe(event)
+            if desc:
+                from .. import ui
 
-                    print(
-                        ui.sub_status_line(ui.current_label(), f"claude-code: {desc}"),
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                last_assistant = _assistant_text(event) or last_assistant
-            elif etype == "result":
-                result_text = event.get("result", "")
-                subtype = str(event.get("subtype", ""))
-                is_error = bool(event.get("is_error")) or subtype.startswith("error")
+                print(
+                    ui.sub_status_line(ui.current_label(), f"claude-code: {desc}"),
+                    file=sys.stderr,
+                    flush=True,
+                )
+            last_assistant = _assistant_text(event) or last_assistant
+        elif etype == "result":
+            result_text = event.get("result", "")
+            subtype = str(event.get("subtype", ""))
+            is_error = bool(event.get("is_error")) or subtype.startswith("error")
 
-        proc.wait()
-    finally:
-        timer.cancel()
+    proc.wait()
 
+    if cancelled:
+        # Deliberate cancellation, not a failure — must not read as "error:"/
+        # "refused:" (that would wrongly trigger the tool-failed status/
+        # announcement). core.run's own cancel_event check right after this
+        # call is what actually stops the run.
+        return "(cancelled)"
     if timed_out:
         return f"error: claude-code timed out after {_TIMEOUT_SECONDS}s"
     if result_text is not None:

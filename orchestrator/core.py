@@ -88,7 +88,7 @@ def _preview(arguments: dict, max_len: int | None = 60) -> str:
     return ", ".join(parts)
 
 
-def _run_parallel(calls, source, on_tool_start) -> list[tuple[str, int]]:
+def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str, int]]:
     """Execute a batch of independent tool calls concurrently.
 
     Returns (result, duration_ms) per call, in the SAME ORDER as `calls` — the
@@ -114,7 +114,7 @@ def _run_parallel(calls, source, on_tool_start) -> list[tuple[str, int]]:
         ui.set_run_label(source)
         started = time.monotonic()
         try:
-            result = execute(call.name, call.arguments)
+            result = execute(call.name, call.arguments, cancel_event=cancel_event)
         except Exception as exc:  # execute() already traps, but a pool thread must never die
             result = f"error: {exc}"
         return result, int((time.monotonic() - started) * 1000)
@@ -301,7 +301,7 @@ def _run_loop(
         if len(calls) > 1 and all(tool_parallel_safe(c.name) for c in calls):
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
-            batch = _run_parallel(calls, source, on_tool_start)
+            batch = _run_parallel(calls, source, on_tool_start, cancel_event)
 
         for _index, call in enumerate(calls):
             # Stop before executing/speaking the next tool if cancelled mid-turn.
@@ -312,7 +312,7 @@ def _run_loop(
                 if on_tool_start:
                     on_tool_start(call.name)
                 _t0 = time.monotonic()
-                result = execute(call.name, call.arguments)
+                result = execute(call.name, call.arguments, cancel_event=cancel_event)
                 _duration_ms = int((time.monotonic() - _t0) * 1000)
             else:
                 result, _duration_ms = batch[_index]
