@@ -1,0 +1,25 @@
+[Unit]
+Description=aanya orchestrator HTTP server
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=/opt/aanya
+EnvironmentFile=/opt/aanya/.env
+ExecStart=/opt/aanya/.venv/bin/aanya-server
+Restart=always
+RestartSec=5
+# Logs go to the journal: journalctl -u aanya-server -f
+StandardOutput=journal
+StandardError=journal
+
+# Hardening. NOT NoNewPrivileges/ProtectHome-strict: aanya legitimately runs
+# subprocesses (coding agents, shell) and writes under the home dir for tool
+# state, so over-restricting here would break real functionality.
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

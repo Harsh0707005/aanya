@@ -1,0 +1,23 @@
+# Terminates TLS (auto Let's Encrypt) and proxies to aanya on loopback.
+# The app itself binds 127.0.0.1 only, so this is the sole public entry point.
+aanya.example.com {
+	encode zstd gzip
+
+	# Pass the real client IP through so the app's per-IP rate limiting and
+	# brute-force lockout apply per caller, not to the proxy as a whole.
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-For {remote_host}
+	}
+
+	# The agent loop can legitimately take minutes on a heavy request.
+	timeouts {
+		read_body 5m
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+}

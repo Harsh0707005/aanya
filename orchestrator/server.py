@@ -1,0 +1,275 @@
+"""`aanya-server` — aanya as an HTTP service, so she's reachable from a phone
+or any device instead of only the machine she's installed on.
+
+Deliberately a thin layer: it authenticates the caller and hands the text to
+the SAME `core.run()` every other entry point uses (CLI, voice, chat). No agent
+logic lives here — a request through this API behaves exactly like a request
+typed into `aanya-chat`, including background tasks, schedules, and memory.
+
+Endpoints:
+    GET  /health          — liveness + which capabilities this host has (no auth)
+    POST /ask             — {"text": "..."} -> {"answer": "..."}  (the main one)
+    GET  /tasks           — background tasks and their status/results
+    GET  /tasks/{id}      — one task
+    POST /tasks/{id}/cancel
+    GET  /schedules       — scheduled jobs
+    GET  /                — a minimal phone-friendly web UI
+
+Auth: a bearer token in `Authorization: Bearer <token>`, compared in constant
+time against AANYA_API_TOKEN. This endpoint spends real money per call and can
+run shell commands, so it also rate-limits and locks out an IP after repeated
+bad tokens — access control alone isn't enough when brute force is expensive.
+"""
+
+import os
+import secrets
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from .core import run as core_run
+from .schedules import store as schedule_store
+from .tasks import runner as task_runner
+from .tasks.registry import TaskStatus
+
+# Requests allowed per IP per window. Generous for a personal assistant, low
+# enough that a leaked token can't run up an unbounded API bill unnoticed.
+_RATE_LIMIT_REQUESTS = 30
+_RATE_LIMIT_WINDOW_SECONDS = 60
+
+# After this many bad tokens from one IP, block it for the cooldown. Stops
+# someone grinding through guesses against a public endpoint.
+_MAX_AUTH_FAILURES = 5
+_AUTH_LOCKOUT_SECONDS = 900
+
+_bearer = HTTPBearer(auto_error=False)
+
+_lock = threading.Lock()
+_request_times: dict[str, deque] = defaultdict(deque)
+_auth_failures: dict[str, list] = defaultdict(list)
+_locked_until: dict[str, float] = {}
+
+
+def _client_ip(request: Request) -> str:
+    """Caller's IP. Honours X-Forwarded-For because this runs behind a reverse
+    proxy (Caddy) in the deployed setup — without it every caller would look
+    like 127.0.0.1 and share one rate-limit bucket."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _expected_token() -> str:
+    return os.environ.get("AANYA_API_TOKEN", "").strip()
+
+
+def _check_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    with _lock:
+        times = _request_times[ip]
+        while times and now - times[0] > _RATE_LIMIT_WINDOW_SECONDS:
+            times.popleft()
+        if len(times) >= _RATE_LIMIT_REQUESTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"rate limit: max {_RATE_LIMIT_REQUESTS} requests per "
+                       f"{_RATE_LIMIT_WINDOW_SECONDS}s",
+            )
+        times.append(now)
+
+
+def _record_auth_failure(ip: str) -> None:
+    now = time.monotonic()
+    with _lock:
+        failures = [t for t in _auth_failures[ip] if now - t < _AUTH_LOCKOUT_SECONDS]
+        failures.append(now)
+        _auth_failures[ip] = failures
+        if len(failures) >= _MAX_AUTH_FAILURES:
+            _locked_until[ip] = now + _AUTH_LOCKOUT_SECONDS
+            print(f"[server] locking out {ip} after {len(failures)} bad tokens", file=sys.stderr, flush=True)
+
+
+def _require_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> None:
+    ip = _client_ip(request)
+
+    with _lock:
+        until = _locked_until.get(ip, 0.0)
+        if until and time.monotonic() < until:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="too many failed attempts; try again later",
+            )
+
+    expected = _expected_token()
+    if not expected:
+        # Fail closed. An unset token must never mean "no auth required" — that
+        # would silently expose a shell-capable endpoint to the whole internet.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="server misconfigured: AANYA_API_TOKEN is not set",
+        )
+
+    supplied = credentials.credentials if credentials else ""
+    # compare_digest, not ==, so response time doesn't leak the token prefix.
+    if not supplied or not secrets.compare_digest(supplied, expected):
+        _record_auth_failure(ip)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid or missing bearer token",
+        )
+
+    _check_rate_limit(ip)
+
+
+def headless_excluded_tools() -> set[str]:
+    """Tools that cannot work on this host, excluded so they fail clearly up
+    front instead of erroring confusingly mid-task.
+
+    A server has no screen, so screen_capture is meaningless there. Detected
+    from the platform rather than hardcoded for the deployment, so the same
+    code runs correctly on a Mac (nothing excluded) and on a Linux box.
+    AANYA_HEADLESS=1/0 overrides when the guess is wrong.
+    """
+    override = os.environ.get("AANYA_HEADLESS", "").strip()
+    if override in {"1", "true", "yes"}:
+        headless = True
+    elif override in {"0", "false", "no"}:
+        headless = False
+    else:
+        headless = sys.platform != "darwin"
+    return {"screen_capture"} if headless else set()
+
+
+class AskRequest(BaseModel):
+    text: str = Field(..., min_length=1, description="What to ask aanya.")
+
+
+class AskResponse(BaseModel):
+    answer: str
+
+
+app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.get("/health")
+def health() -> dict:
+    """Unauthenticated liveness check — deliberately leaks nothing sensitive
+    (no token state, no memory contents), just enough to see the process is up
+    and which capabilities this host has."""
+    return {
+        "status": "ok",
+        "platform": sys.platform,
+        "excluded_tools": sorted(headless_excluded_tools()),
+        "database": bool(os.environ.get("DATABASE_URL")),
+    }
+
+
+@app.post("/ask", response_model=AskResponse, dependencies=[Depends(_require_auth)])
+def ask(payload: AskRequest) -> AskResponse:
+    """Run one request through the normal agent loop.
+
+    Defined with `def` (not `async def`) on purpose: core_run blocks for
+    seconds-to-minutes, and FastAPI runs sync endpoints in a threadpool, so a
+    slow request never stalls the event loop or other callers.
+
+    manager=True so heavy work is dispatched to a background task and this
+    returns promptly with an acknowledgement — the caller can then poll /tasks
+    rather than holding an HTTP connection open for minutes.
+    """
+    try:
+        answer = core_run(
+            payload.text,
+            manager=True,
+            source="api",
+            exclude_tools=headless_excluded_tools(),
+        )
+    except Exception as exc:
+        print(f"[server] /ask failed: {exc}", file=sys.stderr, flush=True)
+        raise HTTPException(status_code=500, detail=f"agent error: {exc}") from exc
+    return AskResponse(answer=answer)
+
+
+@app.get("/tasks", dependencies=[Depends(_require_auth)])
+def list_tasks() -> dict:
+    return {"tasks": [t.summary() for t in task_runner.registry().all()]}
+
+
+@app.get("/tasks/{task_id}", dependencies=[Depends(_require_auth)])
+def get_task(task_id: str) -> dict:
+    task = task_runner.registry().get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
+    return task.summary()
+
+
+@app.post("/tasks/{task_id}/cancel", dependencies=[Depends(_require_auth)])
+def cancel_task(task_id: str) -> dict:
+    task = task_runner.registry().get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
+    if task.is_terminal():
+        return {"cancelled": False, "status": task.status.value, "detail": "already finished"}
+    task.cancel_event.set()
+    return {"cancelled": True, "status": TaskStatus.CANCELLED.value}
+
+
+@app.get("/schedules", dependencies=[Depends(_require_auth)])
+def list_schedules() -> dict:
+    return {"schedules": schedule_store.all_schedules()}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    """Minimal phone-friendly UI. The token is entered in the page and kept in
+    localStorage — it is never baked into the served HTML, so this page is safe
+    to load from any device without handing out the token."""
+    from .web_ui import PAGE
+
+    return HTMLResponse(PAGE)
+
+
+@app.exception_handler(HTTPException)
+def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
+
+
+def main() -> None:
+    """Entry point for the `aanya-server` console script."""
+    import uvicorn
+    from dotenv import load_dotenv
+
+    load_dotenv()
+
+    if not _expected_token():
+        print(
+            "error: AANYA_API_TOKEN is not set. Generate one with:\n"
+            "  python -c \"import secrets; print(secrets.token_urlsafe(32))\"\n"
+            "then put it in .env as AANYA_API_TOKEN=...",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    # Scheduled jobs run in-process here, so this one service also gives you
+    # the always-on scheduler (the main reason for putting aanya on a server).
+    from .schedules import runner as schedule_runner
+
+    schedule_runner.start_background()
+
+    host = os.environ.get("AANYA_HOST", "127.0.0.1")
+    port = int(os.environ.get("AANYA_PORT", "8080"))
+    print(f"[server] aanya listening on {host}:{port}", file=sys.stderr, flush=True)
+    uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

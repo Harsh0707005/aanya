@@ -19,6 +19,8 @@ dependencies = [
     "PyNaCl>=1.5",
     "responses>=0.25",
     "cryptography>=42.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
 ]
 
 [project.optional-dependencies]
@@ -31,6 +33,7 @@ aanya = "orchestrator.cli:main"
 aanya-chat = "orchestrator.text_manager_cli:main"
 aanya-voice = "orchestrator.voice_cli:main"
 aanya-scheduler = "orchestrator.scheduler_cli:main"
+aanya-server = "orchestrator.server:main"
 aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
 
 [build-system]
