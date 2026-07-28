@@ -12,10 +12,11 @@ from orchestrator.utils.datetime_util import (
 
 
 def test_format_current_datetime_for_prompt():
-    """Test that current datetime is formatted correctly for prompts."""
+    """Test that current datetime is formatted correctly for prompts (local TZ)."""
     result = format_current_datetime_for_prompt()
     assert "Current date and time:" in result
-    assert "UTC" in result
+    # Local timezone-aware ISO offset (e.g. +05:30 / +00:00), not hardcoded UTC
+    assert re.search(r"[+-]\d{2}:\d{2}", result), "should include a local UTC offset"
     # Should have ISO format and readable format
     assert "T" in result  # ISO 8601 has T
     assert "at" in result  # Readable format has "at"

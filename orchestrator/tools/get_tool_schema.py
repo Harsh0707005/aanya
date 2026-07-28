@@ -1,10 +1,12 @@
 import json
 
+from . import load_tools
 from .base import Tool
 from .registry import get_schemas, register
 
 
 def _get_tool_schema(tool_names: list[str]) -> str:
+    load_tools()
     schemas = get_schemas(tool_names)
     found = {s["name"] for s in schemas}
     missing = [n for n in tool_names if n not in found]

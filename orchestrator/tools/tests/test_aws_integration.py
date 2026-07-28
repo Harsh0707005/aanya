@@ -1,0 +1,278 @@
+"""Hermetic tests for aws_integration (boto3 mocked; no live AWS calls)."""
+
+from __future__ import annotations
+
+import datetime
+import json
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from orchestrator.tools.aws_integration import (
+    _ConfigError,
+    _aws_integration,
+    _list_accounts,
+    resolve_session,
+)
+
+
+def _parse(result: str) -> dict:
+    data = json.loads(result)
+    assert isinstance(data, dict)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Credential resolution priority + region picking
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_session_via_profile_name():
+    with patch("orchestrator.tools.aws_integration.boto3.Session") as mock_session_cls:
+        mock_session = MagicMock()
+        mock_session.region_name = None
+        mock_session_cls.return_value = mock_session
+        session, label, region = resolve_session(profile_name="prod-profile", region=None)
+
+    assert session is mock_session
+    assert label == "profile:prod-profile"
+    assert region is None
+    mock_session_cls.assert_called_once_with(profile_name="prod-profile", region_name=None)
+
+
+def test_resolve_session_via_static_keys_and_region(monkeypatch):
+    monkeypatch.setenv("AWS_DEV_ACCESS_KEY_ID", "AKIA_FAKE")
+    monkeypatch.setenv("AWS_DEV_SECRET_ACCESS_KEY", "secret_fake")
+    monkeypatch.setenv("AWS_DEV_REGION", "eu-west-1")
+
+    with patch("orchestrator.tools.aws_integration.boto3.Session") as mock_session_cls:
+        mock_session_cls.return_value = MagicMock()
+        session, label, region = resolve_session(account_name="dev")
+
+    assert label == "dev"
+    assert region == "eu-west-1"
+    mock_session_cls.assert_called_once_with(
+        aws_access_key_id="AKIA_FAKE",
+        aws_secret_access_key="secret_fake",
+        aws_session_token=None,
+        region_name="eu-west-1",
+    )
+
+
+def test_resolve_session_explicit_region_overrides_account_region(monkeypatch):
+    monkeypatch.setenv("AWS_DEV_ACCESS_KEY_ID", "AKIA_FAKE")
+    monkeypatch.setenv("AWS_DEV_SECRET_ACCESS_KEY", "secret_fake")
+    monkeypatch.setenv("AWS_DEV_REGION", "eu-west-1")
+
+    with patch("orchestrator.tools.aws_integration.boto3.Session") as mock_session_cls:
+        mock_session_cls.return_value = MagicMock()
+        _session, _label, region = resolve_session(account_name="dev", region="ap-south-1")
+
+    assert region == "ap-south-1"
+
+
+def test_resolve_session_default_chain_when_no_account(monkeypatch):
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+
+    with patch("orchestrator.tools.aws_integration.boto3.Session") as mock_session_cls:
+        mock_session_cls.return_value = MagicMock()
+        session, label, region = resolve_session()
+
+    assert label == "default"
+    assert region is None
+    mock_session_cls.assert_called_once_with(region_name=None)
+
+
+def test_resolve_session_unknown_account_raises_helpful_error(monkeypatch):
+    for var in (
+        "AWS_BOGUS_ACCESS_KEY_ID",
+        "AWS_BOGUS_SECRET_ACCESS_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    with pytest.raises(_ConfigError, match="no credentials found for account 'bogus'"):
+        resolve_session(account_name="bogus")
+
+
+def test_list_accounts_lists_configured_labels(monkeypatch):
+    monkeypatch.setenv("AWS_PROD_ACCESS_KEY_ID", "AKIA_PROD")
+    monkeypatch.setenv("AWS_PROD_SECRET_ACCESS_KEY", "secret_prod")
+    monkeypatch.setenv("AWS_DEV_ACCESS_KEY_ID", "AKIA_FAKE")
+    monkeypatch.setenv("AWS_DEV_SECRET_ACCESS_KEY", "secret_fake")
+    monkeypatch.setenv("AWS_DEV_REGION", "us-west-2")
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+
+    with patch("orchestrator.tools.aws_integration.botocore.session.Session") as mock_bc:
+        mock_bc.return_value.available_profiles = []
+        accounts = _list_accounts()
+
+    labels = {a["label"] for a in accounts["env_accounts"]}
+    assert "PROD" in labels
+    assert "DEV" in labels
+    dev = next(a for a in accounts["env_accounts"] if a["label"] == "DEV")
+    assert dev["region"] == "us-west-2"
+    assert accounts["default_chain_credentials_present"] is False
+
+
+# ---------------------------------------------------------------------------
+# ec2_list_instances concise shape
+# ---------------------------------------------------------------------------
+
+
+def test_ec2_list_instances_returns_concise_shape(monkeypatch):
+    monkeypatch.setenv("AWS_TEST_ACCESS_KEY_ID", "AKIA_FAKE")
+    monkeypatch.setenv("AWS_TEST_SECRET_ACCESS_KEY", "secret_fake")
+    monkeypatch.delenv("AWS_TEST_ROLE_ARN", raising=False)
+
+    launch_time = datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
+    fake_page = {
+        "Reservations": [
+            {
+                "Instances": [
+                    {
+                        "InstanceId": "i-0123456789abcdef0",
+                        "State": {"Name": "running"},
+                        "InstanceType": "t3.micro",
+                        "Placement": {"AvailabilityZone": "us-east-1a"},
+                        "LaunchTime": launch_time,
+                        "Tags": [{"Key": "Name", "Value": "web-1"}],
+                    }
+                ]
+            }
+        ]
+    }
+
+    fake_paginator = MagicMock()
+    fake_paginator.paginate.return_value = [fake_page]
+    fake_client = MagicMock()
+    fake_client.get_paginator.return_value = fake_paginator
+
+    fake_session = MagicMock()
+    fake_session.client.return_value = fake_client
+
+    with patch("orchestrator.tools.aws_integration.boto3.Session") as mock_session_cls:
+        mock_session_cls.return_value = fake_session
+        result = _aws_integration(
+            action="ec2_list_instances", account_name="test", region="us-east-1"
+        )
+
+    data = _parse(result)
+    assert data["ok"] is True
+    assert data["region"] == "us-east-1"
+    instances = data["data"]["instances"]
+    assert instances == [
+        {
+            "id": "i-0123456789abcdef0",
+            "name": "web-1",
+            "state": "running",
+            "type": "t3.micro",
+            "az": "us-east-1a",
+            "launch_time": "2024-01-01T00:00:00+00:00",
+            "private_ip": None,
+            "public_ip": None,
+            "private_dns": None,
+            "public_dns": None,
+            "subnet_id": None,
+            "vpc_id": None,
+        }
+    ]
+    fake_client.get_paginator.assert_called_once_with("describe_instances")
+
+
+def test_ec2_list_instances_requires_region_when_none_configured(monkeypatch):
+    monkeypatch.setenv("AWS_TEST_ACCESS_KEY_ID", "AKIA_FAKE")
+    monkeypatch.setenv("AWS_TEST_SECRET_ACCESS_KEY", "secret_fake")
+    monkeypatch.delenv("AWS_TEST_REGION", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+
+    with patch("orchestrator.tools.aws_integration.boto3.Session") as mock_session_cls:
+        mock_session_cls.return_value = MagicMock()
+        result = _aws_integration(action="ec2_list_instances", account_name="test")
+
+    data = _parse(result)
+    assert data["ok"] is False
+    assert "region is required" in data["error"]
+
+
+# ---------------------------------------------------------------------------
+# CloudWatch + misc behavior
+# ---------------------------------------------------------------------------
+
+
+def test_cloudwatch_describe_alarms_concise_shape(monkeypatch):
+    monkeypatch.setenv("AWS_TEST_ACCESS_KEY_ID", "AKIA_FAKE")
+    monkeypatch.setenv("AWS_TEST_SECRET_ACCESS_KEY", "secret_fake")
+
+    fake_page = {
+        "MetricAlarms": [
+            {
+                "AlarmName": "cpu-high",
+                "StateValue": "ALARM",
+                "MetricName": "CPUUtilization",
+                "Namespace": "AWS/EC2",
+                "StateUpdatedTimestamp": datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc),
+            }
+        ]
+    }
+    fake_paginator = MagicMock()
+    fake_paginator.paginate.return_value = [fake_page]
+    fake_client = MagicMock()
+    fake_client.get_paginator.return_value = fake_paginator
+    fake_session = MagicMock()
+    fake_session.client.return_value = fake_client
+
+    with patch("orchestrator.tools.aws_integration.boto3.Session") as mock_session_cls:
+        mock_session_cls.return_value = fake_session
+        result = _aws_integration(
+            action="cloudwatch_describe_alarms",
+            account_name="test",
+            region="us-east-1",
+            state_value="ALARM",
+        )
+
+    data = _parse(result)
+    assert data["ok"] is True
+    assert data["data"]["alarms"] == [
+        {
+            "name": "cpu-high",
+            "state": "ALARM",
+            "metric": "CPUUtilization",
+            "namespace": "AWS/EC2",
+            "updated": "2024-01-02T00:00:00+00:00",
+        }
+    ]
+
+
+def test_invalid_action_returns_clean_error():
+    data = _parse(_aws_integration(action="not_a_real_action", account_name="default"))
+    assert data["ok"] is False
+    assert "invalid action" in data["error"]
+
+
+def test_missing_account_credentials_returns_clean_error(monkeypatch):
+    monkeypatch.delenv("AWS_MISSING_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_MISSING_SECRET_ACCESS_KEY", raising=False)
+    data = _parse(_aws_integration(action="s3_list_buckets", account_name="missing"))
+    assert data["ok"] is False
+    assert "no credentials found for account 'missing'" in data["error"]
+
+
+def test_ssm_session_command_uses_profile_and_region(monkeypatch):
+    monkeypatch.setenv("AWS_PROD_REGION", "us-west-2")
+
+    result = _aws_integration(
+        action="ssm_session_command",
+        account_name="prod",
+        profile_name="prod-profile",
+        instance_id="i-abc123",
+    )
+    data = _parse(result)
+    assert data["ok"] is True
+    assert data["data"]["command"] == (
+        "aws ssm start-session --target i-abc123 --profile prod-profile --region us-west-2"
+    )
