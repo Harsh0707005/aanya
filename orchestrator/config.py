@@ -2,11 +2,13 @@ import os
 
 from .providers.base import ModelProvider
 from .providers.claude_provider import ClaudeProvider
+from .providers.deepseek_provider import DeepSeekProvider
 from .providers.openai_provider import OpenAIProvider
 
 _PROVIDERS = {
     "claude": ClaudeProvider,
     "openai": OpenAIProvider,
+    "deepseek": DeepSeekProvider,
 }
 
 
