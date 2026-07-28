@@ -1,24 +1,21 @@
-"""Hermetic tests for github_integration (responses-mocked; no live GitHub calls)."""
+"""Hermetic tests for github_integration (responses-mocked; no live GitHub calls, no real tokens)."""
 
 from __future__ import annotations
 
 import base64
 import json
-from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 import responses
 from nacl import encoding, public
 
 from orchestrator.tools.github_integration import (
+    _encrypt_secret_value,
     _github_integration,
-    encrypt_secret,
-    generate_ed25519_keypair,
-    list_accounts,
-    resolve_credentials,
+    _list_accounts,
+    _resolve_account,
 )
-from orchestrator.tools.registry import get_schemas, registered_names
+from orchestrator.tools.registry import execute, get_schemas, registered_names
 
 
 def _parse(result: str) -> dict:
@@ -28,10 +25,17 @@ def _parse(result: str) -> dict:
 
 
 @pytest.fixture
-def personal_env(monkeypatch):
-    monkeypatch.setenv("GITHUB_PERSONAL_TOKEN", "ghp_test_token_personal_xxx")
-    monkeypatch.delenv("GITHUB_PERSONAL_BASE_URL", raising=False)
-    return "personal"
+def work_env(monkeypatch):
+    monkeypatch.setenv("GITHUB_WORK_TOKEN", "ghp_test_token_work_xxx")
+    monkeypatch.delenv("GITHUB_WORK_API_URL", raising=False)
+    return "work"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    """No test should ever write to the real home directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path
 
 
 # ---------------------------------------------------------------------------
@@ -48,478 +52,488 @@ def test_tool_is_registered_and_schema_lists_actions():
     action_enum = schema["parameters"]["properties"]["action"]["enum"]
     for needed in (
         "list_accounts",
-        "create_repo",
-        "add_collaborator",
-        "generate_deploy_key_and_add",
-        "set_repo_secret",
+        "get_user",
         "list_repos",
-        "raw_request",
+        "create_repo",
+        "update_repo",
+        "delete_repo",
+        "add_collaborator",
+        "create_branch",
+        "protect_branch",
+        "open_pull_request",
+        "merge_pull_request",
+        "create_issue",
+        "comment_issue",
+        "create_webhook",
+        "create_secret",
+        "create_deploy_key",
+        "create_release",
+        "delete_release",
+        "generic_call",
     ):
         assert needed in action_enum
+    assert schema["parameters"]["required"] == ["action"]
+
+
+def test_get_tool_schema_exposes_full_parameter_names():
+    schema = get_schemas(["github_integration"])[0]
+    props = schema["parameters"]["properties"]
+    for needed in ("owner", "repo", "account_name", "branch", "tag_name", "method", "path"):
+        assert needed in props
 
 
 # ---------------------------------------------------------------------------
-# list_accounts / credentials
+# 1. list_accounts env discovery
 # ---------------------------------------------------------------------------
 
 
 def test_list_accounts_discovers_env_vars(monkeypatch):
-    monkeypatch.setenv("GITHUB_PERSONAL_TOKEN", "tok_a")
-    monkeypatch.setenv("GITHUB_WORK_TOKEN", "tok_b")
-    monkeypatch.setenv("GITHUB_WORK_BASE_URL", "https://github.example.com/api/v3")
-    monkeypatch.setenv("UNRELATED", "nope")
+    monkeypatch.setenv("GITHUB_WORK_TOKEN", "ghp_work_xxx")
+    monkeypatch.setenv("GITHUB_PERSONAL_TOKEN", "ghp_personal_xxx")
+    monkeypatch.setenv("GITHUB_PERSONAL_API_URL", "https://github.example.com/api/v3")
+    monkeypatch.delenv("GITHUB_WORK_API_URL", raising=False)
 
-    accounts = list_accounts()
-    labels = {a["label"] for a in accounts}
-    assert labels == {"PERSONAL", "WORK"}
-
-    by_label = {a["label"]: a for a in accounts}
-    assert by_label["PERSONAL"]["base_url_configured"] is False
-    assert by_label["WORK"]["base_url_configured"] is True
-    assert by_label["WORK"]["base_url_env"] == "GITHUB_WORK_BASE_URL"
-    # Never leak tokens
-    blob = json.dumps(accounts)
-    assert "tok_a" not in blob
-    assert "tok_b" not in blob
+    result = _list_accounts()
+    labels = {a["account_name"] for a in result["accounts"]}
+    assert labels == {"work", "personal"}
+    personal = next(a for a in result["accounts"] if a["account_name"] == "personal")
+    assert personal["api_url"] == "https://github.example.com/api/v3"
+    work = next(a for a in result["accounts"] if a["account_name"] == "work")
+    assert work["api_url"] == "https://api.github.com"
+    # Never includes the token value itself.
+    assert "ghp_work_xxx" not in json.dumps(result)
+    assert "ghp_personal_xxx" not in json.dumps(result)
 
 
 def test_list_accounts_action_via_handler(monkeypatch):
-    monkeypatch.setenv("GITHUB_PERSONAL_TOKEN", "tok_a")
-    result = _parse(_github_integration(action="list_accounts"))
-    assert result["ok"] is True
-    assert any(a["label"] == "PERSONAL" for a in result["data"]["accounts"])
+    monkeypatch.setenv("GITHUB_DEFAULT_TOKEN", "ghp_default_xxx")
+    body = _parse(_github_integration(action="list_accounts"))
+    assert body["ok"] is True
+    labels = {a["account_name"] for a in body["data"]["accounts"]}
+    assert "default" in labels
 
 
-def test_missing_account_name_errors(monkeypatch):
-    monkeypatch.setenv("GITHUB_PERSONAL_TOKEN", "tok")
-    result = _parse(_github_integration(action="get_user"))
-    assert result["ok"] is False
-    assert "account_name is required" in result["error"]
+def test_missing_account_defaults_to_default_and_errors_clearly(monkeypatch):
+    monkeypatch.delenv("GITHUB_DEFAULT_TOKEN", raising=False)
+    body = _parse(_github_integration(action="get_user"))
+    assert body["ok"] is False
+    assert "GITHUB_DEFAULT_TOKEN" in body["error"]
+    assert body["account"] == "default"
 
 
-def test_missing_token_errors_without_leaking(monkeypatch):
-    monkeypatch.delenv("GITHUB_BOGUS_TOKEN", raising=False)
-    result = _parse(_github_integration(action="get_user", account_name="bogus"))
-    assert result["ok"] is False
-    assert "GITHUB_BOGUS_TOKEN" in result["error"]
-    assert "ghp_" not in result["error"]
+def test_missing_token_error_never_leaks_other_tokens(monkeypatch):
+    monkeypatch.setenv("GITHUB_WORK_TOKEN", "ghp_super_secret_value")
+    body = _parse(_github_integration(action="get_user", account_name="other"))
+    assert body["ok"] is False
+    assert "GITHUB_OTHER_TOKEN" in body["error"]
+    assert "ghp_super_secret_value" not in json.dumps(body)
 
 
-def test_resolve_credentials_custom_base_url(monkeypatch):
-    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "tok")
-    monkeypatch.setenv("GITHUB_ENTERPRISE_BASE_URL", "https://ghe.example/api/v3/")
-    label, token, base = resolve_credentials("enterprise")
-    assert label == "enterprise"
-    assert token == "tok"
-    assert base == "https://ghe.example/api/v3"
+def test_resolve_account_custom_api_url(monkeypatch):
+    monkeypatch.setenv("GITHUB_ENT_TOKEN", "ghp_ent_xxx")
+    monkeypatch.setenv("GITHUB_ENT_API_URL", "https://github.enterprise.local/api/v3/")
+    label, token, api_base = _resolve_account("ent")
+    assert label == "ent"
+    assert token == "ghp_ent_xxx"
+    assert api_base == "https://github.enterprise.local/api/v3"  # trailing slash normalized
 
 
 # ---------------------------------------------------------------------------
-# create_repo (user + org)
+# 2. list_repos pagination flow
 # ---------------------------------------------------------------------------
 
 
 @responses.activate
-def test_create_repo_user(personal_env):
+def test_list_repos_single_page(work_env):
     responses.add(
-        responses.POST,
+        responses.GET,
         "https://api.github.com/user/repos",
-        json={
-            "id": 1,
-            "name": "demo",
-            "full_name": "alice/demo",
-            "private": True,
-            "owner": {"login": "alice"},
-            "html_url": "https://github.com/alice/demo",
-            "default_branch": "main",
-            "archived": False,
-            "fork": False,
-            "description": "hi",
-        },
-        status=201,
+        json=[{"id": 1, "name": "repo-a"}, {"id": 2, "name": "repo-b"}],
+        status=200,
     )
-    result = _parse(
-        _github_integration(
-            action="create_repo",
-            account_name=personal_env,
-            name="demo",
-            private=True,
-            description="hi",
-        )
-    )
-    assert result["ok"] is True
-    assert result["data"]["full_name"] == "alice/demo"
-    assert result["data"]["private"] is True
-    assert len(responses.calls) == 1
-    body = json.loads(responses.calls[0].request.body.decode())
-    assert body["name"] == "demo"
-    assert body["private"] is True
-    assert body["auto_init"] is True
-    # Auth header present but token value must not appear in our tool output
-    assert "ghp_test_token_personal_xxx" not in json.dumps(result)
+    body = _parse(_github_integration(action="list_repos", account_name="work", visibility="private"))
+    assert body["ok"] is True
+    assert body["data"]["count"] == 2
+    assert [r["name"] for r in body["data"]["items"]] == ["repo-a", "repo-b"]
+    sent_auth = responses.calls[0].request.headers["Authorization"]
+    assert sent_auth == "Bearer ghp_test_token_work_xxx"
 
 
 @responses.activate
-def test_create_repo_org(personal_env):
+def test_list_repos_pagination_all_follows_link_header(work_env):
+    responses.add(
+        responses.GET,
+        "https://api.github.com/user/repos",
+        json=[{"id": 1, "name": "repo-a"}],
+        status=200,
+        headers={"Link": '<https://api.github.com/user/repos?page=2>; rel="next"'},
+    )
+    responses.add(
+        responses.GET,
+        "https://api.github.com/user/repos?page=2",
+        json=[{"id": 2, "name": "repo-b"}],
+        status=200,
+        headers={"Link": '<https://api.github.com/user/repos?page=3>; rel="next", <...>; rel="last"'},
+    )
+    responses.add(
+        responses.GET,
+        "https://api.github.com/user/repos?page=3",
+        json=[{"id": 3, "name": "repo-c"}],
+        status=200,
+    )
+    body = _parse(_github_integration(action="list_repos", account_name="work", all=True))
+    assert body["ok"] is True
+    assert body["data"]["count"] == 3
+    assert [r["name"] for r in body["data"]["items"]] == ["repo-a", "repo-b", "repo-c"]
+    assert len(responses.calls) == 3
+
+
+# ---------------------------------------------------------------------------
+# 3. create_branch constructs the correct ref
+# ---------------------------------------------------------------------------
+
+
+@responses.activate
+def test_create_branch_resolves_from_ref_and_posts_correct_ref(work_env):
+    responses.add(
+        responses.GET,
+        "https://api.github.com/repos/acme/widgets/git/ref/heads/main",
+        json={"ref": "refs/heads/main", "object": {"sha": "abc123deadbeef"}},
+        status=200,
+    )
     responses.add(
         responses.POST,
-        "https://api.github.com/orgs/acme/repos",
-        json={
-            "id": 2,
-            "name": "org-demo",
-            "full_name": "acme/org-demo",
-            "private": True,
-            "owner": {"login": "acme"},
-            "html_url": "https://github.com/acme/org-demo",
-            "default_branch": "main",
-        },
+        "https://api.github.com/repos/acme/widgets/git/refs",
+        json={"ref": "refs/heads/feature/x", "object": {"sha": "abc123deadbeef"}},
         status=201,
     )
-    result = _parse(
+    body = _parse(
         _github_integration(
-            action="create_repo",
-            account_name=personal_env,
-            name="org-demo",
-            org="acme",
-            private=True,
+            action="create_branch", account_name="work", owner="acme", repo="widgets",
+            branch="feature/x", from_ref="main",
         )
     )
-    assert result["ok"] is True
-    assert result["data"]["owner"] == "acme"
-    assert responses.calls[0].request.url.endswith("/orgs/acme/repos")
+    assert body["ok"] is True
+    post_call = responses.calls[1]
+    sent_body = json.loads(post_call.request.body)
+    assert sent_body == {"ref": "refs/heads/feature/x", "sha": "abc123deadbeef"}
+
+
+@responses.activate
+def test_create_branch_uses_explicit_base_sha_without_lookup(work_env):
+    responses.add(
+        responses.POST,
+        "https://api.github.com/repos/acme/widgets/git/refs",
+        json={"ref": "refs/heads/hotfix", "object": {"sha": "deadbeef00"}},
+        status=201,
+    )
+    body = _parse(
+        _github_integration(
+            action="create_branch", account_name="work", owner="acme", repo="widgets",
+            branch="hotfix", base_sha="deadbeef00",
+        )
+    )
+    assert body["ok"] is True
+    assert len(responses.calls) == 1  # no ref-lookup GET performed
+    sent_body = json.loads(responses.calls[0].request.body)
+    assert sent_body == {"ref": "refs/heads/hotfix", "sha": "deadbeef00"}
 
 
 # ---------------------------------------------------------------------------
-# collaborators
+# 4. protect_branch payload mapping
 # ---------------------------------------------------------------------------
 
 
 @responses.activate
-def test_add_and_remove_collaborator(personal_env):
+def test_protect_branch_maps_simple_input_to_github_payload(work_env):
     responses.add(
         responses.PUT,
-        "https://api.github.com/repos/alice/demo/collaborators/bob",
-        status=204,
+        "https://api.github.com/repos/acme/widgets/branches/main/protection",
+        json={"url": "https://api.github.com/repos/acme/widgets/branches/main/protection"},
+        status=200,
     )
-    responses.add(
-        responses.DELETE,
-        "https://api.github.com/repos/alice/demo/collaborators/bob",
-        status=204,
-    )
-    added = _parse(
+    body = _parse(
         _github_integration(
-            action="add_collaborator",
-            account_name=personal_env,
-            owner="alice",
-            repo="demo",
-            username="bob",
-            permission="push",
+            action="protect_branch",
+            account_name="work",
+            owner="acme",
+            repo="widgets",
+            branch="main",
+            enforce_admins=True,
+            required_status_checks={"strict": True, "contexts": ["ci/build"]},
+            required_pull_request_reviews={"required_approving_review_count": 2},
         )
     )
-    assert added["ok"] is True
-    assert added["data"]["added"] is True
-    body = json.loads(responses.calls[0].request.body.decode())
-    assert body == {"permission": "push"}
-
-    removed = _parse(
-        _github_integration(
-            action="remove_collaborator",
-            account_name=personal_env,
-            owner="alice",
-            repo="demo",
-            username="bob",
-        )
-    )
-    assert removed["ok"] is True
-    assert removed["data"]["removed"] is True
+    assert body["ok"] is True
+    sent_body = json.loads(responses.calls[0].request.body)
+    assert sent_body["enforce_admins"] is True
+    assert sent_body["required_status_checks"] == {"strict": True, "contexts": ["ci/build"]}
+    assert sent_body["required_pull_request_reviews"] == {"required_approving_review_count": 2}
+    assert sent_body["restrictions"] is None  # explicitly disabled, not omitted
 
 
 # ---------------------------------------------------------------------------
-# deploy key generation
+# 5. create_secret encrypt path (real PyNaCl round trip)
 # ---------------------------------------------------------------------------
 
 
-def test_generate_deploy_key_and_add(personal_env, tmp_path, monkeypatch):
-    key_path = tmp_path / "deploy-ed25519"
-    pub_text = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKey material aanya-deploy-key\n"
+def test_encrypt_secret_value_can_be_decrypted_by_the_real_private_key():
+    private_key = public.PrivateKey.generate()
+    public_key_b64 = private_key.public_key.encode(encoding.Base64Encoder()).decode("utf-8")
 
-    def fake_run(argv, check=True, capture_output=True, text=True):
-        # Simulate ssh-keygen writing private + public files
-        Path(argv[argv.index("-f") + 1]).write_text("PRIVATE KEY MATERIAL\n", encoding="utf-8")
-        Path(str(argv[argv.index("-f") + 1]) + ".pub").write_text(pub_text, encoding="utf-8")
-        return MagicMock(returncode=0)
+    encrypted_b64 = _encrypt_secret_value(public_key_b64, "s3cr3t-value")
+    assert encrypted_b64 != "s3cr3t-value"
 
-    monkeypatch.setattr(
-        "orchestrator.tools.github_integration.subprocess.run",
-        fake_run,
-    )
-
-    with responses.RequestsMock() as rsps:
-        rsps.add(
-            responses.POST,
-            "https://api.github.com/repos/alice/demo/keys",
-            json={
-                "id": 99,
-                "title": "ci-deploy",
-                "key": pub_text.strip(),
-                "read_only": True,
-                "verified": True,
-                "created_at": "2026-01-01T00:00:00Z",
-            },
-            status=201,
-        )
-        result = _parse(
-            _github_integration(
-                action="generate_deploy_key_and_add",
-                account_name=personal_env,
-                owner="alice",
-                repo="demo",
-                title="ci-deploy",
-                read_only=True,
-                save_private_key_path=str(key_path),
-            )
-        )
-
-    assert result["ok"] is True
-    assert result["data"]["deploy_key_id"] == 99
-    assert result["data"]["private_key_path"] == str(key_path)
-    assert key_path.exists()
-    assert oct(key_path.stat().st_mode & 0o777) == "0o600"
-    # Request body used the public key
-    # Re-run capture: responses context closed — check via result public_key
-    assert "ssh-ed25519" in result["data"]["public_key"]
-
-
-def test_generate_ed25519_keypair_helper(tmp_path, monkeypatch):
-    dest = tmp_path / "keys" / "k-ed25519"
-
-    def fake_run(argv, **_kw):
-        p = Path(argv[argv.index("-f") + 1])
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("priv\n", encoding="utf-8")
-        Path(str(p) + ".pub").write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
-        return MagicMock(returncode=0)
-
-    path, pub = generate_ed25519_keypair(dest, run_subprocess=fake_run)
-    assert path == str(dest)
-    assert pub.startswith("ssh-ed25519")
-    assert oct(dest.stat().st_mode & 0o777) == "0o600"
-
-
-# ---------------------------------------------------------------------------
-# set_repo_secret encryption
-# ---------------------------------------------------------------------------
+    sealed_box = public.SealedBox(private_key)
+    decrypted = sealed_box.decrypt(base64.b64decode(encrypted_b64))
+    assert decrypted == b"s3cr3t-value"
 
 
 @responses.activate
-def test_set_repo_secret_encrypts(personal_env):
-    # Generate a real X25519 keypair so encrypt_secret works end-to-end.
-    priv = public.PrivateKey.generate()
-    pub_b64 = priv.public_key.encode(encoder=encoding.Base64Encoder()).decode("utf-8")
-    key_id = "0123456789abcdef0123"
+def test_create_secret_repo_scope_encrypts_and_puts(work_env):
+    private_key = public.PrivateKey.generate()
+    public_key_b64 = private_key.public_key.encode(encoding.Base64Encoder()).decode("utf-8")
 
     responses.add(
         responses.GET,
-        "https://api.github.com/repos/alice/demo/actions/secrets/public-key",
-        json={"key_id": key_id, "key": pub_b64},
+        "https://api.github.com/repos/acme/widgets/actions/secrets/public-key",
+        json={"key_id": "key-id-123", "key": public_key_b64},
         status=200,
     )
+    captured = {}
 
-    captured: dict = {}
-
-    def _on_put(request):
+    def _put_callback(request):
         captured["body"] = json.loads(request.body)
         return (201, {}, "")
 
     responses.add_callback(
         responses.PUT,
-        "https://api.github.com/repos/alice/demo/actions/secrets/MY_SECRET",
-        callback=_on_put,
+        "https://api.github.com/repos/acme/widgets/actions/secrets/API_KEY",
+        callback=_put_callback,
+        content_type="application/json",
     )
 
-    plaintext = "super-secret-value-do-not-leak"
-    result = _parse(
+    body = _parse(
         _github_integration(
-            action="set_repo_secret",
-            account_name=personal_env,
-            owner="alice",
-            repo="demo",
-            name="MY_SECRET",
-            value=plaintext,
+            action="create_secret", account_name="work", owner="acme", repo="widgets",
+            name="API_KEY", value="my-plaintext-secret",
         )
     )
-    assert result["ok"] is True
-    assert result["data"]["set"] is True
-    assert result["data"]["key_id"] == key_id
-    assert captured["body"]["key_id"] == key_id
-    assert captured["body"]["encrypted_value"] != plaintext
-    assert plaintext not in captured["body"]["encrypted_value"]
-    # Ciphertext is valid base64
-    base64.b64decode(captured["body"]["encrypted_value"])
-    # Tool output must not echo the secret
-    assert plaintext not in json.dumps(result)
+    assert body["ok"] is True
+    assert body["data"]["name"] == "API_KEY"
+    assert "key_id" in captured["body"]
+    assert captured["body"]["key_id"] == "key-id-123"
+
+    sealed_box = public.SealedBox(private_key)
+    decrypted = sealed_box.decrypt(base64.b64decode(captured["body"]["encrypted_value"]))
+    assert decrypted == b"my-plaintext-secret"
+    assert "my-plaintext-secret" not in json.dumps(captured["body"])
 
 
-def test_encrypt_secret_roundtrip_differs_from_plaintext():
-    priv = public.PrivateKey.generate()
-    pub_b64 = priv.public_key.encode(encoder=encoding.Base64Encoder()).decode("utf-8")
-    ct = encrypt_secret(pub_b64, "hello")
-    assert ct != "hello"
-    # Sealed box decrypts with private key
-    box = public.SealedBox(priv)
-    assert box.decrypt(base64.b64decode(ct)).decode() == "hello"
+@responses.activate
+def test_create_secret_org_scope_sets_visibility(work_env):
+    private_key = public.PrivateKey.generate()
+    public_key_b64 = private_key.public_key.encode(encoding.Base64Encoder()).decode("utf-8")
+    responses.add(
+        responses.GET,
+        "https://api.github.com/orgs/acme/actions/secrets/public-key",
+        json={"key_id": "org-key-1", "key": public_key_b64},
+        status=200,
+    )
+    captured = {}
+
+    def _put_callback(request):
+        captured["body"] = json.loads(request.body)
+        return (201, {}, "")
+
+    responses.add_callback(
+        responses.PUT,
+        "https://api.github.com/orgs/acme/actions/secrets/TOKEN",
+        callback=_put_callback,
+        content_type="application/json",
+    )
+    body = _parse(
+        _github_integration(
+            action="create_secret", account_name="work", org="acme", name="TOKEN", value="v",
+            visibility="all",
+        )
+    )
+    assert body["ok"] is True
+    assert captured["body"]["visibility"] == "all"
 
 
 # ---------------------------------------------------------------------------
-# pagination / list_repos
+# 6. deploy key generation saves files under a temp home
 # ---------------------------------------------------------------------------
 
 
 @responses.activate
-def test_list_repos_pagination_max_pages(personal_env):
-    page1 = [
-        {
-            "id": 1,
-            "name": "r1",
-            "full_name": "alice/r1",
-            "owner": {"login": "alice"},
-            "private": False,
-            "html_url": "https://github.com/alice/r1",
-        }
-    ]
-    page2 = [
-        {
-            "id": 2,
-            "name": "r2",
-            "full_name": "alice/r2",
-            "owner": {"login": "alice"},
-            "private": True,
-            "html_url": "https://github.com/alice/r2",
-        }
-    ]
-    page3 = [
-        {
-            "id": 3,
-            "name": "r3",
-            "full_name": "alice/r3",
-            "owner": {"login": "alice"},
-            "private": False,
-            "html_url": "https://github.com/alice/r3",
-        }
-    ]
-
+def test_create_deploy_key_generates_and_saves_under_temp_home(work_env, tmp_path):
     responses.add(
-        responses.GET,
-        "https://api.github.com/user/repos",
-        json=page1,
-        status=200,
-        match=[responses.matchers.query_param_matcher({"per_page": "1", "page": "1", "visibility": "all"}, strict_match=False)],
-        headers={
-            "Link": '<https://api.github.com/user/repos?per_page=1&page=2>; rel="next", '
-            '<https://api.github.com/user/repos?per_page=1&page=3>; rel="last"'
-        },
+        responses.POST,
+        "https://api.github.com/repos/acme/widgets/keys",
+        json={"id": 999, "title": "aanya-ci", "read_only": True},
+        status=201,
     )
-    responses.add(
-        responses.GET,
-        "https://api.github.com/user/repos",
-        json=page2,
-        status=200,
-        match=[responses.matchers.query_param_matcher({"per_page": "1", "page": "2"}, strict_match=False)],
-        headers={
-            "Link": '<https://api.github.com/user/repos?per_page=1&page=3>; rel="next"'
-        },
-    )
-    responses.add(
-        responses.GET,
-        "https://api.github.com/user/repos",
-        json=page3,
-        status=200,
-        match=[responses.matchers.query_param_matcher({"per_page": "1", "page": "3"}, strict_match=False)],
-    )
-
-    result = _parse(
+    body = _parse(
         _github_integration(
-            action="list_repos",
-            account_name=personal_env,
-            visibility="all",
-            per_page=1,
-            page=1,
-            max_pages=2,
+            action="create_deploy_key", account_name="work", owner="acme", repo="widgets",
+            generate=True, key_name="aanya-ci",
         )
     )
-    assert result["ok"] is True
-    assert result["data"]["count"] == 2
-    names = [r["name"] for r in result["data"]["repos"]]
-    assert names == ["r1", "r2"]
-    # Only two pages fetched despite a third being available
+    assert body["ok"] is True
+    data = body["data"]
+    assert data["public_key"].startswith("ssh-ed25519 ")
+    assert data["fingerprint"].startswith("SHA256:")
+    key_path = data["key_path"]
+    assert key_path.startswith(str(tmp_path))  # never the real home directory
+    assert ".aanya/github_keys/work/widgets" in key_path
+
+    from pathlib import Path
+
+    priv = Path(key_path)
+    pub = Path(key_path + ".pub")
+    assert priv.is_file() and pub.is_file()
+    assert oct(priv.stat().st_mode)[-3:] == "600"
+    assert oct(pub.stat().st_mode)[-3:] == "600"
+    assert pub.read_text().strip() == data["public_key"]
+
+    sent_body = json.loads(responses.calls[0].request.body)
+    assert sent_body["key"] == data["public_key"]
+    assert sent_body["read_only"] is True
+
+
+@responses.activate
+def test_create_deploy_key_with_existing_public_key_does_not_generate(work_env, tmp_path):
+    responses.add(
+        responses.POST,
+        "https://api.github.com/repos/acme/widgets/keys",
+        json={"id": 1000, "title": "manual", "read_only": False},
+        status=201,
+    )
+    body = _parse(
+        _github_integration(
+            action="create_deploy_key", account_name="work", owner="acme", repo="widgets",
+            public_key="ssh-ed25519 AAAAexisting key-comment", read_only=False,
+        )
+    )
+    assert body["ok"] is True
+    assert "public_key" not in body["data"]  # nothing generated
+    assert not (tmp_path / ".aanya").exists()
+
+
+# ---------------------------------------------------------------------------
+# 7. generic_call pagination
+# ---------------------------------------------------------------------------
+
+
+@responses.activate
+def test_generic_call_paginates_with_all(work_env):
+    responses.add(
+        responses.GET,
+        "https://api.github.com/repos/acme/widgets/commits",
+        json=[{"sha": "111"}],
+        status=200,
+        headers={"Link": '<https://api.github.com/repos/acme/widgets/commits?page=2>; rel="next"'},
+    )
+    responses.add(
+        responses.GET,
+        "https://api.github.com/repos/acme/widgets/commits?page=2",
+        json=[{"sha": "222"}],
+        status=200,
+    )
+    body = _parse(
+        _github_integration(
+            action="generic_call", account_name="work", method="GET",
+            path="/repos/acme/widgets/commits", all=True,
+        )
+    )
+    assert body["ok"] is True
+    assert body["data"]["count"] == 2
+    assert [c["sha"] for c in body["data"]["result"]] == ["111", "222"]
+
+
+@responses.activate
+def test_generic_call_single_page_with_method_and_json_body(work_env):
+    responses.add(
+        responses.POST,
+        "https://api.github.com/repos/acme/widgets/issues/5/labels",
+        json={"labels": ["bug"]},
+        status=200,
+    )
+    body = _parse(
+        _github_integration(
+            action="generic_call", account_name="work", method="post",
+            path="/repos/acme/widgets/issues/5/labels", json={"labels": ["bug"]},
+        )
+    )
+    assert body["ok"] is True
+    sent_body = json.loads(responses.calls[0].request.body)
+    assert sent_body == {"labels": ["bug"]}
+
+
+# ---------------------------------------------------------------------------
+# 8. clear error on 403 rate limit with reset header
+# ---------------------------------------------------------------------------
+
+
+@responses.activate
+def test_rate_limit_403_surfaces_clear_error_with_reset(work_env):
+    responses.add(
+        responses.GET,
+        "https://api.github.com/user",
+        json={"message": "API rate limit exceeded"},
+        status=403,
+        headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1700000000"},
+    )
+    body = _parse(_github_integration(action="get_user", account_name="work"))
+    assert body["ok"] is False
+    assert body["status_code"] == 403
+    assert "rate limit" in body["error"].lower()
+    assert "2023-11-14" in body["error"]  # ISO date derived from the reset epoch
+
+
+@responses.activate
+def test_403_without_rate_limit_headers_is_a_plain_access_error(work_env):
+    responses.add(
+        responses.GET,
+        "https://api.github.com/repos/acme/widgets",
+        json={"message": "Must have admin rights to Repository."},
+        status=403,
+    )
+    body = _parse(
+        _github_integration(action="get_repo", account_name="work", owner="acme", repo="widgets")
+    )
+    assert body["ok"] is False
+    assert body["status_code"] == 403
+    assert "rate limit" not in body["error"].lower()
+    assert "admin rights" in body["error"]
+
+
+@responses.activate
+def test_transient_502_is_retried_then_succeeds(work_env):
+    responses.add(responses.GET, "https://api.github.com/user", json={"message": "bad gateway"}, status=502)
+    responses.add(responses.GET, "https://api.github.com/user", json={"login": "octocat"}, status=200)
+    body = _parse(_github_integration(action="get_user", account_name="work"))
+    assert body["ok"] is True
+    assert body["data"]["user"]["login"] == "octocat"
     assert len(responses.calls) == 2
 
 
 # ---------------------------------------------------------------------------
-# raw_request
+# Executed through the registry (validates the JSON-schema contract end to end)
 # ---------------------------------------------------------------------------
 
 
 @responses.activate
-def test_raw_request_passthrough(personal_env):
-    responses.add(
-        responses.GET,
-        "https://api.github.com/rate_limit",
-        json={"resources": {"core": {"limit": 5000, "remaining": 4999}}},
-        status=200,
-    )
-    result = _parse(
-        _github_integration(
-            action="raw_request",
-            account_name=personal_env,
-            method="GET",
-            path="/rate_limit",
-        )
-    )
-    assert result["ok"] is True
-    assert result["data"]["result"]["resources"]["core"]["limit"] == 5000
+def test_execute_through_registry_validates_and_dispatches(work_env):
+    responses.add(responses.GET, "https://api.github.com/user", json={"login": "octocat"}, status=200)
+    result = execute("github_integration", {"action": "get_user", "account_name": "work"})
+    body = _parse(result)
+    assert body["ok"] is True
+    assert body["data"]["user"]["login"] == "octocat"
 
 
-@responses.activate
-def test_raw_request_post_with_body(personal_env):
-    responses.add(
-        responses.POST,
-        "https://api.github.com/markdown",
-        body="<p>hi</p>",
-        status=200,
-        content_type="text/html",
-    )
-    result = _parse(
-        _github_integration(
-            action="raw_request",
-            account_name=personal_env,
-            method="POST",
-            path="/markdown",
-            body={"text": "hi"},
-        )
-    )
-    assert result["ok"] is True
-    assert "<p>hi</p>" in str(result["data"]["result"])
-    sent = json.loads(responses.calls[0].request.body.decode())
-    assert sent == {"text": "hi"}
-
-
-@responses.activate
-def test_api_error_surfaces_github_message(personal_env):
-    responses.add(
-        responses.GET,
-        "https://api.github.com/repos/alice/missing",
-        json={"message": "Not Found", "errors": [{"message": "Repository not found"}]},
-        status=404,
-    )
-    result = _parse(
-        _github_integration(
-            action="get_repo",
-            account_name=personal_env,
-            owner="alice",
-            repo="missing",
-        )
-    )
-    assert result["ok"] is False
-    assert "404" in result["error"]
-    assert "Not Found" in result["error"]
+def test_execute_through_registry_rejects_unknown_parameter():
+    result = execute("github_integration", {"action": "get_user", "bogus_param": "x"})
+    assert result.startswith("error: invalid arguments")
