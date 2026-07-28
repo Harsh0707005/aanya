@@ -1,6 +1,8 @@
+import contextvars
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from .config import load_provider
@@ -42,6 +44,23 @@ _ALWAYS_FULL_TOOLS = {"create_tool", "get_tool_schema"}
 # once the set is genuinely large.
 _LIGHTWEIGHT_DISCLOSURE_THRESHOLD = 25
 
+# When a single model response requests several tool calls, they're independent
+# by construction (the model chose them without seeing each other's results), so
+# they can run concurrently instead of one-at-a-time. Observed motivating case:
+# listing EC2 instances across 18 AWS regions arrived as 18 calls in ONE
+# response and took 18 sequential round trips to the AWS API. Tool work here is
+# IO-bound (HTTP/subprocess), so threads are the right primitive — same
+# reasoning as the background-worker pool.
+_MAX_PARALLEL_TOOLS = 8
+
+# Tools never run concurrently with anything else: autonomous coding agents and
+# the tool-builder. Each spawns a long subprocess that mutates the workspace or
+# the tool registry, so two at once can corrupt each other's work — exactly the
+# "two claude_code instances editing the same repo" failure seen before. A batch
+# containing any of these runs sequentially, as it always did.
+_SERIAL_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
+
+
 def _status(msg: str) -> None:
     from . import ui
 
@@ -69,6 +88,49 @@ def _preview(arguments: dict, max_len: int | None = 60) -> str:
             text = text[: max_len - 3] + "..."
         parts.append(f"{key}={text}")
     return ", ".join(parts)
+
+
+def _run_parallel(calls, source, on_tool_start) -> list[tuple[str, int]]:
+    """Execute a batch of independent tool calls concurrently.
+
+    Returns (result, duration_ms) per call, in the SAME ORDER as `calls` — the
+    conversation the model sees, the action log, and the status output all stay
+    deterministic regardless of which call finishes first.
+    """
+    from . import ui
+
+    _status(f"running {len(calls)} tool calls in parallel...")
+    for call in calls:
+        _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
+    if on_tool_start:
+        # Once per DISTINCT tool, not once per call: in voice mode this hook
+        # speaks a progress phrase, and 18 copies of "Using aws integration."
+        # would be unbearable.
+        for name in dict.fromkeys(c.name for c in calls):
+            on_tool_start(name)
+
+    def _one(call) -> tuple[str, int]:
+        # ui's run label is thread-local, so re-apply it here or this call's
+        # status lines lose their "┃ t1 <title>" grouping. (The scratchpad's
+        # ContextVar comes across via the copied context below.)
+        ui.set_run_label(source)
+        started = time.monotonic()
+        try:
+            result = execute(call.name, call.arguments)
+        except Exception as exc:  # execute() already traps, but a pool thread must never die
+            result = f"error: {exc}"
+        return result, int((time.monotonic() - started) * 1000)
+
+    outcomes: list[tuple[str, int] | None] = [None] * len(calls)
+    with ThreadPoolExecutor(max_workers=min(len(calls), _MAX_PARALLEL_TOOLS)) as pool:
+        futures = {}
+        for index, call in enumerate(calls):
+            # copy_context() on THIS thread so the pool thread inherits the
+            # scratchpad key (a ContextVar isn't inherited by a new thread).
+            futures[pool.submit(contextvars.copy_context().run, _one, call)] = index
+        for future in as_completed(futures):
+            outcomes[futures[future]] = future.result()
+    return [o for o in outcomes if o is not None]
 
 
 def _build_tool_list(unlocked: set[str], exclude: set[str]) -> list[dict] | None:
@@ -231,16 +293,31 @@ def _run_loop(
             return response.content
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
-        for call in response.tool_calls:
+
+        # Several tool calls in ONE response are independent by construction —
+        # the model picked them without seeing each other's results — so run
+        # them concurrently. Dependent work naturally arrives as separate turns
+        # (call, see result, decide next) and is unaffected.
+        calls = response.tool_calls
+        batch = None
+        if len(calls) > 1 and not any(c.name in _SERIAL_TOOLS for c in calls):
+            if cancel_event is not None and cancel_event.is_set():
+                return "(cancelled)"
+            batch = _run_parallel(calls, source, on_tool_start)
+
+        for _index, call in enumerate(calls):
             # Stop before executing/speaking the next tool if cancelled mid-turn.
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
-            _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
-            if on_tool_start:
-                on_tool_start(call.name)
-            _t0 = time.monotonic()
-            result = execute(call.name, call.arguments)
-            _duration_ms = int((time.monotonic() - _t0) * 1000)
+            if batch is None:
+                _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
+                if on_tool_start:
+                    on_tool_start(call.name)
+                _t0 = time.monotonic()
+                result = execute(call.name, call.arguments)
+                _duration_ms = int((time.monotonic() - _t0) * 1000)
+            else:
+                result, _duration_ms = batch[_index]
             # get_tool_schema is bookkeeping, not a real action — don't record it.
             if call.name == "get_tool_schema":
                 unlocked_tools.update(call.arguments.get("tool_names") or [])
