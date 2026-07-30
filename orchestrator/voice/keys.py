@@ -46,19 +46,30 @@ class EscListener:
             except Exception:
                 pass
 
-    def esc_pressed(self, timeout: float = 0.05) -> bool:
-        """Non-blocking: True if ESC was pressed since the last check. Drains
-        one waiting character so unrelated keypresses don't pile up."""
+    def read_key(self, timeout: float = 0.05) -> str | None:
+        """Non-blocking: the next waiting keypress, or None if none arrived
+        within `timeout`. Consumes one character, so unrelated keypresses
+        don't pile up in the buffer."""
         if not self._enabled:
-            return False
+            return None
         try:
             ready, _, _ = select.select([sys.stdin], [], [], timeout)
         except Exception:
-            return False
+            return None
         if not ready:
-            return False
+            return None
         try:
-            ch = sys.stdin.read(1)
+            return sys.stdin.read(1)
         except Exception:
-            return False
-        return ch == "\x1b"
+            return None
+
+    def esc_pressed(self, timeout: float = 0.05) -> bool:
+        """Non-blocking: True if ESC was pressed since the last check."""
+        return self.read_key(timeout) == "\x1b"
+
+
+def is_enter(key: str | None) -> bool:
+    """Whether a key read by read_key() is Enter/Return. In cbreak mode the
+    Return key arrives as CR ("\\r"); "\\n" is accepted too so this holds
+    regardless of terminal line-ending settings."""
+    return key in ("\r", "\n")

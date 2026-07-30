@@ -140,16 +140,21 @@ def listening_indicator(stream=None) -> str:
     return '\033[1;97;42m  ● LISTENING — say "aanya"  \033[0m'
 
 
-def capturing_indicator(stream=None) -> str:
+def capturing_indicator(stream=None, can_stop: bool = False) -> str:
     """Shown the moment the wake word fires and aanya starts actively
     recording — distinct from the idle 'ready' banner, so it's clear a command
-    is now being captured. Plain text when not a TTY."""
+    is now being captured. Plain text when not a TTY.
+
+    `can_stop` advertises the press-Enter-to-finish affordance, and is only
+    passed when a real terminal is available to read the key — so the hint is
+    never a promise the setup can't keep."""
     stream = stream or sys.stderr
+    tail = " (press Enter when done)" if can_stop else ""
     if not supports_color(stream):
-        return "● capturing — go ahead, I'm listening..."
+        return f"● capturing — go ahead, I'm listening...{tail}"
     # bold white on blue = clearly distinct from the green idle bar and from
     # per-task colors.
-    return "\033[1;97;44m  ● CAPTURING — go ahead, I'm listening...  \033[0m"
+    return f"\033[1;97;44m  ● CAPTURING — go ahead, I'm listening...{tail}  \033[0m"
 
 
 def capture_stopped_indicator(stream=None) -> str:

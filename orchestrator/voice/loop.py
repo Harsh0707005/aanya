@@ -8,8 +8,8 @@ from .. import ui
 from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
-from .audio import capture_active, speaking
-from .keys import EscListener
+from .audio import capture_active, speaking, stop_requested
+from .keys import EscListener, is_enter
 from .tts import speak
 from .wake import create_detector
 
@@ -184,21 +184,39 @@ def _snip_watcher() -> None:
         time.sleep(0.2)
 
 
-def _capture_watcher() -> None:
+def _capture_watcher(esc: EscListener | None = None) -> None:
     """Watches audio.capture_active and prints a distinct indicator on each
     transition: the moment the wake word fires and recording actually starts
     ('CAPTURING'), and the moment it stops (silence detected / cap hit). Works
     uniformly across all wake detectors since they all record commands via
-    audio.record_utterance()."""
+    audio.record_utterance().
+
+    While a capture is running it also watches for Enter — the "I'm done
+    talking" signal — and ends the recording immediately instead of waiting out
+    the silence timeout. Done here rather than inside record_utterance() so the
+    audio layer stays free of terminal handling, and so it applies to every
+    wake detector at once.
+
+    stdin is only read while a capture is actually active. Outside that window
+    the main loop owns the keyboard (it polls for ESC to discard a response),
+    so the two never compete for the same keystroke.
+    """
     was_active = False
     while True:
         active = capture_active.is_set()
         if active and not was_active:
-            print(ui.capturing_indicator(), file=sys.stderr, flush=True)
+            print(ui.capturing_indicator(can_stop=bool(esc and esc.enabled)),
+                  file=sys.stderr, flush=True)
         elif not active and was_active:
             print(ui.capture_stopped_indicator(), file=sys.stderr, flush=True)
         was_active = active
-        time.sleep(0.05)
+
+        if active and esc is not None and esc.enabled:
+            # read_key's own timeout paces the loop while capturing.
+            if is_enter(esc.read_key(timeout=0.05)):
+                stop_requested.set()
+        else:
+            time.sleep(0.05)
 
 
 def run_forever() -> None:
@@ -206,7 +224,6 @@ def run_forever() -> None:
     # announcer thread that delivers them.
     runner.set_event_sink(_enqueue_announcement)
     threading.Thread(target=_announcer_worker, daemon=True).start()
-    threading.Thread(target=_capture_watcher, daemon=True).start()
     threading.Thread(target=_snip_watcher, daemon=True).start()
 
     # Fire due scheduled tasks while voice mode is up (safe alongside the
@@ -225,6 +242,9 @@ def run_forever() -> None:
 
     try:
         with EscListener() as esc:
+            # Started here (not earlier) so it shares the one EscListener that
+            # owns the terminal, rather than opening a second stdin reader.
+            threading.Thread(target=_capture_watcher, args=(esc,), daemon=True).start()
             while True:
                 # Distinct highlighted banner so you can tell at a glance that
                 # aanya is idle and ready for the wake word (vs. busy working).

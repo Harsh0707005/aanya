@@ -18,6 +18,15 @@ capture_active = threading.Event()
 # own voice and mis-captures it as a command (self-capture / echo).
 speaking = threading.Event()
 
+# Set to end the current capture immediately — the "I'm done talking" signal
+# (Enter, in voice mode). Endpointing alone can only guess when someone has
+# finished, so it waits out _SILENCE_DURATION_S on every command and will keep
+# recording through a pause mid-thought. This lets the user close the utterance
+# themselves the moment they're done, or deliberately capture only one specific
+# part of what they're saying. Purely additive: if nothing ever sets it,
+# recording behaves exactly as before.
+stop_requested = threading.Event()
+
 # Energy-based endpointing tuning. RMS is on int16 samples (0-32767 scale).
 _SILENCE_RMS_THRESHOLD = 300
 _SILENCE_DURATION_S = 2.0
@@ -41,7 +50,8 @@ def record_utterance(block_ms: int = 30) -> bytes:
 
     Waits for speech to start (RMS above threshold), then keeps recording
     until RMS stays below threshold for _SILENCE_DURATION_S, or the hard cap
-    _MAX_UTTERANCE_S is hit. Returns raw PCM16 samples (no WAV header).
+    _MAX_UTTERANCE_S is hit, or the user signals they're done via
+    `stop_requested`. Returns raw PCM16 samples (no WAV header).
     """
     block_size = int(SAMPLE_RATE * block_ms / 1000)
     silence_blocks_needed = int(_SILENCE_DURATION_S * 1000 / block_ms)
@@ -52,6 +62,9 @@ def record_utterance(block_ms: int = 30) -> bytes:
     speech_started = False
     silence_run = 0
 
+    # Clear first: a keypress left over from a previous utterance must not
+    # instantly end this one.
+    stop_requested.clear()
     capture_active.set()  # tell the announcer not to speak over the user
     try:
         with sd.InputStream(
@@ -61,6 +74,11 @@ def record_utterance(block_ms: int = 30) -> bytes:
             blocksize=block_size,
         ) as stream:
             while len(frames) < max_blocks:
+                # An explicit "done" ends the capture immediately, with no
+                # silence wait and no minimum-length check — the user said
+                # stop, so whatever has been captured is the command.
+                if stop_requested.is_set():
+                    break
                 block, _overflow = stream.read(block_size)
                 block = block.reshape(-1)
                 energy = _rms(block)
@@ -80,6 +98,7 @@ def record_utterance(block_ms: int = 30) -> bytes:
                     silence_run = 0
     finally:
         capture_active.clear()
+        stop_requested.clear()
 
     if not frames:
         return b""
