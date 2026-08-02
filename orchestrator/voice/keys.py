@@ -6,6 +6,7 @@ isn't a real TTY (piped/non-interactive), this silently does nothing rather
 than breaking voice mode — it's a convenience, not a requirement.
 """
 
+import atexit
 import select
 import sys
 
@@ -15,6 +16,25 @@ try:
 except ImportError:  # non-POSIX platform — feature simply unavailable
     termios = None
     tty = None
+
+# The listener currently holding the terminal in cbreak mode, if any. Tracked at
+# module level so the process can put the terminal back however it exits — in
+# HUD mode the voice loop (and therefore the `with EscListener()` block) runs on
+# a DAEMON thread, whose __exit__ never runs at shutdown. Without this, quitting
+# would leave the shell with no echo and no line editing.
+_active: "EscListener | None" = None
+
+
+def restore_terminal() -> None:
+    """Put the terminal back to normal. Idempotent and safe to call from a
+    signal handler or atexit."""
+    global _active
+    listener, _active = _active, None
+    if listener is not None:
+        listener._restore()
+
+
+atexit.register(restore_terminal)
 
 
 class EscListener:
@@ -27,10 +47,12 @@ class EscListener:
         self._old_settings = None
 
     def __enter__(self) -> "EscListener":
+        global _active
         if self._enabled:
             try:
                 self._old_settings = termios.tcgetattr(sys.stdin.fileno())
                 tty.setcbreak(sys.stdin.fileno())
+                _active = self
             except Exception:
                 self._enabled = False
         return self
@@ -39,12 +61,22 @@ class EscListener:
     def enabled(self) -> bool:
         return self._enabled
 
+    def _restore(self) -> None:
+        """Undo cbreak mode. Idempotent — clearing _old_settings means a later
+        call (atexit after __exit__, say) is a no-op rather than an error."""
+        if self._old_settings is None:
+            return
+        settings, self._old_settings = self._old_settings, None
+        try:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, settings)
+        except Exception:
+            pass
+
     def __exit__(self, *exc_info) -> None:
-        if self._enabled and self._old_settings is not None:
-            try:
-                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._old_settings)
-            except Exception:
-                pass
+        global _active
+        if _active is self:
+            _active = None
+        self._restore()
 
     def read_key(self, timeout: float = 0.05) -> str | None:
         """Non-blocking: the next waiting keypress, or None if none arrived

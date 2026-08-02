@@ -26,6 +26,8 @@ Three behaviours worth knowing:
     AppKit is not thread-safe.
 """
 
+import os
+import signal
 import sys
 import threading
 import time
@@ -45,6 +47,7 @@ from AppKit import (
     NSScreen,
     NSScrollView,
     NSTextView,
+    NSTimer,
     NSView,
     NSVisualEffectView,
 )
@@ -69,6 +72,10 @@ _VE_BLENDING_BEHIND_WINDOW = 0
 _VE_STATE_ACTIVE = 1
 
 _ACTIVATION_ACCESSORY = 1      # no Dock icon, no menu bar
+
+# How often the main thread re-enters Python so a pending SIGINT handler can
+# run. Small enough that Ctrl+C feels instant, coarse enough to be free.
+_INTERRUPT_POLL_SECONDS = 0.2
 
 # --- geometry: a narrow column against the right edge ---
 _PANEL_W = 400.0
@@ -456,6 +463,62 @@ def run(on_ready=None) -> None:
     app.setActivationPolicy_(_ACTIVATION_ACCESSORY)  # no Dock icon
     panel = create_panel()
     install(panel)
+    _install_interrupt_handling()
     if on_ready is not None:
         on_ready()
-    AppHelper.runEventLoop(installInterrupt=True)
+    # installInterrupt=False: PyObjC's own handler does not reliably fire here
+    # (see _install_interrupt_handling), so we own SIGINT ourselves.
+    AppHelper.runEventLoop(installInterrupt=False)
+    _shutdown()
+
+
+def _shutdown() -> None:
+    """Put the terminal back before the process goes away.
+
+    In HUD mode the voice loop — and with it the `with EscListener()` block that
+    owns cbreak mode — runs on a daemon thread, so its cleanup never runs at
+    exit. Skipping this leaves the user's shell with no echo and no line
+    editing.
+    """
+    from ..voice import keys
+
+    keys.restore_terminal()
+
+
+def _install_interrupt_handling() -> None:
+    """Make Ctrl+C actually quit while AppKit owns the main thread.
+
+    Cocoa's run loop is a C call: while the main thread is parked inside it,
+    Python executes no bytecode, so a pending SIGINT handler never gets to run
+    and Ctrl+C appears to do nothing at all (confirmed — the process survived
+    SIGINT indefinitely, including with PyObjC's own installInterrupt=True).
+
+    The fix is two parts: own the signal, and give Python regular opportunities
+    to notice it via a no-op repeating timer.
+    """
+    interrupted = threading.Event()
+
+    def _on_sigint(_signum, _frame):
+        if interrupted.is_set():
+            # Second Ctrl+C: the graceful stop is evidently wedged, so leave
+            # immediately rather than trapping the user in a process they've
+            # now twice asked to end.
+            _shutdown()
+            os._exit(130)
+        interrupted.set()
+        print("[voice] stopping.", file=sys.stderr, flush=True)
+        # Restore the terminal HERE rather than after runEventLoop returns:
+        # stopping the loop from inside a signal handler doesn't reliably
+        # unwind back to our caller, so anything left until "after" may simply
+        # never run. _shutdown is idempotent, so doing it twice is harmless.
+        _shutdown()
+        AppHelper.stopEventLoop()
+
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except ValueError:
+        return  # not on the main thread (e.g. embedded) — nothing to install
+
+    NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+        _INTERRUPT_POLL_SECONDS, True, lambda _timer: None
+    )

@@ -184,3 +184,71 @@ def test_indicator_only_advertises_enter_when_it_can_work():
     assert "Enter" in ui.capturing_indicator(can_stop=True)
     assert "Enter" not in ui.capturing_indicator(can_stop=False)
     assert "Enter" not in ui.capturing_indicator()  # default stays quiet
+
+
+# ---------------- terminal restoration on shutdown ----------------
+# In HUD mode the voice loop runs on a DAEMON thread, so the `with
+# EscListener()` block's __exit__ never runs at process exit. Without an
+# independent restore path, quitting would leave the user's shell with no echo
+# and no line editing.
+
+_ICANON, _ECHO, _ISIG = 0x100, 0x8, 0x80
+
+
+def _lflag(fd):
+    import termios
+
+    return termios.tcgetattr(fd)[3]
+
+
+def test_restore_terminal_undoes_cbreak_without_the_context_manager():
+    import termios  # noqa: F401
+
+    from orchestrator.voice import keys
+
+    master, slave = pty.openpty()
+    real_stdin = sys.stdin
+    sys.stdin = os.fdopen(slave, "r")
+    try:
+        fd = sys.stdin.fileno()
+        before = _lflag(fd)
+        assert before & _ICANON and before & _ECHO
+
+        esc = keys.EscListener()
+        esc.__enter__()  # deliberately NOT via `with` — mimics a daemon thread
+        during = _lflag(fd)
+        assert not (during & _ICANON) and not (during & _ECHO), "cbreak engaged"
+
+        keys.restore_terminal()
+
+        after = _lflag(fd)
+        # Compare the flags we actually changed; PENDIN is a transient kernel
+        # bit that can differ and isn't ours.
+        assert after & _ICANON, "line editing restored"
+        assert after & _ECHO, "echo restored"
+        assert after & _ISIG, "Ctrl+C still delivers SIGINT"
+    finally:
+        sys.stdin = real_stdin
+
+
+def test_restore_terminal_is_idempotent():
+    from orchestrator.voice import keys
+
+    master, slave = pty.openpty()
+    real_stdin = sys.stdin
+    sys.stdin = os.fdopen(slave, "r")
+    try:
+        esc = keys.EscListener()
+        esc.__enter__()
+        keys.restore_terminal()
+        keys.restore_terminal()  # must not raise
+        esc.__exit__()  # nor must the context manager afterwards
+    finally:
+        sys.stdin = real_stdin
+
+
+def test_restore_terminal_is_safe_with_nothing_active():
+    from orchestrator.voice import keys
+
+    keys._active = None
+    keys.restore_terminal()  # must not raise
