@@ -112,13 +112,29 @@ def _launchctl(*args, check: bool = False) -> subprocess.CompletedProcess:
     )
 
 
+def _agent_pid() -> str | None:
+    """The pid launchd currently has for our job, if it is running."""
+    result = _launchctl("print", f"{_domain()}/{LABEL}")
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("pid = "):
+            return stripped.split("=", 1)[1].strip()
+    return None
+
+
 def _already_running_elsewhere() -> bool:
-    """A copy started by hand would fight this one for the microphone."""
+    """A copy started BY HAND would fight this one for the microphone.
+
+    Excludes the launchd job's own process — otherwise every re-install
+    would warn about the previous agent it is in the middle of replacing,
+    which is both wrong and alarming."""
     result = subprocess.run(
         ["pgrep", "-f", "aanya-voice"], capture_output=True, text=True
     )
-    pids = [p for p in result.stdout.split() if p and int(p) != os.getpid()]
-    return bool(pids)
+    ours = {str(os.getpid()), _agent_pid() or ""}
+    return any(pid for pid in result.stdout.split() if pid and pid not in ours)
 
 
 def protected_location() -> str | None:
@@ -157,35 +173,68 @@ def install() -> int:
         print(f"error: launchctl refused the job: {result.stderr.strip()}", file=sys.stderr)
         return 1
 
-    print(f"aanya will now start automatically at login ({_PLIST_PATH}).")
-    print(f"logs: {_LOG_DIR / 'voice.log'}")
+    # Verify rather than assume. Whether this works depends on TCC permissions
+    # that the installing process (running under your terminal, with its own
+    # grants) cannot see — so the only honest check is to start it and look.
+    started, detail = _wait_until_running()
+    if started:
+        print(f"aanya now starts automatically at login  (pid {detail}).")
+        print(f"logs: {_LOG_DIR / 'voice.log'}")
+        print("say \u201caanya\u201d to try it \u2014 no terminal needed.")
+        if conflicting:
+            print(
+                "\nnote: another aanya-voice was already running (probably one you\n"
+                "started in a terminal). Two copies fight over the microphone \u2014 quit it."
+            )
+        print("\nstop it with:  aanya-autostart uninstall")
+        return 0
 
+    print(f"installed, but it did not stay running: {detail}", file=sys.stderr)
     folder = protected_location()
     if folder:
         print(
-            f"\nIMPORTANT — this project lives in ~/{folder}, which macOS protects.\n"
-            f"A launchd agent has no access there and will fail to start at all\n"
-            f"(PermissionError on .venv/pyvenv.cfg in the log). Two ways to fix it:\n"
+            f"\nMost likely cause: this project lives in ~/{folder}, which macOS\n"
+            f"protects. A launchd agent has no access there and dies before Python\n"
+            f"finishes starting (PermissionError on .venv/pyvenv.cfg). Either:\n"
             f"  1. Grant Full Disk Access to:\n"
             f"       {Path(sys.executable).resolve()}\n"
             f"     System Settings > Privacy & Security > Full Disk Access > +\n"
-            f"     (press Cmd+Shift+G in the picker to paste that path), then:\n"
-            f"       aanya-autostart install\n"
-            f"  2. Or move the project somewhere unprotected (e.g. ~/aanya) and\n"
-            f"     reinstall — no permission needed at all."
+            f"     (Cmd+Shift+G in the picker to paste that path), then re-run install.\n"
+            f"  2. Or move the project somewhere unprotected (e.g. ~/aanya).",
+            file=sys.stderr,
         )
-    if conflicting:
-        print(
-            "\nnote: another aanya-voice was already running (probably one you started\n"
-            "in a terminal). Two copies fight over the microphone — quit that one.",
-        )
-    print(
-        "\nmacOS will ask for Microphone permission the first time it runs this way:\n"
-        "  launchd starts it as the Python binary, not as Terminal, so the existing\n"
-        "  grant to Terminal does NOT carry over. Approve the prompt, or add it under\n"
-        "  System Settings > Privacy & Security > Microphone.\n"
-        "\nstop it with:  aanya-autostart uninstall"
-    )
+    print(f"\nfull log: {_LOG_DIR / 'voice.log'}", file=sys.stderr)
+    return 1
+
+
+def _wait_until_running(timeout: float = 10.0) -> tuple[bool, str]:
+    """Poll launchctl until the job reports a live pid, or give up.
+
+    RunAtLoad means bootstrap returns before the process has actually got
+    anywhere, so checking immediately would call a job that crashes half a
+    second later a success."""
+    import time
+
+    deadline = time.time() + timeout
+    last = "no response from launchctl"
+    while time.time() < deadline:
+        result = _launchctl("print", f"{_domain()}/{LABEL}")
+        if result.returncode == 0:
+            fields = {}
+            for line in result.stdout.splitlines():
+                stripped = line.strip()
+                for key in ("pid = ", "last exit code = "):
+                    if stripped.startswith(key):
+                        fields[key.strip(" =")] = stripped.split("=", 1)[1].strip()
+            if "pid" in fields:
+                return True, fields["pid"]
+            exit_code = fields.get("last exit code")
+            if exit_code and exit_code not in ("0", "(never exited)"):
+                last = f"exited with code {exit_code}"
+        time.sleep(0.5)
+    return False, last
+
+
     return 0
 
 
