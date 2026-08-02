@@ -1,4 +1,5 @@
 import io
+import subprocess
 import threading
 import wave
 
@@ -6,6 +7,11 @@ import numpy as np
 import sounddevice as sd
 
 from . import events
+
+# A short, quiet built-in macOS sound (~0.56s) — played the instant the wake
+# word fires and the assistant starts listening, so there's audible
+# confirmation without anything jarring.
+_WAKE_CHIME_PATH = "/System/Library/Sounds/Tink.aiff"
 
 SAMPLE_RATE = 16000
 _DTYPE = "int16"
@@ -39,6 +45,22 @@ _SILENCE_DURATION_S = 2.0
 # low: it cut off long spoken commands mid-sentence even with no pause.
 _MAX_UTTERANCE_S = 60.0
 _MIN_UTTERANCE_S = 0.3
+
+
+def play_wake_chime() -> None:
+    """Fire-and-forget notification chime for "wake word heard, now listening".
+    Spawns `afplay` in the background and never waits on it, so it can't add
+    latency to the listening flow; any failure (afplay missing, sound file
+    missing, spawn error) is swallowed rather than raised, so a broken chime
+    can never interrupt or crash the wake/listening loop."""
+    try:
+        subprocess.Popen(
+            ["afplay", _WAKE_CHIME_PATH],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
 
 
 def _rms(block: np.ndarray) -> float:

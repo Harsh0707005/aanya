@@ -9,7 +9,7 @@ from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
 from . import events
-from .audio import capture_active, speaking, stop_requested
+from .audio import capture_active, play_wake_chime, speaking, stop_requested
 from .keys import EscListener, is_enter
 from .tts import speak
 from .wake import create_detector
@@ -218,6 +218,7 @@ def _capture_watcher(esc: EscListener | None = None) -> None:
     while True:
         active = capture_active.is_set()
         if active and not was_active:
+            play_wake_chime()  # subtle audible confirmation; never blocks
             print(ui.capturing_indicator(can_stop=bool(esc and esc.enabled)),
                   file=sys.stderr, flush=True)
             events.publish("state", phase="capturing")
