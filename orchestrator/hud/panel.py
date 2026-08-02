@@ -93,7 +93,15 @@ _IDLE_GHOST_AFTER_S = 1.2      # going idle dims almost immediately
 
 _TURN_LIMIT = 14               # bound height/memory on a long session
 
-_ACCENT = (0.31, 0.79, 0.68)
+# Warm amber, drawn from aanya's existing terminal vocabulary (ui.py already
+# uses yellow/bold_yellow for in-progress states) rather than invented for the
+# HUD. On the cool, dark frosted material this reads as lamplight — warm and
+# calm — instead of the cold mint/violet glow that makes an overlay look
+# machine-generated. One constant: change it here and the status text, the
+# waveform, and the highlight all move together.
+_ACCENT = (0.93, 0.71, 0.38)          # warm amber
+_TEXT_AANYA = (1.00, 0.97, 0.93)      # barely-warm white, softer than pure #fff
+_TEXT_YOU = (1.00, 0.93, 0.85)        # same warmth, carried at low alpha
 
 _WAVE_BARS = 30
 # RMS is on the int16 scale; a normal speaking voice maps across most of the
@@ -139,7 +147,7 @@ class WaveView(NSView):
         if self._active:
             NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 1.0).set()
         else:
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(1, 1, 1, 0.18).set()
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.16).set()
 
         for i, level in enumerate(self._levels):
             # A floor keeps the row visible (and clearly "listening") in silence
@@ -274,10 +282,10 @@ class HudPanel:
 
         for i, (role, text) in enumerate(self._turns):
             if role == "you":
-                color = NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.55)
+                color = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.52)
                 font = NSFont.systemFontOfSize_weight_(12.5, 0.0)
             else:
-                color = NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.97)
+                color = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_AANYA, 0.97)
                 font = NSFont.systemFontOfSize_weight_(13.5, 0.0)
             prefix = "" if i == 0 else "\n"
             body.appendAttributedString_(
