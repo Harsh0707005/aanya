@@ -3,6 +3,7 @@ import sys
 
 from openai import OpenAI
 
+from . import vocabulary
 from .audio import pcm16_to_wav_bytes
 
 _MODEL = "whisper-1"
@@ -22,6 +23,12 @@ _client: OpenAI | None = None
 # ~65x separation, so 0.6 sits in a very wide empty band — it cannot plausibly
 # discard real speech, while catching the non-speech hallucinations.
 _NO_SPEECH_THRESHOLD = 0.6
+
+# Pinning the language stops auto-detect from wandering. Measured slightly
+# faster, and it closes off a real failure seen in use: room noise being
+# "transcribed" as Turkish or Telugu, which auto-detect happily accepted. Set
+# VOICE_STT_LANGUAGE to another ISO code, or to empty for auto-detect.
+_DEFAULT_LANGUAGE = "en"
 
 
 def _get_client() -> OpenAI:
@@ -62,10 +69,24 @@ def transcribe_pcm16(pcm: bytes) -> str:
     if not pcm:
         return ""
     wav_bytes = pcm16_to_wav_bytes(pcm)
+
+    # Bias decoding toward the proper nouns aanya actually deals with — project
+    # names, tools, and things she has memories about. Measured: without this,
+    # "cadsynq" transcribes as "Biosynth" and "Veloxy" as "Uvara"; with it, both
+    # are correct, at no measurable latency cost.
+    options = {}
+    prompt = vocabulary.hint()
+    if prompt:
+        options["prompt"] = prompt
+    language = os.environ.get("VOICE_STT_LANGUAGE", _DEFAULT_LANGUAGE).strip()
+    if language:
+        options["language"] = language
+
     result = _get_client().audio.transcriptions.create(
         model=_MODEL,
         file=("utterance.wav", wav_bytes, "audio/wav"),
         response_format="verbose_json",
+        **options,
     )
     text = (result.text or "").strip()
     if text and _is_non_speech(result):

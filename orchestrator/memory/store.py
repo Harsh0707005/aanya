@@ -543,6 +543,35 @@ def entity_neighborhood(entity_ids: list[int]) -> tuple[list[int], list[dict]]:
         conn.close()
 
 
+def recent_entity_names(limit: int = 60) -> list[str]:
+    """Entity names AND their aliases, most-recently-touched first.
+
+    These are the proper nouns most likely to show up in whatever the user says
+    next — and precisely the words speech recognition mangles (a service name, a
+    repo, a person). Feeding them to the transcriber as vocabulary hints is what
+    turns "Biosynth" back into "cadsynq". Aliases are included because they're
+    literally recorded as the spoken variants of a thing."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT term FROM ("
+                "  SELECT e.name AS term, e.updated_at AS ts FROM entities e"
+                "  UNION ALL"
+                "  SELECT a.alias AS term, e.updated_at AS ts"
+                "    FROM entity_aliases a JOIN entities e ON e.id = a.entity_id"
+                ") t ORDER BY ts DESC LIMIT %s",
+                (limit,),
+            )
+            return [r[0] for r in cur.fetchall() if r[0]]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
 def entity_summaries(entity_ids: list[int]) -> list[dict]:
     if not entity_ids:
         return []
