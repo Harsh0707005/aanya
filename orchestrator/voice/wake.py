@@ -2,7 +2,7 @@ import difflib
 import sys
 from pathlib import Path
 
-from .audio import SAMPLE_RATE, record_utterance, speaking
+from .audio import SAMPLE_RATE, _rms, record_utterance, speaking
 from .stt import transcribe_pcm16
 
 _MODELS_DIR = Path(__file__).parent / "models"
@@ -96,6 +96,35 @@ class OpenWakeWordDetector:
     # random overheard phrase). A higher bar means you may occasionally need to
     # say "aanya" a touch more clearly, but it stops responding to noise.
     _THRESHOLD = 0.8
+
+    # --- false-trigger guards -------------------------------------------
+    # A single 0.25s frame above threshold used to be enough to fire, so one
+    # momentary spike from a TV or passing conversation triggered a capture.
+    # A real wake word instead produces a short RUN of high frames, so requiring
+    # a sustained run rejects impulsive spikes at the cost of ~0.25s latency.
+    #
+    # The numbers come from measuring a real detection rather than taste. The
+    # model is trained with the word at the END of its window, so the score
+    # DECAYS as the word slides backwards — a genuine "aanya" measured:
+    #     0.975, 0.948, 0.516, then back to noise
+    # so requiring 3 consecutive frames ABOVE 0.8 would miss every wake word.
+    # Instead: a run of frames above a lower sustain level, at least one of
+    # which crosses the real threshold.
+    _SUSTAIN_THRESHOLD = 0.4
+    _CONSECUTIVE_HITS = 2
+
+    # The model scores on shape, not loudness — a quiet, distant utterance still
+    # scored 0.975 in testing. Loudness is therefore independent evidence about
+    # whether someone was actually addressing this machine. Measured peak
+    # loudness over 0.2s chunks of the window:
+    #     normal speaking voice   2672 - 3407
+    #     same words at 10% (far)          267
+    #     ambient room noise                ~20
+    # 500 sits well clear of ambient and of a distant TV, while leaving a
+    # soft-but-deliberate "aanya" (roughly a fifth of normal volume) accepted.
+    _MIN_PEAK_RMS = 500.0
+    _ENERGY_CHUNK_SECONDS = 0.2
+
     # Detection fires ~0.7-1.2s after the word ends (the model needs it
     # positioned near the end of its training window) — so by the time it
     # fires, the buffer's tail already contains part of whatever the user
@@ -127,6 +156,8 @@ class OpenWakeWordDetector:
 
         buffer = np.zeros(self._WINDOW_SAMPLES, dtype=np.int16)
         lead_in_samples = int(self._LEAD_IN_SECONDS * SAMPLE_RATE)
+        run = 0          # consecutive frames above the sustain level
+        run_best = 0.0   # best score within the current run
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
@@ -142,10 +173,47 @@ class OpenWakeWordDetector:
                 # captured as a command.
                 if speaking.is_set():
                     buffer[:] = 0
+                    run, run_best = 0, 0.0
                     continue
                 buffer = np.concatenate([buffer[len(block):], block])
-                if self._score(buffer) >= self._THRESHOLD:
-                    return buffer[-lead_in_samples:].tobytes()
+
+                score = self._score(buffer)
+                if score < self._SUSTAIN_THRESHOLD:
+                    run, run_best = 0, 0.0
+                    continue
+                run += 1
+                run_best = max(run_best, score)
+                if run < self._CONSECUTIVE_HITS or run_best < self._THRESHOLD:
+                    continue
+
+                # Sounded right — but was anyone actually close enough to be
+                # talking TO this machine? Rejecting here (rather than
+                # capturing and sorting it out later) is what stops a distant
+                # TV from starting a whole command cycle.
+                peak = self._peak_energy(buffer)
+                if peak < self._MIN_PEAK_RMS:
+                    print(
+                        f"[voice] ignored wake word: too faint to be aimed at me "
+                        f"(peak {peak:.0f} < {self._MIN_PEAK_RMS:.0f})",
+                        file=sys.stderr, flush=True,
+                    )
+                    run, run_best = 0, 0.0
+                    continue
+                return buffer[-lead_in_samples:].tobytes()
+
+    def _peak_energy(self, window) -> float:
+        """Loudest 0.2s chunk in the window.
+
+        Peak rather than average: the wake word is a fraction of a second
+        inside a 3-second buffer, so averaging would dilute it into the
+        surrounding silence. It also can't use only the RECENT audio — by the
+        time the model fires, the word has already slid back and the tail of
+        the buffer is often silence (measured: 0 RMS in the last second at the
+        exact frame that scored 0.975)."""
+        chunk = int(self._ENERGY_CHUNK_SECONDS * SAMPLE_RATE)
+        if chunk <= 0 or len(window) < chunk:
+            return _rms(window)
+        return max(_rms(window[i:i + chunk]) for i in range(0, len(window) - chunk, chunk))
 
     def listen_for_command(self) -> str:
         lead_in = self._wait_for_wake_word()
