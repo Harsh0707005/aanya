@@ -1,4 +1,6 @@
 import os
+
+from .. import markdown_lite
 import subprocess
 import sys
 import tempfile
@@ -45,7 +47,12 @@ def speak(text: str, instructions: str | None = None) -> None:
     plays in its own process, so playback stays perfectly smooth no matter what
     Python is doing. `instructions` steers delivery (tone/emotion/pronunciation).
     """
-    text = text.strip()
+    # Strip formatting before it reaches TTS. aanya's replies are now
+    # allowed to contain markdown so the HUD can render them, which means
+    # the speech layer has to remove it — otherwise the reader either
+    # pronounces the syntax ("star star aanya server star star") or
+    # stumbles over it.
+    text = markdown_lite.to_plain_text(text).strip()
     if not text:
         return
     voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)

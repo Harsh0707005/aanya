@@ -39,6 +39,7 @@ from AppKit import (
     NSColor,
     NSFont,
     NSFontAttributeName,
+    NSFontManager,
     NSForegroundColorAttributeName,
     NSMakeRect,
     NSMutableParagraphStyle,
@@ -55,6 +56,7 @@ from AppKit import (
 from Foundation import NSMakeSize, NSMutableAttributedString
 from PyObjCTools import AppHelper
 
+from .. import markdown_lite
 from ..voice import audio, events
 
 # --- AppKit constants, spelled out so this doesn't depend on which names a
@@ -378,21 +380,69 @@ class HudPanel:
         para.setParagraphSpacing_(7.0)
 
         for i, (role, text) in enumerate(self._turns):
+            if i:
+                body.appendAttributedString_(_attr("\n", NSFont.systemFontOfSize_(4.0),
+                                                   NSColor.clearColor(), para))
             if role == "you":
+                # Your own words are shown verbatim: you didn't write markdown,
+                # and interpreting stray asterisks in speech would be wrong.
                 color = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.52)
-                font = NSFont.systemFontOfSize_weight_(12.5, 0.0)
+                body.appendAttributedString_(
+                    _attr(text, NSFont.systemFontOfSize_weight_(12.5, 0.0), color, para)
+                )
             else:
-                color = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_AANYA, 0.97)
-                font = NSFont.systemFontOfSize_weight_(13.5, 0.0)
-            prefix = "" if i == 0 else "\n"
-            body.appendAttributedString_(
-                _attr(f"{prefix}{text}", font, color, para)
-            )
+                self._append_markdown(body, text, para)
 
         self._log.textStorage().setAttributedString_(body)
         self._resize_to_fit()
         # Keep the newest line in view once the log is long enough to scroll.
         self._log.scrollRangeToVisible_((body.length(), 0))
+
+    def _append_markdown(self, body, text: str, para):
+        """Render one of aanya's replies with its formatting applied.
+
+        Replies routinely arrive containing markdown, and before this they were
+        shown raw — "**aanya-server**" with the asterisks visible. Rendering the
+        structure is what makes a multi-part answer (a list of regions, a
+        command, an emphasised name) actually scannable at a glance.
+        """
+        base = 13.5
+        aanya = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_AANYA, 0.97)
+        accent = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 0.95)
+
+        for index, block in enumerate(markdown_lite.parse(text)):
+            if index:
+                body.appendAttributedString_(_attr("\n", NSFont.systemFontOfSize_(base), aanya, para))
+
+            indent = "    " * getattr(block, "level", 0)
+            if block.marker:
+                body.appendAttributedString_(
+                    _attr(f"{indent}{block.marker} ",
+                          NSFont.systemFontOfSize_weight_(base, 0.0), accent, para)
+                )
+            elif indent:
+                body.appendAttributedString_(
+                    _attr(indent, NSFont.systemFontOfSize_(base), aanya, para))
+
+            for run in block.runs:
+                if block.kind == "heading":
+                    font = NSFont.systemFontOfSize_weight_(base + 1.5, 0.5)
+                    color = aanya
+                elif block.kind == "code" or markdown_lite.CODE in run.styles:
+                    # Monospace, tinted: a command or an identifier should be
+                    # visually separable from prose you're meant to just read.
+                    font = NSFont.monospacedSystemFontOfSize_weight_(base - 1.5, 0.0)
+                    color = accent
+                elif markdown_lite.BOLD in run.styles:
+                    font = NSFont.systemFontOfSize_weight_(base, 0.62)
+                    color = aanya
+                elif markdown_lite.ITALIC in run.styles:
+                    font = _italic(NSFont.systemFontOfSize_weight_(base, 0.0))
+                    color = aanya
+                else:
+                    font = NSFont.systemFontOfSize_weight_(base, 0.0)
+                    color = aanya
+                body.appendAttributedString_(_attr(run.text, font, color, para))
 
     def _resize_to_fit(self):
         lm = self._log.layoutManager()
@@ -580,6 +630,13 @@ class HudPanel:
         terminal usually isn't focused."""
         if audio.capture_active.is_set():
             audio.stop_requested.set()
+
+
+def _italic(font):
+    """Italic variant, falling back to the upright face if the family has
+    none — a missing italic must not blank the text."""
+    converted = NSFontManager.sharedFontManager().convertFont_toHaveTrait_(font, 1 << 0)
+    return converted or font
 
 
 def _attr(text, font, color, para):
