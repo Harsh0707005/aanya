@@ -127,52 +127,78 @@ def test_server_and_cli_do_not_import_the_gui():
     assert not any(m.startswith("orchestrator.hud.panel") for m in sys.modules)
 
 
-# ---------------- spectrum for the visualiser ----------------
-# A single loudness number can only move every bar together; band energies let
-# the display respond to the SHAPE of speech, which is what makes it look alive.
+# ---------------- scrolling waveform ----------------
+# The Voice Memos look: each bar is one moment's loudness, newest at the RIGHT,
+# history travelling LEFT, mirrored about the centre line.
 
-def test_spectrum_responds_to_pitch_not_just_loudness():
-    import numpy as np
+def _wave():
+    """A WaveView without a window server — only the pure list logic is used."""
+    from orchestrator.hud import panel
 
-    from orchestrator.voice import audio
-
-    n = int(audio.SAMPLE_RATE * 0.03)
-    t = np.arange(n) / audio.SAMPLE_RATE
-
-    def peak_band(freq):
-        block = (np.sin(2 * np.pi * freq * t) * 8000).astype("int16")
-        return int(np.argmax(audio._spectrum(block)))
-
-    low, mid, high = peak_band(150), peak_band(800), peak_band(3000)
-    # Geometric bands: a higher tone must land in a strictly higher band.
-    assert low < mid < high, (low, mid, high)
+    view = panel.WaveView.alloc().initWithFrame_(panel.NSMakeRect(0, 0, 300, 34))
+    view._active = True
+    return view, panel
 
 
-def test_spectrum_is_silent_for_silence():
-    import numpy as np
-
-    from orchestrator.voice import audio
-
-    n = int(audio.SAMPLE_RATE * 0.03)
-    assert max(audio._spectrum(np.zeros(n, dtype="int16"))) == 0.0
-
-
-def test_spectrum_band_count_is_stable():
-    import numpy as np
-
-    from orchestrator.voice import audio
-
-    n = int(audio.SAMPLE_RATE * 0.03)
-    block = (np.sin(np.arange(n) * 0.1) * 5000).astype("int16")
-    assert len(audio._spectrum(block)) == audio._SPECTRUM_BANDS
+def test_new_sample_enters_at_the_right():
+    view, panel = _wave()
+    for _ in range(panel._WAVE_BARS):
+        view.pushLevel_(0.0)
+    view.pushLevel_(9000.0)
+    peak = max(range(len(view._levels)), key=lambda i: view._levels[i])
+    assert peak == len(view._levels) - 1
 
 
-def test_spectrum_only_computed_when_something_is_listening():
-    """With no HUD attached the CLI path must not pay for the FFT."""
+def test_history_scrolls_leftwards():
+    view, panel = _wave()
+    for _ in range(panel._WAVE_BARS):
+        view.pushLevel_(0.0)
+    view.pushLevel_(9000.0)
+    before = max(range(len(view._levels)), key=lambda i: view._levels[i])
+    for _ in range(3):
+        view.pushLevel_(0.0)
+    after = max(range(len(view._levels)), key=lambda i: view._levels[i])
+    assert after == before - 3, "the loud slice must travel left as time passes"
+
+
+def test_history_length_is_fixed():
+    view, panel = _wave()
+    for _ in range(panel._WAVE_BARS * 3):
+        view.pushLevel_(1000.0)
+    assert len(view._levels) == panel._WAVE_BARS
+
+
+def test_auto_gain_makes_quiet_and_loud_speech_both_visible():
+    """Self-calibrating, so it doesn't depend on a full-scale constant that
+    would be wrong on a different mic."""
+    from orchestrator.hud import panel
+
+    quiet, _ = _wave()
+    for _ in range(40):
+        quiet.pushLevel_(400.0)
+    loud, _ = _wave()
+    for _ in range(40):
+        loud.pushLevel_(9000.0)
+    # Both settle into a usable part of the range rather than one being flat.
+    assert quiet._levels[-1] > 0.4
+    assert loud._levels[-1] > 0.4
+
+
+def test_going_inactive_clears_the_trace():
+    view, _ = _wave()
+    for _ in range(10):
+        view.pushLevel_(5000.0)
+    view.setActive_(False)
+    assert max(view._levels) == 0.0
+
+
+def test_level_events_carry_amplitude_not_spectrum():
+    """The waveform is loudness-over-time; no FFT is computed any more."""
     import inspect
 
     from orchestrator.voice import audio
 
     src = inspect.getsource(audio.record_utterance)
-    assert "has_subscribers()" in src
-    assert "_spectrum(block)" in src
+    assert 'events.publish("level", rms=energy)' in src
+    assert "has_subscribers()" in src, "CLI path must not pay for the visualiser"
+    assert not hasattr(audio, "_spectrum"), "spectrum machinery should be gone"

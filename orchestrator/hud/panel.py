@@ -85,7 +85,7 @@ _TOP_MARGIN = 16.0
 _PAD = 18.0
 _CORNER = 16.0
 
-_FOOTER_H = 54.0               # waveform + status strip, fixed at the bottom
+_FOOTER_H = 70.0               # waveform + status strip, fixed at the bottom
 _MIN_LOG_H = 26.0
 _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
 
@@ -119,10 +119,11 @@ _TRACK_ENTER_EXIT = 0x01
 _TRACK_ACTIVE_ALWAYS = 0x80
 _TRACK_IN_VISIBLE_RECT = 0x200
 
-_WAVE_BARS = 24
-# Bars snap up instantly and ease down — the classic analyser feel. Without
-# the decay this is unreadable jitter at 33 frames a second.
-_BAR_DECAY = 0.80
+# Slices of history shown at once. At ~33 blocks/second this is about 2.5s
+# of trailing waveform, which is roughly what Voice Memos shows.
+_WAVE_BARS = 84
+_WAVE_GAP = 1.6          # px between bars
+_WAVE_FLOOR_PX = 2.0     # visible baseline during silence
 # Auto-gain: the running peak decays so quiet speech still fills the display,
 # and the floor stops silence from being amplified into noise.
 _AUTO_GAIN_DECAY = 0.96
@@ -130,60 +131,45 @@ _AUTO_GAIN_FLOOR = 250.0
 
 
 class WaveView(NSView):
-    """Live spectrum analyser — one bar per frequency band, mirrored about the
-    centre line.
+    """Scrolling amplitude waveform — the Voice Memos / dictation look.
 
-    Driven by a per-block FFT rather than a single loudness value, so the
-    display responds to the SHAPE of speech (vowels light the low bands,
-    sibilants the high ones) instead of every bar moving as one. That's the
-    difference between something that looks alive and a level meter.
+    Each bar is one 30ms slice of how loud you were at that instant. New slices
+    enter at the RIGHT and the history scrolls LEFT, with every bar mirrored
+    about the centre line so the trace grows in both directions. That's what
+    makes it read as a recording of speech over time, rather than as a meter.
 
-    Two touches make it read smoothly:
-      * **Auto-gain.** Bars are scaled against a slowly-decaying running peak,
-        so it self-calibrates to whatever mic and speaking volume are in use
-        rather than depending on a hand-tuned constant.
-      * **Fast attack, slow decay.** Bars jump instantly to a new peak and fall
-        back gently, the standard analyser feel; without it the display is a
-        jittery mess at 33 frames a second.
+    Deliberately NOT smoothed across time: each bar is a snapshot, and averaging
+    neighbours would smear exactly the peaks and pauses that make a waveform
+    legible. (RMS over the 30ms window is already the smoothing.)
+
+    Auto-gain against a slowly-decaying peak means it self-calibrates to
+    whatever mic and speaking volume are in use, instead of depending on a
+    hand-tuned full-scale constant that would be wrong on a different machine.
     """
 
     def initWithFrame_(self, frame):
         self = objc.super(WaveView, self).initWithFrame_(frame)
         if self is None:
             return None
-        self._bars = [0.0] * _WAVE_BARS
+        self._levels = [0.0] * _WAVE_BARS
         self._peak = _AUTO_GAIN_FLOOR
         self._active = False
         return self
 
-    def pushBands_(self, bands):
-        """Feed one FFT frame. Accepts any band count and resamples to fit."""
-        if not bands:
-            return
-        n = len(self._bars)
-        if len(bands) != n:
-            step = len(bands) / float(n)
-            bands = [bands[min(int(i * step), len(bands) - 1)] for i in range(n)]
-
-        # Track a decaying peak so quiet speech still fills the display and a
-        # loud burst doesn't permanently flatten everything after it.
-        frame_peak = max(bands)
-        self._peak = max(frame_peak, self._peak * _AUTO_GAIN_DECAY, _AUTO_GAIN_FLOOR)
-
-        for i, raw in enumerate(bands):
-            # sqrt compresses the range the way loudness is actually perceived,
-            # so mid-level sound still produces visible movement.
-            target = min(1.0, (raw / self._peak) ** 0.5)
-            current = self._bars[i]
-            self._bars[i] = target if target > current else (
-                current * _BAR_DECAY + target * (1.0 - _BAR_DECAY)
-            )
+    def pushLevel_(self, value):
+        """Append one slice at the right; the oldest falls off the left."""
+        value = max(0.0, float(value))
+        self._peak = max(value, self._peak * _AUTO_GAIN_DECAY, _AUTO_GAIN_FLOOR)
+        # Compress perceptually — loudness is not linear, and without this a
+        # normal speaking voice barely lifts off the baseline.
+        norm = min(1.0, (value / self._peak) ** 0.65)
+        self._levels = self._levels[1:] + [norm]
         self.setNeedsDisplay_(True)
 
     def setActive_(self, flag):
         self._active = bool(flag)
         if not flag:
-            self._bars = [0.0] * _WAVE_BARS
+            self._levels = [0.0] * _WAVE_BARS
             self._peak = _AUTO_GAIN_FLOOR
         self.setNeedsDisplay_(True)
 
@@ -193,23 +179,26 @@ class WaveView(NSView):
         if width <= 0 or height <= 0:
             return
         mid = height / 2.0
-        gap = 2.0
-        bar_w = max(2.0, (width - gap * (_WAVE_BARS - 1)) / _WAVE_BARS)
+        n = len(self._levels)
+        pitch = width / float(n)
+        bar_w = max(1.5, pitch - _WAVE_GAP)
+        radius = bar_w / 2.0
 
-        for i, level in enumerate(self._bars):
+        for i, level in enumerate(self._levels):
+            # Older slices (left) sit slightly back, so the trace reads as
+            # travelling rather than as a static row of bars.
+            age = i / float(max(1, n - 1))
+            alpha = (0.30 + 0.70 * age) if self._active else 0.14
             if self._active:
-                # Fade the outer bands slightly so the middle of the range —
-                # where the voice actually is — reads as the focal point.
-                edge = 1.0 - abs((i / max(1, _WAVE_BARS - 1)) - 0.5) * 0.8
-                NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 0.45 + 0.55 * edge).set()
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, alpha).set()
             else:
-                NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.16).set()
-            # A floor keeps the row visible (and clearly "listening") in silence
-            # rather than collapsing into an empty strip.
-            h = max(2.0, level * (height - 4.0))
-            x = i * (bar_w + gap)
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, alpha).set()
+
+            # Mirrored about the centre; a floor keeps a visible baseline in
+            # silence instead of the row vanishing.
+            h = max(_WAVE_FLOOR_PX, level * (height - 2.0))
             NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                NSMakeRect(x, mid - h / 2.0, bar_w, h), bar_w / 2.0, bar_w / 2.0
+                NSMakeRect(i * pitch, mid - h / 2.0, bar_w, h), radius, radius
             ).fill()
 
 
@@ -321,7 +310,7 @@ class HudPanel:
 
         # --- footer (fixed to the bottom): waveform + status ---
         self._wave = WaveView.alloc().initWithFrame_(
-            NSMakeRect(_PAD, 30, _PANEL_W - 2 * _PAD, 18)
+            NSMakeRect(_PAD, 28, _PANEL_W - 2 * _PAD, 34)
         )
         self._wave.setAutoresizingMask_(2)  # pin to bottom
         blur.addSubview_(self._wave)
@@ -504,7 +493,7 @@ class HudPanel:
         if kind == "state":
             self._render_state(data.get("phase", ""))
         elif kind == "level":
-            self._wave.pushBands_(data.get("bands") or [])
+            self._wave.pushLevel_(data.get("rms", 0.0))
         elif kind == "transcript":
             self.wake()
             self.set_status("heard you")
