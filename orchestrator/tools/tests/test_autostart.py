@@ -80,3 +80,65 @@ def test_plist_is_serialisable():
     import plistlib
 
     assert plistlib.dumps(autostart._plist())
+
+
+# ---------------- PATH linking ----------------
+
+def test_link_creates_symlinks_into_a_path_directory(monkeypatch, tmp_path):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    for name in ("aanya", "aanya-voice", "aanya-autostart"):
+        (venv_bin / name).write_text("#!/bin/sh\n")
+    target = tmp_path / "local" / "bin"
+    target.mkdir(parents=True)
+
+    monkeypatch.setattr(autostart, "_venv_bin", lambda: venv_bin)
+    assert autostart.link(target) == 0
+
+    for name in ("aanya", "aanya-voice", "aanya-autostart"):
+        link = target / name
+        assert link.is_symlink(), name
+        # Points INTO the venv, so upgrading the project needs no relinking.
+        assert link.resolve() == (venv_bin / name).resolve()
+
+
+def test_link_only_takes_aanya_commands(monkeypatch, tmp_path):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "aanya").write_text("")
+    (venv_bin / "pip").write_text("")
+    (venv_bin / "python").write_text("")
+    target = tmp_path / "bin"
+    target.mkdir()
+
+    monkeypatch.setattr(autostart, "_venv_bin", lambda: venv_bin)
+    autostart.link(target)
+    assert {p.name for p in target.iterdir()} == {"aanya"}
+
+
+def test_link_refreshes_a_stale_symlink(monkeypatch, tmp_path):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "aanya").write_text("")
+    target = tmp_path / "bin"
+    target.mkdir()
+    (target / "aanya").symlink_to(tmp_path / "somewhere" / "old")
+
+    monkeypatch.setattr(autostart, "_venv_bin", lambda: venv_bin)
+    autostart.link(target)
+    assert (target / "aanya").resolve() == (venv_bin / "aanya").resolve()
+
+
+def test_link_never_clobbers_a_real_file(monkeypatch, tmp_path):
+    """Someone else's binary of the same name must survive untouched."""
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "aanya").write_text("new")
+    target = tmp_path / "bin"
+    target.mkdir()
+    (target / "aanya").write_text("PRECIOUS")
+
+    monkeypatch.setattr(autostart, "_venv_bin", lambda: venv_bin)
+    autostart.link(target)
+    assert (target / "aanya").read_text() == "PRECIOUS"
+    assert not (target / "aanya").is_symlink()

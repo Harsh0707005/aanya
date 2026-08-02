@@ -238,6 +238,50 @@ def _wait_until_running(timeout: float = 10.0) -> tuple[bool, str]:
     return 0
 
 
+def link(target_dir: Path | None = None) -> int:
+    """Symlink the aanya commands into a directory already on PATH.
+
+    Everything lives in a project-local venv, so `aanya-autostart` (and
+    `aanya`, `aanya-chat`, ...) only resolve with the venv activated or via its
+    full path — which is exactly the "this is a script, not a program" friction
+    the autostart is meant to remove. Symlinks keep a single source of truth:
+    they point INTO the venv, so upgrading the project needs no relinking.
+    """
+    if target_dir is None:
+        for candidate in (Path.home() / ".local" / "bin", Path("/usr/local/bin")):
+            on_path = str(candidate) in os.environ.get("PATH", "").split(":")
+            if candidate.is_dir() and on_path:
+                target_dir = candidate
+                break
+    if target_dir is None:
+        print(
+            "error: found no directory on your PATH to link into.\n"
+            "       create ~/.local/bin and add it to PATH, then re-run.",
+            file=sys.stderr,
+        )
+        return 1
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    linked, skipped = [], []
+    for source in sorted(_venv_bin().glob("aanya*")):
+        destination = target_dir / source.name
+        if destination.exists() and not destination.is_symlink():
+            # Never clobber a real file someone else put there.
+            skipped.append(f"{destination} (a real file, not a symlink)")
+            continue
+        if destination.is_symlink():
+            destination.unlink()
+        destination.symlink_to(source)
+        linked.append(destination.name)
+
+    if linked:
+        print(f"linked into {target_dir}: {', '.join(linked)}")
+        print("they now work from any directory, no venv activation needed.")
+    for item in skipped:
+        print(f"skipped {item}", file=sys.stderr)
+    return 0
+
+
 def uninstall() -> int:
     _launchctl("bootout", f"{_domain()}/{LABEL}")
     _launchctl("unload", str(_PLIST_PATH))  # legacy path, harmless if unused
@@ -273,7 +317,7 @@ def status() -> int:
 
 
 def main() -> None:
-    actions = {"install": install, "uninstall": uninstall, "status": status}
+    actions = {"install": install, "uninstall": uninstall, "status": status, "link": link}
     action = sys.argv[1] if len(sys.argv) > 1 else "status"
     if action not in actions:
         print(f"usage: aanya-autostart [{'|'.join(actions)}]", file=sys.stderr)
