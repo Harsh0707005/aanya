@@ -34,6 +34,32 @@ CREATE TABLE IF NOT EXISTS schedules (
 """
 
 
+# Last connection failure already reported, so a persistent outage is announced
+# once rather than on every poll. The scheduler polls every 20s, so an
+# unreachable database used to print the same multi-line psycopg error three
+# times a minute and bury everything else in the terminal. What's worth saying
+# is that the state CHANGED — it broke, or it came back.
+_last_failure: str | None = None
+
+
+def _note_failure(exc: Exception) -> None:
+    global _last_failure
+    # psycopg reports every attempted host/address on its own line; the first
+    # line carries the actual reason ("database ... does not exist").
+    summary = (str(exc).strip().splitlines() or [str(exc)])[0]
+    if summary == _last_failure:
+        return
+    _last_failure = summary
+    print(f"[schedules] warning: store unavailable: {summary}", file=sys.stderr)
+
+
+def _note_success() -> None:
+    global _last_failure
+    if _last_failure is not None:
+        _last_failure = None
+        print("[schedules] store is reachable again.", file=sys.stderr)
+
+
 def _connect():
     dsn = os.environ.get("DATABASE_URL")
     if not dsn or psycopg is None:
@@ -43,9 +69,10 @@ def _connect():
         with conn.cursor() as cur:
             cur.execute(_SCHEMA)
         conn.commit()
+        _note_success()
         return conn
     except Exception as exc:
-        print(f"[schedules] warning: store unavailable: {exc}", file=sys.stderr)
+        _note_failure(exc)
         return None
 
 
