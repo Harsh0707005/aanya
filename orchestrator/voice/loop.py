@@ -8,6 +8,7 @@ from .. import ui
 from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
+from . import events
 from .audio import capture_active, speaking, stop_requested
 from .keys import EscListener, is_enter
 from .tts import speak
@@ -45,6 +46,7 @@ _announcements: "queue.Queue" = queue.Queue()
 
 def _speak_locked(text: str) -> None:
     with _speaker_lock:
+        events.publish("state", phase="speaking")
         speaking.set()  # wake detector ignores the mic while we talk
         try:
             speak(text)
@@ -73,6 +75,7 @@ _TOOL_PHRASES = {
 
 
 def _speak_progress(tool_name: str) -> None:
+    events.publish("tool", name=tool_name)
     phrase = _TOOL_PHRASES.get(tool_name)
     if phrase is None:
         # Unknown/dynamically-created tool — say its name rather than guess
@@ -207,8 +210,10 @@ def _capture_watcher(esc: EscListener | None = None) -> None:
         if active and not was_active:
             print(ui.capturing_indicator(can_stop=bool(esc and esc.enabled)),
                   file=sys.stderr, flush=True)
+            events.publish("state", phase="capturing")
         elif not active and was_active:
             print(ui.capture_stopped_indicator(), file=sys.stderr, flush=True)
+            events.publish("state", phase="processing")
         was_active = active
 
         if active and esc is not None and esc.enabled:
@@ -249,12 +254,15 @@ def run_forever() -> None:
                 # Distinct highlighted banner so you can tell at a glance that
                 # aanya is idle and ready for the wake word (vs. busy working).
                 print(ui.listening_indicator(), file=sys.stderr, flush=True)
+                events.publish("state", phase="listening")
                 command = detector.listen_for_command()
                 if not command.strip():
                     _status("heard the wake word but no command — listening again.")
+                    events.publish("state", phase="idle")
                     continue
 
                 _status(f"heard: {command}")
+                events.publish("transcript", text=command)
 
                 # If a screenshot was just primed via a snip hotkey, answer this
                 # command about that screenshot (a direct vision Q&A) instead of
@@ -267,6 +275,7 @@ def run_forever() -> None:
                     _status("answering about your screenshot...")
                     answer = analyze(snip["image"], command, snip["context"])
                     _status(f"answer: {answer}")
+                    events.publish("answer", text=answer)
                     _speak_and_settle(answer)
                     continue
 
@@ -280,6 +289,7 @@ def run_forever() -> None:
                 # a discarded command leaves no trace, as if it were never
                 # said — the point being it might have been misheard or not
                 # actually meant for aanya).
+                events.publish("state", phase="processing")
                 cancel_event = threading.Event()
                 outcome: dict = {}
                 command_started_at = time.time()
@@ -305,6 +315,7 @@ def run_forever() -> None:
                         discarded = True
                         cancel_event.set()
                         _status("⎋ discarded — cancelled before responding, nothing saved.")
+                        events.publish("notice", text="Discarded")
                         break
                     time.sleep(0.03)
 
@@ -325,6 +336,7 @@ def run_forever() -> None:
                 if "error" in outcome:
                     exc = outcome["error"]
                     _status(f"error: {exc}")
+                    events.publish("notice", text="Something went wrong")
                     _speak_and_settle("Sorry, something went wrong with that.")
                     continue
 
@@ -336,6 +348,7 @@ def run_forever() -> None:
                     continue
 
                 _status(f"answer: {answer}")
+                events.publish("answer", text=answer)
                 _speak_and_settle(answer)
     except KeyboardInterrupt:
         _status("stopping.")

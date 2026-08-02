@@ -27,6 +27,10 @@ dependencies = [
 # Only needed to (re)train the custom "aanya" wake-word model — not for
 # day-to-day use of aanya/aanya-voice. Install with: pip install -e .[training]
 training = ["torch>=2.0", "datasets>=2.0", "scipy>=1.10", "soundfile>=0.12", "onnxscript>=0.1"]
+# Floating on-screen HUD for voice mode. macOS-only (PyObjC won't build on
+# Linux), so it is NOT a base dependency — the server deploys without it and
+# voice mode falls back to terminal-only wherever it's absent.
+hud = ["pyobjc-framework-Cocoa>=10.0"]
 
 [project.scripts]
 aanya = "orchestrator.cli:main"

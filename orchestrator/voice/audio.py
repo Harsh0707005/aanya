@@ -5,6 +5,8 @@ import wave
 import numpy as np
 import sounddevice as sd
 
+from . import events
+
 SAMPLE_RATE = 16000
 _DTYPE = "int16"
 
@@ -82,6 +84,10 @@ def record_utterance(block_ms: int = 30) -> bytes:
                 block, _overflow = stream.read(block_size)
                 block = block.reshape(-1)
                 energy = _rms(block)
+                # Feed the live waveform. This RMS is already computed for
+                # endpointing, so an on-screen level meter costs nothing extra
+                # — and with no HUD attached, publish() is a list check.
+                events.publish("level", rms=energy)
 
                 if not speech_started:
                     if energy >= _SILENCE_RMS_THRESHOLD:
