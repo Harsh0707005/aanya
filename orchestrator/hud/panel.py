@@ -48,6 +48,7 @@ from AppKit import (
     NSScrollView,
     NSTextView,
     NSTimer,
+    NSTrackingArea,
     NSView,
     NSVisualEffectView,
 )
@@ -93,6 +94,9 @@ _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
 # working in, so it should read as an overlay rather than block the window.
 _ALPHA_ACTIVE = 0.90
 _ALPHA_GHOST = 0.20
+# Hovering means you're reading it, so bring it fully forward — and hold it
+# there: a panel that fades out from under the cursor is infuriating.
+_ALPHA_HOVER = 1.0
 
 _ANSWER_DWELL_S = 9.0          # answer stays fully readable this long
 _GHOST_HOLD_S = 15.0           # then lingers faintly, still glanceable
@@ -110,36 +114,77 @@ _ACCENT = (0.93, 0.71, 0.38)          # warm amber
 _TEXT_AANYA = (1.00, 0.97, 0.93)      # barely-warm white, softer than pure #fff
 _TEXT_YOU = (1.00, 0.93, 0.85)        # same warmth, carried at low alpha
 
-_WAVE_BARS = 30
-# RMS is on the int16 scale; a normal speaking voice maps across most of the
-# bar height at this full-scale without clipping constantly.
-_WAVE_FULL_SCALE = 4000.0
+# Mouse-tracking option bits (spelled out; see the AppKit constants note above).
+_TRACK_ENTER_EXIT = 0x01
+_TRACK_ACTIVE_ALWAYS = 0x80
+_TRACK_IN_VISIBLE_RECT = 0x200
+
+_WAVE_BARS = 24
+# Bars snap up instantly and ease down — the classic analyser feel. Without
+# the decay this is unreadable jitter at 33 frames a second.
+_BAR_DECAY = 0.80
+# Auto-gain: the running peak decays so quiet speech still fills the display,
+# and the floor stops silence from being amplified into noise.
+_AUTO_GAIN_DECAY = 0.96
+_AUTO_GAIN_FLOOR = 250.0
 
 
 class WaveView(NSView):
-    """Live mic level as bars growing from the centre line.
+    """Live spectrum analyser — one bar per frequency band, mirrored about the
+    centre line.
 
-    Fed by the same per-block RMS the endpointer already computes, so it shows
-    exactly what aanya is hearing — a flat row means the mic genuinely isn't
-    picking you up.
+    Driven by a per-block FFT rather than a single loudness value, so the
+    display responds to the SHAPE of speech (vowels light the low bands,
+    sibilants the high ones) instead of every bar moving as one. That's the
+    difference between something that looks alive and a level meter.
+
+    Two touches make it read smoothly:
+      * **Auto-gain.** Bars are scaled against a slowly-decaying running peak,
+        so it self-calibrates to whatever mic and speaking volume are in use
+        rather than depending on a hand-tuned constant.
+      * **Fast attack, slow decay.** Bars jump instantly to a new peak and fall
+        back gently, the standard analyser feel; without it the display is a
+        jittery mess at 33 frames a second.
     """
 
     def initWithFrame_(self, frame):
         self = objc.super(WaveView, self).initWithFrame_(frame)
         if self is None:
             return None
-        self._levels = [0.0] * _WAVE_BARS
+        self._bars = [0.0] * _WAVE_BARS
+        self._peak = _AUTO_GAIN_FLOOR
         self._active = False
         return self
 
-    def push_(self, value):
-        self._levels = self._levels[1:] + [max(0.0, min(1.0, value))]
+    def pushBands_(self, bands):
+        """Feed one FFT frame. Accepts any band count and resamples to fit."""
+        if not bands:
+            return
+        n = len(self._bars)
+        if len(bands) != n:
+            step = len(bands) / float(n)
+            bands = [bands[min(int(i * step), len(bands) - 1)] for i in range(n)]
+
+        # Track a decaying peak so quiet speech still fills the display and a
+        # loud burst doesn't permanently flatten everything after it.
+        frame_peak = max(bands)
+        self._peak = max(frame_peak, self._peak * _AUTO_GAIN_DECAY, _AUTO_GAIN_FLOOR)
+
+        for i, raw in enumerate(bands):
+            # sqrt compresses the range the way loudness is actually perceived,
+            # so mid-level sound still produces visible movement.
+            target = min(1.0, (raw / self._peak) ** 0.5)
+            current = self._bars[i]
+            self._bars[i] = target if target > current else (
+                current * _BAR_DECAY + target * (1.0 - _BAR_DECAY)
+            )
         self.setNeedsDisplay_(True)
 
     def setActive_(self, flag):
         self._active = bool(flag)
         if not flag:
-            self._levels = [0.0] * _WAVE_BARS
+            self._bars = [0.0] * _WAVE_BARS
+            self._peak = _AUTO_GAIN_FLOOR
         self.setNeedsDisplay_(True)
 
     def drawRect_(self, rect):
@@ -148,15 +193,17 @@ class WaveView(NSView):
         if width <= 0 or height <= 0:
             return
         mid = height / 2.0
-        gap = 3.0
+        gap = 2.0
         bar_w = max(2.0, (width - gap * (_WAVE_BARS - 1)) / _WAVE_BARS)
 
-        if self._active:
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 1.0).set()
-        else:
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.16).set()
-
-        for i, level in enumerate(self._levels):
+        for i, level in enumerate(self._bars):
+            if self._active:
+                # Fade the outer bands slightly so the middle of the range —
+                # where the voice actually is — reads as the focal point.
+                edge = 1.0 - abs((i / max(1, _WAVE_BARS - 1)) - 0.5) * 0.8
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 0.45 + 0.55 * edge).set()
+            else:
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.16).set()
             # A floor keeps the row visible (and clearly "listening") in silence
             # rather than collapsing into an empty strip.
             h = max(2.0, level * (height - 4.0))
@@ -164,6 +211,50 @@ class WaveView(NSView):
             NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
                 NSMakeRect(x, mid - h / 2.0, bar_w, h), bar_w / 2.0, bar_w / 2.0
             ).fill()
+
+
+class PanelView(NSVisualEffectView):
+    """The frosted background, which also owns mouse tracking.
+
+    Hover has to be detected here rather than on an overlay view, because an
+    overlay covering the panel would swallow the scroll events the conversation
+    log needs.
+    """
+
+    def initWithFrame_(self, frame):
+        self = objc.super(PanelView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self._owner = None
+        return self
+
+    def setOwner_(self, owner):
+        self._owner = owner
+
+    def updateTrackingAreas(self):
+        objc.super(PanelView, self).updateTrackingAreas()
+        for area in list(self.trackingAreas()):
+            self.removeTrackingArea_(area)
+        self.addTrackingArea_(
+            NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+                self.bounds(),
+                _TRACK_ENTER_EXIT | _TRACK_ACTIVE_ALWAYS | _TRACK_IN_VISIBLE_RECT,
+                self,
+                None,
+            )
+        )
+
+    def mouseEntered_(self, event):
+        if self._owner is not None:
+            self._owner.hover_changed(True)
+
+    def mouseExited_(self, event):
+        if self._owner is not None:
+            self._owner.hover_changed(False)
+
+    def mouseDown_(self, event):
+        if self._owner is not None:
+            self._owner.click()
 
 
 class HudPanel:
@@ -175,9 +266,14 @@ class HudPanel:
     """
 
     def __init__(self):
+        # Conversation history lives for the lifetime of the process: it
+        # survives the panel fading out and coming back, and starts empty on
+        # each launch (nothing is persisted to disk).
         self._turns: list[tuple[str, str]] = []
         self._fade_token = 0
         self._pending_kind = None
+        self._hovering = False
+        self._baseline = 0.0
         self._build()
 
     # ---------- construction ----------
@@ -212,9 +308,8 @@ class HudPanel:
         panel.setIgnoresMouseEvents_(False)
         panel.setMovableByWindowBackground_(True)
 
-        blur = NSVisualEffectView.alloc().initWithFrame_(
-            NSMakeRect(0, 0, _PANEL_W, height)
-        )
+        blur = PanelView.alloc().initWithFrame_(NSMakeRect(0, 0, _PANEL_W, height))
+        blur.setOwner_(self)
         blur.setMaterial_(_VE_MATERIAL_HUD)
         blur.setBlendingMode_(_VE_BLENDING_BEHIND_WINDOW)
         blur.setState_(_VE_STATE_ACTIVE)
@@ -244,7 +339,9 @@ class HudPanel:
         )
         self._scroll.setDrawsBackground_(False)
         self._scroll.setBorderType_(0)
-        self._scroll.setHasVerticalScroller_(False)
+        self._scroll.setHasVerticalScroller_(True)
+        self._scroll.setScrollerStyle_(1)          # overlay: no width stolen
+        self._scroll.setAutohidesScrollers_(True)
         self._scroll.setAutoresizingMask_(18)
 
         self._log = NSTextView.alloc().initWithFrame_(
@@ -333,36 +430,70 @@ class HudPanel:
 
     # ---------- visibility ----------
 
-    def _set_alpha(self, alpha):
-        self._panel.animator().setAlphaValue_(alpha)
+    def _apply_alpha(self, alpha):
+        """Set opacity, honouring hover. Hovering always wins — a panel that
+        dims or vanishes under the cursor while you're reading it is the single
+        most annoying thing an overlay can do."""
+        self._baseline = alpha
+        target = _ALPHA_HOVER if self._hovering else alpha
+        self._panel.animator().setAlphaValue_(target)
+        if target > 0:
+            self._panel.orderFrontRegardless()
+        else:
+            # Fully faded: take the window out of the screen list entirely,
+            # otherwise an invisible panel keeps swallowing clicks and hover.
+            self._panel.orderOut_(None)
+
+    def hover_changed(self, hovering: bool):
+        self._hovering = bool(hovering)
+        target = _ALPHA_HOVER if self._hovering else self._baseline
+        self._panel.animator().setAlphaValue_(target)
 
     def wake(self):
-        """Bring the panel to full working opacity and cancel any pending fade."""
+        """Bring the panel to working opacity and cancel any pending fade."""
         self._fade_token += 1
         self._pending_kind = None
         self._panel.orderFrontRegardless()
-        self._set_alpha(_ALPHA_ACTIVE)
+        self._apply_alpha(_ALPHA_ACTIVE)
+
+    def _busy(self) -> bool:
+        """True while either party is mid-sentence.
+
+        Checked against the live audio state rather than inferred from event
+        ordering, so the panel can't dim while aanya is still talking or while
+        the user is still being recorded — which event ordering alone got
+        wrong, since an answer's fade timer keeps running through the speech
+        that follows it.
+        """
+        return audio.capture_active.is_set() or audio.speaking.is_set() or self._hovering
 
     def _schedule_fade(self, kind: str, dwell: float, hold: float):
-        """dwell at current opacity → ghost → gone.
+        """dwell → ghost → gone, pausing for as long as anything is happening.
 
         Token-guarded so a newer interaction cancels an older pending fade;
-        without it, a fast follow-up would be wiped out mid-sentence by the
-        previous answer's timer.
+        without it a fast follow-up gets wiped out mid-sentence by the previous
+        answer's timer.
         """
         self._fade_token += 1
         token = self._fade_token
         self._pending_kind = kind
 
+        def _wait(seconds) -> bool:
+            """Sleep, then hold while busy. False if this fade was superseded."""
+            time.sleep(seconds)
+            while self._busy():
+                time.sleep(0.2)
+                if token != self._fade_token:
+                    return False
+            return token == self._fade_token
+
         def _seq():
-            time.sleep(dwell)
-            if token != self._fade_token:
+            if not _wait(dwell):
                 return
-            AppHelper.callAfter(self._set_alpha, _ALPHA_GHOST)
-            time.sleep(hold)
-            if token != self._fade_token:
+            AppHelper.callAfter(self._apply_alpha, _ALPHA_GHOST)
+            if not _wait(hold):
                 return
-            AppHelper.callAfter(self._set_alpha, 0.0)
+            AppHelper.callAfter(self._apply_alpha, 0.0)
 
         threading.Thread(target=_seq, daemon=True).start()
 
@@ -373,7 +504,7 @@ class HudPanel:
         if kind == "state":
             self._render_state(data.get("phase", ""))
         elif kind == "level":
-            self._wave.push_(float(data.get("rms", 0.0)) / _WAVE_FULL_SCALE)
+            self._wave.pushBands_(data.get("bands") or [])
         elif kind == "transcript":
             self.wake()
             self.set_status("heard you")
@@ -401,6 +532,10 @@ class HudPanel:
             self.set_status("thinking…")
             self._wave.setActive_(False)
         elif phase == "speaking":
+            # wake(), not just a label change: an answer's fade timer is
+            # still running at this point and would dim the panel while
+            # aanya is mid-sentence.
+            self.wake()
             self.set_status("speaking")
         elif phase in ("idle", "listening"):
             # Waiting for the wake word. Dim quickly to a ghost so the last

@@ -47,6 +47,49 @@ def _rms(block: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(block.astype(np.float64)))))
 
 
+# --- spectrum for the on-screen visualiser ---------------------------------
+# A single loudness number can only make every bar move together. Splitting the
+# block into frequency bands lets the display actually respond to the SHAPE of
+# what's being said — vowels light up the low bands, sibilants the high ones —
+# which is what makes it read as alive rather than as a level meter.
+_SPECTRUM_BANDS = 24
+_BAND_LO_HZ = 90.0      # below this is mostly rumble
+_BAND_HI_HZ = 6500.0    # above this speech carries little energy
+_band_slices: list[tuple[int, int]] | None = None
+_band_key: tuple[int, int] | None = None
+
+
+def _band_index(n_samples: int) -> list[tuple[int, int]]:
+    """Bin ranges per band, computed once per block size and reused.
+
+    Bands are geometrically spaced because pitch is perceived logarithmically —
+    linear bands would give almost every bar to the high frequencies, where
+    speech has least going on.
+    """
+    global _band_slices, _band_key
+    key = (n_samples, _SPECTRUM_BANDS)
+    if _band_key == key and _band_slices is not None:
+        return _band_slices
+    freqs = np.fft.rfftfreq(n_samples, 1.0 / SAMPLE_RATE)
+    edges = np.geomspace(_BAND_LO_HZ, min(_BAND_HI_HZ, SAMPLE_RATE / 2 - 1), _SPECTRUM_BANDS + 1)
+    slices = []
+    for i in range(_SPECTRUM_BANDS):
+        lo = int(np.searchsorted(freqs, edges[i], side="left"))
+        hi = int(np.searchsorted(freqs, edges[i + 1], side="left"))
+        slices.append((lo, max(hi, lo + 1)))
+    _band_slices, _band_key = slices, key
+    return slices
+
+
+def _spectrum(block: np.ndarray) -> list[float]:
+    """Per-band magnitudes for one audio block. Raw (unnormalised) — the display
+    applies its own auto-gain, so this stays independent of mic level."""
+    if block.size == 0:
+        return [0.0] * _SPECTRUM_BANDS
+    spec = np.abs(np.fft.rfft(block.astype(np.float64)))
+    return [float(spec[lo:hi].mean()) for lo, hi in _band_index(block.size)]
+
+
 def record_utterance(block_ms: int = 30) -> bytes:
     """Record from the default mic until a pause in speech, return PCM16 mono bytes.
 
@@ -84,10 +127,12 @@ def record_utterance(block_ms: int = 30) -> bytes:
                 block, _overflow = stream.read(block_size)
                 block = block.reshape(-1)
                 energy = _rms(block)
-                # Feed the live waveform. This RMS is already computed for
-                # endpointing, so an on-screen level meter costs nothing extra
-                # — and with no HUD attached, publish() is a list check.
-                events.publish("level", rms=energy)
+                # Feed the live visualiser. RMS is already computed for
+                # endpointing; the spectrum is one small FFT per 30ms block
+                # (microseconds) and only computed when something is actually
+                # listening, so the CLI-only path pays nothing.
+                if events.has_subscribers():
+                    events.publish("level", rms=energy, bands=_spectrum(block))
 
                 if not speech_started:
                     if energy >= _SILENCE_RMS_THRESHOLD:
