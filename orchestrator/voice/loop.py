@@ -53,6 +53,12 @@ def _speak_locked(text: str) -> None:
             time.sleep(_POST_SPEECH_SETTLE_SECONDS)
         finally:
             speaking.clear()
+            # Always announce the END of speech. The main loop publishes
+            # 'listening' on its next pass, but an ANNOUNCEMENT is spoken
+            # while that loop is blocked waiting for the wake word — so
+            # without this nothing ever followed 'speaking' and the HUD
+            # stayed lit on that status indefinitely.
+            events.publish("state", phase="idle")
 
 
 def _speak_and_settle(text: str) -> None:
@@ -129,6 +135,10 @@ def _announcer_worker() -> None:
         while capture_active.is_set():
             time.sleep(0.05)
         try:
+            # Show it on screen too. Background-task results reach the user
+            # ONLY through this path, so without publishing here a finished
+            # task was spoken aloud but never appeared in the conversation.
+            events.publish("answer", text=text)
             _speak_locked(text)
         except Exception as exc:  # never let a bad announcement kill the thread
             _status(f"announcement error: {exc}")

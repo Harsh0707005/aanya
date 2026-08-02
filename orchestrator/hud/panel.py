@@ -101,6 +101,7 @@ _ALPHA_HOVER = 1.0
 _ANSWER_DWELL_S = 9.0          # answer stays fully readable this long
 _GHOST_HOLD_S = 15.0           # then lingers faintly, still glanceable
 _IDLE_GHOST_AFTER_S = 1.2      # going idle dims almost immediately
+_WORKING_DIM_AFTER_S = 4.0     # while thinking: dim out of the way, never hide
 
 _TURN_LIMIT = 14               # bound height/memory on a long session
 
@@ -263,6 +264,9 @@ class HudPanel:
         self._pending_kind = None
         self._hovering = False
         self._baseline = 0.0
+        # True between 'processing' and the answer — the foreground turn is
+        # mid-flight even if no background task is registered yet.
+        self._thinking = False
         self._build()
 
     # ---------- construction ----------
@@ -482,9 +486,30 @@ class HudPanel:
             AppHelper.callAfter(self._apply_alpha, _ALPHA_GHOST)
             if not _wait(hold):
                 return
+            # Dimming while aanya is thinking or a background task is running is
+            # fine — vanishing is not. Disappearing entirely should mean "there
+            # is nothing going on", so hold at the ghost until the work is
+            # actually finished.
+            while self._work_in_progress():
+                time.sleep(0.4)
+                if token != self._fade_token:
+                    return
             AppHelper.callAfter(self._apply_alpha, 0.0)
 
         threading.Thread(target=_seq, daemon=True).start()
+
+    def _work_in_progress(self) -> bool:
+        """Whether aanya still has something on. Asked of the task registry
+        directly rather than tracked from events, so it can't drift out of sync
+        with reality."""
+        if self._thinking:
+            return True
+        try:
+            from ..tasks import runner
+
+            return bool(runner.registry().active())
+        except Exception:
+            return False
 
     # ---------- event rendering ----------
 
@@ -501,6 +526,7 @@ class HudPanel:
         elif kind == "tool":
             self.set_status(f"working — {str(data.get('name','')).replace('_',' ')}")
         elif kind == "answer":
+            self._thinking = False
             self.wake()
             self.set_status("aanya")
             self._wave.setActive_(False)
@@ -517,9 +543,14 @@ class HudPanel:
             self.set_status("listening — click when you're done")
             self._wave.setActive_(True)
         elif phase == "processing":
+            self._thinking = True
             self.wake()
             self.set_status("thinking…")
             self._wave.setActive_(False)
+            # Working, not idle: let it settle back to the ghost so it's
+            # out of the way, but the hide step will block until the work
+            # is genuinely done.
+            self._schedule_fade("working", _WORKING_DIM_AFTER_S, 0.0)
         elif phase == "speaking":
             # wake(), not just a label change: an answer's fade timer is
             # still running at this point and would dim the panel while
@@ -533,6 +564,11 @@ class HudPanel:
             # fires immediately after speaking and would otherwise cut it short.
             if self._pending_kind == "answer":
                 return
+            self._thinking = False
+            # Clear the label, or it keeps reading "speaking"/"thinking…"
+            # long after that stopped being true. The conversation itself
+            # is self-explanatory once nothing is happening.
+            self.set_status("")
             self._wave.setActive_(False)
             self._schedule_fade("idle", _IDLE_GHOST_AFTER_S, _GHOST_HOLD_S)
 
@@ -623,26 +659,33 @@ def _install_interrupt_handling() -> None:
     interrupted = threading.Event()
 
     def _on_sigint(_signum, _frame):
-        if interrupted.is_set():
-            # Second Ctrl+C: the graceful stop is evidently wedged, so leave
-            # immediately rather than trapping the user in a process they've
-            # now twice asked to end.
-            _shutdown()
-            os._exit(130)
+        # Do as little as possible in here. This runs re-entrantly on the main
+        # thread, potentially interrupting a Cocoa call — touching AppKit or
+        # unwinding the interpreter from this context is what was producing a
+        # segfault on quit. Just record the request; the timer below acts on it
+        # from a normal main-thread context.
         interrupted.set()
-        print("[voice] stopping.", file=sys.stderr, flush=True)
-        # Restore the terminal HERE rather than after runEventLoop returns:
-        # stopping the loop from inside a signal handler doesn't reliably
-        # unwind back to our caller, so anything left until "after" may simply
-        # never run. _shutdown is idempotent, so doing it twice is harmless.
-        _shutdown()
-        AppHelper.stopEventLoop()
 
     try:
         signal.signal(signal.SIGINT, _on_sigint)
     except ValueError:
         return  # not on the main thread (e.g. embedded) — nothing to install
 
+    def _tick(_timer):
+        if not interrupted.is_set():
+            return
+        print("[voice] stopping.", file=sys.stderr, flush=True)
+        _shutdown()
+        sys.stderr.flush()
+        sys.stdout.flush()
+        # Leave immediately instead of unwinding. The mic stream, the audio
+        # subprocess and the worker threads are all still live; letting the
+        # interpreter tear those down while CoreAudio is mid-callback is what
+        # crashed on exit (segfault + leaked semaphores). There is nothing left
+        # to persist at this point — memory and schedules are already committed
+        # to Postgres — so exiting now costs nothing and is deterministic.
+        os._exit(0)
+
     NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
-        _INTERRUPT_POLL_SECONDS, True, lambda _timer: None
+        _INTERRUPT_POLL_SECONDS, True, _tick
     )
