@@ -38,6 +38,7 @@ aanya-chat = "orchestrator.text_manager_cli:main"
 aanya-voice = "orchestrator.voice_cli:main"
 aanya-scheduler = "orchestrator.scheduler_cli:main"
 aanya-server = "orchestrator.server:main"
+aanya-autostart = "orchestrator.autostart:main"
 aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
 
 [build-system]
