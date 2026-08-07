@@ -6,22 +6,6 @@ from openai import OpenAI
 from .base import Message, ModelProvider, Response, ToolCall
 
 
-def _join_system(system):
-    """Flatten the segmented system prompt into one string.
-
-    This API has no explicit prompt-cache markers — it caches a long prefix
-    automatically — and since the segments are ordered stable-first, that
-    automatic caching already lands on the right boundary. Joining keeps the
-    text the model sees identical to the single-string form.
-    """
-    if system is None:
-        return None
-    if isinstance(system, str):
-        return system
-    return "\n\n".join(s for s in system if s)
-
-
-
 def _to_openai_tools(tools: list[dict]) -> list[dict]:
     return [
         {
@@ -83,7 +67,7 @@ class OpenAIProvider(ModelProvider):
         self,
         messages: list[Message],
         tools: list[dict] | None = None,
-        system: str | list[str] | None = None,
+        system: str | None = None,
     ) -> Response:
         kwargs = {}
         if tools:
@@ -91,9 +75,8 @@ class OpenAIProvider(ModelProvider):
             kwargs["tool_choice"] = "auto"
 
         openai_messages = _to_openai_messages(messages)
-        system_text = _join_system(system)
-        if system_text:
-            openai_messages.insert(0, {"role": "system", "content": system_text})
+        if system:
+            openai_messages.insert(0, {"role": "system", "content": system})
 
         result = self._client.chat.completions.create(
             model=self._model,

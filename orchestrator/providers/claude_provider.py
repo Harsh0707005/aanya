@@ -5,43 +5,6 @@ from anthropic import Anthropic
 from .base import Message, ModelProvider, Response, ToolCall
 
 
-def _to_anthropic_system(system: str | list[str]) -> list[dict]:
-    """Anthropic's system blocks, with a cache breakpoint at the stable/volatile
-    boundary.
-
-    Anthropic caches only what you explicitly mark (unlike DeepSeek and OpenAI,
-    which cache a long prefix automatically — verified against DeepSeek: a
-    repeat call reported 7,424 of 7,531 prompt tokens as a cache hit). A
-    breakpoint caches everything up to AND INCLUDING itself, and tools are sent
-    ahead of the system prompt, so marking the end of the fixed prompt text
-    also caches the tool schemas — together ~14,400 tokens that are identical
-    on every call.
-
-    The boundary matters more than it looks. Marking the WHOLE system prompt
-    would put the per-query memory block inside the cached span, so the prefix
-    would differ on nearly every question and essentially never hit — and a
-    cache WRITE costs 1.25x a normal input token against 0.1x for a read, so
-    that version made calls ~25% more expensive rather than cheaper. Measured:
-    the assembled prompt for two different questions is byte-identical up to
-    char 33,268 and diverges immediately after, exactly where the retrieved
-    memories are appended.
-
-    A bare string carries no boundary information, so it gets no breakpoint —
-    correct by default, since a wrong one costs money rather than saving it.
-    """
-    segments = [s for s in ([system] if isinstance(system, str) else list(system)) if s]
-    if not segments:
-        return []
-    blocks = []
-    for i, text in enumerate(segments):
-        block = {"type": "text", "text": text}
-        # Everything before the final segment is the stable prefix.
-        if i < len(segments) - 1:
-            block["cache_control"] = {"type": "ephemeral"}
-        blocks.append(block)
-    return blocks
-
-
 def _to_anthropic_tools(tools: list[dict]) -> list[dict]:
     return [
         {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
@@ -101,13 +64,13 @@ class ClaudeProvider(ModelProvider):
         self,
         messages: list[Message],
         tools: list[dict] | None = None,
-        system: str | list[str] | None = None,
+        system: str | None = None,
     ) -> Response:
         kwargs = {}
         if tools:
             kwargs["tools"] = _to_anthropic_tools(tools)
         if system:
-            kwargs["system"] = _to_anthropic_system(system)
+            kwargs["system"] = system
 
         # Stream and collect the final message: at the model's max output the
         # SDK refuses a non-streaming request (it estimates the response would
