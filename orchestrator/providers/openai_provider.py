@@ -56,12 +56,12 @@ def _to_openai_messages(messages: list[Message]) -> list[dict]:
 
 
 class OpenAIProvider(ModelProvider):
-    def __init__(self) -> None:
+    def __init__(self, model: str | None = None) -> None:
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is not set")
         self._client = OpenAI(api_key=api_key)
-        self._model = os.environ.get("OPENAI_MODEL", "gpt-4o")
+        self._model = model or os.environ.get("OPENAI_MODEL", "gpt-4o")
 
     def complete(
         self,

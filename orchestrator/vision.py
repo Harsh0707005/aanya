@@ -125,24 +125,30 @@ def capture_screen(region: str = "full") -> tuple[str | None, str | None]:
 
 
 def analyze(image_b64: str, question: str, context: str | None = None) -> str:
-    """Ask the configured (vision-capable) model a question about a screenshot.
-    Goes through ModelProvider, so it works under whichever provider is set."""
-    from .config import load_provider
+    """Ask a vision-capable model a question about a screenshot.
+
+    Goes through ModelProvider (not a raw SDK call). Uses load_vision_provider()
+    so the main agent can stay on a non-vision MODEL_PROVIDER (e.g. deepseek)
+    while screenshots still route to openai/claude when those keys are present.
+    """
+    from .config import load_vision_provider
     from .providers.base import Message
 
     question = (question or "").strip() or "What is shown on my screen? Briefly describe it."
     ctx = context if context is not None else on_screen_context()
     prompt = f"On-screen context: {ctx}\n\nMy question: {question}"
     try:
-        resp = load_provider().complete(
+        resp = load_vision_provider().complete(
             [Message(role="user", content=prompt, images=[image_b64])],
             system=_VISION_SYSTEM,
         )
         return (resp.content or "").strip() or "(the model returned no answer)"
     except Exception as exc:
         return (
-            f"error: couldn't analyze the screenshot ({exc}). This usually means the configured "
-            "model doesn't support image input — set MODEL_PROVIDER/model to a vision-capable one."
+            f"error: couldn't analyze the screenshot ({exc}). This usually means no "
+            "vision-capable provider is available — set VISION_PROVIDER/VISION_MODEL "
+            "(openai or claude), or ensure OPENAI_API_KEY/OPENAI_MODEL or "
+            "ANTHROPIC_API_KEY/ANTHROPIC_MODEL are set."
         )
 
 

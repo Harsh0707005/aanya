@@ -49,12 +49,12 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict]:
 
 
 class ClaudeProvider(ModelProvider):
-    def __init__(self) -> None:
+    def __init__(self, model: str | None = None) -> None:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             raise RuntimeError("ANTHROPIC_API_KEY is not set")
         self._client = Anthropic(api_key=api_key)
-        self._model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
+        self._model = model or os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
         # The Anthropic API requires max_tokens (it can't be omitted), so
         # "no cap" means the model's maximum output — 128K for claude-sonnet-5.
         # Overridable for models with a different ceiling (e.g. Haiku is 64K).

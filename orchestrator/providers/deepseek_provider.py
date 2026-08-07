@@ -28,13 +28,13 @@ class DeepSeekProvider(ModelProvider):
     as-is.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, model: str | None = None) -> None:
         api_key = os.environ.get("DEEPSEEK_API_KEY")
         if not api_key:
             raise RuntimeError("DEEPSEEK_API_KEY is not set")
         base_url = os.environ.get("DEEPSEEK_BASE_URL", _DEFAULT_BASE_URL)
         self._client = OpenAI(api_key=api_key, base_url=base_url)
-        self._model = os.environ.get("DEEPSEEK_MODEL", _DEFAULT_MODEL)
+        self._model = model or os.environ.get("DEEPSEEK_MODEL", _DEFAULT_MODEL)
 
         # Optional passthrough sampling params, same "read from env" pattern
         # as ANTHROPIC_MAX_TOKENS on the Claude adapter. Unset = let DeepSeek
