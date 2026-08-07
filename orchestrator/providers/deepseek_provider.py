@@ -6,6 +6,22 @@ from openai import OpenAI
 from .base import Message, ModelProvider, Response, ToolCall
 from .openai_provider import _to_openai_messages, _to_openai_tools
 
+
+def _join_system(system):
+    """Flatten the segmented system prompt into one string.
+
+    This API has no explicit prompt-cache markers — it caches a long prefix
+    automatically — and since the segments are ordered stable-first, that
+    automatic caching already lands on the right boundary. Joining keeps the
+    text the model sees identical to the single-string form.
+    """
+    if system is None:
+        return None
+    if isinstance(system, str):
+        return system
+    return "\n\n".join(s for s in system if s)
+
+
 _DEFAULT_BASE_URL = "https://api.deepseek.com"
 _DEFAULT_MODEL = "deepseek-chat"
 
@@ -63,7 +79,7 @@ class DeepSeekProvider(ModelProvider):
         self,
         messages: list[Message],
         tools: list[dict] | None = None,
-        system: str | None = None,
+        system: str | list[str] | None = None,
     ) -> Response:
         kwargs = self._sampling_kwargs()
         if tools:
@@ -71,8 +87,9 @@ class DeepSeekProvider(ModelProvider):
             kwargs["tool_choice"] = "auto"
 
         deepseek_messages = _to_openai_messages(messages)
-        if system:
-            deepseek_messages.insert(0, {"role": "system", "content": system})
+        system_text = _join_system(system)
+        if system_text:
+            deepseek_messages.insert(0, {"role": "system", "content": system_text})
 
         result = self._client.chat.completions.create(
             model=self._model,
@@ -97,7 +114,7 @@ class DeepSeekProvider(ModelProvider):
         self,
         messages: list[Message],
         tools: list[dict] | None = None,
-        system: str | None = None,
+        system: str | list[str] | None = None,
     ):
         """Stream a completion, yielding incremental text deltas as they
         arrive and finally the assembled Response.
@@ -121,8 +138,9 @@ class DeepSeekProvider(ModelProvider):
             kwargs["tool_choice"] = "auto"
 
         deepseek_messages = _to_openai_messages(messages)
-        if system:
-            deepseek_messages.insert(0, {"role": "system", "content": system})
+        system_text = _join_system(system)
+        if system_text:
+            deepseek_messages.insert(0, {"role": "system", "content": system_text})
 
         content_parts: list[str] = []
         tool_call_chunks: dict[int, dict] = {}

@@ -41,6 +41,17 @@ class ModelProvider(ABC):
         self,
         messages: list[Message],
         tools: list[dict] | None = None,
-        system: str | None = None,
+        system: str | list[str] | None = None,
     ) -> Response:
+        """`system` may be a single string, or a list of SEGMENTS ordered
+        most-stable-first.
+
+        The segment form exists because the system prompt is part fixed (the
+        prompt files, identical on every call) and part per-query (retrieved
+        memories). Providers that cache a prompt prefix need to know where the
+        fixed part ends: caching across the boundary means a miss on every
+        query, which on some APIs costs MORE than not caching at all. Adapters
+        that don't cache explicitly simply join the segments, so the model sees
+        exactly the same text either way.
+        """
         ...

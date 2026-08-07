@@ -11,6 +11,7 @@ from .memory import history, retrieval
 from .memory.consolidate import should_consolidate, trigger_background_consolidation
 from .providers.base import Message
 from .system_prompt import load_system_prompt
+from .utils.datetime_util import format_current_datetime_for_prompt
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute
 from .tools.registry import parallel_safe as tool_parallel_safe
@@ -268,9 +269,17 @@ def run(
         project_block = f_projects.result()
 
     messages = turns + [Message(role="user", content=query)]
-    system = load_system_prompt(voice=voice, manager=manager)
+    # Kept in TWO pieces on purpose. `system` is the fixed prompt text, byte
+    # identical on every call; `context` is everything assembled per query.
+    # Providers that cache a prompt prefix are handed the boundary rather than
+    # one concatenated string — caching across it would miss on every question.
+    system = load_system_prompt(voice=voice, manager=manager, include_datetime=False)
+    # The clock goes in the VOLATILE half. It changes every call by definition,
+    # so keeping it in the fixed half would invalidate the cached prefix on
+    # every question — which is exactly what it used to do.
+    context = format_current_datetime_for_prompt()
     if memory_context:
-        system += (
+        context += (
             "\n\nRelevant things you already know about the user/project, from past sessions:\n"
             + memory_context
             + "\n\nThese memories are background context only. For live integration "
@@ -279,7 +288,7 @@ def run(
             "treat a remembered inventory as current."
         )
     if workflows:
-        system += (
+        context += (
             "\n\nTool-workflows you've repeated often before (use as a hint to "
             "anticipate the natural next step, not a rule to follow blindly):\n"
             + workflows
@@ -288,13 +297,13 @@ def run(
     # tools actually available this run, so the hint stays small no matter how
     # many tools exist — and so a lesson only appears where it can be acted on.
     if lessons:
-        system += (
+        context += (
             "\n\nThings you learned the hard way about calling these tools — you "
             "already hit these errors before, so don't repeat them:\n"
             + lessons
         )
     if project_block:
-        system += (
+        context += (
             "\n\nKnown projects (registered code bases you work on — when a request "
             "names one of these, even loosely or misspelled by voice transcription, "
             "use its path as the `workspace` for cursor_agent/claude_code/run_shell; "
@@ -317,7 +326,7 @@ def run(
 
     try:
         return _run_loop(
-            provider, provider_name, messages, system, query, source,
+            provider, provider_name, messages, system, context, query, source,
             voice, on_tool_start, on_tool_result, cancel_event, excluded,
             unlocked_tools, actions_taken, action_records, scratch_key, attempts,
         )
@@ -327,7 +336,7 @@ def run(
 
 
 def _run_loop(
-    provider, provider_name, messages, system, query, source,
+    provider, provider_name, messages, system, context, query, source,
     voice, on_tool_start, on_tool_result, cancel_event, excluded,
     unlocked_tools, actions_taken, action_records, scratch_key, attempts,
 ) -> str:
@@ -344,15 +353,16 @@ def _run_loop(
         # Re-surface the working scratchpad at the top of every turn so the
         # agent's own notes (failed approaches, findings) never scroll out of
         # view as tool output accumulates.
-        turn_system = system
+        turn_context = context
         pad = scratchpad.render(scratch_key)
         if pad:
-            turn_system = (
-                system
-                + "\n\nYour working notes for THIS task so far (things you chose to "
+            turn_context += (
+                "\n\nYour working notes for THIS task so far (things you chose to "
                 "remember while working — don't re-tread failed approaches):\n"
                 + pad
             )
+        # Stable segment first, then everything that varies by query and turn.
+        turn_system = [system, turn_context] if turn_context else system
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=turn_system)
 
