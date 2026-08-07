@@ -21,6 +21,11 @@ class TaskStatus(str, Enum):
 
 _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
+# How many recent activity entries a task keeps. Small and bounded: this is a
+# glanceable "what's it doing" log, not a full transcript — old entries are
+# dropped, not the newest ones.
+_MAX_ACTIVITY = 20
+
 
 @dataclass
 class Task:
@@ -42,6 +47,13 @@ class Task:
     finished_at: float | None = None
     # Set ONLY when the user asks to cancel — never by the manager on its own.
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    # Live "what's it doing" log: [{"ts": float, "message": str}, ...], oldest
+    # first, capped at _MAX_ACTIVITY. Populated automatically (one entry per
+    # tool call, via runner._run_task's on_tool_start/on_tool_result hooks) and
+    # optionally enriched by the worker itself via the task_progress tool.
+    # Survives past a terminal status, so "what did it just finish doing" still
+    # answers something after done/failed/cancelled.
+    activity: list[dict] = field(default_factory=list, repr=False)
 
     def is_terminal(self) -> bool:
         return self.status in _TERMINAL
@@ -53,6 +65,7 @@ class Task:
 
     def summary(self) -> dict:
         """Compact, human/LLM-friendly view (no threading internals)."""
+        now = time.time()
         return {
             "id": self.id,
             "title": self.title,
@@ -60,6 +73,13 @@ class Task:
             "elapsed_seconds": round(self.elapsed_seconds(), 1),
             "result": self.result,
             "error": self.error,
+            # Most recent activity message, or None if nothing's been posted
+            # yet (e.g. still queued, or a task that made no tool calls).
+            "current_step": self.activity[-1]["message"] if self.activity else None,
+            "recent_activity": [
+                {"seconds_ago": round(max(0.0, now - a["ts"]), 1), "message": a["message"]}
+                for a in self.activity
+            ],
         }
 
 
@@ -95,3 +115,21 @@ class TaskRegistry:
                 return
             for key, value in fields.items():
                 setattr(task, key, value)
+
+    def add_activity(self, task_id: str, message: str) -> bool:
+        """Append one live-progress entry to a task's activity log. Cheap
+        (a list append under the existing lock) and safe to call from any
+        thread, including a tool-call pool thread. Returns False if the task
+        doesn't exist (e.g. it raced with something else), so callers can
+        report that rather than silently no-op."""
+        message = (message or "").strip()
+        if not message:
+            return False
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return False
+            task.activity.append({"ts": time.time(), "message": message[:300]})
+            if len(task.activity) > _MAX_ACTIVITY:
+                del task.activity[: len(task.activity) - _MAX_ACTIVITY]
+            return True

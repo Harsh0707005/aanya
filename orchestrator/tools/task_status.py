@@ -13,6 +13,13 @@ def _task_status(task_id: str) -> str:
         out += f" Result: {s['result']}"
     elif s["status"] == "failed" and s["error"]:
         out += f" Error: {s['error']}"
+    if s["current_step"]:
+        out += f" Currently/last: {s['current_step']}"
+    activity = s["recent_activity"]
+    if activity:
+        out += "\nRecent activity (most recent last):\n" + "\n".join(
+            f"  [{a['seconds_ago']}s ago] {a['message']}" for a in activity
+        )
     return out
 
 
@@ -20,9 +27,12 @@ register(
     Tool(
         name="task_status",
         description=(
-            "Get the live status and (if finished) the result or error of a single background "
-            "task by its id. Use it to answer 'how's the X task going' or to retrieve a "
-            "completed task's result. Find the id with list_tasks first if you don't have it."
+            "Get the live status of a single background task by its id, including what it is "
+            "ACTUALLY DOING right now (its current step and a recent-activity log with "
+            "timestamps, populated automatically from its tool calls) and, if finished, its "
+            "result or error. Use it to answer 'how's the X task going' / 'what is it doing "
+            "right now' / to retrieve a completed task's result. Find the id with list_tasks "
+            "first if you don't have it."
         ),
         parameters={
             "type": "object",

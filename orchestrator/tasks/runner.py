@@ -14,6 +14,7 @@ import sys
 import threading
 from typing import Callable
 
+from . import progress as task_progress
 from .registry import Task, TaskRegistry, TaskStatus
 
 _MAX_PARALLEL = 5
@@ -89,6 +90,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
 
         _registry.update(task.id, status=TaskStatus.RUNNING, started_at=time.time())
         _emit("started", task)  # terminal-only banner (not spoken); groups the worker's output
+        task_progress.set_current(task.id)  # lets task_progress find this task from tool calls
 
         watchdog = threading.Timer(_WATCHDOG_SECONDS, _emit, args=("slow", task))
         watchdog.daemon = True
@@ -105,11 +107,22 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
         # failing repeatedly shouldn't spam the user with the same notice).
         failure_announced = False
 
+        def _on_tool_start(tool_name: str) -> None:
+            used_tools.add(tool_name)
+            # Live activity, for free, for every task — no worker cooperation
+            # needed. task_progress (below) lets a worker add richer notes on
+            # top of this, but this alone already answers "what's it doing".
+            _registry.add_activity(task.id, f"using {tool_name.replace('_', ' ')}...")
+
         def _on_tool_result(tool_name: str, result: str) -> None:
             nonlocal failure_announced
-            if failure_announced:
-                return
-            if result.startswith("error:") or result.startswith("refused:"):
+            failed = result.startswith("error:") or result.startswith("refused:")
+            snippet = result.strip().replace("\n", " ")
+            if len(snippet) > 160:
+                snippet = snippet[:157] + "..."
+            outcome = "failed" if failed else "done"
+            _registry.add_activity(task.id, f"{tool_name.replace('_', ' ')} {outcome} — {snippet}")
+            if failed and not failure_announced:
                 failure_announced = True
                 _emit("tool_failed", task, tool_name)
 
@@ -121,7 +134,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
                 source=run_source,
                 cancel_event=task.cancel_event,
                 exclude_tools=MANAGER_ONLY_TOOLS,
-                on_tool_start=used_tools.add,
+                on_tool_start=_on_tool_start,
                 on_tool_result=_on_tool_result,
             )
         except Exception as exc:
@@ -146,6 +159,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
             # the generated/changed code to catch bugs/failure before reporting.
             from .review import SEVERE, adjudicate, review
 
+            _registry.add_activity(task.id, "independent review in progress...")
             _emit("reviewing", task)  # visible + spoken: the reviewer is now checking this
             verdict, severity, note = review(task.request, result)
             rechecked = False
