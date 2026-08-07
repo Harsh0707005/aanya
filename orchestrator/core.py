@@ -246,9 +246,29 @@ def run(
     excluded = set(exclude_tools or set())
     if not manager:
         excluded |= MANAGER_ONLY_TOOLS
-    messages = history.recent_turns() + [Message(role="user", content=query)]
+    # Everything the prompt needs is gathered CONCURRENTLY. These five lookups
+    # are independent read-only queries — none feeds another — and `store`
+    # opens its own connection per call rather than sharing one, so running
+    # them together is safe and returns exactly what running them in sequence
+    # did. Serially they were the whole pre-flight cost, dominated by
+    # relevant_memories' embedding round trip; now the rest hides behind it.
+    from . import projects as _projects
+
+    tool_names = [s["name"] for s in (all_schemas() or []) if s["name"] not in excluded]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_turns = pool.submit(history.recent_turns)
+        f_memory = pool.submit(retrieval.relevant_memories, query)
+        f_workflows = pool.submit(retrieval.learned_workflows)
+        f_lessons = pool.submit(retrieval.tool_lessons, tool_names)
+        f_projects = pool.submit(_projects.prompt_block)
+        turns = f_turns.result()
+        memory_context = f_memory.result()
+        workflows = f_workflows.result()
+        lessons = f_lessons.result()
+        project_block = f_projects.result()
+
+    messages = turns + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice, manager=manager)
-    memory_context = retrieval.relevant_memories(query)
     if memory_context:
         system += (
             "\n\nRelevant things you already know about the user/project, from past sessions:\n"
@@ -258,7 +278,6 @@ def run(
             "contents), always call the relevant tool's list/fetch action — do not "
             "treat a remembered inventory as current."
         )
-    workflows = retrieval.learned_workflows()
     if workflows:
         system += (
             "\n\nTool-workflows you've repeated often before (use as a hint to "
@@ -268,15 +287,12 @@ def run(
     # Lessons from calls that previously failed on a usage error. Scoped to the
     # tools actually available this run, so the hint stays small no matter how
     # many tools exist — and so a lesson only appears where it can be acted on.
-    lessons = retrieval.tool_lessons([s["name"] for s in (all_schemas() or []) if s["name"] not in excluded])
     if lessons:
         system += (
             "\n\nThings you learned the hard way about calling these tools — you "
             "already hit these errors before, so don't repeat them:\n"
             + lessons
         )
-    from . import projects as _projects
-    project_block = _projects.prompt_block()
     if project_block:
         system += (
             "\n\nKnown projects (registered code bases you work on — when a request "

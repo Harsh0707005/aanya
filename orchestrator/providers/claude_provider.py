@@ -70,7 +70,23 @@ class ClaudeProvider(ModelProvider):
         if tools:
             kwargs["tools"] = _to_anthropic_tools(tools)
         if system:
-            kwargs["system"] = system
+            # Cache the fixed prefix. The system prompt and tool schemas are
+            # byte-identical on every turn — measured at ~14,400 tokens for a
+            # question of a dozen characters — and they sit ahead of the
+            # conversation, so one breakpoint here covers the tools too
+            # (a breakpoint caches everything up to and including itself).
+            #
+            # Unlike the other two adapters this has to be explicit: DeepSeek
+            # and OpenAI cache long prefixes automatically (verified against
+            # DeepSeek: a repeat call reported 7,424 of 7,531 prompt tokens as
+            # a cache hit), while Anthropic caches only what you mark.
+            kwargs["system"] = [
+                {
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
 
         # Stream and collect the final message: at the model's max output the
         # SDK refuses a non-streaming request (it estimates the response would

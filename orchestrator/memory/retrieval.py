@@ -88,9 +88,19 @@ def _recency_scores(memories: dict) -> dict:
     return out
 
 
-def retrieve(query: str, top_k: int = _TOP_K) -> list[dict]:
+def retrieve(
+    query: str,
+    top_k: int = _TOP_K,
+    q_emb: list | None = None,
+    seed_entities: list[dict] | None = None,
+) -> list[dict]:
     """Return the most relevant current memories for `query` as dicts (with a
-    'score'), fusing all signals. Empty if the store is unavailable/empty."""
+    'score'), fusing all signals. Empty if the store is unavailable/empty.
+
+    `q_emb` and `seed_entities` let a caller that has ALREADY computed them
+    hand them in. Embedding is a network round trip (~350ms), so recomputing it
+    for the same string is pure latency on the critical path.
+    """
     all_mem = store.all_memories()
     if not all_mem:
         return []
@@ -98,7 +108,8 @@ def retrieve(query: str, top_k: int = _TOP_K) -> list[dict]:
 
     # --- signal 1: entity graph ---
     entity_hits: set[int] = set()
-    seed_entities = store.resolve_entities(query)
+    if seed_entities is None:
+        seed_entities = store.resolve_entities(query)
     matched_entity_ids = [e["id"] for e in seed_entities]
     if matched_entity_ids:
         _all_ids, graph_mems = store.entity_neighborhood(matched_entity_ids)
@@ -107,7 +118,8 @@ def retrieve(query: str, top_k: int = _TOP_K) -> list[dict]:
             entity_hits.add(m["id"])
 
     # --- signal 2: semantic ---
-    q_emb = embed(query)
+    if q_emb is None:
+        q_emb = embed(query)
     semantic = _normalize(_cosine_scores(q_emb, by_id)) if q_emb is not None else {}
 
     # --- signal 3: keyword ---
@@ -144,16 +156,26 @@ def retrieve(query: str, top_k: int = _TOP_K) -> list[dict]:
     return [{**by_id[mid], "score": sc} for mid, sc in picked]
 
 
-def relevant_episodes(query: str, seed_entities: list[dict] | None = None, top_k: int = 2) -> list[dict]:
+def relevant_episodes(
+    query: str,
+    seed_entities: list[dict] | None = None,
+    top_k: int = 2,
+    q_emb: list | None = None,
+) -> list[dict]:
     """The most relevant past episodes (stories) for `query`: semantic match on
-    the episode embedding, boosted for episodes touching a resolved entity."""
+    the episode embedding, boosted for episodes touching a resolved entity.
+
+    `q_emb` is accepted so the caller can reuse an embedding it already has —
+    see `retrieve`.
+    """
     episodes = store.all_episodes()
     if not episodes:
         return []
     seed_ids = {e["id"] for e in (seed_entities or [])}
     entity_eps = {e["id"] for e in store.episodes_for_entities(list(seed_ids))} if seed_ids else set()
 
-    q_emb = embed(query)
+    if q_emb is None:
+        q_emb = embed(query)
     scored = []
     q = np.asarray(q_emb, dtype=np.float32) if q_emb is not None else None
     qn = np.linalg.norm(q) if q is not None else 0.0
@@ -204,9 +226,13 @@ def relevant_memories(query: str) -> str:
     """Formatted block for the system prompt: relevant entity summaries (a cheap
     'what is this thing'), the specific memories, and any relevant past episodes
     (stories). Empty string when there's nothing — always safe to append."""
+    # Embed and resolve entities ONCE, then hand both to the two consumers.
+    # These used to embed the same string independently — two identical network
+    # round trips per query, measured at 310-350ms of pure waste.
     seed = store.resolve_entities(query)
-    hits = retrieve(query)
-    episodes = relevant_episodes(query, seed_entities=seed)
+    q_emb = embed(query)
+    hits = retrieve(query, q_emb=q_emb, seed_entities=seed)
+    episodes = relevant_episodes(query, seed_entities=seed, q_emb=q_emb)
     if not hits and not episodes:
         return ""
 
