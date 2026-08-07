@@ -82,12 +82,27 @@ def transcribe_pcm16(pcm: bytes) -> str:
     if language:
         options["language"] = language
 
-    result = _get_client().audio.transcriptions.create(
-        model=_MODEL,
-        file=("utterance.wav", wav_bytes, "audio/wav"),
-        response_format="verbose_json",
-        **options,
-    )
+    try:
+        result = _get_client().audio.transcriptions.create(
+            model=_MODEL,
+            file=("utterance.wav", wav_bytes, "audio/wav"),
+            response_format="verbose_json",
+            **options,
+        )
+    except Exception as exc:
+        # A dropped wifi packet must not end the session. Transcription is one
+        # network call in a long-running loop, and an unhandled error here
+        # killed voice mode outright (observed: openai.APIConnectionError took
+        # down a running listener). Returning "" is the same signal every
+        # caller already handles as "nothing was said" — so aanya simply keeps
+        # listening, and the user repeats themselves.
+        print(
+            f"[voice] could not transcribe ({type(exc).__name__}: "
+            f"{str(exc).splitlines()[0][:80]}) — still listening.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ""
     text = (result.text or "").strip()
     if text and _is_non_speech(result):
         print(
