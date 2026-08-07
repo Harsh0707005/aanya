@@ -133,6 +133,56 @@ def test_trailing_off_quietly_is_not_truncated(fade_db):
     assert at >= n // BLOCK, f"lost {(n // BLOCK - at) * 0.03:.2f}s of trailing speech"
 
 
+def test_one_loud_syllable_does_not_lock_the_speaker_out():
+    """The regression that made it cut people off mid-sentence.
+
+    The speaker level used to be a peak-follower seeded from a single block and
+    updated ONLY by blocks that had already cleared the bar it computed — a
+    ratchet. One emphatic opening syllable set the level to 10658, pinning the
+    bar at 7461, above the speaker's entire normal-volume delivery (1380-6465).
+    No block could then qualify, so the level never came back down and the
+    recording ended 2.25s into a 3.22s command.
+    """
+    n = int(3.0 * SAMPLE_RATE)
+    speech = speech_like(n)
+    speech[: int(0.35 * SAMPLE_RATE)] *= 2.2  # an emphatic first word
+    sig = np.zeros(n + int(8 * SAMPLE_RATE))
+    sig[:n] += speech
+    sig += room_noise("fan", len(sig), 300)
+
+    outcome, at = replay_seeded(sig, speaker_level=3000.0)
+    assert outcome == _Endpointer.STOP
+    assert at >= n // BLOCK, f"cut off {(n // BLOCK - at) * 0.03:.2f}s after a loud onset"
+
+
+def test_speaker_level_falls_when_the_speaker_gets_quieter():
+    """A median over recent speech, not a peak — so it tracks down as well as
+    up. Without this the bar can only ever rise."""
+    ep = _Endpointer(30)
+    for b in blocks(speech_like(int(1.5 * SAMPLE_RATE), level=8000.0)):
+        ep.feed(b, _rms(b))
+    loud = ep.speaker_level()
+    for b in blocks(speech_like(int(3.0 * SAMPLE_RATE), level=2000.0, seed=5)):
+        ep.feed(b, _rms(b))
+    assert ep.speaker_level() < loud * 0.75, (
+        f"level stayed at {ep.speaker_level():.0f} after the speaker dropped "
+        f"from ~8000 to ~2000 (was {loud:.0f})"
+    )
+
+
+def test_halving_your_volume_midway_is_not_truncated():
+    """People trail off. The second half must still be captured."""
+    n = int(3.0 * SAMPLE_RATE)
+    speech = speech_like(n)
+    speech[n // 2:] *= 0.35
+    sig = np.zeros(n + int(8 * SAMPLE_RATE))
+    sig[:n] += speech
+    sig += room_noise("fan", len(sig), 300)
+    outcome, at = replay_seeded(sig, speaker_level=4000.0)
+    assert outcome == _Endpointer.STOP
+    assert at >= n // BLOCK, f"lost {(n // BLOCK - at) * 0.03:.2f}s once they got quieter"
+
+
 def test_a_pause_mid_sentence_does_not_end_the_utterance():
     """Someone thinking mid-command must not be cut off."""
     part = int(1.5 * SAMPLE_RATE)

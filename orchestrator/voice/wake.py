@@ -280,7 +280,12 @@ class FallbackWakeDetector:
             if command:
                 return command
             # Wake word was said alone ("aanya," <pause>) — record the follow-up.
-            return transcribe_pcm16(record_utterance())
+            # Seed it with how loud they just said "aanya", so other voices in
+            # the room are discounted while waiting for the actual command.
+            import numpy as np
+
+            said_at = _rms(np.frombuffer(pcm, dtype=np.int16))
+            return transcribe_pcm16(record_utterance(speaker_level=said_at))
 
     def close(self) -> None:
         pass

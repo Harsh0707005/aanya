@@ -95,9 +95,23 @@ _FLATNESS_MAX = 0.60
 #
 #    A HIGHER bar terminates MORE reliably, which reads backwards until you see
 #    why: too low a bar lets room noise keep clearing it, so the silence run
-#    resets forever and the recording never ends. Nothing was truncated at 0.70
-#    at any volume, including a sentence fading out by 18dB.
-_SPEAKER_DROP_RATIO = 0.70
+#    resets forever and the recording never ends.
+#
+#    The speaker's level is a MEDIAN over recent speech blocks, never a running
+#    peak. Real speech has enormous block-to-block dynamic range (measured on
+#    one ordinary sentence: 1380 to 14636), so a peak-follower defines the
+#    speaker by their loudest syllable and then rejects the rest of the
+#    sentence. A median describes how loud they typically are, and falls again
+#    when they speak more softly.
+#
+#    With the median in place this ratio no longer changes any measured
+#    outcome (0.35 to 0.70 all behave identically), so it sits low: cutting
+#    someone off mid-sentence is far worse than a recording that runs a little
+#    long, and the low value leaves headroom for deliveries not covered here.
+_SPEAKER_DROP_RATIO = 0.45
+_SPEECH_LEVEL_WINDOW = 100  # ~3s of speech blocks
+_SPEECH_LEVEL_MIN = 8  # don't trust the median until there's some speech
+_SPEECH_LEVEL_PERCENTILE = 50
 
 #    Before the user has actually been heard, the only reference is the wake
 #    word's loudness, and that needs a much gentler ratio: it is a PEAK (1.30x a
@@ -213,22 +227,36 @@ class _Endpointer:
         self._seen = 0
         self._kept = 0
         self._seed_level = max(0.0, speaker_level)
-        self._speaker_level = 0.0
+        self._speech_levels: deque = deque(maxlen=_SPEECH_LEVEL_WINDOW)
 
-    def threshold(self) -> float:
-        """Current energy bar, adapted to the room and to the speaker."""
+    def _room_bar(self) -> float:
+        """The bar from the room alone, ignoring who is speaking."""
         floor = 0.0
         if len(self._recent) >= _NOISE_MIN_BLOCKS:
             floor = float(np.percentile(self._recent, _NOISE_PERCENTILE))
-        bar = max(_SILENCE_RMS_THRESHOLD, floor * _NOISE_MULTIPLIER)
-        if self._started:
-            # Measured from this speaker's own blocks, so it can be strict.
-            if self._speaker_level > 0:
-                bar = max(bar, self._speaker_level * _SPEAKER_DROP_RATIO)
-        elif self._seed_level > 0:
-            # Only a second-hand estimate so far — stay lenient, or the command
-            # is rejected before it is ever heard.
+        return max(_SILENCE_RMS_THRESHOLD, floor * _NOISE_MULTIPLIER)
+
+    def speaker_level(self) -> float:
+        """How loud this speaker actually is — a MEDIAN over recent speech, not
+        a running peak, so one emphatic syllable cannot define them."""
+        if len(self._speech_levels) >= _SPEECH_LEVEL_MIN:
+            return float(np.percentile(self._speech_levels, _SPEECH_LEVEL_PERCENTILE))
+        return 0.0
+
+    def threshold(self) -> float:
+        """Current energy bar, adapted to the room and to the speaker."""
+        bar = self._room_bar()
+        if self._seed_level > 0:
+            # Applies for the WHOLE utterance, not just until speech starts.
+            # The wake word proves how loud the person addressing this mic is,
+            # and that stays true — it is the only thing separating them from
+            # other voices in the room, which the median below cannot do once
+            # those voices are the only thing being heard. Kept lenient,
+            # because it is a peak from a different utterance.
             bar = max(bar, self._seed_level * _SEED_DROP_RATIO)
+        level = self.speaker_level()
+        if level > 0:
+            bar = max(bar, level * _SPEAKER_DROP_RATIO)
         return bar
 
     def feed(self, block: np.ndarray, energy: float) -> str:
@@ -238,22 +266,26 @@ class _Endpointer:
             # Only non-speech audio describes the ROOM. Feeding the speaker's
             # own voice into this estimate raises the bar above them.
             self._recent.append(energy)
+        elif energy >= self._room_bar():
+            # Someone is talking. Gate this on the ROOM bar only — never on the
+            # speaker bar this very sample helps compute, which would be a
+            # ratchet: the level could then only be reinforced by sounds that
+            # already cleared it, so one loud syllable pinned the bar above the
+            # speaker and silenced the rest of their sentence.
+            self._speech_levels.append(energy)
+
         is_user = energy >= self.threshold() and has_speech_shape
 
         if not self._started:
             if is_user:
                 self._started = True
                 self._kept += 1
-                self._speaker_level = energy
                 return self.KEEP
             # Nothing but room noise so far. Give up rather than loop forever.
             return self.GAVE_UP if self._seen >= self._start_limit else self.WAITING
 
         self._kept += 1
         if is_user:
-            # Track how loud this speaker is, so ambient sound well below them
-            # stops counting as them.
-            self._speaker_level = 0.9 * self._speaker_level + 0.1 * energy
             self._silence_run = 0
             return self.KEEP
 
