@@ -21,12 +21,18 @@ import pytest
 
 import orchestrator.voice.audio as audio
 from orchestrator import ui
+from orchestrator.tools.tests.audio_fixtures import speech_like
 from orchestrator.voice.keys import EscListener, is_enter
 
 
 class _LoudStream:
     """A mic that never goes quiet — silence endpointing can NEVER end this
-    recording, so anything that does stop it must be the explicit signal."""
+    recording, so anything that does stop it must be the explicit signal.
+
+    It emits speech-SHAPED audio, not a constant level: endpointing now asks
+    whether a block looks like a voice, so a flat DC signal is (correctly) not
+    heard as someone talking.
+    """
 
     def __enter__(self):
         return self
@@ -36,7 +42,7 @@ class _LoudStream:
 
     def read(self, n):
         time.sleep(0.002)
-        return (np.ones(n, dtype="int16") * 5000), False
+        return speech_like(n, level=5000.0).astype("int16"), False
 
 
 @pytest.fixture
@@ -90,8 +96,9 @@ def test_normal_silence_endpointing_still_works(monkeypatch):
         def read(self, n):
             self.i += 1
             time.sleep(0.001)
-            amp = 5000 if self.i < 20 else 0
-            return (np.ones(n, dtype="int16") * amp), False
+            if self.i < 40:
+                return speech_like(n, level=5000.0).astype("int16"), False
+            return np.zeros(n, dtype="int16"), False
 
     monkeypatch.setattr(audio, "sd", types.SimpleNamespace(InputStream=lambda **kw: _TalkThenQuiet()))
     audio.stop_requested.clear()

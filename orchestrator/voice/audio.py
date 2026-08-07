@@ -2,6 +2,7 @@ import io
 import subprocess
 import threading
 import wave
+from collections import deque
 
 import numpy as np
 import sounddevice as sd
@@ -35,9 +36,85 @@ speaking = threading.Event()
 # recording behaves exactly as before.
 stop_requested = threading.Event()
 
-# Energy-based endpointing tuning. RMS is on int16 samples (0-32767 scale).
-_SILENCE_RMS_THRESHOLD = 300
+# Endpointing tuning. RMS is on int16 samples (0-32767 scale).
+#
+# A FIXED absolute threshold was the original design and it fails in a noisy
+# room: if the room's own noise floor sits above the threshold, "silence" never
+# occurs, the silence run never accumulates, and the recording runs to the hard
+# cap every single time. That isn't a failure to hear the END of speech — it's
+# that a noisy room is never "silent" by that definition, so the recording can
+# only be ended by hand.
+#
+# Three gates now decide whether a block is the user still talking. Every
+# constant below was measured by replaying real speech mixed with generated
+# room noise (white/fan/traffic/babble) at RMS 50-3000; see the table in
+# CLAUDE.md.
+_SILENCE_RMS_THRESHOLD = 300  # absolute floor, unchanged, for a quiet room
 _SILENCE_DURATION_S = 2.0
+
+# 1. Adaptive floor: the threshold rises with the room. The floor is a low
+#    percentile over a rolling window rather than a mean — during speech the
+#    gaps between syllables still sit near the true floor, so this tracks the
+#    room and not the speaker. Only blocks that do NOT look like speech feed
+#    this estimate — deriving the room's level from audio that includes the
+#    speaker is what made an early version raise the bar above the speaker's
+#    own voice, so that someone already talking when recording began was never
+#    heard at all. Until there is enough evidence about the room, the bar stays
+#    at the plain absolute floor; erring low merely behaves like the old code,
+#    while erring high would cut someone off.
+_NOISE_WINDOW_BLOCKS = 200  # ~6s of history at 30ms blocks
+_NOISE_MIN_BLOCKS = 25  # ~0.75s before the room estimate is trusted at all
+_NOISE_PERCENTILE = 75
+_NOISE_MULTIPLIER = 1.5
+
+# 2. Speech gate: loudness alone cannot tell a fan from a voice, and modulated
+#    noise (traffic swells, music) re-crosses any energy threshold forever.
+#    Speech is harmonic and concentrated in 300-3400 Hz; room noise is either
+#    broadband or low-frequency rumble. Measured on real speech vs generated
+#    noise: voice-band ratio 0.53 vs 0.06-0.38, flatness 0.13 vs 0.36-0.85.
+#    The band ratio alone lets white noise through (it is flat, so ~38% of its
+#    energy lands in the band); flatness is what rejects that, so both apply.
+_VOICE_BAND_HZ = (300.0, 3400.0)
+_VOICE_BAND_MIN = 0.30
+_FLATNESS_MAX = 0.60
+
+# 3. Speaker-level gate: a near-field mic hears you several times louder than
+#    anything across the room, so once we know how loud you are, sound far
+#    below that isn't you. This is what ends a recording when other people or a
+#    TV are audible — the case the spectral gate cannot help with, since that
+#    really is speech.
+#
+#    Measured against a 20s recording of a genuinely noisy room (other voices
+#    audible, block RMS median 523 / p90 1641), replaying a real command mixed
+#    into it at several volumes:
+#
+#        ratio   command at 100%   70%      50%      35%
+#        0.30    ok                ok       RAN ON   RAN ON
+#        0.60    ok                ok       RAN ON   RAN ON
+#        0.70    ok                ok       ok       ok
+#
+#    A HIGHER bar terminates MORE reliably, which reads backwards until you see
+#    why: too low a bar lets room noise keep clearing it, so the silence run
+#    resets forever and the recording never ends. Nothing was truncated at 0.70
+#    at any volume, including a sentence fading out by 18dB.
+_SPEAKER_DROP_RATIO = 0.70
+
+#    Before the user has actually been heard, the only reference is the wake
+#    word's loudness, and that needs a much gentler ratio: it is a PEAK (1.30x a
+#    typical speech block, measured) taken from a DIFFERENT utterance, and
+#    people say "aanya" more firmly than the command that follows. Applying the
+#    0.70 above to it puts the bar above the speaker and loses the command
+#    outright. Swept jointly with the ratio above against the real room
+#    recording: anything in 0.15-0.40 behaves identically, so this sits in the
+#    middle of a wide safe band rather than on an edge.
+_SEED_DROP_RATIO = 0.25
+
+# Bounded wait for speech to begin. Without this the loop could never exit when
+# speech never started at all (the loop bound counted recorded frames, and no
+# frames are recorded before speech starts — so saying "aanya" and then nothing
+# hung the listener indefinitely, not even stopped by the hard cap).
+_START_TIMEOUT_S = 8.0
+
 # Hard cap on a single utterance. This is a RUNAWAY SAFETY NET only (stuck mic,
 # endless background noise) — NOT the normal way a recording ends. Normal
 # commands end on _SILENCE_DURATION_S of silence, so this must be generous
@@ -69,22 +146,142 @@ def _rms(block: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(block.astype(np.float64)))))
 
 
-def record_utterance(block_ms: int = 30) -> bytes:
+# Window and band mask depend only on the block size, so they're built once per
+# size rather than per block (this runs ~33 times a second).
+_SPECTRAL_CACHE: dict = {}
+
+
+def _spectral_parts(size: int):
+    parts = _SPECTRAL_CACHE.get(size)
+    if parts is None:
+        freqs = np.fft.rfftfreq(size, 1 / SAMPLE_RATE)
+        low, high = _VOICE_BAND_HZ
+        parts = (np.hanning(size), (freqs >= low) & (freqs <= high))
+        _SPECTRAL_CACHE[size] = parts
+    return parts
+
+
+def _looks_like_speech(block: np.ndarray) -> bool:
+    """Does this block look like a voice rather than room noise?
+
+    Two cheap spectral measures on one FFT: how much of the energy falls in the
+    speech band, and how flat the spectrum is (flat = noise-like, peaky =
+    harmonic, i.e. a voice). Needed because energy alone cannot distinguish a
+    loud fan from a loud voice.
+    """
+    if block.size < 32:
+        return False
+    window, band = _spectral_parts(block.size)
+    spectrum = np.abs(np.fft.rfft(block.astype(np.float64) * window)) + 1e-9
+    power = spectrum**2
+    total = power.sum()
+    if total <= 0:
+        return False
+    if power[band].sum() / total < _VOICE_BAND_MIN:
+        return False
+    flatness = float(np.exp(np.mean(np.log(spectrum))) / np.mean(spectrum))
+    return flatness < _FLATNESS_MAX
+
+
+class _Endpointer:
+    """Decides, block by block, when the user has finished speaking.
+
+    Kept separate from the microphone loop so the decision logic can be
+    exercised against generated audio in tests, with no mic involved.
+    """
+
+    WAITING = "waiting"   # speech hasn't started; don't keep this block
+    KEEP = "keep"         # recording
+    STOP = "stop"         # utterance complete
+    GAVE_UP = "gave_up"   # no speech ever arrived
+
+    def __init__(self, block_ms: int = 30, speaker_level: float = 0.0):
+        """`speaker_level` is how loud the user was a moment ago, if known.
+
+        The wake detector measures exactly that while hearing "aanya", so
+        seeding it here means the speaker gate works from the FIRST block
+        instead of bootstrapping from whatever the room happened to be doing —
+        which matters when the room contains other voices.
+        """
+        per_second = 1000 / block_ms
+        self._silence_needed = int(_SILENCE_DURATION_S * per_second)
+        self._start_limit = int(_START_TIMEOUT_S * per_second)
+        self._min_blocks = int(_MIN_UTTERANCE_S * per_second)
+        self._recent: deque = deque(maxlen=_NOISE_WINDOW_BLOCKS)
+        self._started = False
+        self._silence_run = 0
+        self._seen = 0
+        self._kept = 0
+        self._seed_level = max(0.0, speaker_level)
+        self._speaker_level = 0.0
+
+    def threshold(self) -> float:
+        """Current energy bar, adapted to the room and to the speaker."""
+        floor = 0.0
+        if len(self._recent) >= _NOISE_MIN_BLOCKS:
+            floor = float(np.percentile(self._recent, _NOISE_PERCENTILE))
+        bar = max(_SILENCE_RMS_THRESHOLD, floor * _NOISE_MULTIPLIER)
+        if self._started:
+            # Measured from this speaker's own blocks, so it can be strict.
+            if self._speaker_level > 0:
+                bar = max(bar, self._speaker_level * _SPEAKER_DROP_RATIO)
+        elif self._seed_level > 0:
+            # Only a second-hand estimate so far — stay lenient, or the command
+            # is rejected before it is ever heard.
+            bar = max(bar, self._seed_level * _SEED_DROP_RATIO)
+        return bar
+
+    def feed(self, block: np.ndarray, energy: float) -> str:
+        self._seen += 1
+        has_speech_shape = _looks_like_speech(block)
+        if not has_speech_shape:
+            # Only non-speech audio describes the ROOM. Feeding the speaker's
+            # own voice into this estimate raises the bar above them.
+            self._recent.append(energy)
+        is_user = energy >= self.threshold() and has_speech_shape
+
+        if not self._started:
+            if is_user:
+                self._started = True
+                self._kept += 1
+                self._speaker_level = energy
+                return self.KEEP
+            # Nothing but room noise so far. Give up rather than loop forever.
+            return self.GAVE_UP if self._seen >= self._start_limit else self.WAITING
+
+        self._kept += 1
+        if is_user:
+            # Track how loud this speaker is, so ambient sound well below them
+            # stops counting as them.
+            self._speaker_level = 0.9 * self._speaker_level + 0.1 * energy
+            self._silence_run = 0
+            return self.KEEP
+
+        self._silence_run += 1
+        if self._silence_run >= self._silence_needed and self._kept >= self._min_blocks:
+            return self.STOP
+        return self.KEEP
+
+
+def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
     """Record from the default mic until a pause in speech, return PCM16 mono bytes.
 
-    Waits for speech to start (RMS above threshold), then keeps recording
-    until RMS stays below threshold for _SILENCE_DURATION_S, or the hard cap
-    _MAX_UTTERANCE_S is hit, or the user signals they're done via
-    `stop_requested`. Returns raw PCM16 samples (no WAV header).
+    Waits for speech to start, then keeps recording until the user stops
+    talking for _SILENCE_DURATION_S, or the hard cap _MAX_UTTERANCE_S is hit,
+    or the user signals they're done via `stop_requested`. "Stops talking" is
+    decided by `_Endpointer`, which adapts to the room's noise rather than
+    comparing against a fixed level — see the constants above. Returns raw
+    PCM16 samples (no WAV header), or b"" if no speech ever arrived.
+
+    `speaker_level` is how loud the user was measured to be a moment ago (the
+    wake detector knows this); passing it lets other voices in the room be
+    discounted from the very first block.
     """
     block_size = int(SAMPLE_RATE * block_ms / 1000)
-    silence_blocks_needed = int(_SILENCE_DURATION_S * 1000 / block_ms)
     max_blocks = int(_MAX_UTTERANCE_S * 1000 / block_ms)
-    min_blocks = int(_MIN_UTTERANCE_S * 1000 / block_ms)
 
+    endpointer = _Endpointer(block_ms, speaker_level=speaker_level)
     frames: list[np.ndarray] = []
-    speech_started = False
-    silence_run = 0
 
     # Clear first: a keypress left over from a previous utterance must not
     # instantly end this one.
@@ -112,19 +309,14 @@ def record_utterance(block_ms: int = 30) -> bytes:
                 if events.has_subscribers():
                     events.publish("level", rms=energy)
 
-                if not speech_started:
-                    if energy >= _SILENCE_RMS_THRESHOLD:
-                        speech_started = True
-                        frames.append(block)
+                decision = endpointer.feed(block, energy)
+                if decision is _Endpointer.WAITING:
                     continue
-
+                if decision is _Endpointer.GAVE_UP:
+                    return b""
                 frames.append(block)
-                if energy < _SILENCE_RMS_THRESHOLD:
-                    silence_run += 1
-                    if silence_run >= silence_blocks_needed and len(frames) >= min_blocks:
-                        break
-                else:
-                    silence_run = 0
+                if decision is _Endpointer.STOP:
+                    break
     finally:
         capture_active.clear()
         stop_requested.clear()

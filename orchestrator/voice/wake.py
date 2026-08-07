@@ -125,6 +125,11 @@ class OpenWakeWordDetector:
     _MIN_PEAK_RMS = 500.0
     _ENERGY_CHUNK_SECONDS = 0.2
 
+    # How loud the user was on the most recent wake word, handed to endpointing
+    # so other voices in the room are discounted from the first block. 0 until
+    # a wake word has actually fired, which simply means "no reference yet".
+    last_wake_peak = 0.0
+
     # Detection fires ~0.7-1.2s after the word ends (the model needs it
     # positioned near the end of its training window) — so by the time it
     # fires, the buffer's tail already contains part of whatever the user
@@ -199,6 +204,10 @@ class OpenWakeWordDetector:
                     )
                     run, run_best = 0, 0.0
                     continue
+                # Remember how loud they were. Endpointing uses it to discount
+                # other voices in the room, which are quieter at this mic than
+                # whoever just spoke into it.
+                self.last_wake_peak = peak
                 return buffer[-lead_in_samples:].tobytes()
 
     def _peak_energy(self, window) -> float:
@@ -217,7 +226,7 @@ class OpenWakeWordDetector:
 
     def listen_for_command(self) -> str:
         lead_in = self._wait_for_wake_word()
-        rest = record_utterance()
+        rest = record_utterance(speaker_level=self.last_wake_peak)
         transcript = transcribe_pcm16(lead_in + rest)
         # The lead-in usually still contains a trailing fragment of "aanya"
         # itself (e.g. Whisper hearing it as "Anya") — strip it if present,
