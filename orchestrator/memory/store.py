@@ -729,6 +729,35 @@ def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
         conn.close()
 
 
+def tool_usage_weights(half_life_days: float = 14.0, lookback_days: int = 120) -> dict:
+    """How much each tool has been used lately, as {tool_name: weight}.
+
+    Recent calls count for more than old ones — a tool used heavily last week
+    matters more than one used heavily in March — so each call is weighted by
+    an exponential decay on its age. Returns {} if the store is unavailable,
+    which callers must treat as "no usage signal" rather than "no tools".
+    """
+    conn = _connect()
+    if conn is None:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT tool_name, "
+                "       SUM(POWER(0.5, EXTRACT(EPOCH FROM (now() - created_at))"
+                "                      / (%s * 86400))) AS weight "
+                "FROM actions "
+                "WHERE created_at > now() - (%s || ' days')::interval "
+                "GROUP BY tool_name",
+                (half_life_days, lookback_days),
+            )
+            return {r[0]: float(r[1]) for r in cur.fetchall() if r[0]}
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
 def all_lessons() -> list[dict]:
     conn = _connect()
     if conn is None:

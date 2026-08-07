@@ -10,6 +10,7 @@ from .logging_store import log_exchange
 from .memory import history, retrieval
 from .memory.consolidate import should_consolidate, trigger_background_consolidation
 from .providers.base import Message
+from . import tool_selection
 from .system_prompt import load_system_prompt
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute
@@ -195,7 +196,9 @@ def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str,
     return [o for o in outcomes if o is not None]
 
 
-def _build_tool_list(unlocked: set[str], exclude: set[str]) -> list[dict] | None:
+def _build_tool_list(
+    unlocked: set[str], exclude: set[str], query: str = ""
+) -> list[dict] | None:
     full = [s for s in all_schemas() if s["name"] not in exclude]
     if not full:
         return None
@@ -205,6 +208,14 @@ def _build_tool_list(unlocked: set[str], exclude: set[str]) -> list[dict] | None
 
     if len(content) <= _LIGHTWEIGHT_DISCLOSURE_THRESHOLD:
         return full
+
+    # Past the threshold, spend a small budget of full schemas on the tools
+    # this request is most likely to need — scored from recent use and from how
+    # well each tool's own name/description matches the request. Anything
+    # already unlocked via get_tool_schema during this run stays unlocked.
+    unlocked = unlocked | tool_selection.select_full_schema_tools(
+        query, content, always=set(unlocked)
+    )
 
     result = list(meta)
     for schema in content:
@@ -340,7 +351,7 @@ def _run_loop(
             return "(cancelled)"
 
         # Re-read each turn: a tool built by create_tool mid-run must appear here.
-        tools = _build_tool_list(unlocked_tools, excluded)
+        tools = _build_tool_list(unlocked_tools, excluded, query)
         # Re-surface the working scratchpad at the top of every turn so the
         # agent's own notes (failed approaches, findings) never scroll out of
         # view as tool output accumulates.
