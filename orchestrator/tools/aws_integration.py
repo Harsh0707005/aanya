@@ -596,19 +596,32 @@ def _act_ec2_create_instance(
         # AMI produced a machine running on the image's default 30GB root with
         # 5.6GB free, while the requested 200GB sat attached, RAW and invisible
         # to the OS, and the install it was provisioned for had nowhere to go.
-        root_device = "/dev/xvda"
+        # Never guessed. A wrong device name fails SILENTLY — it launches, and
+        # the extra disk only shows up later as a machine mysteriously out of
+        # space — so an unreadable image is reported instead, which the caller
+        # can actually act on.
         try:
             images = call_with_retries(client.describe_images, ImageIds=[kwargs["ImageId"]])
-            root_device = images["Images"][0].get("RootDeviceName") or root_device
-            for mapping in images["Images"][0].get("BlockDeviceMappings", []):
-                if mapping.get("DeviceName") == root_device and "Ebs" in mapping:
-                    # Never shrink below the image's own root — AWS rejects it.
-                    ami_size = mapping["Ebs"].get("VolumeSize")
-                    if size_gb is not None and ami_size and size_gb < ami_size:
-                        ebs["VolumeSize"] = ami_size
-                    break
-        except Exception:
-            pass  # fall back to the common default rather than failing to launch
+            image = (images.get("Images") or [{}])[0]
+            root_device = image.get("RootDeviceName")
+        except Exception as exc:  # noqa: BLE001 — surfaced as a clean config error
+            raise _ConfigError(
+                f"could not read image {kwargs['ImageId']} to find its root device, so "
+                f"volume_size_gb/volume_type cannot be applied safely: {exc}"
+            ) from exc
+        if not root_device:
+            raise _ConfigError(
+                f"image {kwargs['ImageId']} does not report a RootDeviceName, so "
+                "volume_size_gb/volume_type cannot be applied safely. Launch without "
+                "them and resize the volume afterwards."
+            )
+        for mapping in image.get("BlockDeviceMappings", []):
+            if mapping.get("DeviceName") == root_device and "Ebs" in mapping:
+                # Never shrink below the image's own root — AWS rejects it.
+                ami_size = mapping["Ebs"].get("VolumeSize")
+                if size_gb is not None and ami_size and size_gb < ami_size:
+                    ebs["VolumeSize"] = ami_size
+                break
         kwargs["BlockDeviceMappings"] = [{"DeviceName": root_device, "Ebs": ebs}]
     tag_dict = _as_dict(tags)
     if tag_dict:
