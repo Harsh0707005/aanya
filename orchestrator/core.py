@@ -153,6 +153,27 @@ def _flush_lessons(attempts: dict) -> None:
         print(f"[memory] warning: failed to record tool lessons: {exc}", file=sys.stderr)
 
 
+def _execute_call(call, cancel_event=None) -> str:
+    """Run one tool call, first rejecting one whose arguments the model
+    malformed.
+
+    A provider that cannot parse a tool call's arguments hands back
+    `raw_arguments` instead of raising, because raising kills the whole task —
+    observed as a worker dying outright with "Extra data: line 1 column 946",
+    naming neither the tool nor the problem. Turning it into an ordinary tool
+    ERROR instead lets the model see what it sent and correct itself on the
+    next turn, and the wording deliberately matches _USAGE_ERROR_MARKERS so the
+    mistake becomes a durable lesson rather than a recurring surprise.
+    """
+    if getattr(call, "raw_arguments", None) is not None:
+        return (
+            f"error: invalid arguments for '{call.name}' — the arguments you sent were "
+            f"not valid JSON, so nothing was run. You sent: {call.raw_arguments[:400]}. "
+            "Send this call again with well-formed JSON arguments."
+        )
+    return execute(call.name, call.arguments, cancel_event=cancel_event)
+
+
 def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str, int]]:
     """Execute a batch of independent tool calls concurrently.
 
@@ -179,7 +200,7 @@ def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str,
         ui.set_run_label(source)
         started = time.monotonic()
         try:
-            result = execute(call.name, call.arguments, cancel_event=cancel_event)
+            result = _execute_call(call, cancel_event=cancel_event)
         except Exception as exc:  # execute() already traps, but a pool thread must never die
             result = f"error: {exc}"
         return result, int((time.monotonic() - started) * 1000)
@@ -420,7 +441,7 @@ def _run_loop(
                 if on_tool_start:
                     on_tool_start(call.name)
                 _t0 = time.monotonic()
-                result = execute(call.name, call.arguments, cancel_event=cancel_event)
+                result = _execute_call(call, cancel_event=cancel_event)
                 _duration_ms = int((time.monotonic() - _t0) * 1000)
             else:
                 result, _duration_ms = batch[_index]

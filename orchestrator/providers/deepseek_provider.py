@@ -4,7 +4,7 @@ import os
 from openai import OpenAI
 
 from .base import Message, ModelProvider, Response, ToolCall
-from .openai_provider import _to_openai_messages, _to_openai_tools
+from .openai_provider import _to_openai_messages, _to_openai_tools, parse_tool_arguments
 
 _DEFAULT_BASE_URL = "https://api.deepseek.com"
 _DEFAULT_MODEL = "deepseek-chat"
@@ -14,6 +14,12 @@ def _parse_stop(raw: str | None) -> list[str] | None:
     if not raw:
         return None
     return [s for s in (part.strip() for part in raw.split(",")) if s]
+
+
+def _tool_call(call_id, name, raw):
+    """Build a ToolCall, tolerating arguments the model malformed."""
+    arguments, bad = parse_tool_arguments(raw)
+    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad)
 
 
 class DeepSeekProvider(ModelProvider):
@@ -82,7 +88,7 @@ class DeepSeekProvider(ModelProvider):
 
         choice = result.choices[0]
         tool_calls = [
-            ToolCall(id=tc.id, name=tc.function.name, arguments=json.loads(tc.function.arguments))
+            _tool_call(tc.id, tc.function.name, tc.function.arguments)
             for tc in (choice.message.tool_calls or [])
         ]
 
@@ -156,7 +162,7 @@ class DeepSeekProvider(ModelProvider):
                             slot["arguments"] += tc_delta.function.arguments
 
         tool_calls = [
-            ToolCall(id=slot["id"], name=slot["name"], arguments=json.loads(slot["arguments"] or "{}"))
+            _tool_call(slot["id"], slot["name"], slot["arguments"])
             for slot in (tool_call_chunks[i] for i in sorted(tool_call_chunks))
         ]
 

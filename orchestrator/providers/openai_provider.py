@@ -6,6 +6,41 @@ from openai import OpenAI
 from .base import Message, ModelProvider, Response, ToolCall
 
 
+def parse_tool_arguments(text) -> tuple[dict, str | None]:
+    """Parse a tool call's JSON arguments leniently.
+
+    Returns (arguments, raw_text_if_unparseable). NEVER raises — see
+    ToolCall.raw_arguments for why that matters.
+
+    The lenient step earns its keep: the common real failure is "Extra data",
+    i.e. valid JSON followed by more content (a second object, a stray
+    fragment). raw_decode takes the first complete object, which is the
+    intended payload, so a call that would otherwise have killed the whole run
+    simply works.
+
+    Shared with the DeepSeek adapter, which speaks the same wire format.
+    """
+    if not text:
+        return {}, None
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            parsed, _end = json.JSONDecoder().raw_decode(str(text).lstrip())
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}, str(text)
+    # A JSON scalar ("5", "null") parses fine but is not a set of arguments.
+    if not isinstance(parsed, dict):
+        return {}, str(text)
+    return parsed, None
+
+
+def _tool_call(call_id, name, raw):
+    """Build a ToolCall, tolerating arguments the model malformed."""
+    arguments, bad = parse_tool_arguments(raw)
+    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad)
+
+
 def _to_openai_tools(tools: list[dict]) -> list[dict]:
     return [
         {
@@ -86,7 +121,7 @@ class OpenAIProvider(ModelProvider):
 
         choice = result.choices[0]
         tool_calls = [
-            ToolCall(id=tc.id, name=tc.function.name, arguments=json.loads(tc.function.arguments))
+            _tool_call(tc.id, tc.function.name, tc.function.arguments)
             for tc in (choice.message.tool_calls or [])
         ]
 

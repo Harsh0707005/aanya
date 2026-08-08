@@ -7,6 +7,13 @@ class ToolCall:
     id: str
     name: str
     arguments: dict
+    # Set ONLY when the provider returned arguments that could not be parsed,
+    # holding the raw text it sent. Providers must never raise on malformed
+    # arguments: a single bad tool call is the model's mistake and it can fix
+    # it if told, whereas raising kills the entire task. Observed exactly that
+    # — a worker died outright with "Extra data: line 1 column 946", which
+    # named neither the tool nor the problem.
+    raw_arguments: str | None = None
 
 
 @dataclass
