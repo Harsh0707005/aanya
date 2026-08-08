@@ -16,13 +16,22 @@ from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute
 from .tools.registry import parallel_safe as tool_parallel_safe
 
-# Raised 12 -> 30: a real background task (fix a scraper and verify it, do
-# multi-source research, build+test a tool) legitimately needs many steps, and
-# at 12 a worker was hard-failing with "exceeded tool-call turns" mid-task. The
-# manager loop dispatches quickly and never approaches this; only workers use
-# the headroom. Paired with anti-thrash guidance so a stuck worker stops and
-# reports a limitation rather than grinding all the way to the cap.
-MAX_TOOL_TURNS = 30
+# A worker's tool-call budget. Raised 12 -> 30 -> 60: real infrastructure work
+# (provision, install, reboot, wait, verify, repair) legitimately needs dozens
+# of steps, and at 30 a genuine multi-stage setup was dying with most of the
+# job done — the driver and streaming host installed, killed while verifying.
+# The manager loop dispatches in a couple of turns and never approaches this;
+# only workers use the headroom.
+MAX_TOOL_TURNS = 60
+
+# Running out is no longer a hard failure. Exhausting the budget means one of
+# two very different things — genuine progress that needs more room, or going
+# in circles — and they deserve opposite responses. So the worker is asked to
+# judge which, once, and a bounded number of extensions is available when it is
+# actually getting somewhere. Bounded because "grant more turns" must never
+# become an infinite loop.
+_BUDGET_EXTENSION_TURNS = 25
+_MAX_BUDGET_EXTENSIONS = 2
 
 # Tools whose schemas are always sent in full, regardless of how many other
 # tools exist — they're the mechanism for the lightweight-disclosure path
@@ -172,6 +181,45 @@ def _execute_call(call, cancel_event=None) -> str:
             "Send this call again with well-formed JSON arguments."
         )
     return execute(call.name, call.arguments, cancel_event=cancel_event)
+
+
+_ASSESSMENT_PROMPT = """You have used your entire tool-call budget for this task without \
+producing a final answer. Decide, honestly, which of these is true.
+
+Reply in EXACTLY this form and nothing else:
+
+VERDICT: CONTINUE or STOP
+REASON: one sentence
+DONE: what has actually been accomplished so far, concretely
+REMAINING: what is genuinely left to do
+
+Choose CONTINUE only if you have been making real progress and a bounded amount \
+of further work would finish the job.
+Choose STOP if you have been repeating yourself, cycling between variations of the \
+same approach, or are blocked on something more attempts will not fix. Stopping \
+with an honest account of what is done and what blocked you is a good outcome, \
+not a failure."""
+
+
+def _assess_budget(provider, messages, system) -> tuple[bool, str]:
+    """Ask the worker whether it deserves more budget. Returns (continue?, text).
+
+    Deliberately made WITHOUT tools: this is a judgement about the work so far,
+    and giving it tools would just let it spend more budget deciding whether it
+    needs more budget. Any failure here is treated as STOP — the safe direction,
+    since the alternative is extending on no evidence.
+    """
+    try:
+        verdict = provider.complete(
+            messages + [Message(role="user", content=_ASSESSMENT_PROMPT)],
+            tools=None,
+            system=system,
+        )
+    except Exception as exc:
+        return False, f"(could not assess remaining work: {exc})"
+    text = (verdict.content or "").strip()
+    first = text.upper().split("REASON", 1)[0]
+    return ("CONTINUE" in first and "STOP" not in first), text
 
 
 def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str, int]]:
@@ -366,7 +414,12 @@ def _run_loop(
     from .memory import scratchpad
 
     last_model = None
-    for _ in range(MAX_TOOL_TURNS):
+    budget_report = ""
+    budget = MAX_TOOL_TURNS
+    extensions = 0
+    turn = 0
+    while turn < budget:
+        turn += 1
         # Cooperative cancellation (workers only): a task the user cancelled
         # stops at the next step boundary rather than mid-tool.
         if cancel_event is not None and cancel_event.is_set():
@@ -483,15 +536,41 @@ def _run_loop(
                 on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
 
+        # Budget exhausted. Before giving up, ask whether this is a job worth
+        # finishing or one going in circles — see _assess_budget. Always ask,
+        # even when no extensions remain, because the answer is also the report
+        # the user gets instead of a bare turn count.
+        if turn >= budget:
+            keep_going, budget_report = _assess_budget(provider, messages, system)
+            if keep_going and extensions < _MAX_BUDGET_EXTENSIONS:
+                extensions += 1
+                budget += _BUDGET_EXTENSION_TURNS
+                _status(
+                    f"budget extended (+{_BUDGET_EXTENSION_TURNS} turns, "
+                    f"{extensions}/{_MAX_BUDGET_EXTENSIONS}) — still making progress"
+                )
+                messages.append(Message(role="user", content=(
+                    "You have been given more tool calls because you are making progress. "
+                    "Finish the remaining work and then give your final answer. Do not "
+                    "restart anything already done."
+                )))
+                continue
+            break
+
     # Record what happened before giving up. This path used to raise straight
     # out, skipping log_exchange entirely — so a run that burned every turn
     # left NO exchange, NO action rows and NO lessons, and the only evidence
     # was terminal scrollback. That is exactly backwards: a run that failed is
     # the one worth being able to examine afterwards, and the one whose tool
     # mistakes are worth learning from.
-    failure = (
-        f"exceeded {MAX_TOOL_TURNS} tool-call turns without a final answer"
-    )
+    #
+    # The message carries the worker's own account of what it achieved and what
+    # blocked it, because "exceeded 30 tool-call turns" told the user nothing —
+    # in one real case it was reported for a task that had already installed
+    # almost everything it was asked to.
+    failure = f"ran out of tool calls after {budget} turns"
+    if budget_report:
+        failure += f"\n\n{budget_report}"
     try:
         exchange_id = log_exchange(
             provider=provider_name,
