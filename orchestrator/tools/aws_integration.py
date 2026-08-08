@@ -84,6 +84,10 @@ _GLOBAL_OK_FALLBACK = frozenset(
         "route53_list_hosted_zones",
         "ec2_list_regions",
         "ec2_list_availability_zones",
+        "ec2_list_volumes",
+        "ec2_inspect_disks",
+        "ec2_prepare_disks",
+        "ssm_run_command",
     }
 )
 
@@ -112,6 +116,10 @@ _VALID_ACTIONS = frozenset(
         "ec2_create_instance",
         "ec2_list_regions",
         "ec2_list_availability_zones",
+        "ec2_list_volumes",
+        "ec2_inspect_disks",
+        "ec2_prepare_disks",
+        "ssm_run_command",
         "ssm_session_command",
         "s3_list_buckets",
         "s3_list_objects",
@@ -580,7 +588,28 @@ def _act_ec2_create_instance(
             ebs["VolumeSize"] = size_gb
         if volume_type:
             ebs["VolumeType"] = volume_type
-        kwargs["BlockDeviceMappings"] = [{"DeviceName": "/dev/xvda", "Ebs": ebs}]
+        # Resize the AMI's OWN root device. The device name must MATCH the
+        # image's RootDeviceName or this stops being a resize and becomes an
+        # extra disk: Windows AMIs root at /dev/sda1, most Linux ones at
+        # /dev/xvda, and a mapping that names neither simply attaches another
+        # volume. That is not hypothetical — a hardcoded /dev/xvda on a Windows
+        # AMI produced a machine running on the image's default 30GB root with
+        # 5.6GB free, while the requested 200GB sat attached, RAW and invisible
+        # to the OS, and the install it was provisioned for had nowhere to go.
+        root_device = "/dev/xvda"
+        try:
+            images = call_with_retries(client.describe_images, ImageIds=[kwargs["ImageId"]])
+            root_device = images["Images"][0].get("RootDeviceName") or root_device
+            for mapping in images["Images"][0].get("BlockDeviceMappings", []):
+                if mapping.get("DeviceName") == root_device and "Ebs" in mapping:
+                    # Never shrink below the image's own root — AWS rejects it.
+                    ami_size = mapping["Ebs"].get("VolumeSize")
+                    if size_gb is not None and ami_size and size_gb < ami_size:
+                        ebs["VolumeSize"] = ami_size
+                    break
+        except Exception:
+            pass  # fall back to the common default rather than failing to launch
+        kwargs["BlockDeviceMappings"] = [{"DeviceName": root_device, "Ebs": ebs}]
     tag_dict = _as_dict(tags)
     if tag_dict:
         kwargs["TagSpecifications"] = [
@@ -589,6 +618,289 @@ def _act_ec2_create_instance(
     resp = call_with_retries(client.run_instances, **kwargs)
     new_instances = [_ec2_instance_summary(i) for i in resp.get("Instances", [])]
     return {"instances": new_instances, "instance_ids": [i["id"] for i in new_instances]}
+
+
+
+
+def _ssm_client(session: Any, region: str | None) -> Any:
+    """An SSM client on the SAME credentials as the EC2 client.
+
+    Handlers are handed a service client, not the session that made it, and a
+    botocore client does not expose its session — so the session is passed
+    through explicitly rather than reconstructed.
+    """
+    if session is None:
+        raise _ConfigError("no AWS session available for SSM.")
+    return session.client("ssm", region_name=region)
+
+
+def _act_ec2_list_volumes(
+    client: Any, *, instance_id: str | None = None, volume_ids: Any = None, **_: Any
+) -> dict:
+    """EBS volumes, with the thing that actually matters flagged: whether a
+    volume is attached but unused.
+
+    Provisioning can leave a machine with storage it cannot see — a mapping
+    that misses the AMI's root device attaches an extra disk instead of
+    resizing the root, and that disk arrives RAW. The OS then runs out of space
+    on the image's small default root while the volume sits there untouched.
+    """
+    kwargs: dict[str, Any] = {}
+    if instance_id:
+        kwargs["Filters"] = [{"Name": "attachment.instance-id", "Values": [str(instance_id).strip()]}]
+    ids = _as_list(volume_ids)
+    if ids:
+        kwargs["VolumeIds"] = ids
+    resp = call_with_retries(client.describe_volumes, **kwargs)
+    volumes = []
+    for v in resp.get("Volumes", []):
+        attachments = [
+            {
+                "instance_id": a.get("InstanceId"),
+                "device": a.get("Device"),
+                "state": a.get("State"),
+                "delete_on_termination": a.get("DeleteOnTermination"),
+            }
+            for a in v.get("Attachments", [])
+        ]
+        volumes.append({
+            "volume_id": v.get("VolumeId"),
+            "size_gb": v.get("Size"),
+            "type": v.get("VolumeType"),
+            "state": v.get("State"),
+            "encrypted": v.get("Encrypted"),
+            "availability_zone": v.get("AvailabilityZone"),
+            "attachments": attachments,
+            "attached": bool(attachments),
+        })
+    volumes.sort(key=lambda v: (not v["attached"], -(v["size_gb"] or 0)))
+    note = None
+    if instance_id and len(volumes) > 1:
+        note = (
+            "This instance has more than one volume. If the OS reports less space than you "
+            "provisioned, a volume is probably attached but never partitioned or mounted — "
+            "check with ec2_inspect_disks and fix it with ec2_prepare_disks."
+        )
+    return {"volumes": volumes, "count": len(volumes), "note": note}
+
+
+_DISK_INSPECT_WINDOWS = r"""
+$disks = Get-Disk | Sort-Object Number
+foreach ($d in $disks) {
+  $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })
+  $letters = ($parts | ForEach-Object { $_.DriveLetter }) -join ','
+  '{0}|{1}|{2}|{3}|{4}' -f $d.Number, [math]::Round($d.Size/1GB), $d.PartitionStyle, $letters, $d.OperationalStatus
+}
+'---VOLUMES---'
+Get-Volume | Where-Object DriveLetter | ForEach-Object {
+  '{0}|{1}|{2}' -f $_.DriveLetter, [math]::Round($_.Size/1GB,1), [math]::Round($_.SizeRemaining/1GB,1)
+}
+"""
+
+_DISK_PREPARE_WINDOWS = r"""
+$done = @()
+foreach ($d in (Get-Disk | Where-Object { $_.PartitionStyle -eq 'RAW' } | Sort-Object Number)) {
+  try {
+    if ($d.OperationalStatus -ne 'Online') { Set-Disk -Number $d.Number -IsOffline $false; Set-Disk -Number $d.Number -IsReadOnly $false }
+    Initialize-Disk -Number $d.Number -PartitionStyle GPT -Confirm:$false -ErrorAction SilentlyContinue
+    $p = New-Partition -DiskNumber $d.Number -UseMaximumSize -AssignDriveLetter
+    Format-Volume -DriveLetter $p.DriveLetter -FileSystem NTFS -NewFileSystemLabel 'Data' -Confirm:$false | Out-Null
+    $done += ('disk {0} ({1} GB) -> {2}:' -f $d.Number, [math]::Round($d.Size/1GB), $p.DriveLetter)
+  } catch {
+    $done += ('disk {0} FAILED: {1}' -f $d.Number, $_.Exception.Message)
+  }
+}
+if ($done.Count -eq 0) { 'nothing to do - no uninitialised disks' } else { $done -join "`n" }
+"""
+
+_DISK_INSPECT_LINUX = r"""
+lsblk -rno NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT | awk '{print $1"|"$2"|"$3"|"$4"|"$5}'
+echo '---VOLUMES---'
+df -h --output=target,size,avail -x tmpfs -x devtmpfs 2>/dev/null | tail -n +2
+"""
+
+_DISK_PREPARE_LINUX = r"""
+set -u
+done_any=0
+root_src=$(findmnt -no SOURCE / | sed 's/[0-9]*$//')
+for dev in $(lsblk -rno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+  path="/dev/$dev"
+  [ "$path" = "$root_src" ] && continue
+  # only touch a disk with NO partitions and NO filesystem signature
+  if [ -n "$(lsblk -rno NAME "$path" | tail -n +2)" ]; then continue; fi
+  if [ -n "$(lsblk -rno FSTYPE "$path" | tr -d '
+')" ]; then continue; fi
+  mnt="/mnt/$dev"
+  mkfs.ext4 -q -F "$path" && mkdir -p "$mnt" && mount "$path" "$mnt" || continue
+  uuid=$(blkid -s UUID -o value "$path")
+  grep -q "$uuid" /etc/fstab 2>/dev/null || echo "UUID=$uuid $mnt ext4 defaults,nofail 0 2" >> /etc/fstab
+  echo "$path -> $mnt"
+  done_any=1
+done
+[ "$done_any" = "1" ] || echo 'nothing to do - no uninitialised disks'
+"""
+
+
+def _ssm_run(client: Any, instance_id: str, commands: list, doc: str, timeout: int = 600) -> dict:
+    """Send a command via SSM and poll it to completion, returning its output.
+
+    One call, not send-then-poll-then-poll. Polling from the agent side costs a
+    tool turn and two model round trips per check, which is how server work
+    exhausted its budget before doing anything.
+    """
+    import time as _time
+
+    sent = call_with_retries(
+        client.send_command,
+        InstanceIds=[instance_id],
+        DocumentName=doc,
+        Parameters={"commands": commands},
+        TimeoutSeconds=max(60, min(int(timeout), 3600)),
+    )
+    command_id = sent["Command"]["CommandId"]
+    deadline = _time.monotonic() + max(30, min(int(timeout), 3600))
+    status, output, error = "Pending", "", ""
+    while _time.monotonic() < deadline:
+        _time.sleep(3)
+        try:
+            invocations = client.list_command_invocations(CommandId=command_id, Details=True)
+        except Exception:
+            continue
+        items = invocations.get("CommandInvocations") or []
+        if not items:
+            continue
+        status = items[0].get("Status", "Pending")
+        if status in ("Success", "Failed", "Cancelled", "TimedOut"):
+            for plugin in items[0].get("CommandPlugins", []):
+                output += plugin.get("Output") or ""
+                error += plugin.get("StandardErrorContent") or ""
+            break
+    return {
+        "command_id": command_id,
+        "status": status,
+        "output": output.strip()[:15000],
+        "stderr": error.strip()[:3000],
+    }
+
+
+def _platform_of(ec2_client: Any, instance_id: str) -> str:
+    try:
+        resp = call_with_retries(ec2_client.describe_instances, InstanceIds=[instance_id])
+        inst = resp["Reservations"][0]["Instances"][0]
+        if (inst.get("Platform") or "").lower() == "windows":
+            return "windows"
+        if "windows" in (inst.get("PlatformDetails") or "").lower():
+            return "windows"
+    except Exception:
+        pass
+    return "linux"
+
+
+def _act_ec2_inspect_disks(
+    client: Any, *, instance_id: str | None = None,
+    _session: Any = None, _region: str | None = None, **_: Any,
+) -> dict:
+    """What the OS actually sees: every disk, whether it is formatted, and how
+    much free space each mounted volume has.
+
+    Answers the question that provisioning data cannot: an EBS volume can be
+    attached and still be invisible to the machine.
+    """
+    if not instance_id:
+        raise _ConfigError("instance_id is required for ec2_inspect_disks.")
+    instance_id = str(instance_id).strip()
+    platform = _platform_of(client, instance_id)
+    ssm = _ssm_client(_session, _region)
+    if platform == "windows":
+        result = _ssm_run(ssm, instance_id, [_DISK_INSPECT_WINDOWS], "AWS-RunPowerShellScript", 300)
+    else:
+        result = _ssm_run(ssm, instance_id, [_DISK_INSPECT_LINUX], "AWS-RunShellScript", 300)
+
+    disks, volumes, section = [], [], "disks"
+    for line in (result["output"] or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("---VOLUMES---"):
+            section = "volumes"
+            continue
+        (disks if section == "disks" else volumes).append(line)
+    unformatted = [d for d in disks if "RAW" in d.upper() or d.endswith("||")]
+    return {
+        "instance_id": instance_id,
+        "platform": platform,
+        "ssm_status": result["status"],
+        "disks": disks,
+        "volumes": volumes,
+        "unformatted_disks": unformatted,
+        "note": (
+            "There are attached disks the OS cannot use. Run ec2_prepare_disks to "
+            "initialise, format and mount them." if unformatted else None
+        ),
+        "raw_output": result["output"] if not disks else None,
+    }
+
+
+def _act_ec2_prepare_disks(
+    client: Any, *, instance_id: str | None = None,
+    _session: Any = None, _region: str | None = None, **_: Any,
+) -> dict:
+    """Initialise, format and mount any attached disk the OS cannot yet use.
+
+    ONLY touches disks that are completely unused — RAW on Windows, and on
+    Linux a whole disk with no partitions AND no filesystem signature, never
+    the root device. A disk carrying data is left alone, because formatting the
+    wrong one is unrecoverable.
+    """
+    if not instance_id:
+        raise _ConfigError("instance_id is required for ec2_prepare_disks.")
+    instance_id = str(instance_id).strip()
+    platform = _platform_of(client, instance_id)
+    ssm = _ssm_client(_session, _region)
+    if platform == "windows":
+        result = _ssm_run(ssm, instance_id, [_DISK_PREPARE_WINDOWS], "AWS-RunPowerShellScript", 900)
+    else:
+        result = _ssm_run(ssm, instance_id, [_DISK_PREPARE_LINUX], "AWS-RunShellScript", 900)
+    return {
+        "instance_id": instance_id,
+        "platform": platform,
+        "ssm_status": result["status"],
+        "changed": "nothing to do" not in (result["output"] or ""),
+        "detail": result["output"],
+        "stderr": result["stderr"] or None,
+    }
+
+
+def _act_ssm_run_command(
+    client: Any,
+    *,
+    instance_id: str | None = None,
+    commands: Any = None,
+    timeout_seconds: Any = None,
+    _session: Any = None,
+    _region: str | None = None,
+    **_: Any,
+) -> dict:
+    """Run a command on an instance and return its OUTPUT, in one call.
+
+    Sends via SSM and polls to completion internally. The alternative —
+    send_command then repeated list_command_invocations from the agent side —
+    costs a tool turn and two model round trips per poll, which is how a real
+    server-setup task spent its whole budget without finishing.
+    """
+    if not instance_id:
+        raise _ConfigError("instance_id is required for ssm_run_command.")
+    cmds = _as_list(commands) or ([str(commands)] if commands else [])
+    if not cmds:
+        raise _ConfigError("commands is required for ssm_run_command (a string or list of strings).")
+    instance_id = str(instance_id).strip()
+    platform = _platform_of(client, instance_id)
+    doc = "AWS-RunPowerShellScript" if platform == "windows" else "AWS-RunShellScript"
+    ssm = _ssm_client(_session, _region)
+    result = _ssm_run(ssm, instance_id, cmds, doc, _as_int(timeout_seconds, 600) or 600)
+    result["platform"] = platform
+    result["instance_id"] = instance_id
+    return result
 
 
 def _act_ec2_list_regions(client: Any, **_: Any) -> dict:
@@ -1075,6 +1387,10 @@ _EC2_ACTIONS: dict[str, Callable[..., dict]] = {
     "ec2_create_instance": _act_ec2_create_instance,
     "ec2_list_regions": _act_ec2_list_regions,
     "ec2_list_availability_zones": _act_ec2_list_availability_zones,
+    "ec2_list_volumes": _act_ec2_list_volumes,
+    "ec2_inspect_disks": _act_ec2_inspect_disks,
+    "ec2_prepare_disks": _act_ec2_prepare_disks,
+    "ssm_run_command": _act_ssm_run_command,
 }
 
 _S3_ACTIONS: dict[str, Callable[..., dict]] = {
@@ -1182,6 +1498,8 @@ def _aws_integration(
     period: Any = None,
     statistics: Any = None,
     unit: str | None = None,
+    commands: Any = None,
+    timeout_seconds: Any = None,
 ) -> str:
     act = (action or "").strip()
     if act not in _VALID_ACTIONS:
@@ -1229,6 +1547,8 @@ def _aws_integration(
             client = session.client(svc, region_name=resolved_region)
             data = handler(
                 client,
+                _session=session,
+                _region=resolved_region,
                 instance_id=instance_id,
                 instance_ids=instance_ids,
                 filters=filters,
@@ -1243,6 +1563,8 @@ def _aws_integration(
                 ebs_optimized=ebs_optimized,
                 volume_size_gb=volume_size_gb,
                 volume_type=volume_type,
+                commands=commands,
+                timeout_seconds=timeout_seconds,
                 tags=tags,
                 min_count=min_count,
                 max_count=max_count,
@@ -1372,7 +1694,19 @@ register(
                 "iam_instance_profile": {"type": "string", "description": "Optional IAM instance profile name for ec2_create_instance."},
                 "user_data": {"type": "string", "description": "Optional user-data script for ec2_create_instance."},
                 "ebs_optimized": {"type": "boolean", "description": "Optional EBS-optimized flag for ec2_create_instance."},
-                "volume_size_gb": {"type": "integer", "description": "Optional root volume size (GB) for ec2_create_instance."},
+                "volume_size_gb": {"type": "integer", "description": "Root volume size (GB) for ec2_create_instance. Resizes the AMI's OWN root device."},
+                "commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Commands to run on an instance for ssm_run_command. PowerShell on "
+                        "Windows, shell on Linux — the platform is detected for you."
+                    ),
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "How long to wait for ssm_run_command to finish (default 600).",
+                },
                 "volume_type": {"type": "string", "description": "Optional root volume type (e.g. 'gp3') for ec2_create_instance."},
                 "tags": {"type": "object", "description": "Optional key->value tags for ec2_create_instance."},
                 "min_count": {"type": "integer", "description": "Minimum instance count for ec2_create_instance (default 1)."},
