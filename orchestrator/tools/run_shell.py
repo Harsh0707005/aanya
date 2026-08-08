@@ -1,6 +1,7 @@
 import os
 import re
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -173,6 +174,8 @@ def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # Own process group, so the watchdog below can kill the whole tree.
+            start_new_session=True,
         )
     except Exception as exc:
         return f"error: failed to run command: {exc}"
@@ -185,17 +188,35 @@ def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
     # promptly instead of only the fixed 60s timeout being able to stop it —
     # same pattern as cursor_agent/claude_code, applied here since run_shell
     # can also run something long (a build, a slow query) for the full 60s.
+    def _kill_tree() -> None:
+        """Kill the shell AND anything it started.
+
+        proc.kill() alone is not enough. A simple command is exec'd by the
+        shell, so the shell IS the process and killing it works — but a
+        compound one (a loop, a pipeline, several commands) leaves a real shell
+        with children, and those children inherit the stdout/stderr pipes.
+        Killing only the shell leaves them running and holding those pipes
+        open, so communicate() below keeps blocking and the call outlives its
+        own timeout. Observed: a 60s timeout that took 90s to return, bounded
+        only by the child curl's own --max-time; a child without one would have
+        hung far longer.
+        """
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            proc.kill()  # already gone, or no process group (never fatal)
+
     def _watchdog() -> None:
         nonlocal timed_out, cancelled
         deadline = time.monotonic() + _TIMEOUT_SECONDS
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
-                proc.kill()
+                _kill_tree()
                 return
             if time.monotonic() >= deadline:
                 timed_out = True
-                proc.kill()
+                _kill_tree()
                 return
             time.sleep(0.25)
 
