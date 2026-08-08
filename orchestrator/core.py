@@ -344,6 +344,7 @@ def _run_loop(
 ) -> str:
     from .memory import scratchpad
 
+    last_model = None
     for _ in range(MAX_TOOL_TURNS):
         # Cooperative cancellation (workers only): a task the user cancelled
         # stops at the next step boundary rather than mid-tool.
@@ -366,6 +367,7 @@ def _run_loop(
             )
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=turn_system)
+        last_model = response.model
 
         # Re-check the instant the response arrives, BEFORE doing anything with
         # it — this is the key discard point. The provider call above can't be
@@ -460,4 +462,30 @@ def _run_loop(
                 on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
 
-    raise RuntimeError(f"exceeded {MAX_TOOL_TURNS} tool-call turns without a final answer")
+    # Record what happened before giving up. This path used to raise straight
+    # out, skipping log_exchange entirely — so a run that burned every turn
+    # left NO exchange, NO action rows and NO lessons, and the only evidence
+    # was terminal scrollback. That is exactly backwards: a run that failed is
+    # the one worth being able to examine afterwards, and the one whose tool
+    # mistakes are worth learning from.
+    failure = (
+        f"exceeded {MAX_TOOL_TURNS} tool-call turns without a final answer"
+    )
+    try:
+        exchange_id = log_exchange(
+            provider=provider_name,
+            model=last_model,
+            query=query,
+            response=f"(failed) {failure}",
+            actions="; ".join(actions_taken) or None,
+            source=source,
+        )
+        if action_records:
+            from .memory import store as _mem_store
+
+            _mem_store.log_actions(exchange_id, action_records, source)
+        _flush_lessons(attempts)
+    except Exception as exc:  # never let bookkeeping mask the real failure
+        print(f"[memory] warning: could not log the failed run: {exc}", file=sys.stderr)
+
+    raise RuntimeError(failure)

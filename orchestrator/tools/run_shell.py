@@ -149,23 +149,19 @@ def _format_output(returncode: int, stdout: str, stderr: str) -> str:
     return body
 
 
-def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
-    command = (command or "").strip()
-    if not command:
-        return "error: no command given"
+def execute(
+    command: str,
+    workdir: str | None,
+    timeout: float,
+    cancel_event=None,
+) -> tuple[int | None, str, str, str]:
+    """Run one shell command. Returns (returncode, stdout, stderr, status)
+    where status is "ok", "timeout" or "cancelled".
 
-    reason = _destructive_reason(command)
-    if reason is not None:
-        return (
-            f"refused: this looks like {reason}, which run_shell blocks as a safety guard. "
-            "If this is genuinely intended, do it deliberately through cursor_agent or confirm "
-            "the exact command with the user first."
-        )
-
-    workdir, err = _resolve_cwd(cwd)
-    if err:
-        return err
-
+    Shared with wait_for, which needs to run the same kind of command
+    repeatedly — the process-group handling below is subtle enough that a
+    second copy of it would drift.
+    """
     try:
         proc = subprocess.Popen(
             command,
@@ -178,16 +174,11 @@ def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
             start_new_session=True,
         )
     except Exception as exc:
-        return f"error: failed to run command: {exc}"
+        return None, "", f"failed to run command: {exc}", "error"
 
     timed_out = False
     cancelled = False
 
-    # Poll (not subprocess.run(timeout=...)) so a cancel_event set mid-command
-    # (the user cancelled the task this shell call belongs to) kills it
-    # promptly instead of only the fixed 60s timeout being able to stop it —
-    # same pattern as cursor_agent/claude_code, applied here since run_shell
-    # can also run something long (a build, a slow query) for the full 60s.
     def _kill_tree() -> None:
         """Kill the shell AND anything it started.
 
@@ -206,9 +197,13 @@ def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
         except Exception:
             proc.kill()  # already gone, or no process group (never fatal)
 
+    # Poll (not subprocess.run(timeout=...)) so a cancel_event set mid-command
+    # (the user cancelled the task this shell call belongs to) kills it
+    # promptly instead of only the fixed timeout being able to stop it — same
+    # pattern as cursor_agent/claude_code.
     def _watchdog() -> None:
         nonlocal timed_out, cancelled
-        deadline = time.monotonic() + _TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -226,14 +221,51 @@ def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
     try:
         stdout, stderr = proc.communicate()
     except Exception as exc:
-        proc.kill()
-        return f"error: failed to run command: {exc}"
+        _kill_tree()
+        return None, "", f"failed to run command: {exc}", "error"
 
     if cancelled:
-        return "(cancelled)"
+        return proc.returncode, stdout, stderr, "cancelled"
     if timed_out:
+        return proc.returncode, stdout, stderr, "timeout"
+    return proc.returncode, stdout, stderr, "ok"
+
+
+def prepare(command: str, cwd: str | None) -> tuple[str | None, str | None]:
+    """Validate a command and resolve its working directory.
+
+    Returns (workdir, error). Shared so wait_for gets the same destructive
+    guard and cwd handling rather than its own.
+    """
+    command = (command or "").strip()
+    if not command:
+        return None, "error: no command given"
+
+    reason = _destructive_reason(command)
+    if reason is not None:
+        return None, (
+            f"refused: this looks like {reason}, which is blocked as a safety guard. "
+            "If this is genuinely intended, do it deliberately through cursor_agent or confirm "
+            "the exact command with the user first."
+        )
+    return _resolve_cwd(cwd)
+
+
+def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
+    workdir, err = prepare(command, cwd)
+    if err:
+        return err
+
+    returncode, stdout, stderr, status = execute(
+        command.strip(), workdir, _TIMEOUT_SECONDS, cancel_event
+    )
+    if status == "cancelled":
+        return "(cancelled)"
+    if status == "timeout":
         return f"error: command timed out after {_TIMEOUT_SECONDS}s"
-    return _format_output(proc.returncode, stdout, stderr)
+    if status == "error":
+        return f"error: {stderr}"
+    return _format_output(returncode, stdout, stderr)
 
 
 register(

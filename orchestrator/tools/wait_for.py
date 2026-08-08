@@ -1,0 +1,171 @@
+"""Wait for something to become true, in ONE tool call.
+
+Why this exists, concretely. Without it the only way to wait is
+`run_shell("sleep N")`, and that is ruinous: each wait costs a tool turn out
+of MAX_TOOL_TURNS *and* two provider round trips (decide to sleep, then decide
+what to do next), and run_shell's 60s timeout caps a single sleep at ~55s. So
+waiting fifteen minutes for a machine to boot costs roughly sixteen turns and
+thirty-odd model calls.
+
+Measured on a real task that set up a Windows server: about 60% of its thirty
+turns went on `sleep 55` and status polls, it never reached the actual install
+work, and it was killed by the turn cap — while the thing it was waiting for
+came online moments later. The work wasn't hard; waiting was simply
+unaffordable.
+
+One call here replaces that whole loop: poll until the condition holds, then
+return. Sixteen turns become one.
+"""
+
+import re
+import time
+
+from . import run_shell as _shell
+from .base import Tool
+from .registry import register
+
+# Long enough for the things people actually wait on — a machine booting, an
+# agent registering, a deploy going live, a long build. Bounded so a wrong
+# condition can't tie up a worker indefinitely.
+_DEFAULT_TIMEOUT = 600.0
+_MAX_TIMEOUT = 1800.0
+_DEFAULT_INTERVAL = 15.0
+_MIN_INTERVAL = 2.0
+# Each individual check gets its own, shorter cap: a check that hangs must not
+# eat the entire budget in one attempt.
+_CHECK_TIMEOUT = 60.0
+_MAX_OUTPUT = 2000
+
+
+def _matches(text: str, expect: str) -> bool:
+    """Substring first, then regex. Substring covers most real conditions and
+    never surprises anyone with metacharacters; regex is there when the
+    condition genuinely needs it."""
+    if expect in text:
+        return True
+    try:
+        return re.search(expect, text, re.I | re.S) is not None
+    except re.error:
+        return False  # not valid regex — plain substring was the intent
+
+
+def _wait_for(
+    check: str,
+    expect: str | None = None,
+    timeout_seconds: float = _DEFAULT_TIMEOUT,
+    interval_seconds: float = _DEFAULT_INTERVAL,
+    cwd: str | None = None,
+    cancel_event=None,
+) -> str:
+    workdir, err = _shell.prepare(check, cwd)
+    if err:
+        return err
+
+    try:
+        timeout = min(float(timeout_seconds or _DEFAULT_TIMEOUT), _MAX_TIMEOUT)
+        interval = max(float(interval_seconds or _DEFAULT_INTERVAL), _MIN_INTERVAL)
+    except (TypeError, ValueError):
+        return "error: timeout_seconds and interval_seconds must be numbers"
+    if timeout <= 0:
+        return "error: timeout_seconds must be positive"
+
+    command = check.strip()
+    started = time.monotonic()
+    attempts = 0
+    last = ""
+
+    while True:
+        attempts += 1
+        returncode, stdout, stderr, status = _shell.execute(
+            command, workdir, min(_CHECK_TIMEOUT, timeout), cancel_event
+        )
+        if status == "cancelled":
+            return "(cancelled)"
+        combined = (stdout or "") + (stderr or "")
+        last = combined.strip() or f"(no output, exit code {returncode})"
+
+        # With `expect`, the OUTPUT decides. Without it, the exit code does —
+        # which is what makes `wait_for(check="nc -z host 22")` read naturally.
+        satisfied = _matches(combined, expect) if expect else (returncode == 0 and status == "ok")
+        if satisfied:
+            waited = time.monotonic() - started
+            return (
+                f"condition met after {waited:.0f}s ({attempts} check"
+                f"{'s' if attempts != 1 else ''}):\n{last[:_MAX_OUTPUT]}"
+            )
+
+        elapsed = time.monotonic() - started
+        if elapsed + interval >= timeout:
+            return (
+                f"error: condition not met after {elapsed:.0f}s ({attempts} checks). "
+                f"Last output was:\n{last[:_MAX_OUTPUT]}\n"
+                "Decide whether to keep waiting, check something else, or report "
+                "this as blocked — do not simply retry the identical wait."
+            )
+
+        # Sleep in slices so cancellation lands promptly rather than at the end
+        # of the interval.
+        slept = 0.0
+        while slept < interval:
+            if cancel_event is not None and cancel_event.is_set():
+                return "(cancelled)"
+            time.sleep(min(1.0, interval - slept))
+            slept += 1.0
+
+
+register(
+    Tool(
+        name="wait_for",
+        description=(
+            "Wait until a condition becomes true, polling in a SINGLE tool call. "
+            "Use this instead of run_shell('sleep N') whenever you need to wait for "
+            "something — a server finishing boot, an agent registering, a deploy going "
+            "live, a long install completing, a file appearing. Sleeping in a loop wastes "
+            "a tool turn and two model calls per wait and will exhaust your turn budget "
+            "before the real work starts. "
+            "Give a `check` command and either an `expect` string to look for in its "
+            "output, or nothing — in which case it waits for the command to exit 0. "
+            "Returns as soon as the condition holds, or reports what the last check "
+            "showed if it times out."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "check": {
+                    "type": "string",
+                    "description": (
+                        "Shell command run repeatedly until the condition holds. Keep it "
+                        "quick and read-only, e.g. a status query or a connectivity probe."
+                    ),
+                },
+                "expect": {
+                    "type": "string",
+                    "description": (
+                        "Text to look for in the check's output (substring, or a regex if "
+                        "it isn't found literally). Omit to wait for exit code 0 instead."
+                    ),
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": (
+                        f"Give up after this long. Default {int(_DEFAULT_TIMEOUT)}, "
+                        f"maximum {int(_MAX_TIMEOUT)}."
+                    ),
+                },
+                "interval_seconds": {
+                    "type": "number",
+                    "description": (
+                        f"Seconds between checks. Default {int(_DEFAULT_INTERVAL)}, "
+                        f"minimum {int(_MIN_INTERVAL)}."
+                    ),
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Directory to run the check in. Defaults to the home directory.",
+                },
+            },
+            "required": ["check"],
+        },
+        handler=_wait_for,
+    )
+)
