@@ -2,7 +2,13 @@ from ..providers.base import Message
 from . import store
 
 _RECENT_LIMIT = 6
-_RECENT_WINDOW_MINUTES = 20
+# Widened 20 -> 180. A work session runs for hours, and 20 minutes meant a
+# thing worked on 45 minutes earlier had already vanished from context — which
+# is how "check the server" got resolved against a DIFFERENT server set up the
+# previous day, because nothing recent was left to anchor it. Still bounded by
+# _RECENT_LIMIT, so a longer window cannot flood the prompt; it only means the
+# last few turns survive a coffee break.
+_RECENT_WINDOW_MINUTES = 180
 _MAX_MESSAGE_CHARS = 2000  # defensive cap so one long past answer can't bloat every future call
 
 
@@ -46,3 +52,57 @@ def recent_turns() -> list[Message]:
             content += f"\n\n[Actions I took this turn: {_truncate(actions)}]"
         messages.append(Message(role="assistant", content=content))
     return messages
+
+
+_WORK_LOOKBACK_HOURS = 24
+_WORK_LIMIT = 5
+
+
+def _ago(delta) -> str:
+    # Clock skew, or a timestamp written slightly ahead, must not read as a
+    # negative age.
+    minutes = max(0, int(delta.total_seconds() // 60))
+    if minutes < 1:
+        return "just now"
+    if minutes < 60:
+        return f"{minutes} minute{'s' if minutes != 1 else ''} ago"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    days = hours // 24
+    return f"{days} day{'s' if days != 1 else ''} ago"
+
+
+def recent_work() -> str:
+    """A short list of what was worked on lately, newest first.
+
+    Exists to resolve bare references. A request like "check the server" names
+    no server, and memory alone answers it badly: whichever thing has
+    accumulated the most memories wins, regardless of what the user was
+    actually doing. That happened — a server worked on for an hour lost to one
+    set up the day before, simply because the older one had more memories
+    mentioning the word "server". Recency is the missing evidence.
+    """
+    import datetime
+
+    rows = store.recent_work(limit=_WORK_LIMIT, within_hours=_WORK_LOOKBACK_HOURS)
+    if not rows:
+        return ""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    lines = []
+    for row in rows:
+        stamp = row["created_at"]
+        if stamp.tzinfo is None:
+            # A naive timestamp is LOCAL time (what datetime.now() returns), so
+            # attach the local offset rather than treating it as UTC — that
+            # subtraction is off by the whole timezone and reads as "just now".
+            stamp = stamp.astimezone()
+        when = _ago(now - stamp)
+        source = row["source"]
+        if source.startswith(("task:", "schedule:")):
+            label = source.split(":", 2)[2] if source.count(":") >= 2 else source
+            kind = "scheduled job" if source.startswith("schedule:") else "background task"
+            lines.append(f"- {when}: {kind} \u2014 {label[:110]}")
+        else:
+            lines.append(f"- {when}: you asked \u2014 {(row['query'] or '')[:110]}")
+    return "\n".join(lines)

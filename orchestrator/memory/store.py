@@ -178,6 +178,40 @@ def _connect():
         return None
 
 
+
+def recent_work(limit: int = 6, within_hours: int = 24) -> list[dict]:
+    """The distinct things worked on lately, newest first.
+
+    Separate from recent_exchanges because it answers a different question.
+    Conversation replay is bounded to a short window so a follow-up has
+    something to attach to; this is for resolving WHICH thing a bare reference
+    means ("the server", "that instance") long after the conversation window
+    has closed.
+    """
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT ON (COALESCE(source, 'chat'))
+                       COALESCE(source, 'chat') AS src, query, created_at
+                FROM exchanges
+                WHERE created_at >= now() - (%s || ' hours')::interval
+                ORDER BY COALESCE(source, 'chat'), created_at DESC
+                """,
+                (within_hours,),
+            )
+            rows = cur.fetchall()
+        rows.sort(key=lambda r: r[2], reverse=True)
+        return [{"source": r[0], "query": r[1], "created_at": r[2]} for r in rows[:limit]]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
 def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
     """The most recent exchanges within the time window, oldest first (the
     order a conversation would actually read in)."""

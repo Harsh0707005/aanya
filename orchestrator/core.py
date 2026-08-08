@@ -341,11 +341,13 @@ def run(
         f_workflows = pool.submit(retrieval.learned_workflows)
         f_lessons = pool.submit(retrieval.tool_lessons, tool_names)
         f_projects = pool.submit(_projects.prompt_block)
+        f_work = pool.submit(history.recent_work)
         turns = f_turns.result()
         memory_context = f_memory.result()
         workflows = f_workflows.result()
         lessons = f_lessons.result()
         project_block = f_projects.result()
+        work_block = f_work.result()
 
     messages = turns + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice, manager=manager)
@@ -372,6 +374,16 @@ def run(
             "\n\nThings you learned the hard way about calling these tools — you "
             "already hit these errors before, so don't repeat them:\n"
             + lessons
+        )
+    if work_block:
+        system += (
+            "\n\nWhat you have been working on lately, newest first — use this to "
+            "resolve which thing a bare reference means. A request like \"check the "
+            "server\" or \"is it done\" almost always means the MOST RECENT one here, "
+            "not whichever thing you happen to remember most about. If two candidates "
+            "are genuinely plausible, say which one you picked in your reply so it can "
+            "be corrected:\n"
+            + work_block
         )
     if project_block:
         system += (
