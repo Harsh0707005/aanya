@@ -144,9 +144,11 @@ class AanyaTUI(App):
         height: 1fr;
         padding: 0 1;
     }
-    /* User messages: subtle gray block, no role label. */
+    /* User messages: muted gray block, clearly visible on pure black.
+       xterm-238–241 range (#444–#626) — not $boost, which reads as nearly
+       black on a dark terminal and makes user turns hard to spot. */
     .turn-you {
-        background: $boost;
+        background: #4e4e4e;
         color: $text;
         padding: 0 1;
         margin: 1 0;
@@ -162,13 +164,18 @@ class AanyaTUI(App):
         padding: 0 1;
         color: $text-muted;
     }
+    /* Sit in normal vertical flow ABOVE the Footer (which docks itself).
+       Do NOT dock:bottom here — that stacks on the same edge as Footer and
+       covers the typing line so keyed text is invisible. */
     #input-row {
         height: 3;
-        dock: bottom;
+        min-height: 3;
         border-top: solid $foreground 15%;
+        background: $background;
     }
     #prompt {
         width: 100%;
+        height: 1fr;
         border: tall $foreground 30%;
         background: $background;
     }
