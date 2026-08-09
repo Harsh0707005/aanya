@@ -86,6 +86,19 @@ def _truncate_title(title: str, max_len: int = _SIDEBAR_TITLE_MAX) -> str:
     return text[: max_len - 1] + "…"
 
 
+def _is_task_source(source: str | None) -> bool:
+    """True for background-worker exchanges (`task:<id>:<title>`)."""
+    return bool(source) and str(source).startswith("task:")
+
+
+def _task_title_from_source(source: str) -> str:
+    """Title after `task:<id>:` — same split as ui/history (keeps colons in titles)."""
+    parts = str(source).split(":", 2)
+    if len(parts) >= 3 and parts[2].strip():
+        return parts[2].strip()
+    return "background task"
+
+
 class ConversationItem(ListItem):
     """One sidebar row — either a real conversation or a Voice · day group."""
 
@@ -158,6 +171,26 @@ class AanyaTUI(App):
         color: $text;
         padding: 0 1;
         margin: 1 0;
+    }
+    /* Background-task worker exchanges: NOT a user bubble, NOT a plain reply.
+       Indented + thin left accent so task dispatch/result never looks like
+       something the user said (or a normal aanya turn). */
+    .turn-task {
+        margin: 1 0 1 3;
+        padding: 0 1 0 1;
+        border-left: tall $foreground 40%;
+        background: transparent;
+        color: $text-muted;
+    }
+    .turn-task-header {
+        color: $text-muted;
+        padding: 0;
+        margin: 0;
+    }
+    .turn-task-detail {
+        color: $text-muted;
+        padding: 0 0 0 1;
+        margin: 0;
     }
     #status {
         height: 1;
@@ -264,10 +297,27 @@ class AanyaTUI(App):
         thread = self.query_one("#thread", VerticalScroll)
         thread.remove_children()
 
-    def _append_exchange(self, query: str, response: str) -> None:
+    def _append_exchange(
+        self, query: str, response: str, source: str | None = None
+    ) -> None:
         thread = self.query_one("#thread", VerticalScroll)
-        thread.mount(Static(_escape_markup(query), classes="turn-you"))
-        thread.mount(Static(_render_assistant(response), classes="turn-aanya"))
+        if _is_task_source(source):
+            title = _task_title_from_source(source or "")
+            header = f"[dim]⚙ background task — {_escape_markup(title)}[/dim]"
+            instruction = f"[dim]{_escape_markup(query)}[/dim]"
+            # Keep result selectable/readable but muted — not turn-you / turn-aanya.
+            result = f"[dim]{_escape_markup(response)}[/dim]"
+            thread.mount(
+                Vertical(
+                    Static(header, classes="turn-task-header"),
+                    Static(instruction, classes="turn-task-detail"),
+                    Static(result, classes="turn-task-detail"),
+                    classes="turn-task",
+                )
+            )
+        else:
+            thread.mount(Static(_escape_markup(query), classes="turn-you"))
+            thread.mount(Static(_render_assistant(response), classes="turn-aanya"))
         thread.scroll_end(animate=False)
 
     def _load_exchanges(self, exchanges: list[dict]) -> None:
@@ -277,7 +327,11 @@ class AanyaTUI(App):
             thread.mount(Static("[dim](empty — say something)[/dim]", id="empty-hint"))
             return
         for ex in exchanges:
-            self._append_exchange(ex.get("query") or "", ex.get("response") or "")
+            self._append_exchange(
+                ex.get("query") or "",
+                ex.get("response") or "",
+                ex.get("source"),
+            )
 
     def open_row(self, row: dict) -> None:
         self._current = row
