@@ -164,18 +164,23 @@ class AanyaTUI(App):
         padding: 0 1;
         color: $text-muted;
     }
-    /* Sit in normal vertical flow ABOVE the Footer (which docks itself).
-       Do NOT dock:bottom here — that stacks on the same edge as Footer and
-       covers the typing line so keyed text is invisible. */
+    /* Lives inside #main (same column as the message pane), in normal
+       vertical flow ABOVE the docked Footer. Do NOT dock:bottom — that
+       stacks on Footer's edge and covers the typing line.
+       Height must leave room for Input's default tall border (3 rows):
+       1 for our border-top + 3 for the Input = 4. A shorter row crushes
+       the Input's content_region to height 0 so typed text is invisible. */
     #input-row {
-        height: 3;
-        min-height: 3;
+        height: 4;
+        min-height: 4;
         border-top: solid $foreground 15%;
         background: $background;
+        /* Match #thread's horizontal padding so the box lines up with messages. */
+        padding: 0 1;
     }
     #prompt {
         width: 100%;
-        height: 1fr;
+        height: 3;
         border: tall $foreground 30%;
         background: $background;
     }
@@ -222,11 +227,13 @@ class AanyaTUI(App):
                 yield Label("no conversation open — press n or open one", id="thread-title")
                 yield VerticalScroll(id="thread")
                 yield Label("", id="status")
-        with Horizontal(id="input-row"):
-            yield Input(
-                placeholder="type a message…  (Enter to send)",
-                id="prompt",
-            )
+                # Input sits in the chat column (not full terminal width) and
+                # stays above the docked Footer so typed characters stay visible.
+                with Horizontal(id="input-row"):
+                    yield Input(
+                        placeholder="type a message…  (Enter to send)",
+                        id="prompt",
+                    )
         yield Footer()
 
     def on_mount(self) -> None:
