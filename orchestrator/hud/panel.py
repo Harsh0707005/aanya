@@ -14,13 +14,18 @@ Everything here is a RENDERER. It subscribes to voice.events and owns no state
 the voice loop needs — pull the HUD out and the terminal experience is
 untouched.
 
-Three behaviours worth knowing:
+Behaviours worth knowing:
   * **Top-anchored growth.** The window's TOP edge is fixed and its height
     grows downward as turns accumulate (capped, then it scrolls). macOS
     origins are bottom-left, so holding the top still means lowering
     origin.y by exactly the height gained.
   * **Three opacity states.** Active while something is happening, a faint
     ghost once idle so you can still glance back at what was said, then gone.
+  * **Mute / mini pill.** A HUD mute button flips the shared `audio.muted`
+    flag (same Event pattern as `speaking`). While muted the panel never
+    fully hides — it settles on a tiny always-on-top pill; a chevron
+    expands/collapses the full HUD even while muted. Unmuted idle still
+    hides completely, as before.
   * **Main-thread discipline.** Events arrive on the mic, announcer and worker
     threads; every UI touch is marshalled via AppHelper.callAfter, because
     AppKit is not thread-safe.
@@ -87,9 +92,17 @@ _TOP_MARGIN = 16.0
 _PAD = 18.0
 _CORNER = 16.0
 
+_HEADER_H = 28.0               # mute + chevron controls along the top
 _FOOTER_H = 70.0               # waveform + status strip, fixed at the bottom
 _MIN_LOG_H = 26.0
 _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
+
+# Mini pill shown while muted (never fully hides) or when the user collapses
+# the full HUD via the chevron. Always-on-top; click unmutes / expands.
+_PILL_W = 56.0
+_PILL_H = 30.0
+_PILL_ALPHA = 0.88
+_CTRL_SIZE = 22.0
 
 # --- opacity states ---
 # Deliberately never fully opaque: this sits on top of whatever you're actually
@@ -249,6 +262,56 @@ class PanelView(NSVisualEffectView):
             self._owner.click()
 
 
+class ControlButton(NSView):
+    """Tiny hit-target drawn with a callback — mute / chevron / pill icon.
+
+    Plain NSView rather than NSButton so we stay consistent with the rest of
+    this file (no NSObject target/action ceremony) and can draw the icons
+    ourselves without bundling image assets.
+    """
+
+    def initWithFrame_kind_owner_(self, frame, kind, owner):
+        self = objc.super(ControlButton, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self._kind = kind
+        self._owner = owner
+        self.setWantsLayer_(True)
+        return self
+
+    def mouseDown_(self, event):
+        # Stop the click bubbling into PanelView (which means "I'm done talking"
+        # while capturing) — control clicks are their own actions.
+        if self._owner is None:
+            return
+        try:
+            if self._kind == "mute":
+                self._owner.toggle_muted()
+            elif self._kind == "chevron":
+                self._owner.toggle_compact()
+            elif self._kind == "pill":
+                self._owner.pill_clicked()
+        except Exception as exc:  # noqa: BLE001 — HUD must never break voice
+            print(f"[hud] control '{self._kind}' failed: {exc}", file=sys.stderr, flush=True)
+
+    def drawRect_(self, rect):
+        bounds = self.bounds()
+        accent = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 0.95)
+        muted_on = False
+        try:
+            muted_on = audio.muted.is_set()
+        except Exception:
+            muted_on = False
+        if self._kind == "mute":
+            _draw_mic_icon(bounds, accent, slashed=muted_on)
+        elif self._kind == "chevron":
+            # Compact → point up (expand); full → point down (collapse).
+            expand = bool(getattr(self._owner, "_compact", False)) if self._owner else False
+            _draw_chevron(bounds, accent, point_up=expand)
+        elif self._kind == "pill":
+            _draw_mic_icon(bounds, accent, slashed=True)
+
+
 class HudPanel:
     """Owns the window and its subviews. All methods assume the main thread.
 
@@ -269,6 +332,9 @@ class HudPanel:
         # True between 'processing' and the answer — the foreground turn is
         # mid-flight even if no background task is registered yet.
         self._thinking = False
+        # Compact (mini pill) vs full HUD. Mute forces the pill when idle so
+        # the panel never fully hides; the chevron toggles this manually too.
+        self._compact = False
         self._build()
 
     # ---------- construction ----------
@@ -281,7 +347,7 @@ class HudPanel:
         self._x = vf.origin.x + vf.size.width - _PANEL_W - _RIGHT_MARGIN
         self._top = vf.origin.y + vf.size.height - _TOP_MARGIN
 
-        height = _PAD + _MIN_LOG_H + _FOOTER_H
+        height = _PAD + _HEADER_H + _MIN_LOG_H + _FOOTER_H
         panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(self._x, self._top - height, _PANEL_W, height),
             _STYLE_BORDERLESS | _STYLE_NONACTIVATING_PANEL, 2, False,
@@ -351,6 +417,36 @@ class HudPanel:
         )
         self._scroll.setDocumentView_(self._log)
         blur.addSubview_(self._scroll)
+
+        # --- header controls (mute + chevron), pinned to the top ---
+        # y is set in _place_controls after we know the current height.
+        self._mute_btn = ControlButton.alloc().initWithFrame_kind_owner_(
+            NSMakeRect(_PAD, height - _PAD - _CTRL_SIZE, _CTRL_SIZE, _CTRL_SIZE),
+            "mute",
+            self,
+        )
+        blur.addSubview_(self._mute_btn)
+
+        self._chevron_btn = ControlButton.alloc().initWithFrame_kind_owner_(
+            NSMakeRect(
+                _PANEL_W - _PAD - _CTRL_SIZE,
+                height - _PAD - _CTRL_SIZE,
+                _CTRL_SIZE,
+                _CTRL_SIZE,
+            ),
+            "chevron",
+            self,
+        )
+        blur.addSubview_(self._chevron_btn)
+
+        # Pill-body hit target (muted-mic icon). Hidden until compact mode.
+        self._pill_btn = ControlButton.alloc().initWithFrame_kind_owner_(
+            NSMakeRect(6, 4, 22, 22),
+            "pill",
+            self,
+        )
+        self._pill_btn.setHidden_(True)
+        blur.addSubview_(self._pill_btn)
 
         self._panel = panel
         self._blur = blur
@@ -445,12 +541,15 @@ class HudPanel:
                 body.appendAttributedString_(_attr(run.text, font, color, para))
 
     def _resize_to_fit(self):
+        if self._compact:
+            self._apply_compact_frame()
+            return
         lm = self._log.layoutManager()
         lm.ensureLayoutForTextContainer_(self._log.textContainer())
         used = lm.usedRectForTextContainer_(self._log.textContainer())
         log_h = max(_MIN_LOG_H, min(_MAX_LOG_H, used.size.height + 6))
 
-        height = _PAD + log_h + _FOOTER_H
+        height = _PAD + _HEADER_H + log_h + _FOOTER_H
         # Top edge stays put; the window grows DOWNWARD. Since macOS frames
         # are measured from the bottom-left, origin.y drops as height grows.
         self._panel.setFrame_display_animate_(
@@ -458,6 +557,30 @@ class HudPanel:
         )
         self._scroll.setFrame_(
             NSMakeRect(_PAD - 4, _FOOTER_H, _PANEL_W - 2 * _PAD + 8, log_h)
+        )
+        self._place_controls(height)
+
+    def _place_controls(self, height: float):
+        """Pin mute/chevron to the top edge of the current full-HUD frame."""
+        y = height - _PAD - _CTRL_SIZE
+        self._mute_btn.setFrame_(NSMakeRect(_PAD, y, _CTRL_SIZE, _CTRL_SIZE))
+        self._chevron_btn.setFrame_(
+            NSMakeRect(_PANEL_W - _PAD - _CTRL_SIZE, y, _CTRL_SIZE, _CTRL_SIZE)
+        )
+
+    def _apply_compact_frame(self):
+        """Shrink to the always-visible mini pill at the same top-right anchor."""
+        vf = NSScreen.mainScreen().visibleFrame()
+        x = vf.origin.x + vf.size.width - _PILL_W - _RIGHT_MARGIN
+        self._panel.setFrame_display_animate_(
+            NSMakeRect(x, self._top - _PILL_H, _PILL_W, _PILL_H), True, False
+        )
+        self._blur.layer().setCornerRadius_(_PILL_H / 2.0)
+        # Icon on the left, chevron on the right — both usable while muted.
+        self._pill_btn.setFrame_(NSMakeRect(6, (_PILL_H - 22) / 2.0, 22, 22))
+        self._chevron_btn.setFrame_(
+            NSMakeRect(_PILL_W - 6 - _CTRL_SIZE, (_PILL_H - _CTRL_SIZE) / 2.0,
+                       _CTRL_SIZE, _CTRL_SIZE)
         )
 
     def set_status(self, text: str):
@@ -473,10 +596,26 @@ class HudPanel:
 
     # ---------- visibility ----------
 
+    def _muted(self) -> bool:
+        """Read the shared flag; never raise into AppKit callbacks."""
+        try:
+            return audio.muted.is_set()
+        except Exception:
+            return False
+
     def _apply_alpha(self, alpha):
         """Set opacity, honouring hover. Hovering always wins — a panel that
         dims or vanishes under the cursor while you're reading it is the single
-        most annoying thing an overlay can do."""
+        most annoying thing an overlay can do.
+
+        While muted, alpha 0 is redirected to the mini pill — the idle-hide
+        rule is overridden so the mute affordance never disappears.
+        """
+        if alpha <= 0 and (self._muted() or self._compact):
+            # Stay visible as the pill rather than orderOut.
+            if not self._compact:
+                self.set_compact(True)
+            alpha = _PILL_ALPHA
         self._baseline = alpha
         target = _ALPHA_HOVER if self._hovering else alpha
         self._panel.animator().setAlphaValue_(target)
@@ -496,6 +635,11 @@ class HudPanel:
         """Bring the panel to working opacity and cancel any pending fade."""
         self._fade_token += 1
         self._pending_kind = None
+        # Fresh activity while unmuted restores the full HUD (compact was only
+        # an idle/manual collapse). While muted, honour the user's expand/
+        # collapse choice so they can keep the pill or the full panel.
+        if not self._muted() and self._compact:
+            self.set_compact(False)
         self._panel.orderFrontRegardless()
         self._apply_alpha(_ALPHA_ACTIVE)
 
@@ -515,7 +659,7 @@ class HudPanel:
 
         Token-guarded so a newer interaction cancels an older pending fade;
         without it a fast follow-up gets wiped out mid-sentence by the previous
-        answer's timer.
+        answer's timer. While muted, "gone" becomes the mini pill instead.
         """
         self._fade_token += 1
         token = self._fade_token
@@ -544,9 +688,20 @@ class HudPanel:
                 time.sleep(0.4)
                 if token != self._fade_token:
                     return
-            AppHelper.callAfter(self._apply_alpha, 0.0)
+            AppHelper.callAfter(self._finish_idle_fade)
 
         threading.Thread(target=_seq, daemon=True).start()
+
+    def _finish_idle_fade(self):
+        """Last step of an idle fade: hide, or settle on the muted mini pill."""
+        if self._muted():
+            self.set_compact(True)
+            self._apply_alpha(_PILL_ALPHA)
+            return
+        if self._compact:
+            # Manually minimized while unmuted — still honour hide-when-idle.
+            self.set_compact(False)
+        self._apply_alpha(0.0)
 
     def _work_in_progress(self) -> bool:
         """Whether aanya still has something on. Asked of the task registry
@@ -607,9 +762,22 @@ class HudPanel:
             # aanya is mid-sentence.
             self.wake()
             self.set_status("speaking")
+        elif phase == "muted":
+            # Loop is in warm standby — keep a visible mute affordance.
+            self._fade_token += 1
+            self._pending_kind = None
+            self._thinking = False
+            self.set_compact(True)
+            self.set_status("muted")
+            self._wave.setActive_(False)
+            self._panel.orderFrontRegardless()
+            self._apply_alpha(_PILL_ALPHA)
+            self._mute_btn.setNeedsDisplay_(True)
+            self._pill_btn.setNeedsDisplay_(True)
         elif phase in ("idle", "listening"):
             # Waiting for the wake word. Dim quickly to a ghost so the last
-            # exchange is still glanceable, then disappear entirely. An answer
+            # exchange is still glanceable, then disappear entirely — unless
+            # muted, in which case idle settles on the mini pill. An answer
             # currently dwelling keeps its own longer schedule — this event
             # fires immediately after speaking and would otherwise cut it short.
             if self._pending_kind == "answer":
@@ -618,16 +786,112 @@ class HudPanel:
             # Clear the label, or it keeps reading "speaking"/"thinking…"
             # long after that stopped being true. The conversation itself
             # is self-explanatory once nothing is happening.
-            self.set_status("")
+            self.set_status("muted" if self._muted() else "")
             self._wave.setActive_(False)
-            self._schedule_fade("idle", _IDLE_GHOST_AFTER_S, _GHOST_HOLD_S)
+            if self._muted():
+                self.set_compact(True)
+                self._panel.orderFrontRegardless()
+                self._apply_alpha(_PILL_ALPHA)
+            else:
+                self._schedule_fade("idle", _IDLE_GHOST_AFTER_S, _GHOST_HOLD_S)
 
     # ---------- interaction ----------
+
+    def set_compact(self, compact: bool):
+        """Switch between the full conversation HUD and the mini pill."""
+        compact = bool(compact)
+        if compact == self._compact:
+            if compact:
+                self._apply_compact_frame()
+            return
+        self._compact = compact
+        self._scroll.setHidden_(compact)
+        self._wave.setHidden_(compact)
+        self._status.setHidden_(compact)
+        self._mute_btn.setHidden_(compact)
+        self._pill_btn.setHidden_(not compact)
+        if compact:
+            self._apply_compact_frame()
+        else:
+            self._blur.layer().setCornerRadius_(_CORNER)
+            # Recenter on the full-panel x (pill uses a different width).
+            self._x = (
+                NSScreen.mainScreen().visibleFrame().origin.x
+                + NSScreen.mainScreen().visibleFrame().size.width
+                - _PANEL_W
+                - _RIGHT_MARGIN
+            )
+            self._resize_to_fit()
+        self._chevron_btn.setNeedsDisplay_(True)
+        self._mute_btn.setNeedsDisplay_(True)
+        self._pill_btn.setNeedsDisplay_(True)
+
+    def toggle_compact(self):
+        """Chevron: minimize full HUD ↔ expand pill. Works while muted too."""
+        self._fade_token += 1
+        self._pending_kind = None
+        self.set_compact(not self._compact)
+        self._panel.orderFrontRegardless()
+        if self._compact:
+            self._apply_alpha(_PILL_ALPHA if self._muted() else _ALPHA_ACTIVE)
+        else:
+            self._apply_alpha(_ALPHA_ACTIVE)
+            if self._muted():
+                self.set_status("muted")
+
+    def toggle_muted(self):
+        """Mute button on the full HUD — flips the shared audio.muted flag."""
+        try:
+            if audio.muted.is_set():
+                audio.muted.clear()
+            else:
+                audio.muted.set()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] mute toggle failed: {exc}", file=sys.stderr, flush=True)
+            return
+        self._on_mute_changed()
+
+    def pill_clicked(self):
+        """Clicking the pill body unmutes (or expands if only minimized)."""
+        try:
+            if audio.muted.is_set():
+                audio.muted.clear()
+                self._on_mute_changed()
+                return
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] pill unmute failed: {exc}", file=sys.stderr, flush=True)
+            return
+        # Unmuted but compact (manual minimize) — expand back.
+        self.toggle_compact()
+
+    def _on_mute_changed(self):
+        """Apply HUD layout/visibility after the shared muted flag flips."""
+        self._fade_token += 1
+        self._pending_kind = None
+        self._mute_btn.setNeedsDisplay_(True)
+        self._pill_btn.setNeedsDisplay_(True)
+        if self._muted():
+            self.set_compact(True)
+            self.set_status("muted")
+            self._wave.setActive_(False)
+            self._panel.orderFrontRegardless()
+            self._apply_alpha(_PILL_ALPHA)
+        else:
+            # Restores normal idle-hide: expand, then fade away like today.
+            self.set_compact(False)
+            self.set_status("")
+            self._panel.orderFrontRegardless()
+            self._apply_alpha(_ALPHA_ACTIVE)
+            self._schedule_fade("idle", _IDLE_GHOST_AFTER_S, _GHOST_HOLD_S)
 
     def click(self):
         """Clicking while capturing means 'I'm done talking' — the on-screen
         equivalent of pressing Enter, needed because with a HUD on screen the
-        terminal usually isn't focused."""
+        terminal usually isn't focused. In compact (pill) mode the body click
+        is handled by the pill control; this is a fallback for empty chrome."""
+        if self._compact:
+            self.pill_clicked()
+            return
         if audio.capture_active.is_set():
             audio.stop_requested.set()
 
@@ -648,6 +912,61 @@ def _attr(text, font, color, para):
             NSParagraphStyleAttributeName: para,
         },
     )
+
+
+def _draw_mic_icon(bounds, color, slashed: bool = False):
+    """Simple mic glyph (capsule + stand). Slash when muted."""
+    color.set()
+    w, h = bounds.size.width, bounds.size.height
+    cx, cy = w / 2.0, h / 2.0 + 1.0
+    # Capsule body
+    body = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        NSMakeRect(cx - 3.5, cy - 5.5, 7.0, 11.0), 3.5, 3.5
+    )
+    body.setLineWidth_(1.6)
+    body.stroke()
+    # U-shaped yoke
+    yoke = NSBezierPath.bezierPath()
+    yoke.moveToPoint_((cx - 6.0, cy - 1.0))
+    yoke.curveToPoint_controlPoint1_controlPoint2_(
+        (cx + 6.0, cy - 1.0), (cx - 6.0, cy - 8.5), (cx + 6.0, cy - 8.5)
+    )
+    yoke.setLineWidth_(1.5)
+    yoke.stroke()
+    # Stand + base
+    stem = NSBezierPath.bezierPath()
+    stem.moveToPoint_((cx, cy - 8.0))
+    stem.lineToPoint_((cx, cy - 11.0))
+    stem.moveToPoint_((cx - 4.0, cy - 11.0))
+    stem.lineToPoint_((cx + 4.0, cy - 11.0))
+    stem.setLineWidth_(1.5)
+    stem.stroke()
+    if slashed:
+        slash = NSBezierPath.bezierPath()
+        slash.moveToPoint_((cx - 7.0, cy - 10.0))
+        slash.lineToPoint_((cx + 7.0, cy + 8.0))
+        slash.setLineWidth_(2.0)
+        slash.stroke()
+
+
+def _draw_chevron(bounds, color, point_up: bool):
+    """Small V chevron; point_up means 'expand', otherwise 'collapse'."""
+    color.set()
+    w, h = bounds.size.width, bounds.size.height
+    cx, cy = w / 2.0, h / 2.0
+    path = NSBezierPath.bezierPath()
+    if point_up:
+        path.moveToPoint_((cx - 5.0, cy + 2.0))
+        path.lineToPoint_((cx, cy - 3.0))
+        path.lineToPoint_((cx + 5.0, cy + 2.0))
+    else:
+        path.moveToPoint_((cx - 5.0, cy - 2.0))
+        path.lineToPoint_((cx, cy + 3.0))
+        path.lineToPoint_((cx + 5.0, cy - 2.0))
+    path.setLineWidth_(1.8)
+    path.setLineCapStyle_(1)  # round
+    path.setLineJoinStyle_(1)
+    path.stroke()
 
 
 def create_panel():

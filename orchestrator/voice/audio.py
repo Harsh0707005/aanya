@@ -27,6 +27,13 @@ capture_active = threading.Event()
 # own voice and mis-captures it as a command (self-capture / echo).
 speaking = threading.Event()
 
+# Set while the user has muted aanya from the HUD. Default clear (unmuted).
+# Shared the same way as `speaking`: the HUD toggles it; the voice loop reads
+# it at the listen choke point and skips wake-word detection until cleared.
+# Fail-safe: if the HUD never loads or errors, this stays clear and listening
+# continues normally. Does NOT tear down the mic/audio pipeline — warm standby.
+muted = threading.Event()
+
 # Set to end the current capture immediately — the "I'm done talking" signal
 # (Enter, in voice mode). Endpointing alone can only guess when someone has
 # finished, so it waits out _SILENCE_DURATION_S on every command and will keep

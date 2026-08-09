@@ -202,3 +202,76 @@ def test_level_events_carry_amplitude_not_spectrum():
     assert 'events.publish("level", rms=energy)' in src
     assert "has_subscribers()" in src, "CLI path must not pay for the visualiser"
     assert not hasattr(audio, "_spectrum"), "spectrum machinery should be gone"
+
+
+# ---------------- HUD mute (shared flag + loop choke point) ----------------
+
+def test_muted_flag_defaults_clear_like_speaking():
+    """Fail-safe: default unmuted, same threading.Event shape as speaking."""
+    import threading
+
+    from orchestrator.voice import audio
+
+    assert isinstance(audio.muted, threading.Event)
+    assert not audio.muted.is_set(), "default must be unmuted so a missing HUD is safe"
+    assert isinstance(audio.speaking, type(audio.muted))
+
+
+def test_wait_while_muted_is_noop_when_unmuted():
+    from orchestrator.voice.loop import _wait_while_muted
+    from orchestrator.voice import audio
+
+    audio.muted.clear()
+    _wait_while_muted()  # must return immediately, not block
+
+
+def test_wait_while_muted_blocks_until_flag_clears():
+    """The listen choke point must not call listen_for_command while muted."""
+    import threading
+    import time
+
+    from orchestrator.voice import audio, events
+    from orchestrator.voice.loop import _wait_while_muted
+
+    seen = []
+    events.subscribe(lambda k, d: seen.append((k, d.get("phase"))))
+    audio.muted.set()
+    done = threading.Event()
+
+    def _wait():
+        try:
+            _wait_while_muted()
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_wait, daemon=True)
+    t.start()
+    time.sleep(0.25)
+    assert not done.is_set(), "must stay in warm standby while muted"
+    assert ("state", "muted") in seen
+    audio.muted.clear()
+    assert done.wait(timeout=2.0), "unmute must release the choke point promptly"
+    t.join(timeout=1.0)
+
+
+def test_loop_checks_mute_before_listen_for_command():
+    """Structural: the single choke point sits ahead of listen_for_command."""
+    import inspect
+
+    from orchestrator.voice import loop
+
+    src = inspect.getsource(loop.run_forever)
+    listen_at = src.index("detector.listen_for_command()")
+    wait_at = src.index("_wait_while_muted()")
+    assert wait_at < listen_at
+
+
+def test_hud_idle_fade_respects_muted_pill():
+    """While muted, finishing an idle fade must not order the panel out."""
+    import inspect
+
+    from orchestrator.hud import panel
+
+    src = inspect.getsource(panel.HudPanel._finish_idle_fade)
+    assert "_muted()" in src and "set_compact(True)" in src
+    assert "_apply_alpha(0.0)" in src  # unmuted path still hides

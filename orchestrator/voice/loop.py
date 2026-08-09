@@ -9,7 +9,14 @@ from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
 from . import bargein, events
-from .audio import capture_active, play_wake_chime, record_utterance, speaking, stop_requested
+from .audio import (
+    capture_active,
+    muted,
+    play_wake_chime,
+    record_utterance,
+    speaking,
+    stop_requested,
+)
 from .keys import EscListener, is_enter
 from .stt import transcribe_pcm16
 from .tts import speak
@@ -23,6 +30,26 @@ _CANCEL_JOIN_TIMEOUT_SECONDS = 8
 
 def _status(msg: str) -> None:
     print(f"[voice] {msg}", file=sys.stderr, flush=True)
+
+
+def _wait_while_muted() -> None:
+    """Warm standby at the single listen choke point.
+
+    While muted, do not call listen_for_command() — no wake-word detection and
+    no command capture. The voice loop, detector, and audio stack stay up so
+    unmute is just clearing the flag and falling through to listen again.
+    Default is unmuted; a missing/broken HUD never sets the flag, so this is
+    a no-op and listening continues.
+    """
+    if not muted.is_set():
+        return
+    _status("muted — wake word ignored until unmuted")
+    try:
+        events.publish("state", phase="muted")
+    except Exception:  # noqa: BLE001 — HUD/bus faults must never stop the loop
+        pass
+    while muted.is_set():
+        time.sleep(0.15)
 
 
 _MODE_NAMES = {
@@ -347,7 +374,10 @@ def run_forever() -> None:
                     except queue.Empty:
                         # Distinct highlighted banner so you can tell at a glance
                         # that aanya is idle and ready for the wake word (vs.
-                        # busy working).
+                        # busy working). Mute is checked HERE — the single
+                        # choke point before listen_for_command — so a muted
+                        # HUD never reaches wake detection.
+                        _wait_while_muted()
                         print(ui.listening_indicator(), file=sys.stderr, flush=True)
                         events.publish("state", phase="listening")
                         command = detector.listen_for_command()
