@@ -309,3 +309,101 @@ def test_hud_pill_click_waits_for_mouse_up_not_mouse_down():
     # must route through the gesture, not call pill_clicked inline.
     pill_down = src.split("class ControlButton")[1].split("def drawRect_")[0]
     assert "pill_clicked" not in pill_down
+
+
+# ---------------- barge-in master toggle (default OFF) ----------------
+
+def test_barge_in_disabled_by_default():
+    """Fail-safe default: cleared Event = interruption off out of the box."""
+    import threading
+
+    from orchestrator.voice import audio
+
+    assert isinstance(audio.barge_in_enabled, threading.Event)
+    assert not audio.barge_in_enabled.is_set(), "default must be OFF so TTS is uninterruptible"
+    assert audio.is_barge_in_enabled() is False
+    assert isinstance(audio.speaking, type(audio.barge_in_enabled))
+    assert isinstance(audio.muted, type(audio.barge_in_enabled))
+
+
+def test_set_barge_in_enabled_toggles_the_flag():
+    from orchestrator.voice import audio
+
+    try:
+        audio.set_barge_in_enabled(True)
+        assert audio.barge_in_enabled.is_set()
+        assert audio.is_barge_in_enabled() is True
+        audio.set_barge_in_enabled(False)
+        assert not audio.barge_in_enabled.is_set()
+        assert audio.is_barge_in_enabled() is False
+    finally:
+        audio.set_barge_in_enabled(False)
+
+
+def test_is_barge_in_enabled_fails_safe_on_read_error(monkeypatch):
+    """If anything goes wrong reading the flag, treat barge-in as disabled."""
+    from orchestrator.voice import audio
+
+    def boom():
+        raise RuntimeError("flag unreadable")
+
+    monkeypatch.setattr(audio.barge_in_enabled, "is_set", boom)
+    assert audio.is_barge_in_enabled() is False
+
+
+def test_barge_in_monitor_is_noop_when_disabled():
+    """With the toggle off, barge-in never interrupts — even if a wake word
+    would otherwise fire during TTS."""
+    from orchestrator.voice import audio, bargein
+
+    class WouldFire:
+        def scorer(self, min_peak=None):
+            raise AssertionError("must not open the mic while barge-in is off")
+
+    audio.set_barge_in_enabled(False)
+    try:
+        m = bargein.BargeInMonitor("hello there, how are you?", detector=WouldFire())
+        m.start()
+        m.stop()
+        assert not m.triggered.is_set()
+    finally:
+        audio.set_barge_in_enabled(False)
+
+
+def test_barge_in_monitor_reaches_detector_when_enabled():
+    """With the toggle on, normal barge-in behaviour returns — the monitor
+    proceeds past the master gate into the existing detector logic."""
+    import threading
+
+    from orchestrator.voice import audio, bargein
+
+    saw = threading.Event()
+
+    class Spy:
+        def scorer(self, min_peak=None):
+            saw.set()
+            raise RuntimeError("stop after proving we passed the toggle gate")
+
+    audio.set_barge_in_enabled(True)
+    try:
+        m = bargein.BargeInMonitor("hello there, how are you?", detector=Spy())
+        # Call _watch synchronously so the spy exception stays in this thread
+        # (proves we passed the toggle without opening a real mic stream).
+        try:
+            m._watch()
+        except RuntimeError as exc:
+            assert "passed the toggle gate" in str(exc)
+        assert saw.is_set(), "enabled barge-in must reach the detector"
+        assert not m.triggered.is_set()
+    finally:
+        audio.set_barge_in_enabled(False)
+
+
+def test_speak_locked_skips_monitor_when_barge_in_disabled():
+    """Structural: _speak_locked must not create a monitor while the toggle is off."""
+    import inspect
+
+    from orchestrator.voice import loop
+
+    src = inspect.getsource(loop._speak_locked)
+    assert "is_barge_in_enabled()" in src

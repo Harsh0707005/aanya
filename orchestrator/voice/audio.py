@@ -34,6 +34,30 @@ speaking = threading.Event()
 # continues normally. Does NOT tear down the mic/audio pipeline — warm standby.
 muted = threading.Event()
 
+# Set while barge-in (talk-over interruption during TTS) is enabled.
+# Default CLEAR = DISABLED: she keeps speaking if the user talks over her.
+# Same Event pattern as `speaking` / `muted`. Flip on later via
+# `set_barge_in_enabled(True)` when interruption should be live again.
+# Fail-safe: if reading the flag errors, treat as disabled (never interrupt).
+barge_in_enabled = threading.Event()
+
+
+def set_barge_in_enabled(enabled: bool) -> None:
+    """Turn talk-over interruption on (`True`) or off (`False`). Default is off."""
+    if enabled:
+        barge_in_enabled.set()
+    else:
+        barge_in_enabled.clear()
+
+
+def is_barge_in_enabled() -> bool:
+    """Whether barge-in is currently on. Any error -> False (do not interrupt)."""
+    try:
+        return barge_in_enabled.is_set()
+    except Exception:
+        return False
+
+
 # Set to end the current capture immediately — the "I'm done talking" signal
 # (Enter, in voice mode). Endpointing alone can only guess when someone has
 # finished, so it waits out _SILENCE_DURATION_S on every command and will keep

@@ -11,6 +11,7 @@ from ..tasks import runner
 from . import bargein, events
 from .audio import (
     capture_active,
+    is_barge_in_enabled,
     muted,
     play_wake_chime,
     record_utterance,
@@ -88,8 +89,11 @@ def _speak_locked(text: str, interruptible: bool = True) -> str | None:
     with _speaker_lock:
         events.publish("state", phase="speaking")
         speaking.set()  # wake detector ignores the mic while we talk
+        # BargeInMonitor._watch also checks the flag (fail-safe choke); gating
+        # here just avoids spinning a monitor thread when interruption is off.
         monitor = (bargein.BargeInMonitor(text, _detector)
-                   if interruptible and _detector is not None else None)
+                   if (interruptible and _detector is not None
+                       and is_barge_in_enabled()) else None)
         try:
             if monitor is not None:
                 monitor.start()

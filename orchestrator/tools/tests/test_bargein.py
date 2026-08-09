@@ -16,6 +16,16 @@ from orchestrator.voice.audio import SAMPLE_RATE
 from .audio_fixtures import speech_like
 
 
+@pytest.fixture(autouse=True)
+def _enable_barge_in_for_unit_tests():
+    """These tests exercise barge-in mechanics; production default is off."""
+    from orchestrator.voice import audio
+
+    audio.set_barge_in_enabled(True)
+    yield
+    audio.set_barge_in_enabled(False)
+
+
 # --- "stop talking" vs. a real instruction -----------------------------
 
 @pytest.mark.parametrize("said", [

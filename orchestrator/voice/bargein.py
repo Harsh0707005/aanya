@@ -206,6 +206,15 @@ class BargeInMonitor:
             self._thread.join(timeout=1.0)
 
     def _watch(self) -> None:
+        # Master toggle — single choke point before any interrupt work.
+        # Default off; any error reading the flag also means do not interrupt.
+        try:
+            from .audio import is_barge_in_enabled
+            if not is_barge_in_enabled():
+                return
+        except Exception:
+            return
+
         # Only the locally-trained model can score frames cheaply enough to run
         # continuously. Without it (Porcupine / the Whisper fallback), speaking
         # simply stays uninterruptible rather than guessing.
