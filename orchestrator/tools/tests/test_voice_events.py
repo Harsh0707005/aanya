@@ -275,3 +275,37 @@ def test_hud_idle_fade_respects_muted_pill():
     src = inspect.getsource(panel.HudPanel._finish_idle_fade)
     assert "_muted()" in src and "set_compact(True)" in src
     assert "_apply_alpha(0.0)" in src  # unmuted path still hides
+
+
+def test_pill_drag_threshold_ignores_small_jitter():
+    """A few px of mouse travel must stay a click; further travel is a drag."""
+    from orchestrator.hud import panel
+
+    assert not panel._movement_is_drag(0, 0)
+    assert not panel._movement_is_drag(2, 2)  # ~2.8 < 4px threshold
+    assert panel._movement_is_drag(4, 0)
+    assert panel._movement_is_drag(0, 4)
+    assert panel._movement_is_drag(3, 3)  # ~4.24
+
+
+def test_hud_pill_click_waits_for_mouse_up_not_mouse_down():
+    """Dragging must never unmute: pill unmute is deferred past the threshold.
+
+    PyObjC turns NSView methods into selectors, so inspect.getsource on the
+    bound method fails — read the module text instead (same pattern as other
+    HUD structural checks that can't instantiate AppKit in CI).
+    """
+    import inspect
+
+    from orchestrator.hud import panel
+
+    src = inspect.getsource(panel)
+    # Mic press starts a gesture; unmute only runs after mouseUp if not dragged.
+    assert 'begin_pill_gesture(event, "unmute")' in src
+    assert 'action == "unmute"' in src and "pill_clicked()" in src
+    assert 'g["dragging"]' in src
+    assert "_pill_origin" in src and "_PILL_GRAB" in src
+    # Immediate unmute on mouseDown would be the old bug — the pill branch
+    # must route through the gesture, not call pill_clicked inline.
+    pill_down = src.split("class ControlButton")[1].split("def drawRect_")[0]
+    assert "pill_clicked" not in pill_down

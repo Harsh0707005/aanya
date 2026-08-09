@@ -25,7 +25,9 @@ Behaviours worth knowing:
     flag (same Event pattern as `speaking`). While muted the panel never
     fully hides — it settles on a tiny always-on-top pill; a chevron
     expands/collapses the full HUD even while muted. Unmuted idle still
-    hides completely, as before.
+    hides completely, as before. The pill is draggable (press–move–release
+    with a small movement threshold so click-to-unmute and the chevron stay
+    clean); drop position is kept for the process lifetime.
   * **Main-thread discipline.** Events arrive on the mic, announcer and worker
     threads; every UI touch is marshalled via AppHelper.callAfter, because
     AppKit is not thread-safe.
@@ -42,6 +44,7 @@ from AppKit import (
     NSApplication,
     NSBezierPath,
     NSColor,
+    NSEvent,
     NSFont,
     NSFontAttributeName,
     NSFontManager,
@@ -98,11 +101,26 @@ _MIN_LOG_H = 26.0
 _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
 
 # Mini pill shown while muted (never fully hides) or when the user collapses
-# the full HUD via the chevron. Always-on-top; click unmutes / expands.
-_PILL_W = 56.0
-_PILL_H = 30.0
+# the full HUD via the chevron. Always-on-top; click-on-mic unmutes / expands.
+# The frosted body stays ~30px tall; the window is larger with a transparent
+# grab margin so there is room to drag without hitting the mic or chevron.
+_PILL_CONTENT_W = 56.0
+_PILL_CONTENT_H = 30.0
+_PILL_GRAB = 10.0
+_PILL_W = _PILL_CONTENT_W + 2 * _PILL_GRAB
+_PILL_H = _PILL_CONTENT_H + 2 * _PILL_GRAB
+_PILL_ICON = 22.0
 _PILL_ALPHA = 0.88
 _CTRL_SIZE = 22.0
+# Mouse travel (px) before a press counts as a drag rather than a click —
+# small jitter while clicking the mic must not unmute or toggle expand.
+_DRAG_THRESHOLD_PX = 4.0
+
+
+def _movement_is_drag(dx: float, dy: float,
+                      threshold: float = _DRAG_THRESHOLD_PX) -> bool:
+    """True once the cursor has moved far enough to count as dragging."""
+    return (dx * dx + dy * dy) >= (threshold * threshold)
 
 # --- opacity states ---
 # Deliberately never fully opaque: this sits on top of whatever you're actually
@@ -218,6 +236,34 @@ class WaveView(NSView):
             ).fill()
 
 
+class RootView(NSView):
+    """Clear window content root.
+
+    In compact (pill) mode the frosted body sits inset inside this view,
+    leaving a transparent grab margin the user can drag without hitting the
+    mic or chevron.
+    """
+
+    def initWithFrame_owner_(self, frame, owner):
+        self = objc.super(RootView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self._owner = owner
+        return self
+
+    def mouseDown_(self, event):
+        if self._owner is not None and self._owner._compact:
+            self._owner.begin_pill_gesture(event, "none")
+
+    def mouseDragged_(self, event):
+        if self._owner is not None:
+            self._owner.continue_pill_gesture(event)
+
+    def mouseUp_(self, event):
+        if self._owner is not None:
+            self._owner.end_pill_gesture(event)
+
+
 class PanelView(NSVisualEffectView):
     """The frosted background, which also owns mouse tracking.
 
@@ -258,8 +304,22 @@ class PanelView(NSVisualEffectView):
             self._owner.hover_changed(False)
 
     def mouseDown_(self, event):
+        if self._owner is None:
+            return
+        # Compact chrome (frosted area that isn't the mic/chevron): drag only.
+        # A clean click here must NOT unmute — only the mic icon does that.
+        if self._owner._compact:
+            self._owner.begin_pill_gesture(event, "none")
+            return
+        self._owner.click()
+
+    def mouseDragged_(self, event):
         if self._owner is not None:
-            self._owner.click()
+            self._owner.continue_pill_gesture(event)
+
+    def mouseUp_(self, event):
+        if self._owner is not None:
+            self._owner.end_pill_gesture(event)
 
 
 class ControlButton(NSView):
@@ -267,7 +327,9 @@ class ControlButton(NSView):
 
     Plain NSView rather than NSButton so we stay consistent with the rest of
     this file (no NSObject target/action ceremony) and can draw the icons
-    ourselves without bundling image assets.
+    ourselves without bundling image assets. Pill/chevron presses in compact
+    mode are click-or-drag (see HudPanel.begin_pill_gesture) so dragging the
+    pill never unmutes or toggles expand.
     """
 
     def initWithFrame_kind_owner_(self, frame, kind, owner):
@@ -285,14 +347,26 @@ class ControlButton(NSView):
         if self._owner is None:
             return
         try:
+            if self._kind == "pill":
+                self._owner.begin_pill_gesture(event, "unmute")
+                return
+            if self._kind == "chevron" and self._owner._compact:
+                self._owner.begin_pill_gesture(event, "chevron")
+                return
             if self._kind == "mute":
                 self._owner.toggle_muted()
             elif self._kind == "chevron":
                 self._owner.toggle_compact()
-            elif self._kind == "pill":
-                self._owner.pill_clicked()
         except Exception as exc:  # noqa: BLE001 — HUD must never break voice
             print(f"[hud] control '{self._kind}' failed: {exc}", file=sys.stderr, flush=True)
+
+    def mouseDragged_(self, event):
+        if self._owner is not None:
+            self._owner.continue_pill_gesture(event)
+
+    def mouseUp_(self, event):
+        if self._owner is not None:
+            self._owner.end_pill_gesture(event)
 
     def drawRect_(self, rect):
         bounds = self.bounds()
@@ -335,6 +409,10 @@ class HudPanel:
         # Compact (mini pill) vs full HUD. Mute forces the pill when idle so
         # the panel never fully hides; the chevron toggles this manually too.
         self._compact = False
+        # Last place the user dropped the pill (screen bottom-left). None →
+        # default top-right. Process-lifetime only — nothing written to disk.
+        self._pill_origin = None
+        self._pill_gesture = None
         self._build()
 
     # ---------- construction ----------
@@ -369,6 +447,14 @@ class HudPanel:
         panel.setIgnoresMouseEvents_(False)
         panel.setMovableByWindowBackground_(True)
 
+        # Clear root so compact mode can leave a transparent grab margin
+        # around the inset frosted pill body.
+        root = RootView.alloc().initWithFrame_owner_(
+            NSMakeRect(0, 0, _PANEL_W, height), self
+        )
+        root.setWantsLayer_(True)
+        panel.setContentView_(root)
+
         blur = PanelView.alloc().initWithFrame_(NSMakeRect(0, 0, _PANEL_W, height))
         blur.setOwner_(self)
         blur.setMaterial_(_VE_MATERIAL_HUD)
@@ -378,7 +464,7 @@ class HudPanel:
         blur.layer().setCornerRadius_(_CORNER)
         blur.layer().setMasksToBounds_(True)
         blur.setAutoresizingMask_(18)  # width | height
-        panel.setContentView_(blur)
+        root.addSubview_(blur)
 
         # --- footer (fixed to the bottom): waveform + status ---
         self._wave = WaveView.alloc().initWithFrame_(
@@ -449,6 +535,7 @@ class HudPanel:
         blur.addSubview_(self._pill_btn)
 
         self._panel = panel
+        self._root = root
         self._blur = blur
 
     def _prep_textview(self, tv):
@@ -568,19 +655,50 @@ class HudPanel:
             NSMakeRect(_PANEL_W - _PAD - _CTRL_SIZE, y, _CTRL_SIZE, _CTRL_SIZE)
         )
 
-    def _apply_compact_frame(self):
-        """Shrink to the always-visible mini pill at the same top-right anchor."""
+    def _default_pill_origin(self) -> tuple[float, float]:
+        """Top-right default when the user hasn't dragged the pill yet."""
         vf = NSScreen.mainScreen().visibleFrame()
         x = vf.origin.x + vf.size.width - _PILL_W - _RIGHT_MARGIN
+        y = self._top - _PILL_H
+        return float(x), float(y)
+
+    def _clamp_pill_origin(self, x: float, y: float) -> tuple[float, float]:
+        """Keep at least part of the pill on the visible screen."""
+        vf = NSScreen.mainScreen().visibleFrame()
+        min_x = float(vf.origin.x)
+        min_y = float(vf.origin.y)
+        max_x = min_x + float(vf.size.width) - _PILL_W
+        max_y = min_y + float(vf.size.height) - _PILL_H
+        return max(min_x, min(x, max_x)), max(min_y, min(y, max_y))
+
+    def _apply_compact_frame(self):
+        """Shrink to the always-visible mini pill, honouring a prior drop spot."""
+        if self._pill_origin is None:
+            x, y = self._default_pill_origin()
+        else:
+            x, y = self._clamp_pill_origin(*self._pill_origin)
         self._panel.setFrame_display_animate_(
-            NSMakeRect(x, self._top - _PILL_H, _PILL_W, _PILL_H), True, False
+            NSMakeRect(x, y, _PILL_W, _PILL_H), True, False
         )
-        self._blur.layer().setCornerRadius_(_PILL_H / 2.0)
+        # Disable AppKit's background-drag while we own click-vs-drag ourselves
+        # (otherwise it races the mic/chevron gesture and feels broken).
+        self._panel.setMovableByWindowBackground_(False)
+        g = _PILL_GRAB
+        self._blur.setAutoresizingMask_(0)
+        self._blur.setFrame_(NSMakeRect(g, g, _PILL_CONTENT_W, _PILL_CONTENT_H))
+        self._blur.layer().setCornerRadius_(_PILL_CONTENT_H / 2.0)
         # Icon on the left, chevron on the right — both usable while muted.
-        self._pill_btn.setFrame_(NSMakeRect(6, (_PILL_H - 22) / 2.0, 22, 22))
+        self._pill_btn.setFrame_(
+            NSMakeRect(6, (_PILL_CONTENT_H - _PILL_ICON) / 2.0,
+                       _PILL_ICON, _PILL_ICON)
+        )
         self._chevron_btn.setFrame_(
-            NSMakeRect(_PILL_W - 6 - _CTRL_SIZE, (_PILL_H - _CTRL_SIZE) / 2.0,
-                       _CTRL_SIZE, _CTRL_SIZE)
+            NSMakeRect(
+                _PILL_CONTENT_W - 6 - _CTRL_SIZE,
+                (_PILL_CONTENT_H - _CTRL_SIZE) / 2.0,
+                _CTRL_SIZE,
+                _CTRL_SIZE,
+            )
         )
 
     def set_status(self, text: str):
@@ -814,6 +932,8 @@ class HudPanel:
             self._apply_compact_frame()
         else:
             self._blur.layer().setCornerRadius_(_CORNER)
+            self._blur.setAutoresizingMask_(18)  # width | height
+            self._panel.setMovableByWindowBackground_(True)
             # Recenter on the full-panel x (pill uses a different width).
             self._x = (
                 NSScreen.mainScreen().visibleFrame().origin.x
@@ -822,6 +942,9 @@ class HudPanel:
                 - _RIGHT_MARGIN
             )
             self._resize_to_fit()
+            # Root fills the panel as contentView; blur must fill the root again
+            # after leaving the inset compact layout.
+            self._blur.setFrame_(self._root.bounds())
         self._chevron_btn.setNeedsDisplay_(True)
         self._mute_btn.setNeedsDisplay_(True)
         self._pill_btn.setNeedsDisplay_(True)
@@ -839,6 +962,58 @@ class HudPanel:
             if self._muted():
                 self.set_status("muted")
 
+    def begin_pill_gesture(self, event, action: str):
+        """Start a click-or-drag on the compact pill.
+
+        `action` is what a clean click (no drag) should do: ``unmute`` (mic
+        icon), ``chevron`` (expand/collapse), or ``none`` (grab margin /
+        empty chrome — drag only).
+        """
+        if not self._compact:
+            return
+        mouse = NSEvent.mouseLocation()
+        origin = self._panel.frame().origin
+        self._pill_gesture = {
+            "action": action,
+            "start_mouse": (float(mouse.x), float(mouse.y)),
+            "start_origin": (float(origin.x), float(origin.y)),
+            "dragging": False,
+        }
+
+    def continue_pill_gesture(self, event):
+        """Follow the cursor once movement clears the drag threshold."""
+        g = self._pill_gesture
+        if not g:
+            return
+        mouse = NSEvent.mouseLocation()
+        dx = float(mouse.x) - g["start_mouse"][0]
+        dy = float(mouse.y) - g["start_mouse"][1]
+        if not g["dragging"] and _movement_is_drag(dx, dy):
+            g["dragging"] = True
+        if not g["dragging"]:
+            return
+        x, y = self._clamp_pill_origin(
+            g["start_origin"][0] + dx,
+            g["start_origin"][1] + dy,
+        )
+        self._panel.setFrameOrigin_((x, y))
+
+    def end_pill_gesture(self, event=None):
+        """Drop (persist position) or fire the pending click action."""
+        g = self._pill_gesture
+        self._pill_gesture = None
+        if not g:
+            return
+        if g["dragging"]:
+            origin = self._panel.frame().origin
+            self._pill_origin = (float(origin.x), float(origin.y))
+            return
+        action = g["action"]
+        if action == "unmute":
+            self.pill_clicked()
+        elif action == "chevron":
+            self.toggle_compact()
+
     def toggle_muted(self):
         """Mute button on the full HUD — flips the shared audio.muted flag."""
         try:
@@ -852,7 +1027,7 @@ class HudPanel:
         self._on_mute_changed()
 
     def pill_clicked(self):
-        """Clicking the pill body unmutes (or expands if only minimized)."""
+        """Clean click on the pill mic icon — unmute (or expand if only minimized)."""
         try:
             if audio.muted.is_set():
                 audio.muted.clear()
@@ -887,10 +1062,9 @@ class HudPanel:
     def click(self):
         """Clicking while capturing means 'I'm done talking' — the on-screen
         equivalent of pressing Enter, needed because with a HUD on screen the
-        terminal usually isn't focused. In compact (pill) mode the body click
-        is handled by the pill control; this is a fallback for empty chrome."""
+        terminal usually isn't focused. Compact mode handles its own gestures
+        (drag / mic / chevron); this path is full-HUD only."""
         if self._compact:
-            self.pill_clicked()
             return
         if audio.capture_active.is_set():
             audio.stop_requested.set()
