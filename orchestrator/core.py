@@ -172,19 +172,39 @@ def _flush_lessons(attempts: dict) -> None:
     Written mechanically from what actually happened rather than by asking a
     model to summarize it: no extra call, no latency, and the text can't
     hallucinate a parameter that was never used. Best-effort — never allowed to
-    affect the answer that was already produced."""
+    affect the answer that was already produced.
+
+    Records EVERY distinct failure signature seen for a tool this run, not
+    just the first. A single run can hit more than one genuinely different
+    usage mistake on the same tool — observed for real: one run got
+    update_memory's `memory_id` parameter wrong 4 times in a row, self-
+    corrected, and a LATER, separate run then got `new_content` wrong (used
+    `content` instead — the correct name for the sibling `remember` tool,
+    a plausible cross-tool mix-up). Only recording failures[0] would have
+    permanently discarded the memory_id lesson the moment the SAME run happened
+    to hit a second, different mistake before flushing — store.record_lesson
+    already upserts on (tool_name, lesson) and lessons_for_tools already
+    returns up to 3 per tool, so the injection side was never the bottleneck;
+    this was the only place throwing lessons away. Deduped by error TEXT
+    (not by object identity) so the same mistake retried several times in a
+    row — which does happen, per that same real case — writes one lesson, not
+    four near-identical copies."""
     try:
         from .memory import store as _store
 
         for tool_name, entry in attempts.items():
             if not entry["failures"] or not entry["success"]:
                 continue
-            failure = entry["failures"][0]
-            _store.record_lesson(
-                tool_name,
-                f"Calling {tool_name} with ({failure['args']}) fails: {failure['error']} "
-                f"— the call that worked used ({entry['success']}).",
-            )
+            seen_errors: set[str] = set()
+            for failure in entry["failures"]:
+                if failure["error"] in seen_errors:
+                    continue
+                seen_errors.add(failure["error"])
+                _store.record_lesson(
+                    tool_name,
+                    f"Calling {tool_name} with ({failure['args']}) fails: {failure['error']} "
+                    f"— the call that worked used ({entry['success']}).",
+                )
     except Exception as exc:  # learning must never break the run
         print(f"[memory] warning: failed to record tool lessons: {exc}", file=sys.stderr)
 

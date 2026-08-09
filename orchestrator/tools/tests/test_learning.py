@@ -144,6 +144,66 @@ def test_no_lesson_when_everything_worked(monkeypatch):
     assert recorded == []
 
 
+def test_two_distinct_mistakes_on_the_same_tool_both_become_lessons(monkeypatch):
+    """Real bug: only failures[0] was ever recorded, so a run that hit a SECOND,
+    different usage mistake on the same tool after already self-correcting the
+    first one silently lost it. Reproduces the exact real case: update_memory's
+    `memory_id` param wrong, self-corrected, then `new_content` ALSO wrong
+    (mixed up with sibling tool `remember`'s `content` param) later in the same
+    run — both must survive to become separate lessons."""
+    recorded = []
+    import orchestrator.memory.store as store
+
+    monkeypatch.setattr(store, "record_lesson", lambda t, l: recorded.append((t, l)))
+
+    attempts: dict = {}
+    core._note_attempt(
+        attempts, "update_memory", {"id": 658, "new_content": "..."},
+        "error", "error: invalid arguments — unknown parameter(s): id; missing required parameter(s): memory_id",
+    )
+    core._note_attempt(
+        attempts, "update_memory", {"memory_id": 658, "new_content": "..."},
+        "ok", "Updated memory #658.",
+    )
+    core._note_attempt(
+        attempts, "update_memory", {"memory_id": 665, "content": "..."},
+        "error", "error: invalid arguments — unknown parameter(s): content; missing required parameter(s): new_content",
+    )
+    core._note_attempt(
+        attempts, "update_memory", {"memory_id": 665, "new_content": "..."},
+        "ok", "Updated memory #665.",
+    )
+    core._flush_lessons(attempts)
+
+    assert len(recorded) == 2, f"expected both distinct mistakes recorded, got {recorded}"
+    lessons_text = " | ".join(l for _t, l in recorded)
+    assert "memory_id" in lessons_text
+    assert "new_content" in lessons_text
+
+
+def test_the_same_mistake_repeated_several_times_writes_one_lesson_not_several(monkeypatch):
+    """Real case: the identical wrong call was retried 4 times in a row before
+    self-correcting. Must not write 4 near-duplicate lesson rows for one
+    underlying mistake — dedup by the error text, not by call count."""
+    recorded = []
+    import orchestrator.memory.store as store
+
+    monkeypatch.setattr(store, "record_lesson", lambda t, l: recorded.append((t, l)))
+
+    attempts: dict = {}
+    same_error = "error: invalid arguments — unknown parameter(s): id; missing required parameter(s): memory_id"
+    for _ in range(4):
+        core._note_attempt(
+            attempts, "update_memory", {"id": 1, "new_content": "x"}, "error", same_error,
+        )
+    core._note_attempt(
+        attempts, "update_memory", {"memory_id": 1, "new_content": "x"}, "ok", "Updated memory #1.",
+    )
+    core._flush_lessons(attempts)
+
+    assert len(recorded) == 1, f"expected one deduped lesson, got {len(recorded)}: {recorded}"
+
+
 def test_flush_lessons_never_raises(monkeypatch):
     """Learning is best-effort and must never break an answer already produced."""
     import orchestrator.memory.store as store
