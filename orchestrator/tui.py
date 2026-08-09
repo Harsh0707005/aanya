@@ -30,8 +30,17 @@ def _escape_markup(text: str) -> str:
     return (text or "").replace("[", r"\[")
 
 
+# Sidebar title column is narrow (Claude Code / Groq style); truncate so
+# long conversation names don't wrap into an unreadable multi-line blob.
+_SIDEBAR_TITLE_MAX = 22
+
+
 def _render_assistant(text: str) -> str:
-    """Render an assistant reply via markdown_lite → Textual markup."""
+    """Render an assistant reply via markdown_lite → Textual markup.
+
+    Keeps styling restrained (bold/italic/dim only — no accent colors) so the
+    chat pane stays close to a plain terminal aesthetic.
+    """
     parts: list[str] = []
     for block in markdown_lite.parse(text or ""):
         body_bits: list[str] = []
@@ -39,7 +48,7 @@ def _render_assistant(text: str) -> str:
             chunk = _escape_markup(run.text)
             styles = run.styles or frozenset()
             if CODE in styles:
-                chunk = f"[cyan]{chunk}[/cyan]"
+                chunk = f"[dim]{chunk}[/dim]"
             if BOLD in styles:
                 chunk = f"[bold]{chunk}[/bold]"
             if ITALIC in styles:
@@ -68,6 +77,15 @@ def _format_stamp(stamp) -> str:
     return str(stamp)
 
 
+def _truncate_title(title: str, max_len: int = _SIDEBAR_TITLE_MAX) -> str:
+    text = title or "(untitled)"
+    if len(text) <= max_len:
+        return text
+    if max_len <= 1:
+        return "…"
+    return text[: max_len - 1] + "…"
+
+
 class ConversationItem(ListItem):
     """One sidebar row — either a real conversation or a Voice · day group."""
 
@@ -79,7 +97,7 @@ class ConversationItem(ListItem):
         meta = f"{count} msg" if count == 1 else f"{count} msgs"
         if stamp:
             meta = f"{meta} · {stamp}"
-        title = row.get("title") or "(untitled)"
+        title = _truncate_title(row.get("title") or "(untitled)")
         style = "dim" if kind == "day" else "bold"
         label = Label(f"[{style}]{_escape_markup(title)}[/{style}]\n[dim]{meta}[/dim]")
         super().__init__(label)
@@ -92,50 +110,52 @@ class AanyaTUI(App):
     CSS = """
     Screen {
         layout: vertical;
+        background: $background;
+        color: $text;
     }
     #body {
         height: 1fr;
     }
+    /* Narrow sidebar — chat pane takes the rest (Claude Code / Groq style). */
     #sidebar {
-        width: 34%;
-        min-width: 28;
-        border: solid $accent;
-        background: $surface;
+        width: 24;
+        min-width: 20;
+        max-width: 28;
+        border-right: solid $foreground 20%;
+        background: $background;
     }
     #sidebar-title {
         padding: 0 1;
-        background: $accent;
-        color: $text;
-        text-style: bold;
+        color: $text-muted;
     }
     #conv-list {
         height: 1fr;
     }
     #main {
         width: 1fr;
-        border: solid $primary;
+        background: $background;
     }
     #thread-title {
         padding: 0 1;
-        background: $primary;
-        color: $text;
-        text-style: bold;
+        color: $text-muted;
+        border-bottom: solid $foreground 15%;
     }
     #thread {
         height: 1fr;
         padding: 0 1;
     }
+    /* User messages: subtle gray block, no role label. */
     .turn-you {
+        background: $boost;
         color: $text;
-        margin-top: 1;
+        padding: 0 1;
+        margin: 1 0;
     }
+    /* Assistant messages: plain text, no background / label / separator. */
     .turn-aanya {
         color: $text;
-        margin-bottom: 0;
-    }
-    .turn-sep {
-        color: $surface-lighten-2;
-        margin: 0 0 1 0;
+        padding: 0 1;
+        margin: 1 0;
     }
     #status {
         height: 1;
@@ -145,19 +165,28 @@ class AanyaTUI(App):
     #input-row {
         height: 3;
         dock: bottom;
+        border-top: solid $foreground 15%;
     }
     #prompt {
         width: 100%;
+        border: tall $foreground 30%;
+        background: $background;
+    }
+    #prompt:focus {
+        border: tall $foreground 55%;
     }
     ListItem {
         padding: 0 1;
-        margin: 0 0 1 0;
+        margin: 0;
     }
     ListItem.--highlight {
-        background: $accent-darken-2;
+        background: $boost;
+    }
+    Footer {
+        background: $background;
+        color: $text-muted;
     }
     """
-
     BINDINGS = [
         Binding("n", "new_conversation", "New", show=True),
         Binding("j", "cursor_down", "Down", show=False),
@@ -223,9 +252,8 @@ class AanyaTUI(App):
 
     def _append_exchange(self, query: str, response: str) -> None:
         thread = self.query_one("#thread", VerticalScroll)
-        thread.mount(Static(f"[bold]you:[/bold] {_escape_markup(query)}", classes="turn-you"))
-        thread.mount(Static(f"[bold]aanya:[/bold]\n{_render_assistant(response)}", classes="turn-aanya"))
-        thread.mount(Static("─" * 40, classes="turn-sep"))
+        thread.mount(Static(_escape_markup(query), classes="turn-you"))
+        thread.mount(Static(_render_assistant(response), classes="turn-aanya"))
         thread.scroll_end(animate=False)
 
     def _load_exchanges(self, exchanges: list[dict]) -> None:
@@ -387,14 +415,14 @@ class AanyaTUI(App):
             self.query_one("#empty-hint", Static).remove()
         except Exception:
             pass
-        thread.mount(Static(f"[bold]you:[/bold] {_escape_markup(text)}", classes="turn-you"))
+        thread.mount(Static(_escape_markup(text), classes="turn-you"))
         thread.mount(
-            Static("[dim]aanya is thinking…[/dim]", classes="turn-aanya", id="thinking")
+            Static("[dim]thinking…[/dim]", classes="turn-aanya", id="thinking")
         )
         thread.scroll_end(animate=False)
 
         self._busy = True
-        self._set_status("aanya is thinking…")
+        self._set_status("thinking…")
         self.query_one("#prompt", Input).disabled = True
         self._run_agent(text, cid)
 
@@ -440,10 +468,7 @@ class AanyaTUI(App):
             thinking.remove()
         except Exception:
             pass
-        thread.mount(
-            Static(f"[bold]aanya:[/bold]\n{_render_assistant(answer)}", classes="turn-aanya")
-        )
-        thread.mount(Static("─" * 40, classes="turn-sep"))
+        thread.mount(Static(_render_assistant(answer), classes="turn-aanya"))
         thread.scroll_end(animate=False)
 
         self._busy = False
