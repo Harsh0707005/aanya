@@ -21,6 +21,7 @@ dependencies = [
     "cryptography>=42.0",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
+    "textual>=0.86",
 ]
 
 [project.optional-dependencies]
@@ -40,6 +41,7 @@ aanya-scheduler = "orchestrator.scheduler_cli:main"
 aanya-server = "orchestrator.server:main"
 aanya-autostart = "orchestrator.autostart:main"
 aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
+aanya-tui = "orchestrator.tui:main"
 
 [build-system]
 requires = ["setuptools>=68"]

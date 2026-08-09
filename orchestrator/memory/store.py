@@ -23,6 +23,17 @@ CREATE TABLE IF NOT EXISTS exchanges (
 -- self-migrate the actions/source columns (see logging_store.py) for older tables.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
+
+-- Durable chat threads for the TUI (also created by logging_store /
+-- conversations.py — IF NOT EXISTS keeps all three paths aligned).
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'tui',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS memories (
     id SERIAL PRIMARY KEY,
@@ -1186,6 +1197,7 @@ def clear_all() -> tuple[int, int] | None:
             cur.execute("SELECT COUNT(*) FROM memories")
             memory_count = cur.fetchone()[0]
             cur.execute("DELETE FROM exchanges")
+            cur.execute("DELETE FROM conversations")
             cur.execute("DELETE FROM memories")
             # entities cascade to aliases / memory_entities / relations / episode_entities
             cur.execute("DELETE FROM entities")

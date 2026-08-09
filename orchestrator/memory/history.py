@@ -10,6 +10,9 @@ _RECENT_LIMIT = 6
 # last few turns survive a coffee break.
 _RECENT_WINDOW_MINUTES = 180
 _MAX_MESSAGE_CHARS = 2000  # defensive cap so one long past answer can't bloat every future call
+# TUI threads can be long; keep the prompt bounded so opening an old chat
+# doesn't dump the entire history into every model call.
+_CONVERSATION_LIMIT = 40
 
 
 def _truncate(text: str) -> str:
@@ -18,13 +21,9 @@ def _truncate(text: str) -> str:
     return text[:_MAX_MESSAGE_CHARS] + f"... [truncated, {len(text) - _MAX_MESSAGE_CHARS} more characters]"
 
 
-def recent_turns() -> list[Message]:
-    """Recent exchanges (bounded by count and recency) replayed as ordinary
-    conversation turns, so a follow-up like "and what about X" naturally has
-    something to attach to — even though each `aanya` invocation is a fresh
-    process with no in-memory state of its own. Empty if the DB is
-    unavailable or there's no recent history within the window."""
-    exchanges = store.recent_exchanges(limit=_RECENT_LIMIT, within_minutes=_RECENT_WINDOW_MINUTES)
+def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
+    """Shared shaping for recent_turns / turns_for_conversation — user/assistant
+    pairs, with background/scheduled work collapsed to attributed notes."""
     messages: list[Message] = []
     for ex in exchanges:
         actions = ex.get("actions")
@@ -52,6 +51,33 @@ def recent_turns() -> list[Message]:
             content += f"\n\n[Actions I took this turn: {_truncate(actions)}]"
         messages.append(Message(role="assistant", content=content))
     return messages
+
+
+def recent_turns() -> list[Message]:
+    """Recent exchanges (bounded by count and recency) replayed as ordinary
+    conversation turns, so a follow-up like "and what about X" naturally has
+    something to attach to — even though each `aanya` invocation is a fresh
+    process with no in-memory state of its own. Empty if the DB is
+    unavailable or there's no recent history within the window."""
+    exchanges = store.recent_exchanges(limit=_RECENT_LIMIT, within_minutes=_RECENT_WINDOW_MINUTES)
+    return _exchanges_to_messages(exchanges)
+
+
+def turns_for_conversation(conversation_id: str) -> list[Message]:
+    """Replay a single durable chat thread as Message turns.
+
+    Same shaping as recent_turns(), but scoped to one conversation_id and
+    capped at the last _CONVERSATION_LIMIT exchanges so a long TUI thread
+    can't bloat the prompt. Used only when core.run(conversation_id=...) is
+    set — voice / REPL / one-shot keep using recent_turns()."""
+    from .. import conversations as conv
+
+    if not conversation_id:
+        return []
+    exchanges = conv.conversation_exchanges(conversation_id)
+    if len(exchanges) > _CONVERSATION_LIMIT:
+        exchanges = exchanges[-_CONVERSATION_LIMIT:]
+    return _exchanges_to_messages(exchanges)
 
 
 _WORK_LOOKBACK_HOURS = 24

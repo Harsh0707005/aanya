@@ -23,6 +23,18 @@ CREATE TABLE IF NOT EXISTS exchanges (
 -- ADD COLUMN IF NOT EXISTS self-migrates a table created before these columns.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
+-- `conversation_id` ties an exchange to a durable TUI (or other) chat thread.
+-- NULL means unscoped (voice / one-shot / REPL) — those still show up in the
+-- TUI sidebar as synthetic Voice · day groups.
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'tui',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 
@@ -33,6 +45,7 @@ def log_exchange(
     response: str,
     actions: str | None = None,
     source: str | None = None,
+    conversation_id: str | None = None,
 ) -> int | None:
     """Best-effort logging: a missing/unreachable DB must never break the CLI.
     Returns the new exchange id (so structured actions can be linked to it), or
@@ -45,11 +58,25 @@ def log_exchange(
             with conn.cursor() as cur:
                 cur.execute(_SCHEMA)
                 cur.execute(
-                    "INSERT INTO exchanges (provider, model, query, response, actions, source) "
-                    "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                    (provider, model, query, response, actions or None, source or None),
+                    "INSERT INTO exchanges "
+                    "(provider, model, query, response, actions, source, conversation_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    (
+                        provider,
+                        model,
+                        query,
+                        response,
+                        actions or None,
+                        source or None,
+                        conversation_id or None,
+                    ),
                 )
                 new_id = cur.fetchone()[0]
+                if conversation_id:
+                    cur.execute(
+                        "UPDATE conversations SET updated_at = now() WHERE id = %s",
+                        (conversation_id,),
+                    )
             conn.commit()
             return new_id
     except Exception as exc:

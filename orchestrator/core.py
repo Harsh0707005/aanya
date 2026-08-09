@@ -361,6 +361,7 @@ def run(
     source: str | None = None,
     cancel_event: "threading.Event | None" = None,
     exclude_tools: set[str] | None = None,
+    conversation_id: str | None = None,
 ) -> str:
     from . import ui
 
@@ -383,7 +384,13 @@ def run(
 
     tool_names = [s["name"] for s in (all_schemas() or []) if s["name"] not in excluded]
     with ThreadPoolExecutor(max_workers=5) as pool:
-        f_turns = pool.submit(history.recent_turns)
+        # TUI threads pass conversation_id so history is the opened chat, not
+        # the global recent window. Voice / REPL / one-shot / workers leave it
+        # None and keep the existing recent_turns() behaviour unchanged.
+        if conversation_id:
+            f_turns = pool.submit(history.turns_for_conversation, conversation_id)
+        else:
+            f_turns = pool.submit(history.recent_turns)
         f_memory = pool.submit(retrieval.relevant_memories, query)
         f_workflows = pool.submit(retrieval.learned_workflows)
         f_lessons = pool.submit(retrieval.tool_lessons, tool_names)
@@ -472,6 +479,7 @@ def run(
             provider, provider_name, messages, system, query, source,
             voice, on_tool_start, on_tool_result, cancel_event, excluded,
             unlocked_tools, actions_taken, action_records, scratch_key, attempts,
+            conversation_id,
         )
     finally:
         scratchpad.clear(scratch_key)
@@ -482,6 +490,7 @@ def _run_loop(
     provider, provider_name, messages, system, query, source,
     voice, on_tool_start, on_tool_result, cancel_event, excluded,
     unlocked_tools, actions_taken, action_records, scratch_key, attempts,
+    conversation_id=None,
 ) -> str:
     from .memory import scratchpad
 
@@ -532,6 +541,7 @@ def _run_loop(
                 response=response.content,
                 actions="; ".join(actions_taken) or None,
                 source=source,
+                conversation_id=conversation_id,
             )
             # Structured, queryable action history (one row per tool call).
             if action_records:
@@ -662,6 +672,7 @@ def _run_loop(
             response=f"(failed) {failure}",
             actions="; ".join(actions_taken) or None,
             source=source,
+            conversation_id=conversation_id,
         )
         if action_records:
             from .memory import store as _mem_store
