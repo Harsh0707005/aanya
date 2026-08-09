@@ -1,4 +1,5 @@
 import contextvars
+import json
 import sys
 import threading
 import time
@@ -8,6 +9,8 @@ from typing import Callable
 from .config import load_provider
 from .logging_store import log_exchange
 from .memory import history, retrieval
+from .workflows import capture as workflow_capture
+from .workflows import retrieval as saved_workflows
 from .memory.consolidate import should_consolidate, trigger_background_consolidation
 from .providers.base import Message
 from . import tool_selection
@@ -37,6 +40,25 @@ _MAX_BUDGET_EXTENSIONS = 2
 # tools exist — they're the mechanism for the lightweight-disclosure path
 # itself (get_tool_schema) or otherwise small/always-relevant (create_tool).
 _ALWAYS_FULL_TOOLS = {"create_tool", "get_tool_schema"}
+
+# How many successful, substantive tool calls in one exchange counts as "a big
+# task" worth considering for automatic workflow capture. The user was
+# explicit this must never ask — aanya decides on her own and does it as a
+# background post-step, mirroring should_consolidate()/
+# trigger_background_consolidation() exactly, just gated on ONE exchange's own
+# tool-call count instead of an accumulated backlog. Excludes calls to the
+# workflow tools themselves, or saving/running a workflow would count as "a
+# big task" and could trigger capturing a workflow ABOUT capturing workflows.
+_BIG_TASK_MIN_STEPS = 3
+_WORKFLOW_TOOLS = {"save_workflow", "run_workflow", "list_workflows", "forget_workflow"}
+
+
+def _looks_like_a_big_task(action_records: list[dict]) -> bool:
+    substantive = [
+        r for r in action_records
+        if r.get("status") == "ok" and r.get("tool_name") not in _WORKFLOW_TOOLS
+    ]
+    return len(substantive) >= _BIG_TASK_MIN_STEPS
 
 # Below this many non-meta tools, just send every schema in full every turn
 # (today's behavior) — the extra prompt size is negligible and it avoids an
@@ -103,6 +125,11 @@ def _preview(arguments: dict, max_len: int | None = 60) -> str:
 # material consolidation mines; it never enters a prompt verbatim.
 _STORED_ARG_CHARS = 600
 _STORED_RESULT_CHARS = 800
+# Real JSON of a call's arguments, kept separate from the string preview above
+# — see the "full_args" comment where it's built. Capped well past the preview
+# (a real multi-line PowerShell/curl command routinely exceeds 600 chars) but
+# still bounded against a pathological giant argument.
+_FULL_ARGS_CHARS = 4000
 
 # Only these errors are worth learning from. A USAGE error is durable — the
 # call was malformed and always will be, so "don't call it that way" is a fact
@@ -342,12 +369,14 @@ def run(
         f_lessons = pool.submit(retrieval.tool_lessons, tool_names)
         f_projects = pool.submit(_projects.prompt_block)
         f_work = pool.submit(history.recent_work)
+        f_saved_workflows = pool.submit(saved_workflows.relevant_workflows, query)
         turns = f_turns.result()
         memory_context = f_memory.result()
         workflows = f_workflows.result()
         lessons = f_lessons.result()
         project_block = f_projects.result()
         work_block = f_work.result()
+        saved_workflow_block = f_saved_workflows.result()
 
     messages = turns + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice, manager=manager)
@@ -374,6 +403,17 @@ def run(
             "\n\nThings you learned the hard way about calling these tools — you "
             "already hit these errors before, so don't repeat them:\n"
             + lessons
+        )
+    if saved_workflow_block:
+        system += (
+            "\n\nSaved workflow(s) that may apply to this request — captured automatically "
+            "from a past task. Use ONLY if it genuinely matches what's being asked now "
+            "(picking one is a judgment call, not a formality); if it's a real match, "
+            "call run_workflow(workflow_id=..., params={...}) with the actual values "
+            "this request needs instead of "
+            "re-deriving everything from scratch. If nothing here really fits, ignore "
+            "this and proceed normally:\n"
+            + saved_workflow_block
         )
     if work_block:
         system += (
@@ -482,6 +522,11 @@ def _run_loop(
             _flush_lessons(attempts)
             if should_consolidate():
                 trigger_background_consolidation()
+            # Never asks — decides on its own, entirely as a background
+            # post-step, so it costs the user nothing on the response they're
+            # waiting on. See workflows/capture.py.
+            if exchange_id is not None and _looks_like_a_big_task(action_records):
+                workflow_capture.trigger_background_capture(exchange_id)
             return response.content
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
@@ -532,6 +577,12 @@ def _run_loop(
                     "status": _status_word,
                     "duration_ms": _duration_ms,
                     "result_preview": result[:_STORED_RESULT_CHARS],
+                    # Real JSON, not the key=value preview above — the only
+                    # thing with enough fidelity for a saved workflow to
+                    # replay this exact call later. Never read except by the
+                    # background workflow-capture process (see workflows/
+                    # capture.py), so it costs nothing per conversation turn.
+                    "full_args": json.dumps(call.arguments, default=str)[:_FULL_ARGS_CHARS],
                 })
                 _note_attempt(attempts, call.name, call.arguments, _status_word, result)
             # A tool call can fail (unknown tool, bad args, a raised exception —

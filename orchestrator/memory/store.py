@@ -146,6 +146,16 @@ CREATE INDEX IF NOT EXISTS lessons_tool_idx ON lessons (tool_name);
 
 ALTER TABLE actions ADD COLUMN IF NOT EXISTS result_preview TEXT;
 
+-- Full-fidelity arguments (redacted, capped — see workflows/capture.py), kept
+-- SEPARATE from args_preview (a short string preview used by tool lessons and
+-- procedure mining, and safe to inject into a live prompt). full_args is only
+-- ever read by the background workflow-capture process, never injected into
+-- any conversation prompt, so it can afford to hold the real JSON a saved
+-- workflow's steps need to replay exactly — args_preview alone (60-600 chars,
+-- a key=value string, not valid JSON) isn't enough to reconstruct a runnable
+-- step from.
+ALTER TABLE actions ADD COLUMN IF NOT EXISTS full_args TEXT;
+
 CREATE TABLE IF NOT EXISTS memory_state (
     id INTEGER PRIMARY KEY DEFAULT 1,
     consolidated_through_id INTEGER NOT NULL DEFAULT 0,
@@ -237,6 +247,29 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
     except Exception as exc:
         print(f"[orchestrator] warning: failed to read recent exchanges: {exc}", file=sys.stderr)
         return []
+    finally:
+        conn.close()
+
+
+def get_exchange(exchange_id: int) -> dict | None:
+    """One exchange by id — used by workflows/capture.py to see the request
+    and final answer for the specific task it's deciding whether to save."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, query, response, source FROM exchanges WHERE id = %s",
+                (exchange_id,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return {"id": row[0], "query": row[1], "response": row[2], "source": row[3]}
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to read exchange {exchange_id}: {exc}", file=sys.stderr)
+        return None
     finally:
         conn.close()
 
@@ -680,7 +713,8 @@ def advance_consolidation_marker(through_id: int) -> None:
 
 def log_actions(exchange_id: int | None, records: list[dict], source: str | None) -> None:
     """Bulk-insert one row per tool call for the just-logged exchange. Each
-    record: {tool_name, args_preview, status, duration_ms, result_preview}.
+    record: {tool_name, args_preview, status, duration_ms, result_preview,
+    full_args (optional)}.
 
     Arguments AND results are stored (redacted) because that's where the
     reusable knowledge lives — which parameters actually worked, and what a
@@ -695,11 +729,12 @@ def log_actions(exchange_id: int | None, records: list[dict], source: str | None
         with conn.cursor() as cur:
             cur.executemany(
                 "INSERT INTO actions (exchange_id, tool_name, args_preview, status, "
-                "duration_ms, source, result_preview) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                "duration_ms, source, result_preview, full_args) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 [
                     (exchange_id, r.get("tool_name"), redact(r.get("args_preview")),
                      r.get("status", "ok"), r.get("duration_ms"), source,
-                     redact(r.get("result_preview")))
+                     redact(r.get("result_preview")), redact(r.get("full_args")))
                     for r in records
                 ],
             )
@@ -881,13 +916,13 @@ def actions_for_exchanges(exchange_ids: list[int], limit: int = 200) -> list[dic
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT exchange_id, tool_name, args_preview, status, result_preview "
+                "SELECT exchange_id, tool_name, args_preview, status, result_preview, full_args "
                 "FROM actions WHERE exchange_id = ANY(%s) ORDER BY id ASC LIMIT %s",
                 (ids, limit),
             )
             return [
                 {"exchange_id": r[0], "tool_name": r[1], "args_preview": r[2],
-                 "status": r[3], "result_preview": r[4]}
+                 "status": r[3], "result_preview": r[4], "full_args": r[5]}
                 for r in cur.fetchall()
             ]
     except Exception:

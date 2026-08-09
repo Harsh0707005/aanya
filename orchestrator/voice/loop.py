@@ -8,11 +8,12 @@ from .. import ui
 from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
-from . import events
-from .audio import capture_active, play_wake_chime, speaking, stop_requested
+from . import bargein, events
+from .audio import capture_active, play_wake_chime, record_utterance, speaking, stop_requested
 from .keys import EscListener, is_enter
+from .stt import transcribe_pcm16
 from .tts import speak
-from .wake import create_detector
+from .wake import _strip_wake_word, create_detector
 
 # How long to wait for a cooperatively-cancelled run to actually wind down
 # before giving up on the join (it stops at the next loop-turn boundary, not
@@ -43,15 +44,38 @@ _POST_SPEECH_SETTLE_SECONDS = 0.8
 _speaker_lock = threading.Lock()
 _announcements: "queue.Queue" = queue.Queue()
 
+# A command the user gave by talking over a background-task ANNOUNCEMENT.
+# Those are spoken on the announcer thread, which can't run the manager itself,
+# so it hands the command to the main loop here.
+_barge_commands: "queue.Queue" = queue.Queue()
 
-def _speak_locked(text: str) -> None:
+# The live wake detector, so the barge-in monitor can share its trained model.
+# Module-level because announcements are spoken on the announcer thread, which
+# has no access to run_forever's local.
+_detector = None
+
+
+def _speak_locked(text: str, interruptible: bool = True) -> str | None:
+    """Speak `text`. Returns None normally; if the user talked over it, returns
+    what they said instead ("" when they only wanted it to stop)."""
     with _speaker_lock:
         events.publish("state", phase="speaking")
         speaking.set()  # wake detector ignores the mic while we talk
+        monitor = (bargein.BargeInMonitor(text, _detector)
+                   if interruptible and _detector is not None else None)
         try:
-            speak(text)
-            time.sleep(_POST_SPEECH_SETTLE_SECONDS)
+            if monitor is not None:
+                monitor.start()
+            finished = speak(text)
+            if monitor is not None:
+                monitor.stop()
+            if monitor is not None and monitor.triggered.is_set():
+                return _collect_interruption(monitor, text)
+            if finished:
+                time.sleep(_POST_SPEECH_SETTLE_SECONDS)
         finally:
+            if monitor is not None:
+                monitor.stop()
             speaking.clear()
             # Always announce the END of speech. The main loop publishes
             # 'listening' on its next pass, but an ANNOUNCEMENT is spoken
@@ -59,10 +83,55 @@ def _speak_locked(text: str) -> None:
             # without this nothing ever followed 'speaking' and the HUD
             # stayed lit on that status indefinitely.
             events.publish("state", phase="idle")
+    return None
 
 
-def _speak_and_settle(text: str) -> None:
-    _speak_locked(text)
+def _collect_interruption(monitor: "bargein.BargeInMonitor", spoken: str) -> str:
+    """Playback was cut off — capture the rest of what the user is saying and
+    work out whether it was a command or just "stop".
+
+    The lead-in matters: detection needs ~120ms of speech, so by the time we
+    get here the first word is already past. Recording from scratch would lose
+    it, the same way discarding the wake detector's buffer used to swallow the
+    start of every command."""
+    events.publish("state", phase="listening")
+    rest = record_utterance()
+    raw = transcribe_pcm16(monitor.lead_in + rest).strip()
+    if not raw:
+        _status("stopped talking.")
+        return ""
+    # The lead-in deliberately contains the wake word that triggered this, so
+    # normally strip it the same way the idle path does. But getting HERE at
+    # all already means the acoustic model heard a real wake word — that's
+    # what fired the trigger — so if the TRANSCRIPT doesn't independently
+    # confirm it, that is a transcription miss, not proof nothing was said.
+    # A real case: "aanya, did any celebrity have it?" clipped to just "did
+    # any celebrity have it?" (the wake word itself failed to transcribe, even
+    # though it fired the acoustic trigger cleanly) — discarding that lost a
+    # genuine question. So a failed strip falls back to the raw transcript
+    # rather than silently dropping it; the echo/stop-phrase checks below still
+    # guard against a false acoustic trigger either way.
+    stripped = _strip_wake_word(raw)
+    heard = stripped.strip() if stripped is not None else raw
+    if not heard:
+        _status(f"stopped talking ({raw!r})." if raw else "stopped talking.")
+        return ""
+    # Her own voice leaking back in. We know what she was saying, so this is
+    # checkable rather than guessable — and getting it wrong only means she
+    # stopped talking slightly early.
+    if bargein.sounds_like_echo(heard, spoken):
+        _status(f"barge-in was my own voice echoing back ({heard!r}) — ignoring.")
+        return ""
+    if bargein.is_stop_phrase(heard):
+        _status(f"stopped talking ({heard!r}).")
+        return ""
+    _status(f"interrupted with: {heard}")
+    events.publish("transcript", text=heard)
+    return heard
+
+
+def _speak_and_settle(text: str) -> str | None:
+    return _speak_locked(text)
 
 
 # Short spoken update right before each tool call — names what's actually
@@ -139,7 +208,9 @@ def _announcer_worker() -> None:
             # ONLY through this path, so without publishing here a finished
             # task was spoken aloud but never appeared in the conversation.
             events.publish("answer", text=text)
-            _speak_locked(text)
+            interrupted_with = _speak_locked(text)
+            if interrupted_with:
+                _barge_commands.put(interrupted_with)
         except Exception as exc:  # never let a bad announcement kill the thread
             _status(f"announcement error: {exc}")
 
@@ -251,8 +322,10 @@ def run_forever() -> None:
 
     sched_runner.start_background()
 
+    global _detector
     access_key = os.environ.get("PICOVOICE_ACCESS_KEY")
     detector = create_detector(access_key)
+    _detector = detector
     mode = _MODE_NAMES.get(type(detector).__name__, "unknown")
     _status(f"listening for wake word 'aanya' ({mode} mode, manager). Ctrl+C to stop.")
 
@@ -261,12 +334,23 @@ def run_forever() -> None:
             # Started here (not earlier) so it shares the one EscListener that
             # owns the terminal, rather than opening a second stdin reader.
             threading.Thread(target=_capture_watcher, args=(esc,), daemon=True).start()
+            pending_command: str | None = None
             while True:
-                # Distinct highlighted banner so you can tell at a glance that
-                # aanya is idle and ready for the wake word (vs. busy working).
-                print(ui.listening_indicator(), file=sys.stderr, flush=True)
-                events.publish("state", phase="listening")
-                command = detector.listen_for_command()
+                if pending_command:
+                    # Spoken over aanya mid-sentence — already captured and
+                    # transcribed, so act on it now rather than making the user
+                    # say the wake word again.
+                    command, pending_command = pending_command, None
+                else:
+                    try:
+                        command = _barge_commands.get_nowait()
+                    except queue.Empty:
+                        # Distinct highlighted banner so you can tell at a glance
+                        # that aanya is idle and ready for the wake word (vs.
+                        # busy working).
+                        print(ui.listening_indicator(), file=sys.stderr, flush=True)
+                        events.publish("state", phase="listening")
+                        command = detector.listen_for_command()
                 if not command.strip():
                     _status("heard the wake word but no command — listening again.")
                     events.publish("state", phase="idle")
@@ -287,7 +371,7 @@ def run_forever() -> None:
                     answer = analyze(snip["image"], command, snip["context"])
                     _status(f"answer: {answer}")
                     events.publish("answer", text=answer)
-                    _speak_and_settle(answer)
+                    pending_command = _speak_and_settle(answer) or None
                     continue
 
                 if esc.enabled:
@@ -348,7 +432,8 @@ def run_forever() -> None:
                     exc = outcome["error"]
                     _status(f"error: {exc}")
                     events.publish("notice", text="Something went wrong")
-                    _speak_and_settle("Sorry, something went wrong with that.")
+                    pending_command = _speak_and_settle(
+                        "Sorry, something went wrong with that.") or None
                     continue
 
                 answer = outcome.get("answer", "")
@@ -360,7 +445,7 @@ def run_forever() -> None:
 
                 _status(f"answer: {answer}")
                 events.publish("answer", text=answer)
-                _speak_and_settle(answer)
+                pending_command = _speak_and_settle(answer) or None
     except KeyboardInterrupt:
         _status("stopping.")
     finally:

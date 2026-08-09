@@ -74,6 +74,14 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
 
     chosen_model = (model or "").strip() or _DEFAULT_MODEL
 
+    # The orchestrator loads .env (which contains ANTHROPIC_API_KEY) into
+    # os.environ at startup, and Claude Code always prefers an API key env var
+    # over the user's OAuth subscription login — so stripping it makes headless
+    # runs bill to the user's Claude subscription instead of API credits.
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("ANTHROPIC_AUTH_TOKEN", None)
+
     try:
         proc = subprocess.Popen(
             [
@@ -88,6 +96,7 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
                 "--dangerously-skip-permissions",
             ],
             cwd=cwd,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

@@ -4,6 +4,7 @@ from .. import markdown_lite
 import subprocess
 import sys
 import tempfile
+import threading
 import wave
 
 from openai import OpenAI
@@ -25,6 +26,41 @@ _DEFAULT_INSTRUCTIONS = (
 
 _client: OpenAI | None = None
 
+# The running `afplay` process, so playback can be cut short. Barge-in (the
+# user talking over aanya) needs to stop the audio the instant it's detected;
+# without a handle on the process there is nothing to stop.
+_player: subprocess.Popen | None = None
+_player_lock = threading.Lock()
+_interrupted = threading.Event()
+_in_flight = threading.Event()   # a speak() call is somewhere between entry and exit
+
+
+def stop_playback() -> bool:
+    """Cut off whatever is being spoken right now. Safe to call at any time,
+    from any thread; a no-op when nothing is playing. Returns whether it
+    actually stopped something."""
+    with _player_lock:
+        if not _in_flight.is_set():
+            return False  # nothing being spoken; leave the flag alone
+        # Set the flag even when no process is playing yet: generating the
+        # audio takes seconds (measured ~4s for a long reply), and an
+        # interruption during that window has to abort the playback that is
+        # about to start, not be silently dropped.
+        _interrupted.set()
+        proc = _player
+        if proc is None or proc.poll() is not None:
+            return True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return True
+
+
+def was_interrupted() -> bool:
+    """Whether the last speak() call was cut short rather than finishing."""
+    return _interrupted.is_set()
+
 
 def _get_client() -> OpenAI:
     global _client
@@ -36,7 +72,7 @@ def _get_client() -> OpenAI:
     return _client
 
 
-def speak(text: str, instructions: str | None = None) -> None:
+def speak(text: str, instructions: str | None = None) -> bool:
     """Speak text aloud via OpenAI's TTS API.
 
     The full clip is generated, written to a temp WAV, and played by macOS's
@@ -47,6 +83,11 @@ def speak(text: str, instructions: str | None = None) -> None:
     plays in its own process, so playback stays perfectly smooth no matter what
     Python is doing. `instructions` steers delivery (tone/emotion/pronunciation).
     """
+    # Fresh call, fresh state. Without this the flag latches: one barge-in
+    # would leave _interrupted set forever, and the guard before Popen below
+    # would then abort EVERY later clip — she would simply stop speaking.
+    _interrupted.clear()
+    _in_flight.set()
     # Strip formatting before it reaches TTS. aanya's replies are now
     # allowed to contain markdown so the HUD can render them, which means
     # the speech layer has to remove it — otherwise the reader either
@@ -54,7 +95,8 @@ def speak(text: str, instructions: str | None = None) -> None:
     # stumbles over it.
     text = markdown_lite.to_plain_text(text).strip()
     if not text:
-        return
+        _in_flight.clear()
+        return True
     voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)
     instr = instructions or os.environ.get("VOICE_TTS_INSTRUCTIONS") or _DEFAULT_INSTRUCTIONS
     path: str | None = None
@@ -74,7 +116,7 @@ def speak(text: str, instructions: str | None = None) -> None:
 
         usable = len(buf) - (len(buf) % 2)  # whole int16 samples only
         if not usable:
-            return
+            return True
 
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
             path = tmp.name
@@ -85,13 +127,27 @@ def speak(text: str, instructions: str | None = None) -> None:
             wav.writeframes(bytes(buf[:usable]))
 
         # Native out-of-process playback: smooth regardless of Python/GIL load.
-        # Blocks until playback finishes (same contract callers rely on).
-        subprocess.run(["afplay", path], check=False)
+        # Popen rather than run() so the process can be killed mid-clip; this
+        # still blocks until playback finishes, which is the contract callers
+        # rely on (the settle delay and the mic resuming both depend on it).
+        global _player
+        with _player_lock:
+            if _interrupted.is_set():
+                return False  # interrupted before playback even began
+            _player = subprocess.Popen(["afplay", path])
+        try:
+            _player.wait()
+        finally:
+            with _player_lock:
+                _player = None
+        return not _interrupted.is_set()
     except Exception as exc:
         print(f"[voice] warning: TTS failed: {exc}", file=sys.stderr)
     finally:
+        _in_flight.clear()
         if path:
             try:
                 os.unlink(path)
             except OSError:
                 pass
+    return not _interrupted.is_set()

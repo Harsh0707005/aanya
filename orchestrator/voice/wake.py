@@ -151,6 +151,15 @@ class OpenWakeWordDetector:
         embedding = self._features.embed_clips(np.stack([window]), batch_size=1).astype("float32")
         return float(self._session.run(None, {self._input_name: embedding})[0].flatten()[0])
 
+    def scorer(self, min_peak: float | None = None) -> "WakeScorer":
+        """A frame-by-frame wake detector for a caller that owns its own mic
+        stream (barge-in does). Shares this detector's model and its tuned
+        run/threshold/energy rules, so the two can never drift apart.
+
+        `min_peak` overrides the loudness bar — barge-in raises it to sit above
+        aanya's own voice coming back through the mic."""
+        return WakeScorer(self, min_peak)
+
     def _wait_for_wake_word(self) -> bytes:
         """Blocks until the wake word fires; returns the trailing
         `_LEAD_IN_SECONDS` of the rolling buffer at that moment, as raw
@@ -312,3 +321,57 @@ def create_detector(access_key: str | None):
             )
 
     return FallbackWakeDetector()
+
+
+class WakeScorer:
+    """Feeds audio blocks in, reports when the wake word fires.
+
+    Pulled out of OpenWakeWordDetector._wait_for_wake_word so barge-in can
+    apply the SAME sustained-run rule (a run above the sustain level with at
+    least one frame past the real threshold — a genuine "aanya" decays as it
+    slides back through the window, measured 0.975 / 0.948 / 0.516, so
+    requiring consecutive frames all above 0.8 would miss every one) without
+    copying it. The only thing barge-in changes is the loudness bar.
+    """
+
+    def __init__(self, detector: "OpenWakeWordDetector", min_peak: float | None = None) -> None:
+        import numpy as np
+
+        self._d = detector
+        self._np = np
+        self.min_peak = detector._MIN_PEAK_RMS if min_peak is None else min_peak
+        self.buffer = np.zeros(detector._WINDOW_SAMPLES, dtype=np.int16)
+        self._run = 0
+        self._run_best = 0.0
+        self.last_peak = 0.0
+
+    @property
+    def step_samples(self) -> int:
+        return self._d._STEP_SAMPLES
+
+    def reset(self) -> None:
+        self.buffer[:] = 0
+        self._run = 0
+        self._run_best = 0.0
+
+    def feed(self, block) -> bool:
+        """True when the wake word has just fired for this block."""
+        self.buffer = self._np.concatenate([self.buffer[len(block):], block])
+        score = self._d._score(self.buffer)
+        if score < self._d._SUSTAIN_THRESHOLD:
+            self._run, self._run_best = 0, 0.0
+            return False
+        self._run += 1
+        self._run_best = max(self._run_best, score)
+        if self._run < self._d._CONSECUTIVE_HITS or self._run_best < self._d._THRESHOLD:
+            return False
+        peak = self._d._peak_energy(self.buffer)
+        self.last_peak = peak
+        if peak < self.min_peak:
+            self._run, self._run_best = 0, 0.0
+            return False
+        self._run, self._run_best = 0, 0.0
+        return True
+
+    def lead_in(self, seconds: float) -> bytes:
+        return self.buffer[-int(seconds * SAMPLE_RATE):].tobytes()
