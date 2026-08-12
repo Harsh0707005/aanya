@@ -178,7 +178,7 @@ func createMultiOutput(blackHoleUID: String, speakerUID: String, name: String, u
     let desc: [String: Any] = [
         kAudioAggregateDeviceNameKey as String: name,
         kAudioAggregateDeviceUIDKey as String: uid,
-        kAudioAggregateDeviceIsPrivateKey as String: true,
+        kAudioAggregateDeviceIsPrivateKey as String: false,
         // false => Multi-Output (same signal to every subdevice) so the user
         // keeps hearing audio on the speakers while BlackHole also receives it.
         kAudioAggregateDeviceIsStackedKey as String: false,
@@ -725,6 +725,17 @@ def _helper_ok() -> bool:
     return _helper_path().is_file() and os.access(_helper_path(), os.X_OK)
 
 
+def _helper_source_current() -> bool:
+    """True when the on-disk helper source matches the embedded Swift source,
+    so setup can detect and rebuild a stale compiled binary after an
+    embedded-source edit (private aggregate device fix, etc.)."""
+    src = _bin_dir() / "audio_router.swift"
+    try:
+        return src.is_file() and src.read_text(encoding="utf-8") == _SWIFT_HELPER_SOURCE
+    except OSError:
+        return False
+
+
 def _helper_cmd(*args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]:
     return _run([str(_helper_path()), *args], timeout=timeout)
 
@@ -917,7 +928,7 @@ def _transcribe_file(path: Path) -> dict[str, Any]:
         result = client.audio.transcriptions.create(
             model=_TRANSCRIBE_MODEL,
             file=fh,
-            response_format="verbose_json",
+            response_format="json",
             timestamp_granularities=["segment"],
         )
     # SDK may return object or dict-like
@@ -1180,8 +1191,8 @@ def _action_setup() -> str:
         conn.close()
         report["steps"].append({"database": "ok", "table": "meetings"})
 
-    # Swift helper
-    if _helper_ok():
+    # Swift helper (recompile if missing OR the embedded source changed)
+    if _helper_ok() and _helper_source_current():
         report["steps"].append({"audio_router": "ok", "path": str(_helper_path())})
     else:
         err = _compile_helper()
