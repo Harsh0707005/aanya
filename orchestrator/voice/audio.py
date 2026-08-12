@@ -163,9 +163,10 @@ _START_TIMEOUT_S = 8.0
 # Hard cap on a single utterance. This is a RUNAWAY SAFETY NET only (stuck mic,
 # endless background noise) — NOT the normal way a recording ends. Normal
 # commands end on _SILENCE_DURATION_S of silence, so this must be generous
-# enough to never truncate someone who is still actively speaking. 15s was too
-# low: it cut off long spoken commands mid-sentence even with no pause.
-_MAX_UTTERANCE_S = 60.0
+# enough to never truncate someone who is still actively speaking. Raised
+# 15s → 60s → 180s (3 minutes): 15s cut off long commands mid-sentence; 60s
+# was still tight for very long continuous speech.
+_MAX_UTTERANCE_S = 180.0
 _MIN_UTTERANCE_S = 0.3
 
 

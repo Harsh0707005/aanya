@@ -64,7 +64,7 @@ def test_stop_request_ends_a_recording_endpointing_would_not(loud_mic):
     started = time.time()
     pcm = audio.record_utterance()
     elapsed = time.time() - started
-    # Would otherwise run to the 60s hard cap.
+    # Would otherwise run to the 180s hard cap.
     assert elapsed < 5, f"recording did not stop early ({elapsed:.1f}s)"
     assert pcm, "audio captured before the stop should be kept"
 
