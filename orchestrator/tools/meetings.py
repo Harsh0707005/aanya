@@ -1,7 +1,8 @@
 """Record, transcribe, analyze, store, and search meetings on this Mac.
 
-Captures mic + system audio (via BlackHole / multi-output device), transcribes
-with OpenAI, analyzes with an LLM, and stores structured records in Postgres.
+Captures mic (ffmpeg) + system audio (Core Audio Process Tap — does NOT
+hijack the default output device), transcribes with OpenAI, analyzes with an
+LLM, and stores structured records in Postgres.
 """
 
 from __future__ import annotations
@@ -91,11 +92,13 @@ CREATE INDEX IF NOT EXISTS meetings_started_at_idx ON meetings (started_at DESC)
 CREATE INDEX IF NOT EXISTS meetings_title_idx ON meetings (lower(title));
 """
 
-# Embedded Swift helper: create/destroy a private Multi-Output device and
-# get/set the system default output. Compiled on demand by setup/start.
+# Embedded Swift helper: Process Tap system-audio capture (does NOT change
+# the default output device) + get/set/list/destroy helpers. Compiled on
+# demand by setup/start whenever the embedded source changes.
 _SWIFT_HELPER_SOURCE = r'''
 import Foundation
 import CoreAudio
+import AudioToolbox
 
 func die(_ msg: String) -> Never {
     fputs("error: \(msg)\n", stderr)
@@ -172,31 +175,36 @@ func setDefaultOutput(uid: String) {
     if status != noErr { die("set default output failed: \(status)") }
 }
 
+// Legacy multi-output (kept for destroy of leftover devices from older builds).
+// Speakers MUST be listed first; BlackHole second with drift compensation.
+// Even then, macOS often only feeds the first subdevice — do NOT use for capture.
 func createMultiOutput(blackHoleUID: String, speakerUID: String, name: String, uid: String) {
-    let sub1: [String: Any] = [kAudioSubDeviceUIDKey as String: blackHoleUID]
-    let sub2: [String: Any] = [kAudioSubDeviceUIDKey as String: speakerUID]
+    if blackHoleUID == speakerUID {
+        die("speaker UID is a BlackHole/virtual device — nothing to pass through")
+    }
+    let subSpeaker: [String: Any] = [kAudioSubDeviceUIDKey as String: speakerUID]
+    let subBlackHole: [String: Any] = [
+        kAudioSubDeviceUIDKey as String: blackHoleUID,
+        kAudioSubDeviceDriftCompensationKey as String: 1,
+    ]
     let desc: [String: Any] = [
         kAudioAggregateDeviceNameKey as String: name,
         kAudioAggregateDeviceUIDKey as String: uid,
         kAudioAggregateDeviceIsPrivateKey as String: false,
-        // false => Multi-Output (same signal to every subdevice) so the user
-        // keeps hearing audio on the speakers while BlackHole also receives it.
         kAudioAggregateDeviceIsStackedKey as String: false,
         kAudioAggregateDeviceMainSubDeviceKey as String: speakerUID,
-        kAudioAggregateDeviceSubDeviceListKey as String: [sub1, sub2],
+        kAudioAggregateDeviceClockDeviceKey as String: speakerUID,
+        // Physical speakers FIRST — required by macOS for audible pass-through.
+        kAudioAggregateDeviceSubDeviceListKey as String: [subSpeaker, subBlackHole],
     ]
-    let cfDesc = desc as CFDictionary
     var aggID = AudioObjectID(0)
-    let status = AudioHardwareCreateAggregateDevice(cfDesc, &aggID)
+    let status = AudioHardwareCreateAggregateDevice(desc as CFDictionary, &aggID)
     if status != noErr { die("AudioHardwareCreateAggregateDevice failed: \(status)") }
     print(uid)
 }
 
 func destroyDevice(uid: String) {
-    guard let (id, _) = findDevice(named: uid) else {
-        // Already gone — treat as success for idempotent restore.
-        return
-    }
+    guard let (id, _) = findDevice(named: uid) else { return }
     var deviceID = id
     let status = AudioHardwareDestroyAggregateDevice(deviceID)
     if status != noErr { die("destroy aggregate failed: \(status)") }
@@ -210,9 +218,206 @@ func listAudio() {
     }
 }
 
+// MARK: - Process Tap system-audio capture (does NOT change default output)
+
+final class CaptureState: @unchecked Sendable {
+    var stopRequested = false
+    var peak: Float = 0
+    var frames: Int = 0
+    let au: AudioUnit
+    let file: ExtAudioFileRef
+    init(au: AudioUnit, file: ExtAudioFileRef) {
+        self.au = au
+        self.file = file
+    }
+}
+
+func captureSystem(to path: String) {
+    // Global stereo tap of all processes, unmuted so the user keeps hearing
+    // their normal speakers. Default output device is never changed.
+    let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: [AudioObjectID]())
+    tapDesc.name = "Aanya Meeting Tap"
+    tapDesc.isPrivate = true
+    tapDesc.muteBehavior = CATapMuteBehavior(rawValue: 0)! // unmuted
+
+    var tapID = AudioObjectID()
+    var status = AudioHardwareCreateProcessTap(tapDesc, &tapID)
+    if status != noErr { die("AudioHardwareCreateProcessTap failed: \(status)") }
+
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioTapPropertyUID,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var tapUIDRef: CFString? = nil
+    var sz = UInt32(MemoryLayout<CFString?>.size)
+    status = AudioObjectGetPropertyData(tapID, &addr, 0, nil, &sz, &tapUIDRef)
+    guard status == noErr, let tapUID = tapUIDRef as String? else {
+        AudioHardwareDestroyProcessTap(tapID)
+        die("could not read tap UID")
+    }
+
+    let aggUID = "aanya.meeting.tap.\(UUID().uuidString)"
+    let aggDesc: [String: Any] = [
+        kAudioAggregateDeviceNameKey as String: "Aanya Meeting Tap Device",
+        kAudioAggregateDeviceUIDKey as String: aggUID,
+        kAudioAggregateDeviceIsPrivateKey as String: true,
+        kAudioAggregateDeviceIsStackedKey as String: false,
+        kAudioAggregateDeviceTapListKey as String: [[
+            kAudioSubTapUIDKey as String: tapUID,
+            kAudioSubTapDriftCompensationKey as String: true,
+        ]],
+    ]
+    var aggID = AudioObjectID(0)
+    status = AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &aggID)
+    if status != noErr {
+        AudioHardwareDestroyProcessTap(tapID)
+        die("AudioHardwareCreateAggregateDevice (tap) failed: \(status)")
+    }
+
+    var acd = AudioComponentDescription(
+        componentType: kAudioUnitType_Output,
+        componentSubType: kAudioUnitSubType_HALOutput,
+        componentManufacturer: kAudioUnitManufacturer_Apple,
+        componentFlags: 0, componentFlagsMask: 0)
+    guard let comp = AudioComponentFindNext(nil, &acd) else {
+        AudioHardwareDestroyAggregateDevice(aggID)
+        AudioHardwareDestroyProcessTap(tapID)
+        die("HAL output component not found")
+    }
+    var au: AudioUnit?
+    AudioComponentInstanceNew(comp, &au)
+    guard let audioUnit = au else {
+        AudioHardwareDestroyAggregateDevice(aggID)
+        AudioHardwareDestroyProcessTap(tapID)
+        die("could not create AudioUnit")
+    }
+
+    var enable: UInt32 = 1
+    var disable: UInt32 = 0
+    AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_EnableIO,
+                         kAudioUnitScope_Input, 1, &enable,
+                         UInt32(MemoryLayout<UInt32>.size))
+    AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_EnableIO,
+                         kAudioUnitScope_Output, 0, &disable,
+                         UInt32(MemoryLayout<UInt32>.size))
+    var dev = aggID
+    AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_CurrentDevice,
+                         kAudioUnitScope_Global, 0, &dev,
+                         UInt32(MemoryLayout<AudioObjectID>.size))
+
+    // Mono 48 kHz int16 — matches the meetings ffmpeg mic capture format.
+    var asbd = AudioStreamBasicDescription(
+        mSampleRate: 48000,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
+        mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
+    AudioUnitSetProperty(audioUnit, kAudioUnitProperty_StreamFormat,
+                         kAudioUnitScope_Output, 1, &asbd,
+                         UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+
+    unlink(path)
+    var extFile: ExtAudioFileRef?
+    var fileASBD = asbd
+    status = ExtAudioFileCreateWithURL(
+        URL(fileURLWithPath: path) as CFURL,
+        kAudioFileWAVEType,
+        &fileASBD,
+        nil,
+        AudioFileFlags.eraseFile.rawValue,
+        &extFile)
+    guard status == noErr, let file = extFile else {
+        AudioComponentInstanceDispose(audioUnit)
+        AudioHardwareDestroyAggregateDevice(aggID)
+        AudioHardwareDestroyProcessTap(tapID)
+        die("ExtAudioFileCreateWithURL failed: \(status)")
+    }
+
+    let state = CaptureState(au: audioUnit, file: file)
+    let retained = Unmanaged.passRetained(state)
+
+    var cb = AURenderCallbackStruct(
+        inputProc: { (inRefCon, ioActionFlags, inTimeStamp, _, inNumberFrames, _) in
+            let st = Unmanaged<CaptureState>.fromOpaque(inRefCon).takeUnretainedValue()
+            if st.stopRequested { return noErr }
+            var buffer = [Int16](repeating: 0, count: Int(inNumberFrames))
+            return buffer.withUnsafeMutableBufferPointer { buf -> OSStatus in
+                var abl = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(buf.count * MemoryLayout<Int16>.size),
+                        mData: UnsafeMutableRawPointer(buf.baseAddress)
+                    )
+                )
+                var flags = ioActionFlags.pointee
+                let err = AudioUnitRender(st.au, &flags, inTimeStamp, 1, inNumberFrames, &abl)
+                if err != noErr { return err }
+                for s in buf {
+                    let a = abs(Float(s) / 32768.0)
+                    if a > st.peak { st.peak = a }
+                }
+                st.frames += Int(inNumberFrames)
+                return ExtAudioFileWrite(st.file, inNumberFrames, &abl)
+            }
+        },
+        inputProcRefCon: retained.toOpaque()
+    )
+    AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_SetInputCallback,
+                         kAudioUnitScope_Global, 0, &cb,
+                         UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+
+    status = AudioUnitInitialize(audioUnit)
+    if status != noErr {
+        ExtAudioFileDispose(file)
+        AudioComponentInstanceDispose(audioUnit)
+        AudioHardwareDestroyAggregateDevice(aggID)
+        AudioHardwareDestroyProcessTap(tapID)
+        retained.release()
+        die("AudioUnitInitialize failed: \(status)")
+    }
+    status = AudioOutputUnitStart(audioUnit)
+    if status != noErr {
+        ExtAudioFileDispose(file)
+        AudioComponentInstanceDispose(audioUnit)
+        AudioHardwareDestroyAggregateDevice(aggID)
+        AudioHardwareDestroyProcessTap(tapID)
+        retained.release()
+        die("AudioOutputUnitStart failed: \(status)")
+    }
+
+    // Signal handlers — cooperative stop so the WAV is finalized cleanly.
+    signal(SIGINT) { _ in }
+    signal(SIGTERM) { _ in }
+    let sigSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+    let sigSrc2 = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    let stop: () -> Void = {
+        state.stopRequested = true
+        CFRunLoopStop(CFRunLoopGetMain())
+    }
+    sigSrc.setEventHandler(handler: stop)
+    sigSrc2.setEventHandler(handler: stop)
+    sigSrc.resume()
+    sigSrc2.resume()
+
+    print("ready")
+    fflush(stdout)
+
+    // Block until SIGINT/SIGTERM.
+    CFRunLoopRun()
+
+    AudioOutputUnitStop(audioUnit)
+    ExtAudioFileDispose(file)
+    AudioComponentInstanceDispose(audioUnit)
+    AudioHardwareDestroyAggregateDevice(aggID)
+    AudioHardwareDestroyProcessTap(tapID)
+    retained.release()
+    fputs("capture-system done frames=\(state.frames) peak=\(state.peak)\n", stderr)
+}
+
 let args = CommandLine.arguments
 guard args.count >= 2 else {
-    die("usage: audio_router <get-default|set-default|create-multi|destroy|list> ...")
+    die("usage: audio_router <get-default|set-default|create-multi|destroy|list|capture-system> ...")
 }
 
 switch args[1] {
@@ -232,6 +437,9 @@ case "destroy":
     print("ok")
 case "list":
     listAudio()
+case "capture-system":
+    guard args.count >= 3 else { die("capture-system needs an output wav path") }
+    captureSystem(to: args[2])
 default:
     die("unknown command \(args[1])")
 }
@@ -706,7 +914,10 @@ def _compile_helper() -> str | None:
     swiftc = shutil.which("swiftc") or "/usr/bin/swiftc"
     try:
         proc = _run(
-            [swiftc, "-O", "-framework", "CoreAudio", "-framework", "Foundation",
+            [swiftc, "-O",
+             "-framework", "CoreAudio",
+             "-framework", "AudioToolbox",
+             "-framework", "Foundation",
              str(src), "-o", str(helper)],
             timeout=120,
         )
@@ -838,6 +1049,72 @@ def _start_ffmpeg_capture(device_name: str, out_path: Path) -> subprocess.Popen[
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+
+
+def _start_system_capture(out_path: Path) -> subprocess.Popen[str]:
+    """Capture system audio via Process Tap without changing the default output.
+
+    Spawns `audio_router capture-system <path>`, waits for the `ready` handshake,
+    then returns the running process (kill with SIGINT to finalize the WAV).
+    """
+    if not _helper_ok() or not _helper_source_current():
+        err = _compile_helper()
+        if err:
+            raise RuntimeError(err)
+    proc = subprocess.Popen(
+        [str(_helper_path()), "capture-system", str(out_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        text=True,
+        bufsize=1,
+    )
+    # Wait for "ready" (tap + aggregate + AudioUnit started). Cap at 15s.
+    deadline = time.time() + 15
+    line = ""
+    assert proc.stdout is not None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else "") or ""
+            raise RuntimeError(
+                f"capture-system exited early (code {proc.returncode}): {err.strip()}"
+            )
+        try:
+            import select
+
+            r, _, _ = select.select([proc.stdout], [], [], 0.2)
+            if not r:
+                continue
+            line = proc.stdout.readline().strip()
+        except Exception:
+            line = proc.stdout.readline().strip()
+        if line == "ready":
+            return proc
+        if line.startswith("error:"):
+            raise RuntimeError(line)
+    _kill_pid(proc.pid)
+    raise RuntimeError("capture-system did not become ready within 15s")
+
+
+def _cleanup_stale_meeting_devices() -> None:
+    """Destroy leftover Aanya multi-output / tap aggregate devices from prior runs."""
+    if not _helper_ok():
+        return
+    try:
+        listed = _helper_cmd("list")
+    except Exception:
+        return
+    for line in (listed.stdout or "").splitlines():
+        if "\t" not in line:
+            continue
+        name, uid = line.split("\t", 1)
+        low = name.lower()
+        if "aanya" in low and ("meeting" in low or "capture" in low or "tap" in low):
+            try:
+                _helper_cmd("destroy", uid.strip())
+            except Exception:
+                pass
 
 
 def _merge_wavs(mic: Path, system: Path, out: Path) -> str | None:
@@ -1112,72 +1389,24 @@ def _action_setup() -> str:
     else:
         report["steps"].append({"ffmpeg": "ok", "path": str(ffmpeg_path)})
 
-    # BlackHole 2ch — brew cask runs `sudo /usr/sbin/installer`, which hangs
-    # forever waiting for a password in this non-interactive agent context.
-    # Only attempt the install when passwordless sudo is already available.
+    # BlackHole 2ch is OPTIONAL now — system audio is captured via Core Audio
+    # Process Tap, which does not require BlackHole or changing the default
+    # output. Keep the install/check as a best-effort note for older setups.
     if _blackhole_installed() or _blackhole_pkg_present():
         report["steps"].append({
             "blackhole": "ok" if _blackhole_installed() else "installed_needs_reboot",
             "visible_to_ffmpeg": _blackhole_installed(),
             "pkg_present": _blackhole_pkg_present(),
+            "note": "optional — Process Tap is used for system-audio capture",
         })
     else:
-        brew = Path(_BREW) if Path(_BREW).is_file() else shutil.which("brew")
-        if not brew:
-            report["steps"].append({
-                "blackhole": "missing",
-                "detail": (
-                    "brew not found. Install Homebrew, then run: "
-                    f"{_BLACKHOLE_MANUAL_INSTALL}"
-                ),
-                "manual_command": _BLACKHOLE_MANUAL_INSTALL,
-            })
-            report["ok"] = False
-        elif not _passwordless_sudo_ok():
-            report["steps"].append(_blackhole_needs_admin_error())
-            report["ok"] = False
-        else:
-            try:
-                # Passwordless sudo confirmed — still cap the wait so a stuck
-                # installer cannot hang the task indefinitely.
-                proc = _run(
-                    [str(brew), "install", "--cask", "blackhole-2ch"],
-                    timeout=120,
-                )
-                installed = proc.returncode == 0 or _blackhole_pkg_present()
-                report["steps"].append({
-                    "blackhole_install": "ok" if installed else "failed",
-                    "detail": (proc.stderr or proc.stdout or "")[-500:],
-                    "manual_command": _BLACKHOLE_MANUAL_INSTALL,
-                    "note": (
-                        "BlackHole often requires a reboot (or logout) before "
-                        "it appears as an audio device."
-                        if installed
-                        else (
-                            "brew cask install failed. Try manually: "
-                            f"{_BLACKHOLE_MANUAL_INSTALL}"
-                        )
-                    ),
-                })
-                if not installed:
-                    report["ok"] = False
-            except subprocess.TimeoutExpired:
-                report["steps"].append({
-                    "blackhole_install": "failed",
-                    "detail": (
-                        "brew install --cask blackhole-2ch timed out after 120s. "
-                        f"Install manually: {_BLACKHOLE_MANUAL_INSTALL}"
-                    ),
-                    "manual_command": _BLACKHOLE_MANUAL_INSTALL,
-                })
-                report["ok"] = False
-            except Exception as exc:
-                report["steps"].append({
-                    "blackhole_install": "failed",
-                    "detail": str(exc),
-                    "manual_command": _BLACKHOLE_MANUAL_INSTALL,
-                })
-                report["ok"] = False
+        report["steps"].append({
+            "blackhole": "skipped_optional",
+            "detail": (
+                "BlackHole is not required. System audio is captured via "
+                "macOS Process Tap without changing the default output device."
+            ),
+        })
 
     # DB table
     conn = _connect()
@@ -1206,7 +1435,6 @@ def _action_setup() -> str:
         report["ok"]
         and (shutil.which("ffmpeg") or Path(_FFMPEG).is_file())
         and _helper_ok()
-        and (_blackhole_installed() or _blackhole_pkg_present())
     )
     return json.dumps(report, indent=2)
 
@@ -1229,22 +1457,13 @@ def _action_start(
     _ensure_dirs()
     if not (shutil.which("ffmpeg") or Path(_FFMPEG).is_file()):
         return "error: ffmpeg not found — run action=setup first"
-    if not _helper_ok():
+    # Recompile helper whenever the embedded Swift source changed (Process Tap
+    # fix, etc.) — start used to only compile when the binary was missing,
+    # which left a stale helper in place after source edits.
+    if not _helper_ok() or not _helper_source_current():
         err = _compile_helper()
         if err:
             return err
-    if not _blackhole_installed():
-        if _blackhole_pkg_present():
-            return (
-                "error: BlackHole is installed but not visible to CoreAudio/ffmpeg yet. "
-                "Reboot (or log out/in), then retry. Run action=setup for details."
-            )
-        setup = json.loads(_action_setup())
-        if not _blackhole_installed():
-            return (
-                "error: BlackHole 2ch is not available. "
-                f"setup report: {json.dumps(setup)}"
-            )
 
     # Ensure DB table exists (best-effort — recording can proceed; stop needs DB)
     conn = _connect()
@@ -1257,77 +1476,55 @@ def _action_start(
         title = f"Meeting {now.strftime('%Y-%m-%d %H:%M')}"
     parts = list(participants or [])
 
-    # Route default output through Multi-Output (BlackHole + speakers)
+    # Snapshot the current default output for status/diagnostics only — Process
+    # Tap capture does NOT change it (that was the audio-hijack bug).
+    previous_uid = ""
     try:
         prev = _helper_cmd("get-default")
-        if prev.returncode != 0:
-            return f"error: could not read default output: {(prev.stderr or prev.stdout).strip()}"
-        previous_uid = (prev.stdout or "").strip()
+        if prev.returncode == 0:
+            previous_uid = (prev.stdout or "").strip()
+    except Exception:
+        pass
+    _cleanup_stale_meeting_devices()
 
-        listed = _helper_cmd("list")
-        lines = (listed.stdout or "").splitlines()
-        bh_uid = sp_uid = None
-        for line in lines:
-            if "\t" not in line:
-                continue
-            name, uid = line.split("\t", 1)
-            low = name.lower()
-            if bh_uid is None and "blackhole" in low:
-                bh_uid = uid.strip()
-            if sp_uid is None and (
-                "speaker" in low or "headphones" in low or "macbook" in low
-            ) and "blackhole" not in low and "multi" not in low:
-                # Prefer the current default as the hear-through device
-                if uid.strip() == previous_uid:
-                    sp_uid = uid.strip()
-        if sp_uid is None:
-            sp_uid = previous_uid
-        if bh_uid is None:
-            return "error: could not find BlackHole device UID via audio_router list"
-
-        created = _helper_cmd(
-            "create-multi", bh_uid, sp_uid, "Aanya Meeting Capture",
-        )
-        if created.returncode != 0:
-            return f"error: create multi-output failed: {(created.stderr or created.stdout).strip()}"
-        multi_uid = (created.stdout or "").strip().splitlines()[-1].strip()
-        setd = _helper_cmd("set-default", multi_uid)
-        if setd.returncode != 0:
-            _helper_cmd("destroy", multi_uid)
-            return f"error: could not set multi-output as default: {(setd.stderr or setd.stdout).strip()}"
-    except Exception as exc:
-        return f"error: audio routing failed: {exc}"
-
-    # Start dual ffmpeg captures
     raw_dir = _raw_root() / meeting_id
     raw_dir.mkdir(parents=True, exist_ok=True)
     mic_name = _pick_mic_name()
-    bh_name = _pick_blackhole_name()
     if not mic_name:
-        _restore_audio(previous_uid, multi_uid)
         return "error: no microphone device found for ffmpeg avfoundation"
-    if not bh_name:
-        _restore_audio(previous_uid, multi_uid)
-        return "error: BlackHole not listed in ffmpeg avfoundation devices"
 
     mic_path = raw_dir / "mic.wav"
     system_path = raw_dir / "system.wav"
+    sys_proc: subprocess.Popen[str] | None = None
+    mic_proc: subprocess.Popen[bytes] | None = None
     try:
+        # System audio via Process Tap (leaves speakers as the default output).
+        sys_proc = _start_system_capture(system_path)
         mic_proc = _start_ffmpeg_capture(mic_name, mic_path)
-        sys_proc = _start_ffmpeg_capture(bh_name, system_path)
     except Exception as exc:
-        _restore_audio(previous_uid, multi_uid)
-        return f"error: failed to start ffmpeg: {exc}"
+        if sys_proc is not None:
+            _kill_pid(sys_proc.pid)
+        if mic_proc is not None:
+            _kill_pid(mic_proc.pid)
+        return f"error: failed to start capture: {exc}"
 
     time.sleep(0.6)
     if mic_proc.poll() is not None or sys_proc.poll() is not None:
         _kill_pid(mic_proc.pid)
         _kill_pid(sys_proc.pid)
-        _restore_audio(previous_uid, multi_uid)
         return (
-            "error: ffmpeg exited immediately — check mic/BlackHole device names "
-            f"(mic={mic_name!r}, system={bh_name!r})"
+            "error: capture exited immediately — check mic device / Process Tap "
+            f"(mic={mic_name!r})"
         )
+
+    # Confirm we did NOT hijack the default output.
+    default_during = previous_uid
+    try:
+        cur = _helper_cmd("get-default")
+        if cur.returncode == 0:
+            default_during = (cur.stdout or "").strip()
+    except Exception:
+        pass
 
     state = {
         "id": meeting_id,
@@ -1341,9 +1538,11 @@ def _action_start(
         "mic_pid": mic_proc.pid,
         "system_pid": sys_proc.pid,
         "previous_output_uid": previous_uid,
-        "multi_output_uid": multi_uid,
+        "multi_output_uid": None,  # Process Tap path — no multi-output hijack
+        "capture_mode": "process_tap",
         "mic_device": mic_name,
-        "system_device": bh_name,
+        "system_device": "process_tap",
+        "default_output_during": default_during,
         "status": "recording",
     }
     _write_active(state)
@@ -1375,14 +1574,22 @@ def _action_start(
         "participants": parts,
         "started_at": state["started_at"],
         "raw_dir": str(raw_dir),
+        "default_output": default_during,
         "message": (
-            "Recording mic + system audio. You should still hear your speakers "
-            "normally. Call action=stop when the meeting ends."
+            "Recording mic + system audio via Process Tap. Your normal speaker/"
+            "output device stays active (not switched to an Aanya capture device). "
+            "Call action=stop when the meeting ends."
         ),
     }, indent=2)
 
 
 def _restore_audio(previous_uid: str | None, multi_uid: str | None) -> None:
+    """Best-effort restore after a legacy multi-output recording.
+
+    Process Tap capture never changes the default output, so this is a no-op
+    for new recordings. Kept so stop() still cleans up any leftover aggregate
+    from an older build that did hijack the default.
+    """
     try:
         if previous_uid:
             _helper_cmd("set-default", previous_uid)
@@ -1393,6 +1600,7 @@ def _restore_audio(previous_uid: str | None, multi_uid: str | None) -> None:
             _helper_cmd("destroy", multi_uid)
     except Exception:
         pass
+    _cleanup_stale_meeting_devices()
 
 
 def _wait_files_flush(paths: list[Path], seconds: float = 2.0) -> None:
@@ -1871,13 +2079,15 @@ register(
         name="meetings",
         description=(
             "Record, transcribe, analyze, store, and search the user's meetings on this Mac. "
-            "Records the mic AND system audio via ffmpeg/BlackHole while the user keeps hearing "
-            "their audio normally; after the meeting ends it transcribes via OpenAI's API, runs "
-            "an LLM analysis pass, and stores a structured record (summary, key topics, decisions, "
-            "action items, full timestamped transcript) in the orchestrator's Postgres DB — the DB "
-            "is the source of truth, audio files are temporary. Actions: setup, start, stop, status, "
-            "list, get, search, delete, process. Use for anything about recording a meeting, "
-            "ending/transcribing one, or recalling what was discussed in a past meeting."
+            "Records the mic (ffmpeg) AND system audio (macOS Process Tap — does NOT switch "
+            "the default output to an Aanya capture device; speakers keep working normally); "
+            "after the meeting ends it transcribes via OpenAI's API, runs an LLM analysis "
+            "pass, and stores a structured record (summary, key topics, decisions, action "
+            "items, full timestamped transcript) in the orchestrator's Postgres DB — the DB "
+            "is the source of truth, audio files are temporary. Actions: setup, start, stop, "
+            "status, list, get, search, delete, process. Use for anything about recording a "
+            "meeting, ending/transcribing one, or recalling what was discussed in a past "
+            "meeting."
         ),
         parameters={
             "type": "object",
@@ -1886,14 +2096,16 @@ register(
                     "type": "string",
                     "enum": sorted(_VALID_ACTIONS),
                     "description": (
-                        "setup: verify/install ffmpeg, BlackHole, dirs, DB table, compile "
-                        "audio helper. start: begin recording (optional title/participants/notes) "
-                        "— refuses if already recording. stop: end recording, restore audio, "
-                        "transcribe+analyze+store. status: live recording / processing state. "
-                        "list: recent meetings (limit, start_date, end_date). get: full record "
-                        "by meeting_id or fuzzy title. search: full-text over title/summary/"
-                        "transcript (query). delete: remove by meeting_id. process: retry "
-                        "transcription+analysis for a failed meeting that still has raw audio."
+                        "setup: verify/install ffmpeg, dirs, DB table, compile audio helper "
+                        "(BlackHole is optional/legacy). start: begin recording (optional "
+                        "title/participants/notes) — refuses if already recording; leaves "
+                        "the user's normal output device active. stop: end recording, "
+                        "transcribe+analyze+store. status: live recording / processing "
+                        "state. list: recent meetings (limit, start_date, end_date). get: "
+                        "full record by meeting_id or fuzzy title. search: full-text over "
+                        "title/summary/transcript (query). delete: remove by meeting_id. "
+                        "process: retry transcription+analysis for a failed meeting that "
+                        "still has raw audio."
                     ),
                 },
                 "title": {
