@@ -7,7 +7,7 @@ from collections import deque
 import numpy as np
 import sounddevice as sd
 
-from . import events
+from . import aec, events
 
 # A short, quiet built-in macOS sound (~0.56s) — played the instant the wake
 # word fires and the assistant starts listening, so there's audible
@@ -423,6 +423,12 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
     `speaker_level` is how loud the user was measured to be a moment ago (the
     wake detector knows this); passing it lets other voices in the room be
     discounted from the very first block.
+
+    Every block is passed through `aec.cancel_echo()` before anything else
+    touches it, so whatever the Mac's own speakers are playing (a video, a
+    call, anything) is cancelled out before it can reach endpointing or STT —
+    see `aec.py`. That call is a no-op pass-through whenever AEC isn't
+    available, so behavior is unchanged wherever it can't run.
     """
     block_size = int(SAMPLE_RATE * block_ms / 1000)
     max_blocks = int(_MAX_UTTERANCE_S * 1000 / block_ms)
@@ -433,6 +439,7 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
     # Clear first: a keypress left over from a previous utterance must not
     # instantly end this one.
     stop_requested.clear()
+    aec.begin_capture()
     capture_active.set()  # tell the announcer not to speak over the user
     try:
         with sd.InputStream(
@@ -449,6 +456,7 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
                     break
                 block, _overflow = stream.read(block_size)
                 block = block.reshape(-1)
+                block = aec.cancel_echo(block)
                 energy = _rms(block)
                 # Feed the live waveform. This RMS is already computed for
                 # endpointing, so one bar of the visualiser costs nothing

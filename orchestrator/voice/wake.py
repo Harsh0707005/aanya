@@ -2,6 +2,7 @@ import difflib
 import sys
 from pathlib import Path
 
+from . import aec
 from .audio import SAMPLE_RATE, _rms, record_utterance, speaking
 from .stt import transcribe_pcm16
 
@@ -44,6 +45,13 @@ class PorcupineWakeDetector:
     def _wait_for_wake_word(self) -> None:
         import sounddevice as sd
 
+        # AEC's tap + Speex filter are hardwired to audio.SAMPLE_RATE
+        # (16 kHz). Porcupine is too in practice, but if a build ever
+        # diverged, cancelling at the wrong rate would corrupt the frame —
+        # skip AEC rather than damage detection.
+        use_aec = self._porcupine.sample_rate == SAMPLE_RATE
+        if use_aec:
+            aec.begin_capture()
         with sd.InputStream(
             samplerate=self._porcupine.sample_rate,
             channels=1,
@@ -52,7 +60,10 @@ class PorcupineWakeDetector:
         ) as stream:
             while True:
                 block, _overflow = stream.read(self._porcupine.frame_length)
-                if self._porcupine.process(block.reshape(-1)) >= 0:
+                block = block.reshape(-1)
+                if use_aec:
+                    block = aec.cancel_echo(block)
+                if self._porcupine.process(block) >= 0:
                     return
 
     def listen_for_command(self) -> str:
@@ -172,6 +183,7 @@ class OpenWakeWordDetector:
         lead_in_samples = int(self._LEAD_IN_SECONDS * SAMPLE_RATE)
         run = 0          # consecutive frames above the sustain level
         run_best = 0.0   # best score within the current run
+        aec.begin_capture()
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
@@ -184,11 +196,19 @@ class OpenWakeWordDetector:
                 # While aanya is speaking, drain the mic but keep the buffer
                 # clean and don't score — so aanya's own voice (a reply or a
                 # task announcement) can never trigger the wake word or get
-                # captured as a command.
+                # captured as a command. Still run cancel_echo so the
+                # system-audio tap keeps pace with TTS playback; otherwise
+                # the tap's ring buffer fills with her own speech and the
+                # first blocks after she stops get cancelled against a
+                # stale far-end reference. (Barge-in uses its OWN mic
+                # stream without AEC — it must hear her echo to calibrate
+                # the level gate — so this does not affect interruption.)
                 if speaking.is_set():
+                    aec.cancel_echo(block)
                     buffer[:] = 0
                     run, run_best = 0, 0.0
                     continue
+                block = aec.cancel_echo(block)
                 buffer = np.concatenate([buffer[len(block):], block])
 
                 score = self._score(buffer)
