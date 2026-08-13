@@ -325,3 +325,144 @@ def test_close_board(trello_env):
     data = json.loads(result)
     assert data["closed"] is True
     assert data["board"]["closed"] is True
+
+
+def test_get_card_comments(trello_env):
+    actions = [
+        {
+            "type": "commentCard",
+            "date": "2026-08-01T12:00:00.000Z",
+            "data": {"text": "Looks good"},
+            "memberCreator": {"username": "alice", "fullName": "Alice A"},
+        },
+        {
+            "type": "commentCard",
+            "date": "2026-08-02T09:30:00.000Z",
+            "data": {"text": "Ship it"},
+            "memberCreator": {"fullName": "Bob B"},
+        },
+    ]
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory(
+            {"/cards/card1/actions": actions},
+            methods={"/cards/card1/actions": "GET"},
+        ),
+    ):
+        result = _trello_integration(action="get_card_comments", card_id="card1")
+    assert not result.startswith("error:")
+    data = json.loads(result)
+    assert data["card_id"] == "card1"
+    assert data["count"] == 2
+    assert data["comments"][0] == {
+        "author": "alice",
+        "date": "2026-08-01T12:00:00.000Z",
+        "text": "Looks good",
+    }
+    assert data["comments"][1]["author"] == "Bob B"
+    assert data["comments"][1]["text"] == "Ship it"
+
+
+def test_get_card_comments_empty(trello_env):
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen_factory(
+            {"/cards/card1/actions": []},
+            methods={"/cards/card1/actions": "GET"},
+        ),
+    ):
+        result = _trello_integration(action="get_card_comments", card_id="card1")
+    data = json.loads(result)
+    assert data["comments"] == []
+    assert data["count"] == 0
+
+
+def test_get_card_comments_requires_card_id(trello_env):
+    result = _trello_integration(action="get_card_comments")
+    assert result.startswith("error:")
+    assert "card_id is required" in result
+
+
+def test_get_card(trello_env):
+    card = {
+        "id": "card1",
+        "name": "Triage email",
+        "desc": "Sort inbox",
+        "url": "https://trello.com/c/card1",
+        "due": "2026-08-15T00:00:00.000Z",
+        "closed": False,
+        "idList": "list1",
+        "labels": [{"name": "urgent", "color": "red"}],
+        "members": [{"username": "alice", "fullName": "Alice A"}],
+        "badges": {"dueComplete": False, "attachments": 1},
+        "list": {"name": "To Do"},
+    }
+    attachments = [
+        {
+            "name": "notes.pdf",
+            "url": "https://trello.com/1/cards/card1/attachments/att1/download/notes.pdf",
+            "mimeType": "application/pdf",
+            "date": "2026-08-01T10:00:00.000Z",
+        }
+    ]
+    checklists = [
+        {
+            "name": "Steps",
+            "checkItems": [
+                {"name": "Open inbox", "state": "complete"},
+                {"name": "Archive spam", "state": "incomplete"},
+            ],
+        }
+    ]
+
+    def _urlopen(req, timeout=30):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        method = getattr(req, "get_method", lambda: "GET")()
+        if method != "GET":
+            raise AssertionError(f"unexpected {method} URL: {url}")
+        if "/cards/card1/attachments" in url:
+            payload = attachments
+        elif "/cards/card1/checklists" in url:
+            payload = checklists
+        elif "/cards/card1" in url:
+            payload = card
+        else:
+            raise AssertionError(f"unexpected {method} URL: {url}")
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen):
+        result = _trello_integration(action="get_card", card_id="card1")
+    assert not result.startswith("error:")
+    data = json.loads(result)
+    assert data["name"] == "Triage email"
+    assert data["desc"] == "Sort inbox"
+    assert data["idList"] == "list1"
+    assert data["listName"] == "To Do"
+    assert data["labels"] == [{"name": "urgent", "color": "red"}]
+    assert data["members"] == ["alice"]
+    assert data["badges"]["attachments"] == 1
+    assert data["attachments"][0]["name"] == "notes.pdf"
+    assert data["attachments"][0]["mimeType"] == "application/pdf"
+    assert data["checklists"][0]["name"] == "Steps"
+    assert data["checklists"][0]["checkItems"][0]["state"] == "complete"
+    assert data["checklists"][0]["checkItems"][1]["state"] == "incomplete"
+
+
+def test_get_card_requires_card_id(trello_env):
+    result = _trello_integration(action="get_card")
+    assert result.startswith("error:")
+    assert "card_id is required" in result
+
+
+def test_actions_registered_in_schema():
+    from orchestrator.tools.registry import get_schemas
+
+    schemas = get_schemas(["trello_integration"])
+    assert len(schemas) == 1
+    action_desc = schemas[0]["parameters"]["properties"]["action"]["description"]
+    assert "get_card" in action_desc
+    assert "get_card_comments" in action_desc

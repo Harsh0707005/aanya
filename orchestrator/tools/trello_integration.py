@@ -23,6 +23,8 @@ _VALID_ACTIONS = frozenset(
         "delete_board",
         "close_board",
         "get_board_cards",
+        "get_card",
+        "get_card_comments",
         "create_card",
         "update_card",
         "delete_card",
@@ -305,6 +307,124 @@ def _trello_integration(
                 }
             )
 
+        if action == "get_card_comments":
+            cid = (card_id or "").strip()
+            if not cid:
+                return "error: card_id is required for get_card_comments"
+            actions = _api_get(
+                f"/cards/{cid}/actions",
+                {**auth, "filter": "commentCard"},
+            )
+            comments = []
+            for item in actions or []:
+                if not isinstance(item, dict):
+                    continue
+                creator = item.get("memberCreator") or {}
+                author = (
+                    creator.get("username")
+                    or creator.get("fullName")
+                    or ""
+                )
+                data_block = item.get("data") or {}
+                comments.append(
+                    {
+                        "author": author,
+                        "date": item.get("date"),
+                        "text": data_block.get("text", ""),
+                    }
+                )
+            return _ok(
+                {
+                    "card_id": cid,
+                    "comments": comments,
+                    "count": len(comments),
+                }
+            )
+
+        if action == "get_card":
+            cid = (card_id or "").strip()
+            if not cid:
+                return "error: card_id is required for get_card"
+            card = _api_get(
+                f"/cards/{cid}",
+                {
+                    **auth,
+                    "fields": "name,desc,url,due,closed,idList,labels,badges",
+                    "members": "true",
+                    "member_fields": "username,fullName",
+                    "list": "true",
+                    "list_fields": "name",
+                },
+            )
+            attachments_raw = _api_get(f"/cards/{cid}/attachments", auth)
+            checklists_raw = _api_get(f"/cards/{cid}/checklists", auth)
+
+            labels = [
+                {
+                    "name": lbl.get("name", ""),
+                    "color": lbl.get("color"),
+                }
+                for lbl in (card.get("labels") or [])
+                if isinstance(lbl, dict)
+            ]
+            members = []
+            for m in card.get("members") or []:
+                if not isinstance(m, dict):
+                    continue
+                members.append(
+                    m.get("username") or m.get("fullName") or m.get("id", "")
+                )
+            attachments = [
+                {
+                    "name": att.get("name", ""),
+                    "url": att.get("url"),
+                    "mimeType": att.get("mimeType"),
+                    "date": att.get("date"),
+                }
+                for att in (attachments_raw or [])
+                if isinstance(att, dict)
+            ]
+            checklists = []
+            for cl in checklists_raw or []:
+                if not isinstance(cl, dict):
+                    continue
+                items = [
+                    {
+                        "name": item.get("name", ""),
+                        "state": item.get("state", "incomplete"),
+                    }
+                    for item in (cl.get("checkItems") or [])
+                    if isinstance(item, dict)
+                ]
+                checklists.append(
+                    {
+                        "name": cl.get("name", ""),
+                        "checkItems": items,
+                    }
+                )
+
+            list_info = card.get("list") or {}
+            list_name = (
+                list_info.get("name") if isinstance(list_info, dict) else None
+            )
+            result_card: dict[str, Any] = {
+                "id": card.get("id", cid),
+                "name": card.get("name"),
+                "desc": card.get("desc", ""),
+                "url": card.get("url"),
+                "due": card.get("due"),
+                "closed": card.get("closed", False),
+                "idList": card.get("idList"),
+                "labels": labels,
+                "members": members,
+                "badges": card.get("badges") or {},
+                "attachments": attachments,
+                "checklists": checklists,
+            }
+            if list_name:
+                result_card["listName"] = list_name
+            return _ok(result_card)
+
         if action == "create_card":
             if not (list_id or "").strip():
                 return "error: list_id is required for create_card"
@@ -431,7 +551,8 @@ register(
             "ALWAYS call action='list_boards' first when the user asks which "
             "boards exist or are available — never answer from memory. "
             "List all boards, get board details, create/update/delete boards, "
-            "manage cards and lists, and search across boards. Requires "
+            "manage cards and lists (including full card detail with comments, "
+            "checklists, and attachments), and search across boards. Requires "
             "TRELLO_API_KEY and TRELLO_API_TOKEN environment variables."
         ),
         parameters={
@@ -442,7 +563,8 @@ register(
                     "description": (
                         "One of: list_boards, get_board, create_board, "
                         "update_board, delete_board, close_board, "
-                        "get_board_cards, create_card, update_card, delete_card, "
+                        "get_board_cards, get_card, get_card_comments, "
+                        "create_card, update_card, delete_card, "
                         "get_board_lists, create_list, search_boards, search_cards."
                     ),
                 },
@@ -474,7 +596,10 @@ register(
                 },
                 "card_id": {
                     "type": "string",
-                    "description": "Trello card id (required for update_card/delete_card).",
+                    "description": (
+                        "Trello card id (required for get_card, "
+                        "get_card_comments, update_card, delete_card)."
+                    ),
                 },
                 "filter": {
                     "type": "string",
