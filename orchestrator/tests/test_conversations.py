@@ -214,7 +214,11 @@ def test_turns_for_conversation_shapes_messages_and_caps(clean_conv, monkeypatch
     assert messages[0] == Message(role="user", content="q0")
     assert messages[1].role == "assistant" and messages[1].content == "a0"
     assert messages[2].content == "q1"
-    assert "Actions I took this turn: tool=t1" in messages[3].content
+    assert history.ACTION_RECORD_LABEL in messages[3].content
+    assert "tool=t1" in messages[3].content
+    # Must NOT be first-person: that read as aanya's own speech, and the
+    # model completed the pattern by narrating tool calls it never made.
+    assert "Actions I took" not in messages[3].content
     # Last entry is the attributed background note.
     assert messages[-1].role == "assistant"
     assert "Background task 'background job'" in messages[-1].content

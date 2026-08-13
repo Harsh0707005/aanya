@@ -145,6 +145,45 @@ _USAGE_ERROR_MARKERS = (
 )
 
 
+_ACTION_RECORD_MARKERS = (
+    "[Actions I took this turn:",  # the old first-person label, still in stored answers
+    "[Actions it took:",
+    f"[{history.ACTION_RECORD_LABEL}",
+)
+
+
+def _strip_action_record(answer: str) -> str:
+    """Remove a tool-call record the model has copied into its own answer.
+
+    Replayed history annotates each past turn with the tools it really called.
+    The model can complete that pattern and emit the block as prose — which
+    means NARRATING a tool call instead of making one. Seen for real: an answer
+    claiming a background task had been dispatched, carrying a convincing
+    record line, while zero tool calls were logged for that turn. The task
+    never ran, and the block was spoken aloud and shown in the HUD.
+
+    These records are always appended at the END of a turn, so everything from
+    the marker onward goes. The warning is deliberate and NOT optional: the
+    text is the only visible symptom of a fabricated tool call, so silently
+    deleting it would hide the fact that the promised work never happened.
+    """
+    if not answer:
+        return answer
+    cut = min(
+        (answer.find(m) for m in _ACTION_RECORD_MARKERS if answer.find(m) != -1),
+        default=-1,
+    )
+    if cut == -1:
+        return answer
+    print(
+        "[core] warning: the model wrote a tool-call record into its answer — "
+        "it may have DESCRIBED a tool call instead of making one. Stripped from "
+        "the reply; check whether the work actually happened.",
+        file=sys.stderr,
+    )
+    return answer[:cut].rstrip()
+
+
 def _is_usage_error(result: str) -> bool:
     lowered = (result or "").lower()
     return lowered.startswith("error:") and any(m in lowered for m in _USAGE_ERROR_MARKERS)
@@ -534,11 +573,15 @@ def _run_loop(
             return "(cancelled)"
 
         if not response.tool_calls:
+            # Strip before logging, not just before speaking: a contaminated
+            # answer is replayed as history next turn, which teaches the very
+            # pattern that produced it.
+            answer = _strip_action_record(response.content)
             exchange_id = log_exchange(
                 provider=provider_name,
                 model=response.model,
                 query=query,
-                response=response.content,
+                response=answer,
                 actions="; ".join(actions_taken) or None,
                 source=source,
                 conversation_id=conversation_id,
@@ -557,7 +600,7 @@ def _run_loop(
             # waiting on. See workflows/capture.py.
             if exchange_id is not None and _looks_like_a_big_task(action_records):
                 workflow_capture.trigger_background_capture(exchange_id)
-            return response.content
+            return answer
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
 
