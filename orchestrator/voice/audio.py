@@ -81,7 +81,40 @@ stop_requested = threading.Event()
 # room noise (white/fan/traffic/babble) at RMS 50-3000; see the table in
 # CLAUDE.md.
 _SILENCE_RMS_THRESHOLD = 300  # absolute floor, unchanged, for a quiet room
-_SILENCE_DURATION_S = 2.0
+
+# How long the audio must stay below the bar before the utterance is considered
+# finished.
+#
+# This number does NOT arrive intact as pause tolerance: the silence run starts
+# at the first sub-bar block, and the tail of a spoken phrase decays below the
+# bar while the person is still finishing the word. Measured by replaying real
+# speech with the file's own trailing silence trimmed off, so "pause" means an
+# actual pause: at 2.0s configured, the longest survivable mid-instruction pause
+# was only 1.28s (normal voice) / 1.37s (quiet voice) — roughly 0.7s is eaten by
+# that decay before the pause even begins.
+#
+# 1.3s is far shorter than a person composing a multi-clause instruction, which
+# is exactly how this was reported: dictating "in the cadsync codebase, in the
+# admin panel, in the IPD section, now I want..." was cut at every clause
+# boundary, four times in a row, each fragment answered as if it were a whole
+# command. Set so the EFFECTIVE tolerance is ~2.3s rather than the nominal one.
+_SILENCE_DURATION_S = 3.0
+
+# Once the user has already paused and resumed within this same utterance, they
+# have demonstrated they are composing rather than finished, so patience goes
+# up for the rest of it (effective tolerance ~4.3s).
+#
+# Adaptive rather than simply raising the base, because this timeout is dead air
+# on EVERY command before transcription can even start — the single largest
+# latency contributor in the voice path. Charging every "what's the time" an
+# extra second to accommodate long dictation would trade one complaint for
+# another; this way the cost lands only on the utterances that need it.
+_SILENCE_DURATION_COMPOSING_S = 5.0
+
+# A sub-bar run at least this long counts as a real pause (rather than the
+# ordinary gap between words) — resuming after one is what marks the user as
+# still composing.
+_COMPOSING_PAUSE_S = 0.7
 
 # 1. Adaptive floor: the threshold rises with the room. The floor is a low
 #    percentile over a rolling window rather than a mean — during speech the
@@ -153,6 +186,28 @@ _SPEECH_LEVEL_PERCENTILE = 50
 #    recording: anything in 0.15-0.40 behaves identically, so this sits in the
 #    middle of a wide safe band rather than on an edge.
 _SEED_DROP_RATIO = 0.25
+
+# 4. Audibility ceiling: the bar may never rise above what this speaker actually
+#    reaches. Every gate above is a FLOOR, combined with max(), so a loud room
+#    could push the bar clean over the user's own voice — at which point nothing
+#    they say registers and the recording ends mid-sentence with no pause at
+#    all. Measured: a quiet speaker (wake peak 520, block p90 308) in fan noise
+#    at RMS 300 gets a room bar of 450 and a pause tolerance of 0.00s — cut off
+#    instantly, exactly as reported.
+#
+#    Clamping the energy bar is safe because energy is not what rejects noise:
+#    `is_user` also requires the block to be speech-SHAPED, and a fan never is,
+#    however loud it gets. So the spectral gate still ends recordings in a noisy
+#    room, while the energy bar goes back to doing only the job it can actually
+#    do — separating the near-field user from quieter, further-away sound.
+#    (Another VOICE at the user's own level remains unseparable; that is the
+#    documented limitation, and no threshold fixes it.)
+#
+#    The seed gets the tighter ratio of the two because it is a PEAK from the
+#    wake word (~1.3x a typical speech block), whereas the speaker level is
+#    already a median of blocks that cleared the room bar.
+_SEED_CEILING_RATIO = 0.55
+_SPEAKER_CEILING_RATIO = 0.75
 
 # Bounded wait for speech to begin. Without this the loop could never exit when
 # speech never started at all (the loop bound counted recorded frames, and no
@@ -251,6 +306,9 @@ class _Endpointer:
         """
         per_second = 1000 / block_ms
         self._silence_needed = int(_SILENCE_DURATION_S * per_second)
+        self._composing_silence_needed = int(_SILENCE_DURATION_COMPOSING_S * per_second)
+        self._composing_pause_blocks = int(_COMPOSING_PAUSE_S * per_second)
+        self._composing = False
         self._start_limit = int(_START_TIMEOUT_S * per_second)
         self._min_blocks = int(_MIN_UTTERANCE_S * per_second)
         self._recent: deque = deque(maxlen=_NOISE_WINDOW_BLOCKS)
@@ -275,6 +333,20 @@ class _Endpointer:
             return float(np.percentile(self._speech_levels, _SPEECH_LEVEL_PERCENTILE))
         return 0.0
 
+    def _audibility_ceiling(self) -> float:
+        """The highest the bar may go and still leave this speaker audible.
+
+        Returns 0.0 when nothing is known about the speaker yet, meaning no
+        clamp is applied — with no evidence, the room bar is all there is.
+        """
+        ceiling = 0.0
+        if self._seed_level > 0:
+            ceiling = self._seed_level * _SEED_CEILING_RATIO
+        level = self.speaker_level()
+        if level > 0:
+            ceiling = max(ceiling, level * _SPEAKER_CEILING_RATIO)
+        return ceiling
+
     def threshold(self) -> float:
         """Current energy bar, adapted to the room and to the speaker."""
         bar = self._room_bar()
@@ -289,6 +361,12 @@ class _Endpointer:
         level = self.speaker_level()
         if level > 0:
             bar = max(bar, level * _SPEAKER_DROP_RATIO)
+        # Every clause above is a floor combined with max(), so a loud room can
+        # push the bar over the user's own voice and make them inaudible in
+        # their own recording. Cap it at what they are known to reach.
+        ceiling = self._audibility_ceiling()
+        if ceiling > 0:
+            bar = min(bar, ceiling)
         return bar
 
     def feed(self, block: np.ndarray, energy: float) -> str:
@@ -318,11 +396,16 @@ class _Endpointer:
 
         self._kept += 1
         if is_user:
+            # Resuming after a real pause means they were thinking, not
+            # finished — from here on, wait longer before calling it over.
+            if self._silence_run >= self._composing_pause_blocks:
+                self._composing = True
             self._silence_run = 0
             return self.KEEP
 
         self._silence_run += 1
-        if self._silence_run >= self._silence_needed and self._kept >= self._min_blocks:
+        needed = self._composing_silence_needed if self._composing else self._silence_needed
+        if self._silence_run >= needed and self._kept >= self._min_blocks:
             return self.STOP
         return self.KEEP
 

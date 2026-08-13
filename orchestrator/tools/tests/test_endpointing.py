@@ -186,7 +186,7 @@ def test_halving_your_volume_midway_is_not_truncated():
 def test_a_pause_mid_sentence_does_not_end_the_utterance():
     """Someone thinking mid-command must not be cut off."""
     part = int(1.5 * SAMPLE_RATE)
-    gap = int(1.2 * SAMPLE_RATE)  # under the 2.0s window
+    gap = int(1.2 * SAMPLE_RATE)  # comfortably under the silence window
     sig = np.concatenate([
         speech_like(part), np.zeros(gap), speech_like(part, seed=3),
         np.zeros(int(8 * SAMPLE_RATE)),
@@ -265,3 +265,90 @@ def test_threshold_rises_with_the_room():
         loud.feed(b, _rms(b))
     assert quiet.threshold() == pytest.approx(300, abs=1)  # untouched in a quiet room
     assert loud.threshold() > 600, "did not adapt to a loud room"
+
+
+# ------------------------------------------- cut off while still speaking
+# Reported from live use: dictating one long instruction ("in the cadsync
+# codebase, in the admin panel, in the IPD section, now I want...") was cut at
+# every clause boundary, four times in a row, each fragment answered as though
+# it were a whole command. Two separate defects, one test each.
+
+def test_a_quiet_speaker_in_a_noisy_room_is_not_cut_off_mid_sentence():
+    """The bar is built from floors combined with max(), so a loud room could
+    push it clean OVER the user's own voice — after which nothing they say
+    registers and the recording ends mid-sentence with no pause at all.
+
+    Measured before the audibility ceiling, replaying real speech: a quiet
+    speaker (wake peak 520, block p90 308) in fan noise at RMS 300 had a pause
+    tolerance of 0.00s — cut with no pause at all.
+
+    The room noise here leads the speech, because that is what makes the bar
+    dangerous: the room estimate needs a few blocks to build, so the bar is
+    already elevated by the time a softly-spoken command arrives.
+    """
+    pre, speech = int(1.5 * SAMPLE_RATE), int(4.0 * SAMPLE_RATE)
+    sig = np.zeros(pre + speech + int(10 * SAMPLE_RATE))
+    sig[pre:pre + speech] += speech_like(speech, level=250.0)  # softly spoken
+    sig += room_noise("fan", len(sig), 600.0)
+    outcome, at = replay_seeded(sig, speaker_level=520.0)  # a quiet "aanya"
+    assert outcome == _Endpointer.STOP, "never ended"
+    assert at >= (pre + speech) // BLOCK, "cut off while they were still talking"
+
+
+def test_the_bar_never_rises_above_what_the_speaker_can_reach():
+    """The property behind the test above, checked directly: whatever the room
+    is doing, a speaker we have evidence about must stay audible."""
+    ep = _Endpointer(30, speaker_level=520.0)
+    for b in blocks(room_noise("fan", SAMPLE_RATE * 3, 1500.0)):
+        ep.feed(b, _rms(b))
+    assert ep.threshold() <= 520.0 * 0.55 + 1, (
+        f"bar {ep.threshold():.0f} is above the speaker's own level — they "
+        "cannot be heard in their own recording"
+    )
+
+
+def test_a_long_thinking_pause_between_clauses_survives():
+    """A person composing a multi-clause instruction pauses to formulate the
+    next clause. 2s of that must not end the command."""
+    part = int(1.5 * SAMPLE_RATE)
+    gap = int(2.0 * SAMPLE_RATE)
+    sig = np.concatenate([
+        speech_like(part), np.zeros(gap), speech_like(part, seed=3),
+        np.zeros(int(10 * SAMPLE_RATE)),
+    ])
+    sig += room_noise("fan", len(sig), 300)
+    outcome, at = replay(sig)
+    assert outcome == _Endpointer.STOP
+    assert at >= (2 * part + gap) // BLOCK, "ended during a 2s thinking pause"
+
+
+def test_patience_grows_once_the_user_has_shown_they_are_still_composing():
+    """Having already paused and resumed, they are mid-thought, not finished —
+    so a LONGER later pause is tolerated than the first one would be. This is
+    what keeps the extra patience off every short command."""
+    part = int(1.5 * SAMPLE_RATE)
+    first, second = int(1.0 * SAMPLE_RATE), int(3.5 * SAMPLE_RATE)
+    sig = np.concatenate([
+        speech_like(part), np.zeros(first),
+        speech_like(part, seed=3), np.zeros(second),
+        speech_like(part, seed=5), np.zeros(int(10 * SAMPLE_RATE)),
+    ])
+    sig += room_noise("fan", len(sig), 300)
+    outcome, at = replay(sig)
+    assert outcome == _Endpointer.STOP
+    assert at >= (3 * part + first + second) // BLOCK, (
+        "ended during the second pause despite the user having already "
+        "resumed once"
+    )
+
+
+def test_extra_patience_does_not_stop_a_noisy_room_from_ending_a_recording():
+    """The counterweight: a more patient endpointer must still not hang. The
+    energy bar is clamped to the speaker, so it is the SPECTRAL gate that has
+    to end this — a fan is never speech-shaped however loud it is."""
+    for kind in ("white", "fan", "traffic"):
+        sig = room_noise(kind, int(SAMPLE_RATE * 20), 900.0)
+        outcome, _at = replay_seeded(sig, speaker_level=520.0)
+        assert outcome in (_Endpointer.STOP, _Endpointer.GAVE_UP), (
+            f"{kind} noise at 900 ran on forever"
+        )
