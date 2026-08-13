@@ -26,38 +26,6 @@ _DEFAULT_INSTRUCTIONS = (
 
 _client: OpenAI | None = None
 
-# Deterministic backstop for spoken length. voice_addendum.md already asks the
-# model for a short, conversational answer, but a prompt is a request, not a
-# guarantee — this is what actually keeps a reply from turning into a spoken
-# monologue when the model doesn't comply (a wall of text, a bullet dump it
-# forgot to compress, a research brief it recited instead of summarizing).
-# Chars, not words/sentences, because it's the cheapest thing to measure
-# reliably; ~600 chars is roughly the "2-4 sentences" voice_addendum.md asks
-# for. Overridable via VOICE_MAX_SPOKEN_CHARS for a different voice/pace.
-_MAX_SPOKEN_CHARS = int(os.environ.get("VOICE_MAX_SPOKEN_CHARS", "600"))
-_TRIM_SUFFIX = " I can share more detail if you want it."
-
-
-def _trim_for_speech(text: str, max_chars: int = _MAX_SPOKEN_CHARS) -> str:
-    """Cut `text` down to a spoken-length reply if it's longer than max_chars.
-
-    Cuts at the last sentence boundary at or before the limit so it never ends
-    mid-word or mid-thought; falls back to the last word boundary if no
-    sentence end is close enough to be worth keeping. A no-op when the text is
-    already short — the common case, since the model usually gets this right
-    on its own. Runs on plain text (markdown is already stripped by the time
-    this is called), so it never has to reason about formatting.
-    """
-    if len(text) <= max_chars:
-        return text
-    window = text[:max_chars]
-    cut = max(window.rfind(". "), window.rfind("! "), window.rfind("? "))
-    if cut != -1 and cut >= max_chars * 0.4:
-        return text[: cut + 1].rstrip() + _TRIM_SUFFIX
-    cut = window.rfind(" ")
-    trimmed = window[:cut] if cut != -1 else window
-    return trimmed.rstrip(",;:- ") + "..." + _TRIM_SUFFIX
-
 # The running `afplay` process, so playback can be cut short. Barge-in (the
 # user talking over aanya) needs to stop the audio the instant it's detected;
 # without a handle on the process there is nothing to stop.
@@ -129,8 +97,6 @@ def speak(text: str, instructions: str | None = None) -> bool:
     if not text:
         _in_flight.clear()
         return True
-    # Safety net, not the primary mechanism — see _trim_for_speech's docstring.
-    text = _trim_for_speech(text)
     voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)
     instr = instructions or os.environ.get("VOICE_TTS_INSTRUCTIONS") or _DEFAULT_INSTRUCTIONS
     path: str | None = None
