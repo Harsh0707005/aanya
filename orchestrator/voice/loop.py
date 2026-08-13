@@ -206,6 +206,9 @@ def _enqueue_announcement(kind, task, detail: str = "") -> None:
     version here rather than also printing a task-level banner for it."""
     if kind != "tool_failed":
         ui.print_task_event(kind, task)
+    # Deliberately WITHOUT voice=True: this only asks "is this event worth
+    # announcing at all". The spoken text is built once, on the announcer
+    # thread (below), because voice=True can cost a summariser call.
     if format_announcement(kind, task, detail):
         _announcements.put((kind, task, detail))
 
@@ -228,7 +231,7 @@ def _announcer_worker() -> None:
             # its earlier "still working" announcement is stale — skip it.
             if kind == "slow" and task.is_terminal():
                 continue
-            text = format_announcement(kind, task, detail)
+            text = format_announcement(kind, task, detail, voice=True)
         if not text:
             continue
         # Hold the announcement until the user isn't mid-command.
