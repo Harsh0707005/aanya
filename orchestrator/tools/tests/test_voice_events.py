@@ -407,3 +407,36 @@ def test_speak_locked_skips_monitor_when_barge_in_disabled():
 
     src = inspect.getsource(loop._speak_locked)
     assert "is_barge_in_enabled()" in src
+
+
+# ---------------- HUD skip-speaking button + file trigger ----------------
+
+def test_hud_skip_button_uses_shared_stop_playback():
+    """Skip must call tts.stop_playback — the same path barge-in uses — and
+    suppress re-show until speaking clears (avoids a one-tick flash)."""
+    import inspect
+
+    from orchestrator.hud import panel
+
+    src = inspect.getsource(panel)
+    assert 'kind == "skip"' in src or '_kind == "skip"' in src
+    assert "skip_speech" in src
+    assert "tts.stop_playback()" in src
+    assert "_skip_suppressed" in src
+    assert "self._skip_timer" in src  # timer must be retained on self
+    # Hidden in compact / pill mode.
+    skip_compact = src[src.index("def set_compact") : src.index("def toggle_compact")]
+    assert "_skip_btn.setHidden_(True)" in skip_compact
+
+
+def test_loop_skip_watcher_mirrors_snip_and_stops_playback():
+    """File trigger ~/.aanya/skip must call the same stop_playback()."""
+    import inspect
+
+    from orchestrator.voice import loop
+
+    src = inspect.getsource(loop)
+    assert "_SKIP_TRIGGER" in src and '_SNIP_DIR / "skip"' in src
+    assert "def _skip_watcher" in src
+    assert "stop_playback()" in inspect.getsource(loop._skip_watcher)
+    assert "target=_skip_watcher" in inspect.getsource(loop.run_forever)

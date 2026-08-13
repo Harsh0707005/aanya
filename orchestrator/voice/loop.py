@@ -20,7 +20,7 @@ from .audio import (
 )
 from .keys import EscListener, is_enter
 from .stt import transcribe_pcm16
-from .tts import speak
+from .tts import speak, stop_playback
 from .wake import _strip_wake_word, create_detector
 
 # How long to wait for a cooperatively-cancelled run to actually wind down
@@ -302,6 +302,31 @@ def _snip_watcher() -> None:
         time.sleep(0.2)
 
 
+# ---- skip-speaking file trigger (bonus, mirrors the snip trigger above) ---
+# A macOS Shortcut bound to a global hotkey can `touch ~/.aanya/skip` to stop
+# whatever aanya is currently saying, same idea as the snip trigger: the OS
+# owns the hotkey, aanya just watches for the file. This is the keyboard-only
+# equivalent of the HUD's skip button — it calls the exact same
+# tts.stop_playback(), not a second stop mechanism.
+_SKIP_TRIGGER = _SNIP_DIR / "skip"
+
+
+def _skip_watcher() -> None:
+    try:
+        _SNIP_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    while True:
+        if _SKIP_TRIGGER.exists():
+            try:
+                _SKIP_TRIGGER.unlink()
+            except OSError:
+                pass
+            if stop_playback():
+                _status("skip trigger: stopped talking.")
+        time.sleep(0.2)
+
+
 def _capture_watcher(esc: EscListener | None = None) -> None:
     """Watches audio.capture_active and prints a distinct indicator on each
     transition: the moment the wake word fires and recording actually starts
@@ -346,6 +371,7 @@ def run_forever() -> None:
     runner.set_event_sink(_enqueue_announcement)
     threading.Thread(target=_announcer_worker, daemon=True).start()
     threading.Thread(target=_snip_watcher, daemon=True).start()
+    threading.Thread(target=_skip_watcher, daemon=True).start()
 
     # Fire due scheduled tasks while voice mode is up (safe alongside the
     # standalone daemon — the store claims each job exactly once). Scheduled

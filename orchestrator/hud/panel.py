@@ -28,6 +28,14 @@ Behaviours worth knowing:
     hides completely, as before. The pill is draggable (press–move–release
     with a small movement threshold so click-to-unmute and the chevron stay
     clean); drop position is kept for the process lifetime.
+  * **Skip button.** A small control, centered in the header, shown ONLY
+    while `audio.speaking` is set (polled, not just event-driven — a short
+    tool-progress phrase like "Reading that file." sets that flag directly
+    without publishing a 'state' event, and the button should track exactly
+    what the flag covers). Clicking it calls `tts.stop_playback()` — the
+    exact same stop mechanism barge-in already uses to cut audio short — so
+    there's one stop path in the whole codebase, not two. Hidden in compact
+    /pill mode, same as the mute button.
   * **Main-thread discipline.** Events arrive on the mic, announcer and worker
     threads; every UI touch is marshalled via AppHelper.callAfter, because
     AppKit is not thread-safe.
@@ -65,7 +73,7 @@ from Foundation import NSMakeSize, NSMutableAttributedString
 from PyObjCTools import AppHelper
 
 from .. import markdown_lite
-from ..voice import audio, events
+from ..voice import audio, events, tts
 
 # --- AppKit constants, spelled out so this doesn't depend on which names a
 # given PyObjC version happens to re-export. ---
@@ -87,6 +95,13 @@ _ACTIVATION_ACCESSORY = 1      # no Dock icon, no menu bar
 # How often the main thread re-enters Python so a pending SIGINT handler can
 # run. Small enough that Ctrl+C feels instant, coarse enough to be free.
 _INTERRUPT_POLL_SECONDS = 0.2
+
+# How often the skip button's visibility is re-synced against audio.speaking.
+# Most transitions are also pushed immediately (from _render_state, on every
+# 'state' event) — this poll is the fallback that covers speaking windows with
+# no matching event, e.g. a short tool-progress phrase spoken directly via
+# tts.speak() rather than through _speak_locked.
+_SKIP_POLL_SECONDS = 0.15
 
 # --- geometry: a narrow column against the right edge ---
 _PANEL_W = 400.0
@@ -357,6 +372,8 @@ class ControlButton(NSView):
                 self._owner.toggle_muted()
             elif self._kind == "chevron":
                 self._owner.toggle_compact()
+            elif self._kind == "skip":
+                self._owner.skip_speech()
         except Exception as exc:  # noqa: BLE001 — HUD must never break voice
             print(f"[hud] control '{self._kind}' failed: {exc}", file=sys.stderr, flush=True)
 
@@ -384,6 +401,8 @@ class ControlButton(NSView):
             _draw_chevron(bounds, accent, point_up=expand)
         elif self._kind == "pill":
             _draw_mic_icon(bounds, accent, slashed=True)
+        elif self._kind == "skip":
+            _draw_skip_icon(bounds, accent)
 
 
 class HudPanel:
@@ -413,7 +432,23 @@ class HudPanel:
         # default top-right. Process-lifetime only — nothing written to disk.
         self._pill_origin = None
         self._pill_gesture = None
+        # Tracks whether the skip button is currently shown, so repeated
+        # poll ticks that agree with the current state are a no-op (no
+        # pointless setHidden_/redraw every 150ms).
+        self._skip_visible = False
+        # After a successful skip click, keep the button hidden until
+        # `speaking` actually clears. Without this, the poll would flash it
+        # back on for ~one tick: stop_playback() returns immediately but
+        # speak()'s finally (which clears the flag) hasn't run yet.
+        self._skip_suppressed = False
         self._build()
+        # Keep the timer referenced on self. scheduledTimer… adds it to the
+        # run loop (which also retains it), but a discarded result is an easy
+        # footgun if the run-loop ownership ever changes — same discipline as
+        # holding any repeating timer we own.
+        self._skip_timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+            _SKIP_POLL_SECONDS, True, lambda _t: self._sync_skip_button()
+        )
 
     # ---------- construction ----------
 
@@ -524,6 +559,21 @@ class HudPanel:
             self,
         )
         blur.addSubview_(self._chevron_btn)
+
+        # Skip button — centered in the header, shown only while aanya is
+        # actually speaking (see _sync_skip_button). Hidden by default.
+        self._skip_btn = ControlButton.alloc().initWithFrame_kind_owner_(
+            NSMakeRect(
+                (_PANEL_W - _CTRL_SIZE) / 2.0,
+                height - _PAD - _CTRL_SIZE,
+                _CTRL_SIZE,
+                _CTRL_SIZE,
+            ),
+            "skip",
+            self,
+        )
+        self._skip_btn.setHidden_(True)
+        blur.addSubview_(self._skip_btn)
 
         # Pill-body hit target (muted-mic icon). Hidden until compact mode.
         self._pill_btn = ControlButton.alloc().initWithFrame_kind_owner_(
@@ -648,11 +698,14 @@ class HudPanel:
         self._place_controls(height)
 
     def _place_controls(self, height: float):
-        """Pin mute/chevron to the top edge of the current full-HUD frame."""
+        """Pin mute/skip/chevron to the top edge of the current full-HUD frame."""
         y = height - _PAD - _CTRL_SIZE
         self._mute_btn.setFrame_(NSMakeRect(_PAD, y, _CTRL_SIZE, _CTRL_SIZE))
         self._chevron_btn.setFrame_(
             NSMakeRect(_PANEL_W - _PAD - _CTRL_SIZE, y, _CTRL_SIZE, _CTRL_SIZE)
+        )
+        self._skip_btn.setFrame_(
+            NSMakeRect((_PANEL_W - _CTRL_SIZE) / 2.0, y, _CTRL_SIZE, _CTRL_SIZE)
         )
 
     def _default_pill_origin(self) -> tuple[float, float]:
@@ -861,6 +914,11 @@ class HudPanel:
             self._schedule_fade("notice", 1.5, 3.0)
 
     def _render_state(self, phase):
+        # Unconditional, before any phase branch (including the early return
+        # below for a dwelling answer) — every 'state' event is a fresh, cheap
+        # opportunity to match the skip button to reality, not just the ones
+        # that fall through to the rest of this method.
+        self._sync_skip_button()
         if phase == "capturing":
             self.wake()
             self.set_status("listening — click when you're done")
@@ -929,6 +987,10 @@ class HudPanel:
         self._mute_btn.setHidden_(compact)
         self._pill_btn.setHidden_(not compact)
         if compact:
+            # No room for a third control on the pill — hide immediately
+            # rather than waiting for the next poll tick.
+            self._skip_btn.setHidden_(True)
+            self._skip_visible = False
             self._apply_compact_frame()
         else:
             self._blur.layer().setCornerRadius_(_CORNER)
@@ -945,6 +1007,9 @@ class HudPanel:
             # Root fills the panel as contentView; blur must fill the root again
             # after leaving the inset compact layout.
             self._blur.setFrame_(self._root.bounds())
+            # Expanding while she's mid-utterance should show skip right away
+            # rather than waiting up to one poll tick.
+            self._sync_skip_button()
         self._chevron_btn.setNeedsDisplay_(True)
         self._mute_btn.setNeedsDisplay_(True)
         self._pill_btn.setNeedsDisplay_(True)
@@ -1069,6 +1134,71 @@ class HudPanel:
         if audio.capture_active.is_set():
             audio.stop_requested.set()
 
+    # ---------- skip button ----------
+
+    def _sync_skip_button(self):
+        """Show the skip button exactly while `audio.speaking` is set (and the
+        HUD isn't collapsed to the pill, where there's no room for it).
+
+        Called both immediately (from `_render_state`, on every 'state' event)
+        and from a standalone poll timer (`_SKIP_POLL_SECONDS`) — the poll is
+        the part that matters for a short tool-progress phrase like "Reading
+        that file.", which sets `speaking` directly via `tts.speak()` without
+        going through `_speak_locked` and so never publishes a matching
+        'state' event at all.
+        """
+        try:
+            is_speaking = audio.speaking.is_set()
+        except Exception:
+            is_speaking = False
+        if not is_speaking:
+            # Clip finished (or never started) — lift any post-click suppress
+            # so the next utterance can show the button again.
+            self._skip_suppressed = False
+        visible = (
+            bool(is_speaking)
+            and not self._compact
+            and not self._skip_suppressed
+        )
+        if visible == self._skip_visible:
+            return
+        self._skip_visible = visible
+        self._skip_btn.setHidden_(not visible)
+        self._skip_btn.setNeedsDisplay_(True)
+
+    def skip_speech(self):
+        """Skip button: stop whatever aanya is saying right now and move on.
+
+        Reuses the exact stop mechanism barge-in already relies on
+        (`tts.stop_playback()`) instead of inventing a second one — it kills
+        the `afplay` process if one is already running, or arms an early
+        -abort if the clip is still being generated, and marks the clip
+        interrupted so `speak()` returns immediately. The caller's own
+        `finally` (either `_speak_locked` or `_speak_progress`) then clears
+        `speaking` and — for the locked path — publishes 'idle', so the voice
+        loop moves on with nothing special for the HUD to reset.
+
+        Safe to click in the gap between utterances (e.g. a race right as
+        speech finishes on its own): `stop_playback()` is a no-op whenever
+        nothing is currently in flight.
+        """
+        try:
+            stopped = tts.stop_playback()
+        except Exception as exc:  # noqa: BLE001 — HUD must never break voice
+            print(f"[hud] skip failed: {exc}", file=sys.stderr, flush=True)
+            return
+        if not stopped:
+            # Nothing in flight yet (speaking can be set a beat before
+            # speak() arms _in_flight). Leave the button alone so the poll
+            # can keep tracking the real clip once it starts.
+            return
+        # Immediate feedback rather than waiting for the next poll tick —
+        # and suppress re-show until speaking clears, or the poll would
+        # flash the button back on for one tick while speak() winds down.
+        self._skip_suppressed = True
+        self._skip_visible = False
+        self._skip_btn.setHidden_(True)
+
 
 def _italic(font):
     """Italic variant, falling back to the upright face if the family has
@@ -1141,6 +1271,31 @@ def _draw_chevron(bounds, color, point_up: bool):
     path.setLineCapStyle_(1)  # round
     path.setLineJoinStyle_(1)
     path.stroke()
+
+
+def _draw_skip_icon(bounds, color):
+    """The familiar media 'skip' glyph — two right-pointing triangles and a
+    trailing bar — for the skip-speaking control."""
+    color.set()
+    w, h = bounds.size.width, bounds.size.height
+    cy = h / 2.0
+    tri_w, tri_h = 5.5, 8.0
+
+    def _triangle(cx):
+        path = NSBezierPath.bezierPath()
+        path.moveToPoint_((cx - tri_w / 2.0, cy - tri_h / 2.0))
+        path.lineToPoint_((cx - tri_w / 2.0, cy + tri_h / 2.0))
+        path.lineToPoint_((cx + tri_w / 2.0, cy))
+        path.closePath()
+        path.fill()
+
+    center = w / 2.0
+    _triangle(center - 5.0)
+    _triangle(center + 1.0)
+    bar = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        NSMakeRect(center + 5.5, cy - tri_h / 2.0, 1.6, tri_h), 0.8, 0.8
+    )
+    bar.fill()
 
 
 def create_panel():
