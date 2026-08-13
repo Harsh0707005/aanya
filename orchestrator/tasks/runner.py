@@ -161,7 +161,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
 
             _registry.add_activity(task.id, "independent review in progress...")
             _emit("reviewing", task)  # visible + spoken: the reviewer is now checking this
-            verdict, severity, note = review(task.request, result)
+            verdict, severity, note = review(task.request, result, voice=voice)
             rechecked = False
             # Severe concern -> hand it back to aanya (developer answering a
             # reviewer) to fix or push back before the user hears the result.
@@ -170,7 +170,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
                     _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
                     _emit("cancelled", task)
                     return
-                result = adjudicate(task.request, result, note, source=run_source)
+                result = adjudicate(task.request, result, note, source=run_source, voice=voice)
                 rechecked = True
             _registry.update(
                 task.id,
