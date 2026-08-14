@@ -348,7 +348,16 @@ register(
             "shutdown/reboot, etc.) as a safety guard. By default each call is hermetic (fresh "
             "process, gone when it returns). Set use_session=true to run inside your persistent "
             "PTY session instead — cwd/env from earlier session commands carry over; use the "
-            "terminal tool when you need to poll, signal, or manage a long-running process."
+            "terminal tool when you need to poll, signal, or manage a long-running process.\n\n"
+            "HARD 60-SECOND TIMEOUT — this is a duration limit, not just a statefulness one: "
+            "the command is killed and you get nothing back if it's still running at 60s, no "
+            "partial output. If a command MIGHT take longer than that — walking/hashing a large "
+            "or deep directory tree, `du`/`find` over a big folder, a slow network fetch, a heavy "
+            "build or install — use the `terminal` tool instead with a generous `timeout_seconds` "
+            "(e.g. 180-300), even though nothing about the command itself is interactive or needs "
+            "to keep running afterward. Don't try run_shell first 'to see if it's fast enough' on "
+            "something you can already tell is a large-tree scan — that just burns two turns on "
+            "a timeout you could have predicted, then a retry through terminal with the same command."
         ),
         parameters={
             "type": "object",

@@ -70,3 +70,45 @@ def test_exit_codes_still_surface(monkeypatch):
     result, _ = _timed("echo oops >&2; exit 3", 10, monkeypatch)
     assert "[exit code 3]" in result
     assert "oops" in result
+
+
+# ------------------------------------------------------------ routing guidance
+# Real transcript: aanya tried run_shell twice on a large-directory scan (each
+# call correctly timed out at 60s), before finally reaching for `terminal`
+# with a longer timeout_seconds — two wasted turns and two minutes of wall
+# clock on a failure that was predictable up front. Both tools' descriptions,
+# and system.md's own routing paragraph, framed the run_shell/terminal choice
+# ENTIRELY around statefulness (does it need a `cd`, an env var, a
+# long-running process) and never mentioned run_shell's fixed 60s timeout at
+# all — so there was nothing to reason from before trying it and finding out.
+
+def test_run_shell_description_states_its_own_timeout_and_the_alternative():
+    from orchestrator.tools import all_schemas, load_tools
+
+    load_tools()
+    schema = next(s for s in all_schemas() if s["name"] == "run_shell")
+    desc = schema["description"]
+    assert "60-second" in desc or "60s" in desc
+    assert "terminal" in desc
+    assert "timeout_seconds" in desc
+
+
+def test_terminal_description_covers_a_slow_one_shot_command_not_just_statefulness():
+    """The old wording ('long-running/interactive process') reads as
+    'keeps running after the call', which a plain slow `find` is not — it
+    finishes on its own, it just takes a while. Must be named separately."""
+    from orchestrator.tools import all_schemas, load_tools
+
+    load_tools()
+    schema = next(s for s in all_schemas() if s["name"] == "terminal")
+    desc = schema["description"].lower()
+    assert "60s" in desc
+    assert any(kw in desc for kw in ("directory scan", "large or deep directory", "large directory"))
+
+
+def test_system_prompt_tells_the_model_to_decide_before_trying_run_shell():
+    from orchestrator.system_prompt import load_system_prompt
+
+    prompt = load_system_prompt()
+    assert "hard 60-second timeout" in prompt
+    assert "BEFORE you run the command" in prompt
