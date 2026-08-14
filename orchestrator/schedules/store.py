@@ -11,6 +11,7 @@ the scheduler loop without ever double-firing a job.
 import json
 import os
 import sys
+import threading
 
 try:
     import psycopg
@@ -60,15 +61,38 @@ def _note_success() -> None:
         print("[schedules] store is reachable again.", file=sys.stderr)
 
 
+# DDL run at most once per process, not on every connection — a real deadlock
+# was traced to exactly this pattern re-running its multi-table DDL on every
+# call (see memory/store.py's _ensure_schema for the full incident writeup).
+# The advisory-lock key is shared across every self-migrating module in this
+# project on purpose: schema DDL is rare and fast, so one system-wide mutex
+# for it is simpler than a lock per table set.
+_schema_ready = False
+_schema_lock = threading.Lock()
+_SCHEMA_LOCK_KEY = 727001
+
+
+def _ensure_schema(conn) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+            cur.execute(_SCHEMA)
+        conn.commit()
+        _schema_ready = True
+
+
 def _connect():
     dsn = os.environ.get("DATABASE_URL")
     if not dsn or psycopg is None:
         return None
     try:
         conn = psycopg.connect(dsn)
-        with conn.cursor() as cur:
-            cur.execute(_SCHEMA)
-        conn.commit()
+        _ensure_schema(conn)
         _note_success()
         return conn
     except Exception as exc:

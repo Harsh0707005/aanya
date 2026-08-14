@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 
 try:
     import psycopg
@@ -37,6 +38,33 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 """
 
+# DDL run at most once per process, not on every log_exchange() call — this
+# function fires on EVERY completed exchange, often from several concurrent
+# background workers, which made it the highest-frequency site of a pattern
+# that caused a real, live deadlock (see memory/store.py's _ensure_schema for
+# the full incident writeup: re-running multi-table DDL on every call took
+# AccessExclusiveLock on both tables every time, and a concurrent connection
+# touching them in a different relative order produced a classic AB/BA cycle).
+# The advisory-lock key is shared across every self-migrating module in this
+# project on purpose — schema DDL is rare and fast, so one system-wide mutex
+# for it is simpler than a lock per table set.
+_schema_ready = False
+_schema_lock = threading.Lock()
+_SCHEMA_LOCK_KEY = 727001
+
+
+def _ensure_schema(conn) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+            cur.execute(_SCHEMA)
+        _schema_ready = True
+
 
 def log_exchange(
     provider: str,
@@ -55,8 +83,8 @@ def log_exchange(
         return None
     try:
         with psycopg.connect(dsn) as conn:
+            _ensure_schema(conn)
             with conn.cursor() as cur:
-                cur.execute(_SCHEMA)
                 cur.execute(
                     "INSERT INTO exchanges "
                     "(provider, model, query, response, actions, source, conversation_id) "

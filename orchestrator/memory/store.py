@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 
 from .redact import redact
 
@@ -181,6 +182,52 @@ ON CONFLICT (id) DO NOTHING;
 """
 
 
+# DDL guard: run the schema-migration block AT MOST ONCE per process, not on
+# every single connection.
+#
+# Before this, _connect() re-executed the full multi-statement CREATE
+# TABLE/ALTER TABLE block (13 tables) on literally every call, taking
+# AccessExclusiveLock on all 13 in a row each time. That caused a real, live
+# deadlock: exchanges_since_marker() queries memory_state THEN exchanges in
+# one transaction — the opposite relative order from this schema's own DDL
+# (exchanges first, memory_state last, 13th of 13) — so a concurrent
+# _connect() call (e.g. a background task's tool call, racing the detached
+# consolidation subprocess) could hold exchanges while the other held
+# memory_state, and vice versa: a textbook AB/BA cycle. IF NOT EXISTS DDL is
+# idempotent and only meaningfully needs to run once per process lifetime, so
+# re-running it on every call was pure waste that also happened to create
+# this hazard.
+_schema_ready = False
+_schema_lock = threading.Lock()
+
+# Arbitrary shared key for a Postgres advisory lock, held only for the
+# duration of the DDL transaction (released automatically at commit). Not
+# strictly needed once the flag above is in place — that alone removes the
+# race for the overwhelming majority of real traffic, since most connections
+# share one long-running process — but this is the standard, cheap idiom for
+# the residual case: two SEPARATE processes (e.g. aanya-voice and a
+# freshly-spawned consolidation subprocess) racing their very first
+# _connect() call against a cold database. Shared across every self-migrating
+# module in this project on purpose — schema DDL is rare and fast, so one
+# system-wide mutex for it is simpler than a lock per table set and just as
+# effective.
+_SCHEMA_LOCK_KEY = 727001
+
+
+def _ensure_schema(conn) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:  # another thread in this process may have just finished
+            return
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+            cur.execute(_SCHEMA)
+        conn.commit()
+        _schema_ready = True
+
+
 def _connect():
     """Returns a live, schema-initialized connection, or None if the DB is
     unavailable — every function here degrades to a no-op/empty result in
@@ -190,9 +237,7 @@ def _connect():
         return None
     try:
         conn = psycopg.connect(dsn)
-        with conn.cursor() as cur:
-            cur.execute(_SCHEMA)
-        conn.commit()
+        _ensure_schema(conn)
         return conn
     except Exception as exc:
         print(f"[orchestrator] warning: memory store unavailable: {exc}", file=sys.stderr)
