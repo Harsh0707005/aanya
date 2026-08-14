@@ -82,6 +82,15 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
     # Blocks here (task stays QUEUED) until a slot frees.
     _slots.acquire()
     try:
+        # Opportunistic cleanup of orphaned/idle worker sessions left behind if
+        # a previous process exited hard. Best-effort — never load-bearing.
+        try:
+            from ..terminal.sessions import reap_stale
+
+            reap_stale()
+        except Exception:
+            pass
+
         # If the user cancelled while it was queued, abort before doing any work.
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
@@ -182,4 +191,18 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
             )
             _emit("done", task)
     finally:
+        # Each background task gets its own PTY session (keyed by task id);
+        # tear it down here so a long-running process started mid-task can't
+        # outlive the worker. No-op if the task never opened one.
+        try:
+            from ..terminal.sessions import teardown_for_task
+
+            teardown_for_task(task.id)
+        except Exception as exc:
+            print(
+                f"[tasks] terminal session teardown error for {task.id}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        task_progress.set_current(None)
         _slots.release()

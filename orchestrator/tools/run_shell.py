@@ -251,10 +251,70 @@ def prepare(command: str, cwd: str | None) -> tuple[str | None, str | None]:
     return _resolve_cwd(cwd)
 
 
-def _run_shell(command: str, cwd: str | None = None, cancel_event=None) -> str:
+def _run_via_session(
+    command: str,
+    workdir: str | None,
+    cancel_event=None,
+) -> str:
+    """Route a command through the caller's persistent PTY session.
+
+    The manager's session survives across turns; a background worker's is
+    keyed by its task id and destroyed when the task ends. Same destructive
+    guard as the hermetic path — only the process model changes.
+    """
+    from ..terminal import sessions
+
+    cmd = command.strip()
+    # cwd is applied inside the session so a bare `cd` (or a prior export)
+    # from an earlier use_session/terminal call still compounds. Quoting keeps
+    # spaces in the path safe.
+    if workdir and workdir != str(Path.home()):
+        cmd = f"cd {shlex.quote(workdir)} && {cmd}"
+
+    owner = sessions.current_owner()
+    result = sessions.run_in_session(
+        owner,
+        cmd,
+        blocking=True,
+        timeout_seconds=float(_TIMEOUT_SECONDS),
+        cancel_event=cancel_event,
+    )
+    if "error" in result:
+        return f"error: {result['error']}"
+    if cancel_event is not None and cancel_event.is_set() and result["status"] == "running":
+        return "(cancelled)"
+    output = result.get("output") or "(no output)"
+    if result["status"] == "running":
+        # Unlike the hermetic path, the command is NOT killed at the call
+        # timeout — it keeps going in the session. Point at the terminal tool
+        # for follow-up rather than lying that it was terminated.
+        return (
+            f"error: command still running after {_TIMEOUT_SECONDS}s "
+            f"(run_id={result['run_id']}; use the terminal tool to read/signal it)\n"
+            f"{output}"
+        )
+    if result.get("exit_code") not in (0, None):
+        body = f"[exit code {result['exit_code']}]\n{output}"
+        if len(body) > _MAX_CHARS:
+            body = body[:_MAX_CHARS] + f"\n... [truncated, {len(body) - _MAX_CHARS} more characters]"
+        return body
+    if len(output) > _MAX_CHARS:
+        output = output[:_MAX_CHARS] + f"\n... [truncated, {len(output) - _MAX_CHARS} more characters]"
+    return output
+
+
+def _run_shell(
+    command: str,
+    cwd: str | None = None,
+    use_session: bool = False,
+    cancel_event=None,
+) -> str:
     workdir, err = prepare(command, cwd)
     if err:
         return err
+
+    if use_session:
+        return _run_via_session(command, workdir, cancel_event)
 
     returncode, stdout, stderr, status = execute(
         command.strip(), workdir, _TIMEOUT_SECONDS, cancel_event
@@ -285,7 +345,10 @@ register(
             "features, refactoring, debugging across files). run_shell returns combined stdout, "
             "stderr, and a non-zero exit code if the command failed, and it refuses obviously "
             "destructive commands (recursive deletes of broad/system targets, disk formatting, "
-            "shutdown/reboot, etc.) as a safety guard."
+            "shutdown/reboot, etc.) as a safety guard. By default each call is hermetic (fresh "
+            "process, gone when it returns). Set use_session=true to run inside your persistent "
+            "PTY session instead — cwd/env from earlier session commands carry over; use the "
+            "terminal tool when you need to poll, signal, or manage a long-running process."
         ),
         parameters={
             "type": "object",
@@ -297,6 +360,14 @@ register(
                 "cwd": {
                     "type": "string",
                     "description": "Directory to run the command in. Defaults to the user's home directory. Pass an absolute or ~-relative path to target a specific folder.",
+                },
+                "use_session": {
+                    "type": "boolean",
+                    "description": (
+                        "If true, run inside your persistent terminal session (state carries "
+                        "across calls) instead of a fresh hermetic subprocess. Default false. "
+                        "Prefer the terminal tool for interactive/long-running processes."
+                    ),
                 },
             },
             "required": ["command"],

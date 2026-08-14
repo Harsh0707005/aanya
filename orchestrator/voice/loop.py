@@ -177,6 +177,8 @@ _TOOL_PHRASES = {
     "start_task": "Okay, starting that in the background.",
     "base64_codec": "Encoding that now.",
     "word_count_file": "Counting that up.",
+    "terminal": "Using the terminal.",
+    "run_shell": "Running that command.",
 }
 
 
