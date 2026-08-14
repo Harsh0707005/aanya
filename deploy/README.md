@@ -13,6 +13,36 @@ fails clearly instead of erroring mid-task. Voice is not wired up server-side.
 
 ---
 
+## Quick path: one-command setup
+
+`deploy/setup.sh` automates everything in sections 1-8 below (packages,
+Postgres, the venv, `.env`, the systemd service, Caddy + HTTPS, ufw) into a
+single idempotent script — safe to re-run to pick up a new secret or a code
+update. On a fresh Ubuntu box, after getting the repo onto it (e.g.
+`git clone <your-repo-url> ~/aanya-src && cd ~/aanya-src`):
+
+```bash
+# with a real domain (DNS A record already pointed at the box):
+sudo bash deploy/setup.sh --domain aanya.yourdomain.com \
+    MODEL_PROVIDER=claude ANTHROPIC_API_KEY=sk-...
+
+# no domain? use a free DuckDNS name instead:
+sudo bash deploy/setup.sh --duckdns-subdomain myaanya --duckdns-token <token> \
+    MODEL_PROVIDER=claude ANTHROPIC_API_KEY=sk-...
+```
+
+It also detects and disables a pre-existing nginx occupying ports 80/443 (from
+an older deployment), and falls back to a self-signed certificate (with a loud
+warning) if neither a domain nor DuckDNS credentials are supplied. Secrets are
+never hardcoded in the script — pass them as `KEY=VALUE` arguments, already-
+exported environment variables, or `--env-file <path>`. Run
+`sudo bash deploy/setup.sh --help` for the full flag list.
+
+The rest of this document walks through the same steps by hand, for anyone
+who wants to customize the setup or understand what the script does.
+
+---
+
 ## 1. Server + DNS
 
 An `t3.small` (2 GB RAM) is comfortable; `t3.micro` works if you're not running
