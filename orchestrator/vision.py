@@ -111,6 +111,15 @@ def capture_screen(region: str = "full") -> tuple[str | None, str | None]:
                 return None, "cancelled: no region was selected (screen capture was dismissed)."
             return None, "error: screen capture produced no image."
 
+        # Pixels are already on disk — flash NOW so the overlay is never in
+        # the captured image. Best-effort; never fails the capture.
+        try:
+            from .flash import trigger_capture_flash
+
+            trigger_capture_flash()
+        except Exception:
+            pass
+
         # Downscale in place so the payload/token cost stays reasonable.
         subprocess.run(
             ["sips", "-Z", str(_MAX_EDGE_PX), path], capture_output=True, timeout=20
