@@ -39,7 +39,14 @@ _MAX_BUDGET_EXTENSIONS = 2
 # Tools whose schemas are always sent in full, regardless of how many other
 # tools exist — they're the mechanism for the lightweight-disclosure path
 # itself (get_tool_schema) or otherwise small/always-relevant (create_tool).
-_ALWAYS_FULL_TOOLS = {"create_tool", "get_tool_schema"}
+_ALWAYS_FULL_TOOLS = {
+    "create_tool",
+    "get_tool_schema",
+    # terminal: the stateful PTY session tool has 7 actions with non-obvious
+    # parameter names (action/command/blocking/run_id/...). Always disclose its
+    # full schema so the agent never guesses parameter names on a session tool.
+    "terminal",
+}
 
 # How many successful, substantive tool calls in one exchange counts as "a big
 # task" worth considering for automatic workflow capture. The user was
