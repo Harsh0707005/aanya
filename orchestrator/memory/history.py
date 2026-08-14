@@ -14,25 +14,6 @@ _MAX_MESSAGE_CHARS = 2000  # defensive cap so one long past answer can't bloat e
 # doesn't dump the entire history into every model call.
 _CONVERSATION_LIMIT = 40
 
-# How a turn's real tool calls are labelled when replayed for context.
-#
-# This was first-person ("[Actions I took this turn: ...]"), appended to the
-# ASSISTANT message — so every recent assistant turn in context ended with a
-# block written in aanya's own voice. The model completed the pattern: it began
-# emitting the block as ordinary prose, which meant NARRATING a tool call
-# instead of making one. Observed for real (exchange #961): the answer said it
-# had dispatched a background task and carried a convincing
-# "[Actions I took this turn: start_task(...)]" line, while the actions table
-# recorded ZERO tool calls for that turn — neighbouring turns logged 1/17/2/6,
-# so nothing was broken except that the call never happened. The task never
-# ran, and the block was spoken aloud and shown in the HUD.
-#
-# So the label is deliberately NOT something aanya could plausibly be saying:
-# third-person, explicitly marked as machinery, and explicitly told not to be
-# reproduced. `core` also strips it from any answer that still contains it —
-# belt and braces, since this failure silently replaces real work.
-ACTION_RECORD_LABEL = "tool-call record — context only, never write this yourself"
-
 
 def _truncate(text: str) -> str:
     if len(text) <= _MAX_MESSAGE_CHARS:
@@ -57,7 +38,7 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
             title = source.split(":", 2)[2] if source.count(":") >= 2 else kind.lower()
             note = f"[{kind} '{title}' that I ran completed. Result: {_truncate(ex['response'])}]"
             if actions:
-                note += f"\n[{ACTION_RECORD_LABEL}: {_truncate(actions)}]"
+                note += f"\n[Actions it took: {_truncate(actions)}]"
             messages.append(Message(role="assistant", content=note))
             continue
 
@@ -67,7 +48,7 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
         # a follow-up like "what did you just change?" can be answered from the
         # real tool calls instead of the model guessing about its own past.
         if actions:
-            content += f"\n\n[{ACTION_RECORD_LABEL}: {_truncate(actions)}]"
+            content += f"\n\n[Actions I took this turn: {_truncate(actions)}]"
         messages.append(Message(role="assistant", content=content))
     return messages
 

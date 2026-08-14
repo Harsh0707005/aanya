@@ -9,12 +9,7 @@ spoken), so that's abstracted behind an event sink the caller installs.
 from .tasks.registry import Task
 
 
-from .tasks import summarize
-
-
-def format_announcement(
-    kind: str, task: Task, detail: str = "", voice: bool = False
-) -> str | None:
+def format_announcement(kind: str, task: Task, detail: str = "") -> str | None:
     """Turn a task event into a short, human sentence naming the actual work.
     Generalized — the human phrasing comes from the task's own title, which the
     manager wrote from the user's request, so no per-integration hardcoding."""
@@ -29,12 +24,7 @@ def format_announcement(
     if kind == "done":
         msg = f"Your task, {title}, is done."
         if task.result:
-            # Spoken/on-screen only: a code task ends with a real deliverable
-            # (commit, migration, env var, deploy steps) and reporting all of it
-            # out loud takes minutes. The terminal banner and the stored result
-            # keep the full text, so nothing is lost — see tasks/summarize.py.
-            result = summarize.for_speech(task.result) if voice else task.result
-            msg += f" {result}"
+            msg += f" {task.result}"
         # Surface what the independent reviewer / re-check produced.
         if getattr(task, "rechecked", False):
             # A severe concern was handed back to aanya and resolved — the
