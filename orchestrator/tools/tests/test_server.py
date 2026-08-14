@@ -113,6 +113,22 @@ def test_excluded_tools_are_passed_into_the_agent(client, monkeypatch):
     assert seen["exclude_tools"] == {"screen_capture"}
     assert seen["manager"] is True
     assert seen["source"] == "api"
+    assert seen["voice"] is False
+
+
+def test_ask_forwards_voice_flag(client, monkeypatch):
+    """Thin-client voice mode must reach core.run(voice=True) on the server."""
+    c, srv = client
+    seen = {}
+    monkeypatch.setattr(srv, "core_run", lambda text, **kw: seen.update(kw) or "ok")
+    r = c.post(
+        "/ask",
+        json={"text": "hi", "voice": True},
+        headers={**GOOD, **_ip(12)},
+    )
+    assert r.status_code == 200
+    assert seen["voice"] is True
+    assert seen["manager"] is True
 
 
 def test_task_endpoints(client):

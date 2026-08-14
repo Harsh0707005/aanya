@@ -199,6 +199,23 @@ token like a root password:
 - Every tool call is recorded in the `actions` table — that's your audit log.
 - Keep port 22 restricted to your own IP.
 
+## Thin client from a Mac (optional)
+
+Once `aanya-server` is up, a local Mac can keep its own surfaces
+(`aanya` / `aanya-chat` / `aanya-voice` / `aanya-tui` — wake word, HUD, STT/TTS)
+and send only the "thinking" step to the remote brain. In that Mac's `.env`:
+
+```bash
+AANYA_MODE=server
+AANYA_SERVER_URL=https://aanya.yourdomain.com
+AANYA_API_TOKEN=<same token as on the server>
+```
+
+`AANYA_MODE=local` (the default) is today's behavior — brain runs on the Mac,
+`AANYA_SERVER_URL` is ignored. `AANYA_MODE` has no effect on `aanya-server`
+itself. Schedules still fire on the server (the Mac thin client does not start
+a local scheduler).
+
 ## Known gaps (deliberate, for now)
 
 - **Background tasks are in-memory** — a restart loses their status/results.
@@ -207,4 +224,6 @@ token like a root password:
 - **OAuth integrations** (Google/Outlook) open a browser to sign in, which a
   headless box can't do — those need a device-code flow or a token copied over.
 - **No local/device tools** — `run_shell` etc. operate on the *server*, not
-  your Mac. The device-agent split comes later.
+  your Mac. Thin-client mode (`AANYA_MODE=server` on a Mac) already routes
+  thinking remotely; a future device-agent split would let the server also
+  call tools that run on the Mac.
