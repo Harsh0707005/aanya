@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 
-from .. import ui
+from .. import remote_client, ui
 from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
@@ -377,16 +377,19 @@ def run_forever() -> None:
     # jobs run as background workers and surface through the SAME task event
     # sink as any background task (spoken via _enqueue_announcement above), so
     # no separate notifier is needed.
-    from ..schedules import runner as sched_runner
+    server_mode = remote_client.is_server_mode()
+    if not server_mode:
+        from ..schedules import runner as sched_runner
 
-    sched_runner.start_background()
+        sched_runner.start_background()
 
     global _detector
     access_key = os.environ.get("PICOVOICE_ACCESS_KEY")
     detector = create_detector(access_key)
     _detector = detector
     mode = _MODE_NAMES.get(type(detector).__name__, "unknown")
-    _status(f"listening for wake word 'aanya' ({mode} mode, manager). Ctrl+C to stop.")
+    brain = "remote" if server_mode else "manager"
+    _status(f"listening for wake word 'aanya' ({mode} mode, {brain}). Ctrl+C to stop.")
 
     try:
         with EscListener() as esc:
@@ -453,13 +456,26 @@ def run_forever() -> None:
 
                 def _process() -> None:
                     try:
-                        outcome["answer"] = run(
-                            command,
-                            voice=True,
-                            manager=True,
-                            on_tool_start=_speak_progress,
-                            cancel_event=cancel_event,
-                        )
+                        if remote_client.is_server_mode():
+                            # Thin-client mode: the brain runs on the remote
+                            # server, so there's no local tool-call loop to
+                            # narrate progress from, and ESC can't cooperatively
+                            # cancel a request already in flight on the server
+                            # — cancel_event only stops us from acting on the
+                            # reply once it arrives (see `discarded` below).
+                            # voice=True so the remote loads voice_addendum
+                            # (brief spoken replies); STT/TTS stay local.
+                            outcome["answer"] = remote_client.ask(
+                                command, voice=True
+                            )
+                        else:
+                            outcome["answer"] = run(
+                                command,
+                                voice=True,
+                                manager=True,
+                                on_tool_start=_speak_progress,
+                                cancel_event=cancel_event,
+                            )
                     except Exception as exc:  # noqa: BLE001
                         outcome["error"] = exc
 

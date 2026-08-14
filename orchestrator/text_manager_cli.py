@@ -13,7 +13,7 @@ import sys
 
 from dotenv import load_dotenv
 
-from . import ui
+from . import remote_client, ui
 from .core import run
 from .tasks import runner
 
@@ -35,8 +35,13 @@ def main() -> None:
     # standalone daemon; the store claims each job exactly once).
     from .schedules import runner as sched_runner
 
-    sched_runner.start_background()
-    print("aanya — interactive manager mode. Type a request; 'exit' or Ctrl-C to quit.")
+    server_mode = remote_client.is_server_mode()
+    if not server_mode:
+        sched_runner.start_background()
+    banner = "aanya — interactive manager mode. Type a request; 'exit' or Ctrl-C to quit."
+    if server_mode:
+        banner += " (remote)"
+    print(banner)
     while True:
         try:
             line = input("\nyou> ").strip()
@@ -48,7 +53,7 @@ def main() -> None:
         if line.lower() in ("exit", "quit"):
             break
         try:
-            answer = run(line, manager=True)
+            answer = remote_client.ask(line) if server_mode else run(line, manager=True)
         except Exception as exc:
             print(f"error: {exc}", file=sys.stderr)
             continue

@@ -4,6 +4,7 @@ import textwrap
 
 from dotenv import load_dotenv
 
+from . import remote_client
 from .core import run
 
 _BOLD_GREEN = "\033[1;32m"
@@ -92,7 +93,7 @@ def main() -> None:
     query = " ".join(sys.argv[1:])
 
     try:
-        answer = run(query)
+        answer = remote_client.ask(query) if remote_client.is_server_mode() else run(query)
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)

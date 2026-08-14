@@ -21,6 +21,7 @@ from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
 
 from . import conversations as conv
 from . import markdown_lite
+from . import remote_client
 from .core import run as core_run
 from .markdown_lite import BOLD, CODE, ITALIC
 
@@ -508,14 +509,20 @@ class AanyaTUI(App):
             self.call_from_thread(self._set_status, label)
 
         try:
-            answer = core_run(
-                query,
-                conversation_id=conversation_id,
-                source="tui",
-                manager=True,
-                on_tool_start=on_tool_start,
-                on_tool_result=on_tool_result,
-            )
+            if remote_client.is_server_mode():
+                # Thin-client mode: the brain runs on the remote server, so
+                # there's no local tool-call loop to narrate progress from —
+                # just send the text and wait for the reply.
+                answer = remote_client.ask(query)
+            else:
+                answer = core_run(
+                    query,
+                    conversation_id=conversation_id,
+                    source="tui",
+                    manager=True,
+                    on_tool_start=on_tool_start,
+                    on_tool_result=on_tool_result,
+                )
             error = None
         except Exception as exc:
             answer = f"(error: {exc})"

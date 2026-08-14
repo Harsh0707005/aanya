@@ -152,6 +152,10 @@ def headless_excluded_tools() -> set[str]:
 
 class AskRequest(BaseModel):
     text: str = Field(..., min_length=1, description="What to ask aanya.")
+    # Thin clients (aanya-voice) set this so the remote brain loads the voice
+    # system-prompt addendum — brief spoken-style replies. Defaults False so
+    # the phone web UI and plain API callers are unchanged.
+    voice: bool = False
 
 
 class AskResponse(BaseModel):
@@ -190,10 +194,13 @@ def ask(payload: AskRequest) -> AskResponse:
         answer = core_run(
             payload.text,
             manager=True,
+            voice=payload.voice,
             source="api",
             exclude_tools=headless_excluded_tools(),
         )
     except Exception as exc:
+        # Log the exception type/message only — never the caller's token
+        # (it isn't in scope here) or the full request body.
         print(f"[server] /ask failed: {exc}", file=sys.stderr, flush=True)
         raise HTTPException(status_code=500, detail=f"agent error: {exc}") from exc
     return AskResponse(answer=answer)
@@ -249,6 +256,19 @@ def main() -> None:
     from dotenv import load_dotenv
 
     load_dotenv()
+
+    # AANYA_MODE selects thin-client behavior on the CLIENT surfaces (aanya,
+    # aanya-chat, aanya-voice, aanya-tui — see remote_client.py); this process
+    # is the brain those clients talk to, so it always runs core.run() itself
+    # regardless of AANYA_MODE. Just flag the likely-a-mistake case.
+    if os.environ.get("AANYA_MODE", "local").strip().lower() == "server":
+        print(
+            "[server] note: AANYA_MODE=server has no effect on aanya-server itself "
+            "— it always runs the real brain here. That setting is for client "
+            "surfaces (aanya / aanya-chat / aanya-voice / aanya-tui) that should "
+            "talk to a remote server instead.",
+            file=sys.stderr,
+        )
 
     if not _expected_token():
         print(
