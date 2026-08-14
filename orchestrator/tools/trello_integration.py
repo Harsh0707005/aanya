@@ -180,6 +180,7 @@ def _trello_integration(
     query: str = "",
     closed: bool | None = None,
     due_date: str = "",
+    due_complete: bool | None = None,
 ) -> str:
     try:
         if action not in _VALID_ACTIONS:
@@ -448,10 +449,14 @@ def _trello_integration(
                 data["desc"] = description
             if closed is not None:
                 data["closed"] = "true" if closed else "false"
+            if (list_id or "").strip():
+                data["idList"] = list_id.strip()
+            if due_complete is not None:
+                data["dueComplete"] = "true" if due_complete else "false"
             if not data:
                 return (
                     "error: update_card requires at least one of: "
-                    "name, description, closed"
+                    "name, description, closed, list_id (move), or due_complete"
                 )
             card = _api_put(f"/cards/{card_id.strip()}", auth, data)
             return _ok({"updated": True, "card": card})
@@ -592,7 +597,10 @@ register(
                 },
                 "list_id": {
                     "type": "string",
-                    "description": "Trello list id (required for create_card).",
+                    "description": (
+                        "Trello list id. For create_card it is required; "
+                        "for update_card it moves the card into that list."
+                    ),
                 },
                 "card_id": {
                     "type": "string",
@@ -621,6 +629,14 @@ register(
                 "due_date": {
                     "type": "string",
                     "description": "ISO due date for create_card.",
+                },
+                "due_complete": {
+                    "type": "boolean",
+                    "description": (
+                        "For update_card: mark the card's due date complete "
+                        "(true) or not (false), i.e. the Trello 'done' "
+                        "green-tick state."
+                    ),
                 },
             },
             "required": ["action"],

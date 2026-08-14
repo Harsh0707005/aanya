@@ -16,7 +16,7 @@ from .providers.base import Message
 from . import tool_selection
 from .system_prompt import load_system_prompt
 from .tasks.runner import MANAGER_ONLY_TOOLS
-from .tools import all_schemas, execute
+from .tools import all_schemas, execute, load_tools
 from .tools.registry import parallel_safe as tool_parallel_safe
 
 # A worker's tool-call budget. Raised 12 -> 30 -> 60: real infrastructure work
@@ -322,6 +322,11 @@ def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str,
 def _build_tool_list(
     unlocked: set[str], exclude: set[str], query: str = ""
 ) -> list[dict] | None:
+    # Pick up a tool edited mid-run — by cursor_agent, claude_code, or by hand.
+    # This is built fresh every turn, so a tool aanya just fixed is usable on
+    # her very next call instead of after a restart. Cheap: unchanged modules
+    # cost one stat() each and are not re-executed.
+    load_tools()
     full = [s for s in all_schemas() if s["name"] not in exclude]
     if not full:
         return None
