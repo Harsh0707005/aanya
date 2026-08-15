@@ -63,6 +63,8 @@ import threading
 import time
 from pathlib import Path
 
+from .. import ui
+
 import pty
 
 # Internal per-session ring buffer cap. Generous — sessions are meant to host
@@ -83,6 +85,11 @@ _MAX_RUN_TIMEOUT = 300.0
 # instead of forcing an extra read() round trip for the common case.
 _NONBLOCKING_GRACE = 0.3
 _POLL_INTERVAL = 0.05
+# How often a still-blocking run() surfaces a status line with real live
+# output — otherwise a long remote/SSH command (this is exactly what a
+# blocking terminal run over SSH looks like) shows nothing at all until it
+# returns, up to the full _MAX_RUN_TIMEOUT later.
+_HEARTBEAT_INTERVAL = 12.0
 # A session nobody has touched in this long is considered abandoned and swept
 # by reap_stale() — except 'manager', which is meant to survive indefinitely.
 _DEFAULT_STALE_SECONDS = 1800.0
@@ -374,6 +381,7 @@ class Session:
 
             wait_budget = timeout_seconds if blocking else min(timeout_seconds, _NONBLOCKING_GRACE)
             deadline = time.monotonic() + wait_budget
+            next_heartbeat = time.monotonic() + _HEARTBEAT_INTERVAL
             while True:
                 with self.lock:
                     status = self.runs[run_id]["status"]
@@ -381,11 +389,42 @@ class Session:
                     break
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     break
+                if blocking and now >= next_heartbeat:
+                    next_heartbeat = now + _HEARTBEAT_INTERVAL
+                    try:
+                        self._emit_heartbeat(run_id)
+                    except Exception:
+                        pass  # heartbeat must never break the actual wait, whatever fails
                 time.sleep(_POLL_INTERVAL)
 
         return self._run_result(run_id)
+
+    def _emit_heartbeat(self, run_id: str) -> None:
+        """Surface real, live output while a blocking run() is still waiting.
+
+        Without this a long remote command (over SSH, this session IS the
+        connection) looks completely frozen until it returns, up to the full
+        block window later. Best-effort: never lets a print failure break the
+        actual wait it's reporting on.
+        """
+        try:
+            with self.lock:
+                info = self.runs.get(run_id)
+                if info is None:
+                    return
+                raw = bytes(self.buffer[info["start_pos"] :])
+                started_at = info["started_at"]
+            elapsed = time.time() - started_at
+            tail = _clean_output(raw)[-200:].strip().replace("\n", " ")
+            msg = f"still running ({elapsed:.0f}s): {info['command'][:60]}"
+            if tail:
+                msg += f" — {tail}"
+            print(ui.sub_status_line(ui.current_label(), msg), file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
     def _run_result(self, run_id: str) -> dict:
         with self.lock:

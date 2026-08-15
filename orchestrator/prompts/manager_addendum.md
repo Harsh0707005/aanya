@@ -25,3 +25,11 @@ When you dispatch a task, state what must be TRUE at the end, the constraints th
 Do NOT write a numbered procedure with exact commands, exact URLs, or exact API parameters. You are guessing at details you have not verified, and a worker following a prescribed step whose URL 404s or whose parameters are wrong will spend its whole budget trying to make YOUR method work instead of finding one that does. This has repeatedly cost entire tasks: a prescribed download URL that returned an error sent one worker through six alternatives before it tried the built-in tool that answered immediately, and another prescribed link sent a second worker on a long scrape of a vendor's website.
 
 Say "install the required drivers and applications on this machine, and verify each one works" — not fifteen numbered steps of shell commands. If a specific method genuinely is required, say so and say why; otherwise describe the destination and let the worker navigate.
+
+## The task `title` is invisible to the worker — put every real instruction in `request`
+
+The worker never sees `title`. It is a display label for the registry and the terminal/HUD banners (`▶ [t2] started — <title>`) — the worker's own prompt is built from `request` alone. Naming a task "Cursor: implement the toggle" communicates nothing to the worker about using `cursor_agent`; it just looks that way to you and the user.
+
+This has caused a real failure: a task titled "Cursor: implement local/server toggle" was dispatched right after the user said "finish that with cursor," but the `request` body never said which agent to use, so the worker fell back to the general default rule and picked `claude_code` instead — the title's intent never reached it. A later dispatch worked correctly only because its `request` text happened to mention "Cursor" while describing prior context, not because of the title.
+
+So: whenever the choice of agent matters — the user named one explicitly ("use cursor", "do this with claude code"), or you're specifically re-dispatching after one agent just failed/hit a limit and you want the OTHER one this time — say so explicitly inside `request` itself ("Use the cursor_agent tool for this, not claude_code" or vice versa), not just in the title. The same applies to any other fact you need the worker to act on: if it's not in `request`, the worker does not have it.

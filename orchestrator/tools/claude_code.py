@@ -18,7 +18,20 @@ from .base import Tool
 from .cursor_agent import _resolve_workspace  # reuse identical workspace handling
 from .registry import register
 
-_TIMEOUT_SECONDS = 900
+# Was a flat 900s kill regardless of activity — real incident: claude-code was
+# genuinely mid-edit (writing .env.example) when the clock ran out and got
+# reported as "failed" even though it was working the whole time. Replaced
+# with an IDLE timeout: killed only after this long with NO new output at all
+# (a real hang), not on a fixed wall-clock regardless of what it's doing.
+# Refreshed on every line read from the subprocess, so a long but genuinely
+# active run — several minutes into a slow install/build with nothing printed
+# between tool calls — survives. Mirrors cursor_agent.py exactly.
+_IDLE_TIMEOUT_SECONDS = 300
+# Still bounded overall, so something that keeps printing SOMETHING forever
+# (a stuck retry loop, runaway output) without ever actually finishing can't
+# run indefinitely. Generous — matches the ceiling already used elsewhere in
+# this project for a long-running remote job (aws_integration's ssm_run_command).
+_MAX_TOTAL_SECONDS = 3600
 
 # Claude Code's own default is Opus 4.8 (capable but pricey). We pin Sonnet 5
 # as the default for delegated dev work; a different model is used only when
@@ -106,23 +119,35 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
         return "error: claude (Claude Code) is not installed or not on PATH"
 
     timed_out = False
+    timeout_kind: str | None = None  # "idle" or "total", set only if timed_out
     cancelled = False
+    # Refreshed by the reader loop below on every line — see cursor_agent.py
+    # for the full rationale (identical mechanism, mirrored here).
+    last_activity = [time.monotonic()]
 
     # Polling watchdog, not a one-shot Timer — see cursor_agent.py for the full
-    # rationale (same pattern, mirrored here). It must react to two independent
-    # stop conditions (timeout, and cancel_event set mid-run by the user), and
-    # `for line in proc.stdout` below can't itself notice cancel_event while
-    # blocked on readline with the subprocess quiet.
+    # rationale (same pattern, mirrored here). It must react to THREE
+    # independent stop conditions (idle timeout, the absolute ceiling, and
+    # cancel_event set mid-run by the user), and `for line in proc.stdout`
+    # below can't itself notice cancel_event while blocked on readline with
+    # the subprocess quiet.
     def _watchdog() -> None:
-        nonlocal timed_out, cancelled
-        deadline = time.monotonic() + _TIMEOUT_SECONDS
+        nonlocal timed_out, cancelled, timeout_kind
+        start = time.monotonic()
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 proc.kill()
                 return
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now - last_activity[0] >= _IDLE_TIMEOUT_SECONDS:
                 timed_out = True
+                timeout_kind = "idle"
+                proc.kill()
+                return
+            if now - start >= _MAX_TOTAL_SECONDS:
+                timed_out = True
+                timeout_kind = "total"
                 proc.kill()
                 return
             time.sleep(0.25)
@@ -135,6 +160,7 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
     last_assistant = None  # claude-code's own running summary, as a fallback
     last_raw = None        # last non-JSON stdout line, for diagnostics
     for line in proc.stdout:
+        last_activity[0] = time.monotonic()  # ANY output counts as "still working"
         line = line.strip()
         if not line:
             continue
@@ -171,7 +197,15 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
         # call is what actually stops the run.
         return "(cancelled)"
     if timed_out:
-        return f"error: claude-code timed out after {_TIMEOUT_SECONDS}s"
+        if timeout_kind == "idle":
+            return (
+                f"error: claude-code produced no output for {_IDLE_TIMEOUT_SECONDS}s "
+                "(assumed hung) and was stopped"
+            )
+        return (
+            f"error: claude-code ran for the maximum {_MAX_TOTAL_SECONDS}s without "
+            "finishing and was stopped, even though it was still producing output"
+        )
     if result_text is not None:
         return f"error: {result_text or 'claude-code reported an error'}" if is_error else result_text
 

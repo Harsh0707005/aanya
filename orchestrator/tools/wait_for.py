@@ -18,6 +18,7 @@ return. Sixteen turns become one.
 """
 
 import re
+import sys
 import time
 
 from . import run_shell as _shell
@@ -95,6 +96,24 @@ def _wait_for(
             )
 
         elapsed = time.monotonic() - started
+        # Otherwise this looks frozen until it either finishes or times out —
+        # the real complaint that led to this: no visibility while something
+        # waits on a remote box. One line per check, with what the check
+        # actually saw, so "is it still going" is answerable by looking.
+        try:
+            from .. import ui
+
+            snippet = last.replace("\n", " ")[:160]
+            print(
+                ui.sub_status_line(
+                    ui.current_label(),
+                    f"waiting ({elapsed:.0f}s, check {attempts}) — {snippet}",
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            pass  # heartbeat is best-effort — never let it break the actual wait
         if elapsed + interval >= timeout:
             return (
                 f"error: condition not met after {elapsed:.0f}s ({attempts} checks). "

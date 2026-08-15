@@ -754,6 +754,36 @@ done
 """
 
 
+_SSM_HEARTBEAT_INTERVAL = 15.0  # how often a still-polling ssm_run_command surfaces a status line
+
+
+def _emit_ssm_heartbeat(command_id: str, status: str, elapsed: float, invocation: dict) -> None:
+    """Surface progress while ssm_run_command's internal poll is still running —
+    otherwise a long remote command shows nothing at all until it returns, up
+    to the full timeout later. Best-effort: a heartbeat failure must never
+    break the actual wait it's reporting on. SSM sometimes exposes partial
+    plugin Output before the command finishes; included when present, but the
+    status+elapsed line alone already answers "is this stuck or progressing".
+    """
+    try:
+        import sys
+
+        from .. import ui
+
+        snippet = ""
+        for plugin in invocation.get("CommandPlugins", []) or []:
+            partial = (plugin.get("Output") or "").strip()
+            if partial:
+                snippet = partial.replace("\n", " ")[-160:]
+                break
+        msg = f"still running ({elapsed:.0f}s): SSM command {command_id[:8]}… status={status}"
+        if snippet:
+            msg += f" — {snippet}"
+        print(ui.sub_status_line(ui.current_label(), msg), file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def _ssm_run(client: Any, instance_id: str, commands: list, doc: str, timeout: int = 600) -> dict:
     """Send a command via SSM and poll it to completion, returning its output.
 
@@ -771,7 +801,9 @@ def _ssm_run(client: Any, instance_id: str, commands: list, doc: str, timeout: i
         TimeoutSeconds=max(60, min(int(timeout), 3600)),
     )
     command_id = sent["Command"]["CommandId"]
-    deadline = _time.monotonic() + max(30, min(int(timeout), 3600))
+    started = _time.monotonic()
+    deadline = started + max(30, min(int(timeout), 3600))
+    next_heartbeat = started + _SSM_HEARTBEAT_INTERVAL
     status, output, error = "Pending", "", ""
     while _time.monotonic() < deadline:
         _time.sleep(3)
@@ -788,6 +820,13 @@ def _ssm_run(client: Any, instance_id: str, commands: list, doc: str, timeout: i
                 output += plugin.get("Output") or ""
                 error += plugin.get("StandardErrorContent") or ""
             break
+        now = _time.monotonic()
+        if now >= next_heartbeat:
+            next_heartbeat = now + _SSM_HEARTBEAT_INTERVAL
+            try:
+                _emit_ssm_heartbeat(command_id, status, now - started, items[0])
+            except Exception:
+                pass  # heartbeat must never break the actual poll, whatever fails
     return {
         "command_id": command_id,
         "status": status,
@@ -1633,7 +1672,15 @@ register(
             "(IAM, VPC, CloudFormation, ELB/ALB, Auto Scaling, ECR, ECS, CloudFront, STS, Organizations, "
             "DynamoDB, etc.) by service+operation+parameters — so this tool covers AWS services with no "
             "convenience action of their own too. Call list_accounts first to see what's configured; it "
-            "works even with zero credentials configured (returns empty lists, never errors)."
+            "works even with zero credentials configured (returns empty lists, never errors).\n\n"
+            "TO RUN A COMMAND ON AN EC2 INSTANCE, ALWAYS use action=ssm_run_command, never "
+            "generic_call(service=ssm, operation=send_command) followed by manual "
+            "get_command_invocation/list_command_invocations polling. ssm_run_command sends AND polls "
+            "to completion INSIDE this one call — the manual send-then-poll pattern costs a full model "
+            "round trip PER CHECK, and a real deploy once burned its entire turn budget doing exactly "
+            "that instead of finishing the actual work. ssm_run_command's timeout_seconds can go up to "
+            "3600 (1 hour) — raise it for a long-running script (an install, a build, a deploy) instead "
+            "of falling back to manual polling because you're unsure it'll wait long enough; it will."
         ),
         parameters={
             "type": "object",
@@ -1718,7 +1765,12 @@ register(
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "How long to wait for ssm_run_command to finish (default 600).",
+                    "description": (
+                        "How long to wait for ssm_run_command to finish (default 600, max 3600). "
+                        "Raise this for a long script instead of switching to manual "
+                        "generic_call+get_command_invocation polling — this call already waits and "
+                        "returns the real output in one round trip either way."
+                    ),
                 },
                 "volume_type": {"type": "string", "description": "Optional root volume type (e.g. 'gp3') for ec2_create_instance."},
                 "tags": {"type": "object", "description": "Optional key->value tags for ec2_create_instance."},
