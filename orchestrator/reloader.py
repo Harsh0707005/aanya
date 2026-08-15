@@ -73,11 +73,20 @@ _STOP_GRACE_S = 5.0
 
 # The child self-reports whether real work is in flight (see busy_marker.py —
 # NOT imported here on purpose, to keep this supervisor process free of any
-# orchestrator-internal import; the two sides only share a file path and a
-# tiny JSON shape). A code change still queues a restart immediately, but the
-# kill itself waits for the marker to clear instead of firing the instant the
-# debounce window elapses.
-_BUSY_MARKER_PATH = Path.home() / ".aanya" / "reload_busy.json"
+# orchestrator-internal import; the two sides only share a file-naming
+# convention and a tiny JSON shape). A code change still queues a restart
+# immediately, but the kill itself waits for the marker to clear instead of
+# firing the instant the debounce window elapses.
+#
+# One file PER PID, not one shared file — found from a real failure of the
+# single-file version. Any OTHER core.run()-calling process on this machine
+# (a one-shot `aanya "..."` call, aanya-scheduler, a manual test run) writes
+# to the exact same path, so whichever process wrote last — even briefly, even
+# for something unrelated — silently overwrote what the actual supervised
+# child had reported, and a restart fired mid-task despite the real child
+# still being busy. Per-pid files remove the shared resource entirely, so
+# there is nothing left for a different process to clobber.
+_BUSY_MARKER_DIR = Path.home() / ".aanya"
 # Bounded: something that never finishes must not block reloads forever, so
 # a deferred restart is forced through anyway past this, loudly. 2700s (45m):
 # a real coding task (cursor_agent/claude_code building a whole feature, not
@@ -88,21 +97,16 @@ _MAX_DEFER_S = 2700.0
 _DEFER_LOG_INTERVAL_S = 15.0
 
 
-def _busy_count(expected_pid: int | None) -> int:
-    """How many core.run() calls the supervised child currently has in
-    flight, per its own marker file. 0 (not busy) if the marker is missing,
-    unreadable, or — when `expected_pid` is given — belongs to a DIFFERENT
-    pid than the child actually being supervised: a marker left behind by an
-    earlier, already-dead process must never block a restart."""
+def _busy_count(pid: int) -> int:
+    """How many core.run() calls the supervised child (this exact pid)
+    currently has in flight, per its own marker file. 0 (not busy) if that
+    file is missing, unreadable, or malformed — unambiguous now that each
+    pid has its own file: a process that never called enter() genuinely
+    isn't busy, there is no other process's data it could be confused with."""
     try:
-        data = json.loads(_BUSY_MARKER_PATH.read_text())
-    except (OSError, ValueError):
-        return 0
-    if expected_pid is not None and data.get("pid") != expected_pid:
-        return 0
-    try:
+        data = json.loads((_BUSY_MARKER_DIR / f"reload_busy.{pid}.json").read_text())
         return max(0, int(data.get("count", 0)))
-    except (TypeError, ValueError):
+    except (OSError, ValueError, TypeError):
         return 0
 
 
@@ -406,7 +410,7 @@ def run_reloader(
                 pending_last_log = 0.0
 
             if pending_since is not None:
-                busy = _busy_count(proc.pid if proc else None)
+                busy = _busy_count(proc.pid)
                 waited = time.monotonic() - pending_since
                 if busy <= 0:
                     _log(f"change detected in {pending_reason} — restarting")

@@ -275,19 +275,79 @@ def test_stop_child_sigterm_then_sigkill(tmp_path: Path):
 
 # ------------------------------------------------------- deferred restart on busy work
 
-def test_busy_count_ignores_a_marker_from_a_different_pid(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(R, "_BUSY_MARKER_PATH", tmp_path / "busy.json")
-    R._BUSY_MARKER_PATH.write_text('{"pid": 999999, "count": 3}')
-    assert R._busy_count(expected_pid=os.getpid()) == 0  # foreign pid -> not busy
-    assert R._busy_count(expected_pid=999999) == 3        # matching pid -> real count
-    assert R._busy_count(expected_pid=None) == 3           # no pid filter -> trust it
+def test_busy_count_is_isolated_per_pid(tmp_path: Path, monkeypatch):
+    """Real incident, fixed by removing the shared file entirely: a SEPARATE
+    process (a one-shot `aanya` call, aanya-scheduler, a manual test run)
+    doing its own enter()/leave() cycle used to silently overwrite the ONE
+    shared marker file, making the reloader see the wrong process's count and
+    restart mid-task. Per-pid files mean there is nothing left to clobber —
+    reading a different pid must be plain isolation, not a "mismatch" case
+    that could be confused with staleness."""
+    monkeypatch.setattr(R, "_BUSY_MARKER_DIR", tmp_path)
+    (tmp_path / "reload_busy.111.json").write_text('{"pid": 111, "count": 3}')
+    assert R._busy_count(111) == 3
+    assert R._busy_count(999999) == 0  # a different pid's (nonexistent) file — genuinely isolated
 
 
 def test_busy_count_handles_a_missing_or_corrupt_marker(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(R, "_BUSY_MARKER_PATH", tmp_path / "nope.json")
-    assert R._busy_count(expected_pid=None) == 0
-    R._BUSY_MARKER_PATH.write_text("not json at all")
-    assert R._busy_count(expected_pid=None) == 0
+    monkeypatch.setattr(R, "_BUSY_MARKER_DIR", tmp_path)
+    assert R._busy_count(12345) == 0
+    (tmp_path / "reload_busy.12345.json").write_text("not json at all")
+    assert R._busy_count(12345) == 0
+
+
+def test_busy_marker_writes_and_reads_round_trip_for_this_process(tmp_path: Path, monkeypatch):
+    """The producer side (busy_marker.py, imported directly here) and the
+    reloader's reader must agree on the file-naming convention — this is
+    the one thing the two intentionally-decoupled modules share."""
+    from orchestrator import busy_marker
+
+    monkeypatch.setattr(busy_marker, "MARKER_DIR", tmp_path)
+    monkeypatch.setattr(R, "_BUSY_MARKER_DIR", tmp_path)
+    my_pid = os.getpid()
+
+    assert R._busy_count(my_pid) == 0
+    busy_marker.enter()
+    assert R._busy_count(my_pid) == 1
+    busy_marker.enter()  # nested/concurrent unit of work
+    assert R._busy_count(my_pid) == 2
+    busy_marker.leave()
+    assert R._busy_count(my_pid) == 1
+    busy_marker.leave()
+    assert R._busy_count(my_pid) == 0
+
+
+def test_an_unrelated_process_cannot_clobber_this_ones_marker(tmp_path: Path, monkeypatch):
+    """The actual reported failure, reproduced directly: while this process
+    is busy, a COMPLETELY SEPARATE process does its own quick enter()/leave()
+    cycle. On the old single-shared-file design this made the reloader see
+    count=0 for the real, still-busy pid. Per-pid files must make this
+    impossible by construction."""
+    import subprocess
+    import sys
+
+    from orchestrator import busy_marker
+
+    monkeypatch.setattr(busy_marker, "MARKER_DIR", tmp_path)
+    monkeypatch.setattr(R, "_BUSY_MARKER_DIR", tmp_path)
+
+    busy_marker.enter()
+    my_pid = os.getpid()
+    try:
+        subprocess.run(
+            [
+                sys.executable, "-c",
+                f"from orchestrator import busy_marker; "
+                f"busy_marker.MARKER_DIR = __import__('pathlib').Path({str(tmp_path)!r}); "
+                f"busy_marker.enter(); busy_marker.leave()",
+            ],
+            check=True,
+            timeout=10,
+        )
+        assert R._busy_count(my_pid) >= 1, "an unrelated process's writes clobbered this pid's marker"
+    finally:
+        busy_marker.leave()
+    assert R._busy_count(my_pid) == 0
 
 
 def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
@@ -299,13 +359,15 @@ def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
     import subprocess
 
     (tmp_path / "marker.py").write_text("# watch me\n")
-    busy_marker_path = tmp_path / "busy.json"
+    busy_dir = tmp_path / "busy"
+    busy_dir.mkdir()
     child_script = tmp_path / "child.py"
     child_script.write_text(
         "import json, os, sys, time, pathlib\n"
         "pid_file = pathlib.Path(sys.argv[1])\n"
-        "busy_file = pathlib.Path(sys.argv[2])\n"
+        "busy_dir = pathlib.Path(sys.argv[2])\n"
         "pid_file.write_text(str(os.getpid()))\n"
+        "busy_file = busy_dir / f'reload_busy.{os.getpid()}.json'\n"
         "busy_file.write_text(json.dumps({'pid': os.getpid(), 'count': 1}))\n"
         "while True:\n"
         "    time.sleep(0.05)\n"
@@ -317,7 +379,7 @@ def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
         "import sys\n"
         "from pathlib import Path\n"
         "from orchestrator import reloader as R\n"
-        "R._BUSY_MARKER_PATH = Path(sys.argv[6])\n"
+        "R._BUSY_MARKER_DIR = Path(sys.argv[6])\n"
         "raise SystemExit(R.run_reloader(\n"
         "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
         "    watch_root=Path(sys.argv[5]),\n"
@@ -329,8 +391,8 @@ def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
     proc = subprocess.Popen(
         [
             sys.executable, str(driver),
-            sys.executable, str(child_script), str(pid_file), str(busy_marker_path),
-            str(tmp_path), str(busy_marker_path),
+            sys.executable, str(child_script), str(pid_file), str(busy_dir),
+            str(tmp_path), str(busy_dir),
         ],
         cwd=str(R._REPO_ROOT),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -356,7 +418,9 @@ def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
 
         # Now the child "finishes" — clear the marker — and the deferred
         # restart should proceed promptly.
-        busy_marker_path.write_text('{"pid": %d, "count": 0}' % first_pid)
+        (busy_dir / f"reload_busy.{first_pid}.json").write_text(
+            '{"pid": %d, "count": 0}' % first_pid
+        )
 
         deadline = time.time() + 5
         while time.time() < deadline:
@@ -386,13 +450,15 @@ def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
     import subprocess
 
     (tmp_path / "marker.py").write_text("# watch me\n")
-    busy_marker_path = tmp_path / "busy.json"
+    busy_dir = tmp_path / "busy"
+    busy_dir.mkdir()
     child_script = tmp_path / "child.py"
     child_script.write_text(
         "import json, os, sys, time, pathlib\n"
         "pid_file = pathlib.Path(sys.argv[1])\n"
-        "busy_file = pathlib.Path(sys.argv[2])\n"
+        "busy_dir = pathlib.Path(sys.argv[2])\n"
         "pid_file.write_text(str(os.getpid()))\n"
+        "busy_file = busy_dir / f'reload_busy.{os.getpid()}.json'\n"
         "busy_file.write_text(json.dumps({'pid': os.getpid(), 'count': 1}))\n"
         "while True:\n"
         "    time.sleep(0.05)\n"
@@ -404,7 +470,7 @@ def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
         "import sys\n"
         "from pathlib import Path\n"
         "from orchestrator import reloader as R\n"
-        "R._BUSY_MARKER_PATH = Path(sys.argv[6])\n"
+        "R._BUSY_MARKER_DIR = Path(sys.argv[6])\n"
         "raise SystemExit(R.run_reloader(\n"
         "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
         "    watch_root=Path(sys.argv[5]),\n"
@@ -416,8 +482,8 @@ def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
     proc = subprocess.Popen(
         [
             sys.executable, str(driver),
-            sys.executable, str(child_script), str(pid_file), str(busy_marker_path),
-            str(tmp_path), str(busy_marker_path),
+            sys.executable, str(child_script), str(pid_file), str(busy_dir),
+            str(tmp_path), str(busy_dir),
         ],
         cwd=str(R._REPO_ROOT),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
