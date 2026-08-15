@@ -894,6 +894,13 @@ def apply_push(
     Uses ``conn.transaction()`` so any unexpected exception rolls the whole
     push back cleanly. Per-row savepoints inside ``apply_rows`` keep a single
     conflicting row from aborting that outer transaction.
+
+    apply_push commits the applied rows; callers must not assume an outer
+    transaction is preserved. An explicit ``conn.commit()`` after the
+    transaction block is required: if a SELECT already opened an implicit
+    transaction on ``conn``, ``conn.transaction()`` is only a SAVEPOINT and
+    releasing it does not persist — closing without commit would roll back
+    every applied row (silent data loss on the client pull path).
     """
     tables = tables or _active_tables()
     counts: dict[str, int] = {}
@@ -908,8 +915,14 @@ def apply_push(
                     continue
                 result = apply_rows(conn, table, rows, state, tables=tables)
                 counts[table] = result["applied"]
+        # Persist even when the with-block was a savepoint over an already-open
+        # implicit transaction (harmless no-op if it was a real transaction).
+        conn.commit()
     except Exception:
-        # conn.transaction() already rolled back; re-raise for the caller.
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     return counts
 

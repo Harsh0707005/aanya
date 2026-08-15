@@ -439,6 +439,85 @@ def test_watermark_fetch_only_returns_newer_rows(sync_env):
 
 
 @requires_db
+def test_apply_push_commits_despite_open_implicit_transaction(sync_env):
+    """Regression: apply_push must persist even when conn already has an open tx.
+
+    Client run_sync does SELECTs (collect_push_payload) before apply_push on the
+    same connection. That leaves transaction_status=INTRANS (2), so
+    ``with conn.transaction()`` is only a SAVEPOINT. Without an explicit commit,
+    closing the connection rolls the applied rows back — silent data loss.
+    """
+    marker, tracked, _ = sync_env
+    cid = f"{marker}-implicit-tx"
+    tracked["conversations"].append(cid)
+    now = datetime.now(timezone.utc).isoformat()
+    row = {
+        "id": cid,
+        "title": f"{marker} implicit-tx",
+        "source": "tui",
+        "created_at": now,
+        "updated_at": now,
+    }
+    state = ss.empty_state()
+
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            assert cur.fetchone()[0] == 1
+        # psycopg3: INTRANS == 2 after any statement with autocommit off.
+        assert conn.info.transaction_status == 2
+
+        counts = ss.apply_push(conn, {"conversations": [row]}, state)
+        assert counts.get("conversations", 0) == 1
+        # Close WITHOUT an extra commit — apply_push itself must have committed.
+        conn.close()
+    finally:
+        if not conn.closed:
+            conn.close()
+
+    with _conn() as verify:
+        with verify.cursor() as cur:
+            cur.execute(
+                "SELECT title FROM conversations WHERE id = %s", (cid,)
+            )
+            found = cur.fetchone()
+        assert found is not None, "applied row was rolled back on conn.close"
+        assert found[0] == f"{marker} implicit-tx"
+
+
+@requires_db
+def test_apply_push_on_fresh_connection_persists_and_is_idempotent(sync_env):
+    """Fresh connection (no prior SELECT) — apply_push still commits; re-apply skips."""
+    marker, tracked, _ = sync_env
+    cid = f"{marker}-fresh-push"
+    tracked["conversations"].append(cid)
+    now = datetime.now(timezone.utc).isoformat()
+    row = {
+        "id": cid,
+        "title": f"{marker} fresh-push",
+        "source": "tui",
+        "created_at": now,
+        "updated_at": now,
+    }
+    state = ss.empty_state()
+
+    with _conn() as conn:
+        assert conn.info.transaction_status == 0  # IDLE
+        r1 = ss.apply_push(conn, {"conversations": [row]}, state)
+        assert r1.get("conversations", 0) == 1
+        r2 = ss.apply_push(conn, {"conversations": [row]}, state)
+        assert r2.get("conversations", 0) == 0
+
+    with _conn() as verify:
+        with verify.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM conversations WHERE id = %s", (cid,)
+            )
+            assert cur.fetchone()[0] == 1
+
+
+@requires_db
 def test_handle_sync_request_busy_returns_409(sync_env):
     marker, _, state_path = sync_env
     code, body = ss.handle_sync_request(
