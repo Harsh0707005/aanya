@@ -1,0 +1,552 @@
+"""Tests for bidirectional Postgres state sync (orchestrator.state_sync).
+
+Uses the real Postgres when DATABASE_URL is set. Every test row is marked
+``sync-test-<uuid>`` and deleted in fixture teardown — never touches real
+user data. Without a usable DB the suite skips cleanly.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from orchestrator import state_sync as ss
+
+
+def _db_available() -> bool:
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        return False
+    try:
+        import psycopg
+
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
+requires_db = pytest.mark.skipif(not _db_available(), reason="DATABASE_URL not usable")
+
+
+@pytest.fixture
+def sync_env(tmp_path, monkeypatch):
+    """Isolated state file + marker tracking for cleanup."""
+    monkeypatch.setenv("AANYA_STATE_DIR", str(tmp_path))
+    marker = f"sync-test-{uuid.uuid4().hex[:10]}"
+    tracked: dict[str, list] = {
+        "conversations": [],
+        "exchanges": [],
+        "memories": [],
+        "entities": [],
+        "entity_aliases": [],
+        "projects": [],
+        "lessons": [],
+        "procedures": [],
+        "actions": [],
+    }
+    yield marker, tracked, tmp_path / "sync_state.json"
+
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        return
+    try:
+        import psycopg
+
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                if tracked["actions"]:
+                    cur.execute(
+                        "DELETE FROM actions WHERE id = ANY(%s)",
+                        (tracked["actions"],),
+                    )
+                if tracked["exchanges"]:
+                    cur.execute(
+                        "DELETE FROM actions WHERE exchange_id = ANY(%s)",
+                        (tracked["exchanges"],),
+                    )
+                    cur.execute(
+                        "DELETE FROM memories WHERE source_exchange_id = ANY(%s)",
+                        (tracked["exchanges"],),
+                    )
+                    cur.execute(
+                        "DELETE FROM exchanges WHERE id = ANY(%s)",
+                        (tracked["exchanges"],),
+                    )
+                if tracked["memories"]:
+                    cur.execute(
+                        "DELETE FROM memory_entities WHERE memory_id = ANY(%s)",
+                        (tracked["memories"],),
+                    )
+                    cur.execute(
+                        "DELETE FROM memories WHERE id = ANY(%s)",
+                        (tracked["memories"],),
+                    )
+                if tracked["entity_aliases"]:
+                    cur.execute(
+                        "DELETE FROM entity_aliases WHERE id = ANY(%s)",
+                        (tracked["entity_aliases"],),
+                    )
+                if tracked["entities"]:
+                    cur.execute(
+                        "DELETE FROM entity_aliases WHERE entity_id = ANY(%s)",
+                        (tracked["entities"],),
+                    )
+                    cur.execute(
+                        "DELETE FROM memory_entities WHERE entity_id = ANY(%s)",
+                        (tracked["entities"],),
+                    )
+                    cur.execute(
+                        "DELETE FROM relations WHERE from_entity_id = ANY(%s) "
+                        "OR to_entity_id = ANY(%s)",
+                        (tracked["entities"], tracked["entities"]),
+                    )
+                    cur.execute(
+                        "DELETE FROM entities WHERE id = ANY(%s)",
+                        (tracked["entities"],),
+                    )
+                if tracked["projects"]:
+                    cur.execute(
+                        "DELETE FROM projects WHERE id = ANY(%s)",
+                        (tracked["projects"],),
+                    )
+                if tracked["lessons"]:
+                    cur.execute(
+                        "DELETE FROM lessons WHERE id = ANY(%s)",
+                        (tracked["lessons"],),
+                    )
+                if tracked["procedures"]:
+                    cur.execute(
+                        "DELETE FROM procedures WHERE id = ANY(%s)",
+                        (tracked["procedures"],),
+                    )
+                if tracked["conversations"]:
+                    cur.execute(
+                        "DELETE FROM exchanges WHERE conversation_id = ANY(%s)",
+                        (tracked["conversations"],),
+                    )
+                    cur.execute(
+                        "DELETE FROM conversations WHERE id = ANY(%s)",
+                        (tracked["conversations"],),
+                    )
+                # Also catch any leftover by marker title/content/query.
+                cur.execute(
+                    "DELETE FROM conversations WHERE title LIKE %s",
+                    (f"{marker}%",),
+                )
+                cur.execute(
+                    "DELETE FROM exchanges WHERE query LIKE %s",
+                    (f"{marker}%",),
+                )
+                cur.execute(
+                    "DELETE FROM memories WHERE content LIKE %s",
+                    (f"{marker}%",),
+                )
+                cur.execute(
+                    "DELETE FROM entities WHERE name LIKE %s",
+                    (f"{marker}%",),
+                )
+                cur.execute(
+                    "DELETE FROM projects WHERE name LIKE %s",
+                    (f"{marker}%",),
+                )
+                cur.execute(
+                    "DELETE FROM lessons WHERE lesson LIKE %s",
+                    (f"{marker}%",),
+                )
+                cur.execute(
+                    "DELETE FROM procedures WHERE steps::text LIKE %s",
+                    (f"%{marker}%",),
+                )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _conn():
+    import psycopg
+
+    return psycopg.connect(os.environ["DATABASE_URL"])
+
+
+def test_tables_config_excludes_memory_state_and_schedules():
+    assert "memory_state" not in ss.TABLES
+    assert "schedules" not in ss.TABLES
+    assert "conversations" in ss.TABLES
+    assert "memories" in ss.TABLES
+    assert ss.TABLES["entity_aliases"]["mode"] == "reconcile"
+    assert "never deletes" in ss.__doc__.lower() or "NEVER deletes" in ss.__doc__
+
+
+def test_fingerprint_ignores_timestamp_columns():
+    row_a = {
+        "id": "1",
+        "title": "hello",
+        "source": "tui",
+        "created_at": "2020-01-01T00:00:00+00:00",
+        "updated_at": "2020-01-01T00:00:00+00:00",
+    }
+    row_b = {
+        "id": "1",
+        "title": "hello",
+        "source": "tui",
+        "created_at": "2024-06-01T00:00:00+00:00",
+        "updated_at": "2025-01-01T00:00:00+00:00",
+    }
+    assert ss.fingerprint(row_a, "conversations") == ss.fingerprint(row_b, "conversations")
+    row_c = dict(row_a, title="different")
+    assert ss.fingerprint(row_a, "conversations") != ss.fingerprint(row_c, "conversations")
+
+
+def test_effective_ts_fallbacks():
+    # Prefer configured ts col.
+    row = {
+        "updated_at": "2024-01-02T00:00:00+00:00",
+        "created_at": "2020-01-01T00:00:00+00:00",
+    }
+    assert ss.effective_ts(row, "conversations").year == 2024
+    # Fall back to created_at when ts col null.
+    row2 = {"updated_at": None, "created_at": "2021-05-01T00:00:00+00:00"}
+    assert ss.effective_ts(row2, "conversations").year == 2021
+    # Epoch when nothing present (procedures-style).
+    assert ss.effective_ts({}, "procedures") == ss._EPOCH
+
+
+def test_engine_has_no_delete_path():
+    """Hard invariant: the sync engine never issues DELETE/DROP/TRUNCATE."""
+    src = Path(ss.__file__).read_text()
+    # Strip the module docstring + comments that mention the word.
+    body = src.split('"""', 2)[-1] if ss.__file__ else src
+    for forbidden in ("DELETE FROM", "DROP TABLE", "TRUNCATE"):
+        assert forbidden not in body
+
+
+@requires_db
+def test_apply_rows_inserts_new_and_is_idempotent(sync_env):
+    marker, tracked, state_path = sync_env
+    cid = f"{marker}-conv"
+    tracked["conversations"].append(cid)
+    state = ss.empty_state()
+    now = datetime.now(timezone.utc).isoformat()
+    row = {
+        "id": cid,
+        "title": f"{marker} hello",
+        "source": "tui",
+        "created_at": now,
+        "updated_at": now,
+    }
+    with _conn() as conn:
+        r1 = ss.apply_rows(conn, "conversations", [row], state)
+        conn.commit()
+        assert r1["applied"] == 1
+        assert state["map"]["conversations"][cid] == cid
+
+        # Second apply of the same row: fingerprint match → no write.
+        r2 = ss.apply_rows(conn, "conversations", [row], state)
+        conn.commit()
+        assert r2["applied"] == 0
+        assert r2["skipped"] == 1
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM conversations WHERE id = %s", (cid,))
+            assert cur.fetchone()[0] == 1
+
+
+@requires_db
+def test_apply_rows_lww_newer_wins_older_kept(sync_env):
+    marker, tracked, state_path = sync_env
+    cid = f"{marker}-lww"
+    tracked["conversations"].append(cid)
+    t0 = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(hours=1)
+    t2 = t0 + timedelta(hours=2)
+
+    local = {
+        "id": cid,
+        "title": f"{marker} local",
+        "source": "tui",
+        "created_at": t0.isoformat(),
+        "updated_at": t1.isoformat(),
+    }
+    newer = {
+        "id": cid,
+        "title": f"{marker} remote-newer",
+        "source": "tui",
+        "created_at": t0.isoformat(),
+        "updated_at": t2.isoformat(),
+    }
+    older = {
+        "id": cid,
+        "title": f"{marker} remote-older",
+        "source": "tui",
+        "created_at": t0.isoformat(),
+        "updated_at": t0.isoformat(),
+    }
+
+    state = ss.empty_state()
+    with _conn() as conn:
+        ss.apply_rows(conn, "conversations", [local], state)
+        conn.commit()
+
+        # Newer remote overwrites.
+        ss.apply_rows(conn, "conversations", [newer], state)
+        conn.commit()
+        with conn.cursor() as cur:
+            cur.execute("SELECT title FROM conversations WHERE id = %s", (cid,))
+            assert cur.fetchone()[0] == f"{marker} remote-newer"
+
+        # Older remote does NOT destroy local (now the newer content).
+        before_map = dict(state["map"]["conversations"])
+        ss.apply_rows(conn, "conversations", [older], state)
+        conn.commit()
+        with conn.cursor() as cur:
+            cur.execute("SELECT title FROM conversations WHERE id = %s", (cid,))
+            assert cur.fetchone()[0] == f"{marker} remote-newer"
+        assert state["map"]["conversations"] == before_map or cid in state["map"]["conversations"]
+
+
+@requires_db
+def test_apply_rows_id_collision_different_content_maps(sync_env):
+    """Same integer id, different content, remote newer → in-place LWW update."""
+    marker, tracked, _ = sync_env
+    state = ss.empty_state()
+    now = datetime.now(timezone.utc)
+    older = now - timedelta(days=1)
+
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO entities (name, type, summary, created_at, updated_at)
+                VALUES (%s, 'project', 'local summary', %s, %s)
+                RETURNING id
+                """,
+                (f"{marker}-ent", older, older),
+            )
+            eid = cur.fetchone()[0]
+            tracked["entities"].append(eid)
+        conn.commit()
+
+        remote = {
+            "id": str(eid),
+            "name": f"{marker}-ent",
+            "type": "project",
+            "summary": "remote summary rewritten",
+            "created_at": older.isoformat(),
+            "updated_at": now.isoformat(),
+        }
+        result = ss.apply_rows(conn, "entities", [remote], state)
+        conn.commit()
+        assert result["applied"] == 1
+        with conn.cursor() as cur:
+            cur.execute("SELECT summary FROM entities WHERE id = %s", (eid,))
+            assert cur.fetchone()[0] == "remote summary rewritten"
+        assert state["map"]["entities"][str(eid)] == str(eid)
+
+
+@requires_db
+def test_apply_rows_preserves_cross_refs_via_map(sync_env):
+    marker, tracked, _ = sync_env
+    state = ss.empty_state()
+    now = datetime.now(timezone.utc).isoformat()
+    cid = f"{marker}-cref"
+    tracked["conversations"].append(cid)
+
+    with _conn() as conn:
+        ss.apply_rows(
+            conn,
+            "conversations",
+            [
+                {
+                    "id": cid,
+                    "title": f"{marker} cref",
+                    "source": "tui",
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            ],
+            state,
+        )
+        # Use a high explicit exchange id unlikely to collide with live data.
+        with conn.cursor() as cur:
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 50000 FROM exchanges")
+            eid = cur.fetchone()[0]
+        tracked["exchanges"].append(eid)
+        ex_row = {
+            "id": str(eid),
+            "provider": "test",
+            "model": "test",
+            "query": f"{marker} q",
+            "response": "r",
+            "created_at": now,
+            "actions": None,
+            "source": "test",
+            "conversation_id": cid,
+        }
+        ss.apply_rows(conn, "exchanges", [ex_row], state)
+        conn.commit()
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT conversation_id FROM exchanges WHERE id = %s", (eid,)
+            )
+            assert cur.fetchone()[0] == cid
+
+
+@requires_db
+def test_watermark_fetch_only_returns_newer_rows(sync_env):
+    marker, tracked, _ = sync_env
+    now = datetime.now(timezone.utc)
+    older = now - timedelta(hours=2)
+    newer = now - timedelta(minutes=1)
+    cid_old = f"{marker}-wm-old"
+    cid_new = f"{marker}-wm-new"
+    tracked["conversations"].extend([cid_old, cid_new])
+
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO conversations (id, title, source, created_at, updated_at)
+                VALUES (%s, %s, 'tui', %s, %s), (%s, %s, 'tui', %s, %s)
+                """,
+                (
+                    cid_old,
+                    f"{marker} old",
+                    older,
+                    older,
+                    cid_new,
+                    f"{marker} new",
+                    newer,
+                    newer,
+                ),
+            )
+        conn.commit()
+
+        rows = ss.fetch_changed_rows(
+            conn, "conversations", older.isoformat()
+        )
+        ids = {r["id"] for r in rows}
+        assert cid_new in ids
+        assert cid_old not in ids
+
+
+@requires_db
+def test_handle_sync_request_busy_returns_409(sync_env):
+    marker, _, state_path = sync_env
+    code, body = ss.handle_sync_request(
+        {"state": {"received": {}, "map": {}}, "push": {}},
+        is_idle=False,
+        state_file=state_path,
+    )
+    assert code == 409
+    assert body.get("error") == "busy"
+
+
+@requires_db
+def test_handle_sync_request_applies_push_and_returns_pull(sync_env):
+    marker, tracked, state_path = sync_env
+    now = datetime.now(timezone.utc).isoformat()
+    cid = f"{marker}-srv"
+    tracked["conversations"].append(cid)
+
+    code, body = ss.handle_sync_request(
+        {
+            "state": {"received": {}, "map": {}},
+            "push": {
+                "conversations": [
+                    {
+                        "id": cid,
+                        "title": f"{marker} from-client",
+                        "source": "tui",
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                ]
+            },
+        },
+        is_idle=True,
+        state_file=state_path,
+    )
+    assert code == 200
+    assert body["ok"] is True
+    assert body["applied"].get("conversations", 0) >= 1
+    assert "pull" in body
+    assert "server_max_ts" in body
+    assert "server_state" in body
+
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT title FROM conversations WHERE id = %s", (cid,))
+            assert cur.fetchone()[0] == f"{marker} from-client"
+
+
+@requires_db
+def test_procedures_watermark_uses_last_seen_at(sync_env):
+    """procedures has no created_at — watermark is last_seen_at via COALESCE."""
+    marker, tracked, _ = sync_env
+    old = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    newer = datetime.now(timezone.utc)
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO procedures (steps, support_count, last_seen_at)
+                VALUES (%s, 1, %s), (%s, 1, %s)
+                RETURNING id, last_seen_at
+                """,
+                (
+                    json.dumps([f"{marker}-old"]),
+                    old,
+                    json.dumps([f"{marker}-new"]),
+                    newer,
+                ),
+            )
+            rows_ins = cur.fetchall()
+            for r in rows_ins:
+                tracked["procedures"].append(r[0])
+            old_id = rows_ins[0][0]
+            new_id = rows_ins[1][0]
+        conn.commit()
+
+        fetched = ss.fetch_changed_rows(conn, "procedures", old.isoformat())
+        ids = {str(r["id"]) for r in fetched}
+        assert str(new_id) in ids
+        assert str(old_id) not in ids
+
+
+def test_lock_returns_deferred_when_held(monkeypatch, tmp_path):
+    monkeypatch.setenv("AANYA_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://example.invalid")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+    # Hold the lock as if another sync is running.
+    assert ss._sync_lock.acquire(blocking=False)
+    try:
+        result = ss.run_sync("pull")
+        assert result.get("deferred") is True
+    finally:
+        ss._sync_lock.release()
+
+
+def test_maybe_sync_respects_aanya_sync_off(monkeypatch):
+    monkeypatch.setenv("AANYA_SYNC", "0")
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://example.invalid")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+    # Must not raise even with a bogus URL.
+    ss.maybe_sync("pull")
+
+
+def test_cli_main_help(capsys):
+    with pytest.raises(SystemExit) as ei:
+        ss.main(["--help"])
+    assert ei.value.code == 0
+    out = capsys.readouterr().out
+    assert "--pull" in out
+    assert "--push" in out

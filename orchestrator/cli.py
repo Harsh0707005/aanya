@@ -86,6 +86,12 @@ def main() -> None:
         _wr(sys.argv[2:])
         return
 
+    if len(sys.argv) >= 2 and sys.argv[1] == "sync":
+        from .state_sync import main as _sync
+
+        _sync(sys.argv[2:])
+        return
+
     if len(sys.argv) >= 2 and sys.argv[1] in ("--forget-everything", "--forget"):
         skip_confirm = any(a in ("-y", "--yes") for a in sys.argv[2:])
         _forget_everything(skip_confirm)
@@ -93,11 +99,23 @@ def main() -> None:
 
     if len(sys.argv) < 2:
         print('usage: aanya "<query>"', file=sys.stderr)
+        print('       aanya sync [--pull|--push|--full]  (sync long-term state with aanya-server)', file=sys.stderr)
         print('       aanya webhook-register [--url ...]  (register/update GitHub auto-deploy webhook)', file=sys.stderr)
         print('       aanya --forget-everything [-y]   (delete all saved chat history and memories)', file=sys.stderr)
         sys.exit(1)
 
     query = " ".join(sys.argv[1:])
+
+    # Local mode: best-effort pull at session start so this brain sees what the
+    # server learned while we were in server mode. Never raises / never blocks
+    # the answer on failure (AANYA_SYNC=0 disables).
+    if not remote_client.is_server_mode():
+        try:
+            from .state_sync import maybe_sync
+
+            maybe_sync("pull")
+        except Exception:
+            pass
 
     try:
         answer = remote_client.ask(query) if remote_client.is_server_mode() else run(query)
@@ -106,6 +124,16 @@ def main() -> None:
         sys.exit(1)
 
     _print_answer(answer)
+
+    # Local mode: best-effort push after the answer so the server picks up what
+    # just happened here. Background / silent on failure.
+    if not remote_client.is_server_mode():
+        try:
+            from .state_sync import maybe_sync_background
+
+            maybe_sync_background("push")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

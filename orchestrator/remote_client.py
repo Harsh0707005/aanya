@@ -445,10 +445,30 @@ def ask(
     # this client process. No-op in local mode / when AANYA_BRIDGE=0.
     ensure_device_bridge()
 
+    # Once per process: best-effort pull so local Postgres mirrors the remote
+    # brain before we start talking through it. Never raises into ask().
+    try:
+        from .state_sync import note_first_ask_pull
+
+        note_first_ask_pull()
+    except Exception as exc:
+        print(f"[remote_client] state sync pull skipped: {exc}", file=sys.stderr)
+
     callback = on_activity or _default_on_activity
     try:
-        return _ask_via_stream(
+        answer = _ask_via_stream(
             cleaned, voice=voice, timeout=timeout, on_activity=callback
         )
     except _StreamNotAvailable:
-        return _ask_via_json(cleaned, voice=voice, timeout=timeout)
+        answer = _ask_via_json(cleaned, voice=voice, timeout=timeout)
+
+    # After a successful ask: best-effort push (daemon) so the server picks up
+    # any local-only rows. Never blocks the answer; AANYA_SYNC=0 disables.
+    try:
+        from .state_sync import maybe_sync_background
+
+        maybe_sync_background("push")
+    except Exception as exc:
+        print(f"[remote_client] state sync push skipped: {exc}", file=sys.stderr)
+
+    return answer

@@ -24,6 +24,8 @@ def _clean_mode_env(monkeypatch):
     # Kill-switch so ask() tests that set AANYA_MODE=server never spawn the
     # device-bridge HTTP/SSH machinery (would race with mocked requests.post).
     monkeypatch.setenv("AANYA_BRIDGE", "0")
+    # Disable auto state-sync so mocked requests.post only sees /ask calls.
+    monkeypatch.setenv("AANYA_SYNC", "0")
     # Leave any real AANYA_API_TOKEN alone unless a test sets its own —
     # is_server_mode() doesn't read it, and ask() tests set both.
 
