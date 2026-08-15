@@ -10,6 +10,8 @@ Endpoints:
     GET  /health          — liveness + which capabilities this host has (no auth)
     POST /ask             — {"text": "..."} -> {"answer": "..."}  (the main one)
     POST /ask/stream      — same as /ask, but SSE: live activity lines then answer
+    POST /sync            — bidirectional state sync (idle-gated; bearer auth)
+    GET  /sync/status     — whether the server is idle enough to sync
     GET  /tasks           — background tasks and their status/results
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
@@ -224,6 +226,50 @@ def health() -> dict:
         "excluded_tools": sorted(headless_excluded_tools()),
         "database": bool(os.environ.get("DATABASE_URL")),
     }
+
+
+@app.get("/sync/status", dependencies=[Depends(_require_auth)])
+def sync_status() -> dict:
+    """Whether the server is idle enough to accept a state sync.
+
+    Reuses the same idle gate as auto-deploy: no /ask in flight and no
+    active background tasks.
+    """
+    return {"ok": True, "idle": deploy_queue.is_idle()}
+
+
+@app.post("/sync", dependencies=[Depends(_require_auth)])
+async def sync_state(request: Request) -> dict:
+    """Bidirectional incremental sync of long-term Postgres state.
+
+    Idle-gated via ``deploy_queue.is_idle()`` — returns 409 when busy so the
+    client can retry later without hammering. Auth is the same bearer token
+    as every other endpoint. Never deletes rows (copy/merge only).
+    """
+    from .state_sync import handle_sync_request
+
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid JSON body",
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid JSON body",
+        )
+
+    code, payload = handle_sync_request(body, is_idle=deploy_queue.is_idle())
+    if code == 409:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=payload if isinstance(payload, dict) else {"error": "busy"},
+        )
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=payload)
+    return payload
 
 
 @app.post("/ask", response_model=AskResponse, dependencies=[Depends(_require_auth)])
