@@ -1,0 +1,216 @@
+"""Idle-gated auto-deploy: GitHub push webhook → pending marker → git pull.
+
+When a push lands on the watched branch, we verify the HMAC signature at the
+HTTP layer (see `server.py`) and then queue a deploy here. The pull itself
+runs in a DETACHED subprocess so it survives the auto-reloader killing the
+server the moment watched files change. A marker at `~/.aanya/` (outside the
+watched tree) is the source of truth across restarts; an in-process flag only
+prevents double-launch within one process lifetime.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+
+def verify_signature(body: bytes, signature_header: str, secret: str) -> bool:
+    """Constant-time HMAC-SHA256 check of a GitHub `X-Hub-Signature-256` header.
+
+    GitHub sends `sha256=<hex>`. Returns False on missing secret/header, wrong
+    scheme, or mismatch — never raises.
+    """
+    if not secret or not signature_header:
+        return False
+    if not signature_header.startswith("sha256="):
+        return False
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    expected = "sha256=" + digest
+    return hmac.compare_digest(expected, signature_header)
+
+
+class DeployQueue:
+    """Queue a git pull when idle; coalesce pushes into one pending marker."""
+
+    def __init__(
+        self,
+        *,
+        repo_dir: str | Path,
+        marker_path: str | Path | None = None,
+        log_path: str | Path | None = None,
+        in_flight: Callable[[], int] = lambda: 0,
+        active_tasks: Callable[[], int] = lambda: 0,
+        branch: str = "main",
+        home_dir: str | None = None,
+        max_pull_rounds: int = 3,
+    ) -> None:
+        self._repo_dir = Path(repo_dir)
+        aanya_dir = Path.home() / ".aanya"
+        self._marker_path = Path(marker_path) if marker_path else aanya_dir / "deploy-pending.json"
+        self._log_path = Path(log_path) if log_path else aanya_dir / "deploy.log"
+        self._in_flight = in_flight
+        self._active_tasks = active_tasks
+        self._branch = branch
+        self._home_dir = home_dir if home_dir is not None else os.environ.get("HOME", "")
+        self._max_pull_rounds = max_pull_rounds
+        self._lock = threading.Lock()
+        self._deploy_running = False
+
+    def is_idle(self) -> bool:
+        return self._in_flight() == 0 and self._active_tasks() == 0
+
+    def on_push(self, payload: dict) -> str:
+        """Handle a GitHub push event. Never does git work synchronously.
+
+        Returns ``ignored``, ``queued``, or ``deploying``.
+        """
+        if not isinstance(payload, dict):
+            return "ignored"
+        expected_ref = f"refs/heads/{self._branch}"
+        if payload.get("ref") != expected_ref:
+            return "ignored"
+        if payload.get("deleted"):
+            return "ignored"
+
+        now = time.time()
+        self._write_marker(
+            {
+                "ref": payload.get("ref", expected_ref),
+                "after": payload.get("after", ""),
+                "queued_at": now,
+                "pushed_at": now,
+            }
+        )
+
+        with self._lock:
+            if self._deploy_running:
+                return "queued"
+            if not self.is_idle():
+                return "queued"
+            self._launch_deploy()
+            return "deploying"
+
+    def startup_recovery(self) -> str:
+        """Resume a pending deploy after a server restart (or skip if none)."""
+        if not self._marker_path.is_file():
+            return "none"
+        with self._lock:
+            if self._deploy_running:
+                return "deploying"
+            if not self.is_idle():
+                return "queued"
+            self._launch_deploy()
+            return "deploying"
+
+    def _write_marker(self, data: dict) -> None:
+        try:
+            self._marker_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._marker_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, self._marker_path)
+        except OSError:
+            pass
+
+    def _deploy_script(self) -> str:
+        """Generate the bash script the detached subprocess will run."""
+        marker = str(self._marker_path)
+        log = str(self._log_path)
+        repo = str(self._repo_dir)
+        rounds = int(self._max_pull_rounds)
+        home_export = ""
+        if self._home_dir:
+            # Quote defensively — home_dir comes from env / constructor.
+            home_export = f"export HOME={self._home_dir!r}\n"
+
+        # The mtime probe uses python3 so we don't depend on GNU/BSD stat flags.
+        return f"""#!/usr/bin/env bash
+set -euo pipefail
+{home_export}MARKER={marker!r}
+LOG={log!r}
+REPO={repo!r}
+MAX_ROUNDS={rounds}
+mkdir -p "$(dirname "$LOG")"
+log() {{ printf '%s %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }}
+mtime_of() {{
+  python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$1" 2>/dev/null || echo 0
+}}
+round=0
+while [ "$round" -lt "$MAX_ROUNDS" ]; do
+  round=$((round + 1))
+  if [ ! -f "$MARKER" ]; then
+    log "no marker; nothing to deploy"
+    exit 0
+  fi
+  before="$(mtime_of "$MARKER")"
+  log "pull round $round/$MAX_ROUNDS (marker mtime=$before)"
+  set +e
+  git -C "$REPO" pull --ff-only >> "$LOG" 2>&1
+  pull_rc=$?
+  set -e
+  if [ "$pull_rc" -ne 0 ]; then
+    log "git pull failed (rc=$pull_rc); leaving marker in place"
+    exit 1
+  fi
+  after="$(mtime_of "$MARKER")"
+  if [ "$before" = "$after" ]; then
+    rm -f "$MARKER"
+    log "deploy ok; marker cleared"
+    exit 0
+  fi
+  log "marker changed mid-deploy ($before -> $after); looping"
+done
+log "exhausted $MAX_ROUNDS pull rounds; leaving marker for a later retry"
+exit 0
+"""
+
+    def _launch_deploy(self) -> None:
+        """Write deploy-once.sh and spawn it detached. Caller holds ``_lock``."""
+        script_path = self._marker_path.parent / "deploy-once.sh"
+        try:
+            self._marker_path.parent.mkdir(parents=True, exist_ok=True)
+            script_path.write_text(self._deploy_script())
+            os.chmod(script_path, 0o700)
+        except OSError as exc:
+            print(f"[autodeploy] failed to write deploy script: {exc}", file=sys.stderr, flush=True)
+            return
+
+        try:
+            subprocess.Popen(
+                ["bash", str(script_path)],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            print(f"[autodeploy] failed to launch deploy: {exc}", file=sys.stderr, flush=True)
+            return
+
+        self._deploy_running = True
+        threading.Thread(
+            target=self._watch_marker_clear,
+            name="autodeploy-watchdog",
+            daemon=True,
+        ).start()
+
+    def _watch_marker_clear(self) -> None:
+        """Clear ``_deploy_running`` once the marker is gone (or after ~4 min)."""
+        deadline = time.monotonic() + 240.0
+        while time.monotonic() < deadline:
+            if not self._marker_path.is_file():
+                break
+            time.sleep(1.0)
+        with self._lock:
+            self._deploy_running = False

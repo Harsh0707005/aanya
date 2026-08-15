@@ -16,6 +16,7 @@ Endpoints:
     POST /device/register — thin-client registers its reverse-tunnel bridge
     POST /device/heartbeat — keep the device marked live (~every 20s)
     GET  /device/list     — currently connected devices
+    POST /webhook/github  — GitHub push webhook (HMAC auth, no bearer token)
     GET  /                — a minimal phone-friendly web UI
 
 Auth: a bearer token in `Authorization: Bearer <token>`, compared in constant
@@ -24,18 +25,21 @@ run shell commands, so it also rate-limits and locks out an IP after repeated
 bad tokens — access control alone isn't enough when brute force is expensive.
 """
 
+import json
 import os
 import secrets
 import sys
 import threading
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
 from .schedules import store as schedule_store
@@ -58,6 +62,35 @@ _lock = threading.Lock()
 _request_times: dict[str, deque] = defaultdict(deque)
 _auth_failures: dict[str, list] = defaultdict(list)
 _locked_until: dict[str, float] = {}
+
+# In-flight /ask counter — auto-deploy waits until this is zero (and no
+# background tasks are active) before pulling, so a deploy never lands mid-answer.
+_ask_in_flight = 0
+_ask_lock = threading.Lock()
+
+
+def _ask_enter() -> None:
+    global _ask_in_flight
+    with _ask_lock:
+        _ask_in_flight += 1
+
+
+def _ask_leave() -> None:
+    global _ask_in_flight
+    with _ask_lock:
+        _ask_in_flight = max(0, _ask_in_flight - 1)
+
+
+def _ask_busy() -> int:
+    with _ask_lock:
+        return _ask_in_flight
+
+
+deploy_queue = DeployQueue(
+    repo_dir=Path(__file__).resolve().parents[1],
+    in_flight=_ask_busy,
+    active_tasks=lambda: len(task_runner.registry().active()),
+)
 
 
 def _client_ip(request: Request) -> str:
@@ -169,6 +202,12 @@ class AskResponse(BaseModel):
 app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+@app.on_event("startup")
+def _startup() -> None:
+    result = deploy_queue.startup_recovery()
+    print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)
+
+
 @app.get("/health")
 def health() -> dict:
     """Unauthenticated liveness check — deliberately leaks nothing sensitive
@@ -194,20 +233,59 @@ def ask(payload: AskRequest) -> AskResponse:
     returns promptly with an acknowledgement — the caller can then poll /tasks
     rather than holding an HTTP connection open for minutes.
     """
+    _ask_enter()
     try:
-        answer = core_run(
-            payload.text,
-            manager=True,
-            voice=payload.voice,
-            source="api",
-            exclude_tools=headless_excluded_tools(),
+        try:
+            answer = core_run(
+                payload.text,
+                manager=True,
+                voice=payload.voice,
+                source="api",
+                exclude_tools=headless_excluded_tools(),
+            )
+        except Exception as exc:
+            # Log the exception type/message only — never the caller's token
+            # (it isn't in scope here) or the full request body.
+            print(f"[server] /ask failed: {exc}", file=sys.stderr, flush=True)
+            raise HTTPException(status_code=500, detail=f"agent error: {exc}") from exc
+        return AskResponse(answer=answer)
+    finally:
+        _ask_leave()
+
+
+@app.post("/webhook/github")
+async def github_webhook(request: Request) -> dict:
+    """GitHub push webhook. HMAC-verified; no bearer token required.
+
+    Responds immediately — git pull runs detached and only when idle.
+    """
+    secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="server misconfigured: GITHUB_WEBHOOK_SECRET is not set",
         )
-    except Exception as exc:
-        # Log the exception type/message only — never the caller's token
-        # (it isn't in scope here) or the full request body.
-        print(f"[server] /ask failed: {exc}", file=sys.stderr, flush=True)
-        raise HTTPException(status_code=500, detail=f"agent error: {exc}") from exc
-    return AskResponse(answer=answer)
+    body = await request.body()
+    sig = request.headers.get("x-hub-signature-256", "")
+    if not verify_signature(body, sig, secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid signature",
+        )
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid JSON body",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid JSON body",
+        )
+    result = deploy_queue.on_push(payload)
+    return {"ok": True, "result": result}
 
 
 @app.get("/tasks", dependencies=[Depends(_require_auth)])
