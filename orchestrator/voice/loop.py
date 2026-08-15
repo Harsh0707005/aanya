@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 
-from .. import remote_client, ui
+from .. import busy_marker, remote_client, ui
 from ..core import run
 from ..manager import format_announcement
 from ..tasks import runner
@@ -86,7 +86,7 @@ _detector = None
 def _speak_locked(text: str, interruptible: bool = True) -> str | None:
     """Speak `text`. Returns None normally; if the user talked over it, returns
     what they said instead ("" when they only wanted it to stop)."""
-    with _speaker_lock:
+    with _speaker_lock, busy_marker.busy():
         events.publish("state", phase="speaking")
         speaking.set()  # wake detector ignores the mic while we talk
         # BargeInMonitor._watch also checks the flag (fail-safe choke); gating

@@ -2,6 +2,7 @@ import difflib
 import sys
 from pathlib import Path
 
+from .. import busy_marker
 from . import aec
 from .audio import SAMPLE_RATE, _rms, record_utterance, speaking
 from .stt import transcribe_pcm16
@@ -68,7 +69,11 @@ class PorcupineWakeDetector:
 
     def listen_for_command(self) -> str:
         self._wait_for_wake_word()
-        return transcribe_pcm16(record_utterance())
+        # Busy only from HERE — the wake word is already confirmed, so this is
+        # genuinely capturing something addressed to aanya. The wait above is
+        # the idle state a reload is supposed to be free to happen during.
+        with busy_marker.busy():
+            return transcribe_pcm16(record_utterance())
 
     def close(self) -> None:
         self._porcupine.delete()
@@ -255,7 +260,10 @@ class OpenWakeWordDetector:
 
     def listen_for_command(self) -> str:
         lead_in = self._wait_for_wake_word()
-        rest = record_utterance(speaker_level=self.last_wake_peak)
+        # Same reasoning as PorcupineWakeDetector: busy only starts once the
+        # wake word itself has already fired, not during the idle scan above.
+        with busy_marker.busy():
+            rest = record_utterance(speaker_level=self.last_wake_peak)
         transcript = transcribe_pcm16(lead_in + rest)
         # The lead-in usually still contains a trailing fragment of "aanya"
         # itself (e.g. Whisper hearing it as "Anya") — strip it if present,
@@ -296,7 +304,18 @@ class FallbackWakeDetector:
     checking whether it opens with the wake word. Costs one Whisper API call
     per utterance (including ones that aren't for aanya at all) — noticeably
     higher latency/cost per idle utterance than the other detectors, but
-    needs nothing installed or trained beyond what's already required."""
+    needs nothing installed or trained beyond what's already required.
+
+    Known gap in the busy signal: the very first recording of each loop
+    iteration (below) can't be marked busy — at the time it's captured we
+    don't yet know whether it's the wake word, ordinary room noise, or a
+    single "aanya, do X" utterance that turns out to BE the whole command.
+    Marking every one of these busy would make this detector look permanently
+    busy while idle (defeating the point of deferring reloads at all), so
+    only the confirmed post-wake-word follow-up capture below is protected.
+    A one-shot "aanya, do X" said in a single breath is therefore not covered
+    — a rare, accepted gap, same tradeoff already documented elsewhere in
+    this detector (higher latency/cost per idle utterance)."""
 
     def listen_for_command(self) -> str:
         while True:
@@ -311,10 +330,13 @@ class FallbackWakeDetector:
             # Wake word was said alone ("aanya," <pause>) — record the follow-up.
             # Seed it with how loud they just said "aanya", so other voices in
             # the room are discounted while waiting for the actual command.
+            # Wake word is confirmed by this point, so this capture IS busy.
             import numpy as np
 
             said_at = _rms(np.frombuffer(pcm, dtype=np.int16))
-            return transcribe_pcm16(record_utterance(speaker_level=said_at))
+            with busy_marker.busy():
+                rest = record_utterance(speaker_level=said_at)
+            return transcribe_pcm16(rest)
 
     def close(self) -> None:
         pass
