@@ -522,6 +522,222 @@ def test_procedures_watermark_uses_last_seen_at(sync_env):
         assert str(old_id) not in ids
 
 
+@requires_db
+def test_entity_aliases_lower_collision_does_not_abort_batch(sync_env):
+    """Regression: lower(alias) unique collision must not abort the transaction.
+
+    Live failure: one colliding entity_aliases row aborted the whole /sync
+    transaction ("current transaction is aborted") so later rows never applied.
+    """
+    marker, tracked, _ = sync_env
+    state = ss.empty_state()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO entities (name, type, summary)
+                VALUES (%s, 'project', 'sync-test'), (%s, 'project', 'sync-test')
+                RETURNING id
+                """,
+                (f"{marker}-ent-a", f"{marker}-ent-b"),
+            )
+            eid_a, eid_b = [r[0] for r in cur.fetchall()]
+            tracked["entities"].extend([eid_a, eid_b])
+            cur.execute(
+                """
+                INSERT INTO entity_aliases (entity_id, alias)
+                VALUES (%s, %s)
+                RETURNING id
+                """,
+                (eid_a, f"{marker}-Alias"),
+            )
+            local_alias_id = cur.fetchone()[0]
+            tracked["entity_aliases"].append(local_alias_id)
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 90000 FROM entity_aliases")
+            remote_collide_id = cur.fetchone()[0]
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 90001 FROM entity_aliases")
+            remote_ok_id = cur.fetchone()[0]
+        conn.commit()
+        tracked["entity_aliases"].extend([remote_collide_id, remote_ok_id])
+
+        batch = [
+            {
+                "id": str(remote_collide_id),
+                "entity_id": str(eid_a),
+                "alias": f"{marker}-alias",  # lower() collides with local
+            },
+            {
+                "id": str(remote_ok_id),
+                "entity_id": str(eid_b),
+                "alias": f"{marker}-other-ok",
+            },
+        ]
+        result = ss.apply_rows(conn, "entity_aliases", batch, state)
+        conn.commit()
+
+        assert result["applied"] >= 1
+        assert str(remote_ok_id) in state["map"]["entity_aliases"]
+        assert state["map"]["entity_aliases"][str(remote_collide_id)] == str(
+            local_alias_id
+        )
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM entity_aliases WHERE id = %s",
+                (remote_ok_id,),
+            )
+            assert cur.fetchone()[0] == 1
+            cur.execute(
+                "SELECT COUNT(*) FROM entity_aliases WHERE lower(alias) = lower(%s)",
+                (f"{marker}-Alias",),
+            )
+            assert cur.fetchone()[0] == 1
+            # Transaction still usable — a SELECT after the conflict must work.
+            cur.execute("SELECT 1")
+            assert cur.fetchone()[0] == 1
+
+        # Re-applying the same batch is a no-op (idempotent).
+        before_count = None
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM entity_aliases WHERE alias LIKE %s",
+                (f"{marker}%",),
+            )
+            before_count = cur.fetchone()[0]
+        r2 = ss.apply_rows(conn, "entity_aliases", batch, state)
+        conn.commit()
+        assert r2["applied"] == 0
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM entity_aliases WHERE alias LIKE %s",
+                (f"{marker}%",),
+            )
+            assert cur.fetchone()[0] == before_count
+
+
+@requires_db
+def test_entity_aliases_content_dedup_maps_to_existing(sync_env):
+    """Reconcile content-dedup: Foo already local → incoming foo maps, no insert."""
+    marker, tracked, _ = sync_env
+    state = ss.empty_state()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO entities (name, type, summary)
+                VALUES (%s, 'project', 'sync-test')
+                RETURNING id
+                """,
+                (f"{marker}-dedup-ent",),
+            )
+            eid = cur.fetchone()[0]
+            tracked["entities"].append(eid)
+            cur.execute(
+                """
+                INSERT INTO entity_aliases (entity_id, alias)
+                VALUES (%s, %s)
+                RETURNING id
+                """,
+                (eid, f"{marker}-Foo"),
+            )
+            local_id = cur.fetchone()[0]
+            tracked["entity_aliases"].append(local_id)
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 91000 FROM entity_aliases")
+            remote_id = cur.fetchone()[0]
+        conn.commit()
+        tracked["entity_aliases"].append(remote_id)
+
+        result = ss.apply_rows(
+            conn,
+            "entity_aliases",
+            [
+                {
+                    "id": str(remote_id),
+                    "entity_id": str(eid),
+                    "alias": f"{marker}-foo",
+                }
+            ],
+            state,
+        )
+        conn.commit()
+        assert result["applied"] == 0
+        assert result["skipped"] == 1
+        assert state["map"]["entity_aliases"][str(remote_id)] == str(local_id)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM entity_aliases WHERE id = %s", (remote_id,)
+            )
+            assert cur.fetchone()[0] == 0
+            cur.execute(
+                "SELECT COUNT(*) FROM entity_aliases WHERE lower(alias) = lower(%s)",
+                (f"{marker}-Foo",),
+            )
+            assert cur.fetchone()[0] == 1
+
+
+@requires_db
+def test_failing_alias_row_first_does_not_block_later_rows(sync_env):
+    """Conflicting row first in a batch must not prevent later valid rows."""
+    marker, tracked, _ = sync_env
+    state = ss.empty_state()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO entities (name, type, summary)
+                VALUES (%s, 'project', 'sync-test'), (%s, 'project', 'sync-test')
+                RETURNING id
+                """,
+                (f"{marker}-first-a", f"{marker}-first-b"),
+            )
+            eid_a, eid_b = [r[0] for r in cur.fetchall()]
+            tracked["entities"].extend([eid_a, eid_b])
+            cur.execute(
+                """
+                INSERT INTO entity_aliases (entity_id, alias)
+                VALUES (%s, %s)
+                RETURNING id
+                """,
+                (eid_a, f"{marker}-Taken"),
+            )
+            local_id = cur.fetchone()[0]
+            tracked["entity_aliases"].append(local_id)
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 92000 FROM entity_aliases")
+            bad_id = cur.fetchone()[0]
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 92001 FROM entity_aliases")
+            good_id = cur.fetchone()[0]
+        conn.commit()
+        tracked["entity_aliases"].extend([bad_id, good_id])
+
+        # Conflict FIRST, valid row AFTER — classic aborted-tx poison shape.
+        result = ss.apply_rows(
+            conn,
+            "entity_aliases",
+            [
+                {
+                    "id": str(bad_id),
+                    "entity_id": str(eid_a),
+                    "alias": f"{marker}-taken",
+                },
+                {
+                    "id": str(good_id),
+                    "entity_id": str(eid_b),
+                    "alias": f"{marker}-fresh-ok",
+                },
+            ],
+            state,
+        )
+        conn.commit()
+        assert state["map"]["entity_aliases"][str(bad_id)] == str(local_id)
+        assert state["map"]["entity_aliases"][str(good_id)] == str(good_id)
+        assert result["applied"] == 1
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT alias FROM entity_aliases WHERE id = %s", (good_id,)
+            )
+            assert cur.fetchone()[0] == f"{marker}-fresh-ok"
+
+
 def test_lock_returns_deferred_when_held(monkeypatch, tmp_path):
     monkeypatch.setenv("AANYA_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("AANYA_SERVER_URL", "https://example.invalid")

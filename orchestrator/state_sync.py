@@ -350,15 +350,23 @@ def effective_ts(row: dict, table: str, tables: dict | None = None) -> datetime:
     return _EPOCH
 
 
-def fingerprint(row: dict, table: str | None = None) -> str:
+def fingerprint(
+    row: dict, table: str | None = None, *, include_pk: bool = False
+) -> str:
     """Content hash excluding id / PK cols and timestamp columns.
 
     Editing only a timestamp column does not change the fingerprint
     (intended — those are watermark/LWW signals, not content).
+
+    ``include_pk=True`` keeps PK columns in the hash — needed for composite
+    join tables (episode_entities / memory_entities) whose only content IS
+    the FK pair, so cross-id content-dedup can still match after remapping.
     """
     cfg = _active_tables().get(table or "", {})
     pk = set(cfg.get("pk") or ["id"])
-    exclude = set(_TS_FINGERPRINT_EXCLUDE) | pk
+    exclude = set(_TS_FINGERPRINT_EXCLUDE)
+    if not include_pk:
+        exclude = exclude | pk
     payload = {k: v for k, v in row.items() if k not in exclude}
     blob = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -570,6 +578,54 @@ def _combined_id_map(state: dict, deltas: dict[str, dict[str, str]]) -> dict[str
     return combined
 
 
+def _is_unique_violation(exc: BaseException) -> bool:
+    """True when ``exc`` is (or wraps) a Postgres unique-constraint failure."""
+    if psycopg is None:
+        return False
+    UniqueViolation = psycopg.errors.UniqueViolation
+    cur: BaseException | None = exc
+    while cur is not None:
+        if isinstance(cur, UniqueViolation):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return "duplicate key value violates unique constraint" in str(exc).lower()
+
+
+def _find_reconcile_duplicate(
+    cur, table: str, row: dict, tables: dict
+) -> dict | None:
+    """Find an existing row that already has the same reconcile content.
+
+    Reconcile tables send ALL rows every sync; divergent SERIAL ids mean the
+    same logical alias/link can arrive under a different PK. Match by content
+    fingerprint (PK included for composite join tables). For entity_aliases,
+    also match ``lower(alias)`` — that unique index is case-insensitive while
+    the fingerprint is not.
+    """
+    cfg = tables[table]
+    if cfg.get("mode") != "reconcile":
+        return None
+
+    if table == "entity_aliases" and row.get("alias") is not None:
+        cur.execute(
+            "SELECT * FROM entity_aliases WHERE lower(alias) = lower(%s)",
+            (row["alias"],),
+        )
+        existing = cur.fetchone()
+        if existing:
+            return dict(existing)
+
+    include_pk = cfg.get("id_type") == "composite"
+    target_fp = fingerprint(row, table, include_pk=include_pk)
+    # Reconcile tables are tiny — full scan is fine and stays schema-agnostic.
+    cur.execute(f"SELECT * FROM {table}")
+    for existing in cur.fetchall():
+        existing = dict(existing)
+        if fingerprint(existing, table, include_pk=include_pk) == target_fp:
+            return existing
+    return None
+
+
 # ---------------------------------------------------------------------------
 # apply_rows — the heart
 # ---------------------------------------------------------------------------
@@ -588,13 +644,21 @@ def apply_rows(
     Mutates ``state["map"]`` with new remote→local mappings. NEVER deletes.
     Returns ``{"applied": N, "skipped": N, "map_deltas": {...}}``.
 
+    Each row runs inside its own savepoint (nested ``conn.transaction()``) so a
+    single conflict — e.g. ``entity_aliases_lower_idx`` — rolls back ONLY that
+    row and never aborts the outer sync transaction.
+
     Fallbacks (documented):
       - No map + same id + same fingerprint → record map, no write.
       - No map + same id + remote newer → UPDATE in place, record map.
       - No map + same id + local same-or-newer → keep local, record map
         (never destroys local data on tie/older).
+      - Reconcile, no map, no same id, content already present under another
+        id → map to that local id, skip insert.
       - Mapped local id missing → INSERT with the local id (preserve mapping).
       - Unmapped, no local id → INSERT with remote id (preserve cross-refs).
+      - UniqueViolation (any non-PK unique index) → skip after savepoint
+        rollback; projects unique(name) still maps to the existing row.
       - Unmapped reference → leave dangling (never guess).
     """
     tables = tables or _active_tables()
@@ -605,101 +669,166 @@ def apply_rows(
     skipped = 0
     deltas: dict[str, str] = {}
     cfg = tables[table]
+    _dedup_logged = False
 
     with conn.cursor(row_factory=dict_row) as cur:
         # First pass: establish map + write content (refs remapped with
         # state.map + deltas accumulated so far within this batch).
         for raw in rows:
             remote_key = _pk_key(table, raw, tables)
-            combined = _combined_id_map(state, {table: deltas})
-            row = _remap_refs(raw, table, combined)
-
-            mapped_local = _lookup_map(state, table, remote_key)
-            if mapped_local is None:
-                mapped_local = deltas.get(remote_key)
-
-            if mapped_local is not None:
-                # Step 2: known mapping → target local id L
-                if cfg["id_type"] == "composite":
-                    parts = str(mapped_local).split(":")
-                    pk_vals = {c: parts[i] for i, c in enumerate(cfg["pk"])}
-                else:
-                    pk_vals = {cfg["pk"][0]: mapped_local}
-                local = _fetch_row_by_pk(cur, table, pk_vals, tables)
-                if local is None:
-                    insert = dict(row)
-                    for c in cfg["pk"]:
-                        insert[c] = pk_vals[c]
-                    try:
-                        _insert_row(cur, table, insert, tables)
-                        applied += 1
-                    except Exception as exc:
-                        print(
-                            f"[state_sync] insert (mapped) {table} {pk_vals} failed: {exc}",
-                            file=sys.stderr,
-                        )
-                        skipped += 1
-                else:
-                    if effective_ts(row, table, tables) > effective_ts(local, table, tables):
-                        _update_row(cur, table, pk_vals, row, tables)
-                        applied += 1
-                    else:
-                        skipped += 1
-                deltas[remote_key] = str(mapped_local)
-                continue
-
-            # Step 3: no map entry
-            same_id_pk = _row_pk_dict(table, row, tables)
-            local = _fetch_row_by_pk(cur, table, same_id_pk, tables)
-            if local is not None:
-                if fingerprint(row, table) == fingerprint(local, table):
-                    # Same logical row — record map only.
-                    skipped += 1
-                elif effective_ts(row, table, tables) > effective_ts(local, table, tables):
-                    _update_row(cur, table, same_id_pk, row, tables)
-                    applied += 1
-                else:
-                    # Local same-or-newer — keep local content; still record map
-                    # so future edits flow through the mapping. Never destroys.
-                    skipped += 1
-                local_key = _pk_key(table, local, tables)
-                deltas[remote_key] = local_key
-                continue
-
-            # No local row with that id → INSERT preserving remote id.
             try:
-                _insert_row(cur, table, row, tables)
-                applied += 1
-                deltas[remote_key] = remote_key
-            except Exception as exc:
-                # Fallback: projects unique(lower(name)) — map to existing by name
-                # rather than destroying anything. Documented: unique collision
-                # → attach map to the existing local row, skip content overwrite
-                # unless remote is newer (then LWW update that row).
-                if table == "projects" and "name" in row:
-                    cur.execute(
-                        "SELECT * FROM projects WHERE lower(name) = lower(%s)",
-                        (row["name"],),
-                    )
-                    existing = cur.fetchone()
-                    if existing:
-                        existing = dict(existing)
-                        local_key = str(existing["id"])
-                        if effective_ts(row, table, tables) > effective_ts(
-                            existing, table, tables
-                        ):
-                            _update_row(
-                                cur, table, {"id": existing["id"]}, row, tables
-                            )
+                with conn.transaction():
+                    # Nested transaction → SAVEPOINT; failure rolls back only
+                    # this row so later SELECTs/INSERTs keep working.
+                    combined = _combined_id_map(state, {table: deltas})
+                    row = _remap_refs(raw, table, combined)
+
+                    mapped_local = _lookup_map(state, table, remote_key)
+                    if mapped_local is None:
+                        mapped_local = deltas.get(remote_key)
+
+                    if mapped_local is not None:
+                        # Step 2: known mapping → target local id L
+                        if cfg["id_type"] == "composite":
+                            parts = str(mapped_local).split(":")
+                            pk_vals = {c: parts[i] for i, c in enumerate(cfg["pk"])}
+                        else:
+                            pk_vals = {cfg["pk"][0]: mapped_local}
+                        local = _fetch_row_by_pk(cur, table, pk_vals, tables)
+                        if local is None:
+                            insert = dict(row)
+                            for c in cfg["pk"]:
+                                insert[c] = pk_vals[c]
+                            _insert_row(cur, table, insert, tables)
                             applied += 1
                         else:
+                            if effective_ts(row, table, tables) > effective_ts(
+                                local, table, tables
+                            ):
+                                _update_row(cur, table, pk_vals, row, tables)
+                                applied += 1
+                            else:
+                                skipped += 1
+                        deltas[remote_key] = str(mapped_local)
+                        continue
+
+                    # Step 3: no map entry
+                    same_id_pk = _row_pk_dict(table, row, tables)
+                    local = _fetch_row_by_pk(cur, table, same_id_pk, tables)
+                    if local is not None:
+                        if fingerprint(row, table) == fingerprint(local, table):
+                            # Same logical row — record map only.
                             skipped += 1
+                        elif effective_ts(row, table, tables) > effective_ts(
+                            local, table, tables
+                        ):
+                            _update_row(cur, table, same_id_pk, row, tables)
+                            applied += 1
+                        else:
+                            # Local same-or-newer — keep local content; still
+                            # record map so future edits flow through the
+                            # mapping. Never destroys.
+                            skipped += 1
+                        local_key = _pk_key(table, local, tables)
                         deltas[remote_key] = local_key
                         continue
-                print(
-                    f"[state_sync] insert {table} id={remote_key} failed: {exc}",
-                    file=sys.stderr,
-                )
+
+                    # Reconcile: content already present under a different id.
+                    if cfg.get("mode") == "reconcile":
+                        dup = _find_reconcile_duplicate(cur, table, row, tables)
+                        if dup is not None:
+                            local_key = _pk_key(table, dup, tables)
+                            deltas[remote_key] = local_key
+                            skipped += 1
+                            if not _dedup_logged:
+                                print(
+                                    f"[state_sync] reconcile dedup {table}: "
+                                    f"remote id={remote_key} → local id={local_key}",
+                                    file=sys.stderr,
+                                )
+                                _dedup_logged = True
+                            continue
+
+                    # No local row with that id → INSERT preserving remote id.
+                    _insert_row(cur, table, row, tables)
+                    applied += 1
+                    deltas[remote_key] = remote_key
+            except Exception as exc:
+                # Savepoint already rolled back; transaction is usable again.
+                # projects unique(lower(name)) — map to existing by name.
+                if table == "projects" and "name" in (raw if isinstance(raw, dict) else {}):
+                    try:
+                        with conn.transaction():
+                            combined = _combined_id_map(state, {table: deltas})
+                            row = _remap_refs(raw, table, combined)
+                            cur.execute(
+                                "SELECT * FROM projects WHERE lower(name) = lower(%s)",
+                                (row["name"],),
+                            )
+                            existing = cur.fetchone()
+                            if existing:
+                                existing = dict(existing)
+                                local_key = str(existing["id"])
+                                if effective_ts(row, table, tables) > effective_ts(
+                                    existing, table, tables
+                                ):
+                                    _update_row(
+                                        cur, table, {"id": existing["id"]}, row, tables
+                                    )
+                                    applied += 1
+                                else:
+                                    skipped += 1
+                                deltas[remote_key] = local_key
+                                continue
+                    except Exception as proj_exc:
+                        print(
+                            f"[state_sync] projects name-fallback failed: {proj_exc}",
+                            file=sys.stderr,
+                        )
+
+                # entity_aliases lower(alias) collision — map to the existing row.
+                if (
+                    table == "entity_aliases"
+                    and _is_unique_violation(exc)
+                    and isinstance(raw, dict)
+                    and raw.get("alias") is not None
+                ):
+                    try:
+                        with conn.transaction():
+                            combined = _combined_id_map(state, {table: deltas})
+                            row = _remap_refs(raw, table, combined)
+                            cur.execute(
+                                "SELECT * FROM entity_aliases WHERE lower(alias) = lower(%s)",
+                                (row["alias"],),
+                            )
+                            existing = cur.fetchone()
+                            if existing:
+                                existing = dict(existing)
+                                local_key = _pk_key(table, existing, tables)
+                                deltas[remote_key] = local_key
+                                skipped += 1
+                                print(
+                                    f"[state_sync] unique skip {table} id={remote_key} "
+                                    f"→ existing id={local_key}: {exc}",
+                                    file=sys.stderr,
+                                )
+                                continue
+                    except Exception as alias_exc:
+                        print(
+                            f"[state_sync] entity_aliases alias-fallback failed: {alias_exc}",
+                            file=sys.stderr,
+                        )
+
+                if _is_unique_violation(exc):
+                    print(
+                        f"[state_sync] unique skip {table} id={remote_key}: {exc}",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"[state_sync] insert {table} id={remote_key} failed: {exc}",
+                        file=sys.stderr,
+                    )
                 skipped += 1
 
         # Commit map deltas into state before second-pass ref rewrite.
@@ -717,27 +846,38 @@ def apply_rows(
                 )
                 if remote_row is None:
                     continue
-                remapped = _remap_refs(remote_row, table, combined)
-                if cfg["id_type"] == "composite":
-                    parts = str(lid).split(":")
-                    pk_vals = {c: parts[i] for i, c in enumerate(cfg["pk"])}
-                    # Also remap the PK itself for join tables.
-                    for c in cfg["pk"]:
-                        for col, target in _REF_COLUMNS.get(table, []):
-                            if col == c:
-                                mapped = (combined.get(target) or {}).get(str(remote_row[c]))
-                                if mapped is not None:
-                                    pk_vals[c] = mapped
-                else:
-                    pk_vals = {cfg["pk"][0]: lid}
-                # Only rewrite ref columns.
-                ref_only = {
-                    col: remapped[col]
-                    for col, _ in _REF_COLUMNS[table]
-                    if col in remapped
-                }
-                if ref_only:
-                    _update_row(cur, table, pk_vals, {**pk_vals, **ref_only}, tables)
+                try:
+                    with conn.transaction():
+                        remapped = _remap_refs(remote_row, table, combined)
+                        if cfg["id_type"] == "composite":
+                            parts = str(lid).split(":")
+                            pk_vals = {c: parts[i] for i, c in enumerate(cfg["pk"])}
+                            # Also remap the PK itself for join tables.
+                            for c in cfg["pk"]:
+                                for col, target in _REF_COLUMNS.get(table, []):
+                                    if col == c:
+                                        mapped = (combined.get(target) or {}).get(
+                                            str(remote_row[c])
+                                        )
+                                        if mapped is not None:
+                                            pk_vals[c] = mapped
+                        else:
+                            pk_vals = {cfg["pk"][0]: lid}
+                        # Only rewrite ref columns.
+                        ref_only = {
+                            col: remapped[col]
+                            for col, _ in _REF_COLUMNS[table]
+                            if col in remapped
+                        }
+                        if ref_only:
+                            _update_row(
+                                cur, table, pk_vals, {**pk_vals, **ref_only}, tables
+                            )
+                except Exception as exc:
+                    print(
+                        f"[state_sync] ref-rewrite {table} id={rid} failed: {exc}",
+                        file=sys.stderr,
+                    )
 
     return {"applied": applied, "skipped": skipped, "map_deltas": deltas}
 
@@ -749,19 +889,28 @@ def apply_push(
     *,
     tables: dict | None = None,
 ) -> dict[str, int]:
-    """Apply a multi-table push in dependency order, one transaction."""
+    """Apply a multi-table push in dependency order, one transaction.
+
+    Uses ``conn.transaction()`` so any unexpected exception rolls the whole
+    push back cleanly. Per-row savepoints inside ``apply_rows`` keep a single
+    conflicting row from aborting that outer transaction.
+    """
     tables = tables or _active_tables()
     counts: dict[str, int] = {}
     order = [t for t in _APPLY_ORDER if t in tables] + [
         t for t in tables if t not in _APPLY_ORDER
     ]
-    for table in order:
-        rows = push.get(table) or []
-        if not rows:
-            continue
-        result = apply_rows(conn, table, rows, state, tables=tables)
-        counts[table] = result["applied"]
-    conn.commit()
+    try:
+        with conn.transaction():
+            for table in order:
+                rows = push.get(table) or []
+                if not rows:
+                    continue
+                result = apply_rows(conn, table, rows, state, tables=tables)
+                counts[table] = result["applied"]
+    except Exception:
+        # conn.transaction() already rolled back; re-raise for the caller.
+        raise
     return counts
 
 
@@ -1097,6 +1246,13 @@ def run_sync(
                 "pulled": applied_pull,
             }
             return summary
+        except Exception:
+            # Never leave an aborted transaction on a reused/pooled connection.
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             if own_conn:
                 try:
