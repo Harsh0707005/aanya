@@ -87,11 +87,21 @@ _STOP_GRACE_S = 5.0
 # still being busy. Per-pid files remove the shared resource entirely, so
 # there is nothing left for a different process to clobber.
 _BUSY_MARKER_DIR = Path.home() / ".aanya"
-# Bounded: something that never finishes must not block reloads forever, so
-# a deferred restart is forced through anyway past this, loudly. 2700s (45m):
-# a real coding task (cursor_agent/claude_code building a whole feature, not
-# a quick edit) can legitimately run that long — 600s was cutting those off.
-_MAX_DEFER_S = 2700.0
+
+# No cap on how long a restart defers (removed 2026-08-16; was _MAX_DEFER_S,
+# 2700s/45m). It existed as insurance against a busy signal that never clears
+# — but a real incident showed the actual failure mode is the opposite one:
+# a genuinely long-running background task (a multi-round build-verify-fix
+# cycle against a live server, including AWS SSM round trips) hit the 2700s
+# ceiling and was killed mid-verification anyway, losing the task's last step
+# and its final report to the user. The work itself wasn't destroyed — it was
+# already committed, pushed, and deployed by that point — but the interrupted
+# task had to be manually restarted from scratch. Since the busy signal
+# (busy_marker.py) has been verified accurate (see its own docstring), there
+# is no longer a good reason to force a restart through while it still says
+# busy — a deferred restart now simply waits for as long as real work is
+# genuinely in flight.
+#
 # Throttles the "still waiting" log so a long-deferred restart doesn't spam
 # one line per poll cycle.
 _DEFER_LOG_INTERVAL_S = 15.0
@@ -313,7 +323,6 @@ def run_reloader(
     debounce_s: float = _DEFAULT_DEBOUNCE_S,
     poll_s: float = _DEFAULT_POLL_S,
     crash_window_s: float = _CRASH_WINDOW_S,
-    max_defer_s: float = _MAX_DEFER_S,
     defer_log_interval_s: float = _DEFER_LOG_INTERVAL_S,
 ) -> int:
     """Supervise ``command`` until Ctrl-C or a long-lived child exit.
@@ -322,7 +331,9 @@ def run_reloader(
       ONLY once the child reports (via its busy marker file) that it has no
       `core.run()` call in flight — a background task or the foreground
       manager's own turn defers the kill rather than being cut off mid-work.
-      Bounded by ``_MAX_DEFER_S``, past which the restart happens anyway.
+      No cap on how long this waits (removed 2026-08-16, see below) — a
+      pending code change just sits deferred for as long as real work is
+      genuinely in flight, however long that takes.
     - Child exits on its own after living ≥ ``crash_window_s`` → propagate
       that exit code and stop.
     - Child dies within ``crash_window_s`` repeatedly → back off, then
@@ -414,18 +425,6 @@ def run_reloader(
                 waited = time.monotonic() - pending_since
                 if busy <= 0:
                     _log(f"change detected in {pending_reason} — restarting")
-                    killed_for_reload = True
-                    stop_child(proc)
-                    crash_guard.reset()
-                    proc = None
-                    pending_reason = None
-                    pending_since = None
-                    continue
-                if waited >= max_defer_s:
-                    _log(
-                        f"change detected in {pending_reason} — still {busy} task(s) "
-                        f"busy after {waited:.0f}s, restarting anyway"
-                    )
                     killed_for_reload = True
                     stop_child(proc)
                     crash_guard.reset()

@@ -384,7 +384,7 @@ def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
         "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
         "    watch_root=Path(sys.argv[5]),\n"
         "    debounce_s=0.1, poll_s=0.05, crash_window_s=0.3,\n"
-        "    max_defer_s=1.5, defer_log_interval_s=100.0,\n"
+        "    defer_log_interval_s=100.0,\n"
         "))\n"
     )
 
@@ -444,9 +444,15 @@ def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
                 proc.kill()
 
 
-def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
-    """The bounded safety net: a child that NEVER clears its busy marker must
-    not block reloads forever."""
+def test_smoke_restart_never_forces_through_while_busy(tmp_path: Path):
+    """Real incident: the old bounded safety net (_MAX_DEFER_S, 2700s) forced
+    a restart through mid-task on a genuinely still-working background job
+    (a multi-round build-verify-fix cycle against a live server), killing it
+    before it could finish or report back. The cap was removed entirely — a
+    child that never clears its busy marker must defer forever, not just for
+    a long time. This is the same driver/child shape as the deferred-restart
+    test above, but observed for much longer with NO `run_reloader()` call
+    ever specifying a defer cap (there is no longer a parameter to pass)."""
     import subprocess
 
     (tmp_path / "marker.py").write_text("# watch me\n")
@@ -475,7 +481,7 @@ def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
         "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
         "    watch_root=Path(sys.argv[5]),\n"
         "    debounce_s=0.1, poll_s=0.05, crash_window_s=0.3,\n"
-        "    max_defer_s=0.5, defer_log_interval_s=100.0,\n"  # tiny, forces the override quickly
+        "    defer_log_interval_s=100.0,\n"
         "))\n"
     )
 
@@ -498,9 +504,23 @@ def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
         time.sleep(0.2)
         (tmp_path / "marker.py").write_text("# changed\n")
         # Never clear the busy marker — the child keeps "reporting" busy=1
-        # (its startup write already set that) for the whole test.
+        # (its startup write already set that) for the whole test. Observed
+        # for several seconds — comfortably longer than the old test's
+        # 0.5s-tiny cap that used to force a restart through by this point.
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            assert int(pid_file.read_text()) == first_pid, (
+                "restarted despite the child still reporting busy — "
+                "the defer cap should be gone entirely"
+            )
+            time.sleep(0.1)
 
-        deadline = time.time() + 6
+        # Confirm the deferred restart is still live and will proceed once
+        # the child actually clears its marker (not just permanently stuck).
+        (busy_dir / f"reload_busy.{first_pid}.json").write_text(
+            '{"pid": %d, "count": 0}' % first_pid
+        )
+        deadline = time.time() + 5
         while time.time() < deadline:
             if pid_file.exists():
                 try:
@@ -512,7 +532,7 @@ def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
                     break
             time.sleep(0.05)
         else:
-            pytest.fail("restart never forced through past max_defer_s")
+            pytest.fail("restart never happened after the child went idle")
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)
