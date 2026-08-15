@@ -1,0 +1,407 @@
+"""Auto-reloader for long-running aanya processes (dev-server pattern).
+
+Like ``uvicorn --reload`` / nodemon: the reloader is a thin supervisor that
+spawns the real agent as a child and restarts it when watched files change.
+It does **not** rewrite any entrypoint — it wraps the normal launch.
+
+Restarts are safe: memory, schedules, exchanges, and workflows live in
+Postgres. Only in-memory background tasks are lost (same as a manual quit).
+
+Usage (auto-reload)::
+
+    .venv/bin/aanya-reload aanya-voice
+    .venv/bin/aanya-reload aanya-chat
+    .venv/bin/aanya-reload aanya-server
+    python -m orchestrator.reloader aanya-scheduler
+
+Normal launch (no reload)::
+
+    .venv/bin/aanya-voice
+    .venv/bin/aanya-chat
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Repo root (parent of the orchestrator package). Watched end-to-end.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_EXCLUDE_DIR_NAMES = frozenset({
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "dist",
+    "build",
+    ".eggs",
+    ".cursor",
+})
+
+# Prompt/config/code that affects the running agent.
+_WATCH_SUFFIXES = frozenset({
+    ".py",
+    ".toml",
+    ".txt",
+    ".md",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".cfg",
+    ".ini",
+    ".env",
+})
+
+_DEFAULT_DEBOUNCE_S = 0.5
+_DEFAULT_POLL_S = 0.4
+_CRASH_WINDOW_S = 2.0
+_CRASH_BACKOFF_BASE_S = 2.0
+_CRASH_BACKOFF_MAX_S = 30.0
+_STOP_GRACE_S = 5.0
+
+
+def should_watch_file(path: Path) -> bool:
+    """Return True if this file's changes should trigger a restart."""
+    name = path.name
+    # Path(".env").suffix is "" — handle env files by name.
+    if name == ".env" or name.startswith(".env."):
+        return True
+    return path.suffix.lower() in _WATCH_SUFFIXES
+
+
+def is_excluded(path: Path, root: Path | None = None) -> bool:
+    """True if path sits under an excluded directory (relative to root)."""
+    root = (root or _REPO_ROOT).resolve()
+    try:
+        rel = path.resolve().relative_to(root)
+    except ValueError:
+        return True
+    for part in rel.parts:
+        if part in _EXCLUDE_DIR_NAMES or part.endswith(".egg-info"):
+            return True
+    return False
+
+
+def scan_mtimes(root: Path | None = None) -> dict[str, int]:
+    """Map watched file paths → ``st_mtime_ns`` under ``root``."""
+    root = (root or _REPO_ROOT).resolve()
+    out: dict[str, int] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _EXCLUDE_DIR_NAMES and not d.endswith(".egg-info")
+        ]
+        for name in filenames:
+            path = Path(dirpath) / name
+            if not should_watch_file(path):
+                continue
+            if is_excluded(path, root):
+                continue
+            try:
+                out[str(path)] = path.stat().st_mtime_ns
+            except OSError:
+                continue
+    return out
+
+
+def diff_mtimes(
+    previous: dict[str, int], current: dict[str, int]
+) -> list[str]:
+    """Return paths that were added, removed, or modified."""
+    changed: list[str] = []
+    for path, mtime in current.items():
+        if previous.get(path) != mtime:
+            changed.append(path)
+    for path in previous:
+        if path not in current:
+            changed.append(path)
+    return changed
+
+
+class Debouncer:
+    """Collapse a burst of file events into one restart after ``delay`` quiet."""
+
+    def __init__(self, delay: float = _DEFAULT_DEBOUNCE_S) -> None:
+        self.delay = delay
+        self._deadline: float | None = None
+        self._paths: list[str] = []
+
+    def ping(self, paths: list[str], now: float | None = None) -> None:
+        if not paths:
+            return
+        now = time.monotonic() if now is None else now
+        self._deadline = now + self.delay
+        # Keep the first path for the log line; later ones are just noise.
+        if not self._paths:
+            self._paths = list(paths)
+
+    def ready(self, now: float | None = None) -> list[str] | None:
+        """If the quiet period elapsed, return the paths and clear state."""
+        if self._deadline is None:
+            return None
+        now = time.monotonic() if now is None else now
+        if now < self._deadline:
+            return None
+        paths = self._paths
+        self.clear()
+        return paths
+
+    def clear(self) -> None:
+        self._deadline = None
+        self._paths = []
+
+    @property
+    def pending(self) -> bool:
+        return self._deadline is not None
+
+
+class CrashLoopGuard:
+    """Back off when the child dies within ``window`` seconds repeatedly."""
+
+    def __init__(
+        self,
+        window: float = _CRASH_WINDOW_S,
+        base_backoff: float = _CRASH_BACKOFF_BASE_S,
+        max_backoff: float = _CRASH_BACKOFF_MAX_S,
+    ) -> None:
+        self.window = window
+        self.base_backoff = base_backoff
+        self.max_backoff = max_backoff
+        self.rapid_exits = 0
+
+    def record(self, lived: float) -> float:
+        """Return seconds to sleep before the next start (0 = none)."""
+        if lived < self.window:
+            self.rapid_exits += 1
+            delay = min(
+                self.max_backoff,
+                self.base_backoff * (2 ** (self.rapid_exits - 1)),
+            )
+            return delay
+        self.rapid_exits = 0
+        return 0.0
+
+    def reset(self) -> None:
+        self.rapid_exits = 0
+
+
+def _log(msg: str) -> None:
+    print(f"[reloader] {msg}", file=sys.stderr, flush=True)
+
+
+def _resolve_command(argv: list[str]) -> list[str]:
+    """Turn a console-script name into an absolute path when possible."""
+    if not argv:
+        raise ValueError("empty command")
+    head, *rest = argv
+    # Prefer the sibling of this interpreter (the active venv's bin/).
+    venv_candidate = Path(sys.executable).parent / head
+    if venv_candidate.is_file() and os.access(venv_candidate, os.X_OK):
+        return [str(venv_candidate), *rest]
+    return list(argv)
+
+
+def start_child(command: list[str]) -> subprocess.Popen:
+    """Spawn the agent in its own process group (so we can kill the tree)."""
+    _log(f"starting: {' '.join(command)}")
+    return subprocess.Popen(
+        command,
+        cwd=str(_REPO_ROOT),
+        start_new_session=True,
+    )
+
+
+def stop_child(proc: subprocess.Popen, *, grace: float = _STOP_GRACE_S) -> int:
+    """SIGTERM the child's process group, then SIGKILL if it outlives grace."""
+    if proc.poll() is not None:
+        return int(proc.returncode or 0)
+
+    pid = proc.pid
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return int(proc.returncode or 0)
+
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return int(proc.returncode or 0)
+        time.sleep(0.05)
+
+    _log(f"child pid {pid} ignored SIGTERM — sending SIGKILL")
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    proc.wait(timeout=2)
+    return int(proc.returncode or 0)
+
+
+def run_reloader(
+    command: list[str],
+    *,
+    watch_root: Path | None = None,
+    debounce_s: float = _DEFAULT_DEBOUNCE_S,
+    poll_s: float = _DEFAULT_POLL_S,
+    crash_window_s: float = _CRASH_WINDOW_S,
+) -> int:
+    """Supervise ``command`` until Ctrl-C or a long-lived child exit.
+
+    - File change → kill child → restart (debounced).
+    - Child exits on its own after living ≥ ``crash_window_s`` → propagate
+      that exit code and stop.
+    - Child dies within ``crash_window_s`` repeatedly → back off, then
+      restart (crash-loop protection) instead of hammering.
+    """
+    root = (watch_root or _REPO_ROOT).resolve()
+    command = _resolve_command(command)
+    debouncer = Debouncer(delay=debounce_s)
+    crash_guard = CrashLoopGuard(window=crash_window_s)
+    snapshot = scan_mtimes(root)
+    proc: subprocess.Popen | None = None
+    started_at = 0.0
+    killed_for_reload = False
+    shutting_down = False
+
+    def _handle_signal(signum: int, _frame) -> None:
+        nonlocal shutting_down
+        shutting_down = True
+        _log(f"received signal {signum} — stopping")
+
+    # signal.signal only works in the main thread — skip when embedded in
+    # tests/workers rather than raising.
+    previous_sigint = previous_sigterm = None
+    try:
+        previous_sigint = signal.signal(signal.SIGINT, _handle_signal)
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+    except ValueError:
+        pass
+
+    try:
+        while not shutting_down:
+            if proc is None:
+                proc = start_child(command)
+                started_at = time.monotonic()
+                killed_for_reload = False
+                # Re-baseline after a successful start so the restart itself
+                # (or editor junk) doesn't immediately retrigger.
+                snapshot = scan_mtimes(root)
+
+            # Child exited?
+            code = proc.poll()
+            if code is not None:
+                lived = time.monotonic() - started_at
+                if killed_for_reload:
+                    proc = None
+                    continue
+                backoff = crash_guard.record(lived)
+                if backoff > 0:
+                    _log(
+                        f"child exited after {lived:.2f}s with code {code} "
+                        f"(rapid crash #{crash_guard.rapid_exits}) — "
+                        f"backing off {backoff:.1f}s"
+                    )
+                    time.sleep(backoff)
+                    if shutting_down:
+                        return int(code)
+                    proc = None
+                    continue
+                # Lived long enough then exited on its own — propagate.
+                _log(f"child exited with code {code} — propagating")
+                return int(code)
+
+            # Watch for changes.
+            current = scan_mtimes(root)
+            changed = diff_mtimes(snapshot, current)
+            if changed:
+                snapshot = current
+                debouncer.ping(changed)
+            ready = debouncer.ready()
+            if ready is not None:
+                rel = ready[0]
+                try:
+                    rel = str(Path(ready[0]).resolve().relative_to(root))
+                except ValueError:
+                    pass
+                _log(f"change detected in {rel} — restarting")
+                killed_for_reload = True
+                stop_child(proc)
+                crash_guard.reset()
+                proc = None
+                continue
+
+            time.sleep(poll_s)
+
+        # Ctrl-C / SIGTERM path.
+        if proc is not None and proc.poll() is None:
+            stop_child(proc)
+        return 0
+    finally:
+        if previous_sigint is not None:
+            signal.signal(signal.SIGINT, previous_sigint)
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        if proc is not None and proc.poll() is None:
+            stop_child(proc)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="aanya-reload",
+        description=(
+            "Supervise an aanya process and restart it when code/config "
+            "changes. Restarts are safe — durable state lives in Postgres."
+        ),
+    )
+    parser.add_argument(
+        "command",
+        nargs="+",
+        help="entrypoint to run, e.g. aanya-voice / aanya-chat / aanya-server",
+    )
+    parser.add_argument(
+        "--watch-root",
+        type=Path,
+        default=None,
+        help="directory to watch (default: repo root)",
+    )
+    parser.add_argument(
+        "--debounce",
+        type=float,
+        default=_DEFAULT_DEBOUNCE_S,
+        help=f"seconds to wait after the last change before restarting "
+             f"(default {_DEFAULT_DEBOUNCE_S})",
+    )
+    parser.add_argument(
+        "--poll",
+        type=float,
+        default=_DEFAULT_POLL_S,
+        help=f"filesystem poll interval in seconds (default {_DEFAULT_POLL_S})",
+    )
+    args = parser.parse_args(argv)
+    return run_reloader(
+        args.command,
+        watch_root=args.watch_root,
+        debounce_s=args.debounce,
+        poll_s=args.poll,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

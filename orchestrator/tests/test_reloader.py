@@ -1,0 +1,242 @@
+"""Tests for the auto-reloader (watch rules, debounce, crash-loop, smoke spawn)."""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from orchestrator import reloader as R
+
+
+@pytest.fixture
+def tree(tmp_path: Path) -> Path:
+    """A mini repo tree with code, noise dirs, and a prompt file."""
+    (tmp_path / "orchestrator").mkdir()
+    (tmp_path / "orchestrator" / "core.py").write_text("x = 1\n")
+    (tmp_path / "orchestrator" / "prompts").mkdir()
+    (tmp_path / "orchestrator" / "prompts" / "system.md").write_text("# hi\n")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='t'\n")
+    (tmp_path / ".env").write_text("MODEL_PROVIDER=deepseek\n")
+    (tmp_path / "requirements.txt").write_text("pytest\n")
+    # Noise that must be ignored:
+    for name in (".git", "__pycache__", ".venv", "venv", "node_modules"):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "ignored.py").write_text("NO\n")
+    (tmp_path / "orchestrator" / "__pycache__").mkdir()
+    (tmp_path / "orchestrator" / "__pycache__" / "core.cpython.pyc").write_bytes(b"\0")
+    return tmp_path
+
+
+def test_should_watch_includes_code_config_prompts_and_env():
+    assert R.should_watch_file(Path("foo.py"))
+    assert R.should_watch_file(Path("pyproject.toml"))
+    assert R.should_watch_file(Path("requirements.txt"))
+    assert R.should_watch_file(Path("system.md"))
+    assert R.should_watch_file(Path(".env"))
+    assert R.should_watch_file(Path(".env.local"))
+    assert R.should_watch_file(Path("config.yaml"))
+    assert not R.should_watch_file(Path("photo.png"))
+    assert not R.should_watch_file(Path("notes.docx"))
+
+
+def test_is_excluded_skips_noise_dirs(tree: Path):
+    assert R.is_excluded(tree / ".git" / "ignored.py", tree)
+    assert R.is_excluded(tree / ".venv" / "ignored.py", tree)
+    assert R.is_excluded(tree / "venv" / "ignored.py", tree)
+    assert R.is_excluded(tree / "node_modules" / "ignored.py", tree)
+    assert R.is_excluded(tree / "orchestrator" / "__pycache__" / "core.cpython.pyc", tree)
+    assert not R.is_excluded(tree / "orchestrator" / "core.py", tree)
+    assert not R.is_excluded(tree / ".env", tree)
+
+
+def test_scan_mtimes_only_returns_watched_non_excluded(tree: Path):
+    snap = R.scan_mtimes(tree)
+    paths = set(snap)
+    assert str(tree / "orchestrator" / "core.py") in paths
+    assert str(tree / "orchestrator" / "prompts" / "system.md") in paths
+    assert str(tree / "pyproject.toml") in paths
+    assert str(tree / ".env") in paths
+    assert str(tree / "requirements.txt") in paths
+    assert not any(".git" in p for p in paths)
+    assert not any("__pycache__" in p for p in paths)
+    assert not any(".venv" in p for p in paths)
+    assert not any("/venv/" in p or p.endswith("/venv/ignored.py") for p in paths)
+    assert not any("node_modules" in p for p in paths)
+
+
+def test_diff_mtimes_detects_add_modify_remove(tree: Path):
+    before = R.scan_mtimes(tree)
+    target = tree / "orchestrator" / "core.py"
+    time.sleep(0.01)
+    target.write_text("x = 2\n")
+    after = R.scan_mtimes(tree)
+    changed = R.diff_mtimes(before, after)
+    assert str(target) in changed
+
+    new_file = tree / "orchestrator" / "new_tool.py"
+    new_file.write_text("pass\n")
+    after2 = R.scan_mtimes(tree)
+    assert str(new_file) in R.diff_mtimes(after, after2)
+
+    new_file.unlink()
+    after3 = R.scan_mtimes(tree)
+    assert str(new_file) in R.diff_mtimes(after2, after3)
+
+
+def test_debouncer_collapses_rapid_pings_into_one_ready():
+    d = R.Debouncer(delay=0.2)
+    t0 = 1000.0
+    d.ping(["a.py"], now=t0)
+    d.ping(["b.py"], now=t0 + 0.05)
+    d.ping(["c.py"], now=t0 + 0.1)
+    assert d.ready(now=t0 + 0.15) is None  # still inside quiet period
+    ready = d.ready(now=t0 + 0.31)
+    assert ready is not None
+    assert ready[0] == "a.py"  # first path kept for the log line
+    assert d.ready(now=t0 + 1.0) is None  # cleared
+
+
+def test_crash_loop_guard_backs_off_on_rapid_exits():
+    g = R.CrashLoopGuard(window=2.0, base_backoff=2.0, max_backoff=30.0)
+    assert g.record(lived=5.0) == 0.0  # long life — no backoff
+    assert g.rapid_exits == 0
+
+    assert g.record(lived=0.5) == 2.0
+    assert g.record(lived=0.5) == 4.0
+    assert g.record(lived=0.5) == 8.0
+    # Cap at max.
+    for _ in range(10):
+        delay = g.record(lived=0.1)
+    assert delay == 30.0
+
+    # A long-lived run resets the streak.
+    assert g.record(lived=3.0) == 0.0
+    assert g.rapid_exits == 0
+
+
+def test_resolve_command_prefers_venv_sibling(tmp_path: Path, monkeypatch):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    script = fake_bin / "aanya-voice"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    fake_python = fake_bin / "python"
+    fake_python.write_text("#!/bin/sh\n")
+    fake_python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(fake_python))
+
+    resolved = R._resolve_command(["aanya-voice", "--flag"])
+    assert resolved[0] == str(script)
+    assert resolved[1:] == ["--flag"]
+
+
+def test_smoke_spawn_restart_on_change_and_propagate_exit(tmp_path: Path):
+    """Light e2e via subprocess: child runs, a watched file change
+    kills+restarts it, then a clean long-lived exit propagates the code."""
+    import subprocess
+
+    (tmp_path / "marker.py").write_text("# watch me\n")
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        "import os, sys, time, pathlib\n"
+        "pid_file = pathlib.Path(sys.argv[1])\n"
+        "mode_file = pathlib.Path(sys.argv[2])\n"
+        "pid_file.write_text(str(os.getpid()))\n"
+        "while True:\n"
+        "    mode = mode_file.read_text().strip() if mode_file.exists() else 'run'\n"
+        "    if mode == 'exit':\n"
+        "        sys.exit(42)\n"
+        "    time.sleep(0.05)\n"
+    )
+    pid_file = tmp_path / "pid"
+    mode_file = tmp_path / "mode"
+    mode_file.write_text("run\n")
+
+    driver = tmp_path / "drive_reloader.py"
+    driver.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from orchestrator.reloader import run_reloader\n"
+        "raise SystemExit(run_reloader(\n"
+        "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
+        "    watch_root=Path(sys.argv[5]),\n"
+        "    debounce_s=0.15,\n"
+        "    poll_s=0.05,\n"
+        "    crash_window_s=0.3,\n"
+        "))\n"
+    )
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, str(driver),
+            sys.executable, str(child_script), str(pid_file), str(mode_file),
+            str(tmp_path),
+        ],
+        cwd=str(R._REPO_ROOT),
+    )
+
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline and not pid_file.exists():
+            time.sleep(0.05)
+        assert pid_file.exists(), "child never started"
+        first_pid = int(pid_file.read_text())
+
+        time.sleep(0.2)
+        (tmp_path / "marker.py").write_text("# changed\n")
+
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if pid_file.exists():
+                try:
+                    new_pid = int(pid_file.read_text())
+                except ValueError:
+                    time.sleep(0.05)
+                    continue
+                if new_pid != first_pid:
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("child was not restarted after file change")
+
+        second_pid = int(pid_file.read_text())
+        assert second_pid != first_pid
+        try:
+            os.kill(first_pid, 0)
+            still_alive = True
+        except OSError:
+            still_alive = False
+        assert not still_alive
+
+        time.sleep(0.4)
+        mode_file.write_text("exit\n")
+        assert proc.wait(timeout=5) == 42
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def test_stop_child_sigterm_then_sigkill(tmp_path: Path):
+    """A child that ignores SIGTERM is force-killed."""
+    stubborn = tmp_path / "stubborn.py"
+    stubborn.write_text(
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n"
+    )
+    proc = R.start_child([sys.executable, str(stubborn)])
+    time.sleep(0.2)
+    assert proc.poll() is None
+    R.stop_child(proc, grace=0.3)
+    assert proc.poll() is not None
