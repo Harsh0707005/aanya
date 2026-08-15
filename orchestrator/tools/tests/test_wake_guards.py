@@ -111,3 +111,74 @@ def test_peak_energy_ignores_position_in_the_window():
         window = np.zeros(int(3.0 * SAMPLE_RATE), dtype=np.int16)
         window[offset:offset + len(burst)] = burst
         assert detector._peak_energy(window) >= D._MIN_PEAK_RMS, f"offset {offset}"
+
+
+# ---------------- _score() must not leak semaphores ----------------
+# Real incident: openwakeword's AudioFeatures internals construct a real
+# multiprocessing.pool.ThreadPool on every embed_clips() call whenever running
+# on CPU, regardless of ncpu — even for our single-clip (batch_size=1) calls,
+# which never benefit from it. Every such Pool (thread-based or not) registers
+# real POSIX semaphores with the resource tracker; _score() runs every ~0.25s
+# for as long as aanya-voice is up, so this created thousands of them per
+# session — and a process killed mid-cycle (e.g. by the auto-reloader) left
+# some unregistered, surfacing as "resource_tracker: N leaked semaphore
+# objects" warnings. _score() now patches in a no-op pool around the single
+# embed_clips() call it makes.
+
+def test_score_registers_no_semaphores_with_the_real_engine():
+    import openwakeword.utils as oww_utils
+    from multiprocessing import resource_tracker
+
+    af = oww_utils.AudioFeatures()
+    window = (np.random.uniform(-1, 1, int(3.0 * SAMPLE_RATE)) * 32767).astype(np.int16)
+
+    class _FakeSession:
+        def get_inputs(self):
+            class _In:
+                name = "in"
+            return [_In()]
+
+        def run(self, out_names, feed):
+            return [np.array([[0.5]])]
+
+    det = D.__new__(D)
+    det._features = af
+    det._session = _FakeSession()
+    det._input_name = "in"
+
+    calls = {"n": 0}
+    real_register = resource_tracker.register
+
+    def counting_register(name, rtype):
+        calls["n"] += 1
+        return real_register(name, rtype)
+
+    resource_tracker.register = counting_register
+    try:
+        for _ in range(5):
+            score = det._score(window)
+    finally:
+        resource_tracker.register = real_register
+
+    assert calls["n"] == 0, "no semaphore should be registered by a single-clip score"
+    assert isinstance(score, float)
+
+
+def test_no_thread_pool_map_matches_a_real_thread_pool_map():
+    """The stand-in must be a behaviorally faithful substitute, not just fast —
+    same ordering, same results, for the exact call shape embed_clips() makes."""
+    from multiprocessing.pool import ThreadPool
+
+    from orchestrator.voice.wake import _NoThreadPool
+
+    items = list(range(37))
+    func = lambda x: x * x  # noqa: E731 — matches the one-liner map calls in embed_clips
+
+    with ThreadPool(processes=1) as real_pool:
+        expected = real_pool.map(func, items, chunksize=37)
+
+    fake_pool = _NoThreadPool(processes=1)
+    actual = fake_pool.map(func, items, chunksize=37)
+    fake_pool.close()
+
+    assert actual == expected

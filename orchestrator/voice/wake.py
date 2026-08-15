@@ -1,5 +1,6 @@
 import difflib
 import sys
+import threading
 from pathlib import Path
 
 from .. import busy_marker
@@ -12,6 +13,48 @@ _KEYWORD_PATH = _MODELS_DIR / "aanya.ppn"
 _OWW_MODEL_PATH = _MODELS_DIR / "aanya.onnx"
 _WAKE_WORD = "aanya"
 _WAKE_WORD_VARIANTS = ("aanya", "anya", "ania", "onya", "arnia", "anaya")
+
+
+class _NoThreadPool:
+    """Drop-in stand-in for multiprocessing.pool.ThreadPool's .map()/.close()
+    interface, swapped in ONLY around embed_clips() in OpenWakeWordDetector._score
+    below — never globally, and never for wakeword_training/train.py's own bulk
+    embed_clips() calls (a separate process, where a real multi-core pool DOES
+    help).
+
+    Real leak, measured directly: openwakeword's AudioFeatures internals
+    unconditionally construct a real ThreadPool(processes=ncpu) on every call
+    whenever running on CPU — even at ncpu=1 (our default), even for our
+    single-clip (batch_size=1) calls, where a "pool" never has more than one
+    item to map and gives zero parallelism benefit. Every multiprocessing Pool
+    (ThreadPool included — it's thread-based, but still built on
+    multiprocessing.pool.Pool) allocates a real multiprocessing.SimpleQueue
+    internally, which registers POSIX semaphores with the resource tracker:
+    confirmed by counting resource_tracker.register() calls directly — 4
+    semaphores registered per embed_clips() call, zero with this patch in
+    place. Our live scoring loop calls embed_clips() every ~0.25s for as long
+    as aanya-voice runs, so this created thousands of real ThreadPools per
+    session for no benefit — and if the process was killed mid-cycle (e.g. by
+    the auto-reloader), whichever ones were in flight at that instant were
+    never unregistered, surfacing as "resource_tracker: N leaked semaphore
+    objects" at the next process's startup."""
+
+    def __init__(self, processes=None) -> None:
+        pass
+
+    def map(self, func, iterable, chunksize=None):
+        return list(map(func, iterable))
+
+    def close(self) -> None:
+        pass
+
+
+# Guards the temporary module-level monkeypatch in _score() below — in
+# practice the main detection loop and the barge-in monitor never score the
+# same detector concurrently (barge-in only runs while aanya is speaking,
+# which is exactly when the main loop is blocked elsewhere), but this makes
+# that a guarantee rather than an assumption.
+_pool_patch_lock = threading.Lock()
 
 
 def _ensure_porcupine_keyword(access_key: str) -> str:
@@ -163,8 +206,19 @@ class OpenWakeWordDetector:
 
     def _score(self, window) -> float:
         import numpy as np
+        import openwakeword.utils as oww_utils
 
-        embedding = self._features.embed_clips(np.stack([window]), batch_size=1).astype("float32")
+        # See _NoThreadPool's docstring: avoids a real ThreadPool (and the
+        # POSIX semaphores it registers) on every single-clip scoring call.
+        with _pool_patch_lock:
+            real_pool = oww_utils.ThreadPool
+            oww_utils.ThreadPool = _NoThreadPool
+            try:
+                embedding = self._features.embed_clips(
+                    np.stack([window]), batch_size=1
+                ).astype("float32")
+            finally:
+                oww_utils.ThreadPool = real_pool
         return float(self._session.run(None, {self._input_name: embedding})[0].flatten()[0])
 
     def scorer(self, min_peak: float | None = None) -> "WakeScorer":
