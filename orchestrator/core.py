@@ -494,6 +494,15 @@ def run(
     scratch_key = source or f"run:{uuid.uuid4().hex}"
     scratchpad.set_current(scratch_key)
 
+    from . import busy_marker
+
+    # Signals the auto-reloader (a separate supervisor process — see
+    # reloader.py) that real work is in flight here, so it can defer a
+    # restart instead of killing an active tool loop (cursor_agent mid-edit,
+    # a long shell command, ...) out from under itself. Covers both the
+    # foreground manager's own turn and every background worker, since both
+    # reach this same function.
+    busy_marker.enter()
     try:
         return _run_loop(
             provider, provider_name, messages, system, query, source,
@@ -502,6 +511,7 @@ def run(
             conversation_id,
         )
     finally:
+        busy_marker.leave()
         scratchpad.clear(scratch_key)
         scratchpad.set_current(None)
 

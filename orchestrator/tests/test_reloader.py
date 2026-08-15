@@ -271,3 +271,186 @@ def test_stop_child_sigterm_then_sigkill(tmp_path: Path):
     assert proc.poll() is None
     R.stop_child(proc, grace=0.3)
     assert proc.poll() is not None
+
+
+# ------------------------------------------------------- deferred restart on busy work
+
+def test_busy_count_ignores_a_marker_from_a_different_pid(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(R, "_BUSY_MARKER_PATH", tmp_path / "busy.json")
+    R._BUSY_MARKER_PATH.write_text('{"pid": 999999, "count": 3}')
+    assert R._busy_count(expected_pid=os.getpid()) == 0  # foreign pid -> not busy
+    assert R._busy_count(expected_pid=999999) == 3        # matching pid -> real count
+    assert R._busy_count(expected_pid=None) == 3           # no pid filter -> trust it
+
+
+def test_busy_count_handles_a_missing_or_corrupt_marker(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(R, "_BUSY_MARKER_PATH", tmp_path / "nope.json")
+    assert R._busy_count(expected_pid=None) == 0
+    R._BUSY_MARKER_PATH.write_text("not json at all")
+    assert R._busy_count(expected_pid=None) == 0
+
+
+def test_smoke_restart_is_deferred_while_the_child_reports_busy(tmp_path: Path):
+    """Real incident: cursor_agent was mid-edit as part of a background task
+    when an unrelated file change restarted the whole process, losing it (and
+    a second, unrelated task running at the same moment). The child here
+    writes its own busy marker to simulate that in-flight work, and the test
+    confirms the restart WAITS for it to clear rather than firing immediately."""
+    import subprocess
+
+    (tmp_path / "marker.py").write_text("# watch me\n")
+    busy_marker_path = tmp_path / "busy.json"
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        "import json, os, sys, time, pathlib\n"
+        "pid_file = pathlib.Path(sys.argv[1])\n"
+        "busy_file = pathlib.Path(sys.argv[2])\n"
+        "pid_file.write_text(str(os.getpid()))\n"
+        "busy_file.write_text(json.dumps({'pid': os.getpid(), 'count': 1}))\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n"
+    )
+    pid_file = tmp_path / "pid"
+
+    driver = tmp_path / "drive_reloader.py"
+    driver.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from orchestrator import reloader as R\n"
+        "R._BUSY_MARKER_PATH = Path(sys.argv[6])\n"
+        "raise SystemExit(R.run_reloader(\n"
+        "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
+        "    watch_root=Path(sys.argv[5]),\n"
+        "    debounce_s=0.1, poll_s=0.05, crash_window_s=0.3,\n"
+        "    max_defer_s=1.5, defer_log_interval_s=100.0,\n"
+        "))\n"
+    )
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, str(driver),
+            sys.executable, str(child_script), str(pid_file), str(busy_marker_path),
+            str(tmp_path), str(busy_marker_path),
+        ],
+        cwd=str(R._REPO_ROOT),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline and not pid_file.exists():
+            time.sleep(0.05)
+        assert pid_file.exists(), "child never started"
+        first_pid = int(pid_file.read_text())
+
+        time.sleep(0.2)  # let the child write its busy marker
+        (tmp_path / "marker.py").write_text("# changed\n")
+
+        # Restart must NOT happen while the marker still says busy — give it
+        # comfortably longer than the debounce window and confirm it's still
+        # the same pid.
+        time.sleep(0.6)
+        assert int(pid_file.read_text()) == first_pid, (
+            "restarted while the child reported itself busy"
+        )
+
+        # Now the child "finishes" — clear the marker — and the deferred
+        # restart should proceed promptly.
+        busy_marker_path.write_text('{"pid": %d, "count": 0}' % first_pid)
+
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if pid_file.exists():
+                try:
+                    new_pid = int(pid_file.read_text())
+                except ValueError:
+                    time.sleep(0.05)
+                    continue
+                if new_pid != first_pid:
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("restart never happened after the child went idle")
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def test_smoke_restart_forces_through_after_max_defer(tmp_path: Path):
+    """The bounded safety net: a child that NEVER clears its busy marker must
+    not block reloads forever."""
+    import subprocess
+
+    (tmp_path / "marker.py").write_text("# watch me\n")
+    busy_marker_path = tmp_path / "busy.json"
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        "import json, os, sys, time, pathlib\n"
+        "pid_file = pathlib.Path(sys.argv[1])\n"
+        "busy_file = pathlib.Path(sys.argv[2])\n"
+        "pid_file.write_text(str(os.getpid()))\n"
+        "busy_file.write_text(json.dumps({'pid': os.getpid(), 'count': 1}))\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n"
+    )
+    pid_file = tmp_path / "pid"
+
+    driver = tmp_path / "drive_reloader.py"
+    driver.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from orchestrator import reloader as R\n"
+        "R._BUSY_MARKER_PATH = Path(sys.argv[6])\n"
+        "raise SystemExit(R.run_reloader(\n"
+        "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
+        "    watch_root=Path(sys.argv[5]),\n"
+        "    debounce_s=0.1, poll_s=0.05, crash_window_s=0.3,\n"
+        "    max_defer_s=0.5, defer_log_interval_s=100.0,\n"  # tiny, forces the override quickly
+        "))\n"
+    )
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, str(driver),
+            sys.executable, str(child_script), str(pid_file), str(busy_marker_path),
+            str(tmp_path), str(busy_marker_path),
+        ],
+        cwd=str(R._REPO_ROOT),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline and not pid_file.exists():
+            time.sleep(0.05)
+        first_pid = int(pid_file.read_text())
+
+        time.sleep(0.2)
+        (tmp_path / "marker.py").write_text("# changed\n")
+        # Never clear the busy marker — the child keeps "reporting" busy=1
+        # (its startup write already set that) for the whole test.
+
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            if pid_file.exists():
+                try:
+                    new_pid = int(pid_file.read_text())
+                except ValueError:
+                    time.sleep(0.05)
+                    continue
+                if new_pid != first_pid:
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("restart never forced through past max_defer_s")
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()

@@ -23,6 +23,7 @@ Normal launch (no reload)::
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import subprocess
@@ -69,6 +70,40 @@ _CRASH_WINDOW_S = 2.0
 _CRASH_BACKOFF_BASE_S = 2.0
 _CRASH_BACKOFF_MAX_S = 30.0
 _STOP_GRACE_S = 5.0
+
+# The child self-reports whether real work is in flight (see busy_marker.py —
+# NOT imported here on purpose, to keep this supervisor process free of any
+# orchestrator-internal import; the two sides only share a file path and a
+# tiny JSON shape). A code change still queues a restart immediately, but the
+# kill itself waits for the marker to clear instead of firing the instant the
+# debounce window elapses.
+_BUSY_MARKER_PATH = Path.home() / ".aanya" / "reload_busy.json"
+# Bounded: something that never finishes must not block reloads forever, so
+# a deferred restart is forced through anyway past this, loudly. 2700s (45m):
+# a real coding task (cursor_agent/claude_code building a whole feature, not
+# a quick edit) can legitimately run that long — 600s was cutting those off.
+_MAX_DEFER_S = 2700.0
+# Throttles the "still waiting" log so a long-deferred restart doesn't spam
+# one line per poll cycle.
+_DEFER_LOG_INTERVAL_S = 15.0
+
+
+def _busy_count(expected_pid: int | None) -> int:
+    """How many core.run() calls the supervised child currently has in
+    flight, per its own marker file. 0 (not busy) if the marker is missing,
+    unreadable, or — when `expected_pid` is given — belongs to a DIFFERENT
+    pid than the child actually being supervised: a marker left behind by an
+    earlier, already-dead process must never block a restart."""
+    try:
+        data = json.loads(_BUSY_MARKER_PATH.read_text())
+    except (OSError, ValueError):
+        return 0
+    if expected_pid is not None and data.get("pid") != expected_pid:
+        return 0
+    try:
+        return max(0, int(data.get("count", 0)))
+    except (TypeError, ValueError):
+        return 0
 
 
 # Editor-generated transient files that must never trigger a restart. Real
@@ -274,10 +309,16 @@ def run_reloader(
     debounce_s: float = _DEFAULT_DEBOUNCE_S,
     poll_s: float = _DEFAULT_POLL_S,
     crash_window_s: float = _CRASH_WINDOW_S,
+    max_defer_s: float = _MAX_DEFER_S,
+    defer_log_interval_s: float = _DEFER_LOG_INTERVAL_S,
 ) -> int:
     """Supervise ``command`` until Ctrl-C or a long-lived child exit.
 
-    - File change → kill child → restart (debounced).
+    - File change → queue a restart (debounced) → kill child → restart, but
+      ONLY once the child reports (via its busy marker file) that it has no
+      `core.run()` call in flight — a background task or the foreground
+      manager's own turn defers the kill rather than being cut off mid-work.
+      Bounded by ``_MAX_DEFER_S``, past which the restart happens anyway.
     - Child exits on its own after living ≥ ``crash_window_s`` → propagate
       that exit code and stop.
     - Child dies within ``crash_window_s`` repeatedly → back off, then
@@ -292,6 +333,11 @@ def run_reloader(
     started_at = 0.0
     killed_for_reload = False
     shutting_down = False
+    # A restart the debouncer has decided on, but that's being held back
+    # because the child reports real work still in flight.
+    pending_reason: str | None = None
+    pending_since: float | None = None
+    pending_last_log = 0.0
 
     def _handle_signal(signum: int, _frame) -> None:
         nonlocal shutting_down
@@ -313,6 +359,8 @@ def run_reloader(
                 proc = start_child(command)
                 started_at = time.monotonic()
                 killed_for_reload = False
+                pending_reason = None
+                pending_since = None
                 # Re-baseline after a successful start so the restart itself
                 # (or editor junk) doesn't immediately retrigger.
                 snapshot = scan_mtimes(root)
@@ -347,18 +395,46 @@ def run_reloader(
                 snapshot = current
                 debouncer.ping(changed)
             ready = debouncer.ready()
-            if ready is not None:
+            if ready is not None and pending_since is None:
                 rel = ready[0]
                 try:
                     rel = str(Path(ready[0]).resolve().relative_to(root))
                 except ValueError:
                     pass
-                _log(f"change detected in {rel} — restarting")
-                killed_for_reload = True
-                stop_child(proc)
-                crash_guard.reset()
-                proc = None
-                continue
+                pending_reason = rel
+                pending_since = time.monotonic()
+                pending_last_log = 0.0
+
+            if pending_since is not None:
+                busy = _busy_count(proc.pid if proc else None)
+                waited = time.monotonic() - pending_since
+                if busy <= 0:
+                    _log(f"change detected in {pending_reason} — restarting")
+                    killed_for_reload = True
+                    stop_child(proc)
+                    crash_guard.reset()
+                    proc = None
+                    pending_reason = None
+                    pending_since = None
+                    continue
+                if waited >= max_defer_s:
+                    _log(
+                        f"change detected in {pending_reason} — still {busy} task(s) "
+                        f"busy after {waited:.0f}s, restarting anyway"
+                    )
+                    killed_for_reload = True
+                    stop_child(proc)
+                    crash_guard.reset()
+                    proc = None
+                    pending_reason = None
+                    pending_since = None
+                    continue
+                if waited - pending_last_log >= defer_log_interval_s:
+                    pending_last_log = waited
+                    _log(
+                        f"change detected in {pending_reason} — deferring restart, "
+                        f"{busy} task(s) still running ({waited:.0f}s waited)"
+                    )
 
             time.sleep(poll_s)
 
