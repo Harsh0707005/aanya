@@ -1,8 +1,8 @@
 """Tests for the thin-client remote_client module.
 
 Mocks at the `requests.post` boundary — never hits a real network. Covers
-mode detection, missing-env errors, auth/status mapping, and the exact
-request shape the live aanya-server expects.
+mode detection, missing-env errors, auth/status mapping, SSE streaming of
+live activity, and fallback to plain /ask when the stream endpoint is absent.
 """
 
 from __future__ import annotations
@@ -74,41 +74,120 @@ def test_ask_rejects_empty_text(monkeypatch):
         remote_client.ask("   ")
 
 
-def _ok_response(answer: str = "hello") -> MagicMock:
+def _sse_body(*events: dict) -> str:
+    import json
+
+    parts = []
+    for event in events:
+        parts.append(f"data: {json.dumps(event)}\n\n")
+    return "".join(parts)
+
+
+def _stream_response(*events: dict, status: int = 200) -> MagicMock:
+    """A streaming Response whose iter_content yields the given SSE events."""
+    body = _sse_body(*events)
     resp = MagicMock(spec=requests.Response)
-    resp.status_code = 200
-    resp.ok = True
-    resp.json.return_value = {"answer": answer}
-    resp.text = '{"answer": "%s"}' % answer
+    resp.status_code = status
+    resp.ok = status < 400
+    resp.close = MagicMock()
+
+    def iter_content(chunk_size=1024, decode_unicode=False):
+        # Yield in a couple of chunks so the parser has to reassemble.
+        mid = max(1, len(body) // 2)
+        yield body[:mid]
+        yield body[mid:]
+
+    resp.iter_content = iter_content
     return resp
 
 
-def test_ask_posts_expected_shape(monkeypatch):
+def _json_response(answer: str = "hello", status: int = 200) -> MagicMock:
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = status
+    resp.ok = status < 400
+    resp.json.return_value = {"answer": answer}
+    resp.text = '{"answer": "%s"}' % answer
+    resp.close = MagicMock()
+    return resp
+
+
+def test_ask_uses_stream_endpoint(monkeypatch):
     monkeypatch.setenv("AANYA_MODE", "server")
     monkeypatch.setenv("AANYA_SERVER_URL", "https://aanya.example/")
     monkeypatch.setenv("AANYA_API_TOKEN", "secret-token")
 
     captured = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None, verify=None):
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None, stream=False):
         captured["url"] = url
         captured["json"] = json
         captured["headers"] = headers
         captured["timeout"] = timeout
         captured["verify"] = verify
-        return _ok_response("pong")
+        captured["stream"] = stream
+        return _stream_response(
+            {"type": "activity", "text": "→ thinking..."},
+            {"type": "answer", "answer": "pong"},
+            {"type": "done"},
+        )
 
     monkeypatch.setattr(remote_client.requests, "post", fake_post)
     assert remote_client.ask("ping") == "pong"
-    assert captured["url"] == "https://aanya.example/ask"
+    assert captured["url"] == "https://aanya.example/ask/stream"
     assert captured["json"] == {"text": "ping"}
+    assert captured["stream"] is True
     assert captured["headers"]["Authorization"] == "Bearer secret-token"
-    assert captured["headers"]["Content-Type"] == "application/json"
-    # Token must never appear in the URL.
     assert "secret-token" not in captured["url"]
-    # Default (no AANYA_SERVER_CA_CERT set): normal system-trust-store
-    # verification, not a blanket disable.
     assert captured["verify"] is True
+
+
+def test_ask_prints_activity_lines(monkeypatch):
+    monkeypatch.setenv("AANYA_MODE", "server")
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://aanya.example")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+
+    seen: list[str] = []
+
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None, stream=False):
+        return _stream_response(
+            {"type": "activity", "text": "→ using tool: run_shell(...)"},
+            {"type": "activity", "text": "→ tool run_shell done"},
+            {"type": "answer", "answer": "42"},
+            {"type": "done"},
+        )
+
+    monkeypatch.setattr(remote_client.requests, "post", fake_post)
+    assert remote_client.ask("how many?", on_activity=seen.append) == "42"
+    assert seen == [
+        "→ using tool: run_shell(...)",
+        "→ tool run_shell done",
+    ]
+
+
+def test_ask_falls_back_to_json_when_stream_missing(monkeypatch):
+    """Older servers without /ask/stream must still work via plain /ask."""
+    monkeypatch.setenv("AANYA_MODE", "server")
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://aanya.example")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+
+    calls: list[str] = []
+
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None, stream=False):
+        calls.append(url)
+        if url.endswith("/ask/stream"):
+            resp = MagicMock(spec=requests.Response)
+            resp.status_code = 404
+            resp.ok = False
+            resp.close = MagicMock()
+            return resp
+        return _json_response("fallback-ok")
+
+    monkeypatch.setattr(remote_client.requests, "post", fake_post)
+    assert remote_client.ask("hi") == "fallback-ok"
+    assert calls == [
+        "https://aanya.example/ask/stream",
+        "https://aanya.example/ask",
+    ]
 
 
 def test_ask_sends_voice_flag_when_requested(monkeypatch):
@@ -116,9 +195,9 @@ def test_ask_sends_voice_flag_when_requested(monkeypatch):
     monkeypatch.setenv("AANYA_API_TOKEN", "tok")
     captured = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None, verify=None):
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None, stream=False):
         captured["json"] = json
-        return _ok_response("ok")
+        return _stream_response({"type": "answer", "answer": "ok"}, {"type": "done"})
 
     monkeypatch.setattr(remote_client.requests, "post", fake_post)
     remote_client.ask("hi", voice=True)
@@ -134,11 +213,11 @@ def test_ask_401_is_clear_token_error(monkeypatch):
     resp.ok = False
     resp.json.return_value = {"error": "invalid or missing bearer token"}
     resp.text = '{"error": "invalid or missing bearer token"}'
+    resp.close = MagicMock()
     monkeypatch.setattr(remote_client.requests, "post", lambda *a, **k: resp)
 
     with pytest.raises(remote_client.RemoteAskError, match="AANYA_API_TOKEN") as ei:
         remote_client.ask("hi")
-    # Must not echo the supplied token value into the error.
     assert "wrong" not in str(ei.value)
 
 
@@ -155,6 +234,7 @@ def test_ask_503_and_429_are_distinct(monkeypatch):
         resp.ok = False
         resp.json.return_value = {"error": f"server says {code}"}
         resp.text = ""
+        resp.close = MagicMock()
         monkeypatch.setattr(remote_client.requests, "post", lambda *a, **k: resp)
         with pytest.raises(remote_client.RemoteAskError, match=needle):
             remote_client.ask("hi")
@@ -193,8 +273,24 @@ def test_ask_server_error_uses_error_field(monkeypatch):
     resp.ok = False
     resp.json.return_value = {"error": "agent error: model exploded"}
     resp.text = ""
+    resp.close = MagicMock()
     monkeypatch.setattr(remote_client.requests, "post", lambda *a, **k: resp)
 
+    with pytest.raises(remote_client.RemoteAskError, match="model exploded"):
+        remote_client.ask("hi")
+
+
+def test_ask_stream_error_event(monkeypatch):
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://aanya.example")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None, stream=False):
+        return _stream_response(
+            {"type": "error", "error": "agent error: model exploded"},
+            {"type": "done"},
+        )
+
+    monkeypatch.setattr(remote_client.requests, "post", fake_post)
     with pytest.raises(remote_client.RemoteAskError, match="model exploded"):
         remote_client.ask("hi")
 
@@ -203,15 +299,20 @@ def test_ask_missing_answer_field(monkeypatch):
     monkeypatch.setenv("AANYA_SERVER_URL", "https://aanya.example")
     monkeypatch.setenv("AANYA_API_TOKEN", "tok")
 
-    resp = MagicMock(spec=requests.Response)
-    resp.status_code = 200
-    resp.ok = True
-    resp.json.return_value = {"not_answer": "x"}
-    resp.text = ""
-    monkeypatch.setattr(remote_client.requests, "post", lambda *a, **k: resp)
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None, stream=False):
+        return _stream_response({"type": "done"})
 
-    with pytest.raises(remote_client.RemoteAskError, match="missing 'answer'"):
+    monkeypatch.setattr(remote_client.requests, "post", fake_post)
+    with pytest.raises(remote_client.RemoteAskError, match="without an answer"):
         remote_client.ask("hi")
+
+
+def test_parse_sse_chunk_reassembles_partial_frames():
+    events, rest = remote_client._parse_sse_chunk(
+        'data: {"type":"activity","text":"hi"}\n\ndata: {"type":"ans'
+    )
+    assert events == [{"type": "activity", "text": "hi"}]
+    assert rest.startswith('data: {"type":"ans')
 
 
 def test_error_detail_prefers_error_over_raw_body():
@@ -269,9 +370,9 @@ def test_ask_passes_the_pinned_cert_to_requests(monkeypatch):
     monkeypatch.setenv("AANYA_SERVER_CA_CERT", "/tmp/aanya_server_ca.pem")
     captured = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None, verify=None):
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None, stream=False):
         captured["verify"] = verify
-        return _ok_response("ok")
+        return _stream_response({"type": "answer", "answer": "ok"}, {"type": "done"})
 
     monkeypatch.setattr(remote_client.requests, "post", fake_post)
     remote_client.ask("hi")

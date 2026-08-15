@@ -80,6 +80,23 @@ def current_label() -> tuple[str, str] | None:
     return getattr(_run_ctx, "label", None)
 
 
+def write_line(line: str, stream=None, *, task_id: str | None = None) -> None:
+    """Print one status line and mirror it to any remote activity subscribers.
+
+    Local-mode callers keep printing exactly as before; when aanya-server has
+    an ``/ask/stream`` session open, the same line is also queued for the
+    thin client. Best-effort — a mirror failure must never break the agent.
+    """
+    stream = stream or sys.stderr
+    print(line, file=stream, flush=True)
+    try:
+        from . import activity
+
+        activity.publish_line(line, task_id=task_id)
+    except Exception:
+        pass
+
+
 def status_line(label: tuple[str, str] | None, msg: str, stream=None) -> str:
     """Format one core.run status line. label=(task_id, title) for a background
     worker (indented + a per-task colored bar so its lines group together), or
@@ -190,4 +207,10 @@ def print_task_event(kind: str, task, stream=None) -> None:
                 line += "\n  " + c("↺ re-checked by aanya after review flag", "cyan", stream)
         else:
             line += "\n  " + dim("✓ reviewer: ok", stream)
-    print(line, file=stream, flush=True)
+    # Always print locally; also mirror each physical line so a remote stream
+    # sees the same banners (started/done/failed) the terminal does. Pass
+    # task.id so the line reaches the session that dispatched this task even
+    # though this runs on the worker thread (before set_run_label).
+    task_id = getattr(task, "id", None)
+    for physical in line.splitlines() or [line]:
+        write_line(physical, stream=stream, task_id=task_id)

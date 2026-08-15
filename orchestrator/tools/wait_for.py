@@ -104,13 +104,11 @@ def _wait_for(
             from .. import ui
 
             snippet = last.replace("\n", " ")[:160]
-            print(
+            ui.write_line(
                 ui.sub_status_line(
                     ui.current_label(),
                     f"waiting ({elapsed:.0f}s, check {attempts}) — {snippet}",
-                ),
-                file=sys.stderr,
-                flush=True,
+                )
             )
         except Exception:
             pass  # heartbeat is best-effort — never let it break the actual wait

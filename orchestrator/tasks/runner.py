@@ -71,6 +71,14 @@ def dispatch(title: str, request: str, voice: bool = True, source_kind: str = "t
     source_kind tags the run's `source` (default 'task'; the scheduler passes
     'schedule' so scheduled runs are attributed as scheduled, not conversation)."""
     task = _registry.create(title=title, request=request)
+    # Attribute this task to any active /ask/stream session on this thread so
+    # the worker's later status lines reach the thin client that spawned it.
+    try:
+        from .. import activity
+
+        activity.note_task(task.id)
+    except Exception:
+        pass
     thread = threading.Thread(target=_run_task, args=(task, voice, source_kind), daemon=True)
     thread.start()
     return task

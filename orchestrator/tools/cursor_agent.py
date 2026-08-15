@@ -170,10 +170,8 @@ def _cursor_agent(prompt: str, workspace: str | None = None, cancel_event=None) 
             if desc:
                 from .. import ui
 
-                print(
-                    ui.sub_status_line(ui.current_label(), f"cursor-agent: {desc}"),
-                    file=sys.stderr,
-                    flush=True,
+                ui.write_line(
+                    ui.sub_status_line(ui.current_label(), f"cursor-agent: {desc}")
                 )
         elif etype == "assistant":
             last_assistant = _assistant_text(event) or last_assistant

@@ -13,12 +13,21 @@ Toggled entirely by env vars (see `.env.example` / `deploy/README.md`):
 Deliberately isolated in one module so every call site's change is a two-line
 "if server mode, call `ask()` instead of `run()`" — the local path (default)
 is completely untouched.
+
+Live activity: ``ask()`` prefers ``POST /ask/stream`` (SSE) so the same status
+lines the server prints locally (tool calls, task banners, nested progress)
+appear on this machine in real time. The final answer is still what ``ask()``
+returns — voice speaks it, the CLI boxes it, etc. Falls back to plain ``/ask``
+if the server is older and has no stream endpoint.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import threading
+from typing import Callable
 
 import requests
 
@@ -27,6 +36,8 @@ _DEFAULT_TIMEOUT_SECONDS = 300  # core.run on the server can take a while
 # ensure_device_bridge is idempotent; track that we've attempted so a failed
 # start doesn't retry on every ask() (would spam stderr / respawn tunnels).
 _bridge_ensure_attempted = False
+
+ActivityCallback = Callable[[str], None]
 
 
 class RemoteAskError(RuntimeError):
@@ -147,60 +158,15 @@ def _error_detail(resp: requests.Response) -> str:
     return str(data)[:500]
 
 
-def ask(
-    text: str,
-    *,
-    voice: bool = False,
-    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-) -> str:
-    """POST to the remote server's `/ask` and return `answer`.
-
-    Matches `orchestrator/server.py`'s `AskRequest`/`AskResponse` shape.
-    The server always runs with `manager=True`, so heavy work is dispatched
-    to a background task THERE and this still returns promptly with an
-    acknowledgement — same experience as a local manager run.
-
-    `voice=True` asks the remote brain to load the voice system-prompt
-    addendum (brief spoken-style replies). Local STT/TTS still run here.
-    """
-    cleaned = (text or "").strip()
-    if not cleaned:
-        raise RemoteAskError("refused: empty text — nothing to send to the server")
-
-    # Make this device reachable from the remote brain for the lifetime of
-    # this client process. No-op in local mode / when AANYA_BRIDGE=0.
-    ensure_device_bridge()
-
-    url = f"{_server_url()}/ask"
-    # Token is read for the header only — never interpolated into the URL,
-    # log lines, or exception messages below.
-    headers = {
+def _auth_headers() -> dict:
+    return {
         "Authorization": f"Bearer {_token()}",
         "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/json",
     }
-    body: dict = {"text": cleaned}
-    if voice:
-        body["voice"] = True
 
-    try:
-        resp = requests.post(url, json=body, headers=headers, timeout=timeout, verify=_tls_verify())
-    except requests.exceptions.SSLError as exc:
-        raise RemoteAskError(
-            f"TLS certificate for {_server_url()} was not trusted: {exc}. If the server "
-            "uses a self-signed certificate (deploy/setup.sh's --self-signed fallback), "
-            "set AANYA_SERVER_CA_CERT to a local copy of that certificate rather than "
-            "disabling verification — see deploy/README.md."
-        ) from exc
-    except requests.Timeout as exc:
-        raise RemoteAskError(
-            f"aanya server at {_server_url()} timed out after {timeout:.0f}s"
-        ) from exc
-    except requests.RequestException as exc:
-        # str(exc) is safe here: connection errors name host/port, not headers.
-        raise RemoteAskError(
-            f"could not reach aanya server at {_server_url()}: {exc}"
-        ) from exc
 
+def _raise_for_http(resp: requests.Response) -> None:
     if resp.status_code == 401:
         raise RemoteAskError(
             "aanya server rejected the request: invalid or missing AANYA_API_TOKEN"
@@ -218,6 +184,227 @@ def ask(
             f"aanya server error ({resp.status_code}): {_error_detail(resp)}"
         )
 
+
+def _default_on_activity(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def _parse_sse_chunk(buffer: str) -> tuple[list[dict], str]:
+    """Pull complete SSE events out of a text buffer. Returns (events, rest).
+
+    We only use the ``data:`` field (one JSON object per event). Multi-line
+    data / event names / comments are ignored — the server emits the simple
+    shape ``data: {...}\\n\\n``.
+    """
+    events: list[dict] = []
+    while "\n\n" in buffer:
+        raw, buffer = buffer.split("\n\n", 1)
+        data_lines: list[str] = []
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+            # ignore event:, id:, retry:, comments
+        if not data_lines:
+            continue
+        payload = "\n".join(data_lines).strip()
+        if not payload:
+            continue
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    return events, buffer
+
+
+def _ask_via_stream(
+    text: str,
+    *,
+    voice: bool,
+    timeout: float,
+    on_activity: ActivityCallback,
+) -> str:
+    """POST /ask/stream and return the answer, printing activity as it arrives.
+
+    Returns as soon as the ``answer`` event is seen so voice can speak it
+    without waiting for background-task tails. A single reader thread owns
+    the response body for its whole lifetime (activity before AND after the
+    answer), so a dropped connection can't leave ask() hung on a half-read
+    iterator.
+    """
+    url = f"{_server_url()}/ask/stream"
+    body: dict = {"text": text}
+    if voice:
+        body["voice"] = True
+
+    try:
+        resp = requests.post(
+            url,
+            json=body,
+            headers=_auth_headers(),
+            timeout=timeout,
+            verify=_tls_verify(),
+            stream=True,
+        )
+    except requests.exceptions.SSLError as exc:
+        raise RemoteAskError(
+            f"TLS certificate for {_server_url()} was not trusted: {exc}. If the server "
+            "uses a self-signed certificate (deploy/setup.sh's --self-signed fallback), "
+            "set AANYA_SERVER_CA_CERT to a local copy of that certificate rather than "
+            "disabling verification — see deploy/README.md."
+        ) from exc
+    except requests.Timeout as exc:
+        raise RemoteAskError(
+            f"aanya server at {_server_url()} timed out after {timeout:.0f}s"
+        ) from exc
+    except requests.RequestException as exc:
+        raise RemoteAskError(
+            f"could not reach aanya server at {_server_url()}: {exc}"
+        ) from exc
+
+    # Older servers don't have /ask/stream yet — signal the caller to fall back.
+    if resp.status_code == 404:
+        resp.close()
+        raise _StreamNotAvailable()
+
+    try:
+        _raise_for_http(resp)
+    except RemoteAskError:
+        resp.close()
+        raise
+
+    answer_ready = threading.Event()
+    outcome: dict = {}
+
+    def _handle(event: dict) -> None:
+        etype = event.get("type")
+        if etype == "activity":
+            line = event.get("text")
+            if isinstance(line, str) and line:
+                try:
+                    on_activity(line)
+                except Exception:
+                    pass
+        elif etype == "answer":
+            ans = event.get("answer")
+            if isinstance(ans, str):
+                outcome["answer"] = ans
+            else:
+                outcome["error"] = RemoteAskError(
+                    "aanya server stream missing 'answer'"
+                )
+            answer_ready.set()
+        elif etype == "error":
+            err = event.get("error") or "agent error"
+            outcome["error"] = RemoteAskError(f"aanya server error: {err}")
+            answer_ready.set()
+        elif etype == "done":
+            if not answer_ready.is_set():
+                outcome["error"] = RemoteAskError(
+                    "aanya server stream ended without an answer"
+                )
+                answer_ready.set()
+
+    def _read() -> None:
+        buf = ""
+        try:
+            for chunk in resp.iter_content(chunk_size=1024, decode_unicode=True):
+                if not chunk:
+                    continue
+                if isinstance(chunk, bytes):
+                    chunk = chunk.decode("utf-8", errors="replace")
+                buf += chunk
+                events, buf = _parse_sse_chunk(buf)
+                for event in events:
+                    _handle(event)
+            if buf.strip():
+                events, _ = _parse_sse_chunk(buf + "\n\n")
+                for event in events:
+                    _handle(event)
+        except Exception as exc:
+            if not answer_ready.is_set():
+                outcome["error"] = RemoteAskError(
+                    f"aanya server stream interrupted: {exc}"
+                )
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if not answer_ready.is_set():
+                outcome.setdefault(
+                    "error",
+                    RemoteAskError("aanya server stream ended without an answer"),
+                )
+            answer_ready.set()
+
+    reader = threading.Thread(target=_read, name="aanya-stream", daemon=True)
+    reader.start()
+
+    if not answer_ready.wait(timeout=max(1.0, timeout)):
+        try:
+            resp.close()
+        except Exception:
+            pass
+        raise RemoteAskError(
+            f"aanya server at {_server_url()} timed out after {timeout:.0f}s"
+        )
+
+    if "error" in outcome:
+        err = outcome["error"]
+        if isinstance(err, RemoteAskError):
+            raise err
+        raise RemoteAskError(str(err))
+
+    answer = outcome.get("answer")
+    if not isinstance(answer, str):
+        raise RemoteAskError("aanya server stream missing 'answer'")
+    return answer
+
+
+class _StreamNotAvailable(Exception):
+    """Server returned 404 for /ask/stream — use plain /ask instead."""
+
+
+def _ask_via_json(
+    text: str,
+    *,
+    voice: bool,
+    timeout: float,
+) -> str:
+    """POST /ask (non-streaming) — fallback for older servers / phone UI path."""
+    url = f"{_server_url()}/ask"
+    body: dict = {"text": text}
+    if voice:
+        body["voice"] = True
+
+    try:
+        resp = requests.post(
+            url,
+            json=body,
+            headers=_auth_headers(),
+            timeout=timeout,
+            verify=_tls_verify(),
+        )
+    except requests.exceptions.SSLError as exc:
+        raise RemoteAskError(
+            f"TLS certificate for {_server_url()} was not trusted: {exc}. If the server "
+            "uses a self-signed certificate (deploy/setup.sh's --self-signed fallback), "
+            "set AANYA_SERVER_CA_CERT to a local copy of that certificate rather than "
+            "disabling verification — see deploy/README.md."
+        ) from exc
+    except requests.Timeout as exc:
+        raise RemoteAskError(
+            f"aanya server at {_server_url()} timed out after {timeout:.0f}s"
+        ) from exc
+    except requests.RequestException as exc:
+        raise RemoteAskError(
+            f"could not reach aanya server at {_server_url()}: {exc}"
+        ) from exc
+
+    _raise_for_http(resp)
+
     try:
         data = resp.json()
     except ValueError as exc:
@@ -230,3 +417,38 @@ def ask(
     if not isinstance(answer, str):
         raise RemoteAskError("aanya server response missing 'answer'")
     return answer
+
+
+def ask(
+    text: str,
+    *,
+    voice: bool = False,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    on_activity: ActivityCallback | None = None,
+) -> str:
+    """Send text to the remote brain and return the final answer.
+
+    Prefers ``/ask/stream`` so live activity (tool calls, task banners, nested
+    progress) is rendered on this machine as it happens — same visibility as
+    local mode. ``on_activity`` defaults to printing on stderr; the TUI can
+    pass its own callback. Falls back to plain ``/ask`` if the server has no
+    stream endpoint (404).
+
+    `voice=True` asks the remote brain to load the voice system-prompt
+    addendum (brief spoken-style replies). Local STT/TTS still run here.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise RemoteAskError("refused: empty text — nothing to send to the server")
+
+    # Make this device reachable from the remote brain for the lifetime of
+    # this client process. No-op in local mode / when AANYA_BRIDGE=0.
+    ensure_device_bridge()
+
+    callback = on_activity or _default_on_activity
+    try:
+        return _ask_via_stream(
+            cleaned, voice=voice, timeout=timeout, on_activity=callback
+        )
+    except _StreamNotAvailable:
+        return _ask_via_json(cleaned, voice=voice, timeout=timeout)

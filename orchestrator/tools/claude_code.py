@@ -177,10 +177,8 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
             if desc:
                 from .. import ui
 
-                print(
-                    ui.sub_status_line(ui.current_label(), f"claude-code: {desc}"),
-                    file=sys.stderr,
-                    flush=True,
+                ui.write_line(
+                    ui.sub_status_line(ui.current_label(), f"claude-code: {desc}")
                 )
             last_assistant = _assistant_text(event) or last_assistant
         elif etype == "result":

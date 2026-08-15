@@ -101,13 +101,13 @@ _MAX_PARALLEL_TOOLS = 8
 def _status(msg: str) -> None:
     from . import ui
 
-    print(ui.status_line(ui.current_label(), msg), file=sys.stderr, flush=True)
+    ui.write_line(ui.status_line(ui.current_label(), msg))
 
 
 def _status_failed(tool_name: str, error_result: str) -> None:
     from . import ui
 
-    print(ui.status_line_failed(ui.current_label(), tool_name, error_result), file=sys.stderr, flush=True)
+    ui.write_line(ui.status_line_failed(ui.current_label(), tool_name, error_result))
 
 
 def _preview(arguments: dict, max_len: int | None = 60) -> str:

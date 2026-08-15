@@ -422,7 +422,7 @@ class Session:
             msg = f"still running ({elapsed:.0f}s): {info['command'][:60]}"
             if tail:
                 msg += f" — {tail}"
-            print(ui.sub_status_line(ui.current_label(), msg), file=sys.stderr, flush=True)
+            ui.write_line(ui.sub_status_line(ui.current_label(), msg))
         except Exception:
             pass
 

@@ -766,8 +766,6 @@ def _emit_ssm_heartbeat(command_id: str, status: str, elapsed: float, invocation
     status+elapsed line alone already answers "is this stuck or progressing".
     """
     try:
-        import sys
-
         from .. import ui
 
         snippet = ""
@@ -779,7 +777,7 @@ def _emit_ssm_heartbeat(command_id: str, status: str, elapsed: float, invocation
         msg = f"still running ({elapsed:.0f}s): SSM command {command_id[:8]}… status={status}"
         if snippet:
             msg += f" — {snippet}"
-        print(ui.sub_status_line(ui.current_label(), msg), file=sys.stderr, flush=True)
+        ui.write_line(ui.sub_status_line(ui.current_label(), msg))
     except Exception:
         pass
 

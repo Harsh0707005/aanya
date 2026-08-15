@@ -9,6 +9,7 @@ typed into `aanya-chat`, including background tasks, schedules, and memory.
 Endpoints:
     GET  /health          — liveness + which capabilities this host has (no auth)
     POST /ask             — {"text": "..."} -> {"answer": "..."}  (the main one)
+    POST /ask/stream      — same as /ask, but SSE: live activity lines then answer
     GET  /tasks           — background tasks and their status/results
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
@@ -27,18 +28,21 @@ bad tokens — access control alone isn't enough when brute force is expensive.
 
 import json
 import os
+import queue
 import secrets
 import sys
 import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
+from typing import Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from . import activity, ui
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -252,6 +256,143 @@ def ask(payload: AskRequest) -> AskResponse:
         return AskResponse(answer=answer)
     finally:
         _ask_leave()
+
+
+# How long after the answer we keep the SSE connection open so background
+# tasks spawned by this request can still stream their progress. Bounded so
+# a stuck worker can't pin a client forever; the thin client also returns as
+# soon as it sees the answer event and keeps reading in the background.
+_STREAM_TAIL_SECONDS = 2700  # 45 min — same order as reload max_defer
+
+
+def _sse(event: dict) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+@app.post("/ask/stream", dependencies=[Depends(_require_auth)])
+def ask_stream(payload: AskRequest) -> StreamingResponse:
+    """Same brain as ``/ask``, but streams live activity as SSE.
+
+    Event shapes (one JSON object per ``data:`` line):
+        {"type":"activity","text":"→ thinking ..."}   — status / task banners
+        {"type":"answer","answer":"..."}              — final reply (once)
+        {"type":"error","error":"..."}                — agent failure
+        {"type":"done"}                               — stream is finished
+
+    Auth / rate-limit / lockout are identical to ``/ask``. The plain ``/ask``
+    endpoint is unchanged for the phone UI and any non-streaming clients.
+    """
+    # Capture the prior sink so we can restore it — the server process may
+    # also be serving aanya-scheduler-style notifications and we must not
+    # leave a request-scoped sink installed after this stream ends.
+    previous_sink = task_runner._event_sink
+
+    def generate() -> Iterator[str]:
+        _ask_enter()
+        try:
+            with activity.session() as session:
+                def _sink(kind: str, task, detail: str = "") -> None:
+                    # Same banners the local terminal shows; print_task_event
+                    # also mirrors into this session via activity.publish_line.
+                    session.note_task(task.id)
+                    if kind != "tool_failed":
+                        ui.print_task_event(kind, task, stream=sys.stderr)
+                    try:
+                        previous_sink(kind, task, detail)
+                    except Exception:
+                        pass
+
+                task_runner.set_event_sink(_sink)
+
+                result: dict = {}
+
+                def _run() -> None:
+                    # Status lines from core.run are attributed via this
+                    # thread id — rebind off the generator thread that created
+                    # the session onto the thread that actually runs the agent.
+                    session.thread_id = threading.get_ident()
+                    try:
+                        result["answer"] = core_run(
+                            payload.text,
+                            manager=True,
+                            voice=payload.voice,
+                            source="api",
+                            exclude_tools=headless_excluded_tools(),
+                        )
+                    except Exception as exc:
+                        print(f"[server] /ask/stream failed: {exc}", file=sys.stderr, flush=True)
+                        result["error"] = str(exc)
+                    finally:
+                        # Unblock the generator if it's waiting on the queue
+                        # with nothing left to drain from core_run itself.
+                        session.put({"type": "_run_finished"})
+
+                worker = threading.Thread(target=_run, name="ask-stream", daemon=True)
+                worker.start()
+
+                run_finished = False
+                while True:
+                    try:
+                        event = session.q.get(timeout=1.0)
+                    except queue.Empty:
+                        if run_finished and _stream_tasks_done(session):
+                            break
+                        if not worker.is_alive() and run_finished:
+                            break
+                        continue
+
+                    if event is None:
+                        break
+                    if event.get("type") == "_run_finished":
+                        run_finished = True
+                        if "error" in result:
+                            yield _sse({"type": "error", "error": result["error"]})
+                            break
+                        yield _sse({"type": "answer", "answer": result.get("answer", "")})
+                        # Keep streaming activity from tasks this request
+                        # spawned; stop once they're all terminal (or the
+                        # tail budget expires — checked below).
+                        tail_deadline = time.monotonic() + _STREAM_TAIL_SECONDS
+                        while time.monotonic() < tail_deadline:
+                            if _stream_tasks_done(session):
+                                break
+                            try:
+                                event = session.q.get(timeout=1.0)
+                            except queue.Empty:
+                                continue
+                            if event is None:
+                                break
+                            if event.get("type") == "activity":
+                                yield _sse(event)
+                        break
+
+                    if event.get("type") == "activity":
+                        yield _sse(event)
+
+                yield _sse({"type": "done"})
+                worker.join(timeout=5)
+        finally:
+            task_runner.set_event_sink(previous_sink)
+            _ask_leave()
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # disable nginx/caddy response buffering
+        },
+    )
+
+
+def _stream_tasks_done(session: activity.ActivitySession) -> bool:
+    if not session.task_ids:
+        return True
+    for task_id in list(session.task_ids):
+        task = task_runner.registry().get(task_id)
+        if task is not None and not task.is_terminal():
+            return False
+    return True
 
 
 @app.post("/webhook/github")

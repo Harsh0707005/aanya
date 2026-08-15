@@ -510,10 +510,16 @@ class AanyaTUI(App):
 
         try:
             if remote_client.is_server_mode():
-                # Thin-client mode: the brain runs on the remote server, so
-                # there's no local tool-call loop to narrate progress from —
-                # just send the text and wait for the reply.
-                answer = remote_client.ask(query)
+                # Thin-client mode: brain runs remotely; live activity arrives
+                # via /ask/stream and is surfaced in the status bar.
+                def on_activity(line: str) -> None:
+                    # Strip the leading arrow/bar chrome for the compact status.
+                    short = line.strip()
+                    if len(short) > 80:
+                        short = short[:77] + "…"
+                    self.call_from_thread(self._set_status, short)
+
+                answer = remote_client.ask(query, on_activity=on_activity)
             else:
                 answer = core_run(
                     query,
