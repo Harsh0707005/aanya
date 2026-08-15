@@ -8,7 +8,7 @@ Type=simple
 User=__USER__
 WorkingDirectory=/opt/aanya
 EnvironmentFile=/opt/aanya/.env
-ExecStart=/opt/aanya/.venv/bin/aanya-server
+ExecStart=/opt/aanya/.venv/bin/aanya-reload aanya-server
 Restart=always
 RestartSec=5
 # Logs go to the journal: journalctl -u aanya-server -f
