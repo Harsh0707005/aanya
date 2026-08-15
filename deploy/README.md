@@ -8,6 +8,9 @@ Render, web search), memory, background tasks, `create_tool` self-extension,
 and — the main reason for a server — **schedules that fire 24/7** instead of
 only while a laptop happens to be awake.
 
+**Auto-deploy:** push to `main` can pull and reload the server automatically
+(idle-gated webhook). Setup and ops: [`docs/autodeploy.md`](../docs/autodeploy.md).
+
 `screen_capture` is auto-excluded on a headless host (there's no screen), so it
 fails clearly instead of erroring mid-task. Voice is not wired up server-side.
 

@@ -80,6 +80,12 @@ def _forget_everything(skip_confirm: bool) -> None:
 def main() -> None:
     load_dotenv()
 
+    if len(sys.argv) >= 2 and sys.argv[1] == "webhook-register":
+        from .webhook_register import main as _wr
+
+        _wr(sys.argv[2:])
+        return
+
     if len(sys.argv) >= 2 and sys.argv[1] in ("--forget-everything", "--forget"):
         skip_confirm = any(a in ("-y", "--yes") for a in sys.argv[2:])
         _forget_everything(skip_confirm)
@@ -87,6 +93,7 @@ def main() -> None:
 
     if len(sys.argv) < 2:
         print('usage: aanya "<query>"', file=sys.stderr)
+        print('       aanya webhook-register [--url ...]  (register/update GitHub auto-deploy webhook)', file=sys.stderr)
         print('       aanya --forget-everything [-y]   (delete all saved chat history and memories)', file=sys.stderr)
         sys.exit(1)
 
