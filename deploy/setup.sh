@@ -571,6 +571,11 @@ self-signed)
             -subj "/CN=${server_ip:-aanya-server}" \
             -addext "subjectAltName=IP:${server_ip:-127.0.0.1}" 2>/dev/null
         chmod 600 /etc/caddy/tls/self-signed.key
+        # The stock caddy systemd unit runs as the "caddy" user; it must be
+        # able to read the key or startup fails with "permission denied".
+        if id caddy >/dev/null 2>&1; then
+            chown caddy:caddy /etc/caddy/tls/self-signed.key /etc/caddy/tls/self-signed.crt
+        fi
     fi
     PUBLIC_URL="https://$(curl -fsS --max-time 5 https://api.ipify.org || hostname -I | awk '{print $1}')"
     cat > /etc/caddy/Caddyfile <<EOF
