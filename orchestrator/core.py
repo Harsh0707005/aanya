@@ -6,7 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
-from .config import load_provider
+from .config import detect_provider_override, load_provider
 from .logging_store import log_exchange
 from .memory import history, retrieval
 from .workflows import capture as workflow_capture
@@ -378,8 +378,16 @@ def run(
     from . import ui
 
     ui.set_run_label(source)  # group this run's status lines (worker vs manager)
-    provider = load_provider()
+    # Explicit per-turn routing ("ask Claude for this", "use OpenAI", …) —
+    # override applies to THIS run only; default MODEL_PROVIDER is untouched
+    # and the next run loads it again. Never inferred, never persisted.
+    override = detect_provider_override(query)
+    # Call with no args on the default path so existing monkeypatches
+    # (lambda: fake) keep working; only pass a name when routing.
+    provider = load_provider(override) if override is not None else load_provider()
     provider_name = type(provider).__name__
+    if override:
+        _status(f"routing this turn to {override}...")
     # Manager-only tools (start_task, etc.) are hidden from ordinary runs and
     # from workers — only the manager loop (manager=True) sees them, so a
     # background worker can't recursively spawn more tasks.
