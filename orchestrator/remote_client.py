@@ -52,6 +52,30 @@ def _token() -> str:
     return token
 
 
+def _tls_verify():
+    """What to pass as requests' `verify=`.
+
+    Real incident: `deploy/setup.sh`'s fallback path (no domain arranged) puts
+    a SELF-SIGNED cert on the server, which `requests`' default verification
+    correctly rejects — `SSLError(SSLCertVerificationError(... 'self-signed
+    certificate' ...))`. The fix is deliberately NOT `verify=False`: that
+    would accept ANY certificate from ANYONE on this connection (it carries
+    AANYA_API_TOKEN and full conversation content), not just this one known
+    self-signed cert — a real MITM opening, not a narrow one.
+
+    `AANYA_SERVER_CA_CERT` lets the client PIN to that one specific
+    certificate instead: `verify=<path>` makes requests trust only a
+    certificate matching that exact file, so an attacker presenting a
+    different certificate (even a validly-CA-signed one for a different host)
+    is still rejected. Unset (the default, and the right state once the
+    server has a real domain + a CA-issued cert) falls through to normal
+    verification against the system trust store — nothing to configure or
+    revisit when the self-signed cert is eventually replaced.
+    """
+    path = os.environ.get("AANYA_SERVER_CA_CERT", "").strip()
+    return os.path.expanduser(path) if path else True
+
+
 def _error_detail(resp: requests.Response) -> str:
     """Pull a human-readable reason out of the body without echoing secrets.
 
@@ -118,7 +142,14 @@ def ask(
         body["voice"] = True
 
     try:
-        resp = requests.post(url, json=body, headers=headers, timeout=timeout)
+        resp = requests.post(url, json=body, headers=headers, timeout=timeout, verify=_tls_verify())
+    except requests.exceptions.SSLError as exc:
+        raise RemoteAskError(
+            f"TLS certificate for {_server_url()} was not trusted: {exc}. If the server "
+            "uses a self-signed certificate (deploy/setup.sh's --self-signed fallback), "
+            "set AANYA_SERVER_CA_CERT to a local copy of that certificate rather than "
+            "disabling verification — see deploy/README.md."
+        ) from exc
     except requests.Timeout as exc:
         raise RemoteAskError(
             f"aanya server at {_server_url()} timed out after {timeout:.0f}s"

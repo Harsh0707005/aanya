@@ -216,6 +216,30 @@ AANYA_API_TOKEN=<same token as on the server>
 itself. Schedules still fire on the server (the Mac thin client does not start
 a local scheduler).
 
+**If the server is on the self-signed-cert fallback** (no domain arranged —
+see above), the Mac's thin client will fail every request with
+`SSLCertVerificationError: self-signed certificate` — `requests` correctly
+refuses an untrusted cert by default, and deliberately can't be told to just
+skip verification here (that would trust *anyone's* certificate on this
+connection, not just this one server's — the connection carries
+`AANYA_API_TOKEN` and everything you say to aanya). Pin the client to that one
+specific certificate instead:
+
+```bash
+echo | openssl s_client -connect YOUR_SERVER_IP:443 -servername YOUR_SERVER_IP 2>/dev/null \
+  | openssl x509 -outform PEM > ~/.aanya/aanya_server_ca.pem
+```
+
+then add to the Mac's `.env`:
+
+```bash
+AANYA_SERVER_CA_CERT=~/.aanya/aanya_server_ca.pem
+```
+
+Leave `AANYA_SERVER_CA_CERT` unset once the server has a real domain and a
+Let's Encrypt certificate — normal verification against the system trust
+store takes over automatically, nothing to unwind.
+
 ## Known gaps (deliberate, for now)
 
 - **Background tasks are in-memory** — a restart loses their status/results.

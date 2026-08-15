@@ -71,9 +71,22 @@ _CRASH_BACKOFF_MAX_S = 30.0
 _STOP_GRACE_S = 5.0
 
 
+# Editor-generated transient files that must never trigger a restart. Real
+# incident: Vim's swap file for `.env` is named `.env.swp`, which starts with
+# the exact same ".env." prefix used below to catch legitimate variants like
+# `.env.local`/`.env.production` — so the swap file (touched on nearly every
+# keystroke while `.env` is open) matched too, restarting the whole live
+# session repeatedly while the user was just editing the file, not saving it.
+# Covers the common editors, not just Vim, since the same prefix collision
+# would happen with any editor's junk file for `.env`.
+_EDITOR_JUNK_SUFFIXES = (".swp", ".swo", ".swn", ".swx", ".tmp", ".bak", "~")
+
+
 def should_watch_file(path: Path) -> bool:
     """Return True if this file's changes should trigger a restart."""
     name = path.name
+    if name.endswith(_EDITOR_JUNK_SUFFIXES) or (name.startswith("#") and name.endswith("#")):
+        return False
     # Path(".env").suffix is "" — handle env files by name.
     if name == ".env" or name.startswith(".env."):
         return True

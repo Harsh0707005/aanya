@@ -86,11 +86,12 @@ def test_ask_posts_expected_shape(monkeypatch):
 
     captured = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None):
         captured["url"] = url
         captured["json"] = json
         captured["headers"] = headers
         captured["timeout"] = timeout
+        captured["verify"] = verify
         return _ok_response("pong")
 
     monkeypatch.setattr(remote_client.requests, "post", fake_post)
@@ -101,6 +102,9 @@ def test_ask_posts_expected_shape(monkeypatch):
     assert captured["headers"]["Content-Type"] == "application/json"
     # Token must never appear in the URL.
     assert "secret-token" not in captured["url"]
+    # Default (no AANYA_SERVER_CA_CERT set): normal system-trust-store
+    # verification, not a blanket disable.
+    assert captured["verify"] is True
 
 
 def test_ask_sends_voice_flag_when_requested(monkeypatch):
@@ -108,7 +112,7 @@ def test_ask_sends_voice_flag_when_requested(monkeypatch):
     monkeypatch.setenv("AANYA_API_TOKEN", "tok")
     captured = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None):
         captured["json"] = json
         return _ok_response("ok")
 
@@ -220,3 +224,51 @@ def test_error_detail_handles_fastapi_validation_list():
     }
     resp.text = ""
     assert "Field required" in remote_client._error_detail(resp)
+
+
+# ------------------------------------------------------------ TLS / self-signed cert
+
+def test_ask_ssl_error_names_the_fix_not_just_the_failure(monkeypatch):
+    """Real incident: deploy/setup.sh's self-signed fallback made every
+    thin-client request fail with a raw SSLCertVerificationError, giving no
+    hint of what to actually do about it."""
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://203.0.113.10")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+
+    def boom(*a, **k):
+        raise requests.exceptions.SSLError("self-signed certificate")
+
+    monkeypatch.setattr(remote_client.requests, "post", boom)
+    with pytest.raises(remote_client.RemoteAskError) as ei:
+        remote_client.ask("hi")
+    msg = str(ei.value)
+    assert "not trusted" in msg
+    assert "AANYA_SERVER_CA_CERT" in msg
+
+
+def test_tls_verify_defaults_to_true(monkeypatch):
+    monkeypatch.delenv("AANYA_SERVER_CA_CERT", raising=False)
+    assert remote_client._tls_verify() is True
+
+
+def test_tls_verify_uses_the_pinned_cert_path_when_set(monkeypatch):
+    monkeypatch.setenv("AANYA_SERVER_CA_CERT", "~/.aanya/aanya_server_ca.pem")
+    verify = remote_client._tls_verify()
+    assert verify != True  # noqa: E712 — must be the expanded path, not the bool
+    assert verify.endswith("/.aanya/aanya_server_ca.pem")
+    assert "~" not in verify  # expanduser must have run
+
+
+def test_ask_passes_the_pinned_cert_to_requests(monkeypatch):
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://203.0.113.10")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+    monkeypatch.setenv("AANYA_SERVER_CA_CERT", "/tmp/aanya_server_ca.pem")
+    captured = {}
+
+    def fake_post(url, json=None, headers=None, timeout=None, verify=None):
+        captured["verify"] = verify
+        return _ok_response("ok")
+
+    monkeypatch.setattr(remote_client.requests, "post", fake_post)
+    remote_client.ask("hi")
+    assert captured["verify"] == "/tmp/aanya_server_ca.pem"

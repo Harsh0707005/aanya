@@ -45,6 +45,37 @@ def test_should_watch_includes_code_config_prompts_and_env():
     assert not R.should_watch_file(Path("notes.docx"))
 
 
+def test_should_watch_ignores_editor_junk_for_env_files():
+    """Real incident: Vim's swap file for .env is named .env.swp, which
+    starts with the same ".env." prefix used to catch real variants like
+    .env.local — so it matched too, restarting the whole live session on
+    nearly every keystroke while .env was just open, not saved."""
+    assert not R.should_watch_file(Path(".env.swp"))
+    assert not R.should_watch_file(Path(".env.swo"))
+    assert not R.should_watch_file(Path(".env.swn"))
+    assert not R.should_watch_file(Path(".env.tmp"))
+    assert not R.should_watch_file(Path(".env.bak"))
+    assert not R.should_watch_file(Path(".env~"))
+    assert not R.should_watch_file(Path("#.env#"))
+    # Legitimate variants must still be watched — this is what the ".env."
+    # prefix rule exists for in the first place.
+    assert R.should_watch_file(Path(".env"))
+    assert R.should_watch_file(Path(".env.local"))
+    assert R.should_watch_file(Path(".env.production"))
+    assert R.should_watch_file(Path(".env.example"))
+
+
+def test_editing_env_in_an_editor_does_not_trigger_a_restart(tree: Path):
+    """End-to-end version of the same bug, through the real scan/diff path
+    a running reloader actually uses — not just should_watch_file in
+    isolation."""
+    before = R.scan_mtimes(tree)
+    (tree / ".env.swp").write_text("swap file junk\n")
+    (tree / ".env.swp").write_text("more swap file junk\n")
+    after = R.scan_mtimes(tree)
+    assert R.diff_mtimes(before, after) == []
+
+
 def test_is_excluded_skips_noise_dirs(tree: Path):
     assert R.is_excluded(tree / ".git" / "ignored.py", tree)
     assert R.is_excluded(tree / ".venv" / "ignored.py", tree)
