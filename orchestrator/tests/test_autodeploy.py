@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import subprocess
+import threading
 from pathlib import Path
 
 from orchestrator.autodeploy import DeployQueue, verify_signature
@@ -196,3 +197,52 @@ def test_launch_deploy_writes_script_and_popen(tmp_path, monkeypatch):
     assert captured["kwargs"].get("stdout") is subprocess.DEVNULL
     assert captured["kwargs"].get("stderr") is subprocess.DEVNULL
     assert q._deploy_running is True
+
+
+def test_watcher_deploys_when_idle_after_queued(tmp_path, monkeypatch):
+    busy = {"n": 1}
+    q = _queue(tmp_path, in_flight=lambda: busy["n"])
+    launches: list[int] = []
+
+    def fake_launch() -> None:
+        launches.append(1)
+        q._deploy_running = True
+
+    monkeypatch.setattr(q, "_launch_deploy", fake_launch)
+
+    assert q.on_push(_main_push()) == "queued"
+    assert launches == []
+
+    busy["n"] = 0
+    q._watcher_tick()
+    assert launches == [1]
+    assert q._marker_path.is_file()
+
+
+def test_watcher_noop_when_busy(tmp_path, monkeypatch):
+    q = _queue(tmp_path, in_flight=lambda: 1)
+    launches: list[int] = []
+    monkeypatch.setattr(q, "_launch_deploy", lambda: launches.append(1))
+
+    q._write_marker({"ref": "refs/heads/main", "after": "x", "queued_at": 1.0, "pushed_at": 1.0})
+    q._watcher_tick()
+    assert launches == []
+
+
+def test_watcher_noop_when_no_marker(tmp_path, monkeypatch):
+    q = _queue(tmp_path)
+    launches: list[int] = []
+    monkeypatch.setattr(q, "_launch_deploy", lambda: launches.append(1))
+
+    assert not q._marker_path.is_file()
+    q._watcher_tick()
+    assert launches == []
+
+
+def test_start_watcher_idempotent(tmp_path):
+    q = _queue(tmp_path)
+    q.start_watcher(interval=60.0)
+    q.start_watcher(interval=60.0)
+    watchers = [t for t in threading.enumerate() if t.name == "autodeploy-watcher"]
+    assert len(watchers) == 1
+    q.stop_watcher()

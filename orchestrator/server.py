@@ -204,6 +204,7 @@ app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.on_event("startup")
 def _startup() -> None:
+    deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)
 

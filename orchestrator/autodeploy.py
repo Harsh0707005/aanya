@@ -1,7 +1,9 @@
 """Idle-gated auto-deploy: GitHub push webhook → pending marker → git pull.
 
 When a push lands on the watched branch, we verify the HMAC signature at the
-HTTP layer (see `server.py`) and then queue a deploy here. The pull itself
+HTTP layer (see `server.py`) and then queue a deploy here. If the server is
+busy, the marker stays pending and an idle watcher launches the deploy as
+soon as the server becomes idle — no second push required. The pull itself
 runs in a DETACHED subprocess so it survives the auto-reloader killing the
 server the moment watched files change. A marker at `~/.aanya/` (outside the
 watched tree) is the source of truth across restarts; an in-process flag only
@@ -42,7 +44,11 @@ def verify_signature(body: bytes, signature_header: str, secret: str) -> bool:
 
 
 class DeployQueue:
-    """Queue a git pull when idle; coalesce pushes into one pending marker."""
+    """Queue a git pull when idle; coalesce pushes into one pending marker.
+
+    A background idle watcher polls for a pending marker and launches the
+    deploy as soon as the server becomes idle (no second push needed).
+    """
 
     def __init__(
         self,
@@ -67,6 +73,8 @@ class DeployQueue:
         self._max_pull_rounds = max_pull_rounds
         self._lock = threading.Lock()
         self._deploy_running = False
+        self._watcher_started = False
+        self._watcher_stop = threading.Event()
 
     def is_idle(self) -> bool:
         return self._in_flight() == 0 and self._active_tasks() == 0
@@ -113,6 +121,48 @@ class DeployQueue:
                 return "queued"
             self._launch_deploy()
             return "deploying"
+
+    def start_watcher(self, interval: float = 3.0) -> None:
+        """Start the idle watcher once (idempotent). Daemon thread."""
+        if self._watcher_started:
+            return
+        self._watcher_started = True
+        self._watcher_stop.clear()
+
+        def _loop() -> None:
+            while not self._watcher_stop.is_set():
+                try:
+                    self._watcher_tick()
+                except Exception:
+                    pass
+                self._watcher_stop.wait(interval)
+
+        threading.Thread(
+            target=_loop,
+            name="autodeploy-watcher",
+            daemon=True,
+        ).start()
+
+    def stop_watcher(self) -> None:
+        """Signal the idle watcher to exit (for tests)."""
+        self._watcher_stop.set()
+        for t in threading.enumerate():
+            if t.name == "autodeploy-watcher" and t is not threading.current_thread():
+                t.join(timeout=1.0)
+                break
+
+    def _watcher_tick(self) -> None:
+        """If a marker is pending and the server is idle, launch the deploy."""
+        self._lock.acquire()
+        try:
+            if (
+                self._marker_path.is_file()
+                and not self._deploy_running
+                and self.is_idle()
+            ):
+                self._launch_deploy()
+        finally:
+            self._lock.release()
 
     def _write_marker(self, data: dict) -> None:
         try:
