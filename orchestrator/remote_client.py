@@ -18,10 +18,15 @@ is completely untouched.
 from __future__ import annotations
 
 import os
+import sys
 
 import requests
 
 _DEFAULT_TIMEOUT_SECONDS = 300  # core.run on the server can take a while
+
+# ensure_device_bridge is idempotent; track that we've attempted so a failed
+# start doesn't retry on every ask() (would spam stderr / respawn tunnels).
+_bridge_ensure_attempted = False
 
 
 class RemoteAskError(RuntimeError):
@@ -30,6 +35,38 @@ class RemoteAskError(RuntimeError):
 
 def is_server_mode() -> bool:
     return os.environ.get("AANYA_MODE", "local").strip().lower() == "server"
+
+
+def ensure_device_bridge() -> None:
+    """Start the local device bridge once, when running as a thin client.
+
+    No-op unless AANYA_MODE=server and AANYA_BRIDGE is not disabled. Safe to
+    call from ask() on every request — start() itself is idempotent. Never
+    raises: a bridge failure must not block the user from talking to aanya.
+    """
+    global _bridge_ensure_attempted
+    if not is_server_mode():
+        return
+    if os.environ.get("AANYA_BRIDGE", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return
+    if _bridge_ensure_attempted:
+        return
+    _bridge_ensure_attempted = True
+    try:
+        from . import device_bridge
+
+        device_bridge.start()
+    except Exception as exc:
+        print(
+            f"[remote_client] device bridge failed to start: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _server_url() -> str:
@@ -129,6 +166,10 @@ def ask(
     cleaned = (text or "").strip()
     if not cleaned:
         raise RemoteAskError("refused: empty text — nothing to send to the server")
+
+    # Make this device reachable from the remote brain for the lifetime of
+    # this client process. No-op in local mode / when AANYA_BRIDGE=0.
+    ensure_device_bridge()
 
     url = f"{_server_url()}/ask"
     # Token is read for the header only — never interpolated into the URL,

@@ -13,6 +13,9 @@ Endpoints:
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
     GET  /schedules       — scheduled jobs
+    POST /device/register — thin-client registers its reverse-tunnel bridge
+    POST /device/heartbeat — keep the device marked live (~every 20s)
+    GET  /device/list     — currently connected devices
     GET  /                — a minimal phone-friendly web UI
 
 Auth: a bearer token in `Authorization: Bearer <token>`, compared in constant
@@ -34,6 +37,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from .core import run as core_run
+from .device_registry import registry as device_registry
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
 from .tasks.registry import TaskStatus
@@ -233,6 +237,67 @@ def cancel_task(task_id: str) -> dict:
 @app.get("/schedules", dependencies=[Depends(_require_auth)])
 def list_schedules() -> dict:
     return {"schedules": schedule_store.all_schedules()}
+
+
+class DeviceRegisterRequest(BaseModel):
+    device_id: str = Field(..., min_length=1)
+    bridge_port: int = Field(..., ge=1, le=65535)
+    name: str = ""
+
+
+class DeviceHeartbeatRequest(BaseModel):
+    device_id: str = Field(..., min_length=1)
+    bridge_port: int | None = Field(default=None, ge=1, le=65535)
+    name: str | None = None
+
+
+def _device_payload(info) -> dict:
+    return {
+        "device_id": info.device_id,
+        "bridge_port": info.bridge_port,
+        "name": info.name,
+        "last_seen": info.last_seen,
+    }
+
+
+@app.post("/device/register", dependencies=[Depends(_require_auth)])
+def device_register(payload: DeviceRegisterRequest) -> dict:
+    """Thin client announces itself — upserts into the in-memory registry."""
+    try:
+        info = device_registry.register(
+            payload.device_id,
+            payload.bridge_port,
+            payload.name or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "device": _device_payload(info)}
+
+
+@app.post("/device/heartbeat", dependencies=[Depends(_require_auth)])
+def device_heartbeat(payload: DeviceHeartbeatRequest) -> dict:
+    """Refresh last_seen so the device stays in list_live()."""
+    try:
+        info = device_registry.heartbeat(
+            payload.device_id,
+            bridge_port=payload.bridge_port,
+            name=payload.name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if info is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"unknown device '{payload.device_id}' — register first",
+        )
+    return {"ok": True, "device": _device_payload(info)}
+
+
+@app.get("/device/list", dependencies=[Depends(_require_auth)])
+def device_list() -> dict:
+    return {
+        "devices": [_device_payload(d) for d in device_registry.list_live()],
+    }
 
 
 @app.get("/", response_class=HTMLResponse)

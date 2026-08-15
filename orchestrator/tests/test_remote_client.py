@@ -20,6 +20,10 @@ def _clean_mode_env(monkeypatch):
     """Each test starts from a known local-mode baseline; opt into server."""
     monkeypatch.delenv("AANYA_MODE", raising=False)
     monkeypatch.delenv("AANYA_SERVER_URL", raising=False)
+    monkeypatch.delenv("AANYA_SERVER_CA_CERT", raising=False)
+    # Kill-switch so ask() tests that set AANYA_MODE=server never spawn the
+    # device-bridge HTTP/SSH machinery (would race with mocked requests.post).
+    monkeypatch.setenv("AANYA_BRIDGE", "0")
     # Leave any real AANYA_API_TOKEN alone unless a test sets its own —
     # is_server_mode() doesn't read it, and ask() tests set both.
 
