@@ -473,9 +473,6 @@ $([[ -n "$LE_EMAIL" ]] && printf '{\n\temail %s\n}\n\n' "$LE_EMAIL")$DOMAIN {
 		header_up X-Forwarded-For {remote_host}
 	}
 
-	timeouts {
-		read_body 5m
-	}
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -547,9 +544,6 @@ $([[ -n "$LE_EMAIL" ]] && printf '{\n\temail %s\n}\n\n' "$LE_EMAIL")${CADDY_SITE
 		header_up X-Forwarded-For {remote_host}
 	}
 
-	timeouts {
-		read_body 5m
-	}
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -588,9 +582,6 @@ self-signed)
 		header_up X-Forwarded-For {remote_host}
 	}
 
-	timeouts {
-		read_body 5m
-	}
 }
 
 :80 {
