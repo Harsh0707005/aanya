@@ -8,20 +8,29 @@ Supervision is event-driven, not polled: a task fires an event on finish,
 failure, or (once) if it runs past the watchdog threshold. IMPORTANT: the
 watchdog only NOTIFIES — it never cancels. A task is cancelled only when the
 user explicitly asks (cancel_task -> task.cancel_event.set()).
+
+Every lifecycle transition is also mirrored, best-effort, into `store.py`'s
+durable Postgres shadow — so a task's identity/status/outcome survive this
+process dying (a reload, a crash), and a resumed session (via resume_task)
+can find out what happened instead of it silently vanishing. See store.py's
+own docstring for why this exists.
 """
 
+import os
 import sys
 import threading
+from datetime import datetime, timezone
 from typing import Callable
 
 from . import progress as task_progress
+from . import store as tasks_store
 from .registry import Task, TaskRegistry, TaskStatus
 
 _MAX_PARALLEL = 5
 _WATCHDOG_SECONDS = 240  # 4 min: fire a one-shot "still working" notice, do NOT cancel
 
 # Names of the manager-only tools workers must NOT see (no nested task-spawning).
-MANAGER_ONLY_TOOLS = {"start_task", "list_tasks", "task_status", "cancel_task"}
+MANAGER_ONLY_TOOLS = {"start_task", "list_tasks", "task_status", "cancel_task", "resume_task"}
 
 # The reviewer + adjudication loop runs ONLY for code-specific tasks — ones
 # that built a tool or changed/updated code. Those are where an independent
@@ -31,6 +40,58 @@ CODE_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
 
 _registry = TaskRegistry()
 _slots = threading.BoundedSemaphore(_MAX_PARALLEL)
+
+# Run once per process, on the first dispatch — not at bare module import, so
+# hermetic tests that merely import this module don't pay a DB round trip.
+# Marks any task a PREVIOUS (now-dead) process left QUEUED/RUNNING as
+# INTERRUPTED, so a later "is the earlier task done" question gets an honest
+# answer instead of the task having just silently disappeared.
+_orphan_sweep_done = False
+
+
+def _sweep_orphans_once() -> None:
+    global _orphan_sweep_done
+    if _orphan_sweep_done:
+        return
+    _orphan_sweep_done = True
+    try:
+        interrupted = tasks_store.mark_orphans_interrupted()
+        for row in interrupted:
+            print(
+                f"[tasks] task {row['id']} (\"{row['title']}\", was {row['local_id']} "
+                f"under pid {row['pid']}) marked interrupted — its process is gone",
+                file=sys.stderr,
+            )
+    except Exception:
+        pass
+
+
+def _epoch_to_dt(ts: float | None):
+    return datetime.fromtimestamp(ts, tz=timezone.utc) if ts else None
+
+
+def _persist(task: Task, source: str, resumed_from: int | None = None) -> None:
+    """Best-effort durable-shadow write mirroring `task`'s current state.
+    Never allowed to affect the actual task — store.upsert already swallows
+    its own errors, this just also guards the call site."""
+    try:
+        tasks_store.upsert(
+            pid=os.getpid(),
+            local_id=task.id,
+            source=source,
+            title=task.title,
+            request=task.request,
+            status=task.status.value,
+            result=task.result,
+            error=task.error,
+            review=task.review,
+            rechecked=task.rechecked,
+            started_at=_epoch_to_dt(task.started_at),
+            finished_at=_epoch_to_dt(task.finished_at),
+            resumed_from=resumed_from,
+        )
+    except Exception:
+        pass
 
 # Event kinds passed to the sink: "started", "done", "failed", "slow",
 # "cancelled", "tool_failed" (a tool call inside the task errored — fired at
@@ -66,11 +127,22 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
         print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
 
 
-def dispatch(title: str, request: str, voice: bool = True, source_kind: str = "task") -> Task:
+def dispatch(
+    title: str,
+    request: str,
+    voice: bool = True,
+    source_kind: str = "task",
+    resumed_from: int | None = None,
+) -> Task:
     """Create a task and start it in the background. Returns immediately.
     source_kind tags the run's `source` (default 'task'; the scheduler passes
-    'schedule' so scheduled runs are attributed as scheduled, not conversation)."""
+    'schedule' so scheduled runs are attributed as scheduled, not conversation).
+    resumed_from, when set, links this task's durable row back to the earlier
+    (interrupted) task's durable id it's continuing — see resume_task."""
+    _sweep_orphans_once()
     task = _registry.create(title=title, request=request)
+    source = f"{source_kind}:{task.id}:{task.title}"
+    _persist(task, source, resumed_from=resumed_from)
     # Attribute this task to any active /ask/stream session on this thread so
     # the worker's later status lines reach the thin client that spawned it.
     try:
@@ -79,13 +151,15 @@ def dispatch(title: str, request: str, voice: bool = True, source_kind: str = "t
         activity.note_task(task.id)
     except Exception:
         pass
-    thread = threading.Thread(target=_run_task, args=(task, voice, source_kind), daemon=True)
+    thread = threading.Thread(target=_run_task, args=(task, voice, source_kind, source), daemon=True)
     thread.start()
     return task
 
 
-def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
+def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | None = None) -> None:
     import time
+
+    source = source or f"{source_kind}:{task.id}:{task.title}"
 
     # Blocks here (task stays QUEUED) until a slot frees.
     _slots.acquire()
@@ -102,10 +176,12 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
         # If the user cancelled while it was queued, abort before doing any work.
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
+            _persist(task, source)
             _emit("cancelled", task)
             return
 
         _registry.update(task.id, status=TaskStatus.RUNNING, started_at=time.time())
+        _persist(task, source)
         _emit("started", task)  # terminal-only banner (not spoken); groups the worker's output
         task_progress.set_current(task.id)  # lets task_progress find this task from tool calls
 
@@ -143,12 +219,11 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
                 failure_announced = True
                 _emit("tool_failed", task, tool_name)
 
-        run_source = f"{source_kind}:{task.id}:{task.title}"
         try:
             result = core_run(
                 task.request,
                 voice=voice,
-                source=run_source,
+                source=source,
                 cancel_event=task.cancel_event,
                 exclude_tools=MANAGER_ONLY_TOOLS,
                 on_tool_start=_on_tool_start,
@@ -159,17 +234,20 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
             _registry.update(
                 task.id, status=TaskStatus.FAILED, error=str(exc), finished_at=time.time()
             )
+            _persist(task, source)
             _emit("failed", task)
             return
 
         watchdog.cancel()
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
+            _persist(task, source)
             _emit("cancelled", task)
         elif not (used_tools & CODE_TOOLS):
             # Not a code task (no tool-build / code change) — skip review; it's
             # only worth the cost on generated/changed code.
             _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
+            _persist(task, source)
             _emit("done", task)
         else:
             # Code task: independent reviewer sub-agent — an unbiased pass over
@@ -185,9 +263,10 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
             if verdict == "concerns" and severity in SEVERE:
                 if task.cancel_event.is_set():
                     _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
+                    _persist(task, source)
                     _emit("cancelled", task)
                     return
-                result = adjudicate(task.request, result, note, source=run_source)
+                result = adjudicate(task.request, result, note, source=source)
                 rechecked = True
             _registry.update(
                 task.id,
@@ -197,6 +276,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task") -> None:
                 rechecked=rechecked,
                 finished_at=time.time(),
             )
+            _persist(task, source)
             _emit("done", task)
     finally:
         # Each background task gets its own PTY session (keyed by task id);

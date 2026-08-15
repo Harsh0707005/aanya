@@ -4,6 +4,7 @@ it's running inside, and runner._run_task's automatic activity logging via
 the on_tool_start/on_tool_result hooks.
 """
 
+import os
 import time
 
 import pytest
@@ -18,8 +19,27 @@ def _isolated_task_registry(monkeypatch):
     """runner._registry is a module-level singleton shared by the whole
     process (including other test files, e.g. test_server.py's /tasks
     endpoint). Swap in a fresh one so tests that go through runner.dispatch/
-    runner.registry() don't leak tasks into unrelated tests."""
+    runner.registry() don't leak tasks into unrelated tests.
+
+    A couple of tests below call the real runner.dispatch(), which (since
+    tasks/store.py started shadowing task lifecycle into Postgres) also
+    writes a durable row under this process's pid if DATABASE_URL happens to
+    be set — clean those up too, so running this file with a real DB
+    configured doesn't leave test debris in real task history."""
     monkeypatch.setattr(runner, "_registry", TaskRegistry())
+    yield
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        return
+    try:
+        import psycopg
+
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM tasks WHERE pid = %s", (os.getpid(),))
+            conn.commit()
+    except Exception:
+        pass
 
 
 # ---------------- TaskRegistry.add_activity ----------------

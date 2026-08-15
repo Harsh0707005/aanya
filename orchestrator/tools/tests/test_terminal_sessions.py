@@ -4,6 +4,7 @@ Covers the session engine, the `terminal` tool surface, run_shell's
 use_session path, and the background-task teardown hook.
 """
 
+import os
 import threading
 import time
 
@@ -21,12 +22,29 @@ _BASH = "/bin/bash"
 
 @pytest.fixture(autouse=True)
 def _clean_sessions():
-    """Every test starts with a blank session manager and leaves none behind."""
+    """Every test starts with a blank session manager and leaves none behind.
+
+    Also cleans up any durable task-history row this process's pid created —
+    one test below calls the real runner.dispatch(), which (since tasks/
+    store.py started shadowing task lifecycle into Postgres) writes a row
+    there if DATABASE_URL happens to be set."""
     sessions.destroy_all()
     task_progress.set_current(None)
     yield
     sessions.destroy_all()
     task_progress.set_current(None)
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        return
+    try:
+        import psycopg
+
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM tasks WHERE pid = %s", (os.getpid(),))
+            conn.commit()
+    except Exception:
+        pass
 
 
 @pytest.fixture

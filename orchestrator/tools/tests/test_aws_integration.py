@@ -276,3 +276,44 @@ def test_ssm_session_command_uses_profile_and_region(monkeypatch):
     assert data["data"]["command"] == (
         "aws ssm start-session --target i-abc123 --profile prod-profile --region us-west-2"
     )
+
+
+def test_ssm_session_command_with_account_name_exports_credentials_by_reference(monkeypatch):
+    """account_name (this project's usual case, no profile_name) needs the
+    bare `aws` CLI to see AWS_ACCESS_KEY_ID/SECRET_ACCESS_KEY, which don't
+    exist under that name — the command must map them from the account's own
+    AWS_<ACCOUNT>_* vars by REFERENCING the variable NAME, never embedding
+    the actual secret VALUE (which would leak into logs/action history)."""
+    monkeypatch.setenv("AWS_PERSONAL_ACCESS_KEY_ID", "AKIA_TOTALLY_SECRET_VALUE")
+    monkeypatch.setenv("AWS_PERSONAL_SECRET_ACCESS_KEY", "shh_dont_leak_this")
+    monkeypatch.setenv("AWS_PERSONAL_REGION", "ap-south-1")
+
+    result = _aws_integration(
+        action="ssm_session_command",
+        account_name="PERSONAL",
+        instance_id="i-abc123",
+    )
+    data = _parse(result)
+    assert data["ok"] is True
+    command = data["data"]["command"]
+
+    assert 'export AWS_ACCESS_KEY_ID="$AWS_PERSONAL_ACCESS_KEY_ID"' in command
+    assert 'export AWS_SECRET_ACCESS_KEY="$AWS_PERSONAL_SECRET_ACCESS_KEY"' in command
+    assert command.endswith(
+        "aws ssm start-session --target i-abc123 --region ap-south-1"
+    )
+    # The actual secret values must never appear in the returned string.
+    assert "AKIA_TOTALLY_SECRET_VALUE" not in command
+    assert "shh_dont_leak_this" not in command
+
+
+def test_ssm_session_command_without_account_or_profile_has_no_export_prefix():
+    result = _aws_integration(
+        action="ssm_session_command",
+        instance_id="i-abc123",
+        region="eu-west-1",
+    )
+    data = _parse(result)
+    assert data["data"]["command"] == (
+        "aws ssm start-session --target i-abc123 --region eu-west-1"
+    )

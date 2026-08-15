@@ -1404,7 +1404,16 @@ def _generic_call(
 
 
 # ---------------------------------------------------------------------------
-# ssm_session_command (no live session/credentials needed — just builds a string)
+# ssm_session_command — builds the shell command for a REAL, persistent,
+# interactive SSM session (the SSM equivalent of SSH). No live session or
+# credentials are opened HERE — this just returns a command string; run it
+# through the `terminal` tool (not run_shell, which isn't interactive) to
+# actually get one long-lived shell on the instance, then keep polling it
+# cheaply (`terminal(action=read, ...)`) instead of paying a full
+# ssm_run_command round trip per check. Needs `session-manager-plugin`
+# installed locally (`brew install --cask session-manager-plugin`) — `aws ssm
+# start-session` fails without it; if it's missing, fall back to
+# ssm_run_command as before.
 # ---------------------------------------------------------------------------
 
 
@@ -1416,12 +1425,29 @@ def _ssm_session_command(account_name: str | None, profile_name: str | None, reg
         resolved_region = os.environ.get(f"AWS_{str(account_name).strip().upper()}_REGION")
     resolved_region = resolved_region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
 
+    # For account_name-based credentials (this project's usual case), the
+    # bare `aws` CLI has no idea what AWS_<ACCOUNT>_ACCESS_KEY_ID is — it only
+    # reads the standard AWS_ACCESS_KEY_ID/SECRET_ACCESS_KEY names. Prefix the
+    # command with an export that maps one to the other by REFERENCING the
+    # source variable's NAME, never its VALUE, so no secret ever appears in
+    # a string that gets logged/previewed in the action history. The spawned
+    # terminal shell already inherits this process's environment (including
+    # the AWS_<ACCOUNT>_* vars from .env), so the reference resolves there.
+    prefix = ""
+    if account_name and account_name.strip() and not (profile_name and profile_name.strip()):
+        upper = account_name.strip().upper()
+        prefix = (
+            f'export AWS_ACCESS_KEY_ID="$AWS_{upper}_ACCESS_KEY_ID"; '
+            f'export AWS_SECRET_ACCESS_KEY="$AWS_{upper}_SECRET_ACCESS_KEY"; '
+            f'[ -n "$AWS_{upper}_SESSION_TOKEN" ] && export AWS_SESSION_TOKEN="$AWS_{upper}_SESSION_TOKEN"; '
+        )
+
     parts = ["aws", "ssm", "start-session", "--target", str(instance_id).strip()]
     if profile_name and profile_name.strip():
         parts += ["--profile", profile_name.strip()]
     if resolved_region:
         parts += ["--region", resolved_region]
-    return {"command": " ".join(parts), "region": resolved_region}
+    return {"command": prefix + " ".join(parts), "region": resolved_region}
 
 
 # ---------------------------------------------------------------------------
@@ -1678,7 +1704,18 @@ register(
             "round trip PER CHECK, and a real deploy once burned its entire turn budget doing exactly "
             "that instead of finishing the actual work. ssm_run_command's timeout_seconds can go up to "
             "3600 (1 hour) — raise it for a long-running script (an install, a build, a deploy) instead "
-            "of falling back to manual polling because you're unsure it'll wait long enough; it will."
+            "of falling back to manual polling because you're unsure it'll wait long enough; it will.\n\n"
+            "FOR A MULTI-STEP INVESTIGATION on ONE instance (many checks, a deploy verification, "
+            "troubleshooting) — not a single command — even ssm_run_command's one-call-per-check cost "
+            "adds up fast (a real ~40-minute session once cost dozens of separate ssm_run_command round "
+            "trips, one model turn each). Prefer opening ONE persistent session instead: call "
+            "action=ssm_session_command to get the exact shell command, then run THAT through the "
+            "terminal tool (not run_shell — this needs an interactive PTY) to get a real, long-lived "
+            "shell on the instance, and keep polling it cheaply with terminal(action=read, ...) instead "
+            "of a fresh AWS round trip per check — this is the SSM equivalent of an SSH session, for the "
+            "common case where an instance has no port 22 open at all. Needs `session-manager-plugin` "
+            "installed on this Mac (brew install --cask session-manager-plugin); if that's missing, the "
+            "terminal call will fail cleanly and ssm_run_command remains the fallback."
         ),
         parameters={
             "type": "object",

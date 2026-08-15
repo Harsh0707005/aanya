@@ -987,6 +987,37 @@ def actions_for_exchanges(exchange_ids: list[int], limit: int = 200) -> list[dic
         conn.close()
 
 
+def actions_for_source(source: str, limit: int = 200) -> list[dict]:
+    """The tool calls tagged with this exact `source` string (e.g.
+    'task:t1:Bidirectional memory/data sync...'), oldest-first — the real
+    trail a background task left, independent of which exchange each call
+    happened to attach to. Used to reconstruct what an INTERRUPTED task
+    already did, so resuming it doesn't have to guess or redo completed
+    work."""
+    source = (source or "").strip()
+    if not source:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT tool_name, args_preview, status, result_preview, created_at "
+                "FROM actions WHERE source = %s ORDER BY id ASC LIMIT %s",
+                (source, limit),
+            )
+            return [
+                {"tool_name": r[0], "args_preview": r[1], "status": r[2],
+                 "result_preview": r[3], "created_at": r[4]}
+                for r in cur.fetchall()
+            ]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
 def action_tool_counts(since_minutes: int | None = None) -> list[tuple[str, int]]:
     """(tool_name, count) grouped, most-used first — for 'what have you been doing'."""
     conn = _connect()

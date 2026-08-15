@@ -1,12 +1,38 @@
 from ..tasks import runner
+from ..tasks import store as tasks_store
 from .base import Tool
 from .registry import register
 
 
+def _from_store(task_id: str) -> str | None:
+    """Fallback when the id isn't in THIS process's live registry — most
+    likely because it belongs to an earlier process (a restart happened).
+    Best-guess by local_id (see find_by_local_id's own caveat); real
+    precision comes from resume_task's numeric task_key instead."""
+    row = tasks_store.find_by_local_id(task_id)
+    if row is None:
+        return None
+    out = f"{row['local_id']} (task_key={row['id']}, from an earlier session): \"{row['title']}\" — {row['status']}"
+    if row["status"] == "done" and row["result"]:
+        out += f". Result: {row['result']}"
+    elif row["status"] == "failed" and row["error"]:
+        out += f". Error: {row['error']}"
+    elif row["status"] == tasks_store.INTERRUPTED:
+        out += ". Its process died mid-work — use resume_task with task_key={} to continue it.".format(row["id"])
+    return out
+
+
 def _task_status(task_id: str) -> str:
-    task = runner.registry().get((task_id or "").strip())
+    task_id = (task_id or "").strip()
+    task = runner.registry().get(task_id)
     if task is None:
-        return f"error: no task with id '{task_id}'. Call list_tasks to see current tasks."
+        fallback = _from_store(task_id)
+        if fallback is not None:
+            return fallback
+        return (
+            f"error: no task with id '{task_id}' in this session, and none found in the "
+            "durable task history either. Call list_tasks to see current and recent tasks."
+        )
     s = task.summary()
     out = f"{s['id']}: \"{s['title']}\" — {s['status']} ({s['elapsed_seconds']}s)."
     if s["status"] == "done" and s["result"]:
@@ -27,12 +53,14 @@ register(
     Tool(
         name="task_status",
         description=(
-            "Get the live status of a single background task by its id, including what it is "
+            "Get the status of a single background task by its id, including what it is "
             "ACTUALLY DOING right now (its current step and a recent-activity log with "
             "timestamps, populated automatically from its tool calls) and, if finished, its "
-            "result or error. Use it to answer 'how's the X task going' / 'what is it doing "
-            "right now' / to retrieve a completed task's result. Find the id with list_tasks "
-            "first if you don't have it."
+            "result or error. Falls back to the durable task history if the id isn't live in "
+            "this process (e.g. after a restart), clearly labeling that case and pointing at "
+            "resume_task if it was interrupted. Use it to answer 'how's the X task going' / "
+            "'what is it doing right now' / 'did the earlier task finish'. Find the id with "
+            "list_tasks first if you don't have it."
         ),
         parameters={
             "type": "object",
