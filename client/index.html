@@ -17,9 +17,12 @@
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-<div id="scrim" hidden></div>
-
+<!-- Scrim MUST live inside #app (same stacking context as the drawers).
+     #app is position:fixed, which creates a stacking context — a sibling
+     scrim with z-index would paint ABOVE the whole app, dimming the
+     drawers and stealing their taps. -->
 <div id="app">
+  <div id="scrim" hidden></div>
   <header id="topbar">
     <button id="convo-toggle" class="icon-btn" type="button" aria-label="Conversations" aria-expanded="false">
       <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>

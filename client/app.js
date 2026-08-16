@@ -434,7 +434,20 @@
     activityDrawer.classList.contains('open') ? closeActivityDrawer() : (closeConvoDrawer(), openActivityDrawer());
   });
   activityCloseBtn.addEventListener('click', closeActivityDrawer);
-  scrim.addEventListener('click', () => { closeConvoDrawer(); closeActivityDrawer(); });
+  // Only dismiss when the tap lands ON the scrim itself — never when a
+  // drawer (or anything else) somehow sits under the same hit target.
+  scrim.addEventListener('click', (e) => {
+    if (e.target !== scrim) return;
+    closeConvoDrawer();
+    closeActivityDrawer();
+  });
+  // Belt-and-suspenders: clicks inside either panel must never bubble to
+  // a parent that might dismiss (and never reach the scrim via capture).
+  function stopDrawerBubble(e) { e.stopPropagation(); }
+  convoDrawer.addEventListener('click', stopDrawerBubble);
+  activityDrawer.addEventListener('click', stopDrawerBubble);
+  convoDrawer.addEventListener('pointerdown', stopDrawerBubble);
+  activityDrawer.addEventListener('pointerdown', stopDrawerBubble);
 
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
