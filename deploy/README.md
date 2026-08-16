@@ -5,8 +5,10 @@ from a phone or any device. No Mac involvement — local/device tools come later
 
 What you get: all API-based tools (AWS, GitHub, Google, Outlook, Trello,
 Render, web search), memory, background tasks, `create_tool` self-extension,
-and — the main reason for a server — **schedules that fire 24/7** instead of
-only while a laptop happens to be awake.
+coding agents (`cursor_agent` / `claude_code` — Node.js, Cursor CLI, and
+Claude Code are installed by `deploy/setup.sh`), and — the main reason for a
+server — **schedules that fire 24/7** instead of only while a laptop happens
+to be awake.
 
 **Auto-deploy:** push to `main` can pull and reload the server automatically
 (idle-gated webhook). Setup and ops: [`docs/autodeploy.md`](../docs/autodeploy.md).
@@ -27,11 +29,11 @@ update. On a fresh Ubuntu box, after getting the repo onto it (e.g.
 ```bash
 # with a real domain (DNS A record already pointed at the box):
 sudo bash deploy/setup.sh --domain aanya.yourdomain.com \
-    MODEL_PROVIDER=claude ANTHROPIC_API_KEY=sk-...
+    MODEL_PROVIDER=claude ANTHROPIC_API_KEY=sk-... CURSOR_API_KEY=...
 
 # no domain? use a free DuckDNS name instead:
 sudo bash deploy/setup.sh --duckdns-subdomain myaanya --duckdns-token <token> \
-    MODEL_PROVIDER=claude ANTHROPIC_API_KEY=sk-...
+    MODEL_PROVIDER=claude ANTHROPIC_API_KEY=sk-... CURSOR_API_KEY=...
 ```
 
 It also detects and disables a pre-existing nginx occupying ports 80/443 (from

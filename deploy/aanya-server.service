@@ -8,6 +8,10 @@ Type=simple
 User=__USER__
 WorkingDirectory=/opt/aanya
 EnvironmentFile=/opt/aanya/.env
+# cursor_agent / claude_code look up binaries on PATH. setup.sh links them
+# into both /usr/local/bin and ~__USER__/.local/bin; keep both on PATH so
+# either install layout works under systemd's otherwise-minimal environment.
+Environment=PATH=/home/__USER__/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/opt/aanya/.venv/bin/aanya-reload aanya-server
 Restart=always
 RestartSec=5

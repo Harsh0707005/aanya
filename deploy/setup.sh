@@ -140,7 +140,7 @@ log "aanya server setup starting (app dir: $APP_DIR, app user: $APP_USER)"
 # ---------------------------------------------------------------------------
 # Step 1 — system packages
 # ---------------------------------------------------------------------------
-log "Step 1/8 — installing system packages"
+log "Step 1/9 — installing system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
@@ -156,7 +156,7 @@ log "System packages installed."
 # ---------------------------------------------------------------------------
 # Step 2 — deactivate any old nginx occupying 80/443
 # ---------------------------------------------------------------------------
-log "Step 2/8 — checking for a pre-existing nginx (old deployment) on ports 80/443"
+log "Step 2/9 — checking for a pre-existing nginx (old deployment) on ports 80/443"
 if systemctl list-unit-files 2>/dev/null | grep -q '^nginx\.service'; then
     if systemctl is-active --quiet nginx 2>/dev/null; then
         log "nginx is running — stopping it so Caddy can bind 80/443."
@@ -187,18 +187,171 @@ done
 # ---------------------------------------------------------------------------
 # Step 3 — application Linux user
 # ---------------------------------------------------------------------------
-log "Step 3/8 — application user"
+log "Step 3/9 — application user"
 if ! id "$APP_USER" &>/dev/null; then
     useradd --system --create-home --home-dir "/home/$APP_USER" --shell /usr/sbin/nologin "$APP_USER"
     log "Created system user '$APP_USER'."
 else
     log "User '$APP_USER' already exists."
 fi
+# Coding-agent installs drop binaries under ~/.local/bin; ensure that exists
+# even when the user already existed from a previous run without a home.
+install -d -o "$APP_USER" -g "$APP_USER" -m 755 "/home/$APP_USER"
+install -d -o "$APP_USER" -g "$APP_USER" -m 755 "/home/$APP_USER/.local/bin"
 
 # ---------------------------------------------------------------------------
-# Step 4 — get the app onto the box at $APP_DIR
+# Step 4 — Node.js + Claude Code + Cursor CLI (coding-agent backends)
 # ---------------------------------------------------------------------------
-log "Step 4/8 — deploying application code to $APP_DIR"
+# cursor_agent / claude_code shell out to these binaries. Idempotent: each
+# helper skips when the tool is already present and usable.
+log "Step 4/9 — Node.js, Claude Code, and Cursor CLI"
+
+node_major_version() {
+    if ! command -v node >/dev/null 2>&1; then
+        printf '0'
+        return 0
+    fi
+    # node -v → "v22.11.0"; tolerate weird prefixes, fall back to 0.
+    local major
+    major="$(node -v 2>/dev/null | sed -E 's/^v?([0-9]+).*/\1/' || true)"
+    [[ "$major" =~ ^[0-9]+$ ]] || major=0
+    printf '%s' "$major"
+}
+
+ensure_nodejs() {
+    local major
+    major="$(node_major_version)"
+    if [[ "$major" -ge 20 ]]; then
+        log "Node.js $(node -v) already present (>= v20) — skipping."
+        return 0
+    fi
+    log "Installing Node.js 22 LTS via NodeSource (current major: ${major})."
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+    apt-get install -y nodejs
+    command -v node >/dev/null 2>&1 || die "Node.js install finished but 'node' is not on PATH."
+    log "Node.js $(node -v) installed."
+}
+
+# Symlink (or copy) a real binary into /usr/local/bin and the app user's
+# ~/.local/bin under each requested name. Prefer symlink; fall back to
+# install -m 755 if the source is on a filesystem that doesn't allow links.
+link_agent_bins() {
+    local src="$1"
+    shift
+    local name dest user_bin="/home/$APP_USER/.local/bin"
+    [[ -n "$src" && -e "$src" ]] || return 1
+    # Resolve to a real file so we don't create symlink chains of relative junk.
+    src="$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")"
+    install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$user_bin"
+    install -d -m 755 /usr/local/bin
+    for name in "$@"; do
+        for dest in "/usr/local/bin/$name" "$user_bin/$name"; do
+            if [[ -e "$dest" || -L "$dest" ]]; then
+                # Already points at the same target — leave it alone.
+                if [[ "$(readlink -f "$dest" 2>/dev/null || true)" == "$src" ]]; then
+                    continue
+                fi
+                rm -f "$dest"
+            fi
+            if ln -sfn "$src" "$dest" 2>/dev/null; then
+                :
+            else
+                install -m 755 "$src" "$dest"
+            fi
+            # App-user copies should be owned by the app user.
+            if [[ "$dest" == "$user_bin/"* ]]; then
+                chown -h "$APP_USER:$APP_USER" "$dest" 2>/dev/null || \
+                    chown "$APP_USER:$APP_USER" "$dest" 2>/dev/null || true
+            fi
+            chmod a+x "$dest" 2>/dev/null || true
+        done
+    done
+    return 0
+}
+
+find_on_path_or_home() {
+    # Prefer an absolute executable path for any of the given names.
+    local name p
+    for name in "$@"; do
+        for p in \
+            "/usr/local/bin/$name" \
+            "/home/$APP_USER/.local/bin/$name" \
+            "/usr/bin/$name"; do
+            if [[ -x "$p" ]]; then
+                printf '%s' "$p"
+                return 0
+            fi
+        done
+        p="$(command -v "$name" 2>/dev/null || true)"
+        if [[ -n "$p" && -x "$p" ]]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_claude_code() {
+    local bin
+    if bin="$(find_on_path_or_home claude)"; then
+        link_agent_bins "$bin" claude
+        log "Claude Code already installed at $bin — links ensured."
+        return 0
+    fi
+
+    log "Installing Claude Code (native installer → /usr/local/bin/claude)..."
+    # Native installer drops into ~/.local/bin for the invoking user. Run as
+    # APP_USER so the home-dir copy lands in the right place; then link into
+    # /usr/local/bin so systemd's limited PATH still finds it.
+    if ! sudo -u "$APP_USER" -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash'; then
+        warn "Native Claude Code installer failed — trying npm global fallback."
+        ensure_nodejs
+        # Prefer a system-wide npm global so /usr/bin or /usr/local/bin gets it
+        # without needing the app user's npm prefix.
+        npm install -g @anthropic-ai/claude-code || \
+            die "Failed to install Claude Code via both native installer and npm."
+    fi
+
+    bin="$(find_on_path_or_home claude)" || die "Claude Code install finished but 'claude' was not found."
+    link_agent_bins "$bin" claude
+    command -v claude >/dev/null 2>&1 || [[ -x /usr/local/bin/claude ]] || \
+        die "claude is installed but not reachable at /usr/local/bin/claude."
+    log "Claude Code ready: $(/usr/local/bin/claude --version 2>/dev/null || claude --version 2>/dev/null || echo "$bin")"
+}
+
+ensure_cursor_cli() {
+    local bin
+    if bin="$(find_on_path_or_home cursor-agent agent)"; then
+        link_agent_bins "$bin" cursor-agent agent cursor
+        log "Cursor CLI already installed at $bin — links ensured (cursor-agent/agent/cursor)."
+        return 0
+    fi
+
+    log "Installing Cursor CLI (cursor.com/install → cursor-agent/agent/cursor)..."
+    if ! sudo -u "$APP_USER" -H bash -c 'curl -fsSL https://cursor.com/install | bash'; then
+        die "Cursor CLI installer failed."
+    fi
+
+    bin="$(find_on_path_or_home cursor-agent agent cursor)" || \
+        die "Cursor CLI install finished but neither cursor-agent nor agent was found."
+    link_agent_bins "$bin" cursor-agent agent cursor
+    [[ -x /usr/local/bin/cursor-agent ]] || die "cursor-agent is not at /usr/local/bin/cursor-agent after install."
+    [[ -x /usr/local/bin/agent ]] || die "agent is not at /usr/local/bin/agent after install."
+    [[ -x /usr/local/bin/cursor ]] || die "cursor is not at /usr/local/bin/cursor after install."
+    log "Cursor CLI ready: $(/usr/local/bin/agent --version 2>/dev/null || /usr/local/bin/cursor-agent --version 2>/dev/null || echo "$bin")"
+}
+
+ensure_nodejs
+ensure_claude_code
+ensure_cursor_cli
+# Make sure the just-linked bins are visible to subsequent steps in THIS shell.
+export PATH="/usr/local/bin:/home/$APP_USER/.local/bin:$PATH"
+log "Coding-agent CLIs installed (claude, cursor-agent/agent/cursor)."
+
+# ---------------------------------------------------------------------------
+# Step 5 — get the app onto the box at $APP_DIR
+# ---------------------------------------------------------------------------
+log "Step 5/9 — deploying application code to $APP_DIR"
 
 detect_source_repo() {
     local d
@@ -237,7 +390,7 @@ log "Application code in place."
 # ---------------------------------------------------------------------------
 # Step 5 — Postgres: ensure service is up, role + database exist
 # ---------------------------------------------------------------------------
-log "Step 5/8 — Postgres"
+log "Step 6/9 — Postgres"
 systemctl enable --now postgresql
 # Wait briefly for postgres to accept connections after a fresh install.
 for _ in $(seq 1 15); do
@@ -250,7 +403,7 @@ sudo -u postgres pg_isready -q || die "Postgres did not become ready in time."
 # Step 6 — .env: merge existing target .env < --env-file < inline KEY=VALUE
 # args < already-exported shell environment variables (highest priority).
 # ---------------------------------------------------------------------------
-log "Step 6/8 — writing $APP_DIR/.env"
+log "Step 7/9 — writing $APP_DIR/.env"
 
 declare -A ENV_VALUES
 
@@ -275,6 +428,7 @@ KNOWN_KEYS=(
     VISION_PROVIDER VISION_MODEL
     PICOVOICE_ACCESS_KEY VOICE_TTS_VOICE VOICE_STT_LANGUAGE
     AANYA_CAPTURE_FLASH
+    CURSOR_API_KEY
 )
 
 # Priority, lowest to highest (each later load overwrites matching keys):
@@ -373,6 +527,10 @@ write_env_file() {
         [[ -n "${ENV_VALUES[VOICE_TTS_VOICE]:-}" ]] && echo "VOICE_TTS_VOICE=${ENV_VALUES[VOICE_TTS_VOICE]}"
         [[ -n "${ENV_VALUES[VOICE_STT_LANGUAGE]:-}" ]] && echo "VOICE_STT_LANGUAGE=${ENV_VALUES[VOICE_STT_LANGUAGE]}"
         [[ -n "${ENV_VALUES[AANYA_CAPTURE_FLASH]:-}" ]] && echo "AANYA_CAPTURE_FLASH=${ENV_VALUES[AANYA_CAPTURE_FLASH]}"
+        echo
+        # Headless auth for cursor_agent / Cursor CLI (no browser login on a server).
+        # Always emit the key line when set so re-runs don't silently drop it.
+        [[ -n "${ENV_VALUES[CURSOR_API_KEY]:-}" ]] && echo "CURSOR_API_KEY=${ENV_VALUES[CURSOR_API_KEY]}"
     } > "$tmp"
     install -o "$APP_USER" -g "$APP_USER" -m 600 "$tmp" "$out"
     rm -f "$tmp"
@@ -384,11 +542,14 @@ if [[ -z "${ENV_VALUES[ANTHROPIC_API_KEY]:-}" && -z "${ENV_VALUES[OPENAI_API_KEY
     warn "No model provider API key was supplied (ANTHROPIC_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY all empty)."
     warn "The service will start but every request will fail until you add one to $APP_DIR/.env and 'systemctl restart $SERVICE_NAME'."
 fi
+if [[ -z "${ENV_VALUES[CURSOR_API_KEY]:-}" ]]; then
+    warn "CURSOR_API_KEY is unset — cursor_agent will fail auth on this headless host until you add one to $APP_DIR/.env (from https://cursor.com/dashboard/api) and restart."
+fi
 
 # ---------------------------------------------------------------------------
 # Step 7 — Python venv + install the app
 # ---------------------------------------------------------------------------
-log "Step 7/8 — Python virtualenv"
+log "Step 8/9 — Python virtualenv"
 if [[ ! -x "$APP_DIR/.venv/bin/python" ]]; then
     sudo -u "$APP_USER" python3 -m venv "$APP_DIR/.venv"
 fi
@@ -399,7 +560,7 @@ log "Application installed into $APP_DIR/.venv."
 # ---------------------------------------------------------------------------
 # Step 8 — Caddy: reverse proxy + HTTPS
 # ---------------------------------------------------------------------------
-log "Step 8/8 — Caddy reverse proxy + HTTPS"
+log "Step 9/9 — Caddy reverse proxy + HTTPS"
 
 install_stock_caddy() {
     if command -v caddy >/dev/null 2>&1 && [[ "${1:-}" != "force" ]]; then
@@ -697,6 +858,12 @@ if [[ -z "${ENV_VALUES[ANTHROPIC_API_KEY]:-}" && -z "${ENV_VALUES[OPENAI_API_KEY
     echo "    ANTHROPIC_API_KEY=... (with MODEL_PROVIDER=claude)"
     echo "    OPENAI_API_KEY=...    (with MODEL_PROVIDER=openai)"
     echo "    DEEPSEEK_API_KEY=...  (with MODEL_PROVIDER=deepseek)"
+    echo "  to $APP_DIR/.env, then: systemctl restart $SERVICE_NAME"
+fi
+if [[ -z "${ENV_VALUES[CURSOR_API_KEY]:-}" ]]; then
+    echo
+    echo "  OPTIONAL but needed for cursor_agent on this server:"
+    echo "    CURSOR_API_KEY=...  (https://cursor.com/dashboard/api)"
     echo "  to $APP_DIR/.env, then: systemctl restart $SERVICE_NAME"
 fi
 if [[ "$USE_MODE" == "self-signed" ]]; then
