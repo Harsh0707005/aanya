@@ -18,6 +18,12 @@ from .system_prompt import load_system_prompt
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute, load_tools
 from .tools.registry import parallel_safe as tool_parallel_safe
+from .turn_limit_inspector import (
+    DEFAULT_EXTENSION_TURNS,
+    DEFAULT_MAX_EXTENSIONS,
+    TurnLimitInspectionContext,
+    should_extend_turns,
+)
 
 # A worker's tool-call budget. Raised 12 -> 30 -> 60: real infrastructure work
 # (provision, install, reboot, wait, verify, repair) legitimately needs dozens
@@ -29,12 +35,14 @@ MAX_TOOL_TURNS = 60
 
 # Running out is no longer a hard failure. Exhausting the budget means one of
 # two very different things — genuine progress that needs more room, or going
-# in circles — and they deserve opposite responses. So the worker is asked to
-# judge which, once, and a bounded number of extensions is available when it is
-# actually getting somewhere. Bounded because "grant more turns" must never
-# become an infinite loop.
-_BUDGET_EXTENSION_TURNS = 25
-_MAX_BUDGET_EXTENSIONS = 2
+# in circles — and they deserve opposite responses. So an independent LLM
+# inspector (turn_limit_inspector, same shape as timeout_inspector) judges
+# which, and a bounded number of extensions is available when it is actually
+# getting somewhere. Bounded because "grant more turns" must never become an
+# infinite loop. Values live on the inspector module so tests / callers share
+# one source of truth; re-exported here for the existing test surface.
+_BUDGET_EXTENSION_TURNS = DEFAULT_EXTENSION_TURNS
+_MAX_BUDGET_EXTENSIONS = DEFAULT_MAX_EXTENSIONS
 
 # Tools whose schemas are always sent in full, regardless of how many other
 # tools exist — they're the mechanism for the lightweight-disclosure path
@@ -237,43 +245,34 @@ def _execute_call(call, cancel_event=None) -> str:
     return execute(call.name, call.arguments, cancel_event=cancel_event)
 
 
-_ASSESSMENT_PROMPT = """You have used your entire tool-call budget for this task without \
-producing a final answer. Decide, honestly, which of these is true.
+def _assess_budget(
+    provider,
+    *,
+    goal: str,
+    turns_used: int,
+    turn_budget: int,
+    extension_round: int,
+    action_history: list[dict],
+    extra_notes: str = "",
+) -> tuple[bool, str]:
+    """Ask the turn-limit inspector whether this run deserves more budget.
 
-Reply in EXACTLY this form and nothing else:
-
-VERDICT: CONTINUE or STOP
-REASON: one sentence
-DONE: what has actually been accomplished so far, concretely
-REMAINING: what is genuinely left to do
-
-Choose CONTINUE only if you have been making real progress and a bounded amount \
-of further work would finish the job.
-Choose STOP if you have been repeating yourself, cycling between variations of the \
-same approach, or are blocked on something more attempts will not fix. Stopping \
-with an honest account of what is done and what blocked you is a good outcome, \
-not a failure."""
-
-
-def _assess_budget(provider, messages, system) -> tuple[bool, str]:
-    """Ask the worker whether it deserves more budget. Returns (continue?, text).
-
-    Deliberately made WITHOUT tools: this is a judgement about the work so far,
-    and giving it tools would just let it spend more budget deciding whether it
-    needs more budget. Any failure here is treated as STOP — the safe direction,
-    since the alternative is extending on no evidence.
+    Returns (continue?, report_text). Fail-closed: any inspector failure is
+    treated as STOP — extending on no evidence is the dangerous direction.
+    The report always carries DONE/REMAINING so a STOP path can tell the user
+    what was achieved instead of a bare turn count.
     """
-    try:
-        verdict = provider.complete(
-            messages + [Message(role="user", content=_ASSESSMENT_PROMPT)],
-            tools=None,
-            system=system,
-        )
-    except Exception as exc:
-        return False, f"(could not assess remaining work: {exc})"
-    text = (verdict.content or "").strip()
-    first = text.upper().split("REASON", 1)[0]
-    return ("CONTINUE" in first and "STOP" not in first), text
+    ctx = TurnLimitInspectionContext(
+        goal=goal,
+        turns_used=turns_used,
+        turn_budget=turn_budget,
+        extension_round=extension_round,
+        max_extensions=_MAX_BUDGET_EXTENSIONS,
+        action_history=list(action_history),
+        extra_notes=extra_notes,
+    )
+    keep_going, result = should_extend_turns(ctx, provider=provider)
+    return keep_going, result.report()
 
 
 def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str, int]]:
@@ -682,12 +681,21 @@ def _run_loop(
                 on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
 
-        # Budget exhausted. Before giving up, ask whether this is a job worth
-        # finishing or one going in circles — see _assess_budget. Always ask,
-        # even when no extensions remain, because the answer is also the report
-        # the user gets instead of a bare turn count.
+        # Budget exhausted. Before giving up, ask an independent inspector
+        # whether this is a job worth finishing or one going in circles —
+        # see turn_limit_inspector. Always ask, even when no extensions remain,
+        # because the answer is also the report the user gets instead of a
+        # bare turn count.
         if turn >= budget:
-            keep_going, budget_report = _assess_budget(provider, messages, system)
+            keep_going, budget_report = _assess_budget(
+                provider,
+                goal=query,
+                turns_used=turn,
+                turn_budget=budget,
+                extension_round=extensions,
+                action_history=action_records,
+                extra_notes=f"source={source}" if source else "",
+            )
             if keep_going and extensions < _MAX_BUDGET_EXTENSIONS:
                 extensions += 1
                 budget += _BUDGET_EXTENSION_TURNS
