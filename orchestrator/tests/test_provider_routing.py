@@ -31,6 +31,8 @@ from orchestrator.providers.base import Response
         ("have openai handle this", "openai"),
         ("have Claude answer whether this is right", "claude"),
         ("ASK DEEPSEEK: what's the weather", "deepseek"),
+        ("ask gemini for this: what is 2+2", "gemini"),
+        ("use google for this please", "gemini"),
     ],
 )
 def test_detect_explicit_routing_phrases(text, expected):
@@ -62,6 +64,8 @@ def test_no_override_without_explicit_request(text):
         ("GPT", "openai"),
         ("openai", "openai"),
         ("deepseek", "deepseek"),
+        ("gemini", "gemini"),
+        ("Google", "gemini"),
         ("nope", None),
         ("", None),
     ],
@@ -158,6 +162,7 @@ def routing_env(monkeypatch):
         "deepseek": _TrackingProvider("deepseek"),
         "claude": _TrackingProvider("claude"),
         "openai": _TrackingProvider("openai"),
+        "gemini": _TrackingProvider("gemini"),
     }
 
     class _Factory:
@@ -171,6 +176,7 @@ def routing_env(monkeypatch):
     monkeypatch.setitem(config._PROVIDERS, "deepseek", _Factory("deepseek"))
     monkeypatch.setitem(config._PROVIDERS, "claude", _Factory("claude"))
     monkeypatch.setitem(config._PROVIDERS, "openai", _Factory("openai"))
+    monkeypatch.setitem(config._PROVIDERS, "gemini", _Factory("gemini"))
 
     monkeypatch.setattr(core, "log_exchange", lambda **k: None)
     monkeypatch.setattr(core.retrieval, "relevant_memories", lambda *a, **k: "")
@@ -202,6 +208,13 @@ def test_use_openai_routes_to_openai(routing_env):
     answer = core.run("use openai for this — summarize briefly")
     assert answer == "answer-from-openai"
     assert routing_env["openai"].calls == 1
+    assert routing_env["deepseek"].calls == 0
+
+
+def test_ask_gemini_routes_to_gemini(routing_env):
+    answer = core.run("ask gemini for this: what is 2+2")
+    assert answer == "answer-from-gemini"
+    assert routing_env["gemini"].calls == 1
     assert routing_env["deepseek"].calls == 0
 
 
