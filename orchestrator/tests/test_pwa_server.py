@@ -60,13 +60,35 @@ def test_index_serves_pwa_shell(client):
     # Inline thoughts + expandable task drawer markup must be present.
     assert 'class="thoughts"' in r.text
     assert 'id="tasks-list"' in r.text
+    # Composer controls are wrapped so desktop can center them to max-width.
+    assert 'class="composer-inner"' in r.text
+
+
+def test_styles_use_desktop_grid_layout(client):
+    """Desktop must use CSS Grid (not the old flex-wrap row) so #chat scrolls
+    and #composer stays pinned; breakpoint stays in sync with app.js."""
+    c, _ = client
+    css = c.get("/styles.css").text
+    assert "@media (min-width: 768px)" in css
+    assert "grid-template-areas" in css
+    assert "sidebar chat" in css
+    assert "sidebar composer" in css
+    assert "min-height: 0" in css
+    assert "composer-inner" in css
+    assert "max-width: 800px" in css
+    # Old broken #app layout must not return (task-chips still use flex-wrap).
+    assert "#app { flex-direction: row; flex-wrap: wrap" not in css
+    assert "flex-direction: row; flex-wrap: wrap" not in css
+    js = c.get("/app.js").text
+    assert "min-width: 768px" in js
+    assert "min-width: 720px" not in js
 
 
 def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v5" in r.text
+    assert "aanya-shell-v6" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
 
 

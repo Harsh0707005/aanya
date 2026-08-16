@@ -122,12 +122,22 @@ svg {
 
 /* ---------- chat ---------- */
 
-#chat { flex: 1 1 auto; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
+/* min-height:0 is required so a flex/grid child can shrink below its
+   content height and scroll internally — without it, long message history
+   grows #chat past the viewport and pushes #composer off-screen. */
+#chat {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
 
 #messages {
   display: flex; flex-direction: column; gap: 14px;
   padding: 16px calc(var(--safe-r) + 14px) 16px calc(var(--safe-l) + 14px);
-  max-width: 720px; margin: 0 auto;
+  max-width: 800px; margin: 0 auto;
+  width: 100%;
 }
 
 #empty-state { color: var(--text-faint); text-align: center; padding: 20vh 20px 0; font-size: 14.5px; }
@@ -322,14 +332,24 @@ svg {
 
 #composer {
   flex: 0 0 auto;
-  display: flex; align-items: flex-end; gap: 8px;
+  display: flex;
+  justify-content: center;
   padding: 10px calc(var(--safe-r) + 10px) calc(var(--safe-b) + 10px) calc(var(--safe-l) + 10px);
   border-top: 1px solid var(--line);
   background: var(--bg-elevated);
 }
 
+.composer-inner {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  width: 100%;
+  max-width: 800px;
+}
+
 #input {
   flex: 1;
+  min-width: 0;
   resize: none;
   font: inherit; color: var(--text); background: var(--panel);
   border: 1px solid var(--line); border-radius: 18px;
@@ -542,19 +562,97 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 }
 .pill-btn.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
 
-/* ---------- larger screens ---------- */
+/* ---------- tablet / desktop (≥768px) ----------
+   Replace the old flex-wrap row layout (which put #chat and #composer on
+   separate wrap rows at mismatched widths and let #chat grow past the
+   viewport, hiding the composer). CSS Grid pins:
+     topbar  → full width
+     sidebar → left column spanning chat+composer rows
+     chat    → scrollable middle (min-height:0)
+     composer→ pinned to bottom of the main column
+   Activity drawer becomes a right-edge side panel overlay. */
 
-@media (min-width: 720px) {
+@media (min-width: 768px) {
+  #app {
+    display: grid;
+    grid-template-columns: 240px minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "topbar topbar"
+      "sidebar chat"
+      "sidebar composer";
+  }
+
+  #scrim { grid-area: 1 / 1 / -1 / -1; }
+
+  #topbar {
+    grid-area: topbar;
+    width: auto;
+  }
+
   #convo-drawer {
-    position: static; transform: none; width: 260px;
+    grid-area: sidebar;
+    position: relative;
+    top: auto; left: auto; bottom: auto;
+    width: auto;
+    height: auto;
+    min-height: 0;
+    padding-top: 0;
+    transform: none;
     border-right: 1px solid var(--line);
     pointer-events: auto; /* always interactive as a persistent sidebar */
+    z-index: auto;
   }
-  #app { flex-direction: row; flex-wrap: wrap; }
-  #topbar { width: 100%; }
-  #chat, #composer { width: calc(100% - 260px); }
+  /* .open is a no-op visually on desktop — sidebar is always shown. */
+  #convo-drawer.open { transform: none; }
+
   #convo-toggle { display: none; }
-  /* Scrim stays available so the activity drawer can be dismissed via backdrop
-     on desktop too; convo drawer is a persistent sidebar and never uses it. */
-  #activity-drawer { left: auto; width: min(420px, 40vw); border-radius: 16px 0 0 0; border-left: 1px solid var(--line); }
+
+  #chat {
+    grid-area: chat;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+  }
+
+  #composer {
+    grid-area: composer;
+    width: auto;
+    min-width: 0;
+  }
+
+  /* Right-edge activity panel — overlays the main column without reshaping
+     the grid. Closed state slides off to the right (translateX), not down. */
+  #activity-drawer {
+    top: 0;
+    right: 0;
+    left: auto;
+    bottom: 0;
+    width: min(400px, 42vw);
+    height: auto;
+    max-height: none;
+    border-radius: 0;
+    border-top: none;
+    border-left: 1px solid var(--line);
+    padding-bottom: 0;
+    transform: translateX(100%);
+  }
+  #activity-drawer.open { transform: translateX(0); }
+  /* Hide the mobile bottom-sheet grip; desktop uses the close button. */
+  #activity-drawer .grip { display: none; }
+  #activity-drawer .drawer-handle {
+    padding-top: 10px;
+    cursor: default;
+    touch-action: auto;
+  }
+}
+
+/* Wide desktop — slightly roomier sidebar; chat/composer already cap at 800px. */
+@media (min-width: 1024px) {
+  #app {
+    grid-template-columns: 280px minmax(0, 1fr);
+  }
+  #activity-drawer {
+    width: min(420px, 36vw);
+  }
 }

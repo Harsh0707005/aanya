@@ -783,7 +783,16 @@
   // ---------------------------------------------------------------------
 
   function isDesktopLayout() {
-    return window.matchMedia('(min-width: 720px)').matches;
+    return window.matchMedia('(min-width: 768px)').matches;
+  }
+
+  function syncDesktopConvoA11y() {
+    // On desktop the sidebar is always visible — keep aria in sync so
+    // assistive tech doesn't treat it as a closed overlay.
+    if (isDesktopLayout()) {
+      convoDrawer.setAttribute('aria-hidden', 'false');
+      convoToggle.setAttribute('aria-expanded', 'true');
+    }
   }
 
   function openConvoDrawer() {
@@ -793,6 +802,9 @@
     if (!isDesktopLayout()) showScrim();
   }
   function closeConvoDrawer() {
+    // Desktop sidebar is persistent — closing it would just hide content
+    // that's still on screen via CSS. No-op the dismiss path there.
+    if (isDesktopLayout()) return;
     convoDrawer.classList.remove('open');
     convoDrawer.setAttribute('aria-hidden', 'true');
     convoToggle.setAttribute('aria-expanded', 'false');
@@ -861,7 +873,8 @@
     }
   });
 
-  // Swipe/drag the handle downward to dismiss the activity drawer.
+  // Swipe/drag the handle downward to dismiss the activity drawer (mobile
+  // bottom-sheet only — desktop uses a right-edge side panel + close button).
   (function setupActivitySwipe() {
     const DISMISS_PX = 80;
     let startY = 0;
@@ -871,6 +884,7 @@
     let pointerId = null;
 
     function onPointerDown(e) {
+      if (isDesktopLayout()) return;
       if (!activityDrawer.classList.contains('open')) return;
       // Only start a drag from the handle chrome — not from tab/clear/close buttons.
       if (e.target.closest('button')) return;
@@ -925,6 +939,9 @@
     activityHandle.addEventListener('pointerup', endDrag);
     activityHandle.addEventListener('pointercancel', endDrag);
   })();
+
+  window.matchMedia('(min-width: 768px)').addEventListener('change', syncDesktopConvoA11y);
+  syncDesktopConvoA11y();
 
   // ---------------------------------------------------------------------
   // Conversations
