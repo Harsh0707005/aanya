@@ -366,7 +366,23 @@ def run_reloader(
     snapshot = scan_mtimes(root)
     proc: subprocess.Popen | None = None
     started_at = 0.0
-    killed_for_reload = False
+    # Set True the moment a file-change kill is decided, and — this is the
+    # part that matters — kept True across any crash-loop retries that
+    # follow, not just the very next spawn. A real bug: this used to be
+    # reset to False immediately after EVERY start_child() call, in the same
+    # loop iteration that then checks whether that same child immediately
+    # crashed. So if the reload-triggered respawn died quickly (a transient
+    # import/syntax error — exactly the likely case while actively editing
+    # code, which is when reload fires) the retry silently reverted to a
+    # cold start, and reload_session.begin_or_restore() unconditionally
+    # discards the saved HUD/session snapshot on a cold start. The eventual
+    # working process therefore came up with no memory of the conversation,
+    # even though the restart really was reload-triggered. Never explicitly
+    # reset back to False once set — it doesn't need to be: a child that
+    # lives long enough to exit "naturally" makes this supervisor propagate
+    # that exit and return (below), so there is no later spawn that could be
+    # mislabeled by a stale True value.
+    reload_intent = False
     shutting_down = False
     # A restart the debouncer has decided on, but that's being held back
     # because the child reports real work still in flight.
@@ -391,11 +407,12 @@ def run_reloader(
     try:
         while not shutting_down:
             if proc is None:
-                # Capture before resetting: only a file-change kill should
-                # tell the child to restore HUD/session state.
-                proc = start_child(command, is_reload=killed_for_reload)
+                # reload_intent is NOT reset here (see its declaration above) —
+                # it stays whatever it was through a crash-loop retry, so every
+                # spawn in one reload episode (including retries) carries the
+                # same signal.
+                proc = start_child(command, is_reload=reload_intent)
                 started_at = time.monotonic()
-                killed_for_reload = False
                 pending_reason = None
                 pending_since = None
                 # Re-baseline after a successful start so the restart itself
@@ -406,9 +423,6 @@ def run_reloader(
             code = proc.poll()
             if code is not None:
                 lived = time.monotonic() - started_at
-                if killed_for_reload:
-                    proc = None
-                    continue
                 backoff = crash_guard.record(lived)
                 if backoff > 0:
                     _log(
@@ -447,7 +461,7 @@ def run_reloader(
                 waited = time.monotonic() - pending_since
                 if busy <= 0:
                     _log(f"change detected in {pending_reason} — restarting")
-                    killed_for_reload = True
+                    reload_intent = True
                     stop_child(proc)
                     crash_guard.reset()
                     proc = None

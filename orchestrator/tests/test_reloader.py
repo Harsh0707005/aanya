@@ -257,6 +257,100 @@ def test_smoke_spawn_restart_on_change_and_propagate_exit(tmp_path: Path):
                 proc.kill()
 
 
+def test_reload_intent_survives_a_crash_loop_retry(tmp_path: Path):
+    """Real bug: a reload-triggered respawn that crashed quickly (a transient
+    import/syntax error — the likely case while actively editing code, which
+    is exactly when reload fires) silently reverted to a COLD start on the
+    crash-loop retry, because the old code reset its reload flag to False in
+    the same loop iteration it started the child, before ever checking
+    whether that child immediately died. So `reload_session` discarded the
+    saved HUD/session snapshot on the retry's cold-start path, and the
+    eventually-working process came up with no memory of the conversation —
+    "started completely fresh" despite the restart genuinely being
+    reload-triggered. The child here crashes on its first reload-flagged
+    start and succeeds on the next; every reload-flagged spawn (including the
+    crash-loop retry) must see AANYA_IS_RELOAD=1."""
+    import subprocess
+
+    (tmp_path / "marker.py").write_text("# watch me\n")
+    log = tmp_path / "starts.log"
+    counter = tmp_path / "counter"
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        "import os, sys, time, pathlib\n"
+        "log = pathlib.Path(sys.argv[1])\n"
+        "counter = pathlib.Path(sys.argv[2])\n"
+        "is_reload = os.environ.get('AANYA_IS_RELOAD', '0')\n"
+        "with log.open('a') as f:\n"
+        "    f.write(is_reload + '\\n')\n"
+        "    f.flush()\n"
+        "if is_reload == '1':\n"
+        "    n = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+        "    counter.write_text(str(n))\n"
+        "    if n < 2:\n"
+        "        sys.exit(1)  # simulate a transient crash on the first retry\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n"
+    )
+
+    driver = tmp_path / "drive_reloader.py"
+    driver.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from orchestrator.reloader import run_reloader\n"
+        "raise SystemExit(run_reloader(\n"
+        "    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
+        "    watch_root=Path(sys.argv[5]),\n"
+        "    debounce_s=0.1,\n"
+        "    poll_s=0.05,\n"
+        "    crash_window_s=0.3,\n"
+        "))\n"
+    )
+
+    proc = subprocess.Popen(
+        [
+            sys.executable, str(driver),
+            sys.executable, str(child_script), str(log), str(counter),
+            str(tmp_path),
+        ],
+        cwd=str(R._REPO_ROOT),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+    try:
+        # First (cold) start.
+        deadline = time.time() + 5
+        while time.time() < deadline and not (log.exists() and log.read_text().strip()):
+            time.sleep(0.05)
+        assert log.exists(), "child never started"
+        assert log.read_text().splitlines() == ["0"]
+
+        time.sleep(0.2)
+        (tmp_path / "marker.py").write_text("# changed\n")
+
+        # Expect 3 lines total: cold start, the crashing reload attempt, and
+        # the reload attempt that survives — the crash-loop backoff (>=2s)
+        # means this genuinely takes a few seconds.
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if log.exists() and len(log.read_text().splitlines()) >= 3:
+                break
+            time.sleep(0.1)
+        lines = log.read_text().splitlines()
+        assert len(lines) == 3, f"expected exactly 3 starts, got {lines!r}"
+        assert lines == ["0", "1", "1"], (
+            "both the crashing reload attempt AND its crash-loop retry must "
+            f"carry AANYA_IS_RELOAD=1, got {lines!r}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 def test_stop_child_sigterm_then_sigkill(tmp_path: Path):
     """A child that ignores SIGTERM is force-killed."""
     stubborn = tmp_path / "stubborn.py"
