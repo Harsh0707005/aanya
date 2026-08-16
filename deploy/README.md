@@ -171,9 +171,15 @@ curl -o /dev/null -w "%{http_code}\n" -X POST https://aanya.yourdomain.com/ask \
 
 ## 9. Phone
 
-Open `https://aanya.yourdomain.com` in Safari/Chrome, paste the token when
-prompted (stored in `localStorage`, never baked into the page), then **Add to
-Home Screen** for an app-like launcher.
+Open `https://aanya.yourdomain.com` in Safari/Chrome — this serves the real
+PWA client (`client/`, mounted by `orchestrator/server.py`): chat with
+streamed live activity (tool calls, task progress — tap the waveform icon to
+open the drawer), push-to-talk (tap the mic, tap again to stop and send), and
+saved conversation threads. Paste the token when prompted (stored in
+`localStorage`, never baked into the page), then **Add to Home Screen** for
+an installable, standalone app-like launcher (manifest + service worker +
+icons are all served with no auth required, same reasoning as the token never
+being embedded in the page — see `orchestrator/pwa.py`'s module docstring).
 
 ---
 

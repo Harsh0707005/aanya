@@ -1,0 +1,720 @@
+// aanya PWA client. No build step, no framework — same "one process, no
+// extra toolchain" preference the rest of this project already follows
+// (see CLAUDE.md's HUD notes). Talks to the existing aanya-server API
+// (orchestrator/server.py + orchestrator/pwa.py): /ask/stream for chat +
+// live activity, /transcribe for push-to-speak, /conversations for history.
+
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------
+  // Config: token + optional remote base URL, both local to this device.
+  // ---------------------------------------------------------------------
+
+  const LS = {
+    token: 'aanya_token',
+    baseUrl: 'aanya_base_url',
+    speak: 'aanya_speak_replies',
+    lastConversation: 'aanya_last_conversation',
+  };
+
+  const getToken = () => localStorage.getItem(LS.token) || '';
+  const getBaseUrl = () => (localStorage.getItem(LS.baseUrl) || '').replace(/\/+$/, '');
+  const getSpeak = () => localStorage.getItem(LS.speak) === '1';
+
+  function apiUrl(path) {
+    return getBaseUrl() + path;
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(apiUrl(path), {
+      ...opts,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + getToken(),
+        ...(opts.headers || {}),
+      },
+    });
+    const isJson = (res.headers.get('content-type') || '').includes('application/json');
+    const body = isJson ? await res.json().catch(() => ({})) : null;
+    if (!res.ok) {
+      throw new Error((body && body.error) || `HTTP ${res.status}`);
+    }
+    return body;
+  }
+
+  // ---------------------------------------------------------------------
+  // DOM refs
+  // ---------------------------------------------------------------------
+
+  const $ = (sel) => document.querySelector(sel);
+  const messagesEl = $('#messages');
+  const chatEl = $('#chat');
+  const composer = $('#composer');
+  const input = $('#input');
+  const sendBtn = $('#send-btn');
+  const micBtn = $('#mic-btn');
+  const connDot = $('#conn-dot');
+  const scrim = $('#scrim');
+
+  const convoDrawer = $('#convo-drawer');
+  const convoToggle = $('#convo-toggle');
+  const convoList = $('#convo-list');
+  const convoNewBtn = $('#convo-new');
+
+  const activityDrawer = $('#activity-drawer');
+  const activityToggle = $('#activity-toggle');
+  const activityBadge = $('#activity-badge');
+  const activityLive = $('#activity-live');
+  const activityTasksPane = $('#activity-tasks');
+  const activityClearBtn = $('#activity-clear');
+  const tasksListEl = $('#tasks-list');
+  const tasksRefreshBtn = $('#tasks-refresh');
+
+  const settingsDialog = $('#settings-dialog');
+  const settingsToggle = $('#settings-toggle');
+  const settingsClose = $('#settings-close');
+  const settingsSave = $('#settings-save');
+  const tokenInput = $('#token-input');
+  const baseUrlInput = $('#base-url-input');
+  const speakToggle = $('#speak-toggle');
+
+  let currentConversationId = localStorage.getItem(LS.lastConversation) || null;
+  let liveLineCount = 0;
+
+  // ---------------------------------------------------------------------
+  // Tiny, XSS-safe markdown-lite renderer.
+  //
+  // Text is HTML-escaped FIRST; every transform below only ever inserts
+  // fixed tags around already-escaped text, so nothing in a reply (or a
+  // pasted user message) can inject markup. Mirrors the shape of light
+  // markdown aanya's replies actually use (see markdown_lite.py) without
+  // needing to share code with the Python side.
+  // ---------------------------------------------------------------------
+
+  function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  function renderInline(escaped) {
+    return escaped
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'); // link text only, never the raw URL
+  }
+
+  function renderMarkdownLite(text) {
+    const escaped = escapeHtml(text);
+    const lines = escaped.split('\n');
+    let html = '';
+    let i = 0;
+    let listBuf = null; // { tag: 'ul'|'ol', items: [] }
+
+    function flushList() {
+      if (!listBuf) return;
+      const tag = listBuf.tag;
+      html += `<${tag}>` + listBuf.items.map((it) => `<li>${renderInline(it)}</li>`).join('') + `</${tag}>`;
+      listBuf = null;
+    }
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      if (/^```/.test(line)) {
+        const buf = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i])) { buf.push(lines[i]); i++; }
+        i++; // skip closing fence
+        flushList();
+        html += `<pre><code>${buf.join('\n')}</code></pre>`;
+        continue;
+      }
+
+      const heading = line.match(/^(#{1,3})\s+(.*)$/);
+      if (heading) {
+        flushList();
+        const level = Math.min(heading[1].length, 3);
+        html += `<h${level}>${renderInline(heading[2])}</h${level}>`;
+        i++;
+        continue;
+      }
+
+      const bullet = line.match(/^[-*]\s+(.*)$/);
+      if (bullet) {
+        if (!listBuf || listBuf.tag !== 'ul') { flushList(); listBuf = { tag: 'ul', items: [] }; }
+        listBuf.items.push(bullet[1]);
+        i++;
+        continue;
+      }
+
+      const numbered = line.match(/^\d+[.)]\s+(.*)$/);
+      if (numbered) {
+        if (!listBuf || listBuf.tag !== 'ol') { flushList(); listBuf = { tag: 'ol', items: [] }; }
+        listBuf.items.push(numbered[1]);
+        i++;
+        continue;
+      }
+
+      flushList();
+      if (line.trim() === '') {
+        i++;
+        continue;
+      }
+      html += `<p>${renderInline(line)}</p>`;
+      i++;
+    }
+    flushList();
+    return html || '<p></p>';
+  }
+
+  function stripMarkdownForSpeech(text) {
+    return text
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/\*([^*]+)\*/g, '$1')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/^[-*]\s+/gm, '')
+      .replace(/^\d+[.)]\s+/gm, '');
+  }
+
+  // ---------------------------------------------------------------------
+  // Chat rendering
+  // ---------------------------------------------------------------------
+
+  function scrollChatToEnd() {
+    chatEl.scrollTop = chatEl.scrollHeight;
+  }
+
+  function clearEmptyState() {
+    const el = document.getElementById('empty-state');
+    if (el) el.remove();
+  }
+
+  function addUserMessage(text) {
+    clearEmptyState();
+    const node = document.getElementById('tpl-msg-user').content.cloneNode(true);
+    node.querySelector('.bubble').textContent = text;
+    messagesEl.appendChild(node);
+    scrollChatToEnd();
+  }
+
+  function addPendingAanyaMessage() {
+    clearEmptyState();
+    const node = document.getElementById('tpl-msg-aanya').content.cloneNode(true);
+    const el = node.querySelector('.msg');
+    messagesEl.appendChild(node);
+    scrollChatToEnd();
+    return el;
+  }
+
+  function resolveAanyaMessage(el, text) {
+    const bubble = el.querySelector('.bubble');
+    bubble.innerHTML = renderMarkdownLite(text);
+    scrollChatToEnd();
+    if (getSpeak() && text.trim()) {
+      speakText(stripMarkdownForSpeech(text));
+    }
+  }
+
+  function resolveAanyaMessageAsError(el, message) {
+    el.classList.remove('msg-aanya');
+    el.classList.add('msg-error');
+    el.querySelector('.bubble').textContent = message;
+    scrollChatToEnd();
+  }
+
+  function speakText(text) {
+    try {
+      if (!('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1.02;
+      window.speechSynthesis.speak(u);
+    } catch (_) { /* best-effort */ }
+  }
+
+  // ---------------------------------------------------------------------
+  // Connection status dot
+  // ---------------------------------------------------------------------
+
+  function setConn(state) {
+    connDot.dataset.state = state;
+  }
+
+  // ---------------------------------------------------------------------
+  // Live activity drawer
+  // ---------------------------------------------------------------------
+
+  function classifyLine(text) {
+    const t = text.toLowerCase();
+    if (t.includes('✗') || t.includes('error') || t.includes('failed') || t.includes('refused')) return 'error';
+    if (t.includes('⚠') || t.includes('still working') || t.includes('slow')) return 'warn';
+    if (t.includes('✓') || / done\b/.test(t) || t.startsWith('✓')) return 'success';
+    return 'info';
+  }
+
+  function addActivityLine(text) {
+    const line = document.createElement('div');
+    const level = classifyLine(text);
+    const isSub = /^\s*(↳|\s{2,}↳)/.test(text) || text.trim().startsWith('↳');
+    line.className = 'log-line' + (level !== 'info' ? ` lvl-${level}` : '') + (isSub ? ' lvl-sub' : '');
+    line.textContent = text;
+    activityLive.appendChild(line);
+    liveLineCount++;
+    // Bound memory/DOM growth on a very chatty long-running task.
+    while (activityLive.children.length > 600) activityLive.removeChild(activityLive.firstChild);
+    if (activityDrawer.classList.contains('open') && getActiveTab() === 'live') {
+      activityLive.scrollTop = activityLive.scrollHeight;
+    } else {
+      activityBadge.hidden = false;
+    }
+  }
+
+  function getActiveTab() {
+    return document.querySelector('.tab-btn.active')?.dataset.tab || 'live';
+  }
+
+  function setActiveTab(tab) {
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    activityLive.hidden = tab !== 'live';
+    activityTasksPane.hidden = tab !== 'tasks';
+    if (tab === 'tasks') refreshTasks();
+  }
+
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    b.addEventListener('click', () => setActiveTab(b.dataset.tab));
+  });
+
+  activityClearBtn.addEventListener('click', () => {
+    activityLive.innerHTML = '';
+    liveLineCount = 0;
+  });
+
+  const TASK_STATUS_CLASS = { queued: 'queued', running: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled' };
+
+  async function refreshTasks() {
+    tasksListEl.innerHTML = '<div class="log-empty">Loading…</div>';
+    try {
+      const data = await api('/tasks');
+      const tasks = data.tasks || [];
+      if (!tasks.length) {
+        tasksListEl.innerHTML = '<div class="log-empty">No background tasks.</div>';
+        return;
+      }
+      tasksListEl.innerHTML = '';
+      tasks.slice().reverse().forEach((t) => {
+        const card = document.createElement('div');
+        card.className = 'task-card';
+        const statusCls = TASK_STATUS_CLASS[t.status] || 'queued';
+        const detail = t.result || t.error || '';
+        card.innerHTML = `
+          <div class="t-title">${escapeHtml(t.title || t.id)}
+            <span class="task-status ${statusCls}">${escapeHtml(t.status)}</span></div>
+          ${detail ? `<div class="t-meta">${escapeHtml(String(detail).slice(0, 240))}</div>` : ''}
+        `;
+        tasksListEl.appendChild(card);
+      });
+    } catch (err) {
+      tasksListEl.innerHTML = `<div class="log-empty">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  tasksRefreshBtn.addEventListener('click', refreshTasks);
+
+  // ---------------------------------------------------------------------
+  // Drawers open/close
+  // ---------------------------------------------------------------------
+
+  function isDesktopLayout() {
+    return window.matchMedia('(min-width: 720px)').matches;
+  }
+
+  function openConvoDrawer() {
+    convoDrawer.classList.add('open');
+    convoDrawer.setAttribute('aria-hidden', 'false');
+    convoToggle.setAttribute('aria-expanded', 'true');
+    if (!isDesktopLayout()) showScrim();
+  }
+  function closeConvoDrawer() {
+    convoDrawer.classList.remove('open');
+    convoDrawer.setAttribute('aria-hidden', 'true');
+    convoToggle.setAttribute('aria-expanded', 'false');
+    hideScrim();
+  }
+  function openActivityDrawer() {
+    activityDrawer.classList.add('open');
+    activityDrawer.setAttribute('aria-hidden', 'false');
+    activityToggle.setAttribute('aria-expanded', 'true');
+    activityBadge.hidden = true;
+    if (!isDesktopLayout()) showScrim();
+    if (getActiveTab() === 'live') activityLive.scrollTop = activityLive.scrollHeight;
+  }
+  function closeActivityDrawer() {
+    activityDrawer.classList.remove('open');
+    activityDrawer.setAttribute('aria-hidden', 'true');
+    activityToggle.setAttribute('aria-expanded', 'false');
+    hideScrim();
+  }
+  function showScrim() { scrim.hidden = false; requestAnimationFrame(() => scrim.classList.add('show')); }
+  function hideScrim() {
+    scrim.classList.remove('show');
+    setTimeout(() => { scrim.hidden = true; }, 200);
+  }
+
+  convoToggle.addEventListener('click', () => {
+    convoDrawer.classList.contains('open') ? closeConvoDrawer() : (closeActivityDrawer(), openConvoDrawer());
+  });
+  activityToggle.addEventListener('click', () => {
+    activityDrawer.classList.contains('open') ? closeActivityDrawer() : (closeConvoDrawer(), openActivityDrawer());
+  });
+  scrim.addEventListener('click', () => { closeConvoDrawer(); closeActivityDrawer(); });
+
+  // ---------------------------------------------------------------------
+  // Conversations
+  // ---------------------------------------------------------------------
+
+  function relTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    const mins = Math.round((Date.now() - d.getTime()) / 60000);
+    if (mins < 1) return 'just now';
+    if (mins < 60) return `${mins}m ago`;
+    const hours = Math.round(mins / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.round(hours / 24)}d ago`;
+  }
+
+  async function refreshConversations(selectId) {
+    convoList.innerHTML = '<div class="convo-empty">Loading…</div>';
+    try {
+      const data = await api('/conversations');
+      const rows = data.conversations || [];
+      if (!rows.length) {
+        convoList.innerHTML = '<div class="convo-empty">No conversations yet — send a message to start one.</div>';
+        return;
+      }
+      convoList.innerHTML = '';
+      rows.forEach((r) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'convo-item' + (r.id === (selectId || currentConversationId) ? ' active' : '');
+        btn.innerHTML = `<div class="ci-title">${escapeHtml(r.title || 'Untitled')}</div>
+          <div class="ci-meta">${r.message_count} msg${r.message_count === 1 ? '' : 's'} · ${relTime(r.updated_at)}</div>`;
+        btn.addEventListener('click', () => selectConversation(r.id, r.title));
+        convoList.appendChild(btn);
+      });
+    } catch (err) {
+      convoList.innerHTML = `<div class="convo-empty">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function selectConversation(id, title) {
+    currentConversationId = id;
+    localStorage.setItem(LS.lastConversation, id);
+    closeConvoDrawer();
+    messagesEl.innerHTML = '';
+    try {
+      const data = await api(`/conversations/${encodeURIComponent(id)}/messages`);
+      const msgs = data.messages || [];
+      if (!msgs.length) {
+        messagesEl.innerHTML = '<div id="empty-state"><p>No messages in this conversation yet.</p></div>';
+      }
+      msgs.forEach((m) => {
+        addUserMessage(m.query);
+        const el = addPendingAanyaMessage();
+        resolveAanyaMessage(el, m.response);
+      });
+    } catch (err) {
+      addActivityLine(`✗ couldn't load conversation: ${err.message}`);
+    }
+    refreshConversations(id);
+  }
+
+  convoNewBtn.addEventListener('click', () => {
+    currentConversationId = null;
+    localStorage.removeItem(LS.lastConversation);
+    messagesEl.innerHTML = '<div id="empty-state"><p>Ask aanya anything, or hold the mic to speak.</p></div>';
+    closeConvoDrawer();
+    refreshConversations(null);
+    input.focus();
+  });
+
+  async function ensureConversation(firstMessageText) {
+    if (currentConversationId) return currentConversationId;
+    try {
+      const title = firstMessageText.length > 60 ? firstMessageText.slice(0, 57) + '…' : firstMessageText;
+      const data = await api('/conversations', { method: 'POST', body: JSON.stringify({ title }) });
+      currentConversationId = data.id;
+      localStorage.setItem(LS.lastConversation, currentConversationId);
+      refreshConversations(currentConversationId);
+      return currentConversationId;
+    } catch (err) {
+      // Conversation persistence is a nice-to-have, not a blocker — a DB
+      // outage must not prevent the user from talking to aanya at all.
+      addActivityLine(`⚠ couldn't create a saved conversation (${err.message}) — this message won't be saved to history.`);
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Sending a message — POST /ask/stream, hand-parsed SSE (EventSource
+  // can't send a POST body or an Authorization header, so this reads the
+  // response body stream directly).
+  // ---------------------------------------------------------------------
+
+  function parseSseBlock(block, onEvent) {
+    for (const line of block.split('\n')) {
+      if (line.startsWith('data:')) {
+        try {
+          onEvent(JSON.parse(line.slice(5).trim()));
+        } catch (_) { /* ignore a malformed line rather than breaking the stream */ }
+      }
+    }
+  }
+
+  async function sendMessage(text) {
+    text = text.trim();
+    if (!text) return;
+    if (!getToken()) { openSettings(); return; }
+
+    addUserMessage(text);
+    const pendingEl = addPendingAanyaMessage();
+    setBusy(true);
+    setConn('busy');
+
+    const conversationId = await ensureConversation(text);
+
+    try {
+      const res = await fetch(apiUrl('/ask/stream'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + getToken(),
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({ text, conversation_id: conversationId || undefined }),
+      });
+
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try { detail = (await res.json()).error || detail; } catch (_) { /* not JSON */ }
+        throw new Error(detail);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let answered = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          parseSseBlock(block, (event) => {
+            if (event.type === 'activity') {
+              addActivityLine(event.text || '');
+            } else if (event.type === 'answer') {
+              answered = true;
+              resolveAanyaMessage(pendingEl, event.answer || '');
+              setBusy(false);
+              setConn('idle');
+            } else if (event.type === 'error') {
+              answered = true;
+              resolveAanyaMessageAsError(pendingEl, event.error || 'something went wrong');
+              setBusy(false);
+              setConn('error');
+            }
+            // 'done' needs no handling — we stop reading once the body ends.
+          });
+        }
+      }
+
+      if (!answered) {
+        resolveAanyaMessageAsError(pendingEl, 'Connection closed before an answer arrived.');
+        setBusy(false);
+        setConn('error');
+      }
+    } catch (err) {
+      resolveAanyaMessageAsError(pendingEl, err.message || 'network error');
+      setBusy(false);
+      setConn('error');
+    }
+  }
+
+  function setBusy(busy) {
+    sendBtn.disabled = busy;
+    micBtn.disabled = busy;
+  }
+
+  composer.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = input.value;
+    input.value = '';
+    input.style.height = 'auto';
+    sendMessage(text);
+  });
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !matchMedia('(pointer: coarse)').matches) {
+      e.preventDefault();
+      composer.requestSubmit();
+    }
+  });
+  input.addEventListener('input', () => {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+  });
+
+  // ---------------------------------------------------------------------
+  // Push-to-speak: tap to start recording, tap again to stop + submit.
+  // Deliberately push-to-talk, not always-listening — one MediaRecorder
+  // session per tap, torn down immediately after, no background mic use.
+  // ---------------------------------------------------------------------
+
+  let mediaRecorder = null;
+  let mediaChunks = [];
+  let mediaStream = null;
+
+  function pickMimeType() {
+    const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+    for (const c of candidates) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(c)) return c;
+    }
+    return '';
+  }
+
+  async function startRecording() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      addActivityLine('✗ this browser cannot record audio (no getUserMedia support).');
+      return;
+    }
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      addActivityLine(`✗ microphone permission denied or unavailable: ${err.message}`);
+      return;
+    }
+    const mimeType = pickMimeType();
+    mediaChunks = [];
+    try {
+      mediaRecorder = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream);
+    } catch (err) {
+      addActivityLine(`✗ couldn't start recording: ${err.message}`);
+      stopStreamTracks();
+      return;
+    }
+    mediaRecorder.addEventListener('dataavailable', (e) => {
+      if (e.data && e.data.size > 0) mediaChunks.push(e.data);
+    });
+    mediaRecorder.addEventListener('stop', onRecordingStopped);
+    mediaRecorder.start();
+    micBtn.setAttribute('aria-pressed', 'true');
+  }
+
+  function stopStreamTracks() {
+    if (mediaStream) {
+      mediaStream.getTracks().forEach((t) => t.stop());
+      mediaStream = null;
+    }
+  }
+
+  function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+    }
+    micBtn.setAttribute('aria-pressed', 'false');
+  }
+
+  async function onRecordingStopped() {
+    stopStreamTracks();
+    const mimeType = mediaRecorder ? mediaRecorder.mimeType : 'audio/webm';
+    const blob = new Blob(mediaChunks, { type: mimeType || 'audio/webm' });
+    mediaChunks = [];
+    if (blob.size < 500) {
+      addActivityLine('⚠ recording was too short — nothing sent.');
+      return;
+    }
+    if (!getToken()) { openSettings(); return; }
+
+    addActivityLine('↳ transcribing your recording…');
+    const ext = (mimeType || '').includes('mp4') ? 'm4a' : (mimeType || '').includes('ogg') ? 'ogg' : 'webm';
+    const form = new FormData();
+    form.append('file', blob, `utterance.${ext}`);
+
+    try {
+      const res = await fetch(apiUrl('/transcribe'), {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + getToken() },
+        body: form,
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+      const text = (body.text || '').trim();
+      if (!text) {
+        addActivityLine('⚠ didn\'t catch anything — try again.');
+        return;
+      }
+      sendMessage(text);
+    } catch (err) {
+      addActivityLine(`✗ transcription failed: ${err.message}`);
+    }
+  }
+
+  micBtn.addEventListener('click', () => {
+    if (micBtn.getAttribute('aria-pressed') === 'true') {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Settings
+  // ---------------------------------------------------------------------
+
+  function openSettings() {
+    tokenInput.value = getToken();
+    baseUrlInput.value = getBaseUrl();
+    speakToggle.checked = getSpeak();
+    settingsDialog.showModal();
+  }
+
+  settingsToggle.addEventListener('click', openSettings);
+  settingsClose.addEventListener('click', () => settingsDialog.close());
+  settingsSave.addEventListener('click', () => {
+    localStorage.setItem(LS.token, tokenInput.value.trim());
+    localStorage.setItem(LS.baseUrl, baseUrlInput.value.trim().replace(/\/+$/, ''));
+    localStorage.setItem(LS.speak, speakToggle.checked ? '1' : '0');
+    settingsDialog.close();
+    refreshConversations(currentConversationId);
+    input.focus();
+  });
+
+  // ---------------------------------------------------------------------
+  // Boot
+  // ---------------------------------------------------------------------
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => { /* best-effort */ });
+    });
+  }
+
+  if (!getToken()) {
+    openSettings();
+  } else if (currentConversationId) {
+    selectConversation(currentConversationId); // also refreshes the sidebar list
+  } else {
+    refreshConversations(null);
+  }
+
+  input.focus();
+})();

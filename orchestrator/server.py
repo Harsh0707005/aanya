@@ -16,11 +16,15 @@ Endpoints:
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
     GET  /schedules       — scheduled jobs
+    GET  /conversations           — list durable chat threads (see pwa.py)
+    POST /conversations           — start a new one
+    GET  /conversations/{id}/messages — its exchange history
+    POST /transcribe       — push-to-talk: one audio clip in, text out
     POST /device/register — thin-client registers its reverse-tunnel bridge
     POST /device/heartbeat — keep the device marked live (~every 20s)
     GET  /device/list     — currently connected devices
     POST /webhook/github  — GitHub push webhook (HMAC auth, no bearer token)
-    GET  /                — a minimal phone-friendly web UI
+    GET  /                — the aanya PWA (client/index.html + static assets)
 
 Auth: a bearer token in `Authorization: Bearer <token>`, compared in constant
 time against AANYA_API_TOKEN. This endpoint spends real money per call and can
@@ -40,14 +44,16 @@ from pathlib import Path
 from typing import Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import activity, ui
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
+from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
 from .tasks.registry import TaskStatus
@@ -199,6 +205,11 @@ class AskRequest(BaseModel):
     # system-prompt addendum — brief spoken-style replies. Defaults False so
     # the phone web UI and plain API callers are unchanged.
     voice: bool = False
+    # Set by the PWA client (see client/app.js) once it has created/selected a
+    # durable thread via POST /conversations. Optional and additive: callers
+    # that never send it (aanya-voice, aanya-chat's remote mode, curl) behave
+    # exactly as before — core.run's own conversation_id default is None.
+    conversation_id: str | None = None
 
 
 class AskResponse(BaseModel):
@@ -206,6 +217,7 @@ class AskResponse(BaseModel):
 
 
 app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
 
 
 @app.on_event("startup")
@@ -293,6 +305,7 @@ def ask(payload: AskRequest) -> AskResponse:
                 voice=payload.voice,
                 source="api",
                 exclude_tools=headless_excluded_tools(),
+                conversation_id=payload.conversation_id,
             )
         except Exception as exc:
             # Log the exception type/message only — never the caller's token
@@ -364,6 +377,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                             voice=payload.voice,
                             source="api",
                             exclude_tools=headless_excluded_tools(),
+                            conversation_id=payload.conversation_id,
                         )
                     except Exception as exc:
                         print(f"[server] /ask/stream failed: {exc}", file=sys.stderr, flush=True)
@@ -566,19 +580,24 @@ def device_list() -> dict:
     }
 
 
-@app.get("/", response_class=HTMLResponse)
-def index() -> HTMLResponse:
-    """Minimal phone-friendly UI. The token is entered in the page and kept in
-    localStorage — it is never baked into the served HTML, so this page is safe
-    to load from any device without handing out the token."""
-    from .web_ui import PAGE
-
-    return HTMLResponse(PAGE)
-
-
 @app.exception_handler(HTTPException)
 def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
+
+
+# The PWA client (chat UI, manifest, service worker, icons — see client/).
+# Mounted LAST and deliberately unauthenticated: this is the same trade-off
+# web_ui.py's page made before it — the served files contain no secrets (the
+# API token lives only in the browser's localStorage, entered by the user),
+# so there's nothing here worth gating behind auth, and gating it would break
+# installability (a browser needs the manifest/icons reachable to offer
+# "Add to Home Screen"). Every *route* under this path (/ask, /conversations,
+# /transcribe, ...) is still fully authenticated above — this only serves
+# static files, and FastAPI matches those specific routes first since they
+# were registered earlier in this module.
+_CLIENT_DIR = Path(__file__).resolve().parents[1] / "client"
+if _CLIENT_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(_CLIENT_DIR), html=True), name="pwa")
 
 
 def main() -> None:
