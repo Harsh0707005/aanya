@@ -15,12 +15,24 @@ import time
 
 import pytest
 
+from orchestrator.timeout_inspector import InspectionResult
 from orchestrator.tools import wait_for as wf
 
 
 @pytest.fixture
 def flag(tmp_path):
     return tmp_path / "ready"
+
+
+@pytest.fixture(autouse=True)
+def _timeout_inspector_says_stuck(monkeypatch):
+    """Timeout-path tests must not call a live LLM (or hang on a PROGRESS
+    extension). Force STUCK so the original give-up behaviour stays hermetic."""
+    monkeypatch.setattr(
+        wf,
+        "should_extend",
+        lambda *a, **k: (False, InspectionResult(stuck=True, reason="test forced stuck")),
+    )
 
 
 def _set_after(path, delay):

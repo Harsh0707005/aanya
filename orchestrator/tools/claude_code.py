@@ -13,7 +13,14 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
+from ..timeout_inspector import (
+    DEFAULT_EXTENSION_GRACE_SECONDS,
+    DEFAULT_MAX_EXTENSIONS,
+    TimeoutInspectionContext,
+    should_extend,
+)
 from .base import Tool
 from .cursor_agent import _resolve_workspace  # reuse identical workspace handling
 from .registry import register
@@ -26,12 +33,18 @@ from .registry import register
 # Refreshed on every line read from the subprocess, so a long but genuinely
 # active run — several minutes into a slow install/build with nothing printed
 # between tool calls — survives. Mirrors cursor_agent.py exactly.
+#
+# Hitting idle/total no longer auto-kills: the default LLM is asked whether
+# the process looks stuck vs still progressing (see timeout_inspector). Stuck
+# → kill; progress → grant a grace extension. Extensions are capped so a
+# runaway can't run forever.
 _IDLE_TIMEOUT_SECONDS = 300
 # Still bounded overall, so something that keeps printing SOMETHING forever
 # (a stuck retry loop, runaway output) without ever actually finishing can't
 # run indefinitely. Generous — matches the ceiling already used elsewhere in
 # this project for a long-running remote job (aws_integration's ssm_run_command).
 _MAX_TOTAL_SECONDS = 3600
+_MAX_RECENT_LINES = 80
 
 # Claude Code's own default is Opus 4.8 (capable but pricey). We pin Sonnet 5
 # as the default for delegated dev work; a different model is used only when
@@ -120,19 +133,25 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
 
     timed_out = False
     timeout_kind: str | None = None  # "idle" or "total", set only if timed_out
+    timeout_diagnosis: str = ""
     cancelled = False
     # Refreshed by the reader loop below on every line — see cursor_agent.py
     # for the full rationale (identical mechanism, mirrored here).
     last_activity = [time.monotonic()]
+    recent_lines: deque[str] = deque(maxlen=_MAX_RECENT_LINES)
+    progress_events: deque[str] = deque(maxlen=_MAX_RECENT_LINES)
+    extensions_used = [0]
+    total_deadline = [_MAX_TOTAL_SECONDS]
 
     # Polling watchdog, not a one-shot Timer — see cursor_agent.py for the full
     # rationale (same pattern, mirrored here). It must react to THREE
     # independent stop conditions (idle timeout, the absolute ceiling, and
     # cancel_event set mid-run by the user), and `for line in proc.stdout`
     # below can't itself notice cancel_event while blocked on readline with
-    # the subprocess quiet.
+    # the subprocess quiet. Idle/total hits inspect via the default LLM before
+    # any kill — stuck terminates, progress extends.
     def _watchdog() -> None:
-        nonlocal timed_out, cancelled, timeout_kind
+        nonlocal timed_out, cancelled, timeout_kind, timeout_diagnosis
         start = time.monotonic()
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
@@ -140,17 +159,72 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
                 proc.kill()
                 return
             now = time.monotonic()
-            if now - last_activity[0] >= _IDLE_TIMEOUT_SECONDS:
-                timed_out = True
-                timeout_kind = "idle"
-                proc.kill()
-                return
-            if now - start >= _MAX_TOTAL_SECONDS:
-                timed_out = True
-                timeout_kind = "total"
-                proc.kill()
-                return
-            time.sleep(0.25)
+            idle_for = now - last_activity[0]
+            elapsed = now - start
+            hit_idle = idle_for >= _IDLE_TIMEOUT_SECONDS
+            hit_total = elapsed >= total_deadline[0]
+            if not (hit_idle or hit_total):
+                time.sleep(0.25)
+                continue
+
+            kind = "idle" if hit_idle else "total"
+            activity_before = last_activity[0]
+            try:
+                from .. import ui
+
+                ui.write_line(
+                    ui.sub_status_line(
+                        ui.current_label(),
+                        f"claude-code: {kind} timeout — inspecting whether stuck or still progressing",
+                    )
+                )
+            except Exception:
+                pass
+
+            extend, result = should_extend(
+                TimeoutInspectionContext(
+                    tool_name="claude_code",
+                    timeout_kind=kind,
+                    elapsed_seconds=elapsed,
+                    idle_seconds=idle_for if kind == "idle" else None,
+                    configured_timeout_seconds=(
+                        float(_IDLE_TIMEOUT_SECONDS)
+                        if kind == "idle"
+                        else float(_MAX_TOTAL_SECONDS)
+                    ),
+                    command_or_prompt=prompt,
+                    recent_output="\n".join(recent_lines),
+                    progress_events=list(progress_events),
+                    extension_round=extensions_used[0],
+                    max_extensions=DEFAULT_MAX_EXTENSIONS,
+                    extra_notes=f"workspace={cwd}; model={chosen_model}",
+                )
+            )
+            if last_activity[0] > activity_before:
+                extend = True
+            if extend:
+                extensions_used[0] += 1
+                last_activity[0] = time.monotonic()
+                total_deadline[0] = elapsed + DEFAULT_EXTENSION_GRACE_SECONDS
+                try:
+                    from .. import ui
+
+                    ui.write_line(
+                        ui.sub_status_line(
+                            ui.current_label(),
+                            f"claude-code: still progressing — extending "
+                            f"({extensions_used[0]}/{DEFAULT_MAX_EXTENSIONS}): {result.reason}",
+                        )
+                    )
+                except Exception:
+                    pass
+                continue
+
+            timed_out = True
+            timeout_kind = kind
+            timeout_diagnosis = result.reason
+            proc.kill()
+            return
 
     watchdog = threading.Thread(target=_watchdog, daemon=True)
     watchdog.start()
@@ -164,6 +238,7 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
         line = line.strip()
         if not line:
             continue
+        recent_lines.append(line)
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
@@ -175,6 +250,7 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
         if etype == "assistant":
             desc = _describe(event)
             if desc:
+                progress_events.append(desc)
                 from .. import ui
 
                 ui.write_line(
@@ -195,14 +271,15 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
         # call is what actually stops the run.
         return "(cancelled)"
     if timed_out:
+        diagnosis = f" — {timeout_diagnosis}" if timeout_diagnosis else ""
         if timeout_kind == "idle":
             return (
                 f"error: claude-code produced no output for {_IDLE_TIMEOUT_SECONDS}s "
-                "(assumed hung) and was stopped"
+                f"(inspector judged it stuck{diagnosis}) and was stopped"
             )
         return (
-            f"error: claude-code ran for the maximum {_MAX_TOTAL_SECONDS}s without "
-            "finishing and was stopped, even though it was still producing output"
+            f"error: claude-code ran past {_MAX_TOTAL_SECONDS}s and the inspector "
+            f"judged it stuck{diagnosis}; it was stopped"
         )
     if result_text is not None:
         return f"error: {result_text or 'claude-code reported an error'}" if is_error else result_text

@@ -7,10 +7,9 @@ producing output — when the clock ran out and the call was reported as
 new output at all) plus a generous absolute ceiling as a safety net against
 something that keeps printing forever without ever finishing.
 
-These exercise the REAL watchdog thread and its REAL timing, against a fake
-subprocess whose output is scripted with real `time.sleep` delays — not a
-mock of the watchdog logic itself. The two tools are identical in mechanism,
-so the fixture is shared and each test runs against both.
+Hitting idle/total now asks the default LLM whether the process looks stuck
+before killing (see timeout_inspector). These tests force a STUCK verdict so
+they exercise the kill path without a live provider call.
 """
 
 import threading
@@ -20,6 +19,7 @@ import pytest
 
 import orchestrator.tools.claude_code as claude_code
 import orchestrator.tools.cursor_agent as cursor_agent
+from orchestrator.timeout_inspector import InspectionResult
 
 
 class _FakeProc:
@@ -82,13 +82,22 @@ _TARGETS = [
 ]
 
 
-def _patch(monkeypatch, mod, lines, delays, idle=1.0, total=10.0, hangs_after=True):
+def _stuck(_ctx, provider=None, llm_timeout_seconds=45.0):
+    return False, InspectionResult(stuck=True, reason="test forced stuck")
+
+
+def _progress(_ctx, provider=None, llm_timeout_seconds=45.0):
+    return True, InspectionResult(stuck=False, reason="test forced progress")
+
+
+def _patch(monkeypatch, mod, lines, delays, idle=1.0, total=10.0, hangs_after=True, inspector=_stuck):
     monkeypatch.setattr(mod, "_IDLE_TIMEOUT_SECONDS", idle)
     monkeypatch.setattr(mod, "_MAX_TOTAL_SECONDS", total)
     monkeypatch.setattr(
         mod.subprocess, "Popen", lambda *a, **kw: _FakeProc(lines, delays, hangs_after=hangs_after)
     )
     monkeypatch.setattr(mod, "_resolve_workspace", lambda ws: (".", None))
+    monkeypatch.setattr(mod, "should_extend", inspector)
 
 
 @pytest.mark.parametrize("mod,handler,result_line", _TARGETS)
@@ -103,7 +112,7 @@ def test_idle_kill_fires_when_output_genuinely_stops(monkeypatch, mod, handler, 
     )
     out = handler("do something")
     assert "produced no output for" in out
-    assert "assumed hung" in out
+    assert "inspector judged it stuck" in out
 
 
 @pytest.mark.parametrize("mod,handler,result_line", _TARGETS)
@@ -124,16 +133,37 @@ def test_continuous_activity_survives_past_the_old_flat_timeout(monkeypatch, mod
 @pytest.mark.parametrize("mod,handler,result_line", _TARGETS)
 def test_absolute_ceiling_still_fires_despite_continuous_activity(monkeypatch, mod, handler, result_line):
     """The safety net: something that never goes idle but also never
-    finishes must still be stopped eventually."""
+    finishes must still be stopped eventually — after the inspector says stuck."""
     lines = ['{"type":"assistant","message":{"content":[]}}'] * 100
     delays = [0.05] * 100  # keeps resetting the idle clock forever
     _patch(monkeypatch, mod, lines=lines, delays=delays, idle=5.0, total=0.6, hangs_after=True)
     started = time.monotonic()
     out = handler("do something")
     elapsed = time.monotonic() - started
-    assert "ran for the maximum" in out
-    assert "still producing output" in out
+    assert "ran past" in out
+    assert "inspector judged it stuck" in out
     assert elapsed < 3.0, f"took {elapsed:.1f}s to enforce a 0.6s ceiling"
+
+
+@pytest.mark.parametrize("mod,handler,result_line", _TARGETS)
+def test_progress_verdict_extends_instead_of_killing(monkeypatch, mod, handler, result_line):
+    """If the inspector says PROGRESS, the process must keep running and be
+    allowed to finish after the original idle window."""
+    lines = [
+        '{"type":"assistant","message":{"content":[]}}',
+        result_line,
+    ]
+    # First line immediate; result arrives after what WOULD have been an idle
+    # kill (0.5s) if we hadn't extended — 0.9s total from start.
+    delays = [0.0, 0.9]
+    _patch(
+        monkeypatch, mod,
+        lines=lines, delays=delays,
+        idle=0.5, total=10.0, hangs_after=False,
+        inspector=_progress,
+    )
+    out = handler("do something")
+    assert out == "done", f"progress extension should have let it finish: {out!r}"
 
 
 @pytest.mark.parametrize("mod,handler,result_line", _TARGETS)

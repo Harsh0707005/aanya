@@ -20,13 +20,20 @@ import pytest
 
 from orchestrator.tasks import progress as task_progress
 from orchestrator.terminal import sessions
+from orchestrator.timeout_inspector import InspectionResult
 from orchestrator.tools import wait_for as wait_for_mod
 
 
 @pytest.fixture(autouse=True)
-def _clean_sessions():
+def _clean_sessions(monkeypatch):
     sessions.destroy_all()
     task_progress.set_current(None)
+    # wait_for timeout tests must not call a live LLM / hang on PROGRESS.
+    monkeypatch.setattr(
+        wait_for_mod,
+        "should_extend",
+        lambda *a, **k: (False, InspectionResult(stuck=True, reason="test forced stuck")),
+    )
     yield
     sessions.destroy_all()
     task_progress.set_current(None)

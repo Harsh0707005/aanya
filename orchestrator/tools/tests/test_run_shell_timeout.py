@@ -14,7 +14,21 @@ the shell is killing the command.
 
 import time
 
+import pytest
+
 import orchestrator.tools.run_shell as run_shell
+from orchestrator.timeout_inspector import InspectionResult
+
+
+@pytest.fixture(autouse=True)
+def _timeout_inspector_says_stuck(monkeypatch):
+    """Timeout tests must kill at the deadline, not hang on a PROGRESS
+    extension from a live (or flaky) LLM call."""
+    monkeypatch.setattr(
+        run_shell,
+        "should_extend",
+        lambda *a, **k: (False, InspectionResult(stuck=True, reason="test forced stuck")),
+    )
 
 
 def _timed(command, timeout, monkeypatch):

@@ -7,6 +7,12 @@ import threading
 import time
 from pathlib import Path
 
+from ..timeout_inspector import (
+    DEFAULT_EXTENSION_GRACE_SECONDS,
+    DEFAULT_MAX_EXTENSIONS,
+    TimeoutInspectionContext,
+    should_extend,
+)
 from .base import Tool
 from .registry import register
 
@@ -178,6 +184,12 @@ def execute(
 
     timed_out = False
     cancelled = False
+    timeout_diagnosis = ""
+    # Mutable deadline + extension counter so the watchdog can grant grace
+    # without killing when the LLM says the command is still progressing.
+    deadline = [time.monotonic() + timeout]
+    extensions_used = [0]
+    started = time.monotonic()
 
     def _kill_tree() -> None:
         """Kill the shell AND anything it started.
@@ -200,20 +212,59 @@ def execute(
     # Poll (not subprocess.run(timeout=...)) so a cancel_event set mid-command
     # (the user cancelled the task this shell call belongs to) kills it
     # promptly instead of only the fixed timeout being able to stop it — same
-    # pattern as cursor_agent/claude_code.
+    # pattern as cursor_agent/claude_code. Hitting the deadline no longer
+    # auto-kills: the default LLM inspects first (stuck → kill, progress →
+    # extend the deadline and leave the process running).
     def _watchdog() -> None:
-        nonlocal timed_out, cancelled
-        deadline = time.monotonic() + timeout
+        nonlocal timed_out, cancelled, timeout_diagnosis
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 _kill_tree()
                 return
-            if time.monotonic() >= deadline:
-                timed_out = True
-                _kill_tree()
-                return
-            time.sleep(0.25)
+            if time.monotonic() < deadline[0]:
+                time.sleep(0.25)
+                continue
+
+            elapsed = time.monotonic() - started
+            extend, result = should_extend(
+                TimeoutInspectionContext(
+                    tool_name="run_shell",
+                    timeout_kind="wall",
+                    elapsed_seconds=elapsed,
+                    configured_timeout_seconds=float(timeout),
+                    command_or_prompt=command,
+                    recent_output=(
+                        "(stdout/stderr not yet available — still attached to "
+                        "the running process; it is alive and has not exited)"
+                    ),
+                    progress_events=[],
+                    extension_round=extensions_used[0],
+                    max_extensions=DEFAULT_MAX_EXTENSIONS,
+                    extra_notes=f"cwd={workdir}; process still running (poll=None)",
+                )
+            )
+            if extend:
+                extensions_used[0] += 1
+                deadline[0] = time.monotonic() + DEFAULT_EXTENSION_GRACE_SECONDS
+                try:
+                    from .. import ui
+
+                    ui.write_line(
+                        ui.sub_status_line(
+                            ui.current_label(),
+                            f"run_shell: still progressing — extending "
+                            f"({extensions_used[0]}/{DEFAULT_MAX_EXTENSIONS}): {result.reason}",
+                        )
+                    )
+                except Exception:
+                    pass
+                continue
+
+            timed_out = True
+            timeout_diagnosis = result.reason
+            _kill_tree()
+            return
 
     watchdog = threading.Thread(target=_watchdog, daemon=True)
     watchdog.start()
@@ -227,7 +278,10 @@ def execute(
     if cancelled:
         return proc.returncode, stdout, stderr, "cancelled"
     if timed_out:
-        return proc.returncode, stdout, stderr, "timeout"
+        # Surface the inspector diagnosis in stderr so callers (and the model)
+        # see why it was stopped, not just that the wall clock expired.
+        note = f"\n[timeout inspector: {timeout_diagnosis}]" if timeout_diagnosis else ""
+        return proc.returncode, stdout, (stderr or "") + note, "timeout"
     return proc.returncode, stdout, stderr, "ok"
 
 

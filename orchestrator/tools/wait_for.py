@@ -21,6 +21,12 @@ import re
 import sys
 import time
 
+from ..timeout_inspector import (
+    DEFAULT_EXTENSION_GRACE_SECONDS,
+    DEFAULT_MAX_EXTENSIONS,
+    TimeoutInspectionContext,
+    should_extend,
+)
 from . import run_shell as _shell
 from .base import Tool
 from .registry import register
@@ -74,11 +80,16 @@ def _wait_for(
     started = time.monotonic()
     attempts = 0
     last = ""
+    extensions_used = 0
+    # Soft budget: hitting it triggers an LLM inspect rather than an immediate
+    # give-up. Extended in place when the inspector says the wait is still
+    # legitimate (e.g. a slow boot that hasn't crossed the finish line yet).
+    budget = timeout
 
     while True:
         attempts += 1
         returncode, stdout, stderr, status = _shell.execute(
-            command, workdir, min(_CHECK_TIMEOUT, timeout), cancel_event
+            command, workdir, min(_CHECK_TIMEOUT, budget), cancel_event
         )
         if status == "cancelled":
             return "(cancelled)"
@@ -112,13 +123,50 @@ def _wait_for(
             )
         except Exception:
             pass  # heartbeat is best-effort — never let it break the actual wait
-        if elapsed + interval >= timeout:
-            return (
-                f"error: condition not met after {elapsed:.0f}s ({attempts} checks). "
-                f"Last output was:\n{last[:_MAX_OUTPUT]}\n"
-                "Decide whether to keep waiting, check something else, or report "
-                "this as blocked — do not simply retry the identical wait."
+        if elapsed + interval >= budget:
+            extend, result = should_extend(
+                TimeoutInspectionContext(
+                    tool_name="wait_for",
+                    timeout_kind="wait",
+                    elapsed_seconds=elapsed,
+                    configured_timeout_seconds=float(timeout),
+                    command_or_prompt=command,
+                    recent_output=last[:_MAX_OUTPUT],
+                    progress_events=[
+                        f"check {attempts}: exit={returncode} status={status}"
+                    ],
+                    extension_round=extensions_used,
+                    max_extensions=DEFAULT_MAX_EXTENSIONS,
+                    extra_notes=(
+                        f"expect={expect!r}; interval={interval}s; "
+                        "this is a polling wait — STUCK means give up, "
+                        "PROGRESS means keep polling longer"
+                    ),
+                )
             )
+            if extend:
+                extensions_used += 1
+                budget = elapsed + DEFAULT_EXTENSION_GRACE_SECONDS
+                try:
+                    from .. import ui
+
+                    ui.write_line(
+                        ui.sub_status_line(
+                            ui.current_label(),
+                            f"waiting: still progressing — extending "
+                            f"({extensions_used}/{DEFAULT_MAX_EXTENSIONS}): {result.reason}",
+                        )
+                    )
+                except Exception:
+                    pass
+                # Fall through to the interval sleep and keep polling.
+            else:
+                return (
+                    f"error: condition not met after {elapsed:.0f}s ({attempts} checks). "
+                    f"Inspector: {result.reason}. Last output was:\n{last[:_MAX_OUTPUT]}\n"
+                    "Decide whether to keep waiting, check something else, or report "
+                    "this as blocked — do not simply retry the identical wait."
+                )
 
         # Sleep in slices so cancellation lands promptly rather than at the end
         # of the interval.
