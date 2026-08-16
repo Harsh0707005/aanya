@@ -224,6 +224,7 @@ def _ask_via_stream(
     voice: bool,
     timeout: float,
     on_activity: ActivityCallback,
+    conversation_id: str | None = None,
 ) -> str:
     """POST /ask/stream and return the answer, printing activity as it arrives.
 
@@ -237,6 +238,8 @@ def _ask_via_stream(
     body: dict = {"text": text}
     if voice:
         body["voice"] = True
+    if conversation_id:
+        body["conversation_id"] = conversation_id
 
     try:
         resp = requests.post(
@@ -372,12 +375,15 @@ def _ask_via_json(
     *,
     voice: bool,
     timeout: float,
+    conversation_id: str | None = None,
 ) -> str:
     """POST /ask (non-streaming) — fallback for older servers / phone UI path."""
     url = f"{_server_url()}/ask"
     body: dict = {"text": text}
     if voice:
         body["voice"] = True
+    if conversation_id:
+        body["conversation_id"] = conversation_id
 
     try:
         resp = requests.post(
@@ -425,6 +431,7 @@ def ask(
     voice: bool = False,
     timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     on_activity: ActivityCallback | None = None,
+    conversation_id: str | None = None,
 ) -> str:
     """Send text to the remote brain and return the final answer.
 
@@ -436,6 +443,10 @@ def ask(
 
     `voice=True` asks the remote brain to load the voice system-prompt
     addendum (brief spoken-style replies). Local STT/TTS still run here.
+
+    ``conversation_id`` ties the exchange to a durable chat thread (same as
+    local ``core.run``) — used to keep voice session continuity across
+    ``aanya-reload`` restarts.
     """
     cleaned = (text or "").strip()
     if not cleaned:
@@ -457,10 +468,19 @@ def ask(
     callback = on_activity or _default_on_activity
     try:
         answer = _ask_via_stream(
-            cleaned, voice=voice, timeout=timeout, on_activity=callback
+            cleaned,
+            voice=voice,
+            timeout=timeout,
+            on_activity=callback,
+            conversation_id=conversation_id,
         )
     except _StreamNotAvailable:
-        answer = _ask_via_json(cleaned, voice=voice, timeout=timeout)
+        answer = _ask_via_json(
+            cleaned,
+            voice=voice,
+            timeout=timeout,
+            conversation_id=conversation_id,
+        )
 
     # After a successful ask: best-effort push (daemon) so the server picks up
     # any local-only rows. Never blocks the answer; AANYA_SYNC=0 disables.

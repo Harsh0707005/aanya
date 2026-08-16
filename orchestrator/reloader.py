@@ -6,6 +6,9 @@ It does **not** rewrite any entrypoint — it wraps the normal launch.
 
 Restarts are safe: memory, schedules, exchanges, and workflows live in
 Postgres. Only in-memory background tasks are lost (same as a manual quit).
+HUD chat turns and the active voice session id are snapshotted under
+``~/.aanya/`` and restored when this supervisor respawns the child with
+``AANYA_IS_RELOAD=1`` — a cold / manual launch still starts fresh.
 
 Usage (auto-reload)::
 
@@ -274,12 +277,29 @@ def _resolve_command(argv: list[str]) -> list[str]:
     return list(argv)
 
 
-def start_child(command: list[str]) -> subprocess.Popen:
-    """Spawn the agent in its own process group (so we can kill the tree)."""
-    _log(f"starting: {' '.join(command)}")
+def start_child(
+    command: list[str],
+    *,
+    is_reload: bool = False,
+) -> subprocess.Popen:
+    """Spawn the agent in its own process group (so we can kill the tree).
+
+    ``is_reload=True`` (set after a file-change kill, not on the first start
+    or a crash-loop respawn) puts ``AANYA_IS_RELOAD=1`` in the child's env so
+    voice/HUD can restore the prior session snapshot. Cold starts omit the
+    flag entirely so a leftover snapshot is discarded rather than restored.
+    """
+    env = os.environ.copy()
+    if is_reload:
+        env["AANYA_IS_RELOAD"] = "1"
+        _log(f"starting (reload): {' '.join(command)}")
+    else:
+        env.pop("AANYA_IS_RELOAD", None)
+        _log(f"starting: {' '.join(command)}")
     return subprocess.Popen(
         command,
         cwd=str(_REPO_ROOT),
+        env=env,
         start_new_session=True,
     )
 
@@ -371,7 +391,9 @@ def run_reloader(
     try:
         while not shutting_down:
             if proc is None:
-                proc = start_child(command)
+                # Capture before resetting: only a file-change kill should
+                # tell the child to restore HUD/session state.
+                proc = start_child(command, is_reload=killed_for_reload)
                 started_at = time.monotonic()
                 killed_for_reload = False
                 pending_reason = None

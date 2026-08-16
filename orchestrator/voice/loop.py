@@ -23,6 +23,25 @@ from .stt import transcribe_pcm16
 from .tts import speak, stop_playback
 from .wake import _strip_wake_word, create_detector
 
+
+def _voice_conversation_id(first_message: str | None = None) -> str | None:
+    """Active durable conversation for this voice process (survives reload).
+
+    Restored from ``reload_session`` after an auto-reload; otherwise created
+    lazily on the first real command so a quiet launch doesn't leave an empty
+    thread in the conversation list.
+    """
+    from .. import conversations, reload_session
+
+    cid = reload_session.conversation_id()
+    if cid:
+        return cid
+    title = conversations.title_from_query(first_message or "Voice session")
+    cid = conversations.create_conversation(title, source="voice")
+    if cid:
+        reload_session.set_conversation_id(cid)
+    return cid
+
 # How long to wait for a cooperatively-cancelled run to actually wind down
 # before giving up on the join (it stops at the next loop-turn boundary, not
 # instantly — see core.run's cancel_event handling).
@@ -462,6 +481,7 @@ def run_forever() -> None:
 
                 def _process() -> None:
                     try:
+                        cid = _voice_conversation_id(command)
                         if remote_client.is_server_mode():
                             # Thin-client mode: the brain runs on the remote
                             # server, so there's no local tool-call loop to
@@ -472,7 +492,9 @@ def run_forever() -> None:
                             # voice=True so the remote loads voice_addendum
                             # (brief spoken replies); STT/TTS stay local.
                             outcome["answer"] = remote_client.ask(
-                                command, voice=True
+                                command,
+                                voice=True,
+                                conversation_id=cid,
                             )
                         else:
                             outcome["answer"] = run(
@@ -481,6 +503,7 @@ def run_forever() -> None:
                                 manager=True,
                                 on_tool_start=_speak_progress,
                                 cancel_event=cancel_event,
+                                conversation_id=cid,
                             )
                     except Exception as exc:  # noqa: BLE001
                         outcome["error"] = exc

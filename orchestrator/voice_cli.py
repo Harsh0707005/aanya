@@ -20,6 +20,7 @@ import threading
 
 from dotenv import load_dotenv
 
+from . import reload_session
 from .voice.loop import run_forever
 
 
@@ -30,6 +31,17 @@ def _hud_wanted() -> bool:
 
 def main() -> None:
     load_dotenv()
+    # Must run before HUD/voice start: consumes AANYA_IS_RELOAD + snapshot on
+    # an auto-reload, or discards leftovers on a cold/manual launch.
+    restored = reload_session.begin_or_restore()
+    if restored:
+        n = len(restored.get("turns") or [])
+        print(
+            f"[voice] restored session after reload "
+            f"({n} HUD turn{'s' if n != 1 else ''}).",
+            file=sys.stderr,
+            flush=True,
+        )
 
     from .hud import available
 
@@ -51,7 +63,7 @@ def main() -> None:
     print("[voice] on-screen HUD active (AANYA_HUD=0 for terminal only).",
           file=sys.stderr, flush=True)
     try:
-        panel.run(on_ready=_start_voice)
+        panel.run(on_ready=_start_voice, restored_snapshot=restored)
     except KeyboardInterrupt:
         print("[voice] stopping.", file=sys.stderr, flush=True)
 

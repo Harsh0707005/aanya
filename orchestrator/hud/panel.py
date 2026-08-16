@@ -40,9 +40,10 @@ Behaviours worth knowing:
     exact same stop mechanism barge-in already uses to cut audio short — so
     there's one stop path in the whole codebase, not two. Hidden in compact
     /pill mode, same as the mute button.
-  * **Main-thread discipline.** Events arrive on the mic, announcer and worker
-    threads; every UI touch is marshalled via AppHelper.callAfter, because
-    AppKit is not thread-safe.
+  * **Reload continuity.** When ``aanya-reload`` respawns this process after
+    a code/config change, HUD turns (and the voice session / conversation id)
+    are restored from ``~/.aanya/reload_session.json``. A normal manual launch
+    still starts with an empty conversation.
 """
 
 import os
@@ -419,8 +420,9 @@ class HudPanel:
 
     def __init__(self):
         # Conversation history lives for the lifetime of the process: it
-        # survives the panel fading out and coming back, and starts empty on
-        # each launch (nothing is persisted to disk).
+        # survives the panel fading out and coming back. On a cold launch it
+        # starts empty; across an aanya-reload restart the prior turns are
+        # restored via reload_session (see restore_from_snapshot).
         self._turns: list[tuple[str, str]] = []
         self._fade_token = 0
         self._pending_kind = None
@@ -433,7 +435,7 @@ class HudPanel:
         # the panel never fully hides; the chevron toggles this manually too.
         self._compact = False
         # Last place the user dropped the pill (screen bottom-left). None →
-        # default top-right. Process-lifetime only — nothing written to disk.
+        # default top-right. Restored across auto-reloads when present.
         self._pill_origin = None
         self._pill_gesture = None
         # Tracks whether the skip button is currently shown, so repeated
@@ -609,6 +611,51 @@ class HudPanel:
         self._turns.append((role, text))
         del self._turns[:-_TURN_LIMIT]
         self._render_log()
+        # Snapshot for aanya-reload continuity — best-effort, never breaks UI.
+        try:
+            from .. import reload_session
+
+            reload_session.note_turn(role, text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def restore_from_snapshot(self, snapshot: dict | None) -> None:
+        """Replay prior HUD turns after an auto-reload. No-op on cold start."""
+        if not snapshot:
+            return
+        raw_turns = snapshot.get("turns") or []
+        restored: list[tuple[str, str]] = []
+        for item in raw_turns:
+            if isinstance(item, dict):
+                role = str(item.get("role") or "").strip()
+                text = str(item.get("text") or "").strip()
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                role, text = str(item[0]).strip(), str(item[1]).strip()
+            else:
+                continue
+            if role and text:
+                restored.append((role, text))
+        if not restored:
+            return
+        self._turns = restored[-_TURN_LIMIT:]
+        self._render_log()
+        origin = snapshot.get("pill_origin")
+        if isinstance(origin, (list, tuple)) and len(origin) == 2:
+            try:
+                self._pill_origin = (float(origin[0]), float(origin[1]))
+            except (TypeError, ValueError):
+                pass
+        # Show the restored conversation briefly so the reload doesn't look
+        # like a blank launch.
+        self.wake()
+        self.set_status("restored")
+        self._schedule_fade("notice", 2.0, _GHOST_HOLD_S)
+        try:
+            from .. import reload_session
+
+            reload_session.replace_turns(self._turns)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _render_log(self):
         body = NSMutableAttributedString.alloc().init()
@@ -1076,6 +1123,12 @@ class HudPanel:
         if g["dragging"]:
             origin = self._panel.frame().origin
             self._pill_origin = (float(origin.x), float(origin.y))
+            try:
+                from .. import reload_session
+
+                reload_session.set_pill_origin(self._pill_origin)
+            except Exception:  # noqa: BLE001
+                pass
             return
         action = g["action"]
         if action == "unmute":
@@ -1321,16 +1374,21 @@ def install(panel) -> None:
     events.subscribe(on_event)
 
 
-def run(on_ready=None) -> None:
+def run(on_ready=None, restored_snapshot=None) -> None:
     """Own the main thread with the AppKit run loop.
 
     The voice loop runs on a background thread instead — AppKit requires the
     main thread for any UI, and that ordering is the single structural change
     the HUD imposes on the app.
+
+    ``restored_snapshot`` is the dict from ``reload_session.begin_or_restore()``
+    when this process was respawned by ``aanya-reload``; cold starts pass None.
     """
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(_ACTIVATION_ACCESSORY)  # no Dock icon
     panel = create_panel()
+    if restored_snapshot:
+        panel.restore_from_snapshot(restored_snapshot)
     install(panel)
     _install_interrupt_handling()
     if on_ready is not None:
