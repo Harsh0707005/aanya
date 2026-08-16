@@ -157,7 +157,8 @@ def test_run_task_logs_activity_automatically(monkeypatch):
     task_progress is only the optional enrichment on top."""
 
     def fake_core_run(request, voice=True, source=None, cancel_event=None,
-                       exclude_tools=None, on_tool_start=None, on_tool_result=None):
+                       thought_source=None, exclude_tools=None,
+                       on_tool_start=None, on_tool_result=None):
         on_tool_start("run_shell")
         on_tool_result("run_shell", "ok: did the thing")
         on_tool_start("web_search")
@@ -193,7 +194,8 @@ def test_run_task_sets_progress_context_for_task_progress_tool(monkeypatch):
     seen = {}
 
     def fake_core_run(request, voice=True, source=None, cancel_event=None,
-                       exclude_tools=None, on_tool_start=None, on_tool_result=None):
+                       thought_source=None, exclude_tools=None,
+                       on_tool_start=None, on_tool_result=None):
         seen["task_id"] = task_progress.current_task_id()
         return "done"
 

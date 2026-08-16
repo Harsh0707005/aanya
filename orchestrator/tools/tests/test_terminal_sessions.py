@@ -240,7 +240,8 @@ def test_runner_teardown_hook_destroys_session_on_task_end(monkeypatch):
     opened_owner: list[str] = []
 
     def fake_core_run(request, voice=True, source=None, cancel_event=None,
-                      exclude_tools=None, on_tool_start=None, on_tool_result=None):
+                      thought_source=None, exclude_tools=None,
+                      on_tool_start=None, on_tool_result=None):
         owner = sessions.current_owner()
         opened_owner.append(owner)
         assert owner != "manager", "worker must resolve to its task id, not manager"

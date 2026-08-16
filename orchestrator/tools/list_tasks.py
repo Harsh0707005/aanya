@@ -17,6 +17,15 @@ def _list_tasks() -> str:
                 line += f" — error: {s['error']}"
             elif s["status"] == "running" and s["current_step"]:
                 line += f" — now: {s['current_step']}"
+            thoughts = s.get("thoughts") or {}
+            pending = thoughts.get("pending") or 0
+            undelivered = thoughts.get("undelivered") or 0
+            if pending > 0:
+                line += f" — {pending} thought(s) from you waiting to be delivered"
+            elif undelivered > 0:
+                line += (
+                    f" — {undelivered} thought(s) arrived after it finished (not delivered)"
+                )
             lines.append(line)
 
     # Cross-session tasks: rows this SAME process didn't create, so they're

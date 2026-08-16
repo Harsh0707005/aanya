@@ -30,7 +30,9 @@ _MAX_PARALLEL = 5
 _WATCHDOG_SECONDS = 240  # 4 min: fire a one-shot "still working" notice, do NOT cancel
 
 # Names of the manager-only tools workers must NOT see (no nested task-spawning).
-MANAGER_ONLY_TOOLS = {"start_task", "list_tasks", "task_status", "cancel_task", "resume_task"}
+MANAGER_ONLY_TOOLS = {
+    "start_task", "list_tasks", "task_status", "cancel_task", "resume_task", "send_thought",
+}
 
 # The reviewer + adjudication loop runs ONLY for code-specific tasks — ones
 # that built a tool or changed/updated code. Those are where an independent
@@ -127,6 +129,36 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
         print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
 
 
+def _surface_undelivered(task: Task) -> str:
+    """If any thoughts arrived too late to be delivered, log them on the
+    activity trail and return a short detail string for the completion event.
+    Empty string when there are none — callers must not pass a non-empty
+    detail in that case (existing event payloads stay byte-identical)."""
+    items = [i["text"] for i in task.inbox if not i["delivered"]]
+    if not items:
+        return ""
+    snippet = items[0][:160] + ("..." if len(items[0]) > 160 else "")
+    more = f" (+{len(items)-1} more)" if len(items) > 1 else ""
+    _registry.add_activity(
+        task.id,
+        f"your thought arrived after the task ended, not delivered: {snippet}{more}",
+    )
+    return (
+        f"{len(items)} thought(s) from the user arrived after the task ended "
+        f"and were not delivered{more}"
+    )
+
+
+def _emit_terminal(kind: str, task: Task) -> None:
+    """Emit a terminal event, attaching undelivered-thought detail only when
+    there actually are undelivered thoughts (no payload change otherwise)."""
+    detail = _surface_undelivered(task)
+    if detail:
+        _emit(kind, task, detail)
+    else:
+        _emit(kind, task)
+
+
 def dispatch(
     title: str,
     request: str,
@@ -177,7 +209,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | 
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _persist(task, source)
-            _emit("cancelled", task)
+            _emit_terminal("cancelled", task)
             return
 
         _registry.update(task.id, status=TaskStatus.RUNNING, started_at=time.time())
@@ -219,12 +251,16 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | 
                 failure_announced = True
                 _emit("tool_failed", task, tool_name)
 
+        def _thought_source() -> list[str]:
+            return _registry.drain_thoughts(task.id)
+
         try:
             result = core_run(
                 task.request,
                 voice=voice,
                 source=source,
                 cancel_event=task.cancel_event,
+                thought_source=_thought_source,
                 exclude_tools=MANAGER_ONLY_TOOLS,
                 on_tool_start=_on_tool_start,
                 on_tool_result=_on_tool_result,
@@ -235,20 +271,20 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | 
                 task.id, status=TaskStatus.FAILED, error=str(exc), finished_at=time.time()
             )
             _persist(task, source)
-            _emit("failed", task)
+            _emit_terminal("failed", task)
             return
 
         watchdog.cancel()
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _persist(task, source)
-            _emit("cancelled", task)
+            _emit_terminal("cancelled", task)
         elif not (used_tools & CODE_TOOLS):
             # Not a code task (no tool-build / code change) — skip review; it's
             # only worth the cost on generated/changed code.
             _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
             _persist(task, source)
-            _emit("done", task)
+            _emit_terminal("done", task)
         else:
             # Code task: independent reviewer sub-agent — an unbiased pass over
             # the generated/changed code to catch bugs/failure before reporting.
@@ -264,7 +300,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | 
                 if task.cancel_event.is_set():
                     _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
                     _persist(task, source)
-                    _emit("cancelled", task)
+                    _emit_terminal("cancelled", task)
                     return
                 result = adjudicate(task.request, result, note, source=source)
                 rechecked = True
@@ -277,7 +313,7 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | 
                 finished_at=time.time(),
             )
             _persist(task, source)
-            _emit("done", task)
+            _emit_terminal("done", task)
     finally:
         # Each background task gets its own PTY session (keyed by task id);
         # tear it down here so a long-running process started mid-task can't

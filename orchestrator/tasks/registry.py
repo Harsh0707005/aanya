@@ -54,6 +54,11 @@ class Task:
     # Survives past a terminal status, so "what did it just finish doing" still
     # answers something after done/failed/cancelled.
     activity: list[dict] = field(default_factory=list, repr=False)
+    # Per-task thought inbox (hint mode): ordered list of
+    # {"text": str, "delivered": bool, "ts": float}. The manager posts via
+    # send_thought; the worker drains at the top of each loop turn. In-memory
+    # only — same lifetime as cancel_event (does not survive a restart).
+    inbox: list[dict] = field(default_factory=list, repr=False)
 
     def is_terminal(self) -> bool:
         return self.status in _TERMINAL
@@ -66,6 +71,11 @@ class Task:
     def summary(self) -> dict:
         """Compact, human/LLM-friendly view (no threading internals)."""
         now = time.time()
+        undelivered_count = sum(1 for i in self.inbox if not i["delivered"])
+        if self.is_terminal():
+            thoughts = {"pending": 0, "undelivered": undelivered_count}
+        else:
+            thoughts = {"pending": undelivered_count, "undelivered": 0}
         return {
             "id": self.id,
             "title": self.title,
@@ -80,6 +90,7 @@ class Task:
                 {"seconds_ago": round(max(0.0, now - a["ts"]), 1), "message": a["message"]}
                 for a in self.activity
             ],
+            "thoughts": thoughts,
         }
 
 
@@ -129,7 +140,45 @@ class TaskRegistry:
             task = self._tasks.get(task_id)
             if task is None:
                 return False
-            task.activity.append({"ts": time.time(), "message": message[:300]})
-            if len(task.activity) > _MAX_ACTIVITY:
-                del task.activity[: len(task.activity) - _MAX_ACTIVITY]
+            self._append_activity_unlocked(task, message)
             return True
+
+    def _append_activity_unlocked(self, task: Task, message: str) -> None:
+        """Caller must already hold self._lock."""
+        task.activity.append({"ts": time.time(), "message": message[:300]})
+        if len(task.activity) > _MAX_ACTIVITY:
+            del task.activity[: len(task.activity) - _MAX_ACTIVITY]
+
+    def post_thought(self, task_id: str, text: str) -> dict:
+        """Append a thought to a task's inbox. Even for a terminal task the
+        thought is recorded (as undelivered) — never silently dropped.
+        Returns {"found": bool, "terminal": bool}; {"found": False} alone
+        when the id isn't in the registry."""
+        text = (text or "").strip()
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return {"found": False}
+            terminal = task.is_terminal()
+            task.inbox.append({"text": text, "delivered": False, "ts": time.time()})
+            return {"found": True, "terminal": terminal}
+
+    def drain_thoughts(self, task_id: str) -> list[str]:
+        """Mark every undelivered inbox entry delivered and return their
+        texts FIFO. Cheap (lock + list walk). Returns [] if the task is
+        missing, already terminal (late thoughts stay undelivered), or the
+        inbox is empty — so a task that never receives thoughts is a no-op."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.is_terminal():
+                return []
+            out: list[str] = []
+            for entry in task.inbox:
+                if entry["delivered"]:
+                    continue
+                entry["delivered"] = True
+                text = entry["text"]
+                out.append(text)
+                snippet = text[:160] + ("..." if len(text) > 160 else "")
+                self._append_activity_unlocked(task, f"delivered your thought: {snippet}")
+            return out

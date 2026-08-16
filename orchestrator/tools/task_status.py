@@ -41,6 +41,15 @@ def _task_status(task_id: str) -> str:
         out += f" Error: {s['error']}"
     if s["current_step"]:
         out += f" Currently/last: {s['current_step']}"
+    thoughts = s.get("thoughts") or {}
+    pending = thoughts.get("pending") or 0
+    undelivered = thoughts.get("undelivered") or 0
+    if pending > 0:
+        out += f" Thoughts: {pending} waiting to be delivered"
+    elif undelivered > 0:
+        out += (
+            f" Thoughts: {undelivered} undelivered (arrived after the task ended)"
+        )
     activity = s["recent_activity"]
     if activity:
         out += "\nRecent activity (most recent last):\n" + "\n".join(

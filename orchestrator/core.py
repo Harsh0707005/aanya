@@ -372,6 +372,7 @@ def run(
     manager: bool = False,
     source: str | None = None,
     cancel_event: "threading.Event | None" = None,
+    thought_source: Callable[[], list[str]] | None = None,
     exclude_tools: set[str] | None = None,
     conversation_id: str | None = None,
 ) -> str:
@@ -508,7 +509,7 @@ def run(
             provider, provider_name, messages, system, query, source,
             voice, on_tool_start, on_tool_result, cancel_event, excluded,
             unlocked_tools, actions_taken, action_records, scratch_key, attempts,
-            conversation_id,
+            conversation_id, thought_source=thought_source,
         )
     finally:
         busy_marker.leave()
@@ -521,6 +522,7 @@ def _run_loop(
     voice, on_tool_start, on_tool_result, cancel_event, excluded,
     unlocked_tools, actions_taken, action_records, scratch_key, attempts,
     conversation_id=None,
+    thought_source: Callable[[], list[str]] | None = None,
 ) -> str:
     from .memory import scratchpad
 
@@ -535,6 +537,27 @@ def _run_loop(
         # stops at the next step boundary rather than mid-tool.
         if cancel_event is not None and cancel_event.is_set():
             return "(cancelled)"
+
+        # Thought injection (hint mode): drain any mid-flight notes the
+        # manager posted into this worker's inbox and append them as a fresh
+        # user message before the next model decision. No thoughts → no
+        # message → behaviour identical to before. Failures here must never
+        # break or slow the loop.
+        if thought_source is not None:
+            try:
+                thoughts = thought_source()
+            except Exception:
+                thoughts = []
+            if thoughts:
+                block = "\n".join(f"{i+1}. {t}" for i, t in enumerate(thoughts))
+                messages.append(Message(role="user", content=(
+                    "THOUGHT(S) FROM THE USER — delivered mid-task while you were working:\n\n"
+                    + block
+                    + "\n\nThis is fresh guidance from the user for the CURRENT task, not a new "
+                    "task. Incorporate it now: acknowledge it in your live progress (call the "
+                    "task_progress tool with a short 'got your note, adjusting plan' update) and "
+                    "adjust your plan if needed, then continue."
+                )))
 
         # Re-read each turn: a tool built by create_tool mid-run must appear here.
         tools = _build_tool_list(unlocked_tools, excluded, query)
