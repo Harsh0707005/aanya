@@ -416,6 +416,12 @@ def run_forever() -> None:
                         print(ui.listening_indicator(), file=sys.stderr, flush=True)
                         events.publish("state", phase="listening")
                         command = detector.listen_for_command()
+                        # Mute flipped while we were inside listen_for_command
+                        # (the normal idle state). Detectors abort with "" —
+                        # don't treat that as "wake word with no command", just
+                        # loop back so _wait_while_muted parks until unmute.
+                        if muted.is_set():
+                            continue
                 if not command.strip():
                     _status("heard the wake word but no command — listening again.")
                     events.publish("state", phase="idle")

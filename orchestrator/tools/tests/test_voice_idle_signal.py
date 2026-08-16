@@ -39,6 +39,7 @@ def test_porcupine_command_capture_is_busy_but_the_idle_wait_is_not(monkeypatch)
 
     def fake_wait():
         seen["wait"] = _mine()
+        return True  # wake word fired (Porcupine wait now returns bool)
 
     monkeypatch.setattr(det, "_wait_for_wake_word", fake_wait)
     monkeypatch.setattr(wake_mod, "record_utterance", lambda *a, **k: b"\x00\x00")

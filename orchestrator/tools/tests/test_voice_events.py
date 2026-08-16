@@ -266,6 +266,159 @@ def test_loop_checks_mute_before_listen_for_command():
     assert wait_at < listen_at
 
 
+def test_loop_rechecks_mute_after_listen_for_command():
+    """Mute while already inside listen_for_command must not be treated as an
+    empty command — the loop must jump straight back to the choke point."""
+    import inspect
+
+    from orchestrator.voice import loop
+
+    src = inspect.getsource(loop.run_forever)
+    assert "if muted.is_set():" in src
+    # The re-check must sit between listen_for_command and the empty-command
+    # "heard the wake word but no command" path.
+    listen_at = src.index("detector.listen_for_command()")
+    recheck_at = src.index("if muted.is_set():", listen_at)
+    empty_at = src.index("heard the wake word but no command")
+    assert listen_at < recheck_at < empty_at
+
+
+def test_detectors_abort_listen_when_muted():
+    """Every wake detector must check muted mid-listen, not only the outer loop.
+
+    Idle is spent INSIDE listen_for_command, so a pre-call choke point alone
+    leaves the mic live while the HUD looks muted.
+    """
+    import inspect
+
+    from orchestrator.voice import wake
+
+    for cls in (
+        wake.PorcupineWakeDetector,
+        wake.OpenWakeWordDetector,
+        wake.FallbackWakeDetector,
+    ):
+        src = inspect.getsource(cls.listen_for_command)
+        assert "muted.is_set()" in src, f"{cls.__name__} must check muted"
+        assert 'return ""' in src, f"{cls.__name__} must abort with empty string"
+
+
+def test_openwakeword_wait_returns_none_when_muted():
+    """_wait_for_wake_word must abort with None (not fire) when muted mid-scan."""
+    import inspect
+
+    from orchestrator.voice.wake import OpenWakeWordDetector
+
+    src = inspect.getsource(OpenWakeWordDetector._wait_for_wake_word)
+    assert "muted.is_set()" in src
+    assert "return None" in src
+
+
+def test_openwakeword_listen_aborts_when_wait_returns_none(monkeypatch):
+    """Muted mid-wait must not proceed to record_utterance or STT."""
+    from orchestrator.voice import audio
+    from orchestrator.voice.wake import OpenWakeWordDetector
+
+    audio.muted.clear()
+    det = object.__new__(OpenWakeWordDetector)
+    det.last_wake_peak = 0.0
+    recorded = []
+
+    monkeypatch.setattr(det, "_wait_for_wake_word", lambda: None)
+    monkeypatch.setattr(
+        "orchestrator.voice.wake.record_utterance",
+        lambda *a, **k: recorded.append("recorded") or b"\x00\x00",
+    )
+    monkeypatch.setattr(
+        "orchestrator.voice.wake.transcribe_pcm16",
+        lambda *_: (_ for _ in ()).throw(AssertionError("must not transcribe")),
+    )
+
+    assert det.listen_for_command() == ""
+    assert recorded == [], "must not open a capture after a muted abort"
+
+
+def test_fallback_listen_aborts_immediately_when_muted(monkeypatch):
+    from orchestrator.voice import audio
+    from orchestrator.voice.wake import FallbackWakeDetector
+
+    audio.muted.set()
+    try:
+        called = []
+        monkeypatch.setattr(
+            "orchestrator.voice.wake.record_utterance",
+            lambda *a, **k: called.append(1) or b"\x00\x00",
+        )
+        assert FallbackWakeDetector().listen_for_command() == ""
+        assert called == [], "must not record while muted"
+    finally:
+        audio.muted.clear()
+
+
+def test_record_utterance_returns_empty_when_muted_mid_capture(monkeypatch):
+    """Partial audio captured before mute must be discarded, not transcribed."""
+    import time
+    import types
+
+    from orchestrator.tools.tests.audio_fixtures import speech_like
+    from orchestrator.voice import audio
+
+    class _LoudThenMute:
+        def __init__(self):
+            self.i = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n):
+            self.i += 1
+            time.sleep(0.001)
+            if self.i == 15:
+                audio.muted.set()
+            return speech_like(n, level=5000.0).astype("int16"), False
+
+    audio.muted.clear()
+    monkeypatch.setattr(
+        audio, "sd", types.SimpleNamespace(InputStream=lambda **kw: _LoudThenMute())
+    )
+    try:
+        pcm = audio.record_utterance()
+        assert pcm == b"", "muted mid-capture must discard the partial utterance"
+    finally:
+        audio.muted.clear()
+
+
+def test_record_utterance_skips_entirely_when_already_muted(monkeypatch):
+    import types
+
+    from orchestrator.voice import audio
+
+    class _ShouldNotOpen:
+        def __init__(self):
+            raise AssertionError("must not open the mic while already muted")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n):
+            raise AssertionError("must not read the mic while muted")
+
+    audio.muted.set()
+    monkeypatch.setattr(
+        audio, "sd", types.SimpleNamespace(InputStream=lambda **kw: _ShouldNotOpen())
+    )
+    try:
+        assert audio.record_utterance() == b""
+    finally:
+        audio.muted.clear()
+
+
 def test_hud_idle_fade_respects_muted_pill():
     """While muted, finishing an idle fade must not order the panel out."""
     import inspect

@@ -22,12 +22,16 @@ Behaviours worth knowing:
   * **Three opacity states.** Active while something is happening, a faint
     ghost once idle so you can still glance back at what was said, then gone.
   * **Mute / mini pill.** A HUD mute button flips the shared `audio.muted`
-    flag (same Event pattern as `speaking`). While muted the panel never
-    fully hides — it settles on a tiny always-on-top pill; a chevron
-    expands/collapses the full HUD even while muted. Unmuted idle still
-    hides completely, as before. The pill is draggable (press–move–release
-    with a small movement threshold so click-to-unmute and the chevron stay
-    clean); drop position is kept for the process lifetime.
+    flag (same Event pattern as `speaking`). Wake detectors and
+    `record_utterance` abort when the flag is set — including when mute is
+    flipped mid-listen (the common case: idle is spent inside
+    `listen_for_command`, so a pre-call choke point alone is not enough).
+    While muted the panel never fully hides — it settles on a tiny
+    always-on-top pill; a chevron expands/collapses the full HUD even while
+    muted. Unmuted idle still hides completely, as before. The pill is
+    draggable (press–move–release with a small movement threshold so
+    click-to-unmute and the chevron stay clean); drop position is kept for
+    the process lifetime.
   * **Skip button.** A small control, centered in the header, shown ONLY
     while `audio.speaking` is set (polled, not just event-driven — a short
     tool-progress phrase like "Reading that file." sets that flag directly

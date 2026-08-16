@@ -29,7 +29,9 @@ speaking = threading.Event()
 
 # Set while the user has muted aanya from the HUD. Default clear (unmuted).
 # Shared the same way as `speaking`: the HUD toggles it; the voice loop reads
-# it at the listen choke point and skips wake-word detection until cleared.
+# it at the listen choke point AND every wake detector / record_utterance
+# checks it mid-listen so muting while already inside listen_for_command
+# (the normal idle state) aborts capture instead of only looking muted.
 # Fail-safe: if the HUD never loads or errors, this stays clear and listening
 # continues normally. Does NOT tear down the mic/audio pipeline — warm standby.
 muted = threading.Event()
@@ -433,6 +435,10 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
     block_size = int(SAMPLE_RATE * block_ms / 1000)
     max_blocks = int(_MAX_UTTERANCE_S * 1000 / block_ms)
 
+    # Already muted before we start — do not open the mic at all.
+    if muted.is_set():
+        return b""
+
     endpointer = _Endpointer(block_ms, speaker_level=speaker_level)
     frames: list[np.ndarray] = []
 
@@ -449,6 +455,11 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
             blocksize=block_size,
         ) as stream:
             while len(frames) < max_blocks:
+                # Mute mid-capture: drop everything. The outer voice loop
+                # parks at _wait_while_muted until unmuted — returning any
+                # partial audio here would still get transcribed/processed.
+                if muted.is_set():
+                    return b""
                 # An explicit "done" ends the capture immediately, with no
                 # silence wait and no minimum-length check — the user said
                 # stop, so whatever has been captured is the command.
@@ -476,7 +487,7 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
         capture_active.clear()
         stop_requested.clear()
 
-    if not frames:
+    if muted.is_set() or not frames:
         return b""
     return np.concatenate(frames).astype(np.int16).tobytes()
 

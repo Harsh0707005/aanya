@@ -238,6 +238,10 @@ class BargeInMonitor:
             with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
                                 dtype="int16", blocksize=step) as stream:
                 while not self._stop.is_set():
+                    # Mute means do not listen at all — including over TTS.
+                    from .audio import muted
+                    if muted.is_set():
+                        return
                     data, _overflow = stream.read(step)
                     data = data.reshape(-1)
                     energy = _rms(data)

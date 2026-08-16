@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .. import busy_marker
 from . import aec
-from .audio import SAMPLE_RATE, _rms, record_utterance, speaking
+from .audio import SAMPLE_RATE, _rms, muted, record_utterance, speaking
 from .stt import transcribe_pcm16
 
 _MODELS_DIR = Path(__file__).parent / "models"
@@ -86,7 +86,8 @@ class PorcupineWakeDetector:
         keyword_path = _ensure_porcupine_keyword(access_key)
         self._porcupine = pvporcupine.create(access_key=access_key, keyword_paths=[keyword_path])
 
-    def _wait_for_wake_word(self) -> None:
+    def _wait_for_wake_word(self) -> bool:
+        """Block until the wake word fires. Returns False if muted mid-wait."""
         import sounddevice as sd
 
         # AEC's tap + Speex filter are hardwired to audio.SAMPLE_RATE
@@ -103,20 +104,30 @@ class PorcupineWakeDetector:
             blocksize=self._porcupine.frame_length,
         ) as stream:
             while True:
+                # Mute mid-listen must abort back to the loop choke point —
+                # otherwise the HUD looks muted while we keep detecting.
+                if muted.is_set():
+                    return False
                 block, _overflow = stream.read(self._porcupine.frame_length)
                 block = block.reshape(-1)
                 if use_aec:
                     block = aec.cancel_echo(block)
                 if self._porcupine.process(block) >= 0:
-                    return
+                    return True
 
     def listen_for_command(self) -> str:
-        self._wait_for_wake_word()
+        if muted.is_set() or not self._wait_for_wake_word():
+            return ""
+        if muted.is_set():
+            return ""
         # Busy only from HERE — the wake word is already confirmed, so this is
         # genuinely capturing something addressed to aanya. The wait above is
         # the idle state a reload is supposed to be free to happen during.
         with busy_marker.busy():
-            return transcribe_pcm16(record_utterance())
+            pcm = record_utterance()
+            if muted.is_set() or not pcm:
+                return ""
+            return transcribe_pcm16(pcm)
 
     def close(self) -> None:
         self._porcupine.delete()
@@ -230,11 +241,12 @@ class OpenWakeWordDetector:
         aanya's own voice coming back through the mic."""
         return WakeScorer(self, min_peak)
 
-    def _wait_for_wake_word(self) -> bytes:
+    def _wait_for_wake_word(self) -> bytes | None:
         """Blocks until the wake word fires; returns the trailing
         `_LEAD_IN_SECONDS` of the rolling buffer at that moment, as raw
         PCM16 bytes — this is the part that would otherwise be silently
-        lost."""
+        lost. Returns None if muted mid-wait (abort to the loop choke point).
+        """
         import numpy as np
         import sounddevice as sd
 
@@ -250,6 +262,8 @@ class OpenWakeWordDetector:
             blocksize=self._STEP_SAMPLES,
         ) as stream:
             while True:
+                if muted.is_set():
+                    return None
                 block, _overflow = stream.read(self._STEP_SAMPLES)
                 block = block.reshape(-1)
                 # While aanya is speaking, drain the mic but keep the buffer
@@ -313,12 +327,19 @@ class OpenWakeWordDetector:
         return max(_rms(window[i:i + chunk]) for i in range(0, len(window) - chunk, chunk))
 
     def listen_for_command(self) -> str:
+        if muted.is_set():
+            return ""
         lead_in = self._wait_for_wake_word()
+        # None = muted mid-wait; abort without capturing or transcribing.
+        if lead_in is None or muted.is_set():
+            return ""
         # Same reasoning as PorcupineWakeDetector: busy only starts once the
         # wake word itself has already fired, not during the idle scan above.
         with busy_marker.busy():
             rest = record_utterance(speaker_level=self.last_wake_peak)
-        transcript = transcribe_pcm16(lead_in + rest)
+            if muted.is_set():
+                return ""
+            transcript = transcribe_pcm16(lead_in + rest)
         # The lead-in usually still contains a trailing fragment of "aanya"
         # itself (e.g. Whisper hearing it as "Anya") — strip it if present,
         # same cleanup FallbackWakeDetector does for its own transcripts.
@@ -373,7 +394,14 @@ class FallbackWakeDetector:
 
     def listen_for_command(self) -> str:
         while True:
+            # Mute mid-listen aborts to the outer loop choke point — same as
+            # the dedicated wake detectors. Without this, Fallback keeps
+            # recording+transcribing every utterance while the HUD shows muted.
+            if muted.is_set():
+                return ""
             pcm = record_utterance()
+            if muted.is_set():
+                return ""
             if not pcm:
                 continue
             command = _strip_wake_word(transcribe_pcm16(pcm))
@@ -390,6 +418,8 @@ class FallbackWakeDetector:
             said_at = _rms(np.frombuffer(pcm, dtype=np.int16))
             with busy_marker.busy():
                 rest = record_utterance(speaker_level=said_at)
+            if muted.is_set():
+                return ""
             return transcribe_pcm16(rest)
 
     def close(self) -> None:
