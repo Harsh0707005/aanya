@@ -18,10 +18,21 @@ def _parse_stop(raw: str | None) -> list[str] | None:
     return [s for s in (part.strip() for part in raw.split(",")) if s]
 
 
-def _tool_call(call_id, name, raw):
-    """Build a ToolCall, tolerating arguments the model malformed."""
-    arguments, bad = parse_tool_arguments(raw)
-    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad)
+def _tool_call(call_id, name, arguments_raw, full_raw: dict | None = None):
+    """Build a ToolCall, tolerating arguments the model malformed.
+
+    `full_raw`, when given, is the provider's own tool-call dict verbatim —
+    see ToolCall.raw's docstring (base.py). CRITICAL for Gemini specifically:
+    when the model used internal reasoning to decide on a tool call, it
+    attaches an opaque `extra_content.google.thought_signature` that MUST be
+    echoed back verbatim in the next turn's request or Gemini rejects it with
+    a 400 ("Function call is missing a thought_signature..."). Passing
+    `tc.model_dump()` here (the openai SDK's BaseModel uses `extra="allow"`,
+    so unknown fields like extra_content survive the dump) is what lets
+    _to_openai_messages() round-trip it without this adapter needing to know
+    the field's exact shape."""
+    arguments, bad = parse_tool_arguments(arguments_raw)
+    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad, raw=full_raw)
 
 
 class GeminiProvider(ModelProvider):
@@ -89,7 +100,7 @@ class GeminiProvider(ModelProvider):
 
         choice = result.choices[0]
         tool_calls = [
-            _tool_call(tc.id, tc.function.name, tc.function.arguments)
+            _tool_call(tc.id, tc.function.name, tc.function.arguments, tc.model_dump())
             for tc in (choice.message.tool_calls or [])
         ]
 
@@ -116,6 +127,15 @@ class GeminiProvider(ModelProvider):
 
         Yields `str` deltas for each incremental chunk, then finally the
         terminal `Response` object once the stream ends.
+
+        KNOWN GAP if this ever gets wired up: unlike `complete()`, the
+        resulting ToolCalls here don't get a `raw` dict (there's no single
+        provider response object to `model_dump()` — tool calls are
+        accumulated piecemeal from streamed deltas), so `thought_signature`
+        (see `_tool_call`'s docstring) would NOT round-trip and a
+        multi-turn tool-calling conversation over this path would hit the
+        same 400 `complete()` used to hit before that fix. Not worth solving
+        for a path nothing calls; revisit if that changes.
         """
         kwargs = self._sampling_kwargs()
         if tools:

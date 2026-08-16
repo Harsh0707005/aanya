@@ -14,6 +14,18 @@ class ToolCall:
     # — a worker died outright with "Extra data: line 1 column 946", which
     # named neither the tool nor the problem.
     raw_arguments: str | None = None
+    # The exact provider-returned representation of this tool call, if the
+    # adapter chose to keep it — lets a NEXT turn round-trip provider-specific
+    # extensions (fields the canonical id/name/arguments shape has no place
+    # for) back into the request untouched, without every provider needing
+    # bespoke handling for whatever the other one invented. Concretely: Gemini
+    # attaches an opaque `extra_content.google.thought_signature` to each tool
+    # call when the model used internal reasoning to decide on it, and REJECTS
+    # the next request with a 400 if that signature isn't echoed back exactly
+    # when replaying the assistant's own prior tool-call message. None for any
+    # adapter that doesn't populate it (e.g. Claude, which has its own message
+    # shape entirely) — never required, just preserved when available.
+    raw: dict | None = None
 
 
 @dataclass

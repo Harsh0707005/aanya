@@ -29,7 +29,12 @@ def _make_response(
 
 def _make_tool_call(call_id: str, name: str, arguments: dict) -> SimpleNamespace:
     function = SimpleNamespace(name=name, arguments=json.dumps(arguments))
-    return SimpleNamespace(id=call_id, function=function)
+    tc = SimpleNamespace(id=call_id, type="function", function=function)
+    tc.model_dump = lambda: {
+        "id": call_id, "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+    return tc
 
 
 def _request_error(status_code: int, exc_cls, message: str):
@@ -112,7 +117,13 @@ def test_complete_with_tool_calls(mock_openai_cls):
     response = provider.complete([Message(role="user", content="read x.txt")], tools=tools)
 
     assert response.content == ""
-    assert response.tool_calls == [ToolCall(id="call_1", name="read_file", arguments={"path": "/tmp/x.txt"})]
+    assert len(response.tool_calls) == 1
+    tc = response.tool_calls[0]
+    assert (tc.id, tc.name, tc.arguments) == ("call_1", "read_file", {"path": "/tmp/x.txt"})
+    # Same provider-agnostic round-trip preservation Gemini's adapter relies
+    # on (see test_gemini_provider.py's thought_signature tests) — kept
+    # symmetric across every OpenAI-shaped adapter, not just Gemini's.
+    assert tc.raw == tool_call.model_dump()
 
     _, kwargs = mock_client.chat.completions.create.call_args
     assert kwargs["tool_choice"] == "auto"

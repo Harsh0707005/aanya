@@ -27,9 +27,17 @@ def _make_response(
     return result
 
 
-def _make_tool_call(call_id: str, name: str, arguments: dict) -> SimpleNamespace:
+def _make_tool_call(call_id: str, name: str, arguments: dict, extra_content: dict | None = None) -> SimpleNamespace:
     function = SimpleNamespace(name=name, arguments=json.dumps(arguments))
-    return SimpleNamespace(id=call_id, function=function)
+    tc = SimpleNamespace(id=call_id, type="function", function=function)
+    dumped = {
+        "id": call_id, "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+    if extra_content is not None:
+        dumped["extra_content"] = extra_content
+    tc.model_dump = lambda: dumped
+    return tc
 
 
 def _request_error(status_code: int, exc_cls, message: str):
@@ -126,13 +134,62 @@ def test_complete_with_tool_calls(mock_openai_cls):
     response = provider.complete([Message(role="user", content="read x.txt")], tools=tools)
 
     assert response.content == ""
-    assert response.tool_calls == [
-        ToolCall(id="call_1", name="read_file", arguments={"path": "/tmp/x.txt"})
-    ]
+    assert len(response.tool_calls) == 1
+    tc = response.tool_calls[0]
+    assert (tc.id, tc.name, tc.arguments) == ("call_1", "read_file", {"path": "/tmp/x.txt"})
+    # The provider's own tool-call dict is preserved (see thought_signature
+    # round-trip tests below for why this matters), not just id/name/args.
+    assert tc.raw == tool_call.model_dump()
 
     _, kwargs = mock_client.chat.completions.create.call_args
     assert kwargs["tool_choice"] == "auto"
     assert kwargs["tools"][0]["function"]["name"] == "read_file"
+
+
+@patch("orchestrator.providers.gemini_provider.OpenAI")
+@patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=True)
+def test_thought_signature_survives_into_the_next_turns_request(mock_openai_cls):
+    """Real incident, reproduced end-to-end at the adapter level: Gemini
+    attaches extra_content.google.thought_signature to a tool call made with
+    internal reasoning, and 400s the NEXT request if that signature isn't
+    echoed back verbatim when replaying the assistant's own tool-call
+    message. Drives two real GeminiProvider.complete() calls, as core.py's
+    tool-call loop actually does, and inspects the SECOND request's outgoing
+    messages for the signature — not just that .raw got set somewhere."""
+    mock_client = MagicMock()
+    mock_openai_cls.return_value = mock_client
+
+    signature = "Eu8BCuwB-opaque-signature-blob"
+    tool_call = _make_tool_call(
+        "call_1", "get_weather", {"city": "Paris"},
+        extra_content={"google": {"thought_signature": signature}},
+    )
+    mock_client.chat.completions.create.return_value = _make_response(
+        content=None, tool_calls=[tool_call]
+    )
+
+    provider = GeminiProvider()
+    tools = [{"name": "get_weather", "description": "weather", "parameters": {"type": "object"}}]
+
+    turn1 = [Message(role="user", content="weather in Paris?")]
+    response = provider.complete(turn1, tools=tools)
+    tc = response.tool_calls[0]
+
+    # Exactly what core.py's loop does: append the assistant's tool-call
+    # message, then the tool's result, then call complete() again.
+    turn2 = turn1 + [
+        Message(role="assistant", content=response.content, tool_calls=[tc]),
+        Message(role="tool", tool_call_id=tc.id, content="Sunny, 22C"),
+    ]
+    mock_client.chat.completions.create.return_value = _make_response(
+        content="It's sunny and 22C in Paris.", tool_calls=[]
+    )
+    provider.complete(turn2, tools=tools)
+
+    _, kwargs = mock_client.chat.completions.create.call_args
+    assistant_msg = next(m for m in kwargs["messages"] if m.get("role") == "assistant")
+    sent_call = assistant_msg["tool_calls"][0]
+    assert sent_call["extra_content"]["google"]["thought_signature"] == signature
 
 
 @patch("orchestrator.providers.gemini_provider.OpenAI")

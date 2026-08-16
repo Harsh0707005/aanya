@@ -35,10 +35,15 @@ def parse_tool_arguments(text) -> tuple[dict, str | None]:
     return parsed, None
 
 
-def _tool_call(call_id, name, raw):
-    """Build a ToolCall, tolerating arguments the model malformed."""
-    arguments, bad = parse_tool_arguments(raw)
-    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad)
+def _tool_call(call_id, name, arguments_raw, full_raw: dict | None = None):
+    """Build a ToolCall, tolerating arguments the model malformed.
+
+    `full_raw`, when given, is the provider's own tool-call dict verbatim
+    (e.g. `tc.model_dump()`) — see ToolCall.raw's docstring for why this
+    matters (round-tripping provider extensions like Gemini's
+    thought_signature)."""
+    arguments, bad = parse_tool_arguments(arguments_raw)
+    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad, raw=full_raw)
 
 
 def _to_openai_tools(tools: list[dict]) -> list[dict]:
@@ -55,6 +60,27 @@ def _to_openai_tools(tools: list[dict]) -> list[dict]:
     ]
 
 
+def _tool_call_wire(tc: ToolCall) -> dict:
+    """The dict to put in a request's `tool_calls` array for this call.
+
+    Prefers `tc.raw` verbatim when it's present and OpenAI-tool-call-shaped
+    (has a "function" key) — that's the provider's OWN original response
+    object, so replaying it exactly preserves any extension fields the
+    canonical id/name/arguments shape has no place for (see ToolCall.raw's
+    docstring: this is what fixes Gemini's thought_signature 400). Falls
+    back to reconstructing the minimal shape when there's no raw to reuse
+    (Claude-originated calls, or any future adapter that doesn't set it) —
+    same as before this existed, so nothing regresses for the common case.
+    """
+    if isinstance(tc.raw, dict) and isinstance(tc.raw.get("function"), dict):
+        return tc.raw
+    return {
+        "id": tc.id,
+        "type": "function",
+        "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+    }
+
+
 def _to_openai_messages(messages: list[Message]) -> list[dict]:
     out = []
     for m in messages:
@@ -65,14 +91,7 @@ def _to_openai_messages(messages: list[Message]) -> list[dict]:
                 {
                     "role": "assistant",
                     "content": m.content or None,
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
-                        }
-                        for tc in m.tool_calls
-                    ],
+                    "tool_calls": [_tool_call_wire(tc) for tc in m.tool_calls],
                 }
             )
         elif m.role == "user" and m.images:
@@ -121,7 +140,7 @@ class OpenAIProvider(ModelProvider):
 
         choice = result.choices[0]
         tool_calls = [
-            _tool_call(tc.id, tc.function.name, tc.function.arguments)
+            _tool_call(tc.id, tc.function.name, tc.function.arguments, tc.model_dump())
             for tc in (choice.message.tool_calls or [])
         ]
 

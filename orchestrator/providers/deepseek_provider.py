@@ -16,10 +16,13 @@ def _parse_stop(raw: str | None) -> list[str] | None:
     return [s for s in (part.strip() for part in raw.split(",")) if s]
 
 
-def _tool_call(call_id, name, raw):
-    """Build a ToolCall, tolerating arguments the model malformed."""
-    arguments, bad = parse_tool_arguments(raw)
-    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad)
+def _tool_call(call_id, name, arguments_raw, full_raw: dict | None = None):
+    """Build a ToolCall, tolerating arguments the model malformed.
+
+    `full_raw`, when given, is the provider's own tool-call dict verbatim —
+    see ToolCall.raw's docstring (base.py) for why this matters."""
+    arguments, bad = parse_tool_arguments(arguments_raw)
+    return ToolCall(id=call_id, name=name, arguments=arguments, raw_arguments=bad, raw=full_raw)
 
 
 class DeepSeekProvider(ModelProvider):
@@ -88,7 +91,7 @@ class DeepSeekProvider(ModelProvider):
 
         choice = result.choices[0]
         tool_calls = [
-            _tool_call(tc.id, tc.function.name, tc.function.arguments)
+            _tool_call(tc.id, tc.function.name, tc.function.arguments, tc.model_dump())
             for tc in (choice.message.tool_calls or [])
         ]
 
