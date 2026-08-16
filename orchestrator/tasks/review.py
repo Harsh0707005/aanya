@@ -31,8 +31,16 @@ def _clip(text: str) -> str:
 
 def review(request: str, result: str) -> tuple[str, str, str]:
     """Return (verdict, severity, note): verdict is 'ok' or 'concerns';
-    severity is '', 'minor', 'major', or 'critical'; note is a short reason."""
+    severity is '', 'minor', 'major', or 'critical'; note is a short reason.
+
+    Real incident: this calls the provider DIRECTLY, not through core.run() —
+    so it was invisible to busy_marker (the reload-defer signal), even though
+    it's genuine in-flight work on a task that isn't finished yet. A restart
+    landed exactly here (right as "reviewing" started, after core.run() had
+    already returned and released busy_marker), killing the task mid-review.
+    Wrapped in busy_marker.busy() so the reloader can see this as busy too."""
     try:
+        from .. import busy_marker
         from ..config import load_provider
         from ..providers.base import Message
 
@@ -41,7 +49,8 @@ def review(request: str, result: str) -> tuple[str, str, str]:
             f"REQUEST GIVEN TO THE WORKER:\n{_clip(request)}\n\n"
             f"RESULT THE WORKER PRODUCED:\n{_clip(result)}\n\nReview it."
         )
-        response = load_provider().complete([Message(role="user", content=content)], system=system)
+        with busy_marker.busy():
+            response = load_provider().complete([Message(role="user", content=content)], system=system)
         text = (response.content or "").strip()
         if not text.upper().startswith("CONCERNS"):
             return "ok", "", ""
