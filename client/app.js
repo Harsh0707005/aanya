@@ -85,6 +85,46 @@
   let liveLineCount = 0;
 
   // ---------------------------------------------------------------------
+  // Mobile viewport handling.
+  //
+  // iOS Safari (especially an installed/standalone PWA) resizes the *visual*
+  // viewport — not the layout viewport — when the on-screen keyboard opens/
+  // closes, and can leave the layout viewport scrolled after a lock/unlock
+  // cycle. 100dvh on its own doesn't reliably track either of those, which
+  // is what produces a black gap above the header or dead space below the
+  // composer. Track window.visualViewport ourselves and drive #app's real
+  // height from it (--app-height, read by #app in styles.css); html/body are
+  // pinned via position:fixed so the outer page itself can never end up
+  // scrolled/offset in the first place.
+  // ---------------------------------------------------------------------
+
+  function syncViewportHeight() {
+    const vv = window.visualViewport;
+    const h = vv ? vv.height : window.innerHeight;
+    const top = vv ? vv.offsetTop : 0;
+    document.documentElement.style.setProperty('--app-height', `${h}px`);
+    document.documentElement.style.setProperty('--app-top', `${top}px`);
+    // The layout viewport can end up scrolled behind the pinned shell after
+    // the keyboard animates or the screen locks/unlocks — snap it back.
+    if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
+  }
+
+  syncViewportHeight();
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewportHeight);
+    window.visualViewport.addEventListener('scroll', syncViewportHeight);
+  } else {
+    window.addEventListener('resize', syncViewportHeight);
+  }
+  window.addEventListener('orientationchange', () => setTimeout(syncViewportHeight, 60));
+  // Screen lock/unlock and app-switch-back both fire these — iOS can report
+  // a stale visualViewport size for a beat after either.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) setTimeout(syncViewportHeight, 60);
+  });
+  window.addEventListener('pageshow', () => setTimeout(syncViewportHeight, 60));
+
+  // ---------------------------------------------------------------------
   // Tiny, XSS-safe markdown-lite renderer.
   //
   // Text is HTML-escaped FIRST; every transform below only ever inserts
@@ -213,11 +253,18 @@
     return el;
   }
 
-  function resolveAanyaMessage(el, text) {
+  // `speak` must be explicitly opted into per call — it is NEVER inferred
+  // from context. This is what stops opening a past conversation from the
+  // sidebar (which resolves every one of its messages through this same
+  // function to render them) from also reading them aloud: only a live,
+  // newly-streamed answer passes `speak: true` (see sendMessage's SSE
+  // handler below); replaying history always passes false/omits it.
+  function resolveAanyaMessage(el, text, opts = {}) {
+    const { speak = false } = opts;
     const bubble = el.querySelector('.bubble');
     bubble.innerHTML = renderMarkdownLite(text);
     scrollChatToEnd();
-    if (getSpeak() && text.trim()) {
+    if (speak && text.trim()) {
       speakText(stripMarkdownForSpeech(text));
     }
   }
@@ -229,8 +276,14 @@
     scrollChatToEnd();
   }
 
+  // The ONLY place that ever calls speechSynthesis.speak — re-checks the
+  // toggle itself (not just at each call site) so there is exactly one
+  // place in the whole app that can make aanya speak, and it can never fire
+  // while "speak aloud" is off, regardless of what a future caller forgets
+  // to check.
   function speakText(text) {
     try {
+      if (!getSpeak()) return;
       if (!('speechSynthesis' in window)) return;
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
@@ -502,6 +555,11 @@
   }
 
   async function selectConversation(id, title) {
+    // Switching threads must never carry a previous conversation's live
+    // speech into the one being opened.
+    if ('speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) { /* best-effort */ }
+    }
     currentConversationId = id;
     localStorage.setItem(LS.lastConversation, id);
     closeConvoDrawer();
@@ -515,7 +573,8 @@
       msgs.forEach((m) => {
         addUserMessage(m.query);
         const el = addPendingAanyaMessage();
-        resolveAanyaMessage(el, m.response);
+        // Loading history must never auto-speak — see resolveAanyaMessage.
+        resolveAanyaMessage(el, m.response, { speak: false });
       });
     } catch (err) {
       addActivityLine(`✗ couldn't load conversation: ${err.message}`);
@@ -612,7 +671,8 @@
               addActivityLine(event.text || '');
             } else if (event.type === 'answer') {
               answered = true;
-              resolveAanyaMessage(pendingEl, event.answer || '');
+              // Only a NEW, live incoming answer may be spoken.
+              resolveAanyaMessage(pendingEl, event.answer || '', { speak: true });
               setBusy(false);
               setConn('idle');
             } else if (event.type === 'error') {
@@ -660,6 +720,15 @@
   input.addEventListener('input', () => {
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+  });
+  // Keyboard-open animation takes a beat on iOS; re-sync the tracked height
+  // and keep the composer + latest message in view once it settles, rather
+  // than leaving the input bar (or dead space beneath it) mispositioned.
+  input.addEventListener('focus', () => {
+    setTimeout(() => {
+      syncViewportHeight();
+      scrollChatToEnd();
+    }, 250);
   });
 
   // ---------------------------------------------------------------------
@@ -781,7 +850,13 @@
   settingsSave.addEventListener('click', () => {
     localStorage.setItem(LS.token, tokenInput.value.trim());
     localStorage.setItem(LS.baseUrl, baseUrlInput.value.trim().replace(/\/+$/, ''));
-    localStorage.setItem(LS.speak, speakToggle.checked ? '1' : '0');
+    const speakNow = speakToggle.checked;
+    localStorage.setItem(LS.speak, speakNow ? '1' : '0');
+    // Turning the toggle off must stop anything already being read aloud,
+    // not just prevent future speech.
+    if (!speakNow && 'speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) { /* best-effort */ }
+    }
     settingsDialog.close();
     refreshConversations(currentConversationId);
     input.focus();
