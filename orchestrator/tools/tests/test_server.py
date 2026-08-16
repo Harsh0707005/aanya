@@ -137,8 +137,12 @@ def test_task_endpoints(client):
     assert c.get("/tasks/nope", headers={**GOOD, **_ip(10)}).status_code == 404
 
     task = srv.task_runner.registry().create(title="t", request="r")
+    srv.task_runner.registry().add_activity(task.id, "using run shell...")
     body = c.get(f"/tasks/{task.id}", headers={**GOOD, **_ip(10)}).json()
     assert body["id"] == task.id and body["title"] == "t"
+    assert body["current_step"] == "using run shell..."
+    assert body["recent_activity"]
+    assert body["recent_activity"][-1]["message"] == "using run shell..."
 
     cancelled = c.post(f"/tasks/{task.id}/cancel", headers={**GOOD, **_ip(10)}).json()
     assert cancelled["cancelled"] is True

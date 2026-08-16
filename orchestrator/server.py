@@ -333,7 +333,8 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     """Same brain as ``/ask``, but streams live activity as SSE.
 
     Event shapes (one JSON object per ``data:`` line):
-        {"type":"activity","text":"→ thinking ..."}   — status / task banners
+        {"type":"activity","text":"→ thinking ...", "task_id":"t1"?}
+            — status / task banners; ``task_id`` present for background workers
         {"type":"answer","answer":"..."}              — final reply (once)
         {"type":"error","error":"..."}                — agent failure
         {"type":"done"}                               — stream is finished

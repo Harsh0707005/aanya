@@ -56,6 +56,17 @@ def test_activity_session_receives_mirrored_lines():
     assert activity.has_subscribers() is False
 
 
+def test_activity_publish_line_includes_task_id_from_label(monkeypatch):
+    """Background-worker lines should carry task_id so the PWA can route them."""
+    monkeypatch.setattr(ui, "current_label", lambda: ("t3", "demo"))
+    with activity.session() as session:
+        activity.publish_line("┃ t3 using tool: run_shell")
+        event = session.q.get(timeout=1)
+        assert event["type"] == "activity"
+        assert event["task_id"] == "t3"
+        assert "run_shell" in event["text"]
+
+
 def test_activity_session_routes_by_task_id():
     with activity.session() as session:
         session.note_task("t9")
@@ -68,6 +79,7 @@ def test_activity_session_routes_by_task_id():
         t.join()
         event = session.q.get(timeout=1)
         assert "t9 doing work" in event["text"]
+        assert event.get("task_id") == "t9"
 
 
 def test_ask_stream_emits_activity_then_answer(client, monkeypatch):

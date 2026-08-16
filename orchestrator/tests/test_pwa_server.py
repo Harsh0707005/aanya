@@ -58,6 +58,17 @@ def test_index_serves_pwa_shell(client):
     assert "text/html" in r.headers["content-type"]
     assert "aanya" in r.text.lower()
     assert "manifest.webmanifest" in r.text
+    # Inline thoughts + expandable task drawer markup must be present.
+    assert 'class="thoughts"' in r.text
+    assert 'id="tasks-list"' in r.text
+
+
+def test_service_worker_cache_is_versioned(client):
+    c, _ = client
+    r = c.get("/sw.js")
+    assert r.status_code == 200
+    assert "aanya-shell-v5" in r.text
+    assert "/ask" in r.text  # API paths still excluded from cache
 
 
 def test_manifest_and_service_worker_and_icons_are_reachable(client):

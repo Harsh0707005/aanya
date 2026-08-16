@@ -119,7 +119,23 @@
   <div class="msg msg-user"><div class="bubble"></div></div>
 </template>
 <template id="tpl-msg-aanya">
-  <div class="msg msg-aanya"><div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div></div>
+  <div class="msg msg-aanya">
+    <div class="msg-body">
+      <div class="thoughts" hidden>
+        <button type="button" class="thoughts-toggle" aria-expanded="true">
+          <span class="thoughts-spinner" aria-hidden="true"></span>
+          <span class="thoughts-label">Working…</span>
+          <span class="thoughts-meta"></span>
+          <span class="thoughts-chevron" aria-hidden="true">▾</span>
+        </button>
+        <div class="thoughts-panel">
+          <div class="thoughts-steps"></div>
+        </div>
+      </div>
+      <div class="task-chips" hidden></div>
+      <div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div>
+    </div>
+  </div>
 </template>
 <template id="tpl-msg-error">
   <div class="msg msg-error"><div class="bubble"></div></div>

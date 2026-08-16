@@ -101,10 +101,28 @@ def publish(event: dict, *, task_id: str | None = None) -> None:
 
 
 def publish_line(text: str, *, task_id: str | None = None) -> None:
-    """Convenience: mirror one already-formatted status line."""
+    """Convenience: mirror one already-formatted status line.
+
+    Includes ``task_id`` on the event when known (explicit arg, or the
+    current thread's run label) so PWA / thin clients can route a line to
+    the right background-worker pane without re-parsing ANSI status text.
+    """
     if not text or not _sessions:
         return
-    publish({"type": "activity", "text": text}, task_id=task_id)
+    resolved = task_id
+    if not resolved:
+        try:
+            from . import ui
+
+            label = ui.current_label()
+            if label:
+                resolved = label[0]
+        except Exception:
+            resolved = None
+    event: dict = {"type": "activity", "text": text}
+    if resolved:
+        event["task_id"] = resolved
+    publish(event, task_id=resolved)
 
 
 def note_task(task_id: str) -> None:

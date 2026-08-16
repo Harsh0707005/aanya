@@ -83,6 +83,13 @@
 
   let currentConversationId = localStorage.getItem(LS.lastConversation) || null;
   let liveLineCount = 0;
+  // Active pending aanya message receiving live activity for the current ask.
+  let activeThoughtsEl = null;
+  // Message that owns the current /ask/stream (kept through the post-answer
+  // task tail so background-worker chips still attach to this turn).
+  let streamAnchorEl = null;
+  // task_id → { intervalId, cardEl } for expanded drawer tasks being polled.
+  const taskPollers = new Map();
 
   // ---------------------------------------------------------------------
   // Mobile viewport handling.
@@ -224,7 +231,7 @@
   }
 
   // ---------------------------------------------------------------------
-  // Chat rendering
+  // Chat rendering + inline Cursor-style thoughts
   // ---------------------------------------------------------------------
 
   function scrollChatToEnd() {
@@ -234,6 +241,10 @@
   function clearEmptyState() {
     const el = document.getElementById('empty-state');
     if (el) el.remove();
+  }
+
+  function stripAnsi(s) {
+    return String(s || '').replace(/\u001b\[[0-9;]*m/g, '');
   }
 
   function addUserMessage(text) {
@@ -248,9 +259,180 @@
     clearEmptyState();
     const node = document.getElementById('tpl-msg-aanya').content.cloneNode(true);
     const el = node.querySelector('.msg');
+    el._thoughts = {
+      steps: [],
+      startedAt: performance.now(),
+      live: true,
+      taskIds: new Set(),
+    };
+    const toggle = el.querySelector('.thoughts-toggle');
+    toggle.addEventListener('click', () => {
+      const box = el.querySelector('.thoughts');
+      const open = box.classList.toggle('open');
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
     messagesEl.appendChild(node);
     scrollChatToEnd();
     return el;
+  }
+
+  function parseActivityStep(text, taskId) {
+    const raw = stripAnsi(text).replace(/\s+$/, '');
+    const cleaned = raw
+      .replace(/^\s*[→➜]\s*/, '')
+      .replace(/^\s*┃\s*t\d+\s+[^\s]*\s+/, '')
+      .replace(/^\s*┃\s*t\d+\s+/, '')
+      .replace(/^\s*↳\s*/, '')
+      .trim();
+
+    let kind = 'info';
+    let name = '';
+    let args = '';
+    let icon = '·';
+
+    const toolUse = cleaned.match(/^using tool:\s*([a-zA-Z0-9_]+)\s*(?:\((.*)\))?/i);
+    if (toolUse) {
+      kind = 'tool';
+      name = toolUse[1];
+      args = toolUse[2] || '';
+      icon = '⚙';
+    } else if (/^tool\s+\S+\s+failed/i.test(cleaned) || /✗\s*tool/i.test(cleaned)) {
+      kind = 'tool-fail';
+      const m = cleaned.match(/tool\s+([a-zA-Z0-9_]+)/i);
+      name = m ? m[1] : '';
+      args = cleaned;
+      icon = '✗';
+    } else if (/^tool\s+\S+\s+done/i.test(cleaned)) {
+      kind = 'tool-done';
+      const m = cleaned.match(/tool\s+([a-zA-Z0-9_]+)/i);
+      name = m ? m[1] : '';
+      icon = '✓';
+    } else if (/thinking/i.test(cleaned)) {
+      kind = 'thinking';
+      args = cleaned;
+      icon = '…';
+    } else if (/↳/.test(raw) || /^\s{2,}/.test(raw)) {
+      kind = 'sub';
+      args = cleaned || raw.trim();
+      icon = '↳';
+    } else if (/▶|started|»\s*\[|reviewing/i.test(cleaned)) {
+      kind = 'task';
+      args = cleaned;
+      icon = '▶';
+    } else if (/✓|done\b/i.test(cleaned) && /task|t\d+/i.test(raw)) {
+      kind = 'task';
+      args = cleaned;
+      icon = '✓';
+    } else if (/✗|error|failed|refused/i.test(cleaned)) {
+      kind = 'error';
+      args = cleaned;
+      icon = '✗';
+    } else {
+      args = cleaned || raw.trim();
+      icon = '·';
+    }
+
+    const inferredTask = taskId || (raw.match(/┃\s*(t\d+)/) || raw.match(/\[(t\d+)\]/) || [])[1] || null;
+    return { kind, name, args, icon, raw, taskId: inferredTask };
+  }
+
+  function renderThoughtStep(step) {
+    const row = document.createElement('div');
+    row.className = `thought-step kind-${step.kind}` + (step.kind === 'tool' ? ' running' : '');
+    const nameHtml = step.name
+      ? `<span class="ts-name">${escapeHtml(step.name.replace(/_/g, ' '))}</span>`
+      : '';
+    const argsHtml = step.args
+      ? `<span class="ts-args">${nameHtml ? ' ' : ''}${escapeHtml(step.args)}</span>`
+      : '';
+    row.innerHTML = `<span class="ts-icon" aria-hidden="true">${step.icon}</span>`
+      + `<div class="ts-body">${nameHtml}${argsHtml || escapeHtml(step.raw)}</div>`;
+    return row;
+  }
+
+  function ensureThoughtsVisible(el) {
+    const box = el.querySelector('.thoughts');
+    if (!box || !box.hidden) return box;
+    box.hidden = false;
+    box.classList.add('open', 'live');
+    el.querySelector('.thoughts-toggle').setAttribute('aria-expanded', 'true');
+    return box;
+  }
+
+  function appendThoughtStep(el, text, taskId) {
+    if (!el || !el._thoughts) return;
+    const step = parseActivityStep(text, taskId);
+    if (!step.raw.trim()) return;
+    el._thoughts.steps.push(step);
+    if (step.taskId) {
+      el._thoughts.taskIds.add(step.taskId);
+      upsertTaskChip(el, step.taskId);
+    }
+
+    const box = ensureThoughtsVisible(el);
+    const stepsEl = box.querySelector('.thoughts-steps');
+    // Mark previous running tool steps as settled once a done/fail/next arrives.
+    if (step.kind === 'tool-done' || step.kind === 'tool-fail' || step.kind === 'tool') {
+      stepsEl.querySelectorAll('.thought-step.running').forEach((n) => n.classList.remove('running'));
+    }
+    stepsEl.appendChild(renderThoughtStep(step));
+    const label = el.querySelector('.thoughts-label');
+    const meta = el.querySelector('.thoughts-meta');
+    const n = el._thoughts.steps.length;
+    label.textContent = 'Working…';
+    meta.textContent = n === 1 ? '1 step' : `${n} steps`;
+    // Keep the live panel scrolled to the newest step.
+    box.querySelector('.thoughts-panel').scrollTop = box.querySelector('.thoughts-panel').scrollHeight;
+    scrollChatToEnd();
+  }
+
+  function collapseThoughts(el) {
+    if (!el || !el._thoughts) return;
+    const box = el.querySelector('.thoughts');
+    if (!box || box.hidden) return;
+    const elapsedSec = Math.max(1, Math.round((performance.now() - el._thoughts.startedAt) / 1000));
+    const steps = el._thoughts.steps;
+    const toolCount = steps.filter((s) => s.kind === 'tool' || s.kind === 'tool-done' || s.kind === 'tool-fail').length;
+    const label = el.querySelector('.thoughts-label');
+    const meta = el.querySelector('.thoughts-meta');
+    label.textContent = `Thought for ${elapsedSec}s`;
+    const parts = [];
+    if (toolCount) parts.push(`Executed ${toolCount} tool call${toolCount === 1 ? '' : 's'}`);
+    else if (steps.length) parts.push(`${steps.length} step${steps.length === 1 ? '' : 's'}`);
+    meta.textContent = parts.join(' · ');
+    box.classList.remove('live');
+    box.classList.remove('open'); // collapse after answer
+    el.querySelector('.thoughts-toggle').setAttribute('aria-expanded', 'false');
+    el._thoughts.live = false;
+  }
+
+  function upsertTaskChip(el, taskId) {
+    const chips = el.querySelector('.task-chips');
+    if (!chips) return;
+    chips.hidden = false;
+    let chip = chips.querySelector(`[data-task-id="${CSS.escape(taskId)}"]`);
+    if (!chip) {
+      chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'task-chip';
+      chip.dataset.taskId = taskId;
+      chip.innerHTML = `<span class="tc-dot" aria-hidden="true"></span><span class="tc-label">${escapeHtml(taskId)}</span>`;
+      chip.addEventListener('click', () => {
+        openActivityDrawer();
+        setActiveTab('tasks');
+        expandTaskInDrawer(taskId);
+      });
+      chips.appendChild(chip);
+    }
+  }
+
+  function updateTaskChipStatus(el, taskId, status) {
+    const chip = el && el.querySelector(`.task-chip[data-task-id="${CSS.escape(taskId)}"]`);
+    if (!chip) return;
+    chip.classList.remove('done', 'failed', 'cancelled', 'running', 'queued');
+    if (status) chip.classList.add(status);
+    const label = chip.querySelector('.tc-label');
+    if (label) label.textContent = `${taskId} · ${status || 'running'}`;
   }
 
   // `speak` must be explicitly opted into per call — it is NEVER inferred
@@ -263,6 +445,8 @@
     const { speak = false } = opts;
     const bubble = el.querySelector('.bubble');
     bubble.innerHTML = renderMarkdownLite(text);
+    collapseThoughts(el);
+    if (activeThoughtsEl === el) activeThoughtsEl = null;
     scrollChatToEnd();
     if (speak && text.trim()) {
       speakText(stripMarkdownForSpeech(text));
@@ -272,7 +456,11 @@
   function resolveAanyaMessageAsError(el, message) {
     el.classList.remove('msg-aanya');
     el.classList.add('msg-error');
-    el.querySelector('.bubble').textContent = message;
+    // Keep thoughts if any were streamed, but drop the typing bubble chrome.
+    const bubble = el.querySelector('.bubble');
+    if (bubble) bubble.textContent = message;
+    collapseThoughts(el);
+    if (activeThoughtsEl === el) activeThoughtsEl = null;
     scrollChatToEnd();
   }
 
@@ -312,12 +500,13 @@
     return 'info';
   }
 
-  function addActivityLine(text) {
+  function addActivityLine(text, opts = {}) {
+    const clean = stripAnsi(text);
     const line = document.createElement('div');
-    const level = classifyLine(text);
-    const isSub = /^\s*(↳|\s{2,}↳)/.test(text) || text.trim().startsWith('↳');
+    const level = classifyLine(clean);
+    const isSub = /^\s*(↳|\s{2,}↳)/.test(clean) || clean.trim().startsWith('↳');
     line.className = 'log-line' + (level !== 'info' ? ` lvl-${level}` : '') + (isSub ? ' lvl-sub' : '');
-    line.textContent = text;
+    line.textContent = clean;
     activityLive.appendChild(line);
     liveLineCount++;
     // Bound memory/DOM growth on a very chatty long-running task.
@@ -326,6 +515,28 @@
       activityLive.scrollTop = activityLive.scrollHeight;
     } else {
       activityBadge.hidden = false;
+    }
+
+    // Mirror into the active chat message's thoughts panel (if any).
+    const taskId = opts.taskId || null;
+    if (activeThoughtsEl && activeThoughtsEl._thoughts && activeThoughtsEl._thoughts.live) {
+      appendThoughtStep(activeThoughtsEl, clean, taskId);
+    } else if (taskId && streamAnchorEl) {
+      // Post-answer tail: still attribute background workers to this turn.
+      upsertTaskChip(streamAnchorEl, taskId);
+      updateTaskChipStatus(streamAnchorEl, taskId, 'running');
+    }
+
+    // Keep an expanded drawer card's live log fresh without waiting for poll.
+    if (taskId && taskPollers.has(taskId)) {
+      const entry = taskPollers.get(taskId);
+      if (entry && entry.logEl) {
+        const row = document.createElement('div');
+        row.className = 'log-line' + (isSub ? ' lvl-sub' : '');
+        row.textContent = clean;
+        entry.logEl.appendChild(row);
+        entry.logEl.scrollTop = entry.logEl.scrollHeight;
+      }
     }
   }
 
@@ -350,8 +561,200 @@
   });
 
   const TASK_STATUS_CLASS = { queued: 'queued', running: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled' };
+  const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
 
-  async function refreshTasks() {
+  function stopTaskPoll(taskId) {
+    const entry = taskPollers.get(taskId);
+    if (!entry) return;
+    if (entry.intervalId) clearInterval(entry.intervalId);
+    taskPollers.delete(taskId);
+  }
+
+  function stopAllTaskPolls() {
+    for (const id of [...taskPollers.keys()]) stopTaskPoll(id);
+  }
+
+  function formatElapsed(sec) {
+    if (sec == null) return '';
+    const s = Math.round(Number(sec));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return r ? `${m}m ${r}s` : `${m}m`;
+  }
+
+  function renderTaskActivityLog(container, recent) {
+    container.innerHTML = '';
+    if (!recent || !recent.length) {
+      container.textContent = 'No activity yet.';
+      return;
+    }
+    recent.forEach((a) => {
+      const row = document.createElement('div');
+      row.className = 'log-line';
+      const ago = a.seconds_ago != null ? `${a.seconds_ago}s ago` : '';
+      row.textContent = ago ? `[${ago}] ${a.message}` : (a.message || '');
+      container.appendChild(row);
+    });
+    container.scrollTop = container.scrollHeight;
+  }
+
+  function fillTaskDetail(card, task) {
+    const statusCls = TASK_STATUS_CLASS[task.status] || 'queued';
+    const statusEl = card.querySelector('.task-status');
+    if (statusEl) {
+      statusEl.className = `task-status ${statusCls}`;
+      statusEl.textContent = task.status;
+    }
+    const meta = card.querySelector('.t-meta');
+    if (meta) {
+      const bits = [];
+      if (task.elapsed_seconds != null) bits.push(formatElapsed(task.elapsed_seconds));
+      if (task.current_step) bits.push(task.current_step);
+      else if (task.result) bits.push(String(task.result).slice(0, 120));
+      else if (task.error) bits.push(String(task.error).slice(0, 120));
+      meta.textContent = bits.join(' · ') || '—';
+    }
+
+    const logEl = card.querySelector('.task-live-log');
+    if (logEl) renderTaskActivityLog(logEl, task.recent_activity);
+
+    const outEl = card.querySelector('.task-output');
+    if (outEl) {
+      const out = task.result || task.error || '';
+      outEl.textContent = out || (TERMINAL_TASK.has(task.status) ? '(no output)' : 'Still running…');
+    }
+
+    const cancelBtn = card.querySelector('.task-cancel-btn');
+    if (cancelBtn) {
+      cancelBtn.hidden = TERMINAL_TASK.has(task.status);
+    }
+
+    // Reflect status onto any chat chip that references this task.
+    document.querySelectorAll(`.task-chip[data-task-id="${CSS.escape(task.id)}"]`).forEach((chip) => {
+      const msg = chip.closest('.msg');
+      updateTaskChipStatus(msg, task.id, task.status);
+    });
+  }
+
+  async function fetchAndFillTask(card, taskId) {
+    try {
+      const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
+      fillTaskDetail(card, task);
+      if (TERMINAL_TASK.has(task.status)) stopTaskPoll(taskId);
+      return task;
+    } catch (err) {
+      const logEl = card.querySelector('.task-live-log');
+      if (logEl) logEl.textContent = `Couldn't load: ${err.message}`;
+      stopTaskPoll(taskId);
+      return null;
+    }
+  }
+
+  function startTaskPoll(card, taskId) {
+    stopTaskPoll(taskId);
+    const logEl = card.querySelector('.task-live-log');
+    const intervalId = setInterval(() => {
+      if (!card.isConnected || !card.classList.contains('expanded')) {
+        stopTaskPoll(taskId);
+        return;
+      }
+      fetchAndFillTask(card, taskId);
+    }, 1500);
+    taskPollers.set(taskId, { intervalId, cardEl: card, logEl });
+  }
+
+  function buildTaskCard(t, { expand = false } = {}) {
+    const card = document.createElement('div');
+    card.className = 'task-card';
+    card.dataset.taskId = t.id;
+    const statusCls = TASK_STATUS_CLASS[t.status] || 'queued';
+    const preview = t.current_step || t.result || t.error || '';
+    card.innerHTML = `
+      <button type="button" class="task-card-head" aria-expanded="false">
+        <div class="t-title">
+          <span class="t-title-text">${escapeHtml(t.title || t.id)}</span>
+          <span class="task-status ${statusCls}">${escapeHtml(t.status)}</span>
+          <span class="t-chevron" aria-hidden="true">▾</span>
+        </div>
+        <div class="t-meta">${escapeHtml(String(preview).slice(0, 160))}</div>
+      </button>
+      <div class="task-detail">
+        <div class="task-detail-section">
+          <div class="task-detail-label">Live activity</div>
+          <div class="task-detail-body task-live-log">Loading…</div>
+        </div>
+        <div class="task-detail-section">
+          <div class="task-detail-label">Output</div>
+          <div class="task-detail-body task-output">—</div>
+        </div>
+        <div class="task-detail-actions">
+          <button type="button" class="pill-btn task-cancel-btn" ${TERMINAL_TASK.has(t.status) ? 'hidden' : ''}>Cancel</button>
+          <button type="button" class="text-btn task-refresh-one">Refresh</button>
+        </div>
+      </div>
+    `;
+
+    const head = card.querySelector('.task-card-head');
+    head.addEventListener('click', () => {
+      const open = !card.classList.contains('expanded');
+      if (open) expandTaskCard(card, t.id);
+      else collapseTaskCard(card, t.id);
+    });
+
+    card.querySelector('.task-refresh-one').addEventListener('click', (e) => {
+      e.stopPropagation();
+      fetchAndFillTask(card, t.id);
+    });
+
+    card.querySelector('.task-cancel-btn').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await api(`/tasks/${encodeURIComponent(t.id)}/cancel`, { method: 'POST' });
+        await fetchAndFillTask(card, t.id);
+      } catch (err) {
+        addActivityLine(`✗ cancel failed: ${err.message}`);
+      }
+    });
+
+    if (expand) expandTaskCard(card, t.id);
+    return card;
+  }
+
+  function expandTaskCard(card, taskId) {
+    card.classList.add('expanded');
+    card.querySelector('.task-card-head').setAttribute('aria-expanded', 'true');
+    fetchAndFillTask(card, taskId).then((task) => {
+      if (task && !TERMINAL_TASK.has(task.status)) startTaskPoll(card, taskId);
+    });
+  }
+
+  function collapseTaskCard(card, taskId) {
+    card.classList.remove('expanded');
+    card.querySelector('.task-card-head').setAttribute('aria-expanded', 'false');
+    stopTaskPoll(taskId);
+  }
+
+  async function expandTaskInDrawer(taskId) {
+    // Prefer an existing card; otherwise refresh the list then expand.
+    let card = tasksListEl.querySelector(`.task-card[data-task-id="${CSS.escape(taskId)}"]`);
+    if (!card) {
+      await refreshTasks({ preferExpandId: taskId });
+      card = tasksListEl.querySelector(`.task-card[data-task-id="${CSS.escape(taskId)}"]`);
+    }
+    if (card && !card.classList.contains('expanded')) expandTaskCard(card, taskId);
+    if (card) card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  async function refreshTasks(opts = {}) {
+    const { preferExpandId = null } = opts;
+    // Preserve which cards were expanded across a refresh.
+    const wasExpanded = new Set(
+      [...tasksListEl.querySelectorAll('.task-card.expanded')].map((c) => c.dataset.taskId)
+    );
+    if (preferExpandId) wasExpanded.add(preferExpandId);
+
+    stopAllTaskPolls();
     tasksListEl.innerHTML = '<div class="log-empty">Loading…</div>';
     try {
       const data = await api('/tasks');
@@ -362,23 +765,15 @@
       }
       tasksListEl.innerHTML = '';
       tasks.slice().reverse().forEach((t) => {
-        const card = document.createElement('div');
-        card.className = 'task-card';
-        const statusCls = TASK_STATUS_CLASS[t.status] || 'queued';
-        const detail = t.result || t.error || '';
-        card.innerHTML = `
-          <div class="t-title">${escapeHtml(t.title || t.id)}
-            <span class="task-status ${statusCls}">${escapeHtml(t.status)}</span></div>
-          ${detail ? `<div class="t-meta">${escapeHtml(String(detail).slice(0, 240))}</div>` : ''}
-        `;
-        tasksListEl.appendChild(card);
+        const expand = wasExpanded.has(t.id);
+        tasksListEl.appendChild(buildTaskCard(t, { expand }));
       });
     } catch (err) {
       tasksListEl.innerHTML = `<div class="log-empty">${escapeHtml(err.message)}</div>`;
     }
   }
 
-  tasksRefreshBtn.addEventListener('click', refreshTasks);
+  tasksRefreshBtn.addEventListener('click', () => refreshTasks());
 
   // ---------------------------------------------------------------------
   // Drawers open/close
@@ -644,6 +1039,8 @@
 
     addUserMessage(text);
     const pendingEl = addPendingAanyaMessage();
+    activeThoughtsEl = pendingEl;
+    streamAnchorEl = pendingEl;
     setBusy(true);
     setConn('busy');
 
@@ -681,11 +1078,12 @@
           buf = buf.slice(idx + 2);
           parseSseBlock(block, (event) => {
             if (event.type === 'activity') {
-              addActivityLine(event.text || '');
+              addActivityLine(event.text || '', { taskId: event.task_id || null });
             } else if (event.type === 'answer') {
               answered = true;
               // Only a NEW, live incoming answer may be spoken.
               resolveAanyaMessage(pendingEl, event.answer || '', { speak: true });
+              // Keep streamAnchorEl so post-answer task activity still chips here.
               setBusy(false);
               setConn('idle');
             } else if (event.type === 'error') {
@@ -693,8 +1091,9 @@
               resolveAanyaMessageAsError(pendingEl, event.error || 'something went wrong');
               setBusy(false);
               setConn('error');
+            } else if (event.type === 'done') {
+              streamAnchorEl = null;
             }
-            // 'done' needs no handling — we stop reading once the body ends.
           });
         }
       }
@@ -704,10 +1103,12 @@
         setBusy(false);
         setConn('error');
       }
+      streamAnchorEl = null;
     } catch (err) {
       resolveAanyaMessageAsError(pendingEl, err.message || 'network error');
       setBusy(false);
       setConn('error');
+      streamAnchorEl = null;
     }
   }
 

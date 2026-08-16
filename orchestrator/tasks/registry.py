@@ -21,10 +21,10 @@ class TaskStatus(str, Enum):
 
 _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
-# How many recent activity entries a task keeps. Small and bounded: this is a
-# glanceable "what's it doing" log, not a full transcript — old entries are
-# dropped, not the newest ones.
-_MAX_ACTIVITY = 20
+# How many recent activity entries a task keeps. Bounded so a long worker
+# can't unbounded-grow memory; old entries drop first. Sized for the PWA
+# task-inspection drawer (and task_status) to show a useful live trail.
+_MAX_ACTIVITY = 80
 
 
 @dataclass
