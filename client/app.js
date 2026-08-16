@@ -68,6 +68,8 @@
   const activityLive = $('#activity-live');
   const activityTasksPane = $('#activity-tasks');
   const activityClearBtn = $('#activity-clear');
+  const activityCloseBtn = $('#activity-close');
+  const activityHandle = $('#activity-handle');
   const tasksListEl = $('#tasks-list');
   const tasksRefreshBtn = $('#tasks-refresh');
 
@@ -343,26 +345,33 @@
     convoDrawer.classList.remove('open');
     convoDrawer.setAttribute('aria-hidden', 'true');
     convoToggle.setAttribute('aria-expanded', 'false');
-    hideScrim();
+    // Don't hide the scrim if the activity drawer still needs it.
+    if (!activityDrawer.classList.contains('open')) hideScrim();
   }
   function openActivityDrawer() {
     activityDrawer.classList.add('open');
+    activityDrawer.style.transform = '';
+    activityDrawer.classList.remove('dragging');
     activityDrawer.setAttribute('aria-hidden', 'false');
     activityToggle.setAttribute('aria-expanded', 'true');
     activityBadge.hidden = true;
-    if (!isDesktopLayout()) showScrim();
+    showScrim();
     if (getActiveTab() === 'live') activityLive.scrollTop = activityLive.scrollHeight;
   }
   function closeActivityDrawer() {
     activityDrawer.classList.remove('open');
+    activityDrawer.style.transform = '';
+    activityDrawer.classList.remove('dragging');
     activityDrawer.setAttribute('aria-hidden', 'true');
     activityToggle.setAttribute('aria-expanded', 'false');
-    hideScrim();
+    if (!convoDrawer.classList.contains('open') || isDesktopLayout()) hideScrim();
   }
   function showScrim() { scrim.hidden = false; requestAnimationFrame(() => scrim.classList.add('show')); }
   function hideScrim() {
     scrim.classList.remove('show');
-    setTimeout(() => { scrim.hidden = true; }, 200);
+    setTimeout(() => {
+      if (!scrim.classList.contains('show')) scrim.hidden = true;
+    }, 200);
   }
 
   convoToggle.addEventListener('click', () => {
@@ -371,7 +380,87 @@
   activityToggle.addEventListener('click', () => {
     activityDrawer.classList.contains('open') ? closeActivityDrawer() : (closeConvoDrawer(), openActivityDrawer());
   });
+  activityCloseBtn.addEventListener('click', closeActivityDrawer);
   scrim.addEventListener('click', () => { closeConvoDrawer(); closeActivityDrawer(); });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (settingsDialog.open) return; // settings dialog owns Escape via <dialog>
+    if (activityDrawer.classList.contains('open')) {
+      e.preventDefault();
+      closeActivityDrawer();
+      return;
+    }
+    if (convoDrawer.classList.contains('open') && !isDesktopLayout()) {
+      e.preventDefault();
+      closeConvoDrawer();
+    }
+  });
+
+  // Swipe/drag the handle downward to dismiss the activity drawer.
+  (function setupActivitySwipe() {
+    const DISMISS_PX = 80;
+    let startY = 0;
+    let lastY = 0;
+    let startT = 0;
+    let dragging = false;
+    let pointerId = null;
+
+    function onPointerDown(e) {
+      if (!activityDrawer.classList.contains('open')) return;
+      // Only start a drag from the handle chrome — not from tab/clear/close buttons.
+      if (e.target.closest('button')) return;
+      dragging = true;
+      pointerId = e.pointerId;
+      startY = lastY = e.clientY;
+      startT = performance.now();
+      activityDrawer.classList.add('dragging');
+      try { activityHandle.setPointerCapture(e.pointerId); } catch (_) { /* older browsers */ }
+      e.preventDefault();
+    }
+
+    function onPointerMove(e) {
+      if (!dragging || e.pointerId !== pointerId) return;
+      const dy = Math.max(0, e.clientY - startY);
+      lastY = e.clientY;
+      activityDrawer.style.transform = `translateY(${dy}px)`;
+    }
+
+    function endDrag(e) {
+      if (!dragging || (e && e.pointerId !== pointerId)) return;
+      dragging = false;
+      pointerId = null;
+      const dy = Math.max(0, lastY - startY);
+      const elapsed = Math.max(1, performance.now() - startT);
+      const velocity = dy / elapsed; // px/ms
+      const shouldDismiss = dy >= DISMISS_PX || (dy > 24 && velocity >= 0.45);
+
+      activityDrawer.classList.remove('dragging');
+      if (shouldDismiss) {
+        // Finish sliding off-screen from the current drag offset, then close.
+        const h = activityDrawer.getBoundingClientRect().height || 400;
+        activityDrawer.style.transform = `translateY(${Math.max(dy, h)}px)`;
+        let done = false;
+        const finish = (ev) => {
+          if (done) return;
+          if (ev && ev.propertyName && ev.propertyName !== 'transform') return;
+          done = true;
+          activityDrawer.removeEventListener('transitionend', finish);
+          closeActivityDrawer();
+        };
+        activityDrawer.addEventListener('transitionend', finish);
+        // Fallback if transitionend doesn't fire (reduced-motion / already done).
+        setTimeout(finish, 280);
+      } else {
+        activityDrawer.style.transform = '';
+      }
+    }
+
+    activityHandle.addEventListener('pointerdown', onPointerDown);
+    activityHandle.addEventListener('pointermove', onPointerMove);
+    activityHandle.addEventListener('pointerup', endDrag);
+    activityHandle.addEventListener('pointercancel', endDrag);
+  })();
 
   // ---------------------------------------------------------------------
   // Conversations
