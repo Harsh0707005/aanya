@@ -27,7 +27,6 @@ def client(monkeypatch):
     import orchestrator.server as srv
 
     importlib.reload(srv)
-    srv._request_times.clear()
     srv._auth_failures.clear()
     srv._locked_until.clear()
     yield TestClient(srv.app), srv

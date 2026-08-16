@@ -80,6 +80,9 @@
   const tokenInput = $('#token-input');
   const baseUrlInput = $('#base-url-input');
   const speakToggle = $('#speak-toggle');
+  const concurrencyInput = $('#concurrency-input');
+  // Last limit loaded from the server — only POST on save if the user changed it.
+  let loadedConcurrencyLimit = 1;
 
   let currentConversationId = localStorage.getItem(LS.lastConversation) || null;
   let liveLineCount = 0;
@@ -1252,16 +1255,28 @@
   // Settings
   // ---------------------------------------------------------------------
 
-  function openSettings() {
+  async function openSettings() {
     tokenInput.value = getToken();
     baseUrlInput.value = getBaseUrl();
     speakToggle.checked = getSpeak();
+    concurrencyInput.value = String(loadedConcurrencyLimit);
     settingsDialog.showModal();
+    if (!getToken()) return;
+    try {
+      const status = await api('/settings/coding-concurrency');
+      const limit = Number(status && status.limit);
+      if (Number.isFinite(limit) && limit >= 1) {
+        loadedConcurrencyLimit = limit;
+        concurrencyInput.value = String(limit);
+      }
+    } catch (_) {
+      // Keep the last known / default value — settings still open for token/URL.
+    }
   }
 
   settingsToggle.addEventListener('click', openSettings);
   settingsClose.addEventListener('click', () => settingsDialog.close());
-  settingsSave.addEventListener('click', () => {
+  settingsSave.addEventListener('click', async () => {
     localStorage.setItem(LS.token, tokenInput.value.trim());
     localStorage.setItem(LS.baseUrl, baseUrlInput.value.trim().replace(/\/+$/, ''));
     const speakNow = speakToggle.checked;
@@ -1271,6 +1286,30 @@
     if (!speakNow && 'speechSynthesis' in window) {
       try { window.speechSynthesis.cancel(); } catch (_) { /* best-effort */ }
     }
+
+    const newLimit = parseInt(concurrencyInput.value, 10);
+    if (
+      getToken() &&
+      Number.isFinite(newLimit) &&
+      newLimit >= 1 &&
+      newLimit !== loadedConcurrencyLimit
+    ) {
+      try {
+        const status = await api('/settings/coding-concurrency', {
+          method: 'POST',
+          body: JSON.stringify({ limit: newLimit }),
+        });
+        const applied = Number(status && status.limit);
+        if (Number.isFinite(applied) && applied >= 1) {
+          loadedConcurrencyLimit = applied;
+        } else {
+          loadedConcurrencyLimit = newLimit;
+        }
+      } catch (_) {
+        // Token/URL still saved; concurrency stays at the previous server value.
+      }
+    }
+
     settingsDialog.close();
     refreshConversations(currentConversationId);
     input.focus();

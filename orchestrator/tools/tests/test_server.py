@@ -22,8 +22,7 @@ def client(monkeypatch):
 
     importlib.reload(srv)
     monkeypatch.setattr(srv, "core_run", lambda text, **kw: f"answered:{text}")
-    # Fresh per-IP state so one test's rate limiting can't leak into another.
-    srv._request_times.clear()
+    # Fresh per-IP auth state so one test's lockout can't leak into another.
     srv._auth_failures.clear()
     srv._locked_until.clear()
     yield TestClient(srv.app), srv
@@ -82,17 +81,61 @@ def test_lockout_after_repeated_bad_tokens(client):
     assert c.post("/ask", json={"text": "x"}, headers={**GOOD, **ip}).status_code == 429
 
 
-def test_rate_limit_per_ip(client):
-    c, srv = client
+def test_authenticated_requests_are_not_rate_limited(client):
+    """Per-IP request quotas were removed; only auth lockout remains."""
+    c, _ = client
     ip = _ip(7)
     codes = [
         c.post("/ask", json={"text": "x"}, headers={**GOOD, **ip}).status_code
-        for _ in range(srv._RATE_LIMIT_REQUESTS + 3)
+        for _ in range(40)
     ]
-    assert codes.count(200) == srv._RATE_LIMIT_REQUESTS
-    assert codes.count(429) == 3
-    # A different caller has its own budget and is unaffected.
-    assert c.post("/ask", json={"text": "x"}, headers={**GOOD, **_ip(8)}).status_code == 200
+    assert codes == [200] * 40
+
+
+def test_get_coding_concurrency(client):
+    c, _ = client
+    r = c.get("/settings/coding-concurrency", headers={**GOOD, **_ip(20)})
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) >= {"limit", "active", "queued"}
+    assert isinstance(body["limit"], int) and body["limit"] >= 1
+    assert body["active"] >= 0 and body["queued"] >= 0
+
+
+def test_get_coding_concurrency_requires_auth(client):
+    c, _ = client
+    assert c.get("/settings/coding-concurrency", headers=_ip(21)).status_code == 401
+
+
+def test_set_coding_concurrency(client):
+    c, _ = client
+    r = c.post(
+        "/settings/coding-concurrency",
+        json={"limit": 3},
+        headers={**GOOD, **_ip(22)},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["limit"] == 3
+    assert c.get("/settings/coding-concurrency", headers={**GOOD, **_ip(22)}).json()["limit"] == 3
+    # Restore default so other tests aren't affected by module-global state.
+    c.post(
+        "/settings/coding-concurrency",
+        json={"limit": 1},
+        headers={**GOOD, **_ip(22)},
+    )
+
+
+def test_set_coding_concurrency_rejects_invalid_limit(client):
+    c, _ = client
+    assert (
+        c.post(
+            "/settings/coding-concurrency",
+            json={"limit": 0},
+            headers={**GOOD, **_ip(23)},
+        ).status_code
+        == 422
+    )
 
 
 def test_headless_excludes_screen_capture(client, monkeypatch):

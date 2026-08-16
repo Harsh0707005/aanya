@@ -16,6 +16,8 @@ Endpoints:
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
     GET  /schedules       — scheduled jobs
+    GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
+    POST /settings/coding-concurrency — update that limit
     GET  /conversations           — list durable chat threads (see pwa.py)
     POST /conversations           — start a new one
     GET  /conversations/{id}/messages — its exchange history
@@ -28,8 +30,8 @@ Endpoints:
 
 Auth: a bearer token in `Authorization: Bearer <token>`, compared in constant
 time against AANYA_API_TOKEN. This endpoint spends real money per call and can
-run shell commands, so it also rate-limits and locks out an IP after repeated
-bad tokens — access control alone isn't enough when brute force is expensive.
+run shell commands, so it locks out an IP after repeated bad tokens — access
+control alone isn't enough when brute force is expensive.
 """
 
 import json
@@ -39,7 +41,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
 
@@ -49,7 +51,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import activity, ui
+from . import activity, coding_concurrency, ui
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -57,11 +59,6 @@ from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
 from .tasks.registry import TaskStatus
-
-# Requests allowed per IP per window. Generous for a personal assistant, low
-# enough that a leaked token can't run up an unbounded API bill unnoticed.
-_RATE_LIMIT_REQUESTS = 30
-_RATE_LIMIT_WINDOW_SECONDS = 60
 
 # After this many bad tokens from one IP, block it for the cooldown. Stops
 # someone grinding through guesses against a public endpoint.
@@ -71,7 +68,6 @@ _AUTH_LOCKOUT_SECONDS = 900
 _bearer = HTTPBearer(auto_error=False)
 
 _lock = threading.Lock()
-_request_times: dict[str, deque] = defaultdict(deque)
 _auth_failures: dict[str, list] = defaultdict(list)
 _locked_until: dict[str, float] = {}
 
@@ -108,7 +104,7 @@ deploy_queue = DeployQueue(
 def _client_ip(request: Request) -> str:
     """Caller's IP. Honours X-Forwarded-For because this runs behind a reverse
     proxy (Caddy) in the deployed setup — without it every caller would look
-    like 127.0.0.1 and share one rate-limit bucket."""
+    like 127.0.0.1 and share one lockout bucket."""
     forwarded = request.headers.get("x-forwarded-for", "")
     if forwarded:
         return forwarded.split(",")[0].strip()
@@ -117,21 +113,6 @@ def _client_ip(request: Request) -> str:
 
 def _expected_token() -> str:
     return os.environ.get("AANYA_API_TOKEN", "").strip()
-
-
-def _check_rate_limit(ip: str) -> None:
-    now = time.monotonic()
-    with _lock:
-        times = _request_times[ip]
-        while times and now - times[0] > _RATE_LIMIT_WINDOW_SECONDS:
-            times.popleft()
-        if len(times) >= _RATE_LIMIT_REQUESTS:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"rate limit: max {_RATE_LIMIT_REQUESTS} requests per "
-                       f"{_RATE_LIMIT_WINDOW_SECONDS}s",
-            )
-        times.append(now)
 
 
 def _record_auth_failure(ip: str) -> None:
@@ -177,8 +158,6 @@ def _require_auth(
             detail="invalid or missing bearer token",
         )
 
-    _check_rate_limit(ip)
-
 
 def headless_excluded_tools() -> set[str]:
     """Tools that cannot work on this host, excluded so they fail clearly up
@@ -214,6 +193,10 @@ class AskRequest(BaseModel):
 
 class AskResponse(BaseModel):
     answer: str
+
+
+class CodingConcurrencyRequest(BaseModel):
+    limit: int = Field(..., ge=1, description="Max concurrent Cursor/Claude Code agents.")
 
 
 app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
@@ -518,6 +501,18 @@ def cancel_task(task_id: str) -> dict:
 @app.get("/schedules", dependencies=[Depends(_require_auth)])
 def list_schedules() -> dict:
     return {"schedules": schedule_store.all_schedules()}
+
+
+@app.get("/settings/coding-concurrency", dependencies=[Depends(_require_auth)])
+def get_coding_concurrency() -> dict:
+    """How many Cursor / Claude Code agents may run at once, plus live counts."""
+    return coding_concurrency.get_status()
+
+
+@app.post("/settings/coding-concurrency", dependencies=[Depends(_require_auth)])
+def set_coding_concurrency(payload: CodingConcurrencyRequest) -> dict:
+    coding_concurrency.set_limit(payload.limit)
+    return coding_concurrency.get_status()
 
 
 class DeviceRegisterRequest(BaseModel):

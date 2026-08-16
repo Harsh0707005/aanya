@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 
+from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
     DEFAULT_MAX_EXTENSIONS,
@@ -98,6 +99,23 @@ def _claude_code(prompt: str, workspace: str | None = None, model: str | None = 
     if err:
         return err
 
+    try:
+        with acquire_coding_slot(
+            tool_name="claude_code",
+            prompt=prompt,
+            cancel_event=cancel_event,
+        ):
+            return _claude_code_locked(prompt, cwd, model, cancel_event)
+    except CodingSlotCancelled:
+        return "(cancelled)"
+
+
+def _claude_code_locked(
+    prompt: str,
+    cwd: str,
+    model: str | None = None,
+    cancel_event=None,
+) -> str:
     chosen_model = (model or "").strip() or _DEFAULT_MODEL
 
     # The orchestrator loads .env (which contains ANTHROPIC_API_KEY) into

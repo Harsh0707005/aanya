@@ -22,8 +22,7 @@ def client(monkeypatch):
     import orchestrator.server as srv
 
     importlib.reload(srv)
-    # Fresh per-IP state so one test's rate limiting can't leak into another.
-    srv._request_times.clear()
+    # Fresh per-IP auth state so one test's lockout can't leak into another.
     srv._auth_failures.clear()
     srv._locked_until.clear()
     yield TestClient(srv.app), srv

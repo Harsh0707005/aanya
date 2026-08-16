@@ -7,6 +7,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
     DEFAULT_MAX_EXTENSIONS,
@@ -99,6 +100,18 @@ def _cursor_agent(prompt: str, workspace: str | None = None, cancel_event=None) 
     if err:
         return err
 
+    try:
+        with acquire_coding_slot(
+            tool_name="cursor_agent",
+            prompt=prompt,
+            cancel_event=cancel_event,
+        ):
+            return _cursor_agent_locked(prompt, cwd, cancel_event)
+    except CodingSlotCancelled:
+        return "(cancelled)"
+
+
+def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
     try:
         proc = subprocess.Popen(
             [

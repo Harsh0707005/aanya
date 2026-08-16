@@ -171,11 +171,10 @@ def test_registry_expiry(monkeypatch):
 @pytest.fixture
 def api_client(monkeypatch):
     monkeypatch.setenv("AANYA_API_TOKEN", "server-test-token")
-    # Clear auth lockout / rate-limit state between tests.
+    # Clear auth lockout state between tests.
     from orchestrator import server as server_mod
 
     with server_mod._lock:
-        server_mod._request_times.clear()
         server_mod._auth_failures.clear()
         server_mod._locked_until.clear()
     return TestClient(app)
