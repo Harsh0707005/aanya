@@ -1,0 +1,147 @@
+"""Tests for file upload + attachment context injection."""
+
+from __future__ import annotations
+
+import importlib
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from orchestrator import attachments
+
+TOKEN = "unit-test-token"
+GOOD = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture
+def upload_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(attachments, "_UPLOAD_ROOT", tmp_path / "uploads")
+    return attachments.upload_dir()
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("AANYA_API_TOKEN", TOKEN)
+    import orchestrator.server as srv
+
+    importlib.reload(srv)
+    srv._auth_failures.clear()
+    srv._locked_until.clear()
+    yield TestClient(srv.app), srv
+
+
+def _ip(n: int) -> dict:
+    return {"X-Forwarded-For": f"10.0.2.{n}"}
+
+
+def test_save_upload_writes_uuid_prefixed_file(upload_root):
+    meta = attachments.save_upload(b"hello world", "notes.txt", "text/plain")
+    assert meta["filename"] == "notes.txt"
+    assert meta["content_type"] == "text/plain"
+    assert meta["size"] == 11
+    assert meta["id"]
+    path = Path(meta["path"])
+    assert path.is_file()
+    assert path.name.startswith(meta["id"])
+    assert path.read_bytes() == b"hello world"
+
+
+def test_augment_query_injects_text_file(upload_root):
+    meta = attachments.save_upload(b"line one\nline two", "data.csv", "text/csv")
+    out = attachments.augment_query("Summarize this", [meta])
+    assert "[Attached File: data.csv]" in out
+    assert "line one" in out
+    assert "Summarize this" in out
+
+
+def test_augment_query_noop_without_attachments():
+    assert attachments.augment_query("hello", []) == "hello"
+    assert attachments.augment_query("hello", None) == "hello"
+
+
+def test_augment_query_truncates_large_text(upload_root, monkeypatch):
+    monkeypatch.setattr(attachments, "_MAX_TEXT_CHARS", 20)
+    meta = attachments.save_upload(b"x" * 100, "big.txt", "text/plain")
+    out = attachments.augment_query("q", [meta])
+    assert "truncated" in out
+
+
+def test_augment_query_rejects_path_outside_upload_dir(upload_root):
+    outside = upload_root.parent / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    meta = {
+        "id": "x",
+        "filename": "outside.txt",
+        "content_type": "text/plain",
+        "size": 6,
+        "path": str(outside),
+    }
+    out = attachments.augment_query("q", [meta])
+    assert "not found on server" in out
+
+
+def test_upload_endpoint_requires_auth(client):
+    c, _ = client
+    r = c.post(
+        "/upload",
+        files={"file": ("a.txt", b"hi", "text/plain")},
+        headers=_ip(1),
+    )
+    assert r.status_code == 401
+
+
+def test_upload_endpoint_returns_metadata(client, upload_root):
+    c, _ = client
+    r = c.post(
+        "/upload",
+        files={"file": ("hello.py", b"print('hi')", "text/x-python")},
+        headers={**GOOD, **_ip(2)},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["filename"] == "hello.py"
+    assert body["size"] == len(b"print('hi')")
+    assert Path(body["path"]).is_file()
+
+
+def test_ask_stream_with_attachment_injects_context(client, upload_root, monkeypatch):
+    c, srv = client
+    seen = {}
+
+    def fake_core_run(query, **kwargs):
+        seen["query"] = query
+        return "ok"
+
+    monkeypatch.setattr(srv, "core_run", fake_core_run)
+
+    up = c.post(
+        "/upload",
+        files={"file": ("note.txt", b"ATTACHED_CONTENT", "text/plain")},
+        headers={**GOOD, **_ip(3)},
+    )
+    meta = up.json()
+
+    r = c.post(
+        "/ask/stream",
+        json={"text": "What does the file say?", "attachments": [meta]},
+        headers={**GOOD, **_ip(3)},
+    )
+    assert r.status_code == 200
+    assert "ATTACHED_CONTENT" in seen["query"]
+    assert "What does the file say?" in seen["query"]
+
+
+def test_ask_without_attachments_unchanged(client, monkeypatch):
+    c, srv = client
+    seen = {}
+
+    def fake_core_run(query, **kwargs):
+        seen["query"] = query
+        return "42"
+
+    monkeypatch.setattr(srv, "core_run", fake_core_run)
+
+    r = c.post("/ask", json={"text": "12 times 12"}, headers={**GOOD, **_ip(4)})
+    assert r.status_code == 200
+    assert seen["query"] == "12 times 12"

@@ -1,0 +1,253 @@
+"""File upload storage and attachment context injection for the PWA API.
+
+Uploaded files land under ``~/.aanya/uploads/`` with UUID-prefixed names.
+``augment_query()`` turns attachment metadata into prompt text prepended to
+the user's message — ``core.run()`` itself is unchanged.
+"""
+
+from __future__ import annotations
+
+import base64
+import mimetypes
+import os
+import re
+import uuid
+from pathlib import Path
+
+_UPLOAD_ROOT = Path.home() / ".aanya" / "uploads"
+_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_MAX_TEXT_CHARS = 50_000
+
+# Rough extension → MIME when the client omits content_type.
+_EXT_TYPES = {
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".json": "application/json",
+    ".csv": "text/csv",
+    ".py": "text/x-python",
+    ".js": "text/javascript",
+    ".ts": "text/typescript",
+    ".html": "text/html",
+    ".css": "text/css",
+    ".xml": "application/xml",
+    ".yaml": "text/yaml",
+    ".yml": "text/yaml",
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+}
+
+_TEXT_PREFIXES = ("text/",)
+_TEXT_TYPES = {
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/x-yaml",
+    "application/yaml",
+    "application/csv",
+    "application/x-csv",
+}
+_CODE_EXTENSIONS = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".go", ".rs", ".rb", ".php",
+    ".c", ".cpp", ".h", ".hpp", ".cs", ".swift", ".kt", ".scala", ".sh", ".bash",
+    ".zsh", ".sql", ".toml", ".ini", ".cfg", ".env", ".yaml", ".yml", ".json",
+    ".md", ".markdown", ".txt", ".html", ".css", ".xml", ".csv", ".log",
+}
+
+
+def upload_dir() -> Path:
+    return _UPLOAD_ROOT
+
+
+def _safe_filename(name: str) -> str:
+    base = os.path.basename(name or "upload").strip() or "upload"
+    base = re.sub(r"[^\w.\- ()]", "_", base)
+    return base[:180] or "upload"
+
+
+def _guess_content_type(filename: str, supplied: str) -> str:
+    ct = (supplied or "").split(";", 1)[0].strip().lower()
+    if ct and ct != "application/octet-stream":
+        return ct
+    ext = Path(filename).suffix.lower()
+    if ext in _EXT_TYPES:
+        return _EXT_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(filename)
+    return (guessed or "application/octet-stream").lower()
+
+
+def save_upload(data: bytes, filename: str, content_type: str = "") -> dict:
+    """Persist one upload and return metadata for the client + /ask payload."""
+    if not data:
+        raise ValueError("empty upload")
+    if len(data) > _MAX_UPLOAD_BYTES:
+        raise ValueError(f"file too large (max {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
+
+    safe = _safe_filename(filename)
+    upload_id = uuid.uuid4().hex
+    dest_name = f"{upload_id}_{safe}"
+    root = upload_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    dest = root / dest_name
+    dest.write_bytes(data)
+
+    ct = _guess_content_type(safe, content_type)
+    return {
+        "id": upload_id,
+        "filename": safe,
+        "content_type": ct,
+        "size": len(data),
+        "path": str(dest),
+    }
+
+
+def _resolve_upload_path(path: str) -> Path | None:
+    """Return the path only if it is a real file under the upload directory."""
+    if not path:
+        return None
+    try:
+        resolved = Path(path).expanduser().resolve()
+        root = upload_dir().resolve()
+    except OSError:
+        return None
+    if not str(resolved).startswith(str(root) + os.sep) and resolved != root:
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
+def _truncate(text: str, limit: int | None = None) -> str:
+    if limit is None:
+        limit = _MAX_TEXT_CHARS
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n\n… (truncated — {len(text) - limit:,} more characters not shown)"
+
+
+def _is_text_like(content_type: str, filename: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct.startswith(_TEXT_PREFIXES) or ct in _TEXT_TYPES:
+        return True
+    ext = Path(filename).suffix.lower()
+    return ext in _CODE_EXTENSIONS
+
+
+def _read_text_file(path: Path) -> str:
+    raw = path.read_bytes()
+    for encoding in ("utf-8", "utf-8-sig", "latin-1"):
+        try:
+            return _truncate(raw.decode(encoding))
+        except UnicodeDecodeError:
+            continue
+    return _truncate(raw.decode("utf-8", errors="replace"))
+
+
+def _extract_pdf_text(path: Path) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return (
+            "(PDF text extraction unavailable — install the `pypdf` package on the "
+            "server to read PDF attachments.)"
+        )
+    try:
+        reader = PdfReader(str(path))
+        parts: list[str] = []
+        for page in reader.pages:
+            parts.append(page.extract_text() or "")
+        return _truncate("\n".join(parts).strip() or "(no extractable text in PDF)")
+    except Exception as exc:
+        return f"(could not extract PDF text: {exc})"
+
+
+def _describe_image(path: Path, filename: str) -> str:
+    try:
+        from .vision import analyze
+
+        data = path.read_bytes()
+        if len(data) > 8 * 1024 * 1024:
+            return (
+                f"(Image attached: {filename}, {len(data):,} bytes — too large for "
+                "automatic vision analysis; refer to the uploaded file on disk.)"
+            )
+        b64 = base64.b64encode(data).decode("ascii")
+        description = analyze(
+            b64,
+            "Describe this image in detail for an AI assistant. Include any visible text, "
+            "UI elements, diagrams, errors, or data the user might be asking about.",
+            context=f"Uploaded attachment: {filename}",
+        )
+        if description.startswith("error:"):
+            return (
+                f"(Image attached: {filename}. Vision analysis failed: {description}. "
+                "The file was uploaded successfully.)"
+            )
+        return _truncate(description)
+    except Exception as exc:
+        return (
+            f"(Image attached: {filename}, {path.stat().st_size:,} bytes. "
+            f"Could not analyze automatically: {exc})"
+        )
+
+
+def _attachment_body(meta: dict) -> str:
+    path = _resolve_upload_path(meta.get("path") or "")
+    filename = meta.get("filename") or "attachment"
+    content_type = meta.get("content_type") or ""
+
+    if path is None:
+        return f"(attachment file not found on server: {filename})"
+
+    ct = content_type or _guess_content_type(filename, "")
+
+    if ct.startswith("image/") or Path(filename).suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
+        return _describe_image(path, filename)
+
+    if ct == "application/pdf" or Path(filename).suffix.lower() == ".pdf":
+        return _extract_pdf_text(path)
+
+    if _is_text_like(ct, filename):
+        return _read_text_file(path)
+
+    size = meta.get("size") or path.stat().st_size
+    return (
+        f"(Binary file attached: {filename}, type {ct}, {size:,} bytes — "
+        "content not inlined; only metadata is available.)"
+    )
+
+
+def format_attachment_block(filename: str, body: str) -> str:
+    body = (body or "").strip()
+    fence = "````" if "```" in body else "```"
+    return f"[Attached File: {filename}]\n{fence}\n{body}\n{fence}"
+
+
+def augment_query(text: str, attachments: list[dict] | None) -> str:
+    """Prepend extracted attachment context. No-op when *attachments* is empty."""
+    text = (text or "").strip()
+    items = attachments or []
+    if not items:
+        return text
+
+    blocks: list[str] = []
+    for meta in items:
+        if not isinstance(meta, dict):
+            continue
+        filename = meta.get("filename") or meta.get("name") or "attachment"
+        body = _attachment_body(meta)
+        blocks.append(format_attachment_block(filename, body))
+
+    if not blocks:
+        return text
+
+    prefix = "\n\n".join(blocks)
+    if text:
+        return f"{prefix}\n\n{text}"
+    return prefix

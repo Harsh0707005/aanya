@@ -62,6 +62,9 @@ def test_index_serves_pwa_shell(client):
     assert 'id="tasks-list"' in r.text
     # Composer controls are wrapped so desktop can center them to max-width.
     assert 'class="composer-inner"' in r.text
+    assert 'id="attach-btn"' in r.text
+    assert 'id="attachment-strip"' in r.text
+    assert 'id="mic-btn"' in r.text and 'hidden' in r.text
     assert "cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js" in r.text
 
 
@@ -113,7 +116,7 @@ def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v11" in r.text
+    assert "aanya-shell-v12" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
     assert "/ws" in r.text
 

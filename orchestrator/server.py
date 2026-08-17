@@ -50,7 +50,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import activity, coding_concurrency, ui, ws_hub
 from .autodeploy import DeployQueue, verify_signature
@@ -198,8 +198,16 @@ def headless_excluded_tools() -> set[str]:
     return {"screen_capture"} if headless else set()
 
 
+class AttachmentMeta(BaseModel):
+    id: str = ""
+    filename: str = ""
+    content_type: str = ""
+    size: int = 0
+    path: str = ""
+
+
 class AskRequest(BaseModel):
-    text: str = Field(..., min_length=1, description="What to ask aanya.")
+    text: str = Field(default="", description="What to ask aanya.")
     # Thin clients (aanya-voice) set this so the remote brain loads the voice
     # system-prompt addendum — brief spoken-style replies. Defaults False so
     # the phone web UI and plain API callers are unchanged.
@@ -209,6 +217,22 @@ class AskRequest(BaseModel):
     # that never send it (aanya-voice, aanya-chat's remote mode, curl) behave
     # exactly as before — core.run's own conversation_id default is None.
     conversation_id: str | None = None
+    # Uploaded file metadata from POST /upload — injected into the prompt by
+    # attachments.augment_query() before core.run(). Omitted/empty = unchanged.
+    attachments: list[AttachmentMeta] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _text_or_attachments(self) -> "AskRequest":
+        if not (self.text or "").strip() and not self.attachments:
+            raise ValueError("text or attachments required")
+        return self
+
+
+def _query_from_payload(payload: AskRequest) -> str:
+    from .attachments import augment_query
+
+    metas = [a.model_dump() for a in payload.attachments]
+    return augment_query(payload.text, metas)
 
 
 class AskResponse(BaseModel):
@@ -318,7 +342,7 @@ def ask(payload: AskRequest) -> AskResponse:
     try:
         try:
             answer = core_run(
-                payload.text,
+                _query_from_payload(payload),
                 manager=True,
                 voice=payload.voice,
                 source="api",
@@ -453,7 +477,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     _token = activity.bind_current(session)
                     try:
                         result["answer"] = core_run(
-                            payload.text,
+                            _query_from_payload(payload),
                             manager=True,
                             voice=payload.voice,
                             source="api",

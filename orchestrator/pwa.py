@@ -23,7 +23,7 @@ import re
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from pydantic import BaseModel
 
-from . import conversations
+from . import attachments, conversations
 
 router = APIRouter()
 
@@ -289,6 +289,23 @@ def _transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
     if text and _is_non_speech(result):
         return ""
     return text
+
+
+@router.post("/upload")
+async def upload_file(file: UploadFile = File(...)) -> dict:
+    """Store one uploaded file for later attachment to an /ask request."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="empty file upload")
+    try:
+        meta = attachments.save_upload(
+            data,
+            file.filename or "upload",
+            file.content_type or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return meta
 
 
 @router.post("/transcribe")

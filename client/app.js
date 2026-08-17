@@ -414,6 +414,9 @@ if (typeof document !== 'undefined') {
   const input = $('#input');
   const sendBtn = $('#send-btn');
   const micBtn = $('#mic-btn');
+  const attachBtn = $('#attach-btn');
+  const fileInput = $('#file-input');
+  const attachmentStrip = $('#attachment-strip');
   const connDot = $('#conn-dot');
   const scrim = $('#scrim');
 
@@ -460,6 +463,230 @@ if (typeof document !== 'undefined') {
   const TASK_STATUS_CLASS = { queued: 'queued', running: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled' };
   const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
   let wsLive = false;
+
+  // Staged attachments waiting to be sent with the next message.
+  // Each item: { localId, file?, previewUrl?, meta?, uploading, error? }
+  const stagedAttachments = [];
+
+  function formatFileSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  }
+
+  function isImageAttachment(meta, file) {
+    const ct = (meta && meta.content_type) || (file && file.type) || '';
+    if (ct.startsWith('image/')) return true;
+    const name = (meta && meta.filename) || (file && file.name) || '';
+    return /\.(png|jpe?g|gif|webp|svg)$/i.test(name);
+  }
+
+  function fileIconSvg() {
+    return '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>';
+  }
+
+  function renderAttachmentStrip() {
+    if (!attachmentStrip) return;
+    attachmentStrip.innerHTML = '';
+    if (!stagedAttachments.length) {
+      attachmentStrip.hidden = true;
+      return;
+    }
+    attachmentStrip.hidden = false;
+    stagedAttachments.forEach((item) => {
+      const chip = document.createElement('div');
+      chip.className = 'attachment-chip' + (item.uploading ? ' uploading' : '');
+      chip.dataset.localId = item.localId;
+
+      const thumb = document.createElement('div');
+      thumb.className = 'att-thumb';
+      if (item.previewUrl) {
+        const img = document.createElement('img');
+        img.src = item.previewUrl;
+        img.alt = '';
+        thumb.appendChild(img);
+      } else {
+        thumb.innerHTML = fileIconSvg();
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'att-meta';
+      const name = (item.meta && item.meta.filename) || (item.file && item.file.name) || 'file';
+      const size = (item.meta && item.meta.size) || (item.file && item.file.size) || 0;
+      meta.innerHTML = `<span class="att-name">${escapeHtml(name)}</span>
+        <span class="att-size">${escapeHtml(item.uploading ? 'Uploading…' : (item.error || formatFileSize(size)))}</span>`;
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'att-remove';
+      remove.setAttribute('aria-label', 'Remove attachment');
+      remove.textContent = '×';
+      remove.addEventListener('click', () => removeStagedAttachment(item.localId));
+
+      chip.append(thumb, meta, remove);
+      attachmentStrip.appendChild(chip);
+    });
+  }
+
+  function removeStagedAttachment(localId) {
+    const idx = stagedAttachments.findIndex((a) => a.localId === localId);
+    if (idx < 0) return;
+    const item = stagedAttachments[idx];
+    if (item.previewUrl) {
+      try { URL.revokeObjectURL(item.previewUrl); } catch (_) { /* best-effort */ }
+    }
+    stagedAttachments.splice(idx, 1);
+    renderAttachmentStrip();
+  }
+
+  async function uploadAttachmentFile(file) {
+    if (!getToken()) throw new Error('API token required');
+    const form = new FormData();
+    form.append('file', file, file.name || 'upload');
+    let res;
+    try {
+      res = await fetch(apiUrl('/upload'), {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + getToken() },
+        body: form,
+      });
+    } catch (err) {
+      err.isNetworkError = true;
+      throw err;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(body.detail || body.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return body;
+  }
+
+  async function stageFiles(fileList) {
+    const files = [...(fileList || [])].filter((f) => f && f.size > 0);
+    if (!files.length) return;
+    clearEmptyState();
+
+    for (const file of files) {
+      const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const item = {
+        localId,
+        file,
+        previewUrl: isImageAttachment(null, file) ? URL.createObjectURL(file) : null,
+        meta: null,
+        uploading: true,
+        error: null,
+      };
+      stagedAttachments.push(item);
+      renderAttachmentStrip();
+
+      try {
+        item.meta = await uploadAttachmentFile(file);
+        item.uploading = false;
+      } catch (err) {
+        item.uploading = false;
+        item.error = err.message || 'upload failed';
+      }
+      renderAttachmentStrip();
+    }
+  }
+
+  function buildMessageAttachmentsMeta(items) {
+    return items
+      .filter((a) => a.meta && !a.error)
+      .map((a) => ({
+        id: a.meta.id,
+        filename: a.meta.filename,
+        content_type: a.meta.content_type,
+        size: a.meta.size,
+        path: a.meta.path,
+      }));
+  }
+
+  function renderMessageAttachments(container, attachments) {
+    if (!container || !attachments || !attachments.length) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-attachments';
+    attachments.forEach((att) => {
+      const chip = document.createElement('div');
+      chip.className = 'msg-attachment';
+      const name = att.filename || att.name || 'file';
+      const size = att.size || 0;
+      if (att.previewUrl) {
+        const img = document.createElement('img');
+        img.src = att.previewUrl;
+        img.alt = name;
+        chip.appendChild(img);
+      } else {
+        const icon = document.createElement('div');
+        icon.className = 'att-icon';
+        icon.innerHTML = fileIconSvg();
+        chip.appendChild(icon);
+      }
+      const label = document.createElement('div');
+      label.className = 'att-label';
+      label.innerHTML = `<strong>${escapeHtml(name)}</strong>${escapeHtml(formatFileSize(size))}`;
+      chip.appendChild(label);
+      wrap.appendChild(chip);
+    });
+    container.insertBefore(wrap, container.firstChild);
+  }
+
+  function clearStagedAttachments() {
+    while (stagedAttachments.length) {
+      removeStagedAttachment(stagedAttachments[0].localId);
+    }
+  }
+
+  function setupAttachmentHandlers() {
+    if (attachBtn && fileInput) {
+      attachBtn.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', () => {
+        stageFiles(fileInput.files);
+        fileInput.value = '';
+      });
+    }
+
+    const dropTargets = [composer, chatEl].filter(Boolean);
+    dropTargets.forEach((el) => {
+      el.addEventListener('dragover', (e) => {
+        if (!e.dataTransfer || !e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        composer.classList.add('drag-over');
+      });
+      el.addEventListener('dragleave', (e) => {
+        if (e.target === el || !el.contains(e.relatedTarget)) {
+          composer.classList.remove('drag-over');
+        }
+      });
+      el.addEventListener('drop', (e) => {
+        if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        composer.classList.remove('drag-over');
+        stageFiles(e.dataTransfer.files);
+      });
+    });
+
+    input.addEventListener('paste', (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const files = [];
+      for (const item of items) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) {
+        e.preventDefault();
+        stageFiles(files);
+      }
+    });
+  }
+
+  setupAttachmentHandlers();
 
   // ---------------------------------------------------------------------
   // Mobile viewport handling.
@@ -535,10 +762,19 @@ if (typeof document !== 'undefined') {
     hydrateMermaid(bubble);
   }
 
-  function addUserMessage(text) {
+  function addUserMessage(text, attachmentItems) {
     clearEmptyState();
     const node = document.getElementById('tpl-msg-user').content.cloneNode(true);
-    setBubbleMarkdown(node.querySelector('.bubble'), text);
+    const msg = node.querySelector('.msg');
+    const bubble = node.querySelector('.bubble');
+    if (attachmentItems && attachmentItems.length) {
+      renderMessageAttachments(msg, attachmentItems.map((a) => ({
+        filename: (a.meta && a.meta.filename) || (a.file && a.file.name),
+        size: (a.meta && a.meta.size) || (a.file && a.file.size),
+        previewUrl: a.previewUrl,
+      })));
+    }
+    setBubbleMarkdown(bubble, text);
     messagesEl.appendChild(node);
     scrollChatToEnd();
   }
@@ -1980,7 +2216,7 @@ if (typeof document !== 'undefined') {
   convoNewBtn.addEventListener('click', () => {
     currentConversationId = null;
     localStorage.removeItem(LS.lastConversation);
-    messagesEl.innerHTML = '<div id="empty-state"><p>Ask aanya anything, or hold the mic to speak.</p></div>';
+    messagesEl.innerHTML = '<div id="empty-state"><p>Ask aanya anything, or attach files for context.</p></div>';
     closeConvoDrawer();
     refreshConversations(null);
     input.focus();
@@ -2019,19 +2255,34 @@ if (typeof document !== 'undefined') {
     }
   }
 
-  async function sendMessage(text) {
-    text = text.trim();
-    if (!text) return;
+  async function sendMessage(text, options = {}) {
+    text = (text || '').trim();
+    const attachmentItems = options.attachments || stagedAttachments.slice();
+    const attachmentMeta = buildMessageAttachmentsMeta(attachmentItems);
+    const hasAttachments = attachmentMeta.length > 0;
+    if (!text && !hasAttachments) return;
     if (!getToken()) { openSettings(); return; }
 
-    addUserMessage(text);
+    if (attachmentItems.some((a) => a.uploading)) {
+      addActivityLine('⚠ wait for attachments to finish uploading.');
+      return;
+    }
+    if (attachmentItems.some((a) => a.error)) {
+      addActivityLine('⚠ remove failed attachments before sending.');
+      return;
+    }
+
+    const displayText = text || '(attached files)';
+    addUserMessage(displayText, attachmentItems);
+    if (!options.attachments) clearStagedAttachments();
+
     const pendingEl = addPendingAanyaMessage();
     activeThoughtsEl = pendingEl;
     streamAnchorEl = pendingEl;
     setBusy(true);
     setConn('busy');
 
-    const conversationId = await ensureConversation(text);
+    const conversationId = await ensureConversation(displayText);
     // Declared here (not inside `try`) so the `catch` below can tell a real
     // failure (nothing ever arrived) apart from a drop during the harmless
     // post-answer tail (the answer is already delivered; only the
@@ -2039,6 +2290,12 @@ if (typeof document !== 'undefined') {
     let answered = false;
 
     try {
+      const payload = {
+        text: text || displayText,
+        conversation_id: conversationId || undefined,
+      };
+      if (hasAttachments) payload.attachments = attachmentMeta;
+
       const res = await fetch(apiUrl('/ask/stream'), {
         method: 'POST',
         headers: {
@@ -2046,7 +2303,7 @@ if (typeof document !== 'undefined') {
           Authorization: 'Bearer ' + getToken(),
           Accept: 'text/event-stream',
         },
-        body: JSON.stringify({ text, conversation_id: conversationId || undefined }),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
@@ -2144,7 +2401,8 @@ if (typeof document !== 'undefined') {
 
   function setBusy(busy) {
     sendBtn.disabled = busy;
-    micBtn.disabled = busy;
+    if (micBtn) micBtn.disabled = busy;
+    if (attachBtn) attachBtn.disabled = busy;
   }
 
   composer.addEventListener('submit', (e) => {
@@ -2270,7 +2528,7 @@ if (typeof document !== 'undefined') {
     }
   }
 
-  micBtn.addEventListener('click', () => {
+  micBtn && micBtn.addEventListener('click', () => {
     if (micBtn.getAttribute('aria-pressed') === 'true') {
       stopRecording();
     } else {

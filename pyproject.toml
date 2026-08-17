@@ -23,6 +23,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "textual>=0.86",
     "python-multipart>=0.0.9",
+    "pypdf>=5.0",
 ]
 
 [project.optional-dependencies]

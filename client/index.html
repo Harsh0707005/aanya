@@ -52,7 +52,7 @@
   <main id="chat">
     <div id="messages">
       <div id="empty-state">
-        <p>Ask aanya anything, or hold the mic to speak.</p>
+        <p>Ask aanya anything, or attach files for context.</p>
       </div>
     </div>
   </main>
@@ -79,8 +79,14 @@
   </section>
 
   <form id="composer">
+    <div id="attachment-strip" class="attachment-strip" hidden></div>
     <div class="composer-inner">
-      <button id="mic-btn" class="icon-btn mic" type="button" aria-label="Push to speak" aria-pressed="false">
+      <input id="file-input" type="file" multiple hidden
+        accept="image/*,.pdf,.txt,.md,.markdown,.json,.csv,.xml,.yaml,.yml,.py,.js,.ts,.html,.css,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.log,.toml,.ini,.cfg,.env,.sh,.rb,.go,.rs,.java,.cpp,.c,.h,.php,.swift,.kt,.sql">
+      <button id="attach-btn" class="icon-btn attach" type="button" aria-label="Attach files">
+        <svg viewBox="0 0 24 24"><path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 1 1 5.66 5.66l-9.2 9.19a2 2 0 1 1-2.83-2.83l8.49-8.48"/></svg>
+      </button>
+      <button id="mic-btn" class="icon-btn mic hidden" type="button" aria-label="Push to speak" aria-pressed="false" hidden>
         <svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v4M8 22h8"/></svg>
       </button>
       <textarea id="input" rows="1" placeholder="Message aanya…" autocomplete="off" autocapitalize="sentences"></textarea>

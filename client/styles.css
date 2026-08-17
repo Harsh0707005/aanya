@@ -451,10 +451,159 @@ body {
 #composer {
   flex: 0 0 auto;
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
   padding: 10px calc(var(--safe-r) + 10px) calc(var(--safe-b) + 10px) calc(var(--safe-l) + 10px);
   border-top: 1px solid var(--line);
   background: var(--bg-elevated);
+}
+
+.attachment-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  max-width: 800px;
+  margin-bottom: 8px;
+  padding: 0 2px;
+}
+
+.attachment-strip[hidden] { display: none !important; }
+
+.attachment-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(100%, 280px);
+  padding: 6px 8px 6px 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.attachment-chip.uploading { opacity: .65; }
+
+.attachment-chip .att-thumb {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--panel-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.attachment-chip .att-thumb svg {
+  width: 18px;
+  height: 18px;
+  stroke: var(--text-faint);
+  fill: none;
+  stroke-width: 1.8;
+}
+
+.attachment-chip .att-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.attachment-chip .att-name {
+  display: block;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attachment-chip .att-size {
+  display: block;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.attachment-chip .att-remove {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.attachment-chip .att-remove:hover { color: var(--text); background: var(--panel-2); }
+
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.msg-attachment {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 220px;
+  padding: 6px 10px 6px 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255,255,255,.03);
+  font-size: 12px;
+}
+
+.msg-attachment img {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex: 0 0 auto;
+}
+
+.msg-attachment .att-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.msg-attachment .att-icon svg {
+  width: 20px;
+  height: 20px;
+  stroke: var(--text-faint);
+  fill: none;
+  stroke-width: 1.8;
+}
+
+.msg-attachment .att-label {
+  min-width: 0;
+  color: var(--text-muted);
+}
+
+.msg-attachment .att-label strong {
+  display: block;
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#composer.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+  background: rgba(237, 181, 97, .04);
 }
 
 .composer-inner {
@@ -475,6 +624,7 @@ body {
 }
 
 .mic-btn, #mic-btn { background: var(--panel); border: 1px solid var(--line); }
+#mic-btn.hidden, .icon-btn.hidden { display: none !important; }
 #mic-btn[aria-pressed="true"] {
   color: #fff; background: var(--danger); border-color: var(--danger);
   animation: pulse 1.4s infinite;

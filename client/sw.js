@@ -8,7 +8,7 @@
 // /conversations, /transcribe, /tasks, /schedules, /device/*) — those always
 // go straight to the network so a stale cache can never serve a stale
 // answer or a phantom conversation.
-const CACHE_NAME = 'aanya-shell-v11';
+const CACHE_NAME = 'aanya-shell-v12';
 const SHELL_FILES = [
   '/',
   '/index.html',
@@ -22,7 +22,7 @@ const SHELL_FILES = [
 
 // Any path under one of these is dynamic — always network, never cache.
 const API_PREFIXES = [
-  '/ask', '/conversations', '/transcribe', '/tasks', '/schedules',
+  '/ask', '/conversations', '/transcribe', '/upload', '/tasks', '/schedules',
   '/device', '/sync', '/health', '/webhook', '/ws',
 ];
 
