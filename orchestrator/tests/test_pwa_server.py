@@ -62,6 +62,31 @@ def test_index_serves_pwa_shell(client):
     assert 'id="tasks-list"' in r.text
     # Composer controls are wrapped so desktop can center them to max-width.
     assert 'class="composer-inner"' in r.text
+    assert "cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js" in r.text
+
+
+def test_pwa_markdown_tables_and_mermaid_assets(client):
+    """Tables get a scroll wrapper + alignment classes; mermaid is initialized
+    dark and hydrated after each bubble render — not left as a raw fence."""
+    c, _ = client
+    css = c.get("/styles.css").text
+    assert ".md-table-wrap" in css
+    assert "overflow-x: auto" in css
+    assert ".md-align-center" in css
+    assert ".md-align-right" in css
+    assert ".mermaid-wrap" in css
+    assert ".mermaid-error" in css
+    # Global icon-svg sizing must not crush mermaid diagrams.
+    assert ".icon-btn svg" in css
+    assert css.count("width: 20px; height: 20px") >= 1
+
+    js = c.get("/app.js").text
+    assert "function renderMarkdownLite" in js
+    assert "data-mermaid" in js
+    assert "hydrateMermaid" in js
+    assert "setBubbleMarkdown" in js
+    assert "securityLevel: 'strict'" in js
+    assert "theme: 'dark'" in js
 
 
 def test_styles_use_desktop_grid_layout(client):
@@ -88,7 +113,7 @@ def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v10" in r.text
+    assert "aanya-shell-v11" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
     assert "/ws" in r.text
 
