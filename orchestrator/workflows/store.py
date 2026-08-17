@@ -98,7 +98,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn)
+        conn = psycopg.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         _note_success()
         return conn

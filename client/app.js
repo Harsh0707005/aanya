@@ -26,21 +26,60 @@
     return getBaseUrl() + path;
   }
 
+  // A network-level failure (DNS/TLS/dropped connection — this is exactly
+  // what surfaces as "Load failed" in Safari, or "Failed to fetch" in
+  // Chrome) throws INSIDE fetch() itself, before any Response ever exists.
+  // Tag it so callers can tell a transient network blip apart from a real
+  // HTTP error (a 401 or a 400 retrying won't fix) and decide whether it's
+  // worth retrying.
   async function api(path, opts = {}) {
-    const res = await fetch(apiUrl(path), {
-      ...opts,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + getToken(),
-        ...(opts.headers || {}),
-      },
-    });
+    let res;
+    try {
+      res = await fetch(apiUrl(path), {
+        ...opts,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + getToken(),
+          ...(opts.headers || {}),
+        },
+      });
+    } catch (err) {
+      err.isNetworkError = true;
+      throw err;
+    }
     const isJson = (res.headers.get('content-type') || '').includes('application/json');
     const body = isJson ? await res.json().catch(() => ({})) : null;
     if (!res.ok) {
-      throw new Error((body && body.error) || `HTTP ${res.status}`);
+      const err = new Error((body && body.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
     return body;
+  }
+
+  function isRetryableApiError(err) {
+    if (err && err.isNetworkError) return true;
+    if (err && typeof err.status === 'number' && err.status >= 500) return true;
+    return false;
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Retrying wrapper for idempotent reads only (conversation/task listing,
+  // task polling) — never used for a mutating POST, where a blind retry
+  // could duplicate an effect the first attempt actually completed.
+  // Exponential backoff with jitter; only retries on a genuine transient
+  // failure (network-level, or a 5xx) — a 401/404/400 retrying wouldn't fix
+  // anything and would just delay showing the user the real problem.
+  async function apiRetry(path, opts = {}, { retries = 3, baseDelayMs = 600 } = {}) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await api(path, opts);
+      } catch (err) {
+        if (attempt >= retries || !isRetryableApiError(err)) throw err;
+        await sleep(baseDelayMs * 2 ** attempt + Math.random() * 250);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -640,16 +679,45 @@
     });
   }
 
+  // A transient failure (network blip, or the server briefly too busy to
+  // answer) must NOT nuke a task card's already-shown log/output and must
+  // NOT permanently stop polling — that combination (destroy what's shown,
+  // then give up silently) is exactly the "polling failure -> destructive
+  // UI state" failure mode this exists to fix. Only a genuinely non-
+  // transient outcome (the task doesn't exist, or auth has gone bad) is
+  // worth stopping for — the interval's own next tick recovers everything
+  // else on its own once the server/network is available again.
+  const _NON_TRANSIENT_STATUS = new Set([401, 403, 404]);
+
   async function fetchAndFillTask(card, taskId) {
     try {
       const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
+      const entry = taskPollers.get(taskId);
+      if (entry) entry.consecutiveFailures = 0;
+      const meta = card.querySelector('.t-meta');
+      if (meta) delete meta.dataset.prevText;
       fillTaskDetail(card, task);
       if (TERMINAL_TASK.has(task.status)) stopTaskPoll(taskId);
       return task;
     } catch (err) {
-      const logEl = card.querySelector('.task-live-log');
-      if (logEl) logEl.textContent = `Couldn't load: ${err.message}`;
-      stopTaskPoll(taskId);
+      if (err && _NON_TRANSIENT_STATUS.has(err.status)) {
+        const logEl = card.querySelector('.task-live-log');
+        if (logEl) logEl.textContent = `Couldn't load: ${err.message}`;
+        stopTaskPoll(taskId);
+        return null;
+      }
+      // Transient — leave the card's content exactly as it was and keep the
+      // poller running; only note it (once it's persisted for a bit, so a
+      // single dropped poll stays invisible) rather than overwriting.
+      const entry = taskPollers.get(taskId);
+      if (entry) {
+        entry.consecutiveFailures = (entry.consecutiveFailures || 0) + 1;
+        const meta = card.querySelector('.t-meta');
+        if (meta && entry.consecutiveFailures === 3) {
+          meta.dataset.prevText = meta.dataset.prevText ?? meta.textContent;
+          meta.textContent = `Reconnecting… (${meta.dataset.prevText || ''})`.trim();
+        }
+      }
       return null;
     }
   }
@@ -664,7 +732,7 @@
       }
       fetchAndFillTask(card, taskId);
     }, 1500);
-    taskPollers.set(taskId, { intervalId, cardEl: card, logEl });
+    taskPollers.set(taskId, { intervalId, cardEl: card, logEl, consecutiveFailures: 0 });
   }
 
   function buildTaskCard(t, { expand = false } = {}) {
@@ -756,24 +824,38 @@
       [...tasksListEl.querySelectorAll('.task-card.expanded')].map((c) => c.dataset.taskId)
     );
     if (preferExpandId) wasExpanded.add(preferExpandId);
+    const hadCards = !!tasksListEl.querySelector('.task-card');
+    if (!hadCards) tasksListEl.innerHTML = '<div class="log-empty">Loading…</div>';
+
+    // Fetch BEFORE tearing anything down — a transient failure must leave
+    // whatever's already on screen (and its live pollers) untouched rather
+    // than wiping the list out from under the user with no way back short
+    // of a manual retry.
+    let data;
+    try {
+      data = await apiRetry('/tasks');
+    } catch (err) {
+      if (hadCards) {
+        addActivityLine(`⚠ couldn't refresh tasks: ${err.message}`);
+      } else {
+        tasksListEl.innerHTML = `<div class="log-empty">${escapeHtml(err.message)} — <button type="button" class="text-btn tasks-retry">retry</button></div>`;
+        const retryBtn = tasksListEl.querySelector('.tasks-retry');
+        if (retryBtn) retryBtn.addEventListener('click', () => refreshTasks(opts));
+      }
+      return;
+    }
 
     stopAllTaskPolls();
-    tasksListEl.innerHTML = '<div class="log-empty">Loading…</div>';
-    try {
-      const data = await api('/tasks');
-      const tasks = data.tasks || [];
-      if (!tasks.length) {
-        tasksListEl.innerHTML = '<div class="log-empty">No background tasks.</div>';
-        return;
-      }
-      tasksListEl.innerHTML = '';
-      tasks.slice().reverse().forEach((t) => {
-        const expand = wasExpanded.has(t.id);
-        tasksListEl.appendChild(buildTaskCard(t, { expand }));
-      });
-    } catch (err) {
-      tasksListEl.innerHTML = `<div class="log-empty">${escapeHtml(err.message)}</div>`;
+    const tasks = data.tasks || [];
+    if (!tasks.length) {
+      tasksListEl.innerHTML = '<div class="log-empty">No background tasks.</div>';
+      return;
     }
+    tasksListEl.innerHTML = '';
+    tasks.slice().reverse().forEach((t) => {
+      const expand = wasExpanded.has(t.id);
+      tasksListEl.appendChild(buildTaskCard(t, { expand }));
+    });
   }
 
   tasksRefreshBtn.addEventListener('click', () => refreshTasks());
@@ -959,9 +1041,13 @@
   }
 
   async function refreshConversations(selectId) {
-    convoList.innerHTML = '<div class="convo-empty">Loading…</div>';
+    // Don't destroy an already-populated list just because ONE refresh
+    // failed — a transient blip shouldn't erase something the user can
+    // already see and interact with.
+    const hadContent = !!convoList.querySelector('.convo-item');
+    if (!hadContent) convoList.innerHTML = '<div class="convo-empty">Loading…</div>';
     try {
-      const data = await api('/conversations');
+      const data = await apiRetry('/conversations');
       const rows = data.conversations || [];
       if (!rows.length) {
         convoList.innerHTML = '<div class="convo-empty">No conversations yet — send a message to start one.</div>';
@@ -978,7 +1064,13 @@
         convoList.appendChild(btn);
       });
     } catch (err) {
-      convoList.innerHTML = `<div class="convo-empty">${escapeHtml(err.message)}</div>`;
+      if (hadContent) {
+        addActivityLine(`⚠ couldn't refresh conversations: ${err.message}`);
+        return;
+      }
+      convoList.innerHTML = `<div class="convo-empty">${escapeHtml(err.message)} — <button type="button" class="text-btn convo-retry">retry</button></div>`;
+      const retryBtn = convoList.querySelector('.convo-retry');
+      if (retryBtn) retryBtn.addEventListener('click', () => refreshConversations(selectId));
     }
   }
 
@@ -991,10 +1083,11 @@
     currentConversationId = id;
     localStorage.setItem(LS.lastConversation, id);
     closeConvoDrawer();
-    messagesEl.innerHTML = '';
+    messagesEl.innerHTML = '<div id="empty-state"><p>Loading…</p></div>';
     try {
-      const data = await api(`/conversations/${encodeURIComponent(id)}/messages`);
+      const data = await apiRetry(`/conversations/${encodeURIComponent(id)}/messages`);
       const msgs = data.messages || [];
+      clearEmptyState();
       if (!msgs.length) {
         messagesEl.innerHTML = '<div id="empty-state"><p>No messages in this conversation yet.</p></div>';
       }
@@ -1005,6 +1098,10 @@
         resolveAanyaMessage(el, m.response, { speak: false });
       });
     } catch (err) {
+      messagesEl.innerHTML = `<div id="empty-state"><p>Couldn't load this conversation: ${escapeHtml(err.message)}</p>
+        <button type="button" class="text-btn convo-msg-retry">retry</button></div>`;
+      const retryBtn = messagesEl.querySelector('.convo-msg-retry');
+      if (retryBtn) retryBtn.addEventListener('click', () => selectConversation(id, title));
       addActivityLine(`✗ couldn't load conversation: ${err.message}`);
     }
     refreshConversations(id);
@@ -1065,6 +1162,11 @@
     setConn('busy');
 
     const conversationId = await ensureConversation(text);
+    // Declared here (not inside `try`) so the `catch` below can tell a real
+    // failure (nothing ever arrived) apart from a drop during the harmless
+    // post-answer tail (the answer is already delivered; only the
+    // background-task activity feed was still streaming).
+    let answered = false;
 
     try {
       const res = await fetch(apiUrl('/ask/stream'), {
@@ -1086,7 +1188,6 @@
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
-      let answered = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -1125,9 +1226,21 @@
       }
       streamAnchorEl = null;
     } catch (err) {
-      resolveAanyaMessageAsError(pendingEl, err.message || 'network error');
-      setBusy(false);
-      setConn('error');
+      if (!answered) {
+        // Nothing was ever delivered — a genuine failure, surface it.
+        resolveAanyaMessageAsError(pendingEl, err.message || 'network error');
+        setBusy(false);
+        setConn('error');
+      } else {
+        // The real answer already arrived and is showing correctly; this
+        // failure only dropped the POST-answer tail (live background-task
+        // activity — e.g. a network blip during a long-running task).
+        // Clobbering an already-correct answer bubble with an error here is
+        // exactly the "Load failed" symptom this is fixing — note it
+        // quietly instead and point at the Tasks tab for the real status.
+        addActivityLine(`⚠ lost the live task feed (${err.message || 'network error'}) — check the Tasks tab for the latest status.`);
+        setConn('idle');
+      }
       streamAnchorEl = null;
     }
   }
@@ -1330,6 +1443,39 @@
     settingsDialog.close();
     refreshConversations(currentConversationId);
     input.focus();
+  });
+
+  // ---------------------------------------------------------------------
+  // Reconnect handling
+  //
+  // A transient network blip (Wi-Fi/cell handoff, backgrounding the app) is
+  // exactly the class of thing that should self-heal, not leave the UI
+  // parked in an error state waiting for the user to manually retry
+  // something. The browser's own online/offline signal is the cheapest,
+  // most reliable trigger for "conditions changed, worth trying again" —
+  // no polling needed.
+  // ---------------------------------------------------------------------
+
+  window.addEventListener('offline', () => {
+    setConn('error');
+  });
+  window.addEventListener('online', () => {
+    setConn('idle');
+    // Whichever drawer content is currently visible is the most likely to
+    // be stale after a drop — refresh it now rather than waiting for the
+    // user to notice and manually retry.
+    if (getToken()) {
+      refreshConversations(currentConversationId);
+      if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks') refreshTasks();
+    }
+  });
+  // A backgrounded tab/PWA can miss the 'online' event entirely (some
+  // mobile browsers suspend timers/listeners while hidden) — catch up once
+  // it's visible again too.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !navigator.onLine || !getToken()) return;
+    refreshConversations(currentConversationId);
+    if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks') refreshTasks();
   });
 
   // ---------------------------------------------------------------------

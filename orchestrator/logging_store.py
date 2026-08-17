@@ -82,7 +82,7 @@ def log_exchange(
     if not dsn or psycopg is None:
         return None
     try:
-        with psycopg.connect(dsn) as conn:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
                 cur.execute(

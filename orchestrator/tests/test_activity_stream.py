@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import threading
@@ -177,3 +178,98 @@ def test_write_line_still_prints_when_no_session(capsys):
     ui.write_line("→ local only")
     captured = capsys.readouterr()
     assert "→ local only" in captured.err
+
+
+# ---------------------------------------------------------------------
+# Threadpool-starvation fix: /ask/stream's generator used to sit inside a
+# single blocking `next()` call for as long as nothing happened — up to the
+# full 45-minute tail — which pins one of FastAPI's limited worker-pool
+# threads (anyio's default capacity is 40, shared by EVERY sync endpoint,
+# including GET /conversations and GET /tasks) for that whole time. That's
+# what produced "hangs conversation listing while a background task
+# streams". The fix makes the generator yield a heartbeat comment on every
+# idle poll (~1s) instead of looping silently, so the thread — and the
+# anyio capacity token with it — is released back to the pool between polls.
+#
+# `StreamingResponse.body_iterator` wraps a sync generator via
+# `iterate_in_threadpool`, so it must be driven with `async for` inside a
+# real event loop (not TestClient's `.stream()`, which just collects
+# everything at once and can't observe timing/interleaving).
+# ---------------------------------------------------------------------
+
+
+def test_ask_stream_heartbeats_while_the_turn_is_still_running(client, monkeypatch):
+    """A slow (but not yet finished) turn must not sit in one silent,
+    thread-pinning next() call — it should heartbeat at least once before
+    the answer arrives."""
+    c, srv = client
+
+    def slow_run(text, **kw):
+        time.sleep(1.3)  # crosses at least one 1.0s poll boundary
+        return "done"
+
+    monkeypatch.setattr(srv, "core_run", slow_run)
+
+    async def drive():
+        resp = srv.ask_stream(srv.AskRequest(text="hi"))
+        chunks = []
+        start = time.monotonic()
+        async for chunk in resp.body_iterator:
+            chunks.append(chunk)
+            if '"type": "answer"' in chunk:
+                break
+        return chunks, time.monotonic() - start
+
+    chunks, elapsed = asyncio.run(drive())
+    assert elapsed >= 1.0
+    heartbeats = [ch for ch in chunks if ch == srv._SSE_COMMENT]
+    assert heartbeats, "expected at least one heartbeat before the slow turn's answer arrived"
+
+
+def test_ask_stream_heartbeats_during_the_post_answer_task_tail(client, monkeypatch):
+    """The tail loop (waiting on a background task this request spawned)
+    must also heartbeat rather than block silently for the whole tail."""
+    c, srv = client
+    monkeypatch.setattr(srv, "core_run", lambda text, **kw: "quick answer")
+
+    start = time.monotonic()
+
+    def fake_tasks_done(session):
+        # Stay "not done" for slightly over one poll interval, then finish.
+        return time.monotonic() - start > 1.3
+
+    monkeypatch.setattr(srv, "_stream_tasks_done", fake_tasks_done)
+
+    async def drive():
+        resp = srv.ask_stream(srv.AskRequest(text="hi"))
+        chunks = []
+        async for chunk in resp.body_iterator:
+            chunks.append(chunk)
+        return chunks
+
+    chunks = asyncio.run(drive())
+    heartbeats = [ch for ch in chunks if ch == srv._SSE_COMMENT]
+    assert heartbeats, "expected heartbeat(s) during the post-answer background-task tail"
+    # And the stream still terminates cleanly once the task finishes.
+    assert any('"type": "done"' in ch for ch in chunks)
+
+
+def test_startup_raises_the_shared_threadpool_capacity(client, monkeypatch):
+    """Defense in depth alongside the heartbeat fix: the process-wide anyio
+    worker-thread capacity (default 40, shared by every sync endpoint) is
+    raised well above what a personal-scale server needs, so a handful of
+    concurrent long-lived SSE streams can't starve ordinary requests even
+    before the heartbeat fix's fairness kicks in."""
+    c, srv = client
+    monkeypatch.setattr(srv.deploy_queue, "start_watcher", lambda: None)
+    monkeypatch.setattr(srv.deploy_queue, "startup_recovery", lambda: "none")
+
+    async def check():
+        await srv._startup()
+        import anyio.to_thread
+
+        return anyio.to_thread.current_default_thread_limiter().total_tokens
+
+    tokens = asyncio.run(check())
+    assert tokens == srv._THREAD_POOL_CAPACITY
+    assert srv._THREAD_POOL_CAPACITY > 40  # meaningfully above anyio's own default

@@ -472,7 +472,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        return psycopg.connect(dsn)
+        return psycopg.connect(dsn, connect_timeout=5)
     except Exception as exc:
         print(f"[state_sync] warning: DB unavailable: {exc}", file=sys.stderr)
         return None

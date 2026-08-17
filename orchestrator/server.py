@@ -203,8 +203,23 @@ app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
 
 
+# FastAPI/Starlette run every sync (`def`, not `async def`) route handler —
+# and, for /ask/stream, every poll of its generator (see _SSE_COMMENT above)
+# — via anyio's worker threadpool, whose default capacity is only 40 tokens
+# process-wide. Several long-lived SSE streams (one per open PWA tab/device
+# with an active background task) plus ordinary sync endpoints all draw from
+# that SAME pool, so raise it well above what this personal-scale server
+# would ever need concurrently. Must run inside a live event loop (that's
+# what current_default_thread_limiter() needs to resolve the right backend),
+# so this lives in the async startup hook, not module import time.
+_THREAD_POOL_CAPACITY = 200
+
+
 @app.on_event("startup")
-def _startup() -> None:
+async def _startup() -> None:
+    import anyio.to_thread
+
+    anyio.to_thread.current_default_thread_limiter().total_tokens = _THREAD_POOL_CAPACITY
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)
@@ -306,6 +321,24 @@ def ask(payload: AskRequest) -> AskResponse:
 # soon as it sees the answer event and keeps reading in the background.
 _STREAM_TAIL_SECONDS = 2700  # 45 min — same order as reload max_defer
 
+# `generate()` below polls its queue with a 1s timeout. On a `queue.Empty`
+# tick it used to just `continue` — looping silently inside the SAME call to
+# `next()` for as long as nothing happened, sometimes for the entire
+# multi-minute tail. Because a sync generator's `next()` runs via
+# `anyio.to_thread.run_sync` (FastAPI/Starlette's threadpool), THAT call
+# holds one of the process's limited worker-thread tokens (anyio's default
+# is 40 — confirmed via `anyio.to_thread.current_default_thread_limiter()`)
+# for its entire duration. A silent multi-minute `next()` call therefore
+# pins a thread the whole time, starving every OTHER sync endpoint sharing
+# the same pool (/conversations, /tasks, /ask, ...) — exactly the "hangs
+# conversation listing while a background task streams" symptom. Yielding a
+# harmless SSE comment on every idle tick instead makes `next()` return
+# every ~1s, releasing the thread token back to the pool between polls, and
+# also keeps real bytes moving over the wire so an idle-connection timeout
+# somewhere in the path (mobile NAT, a proxy) can't silently kill the stream
+# and surface as "Load failed" in the PWA.
+_SSE_COMMENT = ": keep-alive\n\n"
+
 
 def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -383,6 +416,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                             break
                         if not worker.is_alive() and run_finished:
                             break
+                        yield _SSE_COMMENT
                         continue
 
                     if event is None:
@@ -403,6 +437,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                             try:
                                 event = session.q.get(timeout=1.0)
                             except queue.Empty:
+                                yield _SSE_COMMENT
                                 continue
                             if event is None:
                                 break
