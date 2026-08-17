@@ -332,6 +332,8 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
+  const SHELL_VERSION = '13';
+
   const LS = {
     token: 'aanya_token',
     baseUrl: 'aanya_base_url',
@@ -403,6 +405,41 @@ if (typeof document !== 'undefined') {
     }
   }
 
+  function isAuthError(err) {
+    return err && (err.status === 401 || err.status === 403);
+  }
+
+  function resetToFreshConversation(message) {
+    currentConversationId = null;
+    localStorage.removeItem(LS.lastConversation);
+    messagesEl.innerHTML = `<div id="empty-state"><p>${escapeHtml(message || 'Starting a new conversation.')}</p></div>`;
+  }
+
+  function showConversationLoadFailure(err, retryFn) {
+    const msg = err && err.message ? err.message : 'unknown error';
+    const isNetwork = err && err.isNetworkError;
+    const hint = isNetwork
+      ? 'Check your connection or server URL in Settings.'
+      : 'You can retry or start fresh.';
+    messagesEl.innerHTML = `<div id="empty-state">
+        <p>Couldn't load this conversation: ${escapeHtml(msg)}</p>
+        <p class="empty-hint">${escapeHtml(hint)}</p>
+        <div class="empty-actions">
+          <button type="button" class="text-btn convo-msg-retry">Retry</button>
+          <button type="button" class="text-btn convo-msg-fresh">Start fresh</button>
+          <button type="button" class="text-btn convo-msg-settings">Settings</button>
+        </div>
+      </div>`;
+    const retryBtn = messagesEl.querySelector('.convo-msg-retry');
+    if (retryBtn && retryFn) retryBtn.addEventListener('click', retryFn);
+    messagesEl.querySelector('.convo-msg-fresh')?.addEventListener('click', () => {
+      resetToFreshConversation('Ask aanya anything, or hold the mic to speak.');
+      refreshConversations(null);
+    });
+    messagesEl.querySelector('.convo-msg-settings')?.addEventListener('click', openSettings);
+    addActivityLine(`✗ couldn't load conversation: ${msg}`);
+  }
+
   // ---------------------------------------------------------------------
   // DOM refs
   // ---------------------------------------------------------------------
@@ -440,6 +477,7 @@ if (typeof document !== 'undefined') {
   const settingsToggle = $('#settings-toggle');
   const settingsClose = $('#settings-close');
   const settingsSave = $('#settings-save');
+  const settingsAuthHint = $('#settings-auth-hint');
   const tokenInput = $('#token-input');
   const baseUrlInput = $('#base-url-input');
   const speakToggle = $('#speak-toggle');
@@ -2171,13 +2209,25 @@ if (typeof document !== 'undefined') {
         convoList.appendChild(btn);
       });
     } catch (err) {
+      if (isAuthError(err)) {
+        openSettingsWithAuthError(err.message || 'Invalid or expired API token.');
+        return;
+      }
       if (hadContent) {
         addActivityLine(`⚠ couldn't refresh conversations: ${err.message}`);
         return;
       }
-      convoList.innerHTML = `<div class="convo-empty">${escapeHtml(err.message)} — <button type="button" class="text-btn convo-retry">retry</button></div>`;
-      const retryBtn = convoList.querySelector('.convo-retry');
-      if (retryBtn) retryBtn.addEventListener('click', () => refreshConversations(selectId));
+      const retryable = isRetryableApiError(err);
+      convoList.innerHTML = `<div class="convo-empty">${escapeHtml(err.message)} —
+        ${retryable ? '<button type="button" class="text-btn convo-retry">retry</button>' : ''}
+        <button type="button" class="text-btn convo-settings">settings</button>
+        <button type="button" class="text-btn convo-fresh">start fresh</button></div>`;
+      convoList.querySelector('.convo-retry')?.addEventListener('click', () => refreshConversations(selectId));
+      convoList.querySelector('.convo-settings')?.addEventListener('click', openSettings);
+      convoList.querySelector('.convo-fresh')?.addEventListener('click', () => {
+        resetToFreshConversation('Ask aanya anything, or hold the mic to speak.');
+        refreshConversations(null);
+      });
     }
   }
 
@@ -2204,11 +2254,16 @@ if (typeof document !== 'undefined') {
         hydrateAanyaMessage(el, m);
       });
     } catch (err) {
-      messagesEl.innerHTML = `<div id="empty-state"><p>Couldn't load this conversation: ${escapeHtml(err.message)}</p>
-        <button type="button" class="text-btn convo-msg-retry">retry</button></div>`;
-      const retryBtn = messagesEl.querySelector('.convo-msg-retry');
-      if (retryBtn) retryBtn.addEventListener('click', () => selectConversation(id, title));
-      addActivityLine(`✗ couldn't load conversation: ${err.message}`);
+      if (isAuthError(err)) {
+        openSettingsWithAuthError(err.message || 'Invalid or expired API token.');
+        return;
+      }
+      if (err && err.status === 404) {
+        resetToFreshConversation('This conversation no longer exists — starting fresh.');
+        refreshConversations(null);
+        return;
+      }
+      showConversationLoadFailure(err, () => selectConversation(id, title));
     }
     refreshConversations(id);
   }
@@ -2261,7 +2316,7 @@ if (typeof document !== 'undefined') {
     const attachmentMeta = buildMessageAttachmentsMeta(attachmentItems);
     const hasAttachments = attachmentMeta.length > 0;
     if (!text && !hasAttachments) return;
-    if (!getToken()) { openSettings(); return; }
+    if (!getToken()) { openSettings('Enter your API token to send messages.'); return; }
 
     if (attachmentItems.some((a) => a.uploading)) {
       addActivityLine('⚠ wait for attachments to finish uploading.');
@@ -2309,7 +2364,12 @@ if (typeof document !== 'undefined') {
       if (!res.ok) {
         let detail = `HTTP ${res.status}`;
         try { detail = (await res.json()).error || detail; } catch (_) { /* not JSON */ }
-        throw new Error(detail);
+        const err = new Error(detail);
+        err.status = res.status;
+        if (isAuthError(err)) {
+          openSettingsWithAuthError(detail);
+        }
+        throw err;
       }
 
       const reader = res.body.getReader();
@@ -2502,7 +2562,7 @@ if (typeof document !== 'undefined') {
       addActivityLine('⚠ recording was too short — nothing sent.');
       return;
     }
-    if (!getToken()) { openSettings(); return; }
+    if (!getToken()) { openSettings('Enter your API token to send messages.'); return; }
 
     addActivityLine('↳ transcribing your recording…');
     const ext = (mimeType || '').includes('mp4') ? 'm4a' : (mimeType || '').includes('ogg') ? 'ogg' : 'webm';
@@ -2540,7 +2600,16 @@ if (typeof document !== 'undefined') {
   // Settings
   // ---------------------------------------------------------------------
 
-  async function openSettings() {
+  async function openSettings(authMessage) {
+    if (settingsAuthHint) {
+      if (authMessage) {
+        settingsAuthHint.hidden = false;
+        settingsAuthHint.textContent = authMessage;
+      } else {
+        settingsAuthHint.hidden = true;
+        settingsAuthHint.textContent = '';
+      }
+    }
     tokenInput.value = getToken();
     baseUrlInput.value = getBaseUrl();
     speakToggle.checked = getSpeak();
@@ -2559,7 +2628,11 @@ if (typeof document !== 'undefined') {
     }
   }
 
-  settingsToggle.addEventListener('click', openSettings);
+  function openSettingsWithAuthError(message) {
+    openSettings(message || 'Your API token was rejected — enter a valid token.');
+  }
+
+  settingsToggle.addEventListener('click', () => openSettings());
   settingsClose.addEventListener('click', () => settingsDialog.close());
   settingsSave.addEventListener('click', async () => {
     localStorage.setItem(LS.token, tokenInput.value.trim());
@@ -2635,26 +2708,59 @@ if (typeof document !== 'undefined') {
   });
 
   // ---------------------------------------------------------------------
-  // Boot
+  // Boot + service worker lifecycle
   // ---------------------------------------------------------------------
 
+  let swRefreshing = false;
   initMermaid();
 
   if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (swRefreshing) return;
+      swRefreshing = true;
+      window.location.reload();
+    });
+
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => { /* best-effort */ });
+      navigator.serviceWorker.register(`/sw.js?v=${SHELL_VERSION}`).then((reg) => {
+        reg.addEventListener('updatefound', () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              // skipWaiting() in sw.js activates the new worker; controllerchange reloads.
+            }
+          });
+        });
+        // Check for updates when the app comes back to the foreground.
+        if (reg.update) reg.update();
+      }).catch(() => { /* best-effort */ });
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || !('serviceWorker' in navigator)) return;
+      navigator.serviceWorker.getRegistration().then((reg) => {
+        if (reg && reg.update) reg.update();
+      }).catch(() => { /* best-effort */ });
     });
   }
 
-  if (!getToken()) {
-    openSettings();
-  } else if (currentConversationId) {
-    selectConversation(currentConversationId); // also refreshes the sidebar list
-  } else {
-    refreshConversations(null);
+  async function boot() {
+    if (!getToken()) {
+      openSettings('Enter your API token to connect.');
+      connectWs();
+      input.focus();
+      return;
+    }
+    if (currentConversationId) {
+      await selectConversation(currentConversationId);
+    } else {
+      refreshConversations(null);
+    }
+    connectWs();
+    input.focus();
   }
 
-  connectWs();
-  input.focus();
+  boot();
 })();
 }

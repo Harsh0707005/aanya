@@ -49,7 +49,7 @@ from typing import Iterator
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from fastapi.staticfiles import StaticFiles
+from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from . import activity, coding_concurrency, ui, ws_hub
@@ -101,6 +101,34 @@ deploy_queue = DeployQueue(
     in_flight=_ask_busy,
     active_tasks=lambda: len(task_runner.registry().active()),
 )
+
+# API paths that must never be cached by browsers or proxies.
+_NO_STORE_PREFIXES = (
+    "/ask", "/conversations", "/transcribe", "/tasks", "/schedules",
+    "/device", "/sync", "/health", "/webhook", "/ws", "/settings",
+    "/upload", "/status", "/events", "/projects",
+)
+
+# Shell assets that must revalidate on every load so mobile Safari/PWA pick
+# up deployed fixes without waiting for cache expiry.
+_NO_CACHE_SHELL = frozenset({"", "index.html", "sw.js", "app.js", "styles.css", "manifest.webmanifest"})
+_SHELL_URL_PATHS = frozenset({"/", "/index.html", "/sw.js", "/app.js", "/styles.css", "/manifest.webmanifest"})
+
+
+class PwaStaticFiles(StarletteStaticFiles):
+    """StaticFiles with explicit Cache-Control for the PWA shell."""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        name = path.split("/")[-1] if path else "index.html"
+        if path in _NO_CACHE_SHELL or name in _NO_CACHE_SHELL:
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+        elif name.endswith((".js", ".css", ".html", ".webmanifest")):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        elif name.endswith((".png", ".ico", ".jpg", ".webp", ".svg")):
+            response.headers["Cache-Control"] = "public, max-age=604800, immutable"
+        return response
 
 
 def _client_ip(request: Request) -> str:
@@ -244,6 +272,22 @@ class CodingConcurrencyRequest(BaseModel):
 
 
 app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def _cache_control_middleware(request: Request, call_next):
+    """Ensure API responses are never cached; shell assets always revalidate."""
+    response = await call_next(request)
+    path = request.url.path
+    if any(path == p or path.startswith(p + "/") for p in _NO_STORE_PREFIXES):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    elif path in _SHELL_URL_PATHS:
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
 
 
@@ -568,7 +612,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
         generate(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",  # disable nginx/caddy response buffering
         },
     )
@@ -793,7 +837,7 @@ def _http_exception_handler(request: Request, exc: HTTPException) -> JSONRespons
 # earlier in this module.
 _CLIENT_DIR = Path(__file__).resolve().parents[1] / "client"
 if _CLIENT_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=str(_CLIENT_DIR), html=True), name="pwa")
+    app.mount("/", PwaStaticFiles(directory=str(_CLIENT_DIR), html=True), name="pwa")
 
 
 def main() -> None:

@@ -116,9 +116,33 @@ def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v12" in r.text
+    assert "aanya-shell-v13" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
     assert "/ws" in r.text
+    assert "NETWORK_FIRST" in r.text
+
+
+def test_shell_assets_have_no_cache_headers(client):
+    c, _ = client
+    for path in ("/", "/sw.js", "/app.js", "/styles.css"):
+        r = c.get(path)
+        assert r.status_code == 200
+        cc = r.headers.get("cache-control", "")
+        assert "no-cache" in cc or "no-store" in cc, f"{path}: {cc!r}"
+
+
+def test_api_responses_have_no_store(client):
+    c, _ = client
+    r = c.get("/health")
+    assert r.status_code == 200
+    assert "no-store" in r.headers.get("cache-control", "")
+
+
+def test_index_html_has_cache_busting(client):
+    c, _ = client
+    html = c.get("/").text
+    assert "app.js?v=13" in html
+    assert "styles.css?v=13" in html
 
 
 def test_manifest_and_service_worker_and_icons_are_reachable(client):

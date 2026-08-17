@@ -17,4 +17,17 @@ aanya.example.com {
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
 	}
+
+	# Never cache the PWA shell or service worker at the edge — mobile Safari
+	# is aggressive about HTTP caching and stale shell files cause "Load failed"
+	# symptoms that private/incognito tabs (fresh cache) don't hit.
+	@pwa_shell {
+		path / /index.html /sw.js /app.js /styles.css /manifest.webmanifest
+	}
+	header @pwa_shell Cache-Control "no-cache, no-store, must-revalidate"
+
+	@pwa_api {
+		path /ask* /conversations* /transcribe* /tasks* /schedules* /device* /sync* /health* /webhook /ws /settings*
+	}
+	header @pwa_api Cache-Control "no-store"
 }
