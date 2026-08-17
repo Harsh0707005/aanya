@@ -405,6 +405,13 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
         _ask_enter()
         try:
             with activity.session() as session:
+                try:
+                    session.preexisting_task_ids = {
+                        t.id for t in task_runner.registry().all()
+                    }
+                except Exception:
+                    session.preexisting_task_ids = set()
+
                 def _sink(kind: str, task, detail: str = "") -> None:
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
@@ -438,6 +445,12 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     # thread id — rebind off the generator thread that created
                     # the session onto the thread that actually runs the agent.
                     session.thread_id = threading.get_ident()
+                    # Bind the ContextVar HERE (this thread owns it for the
+                    # whole run) so start_task on a later tool-pool thread
+                    # still notes t1 onto this stream. Must not be bound in
+                    # the SSE generator — that is resumed across anyio
+                    # threads and cannot reset a ContextVar token.
+                    _token = activity.bind_current(session)
                     try:
                         result["answer"] = core_run(
                             payload.text,
@@ -451,6 +464,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         print(f"[server] /ask/stream failed: {exc}", file=sys.stderr, flush=True)
                         result["error"] = str(exc)
                     finally:
+                        activity.reset_current(_token)
                         # Unblock the generator if it's waiting on the queue
                         # with nothing left to drain from core_run itself.
                         session.put({"type": "_run_finished"})
@@ -483,17 +497,31 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         yield _sse({"type": "answer", "answer": result.get("answer", "")})
                         _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request
-                        # spawned; stop once they're all terminal (or the
-                        # tail budget expires — checked below).
+                        # spawned. Drain the queue FIRST — a fast worker can
+                        # finish (and queue its tool lines + done event)
+                        # before we even enter this tail; checking
+                        # _stream_tasks_done first would drop those lines.
                         tail_deadline = time.monotonic() + _STREAM_TAIL_SECONDS
                         while time.monotonic() < tail_deadline:
-                            if _stream_tasks_done(session):
-                                break
                             try:
                                 event = session.q.get(timeout=1.0)
                             except queue.Empty:
+                                if _stream_tasks_done(session):
+                                    break
                                 yield _SSE_COMMENT
                                 continue
+                            if event is None:
+                                break
+                            forwarded = _forward(event)
+                            if forwarded:
+                                yield forwarded
+                        # Last non-blocking drain for anything that arrived
+                        # between the Empty and the done check.
+                        while True:
+                            try:
+                                event = session.q.get_nowait()
+                            except queue.Empty:
+                                break
                             if event is None:
                                 break
                             forwarded = _forward(event)
@@ -523,6 +551,21 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
 
 
 def _stream_tasks_done(session: activity.ActivitySession) -> bool:
+    """Keep the SSE tail open while any task THIS request spawned is live.
+
+    Discovers newly-created tasks even if ``note_task`` missed them (the
+    start_task-on-a-pool-thread case) by treating anything that appeared in
+    the registry after this stream opened as belonging to it. Tasks that
+    were already running when the user sent this message are left alone —
+    their own originating stream is responsible for them.
+    """
+    try:
+        preexisting = session.preexisting_task_ids or set()
+        for task in task_runner.registry().all():
+            if task.id not in preexisting:
+                session.note_task(task.id)
+    except Exception:
+        pass
     if not session.task_ids:
         return True
     for task_id in list(session.task_ids):

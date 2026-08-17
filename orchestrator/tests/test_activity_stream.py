@@ -82,6 +82,53 @@ def test_activity_session_routes_by_task_id():
         assert event.get("task_id") == "t9"
 
 
+def test_note_task_follows_copied_context_onto_a_pool_thread():
+    """start_task often runs on a tool-pool thread (copy_context), not the
+    /ask/stream owner thread. The session must still be noted so the SSE
+    tail stays open and worker lines route to this stream."""
+    import contextvars
+
+    with activity.session() as session:
+        token = activity.bind_current(session)
+        try:
+            def pool_work():
+                activity.note_task("t4")
+                activity.publish_line("┃ t4 using tool: run_shell", task_id="t4")
+
+            ctx = contextvars.copy_context()
+            t = threading.Thread(target=ctx.run, args=(pool_work,))
+            t.start()
+            t.join()
+            assert "t4" in session.task_ids
+            event = session.q.get(timeout=1)
+            assert event.get("task_id") == "t4"
+            assert "run_shell" in event["text"]
+        finally:
+            activity.reset_current(token)
+
+
+def test_stream_tasks_done_discovers_tasks_spawned_during_the_request():
+    from orchestrator.tasks import runner as task_runner
+    from orchestrator.tasks.registry import TaskStatus
+    from orchestrator.server import _stream_tasks_done
+
+    session = activity.ActivitySession()
+    session.preexisting_task_ids = {t.id for t in task_runner.registry().all()}
+    assert _stream_tasks_done(session) is True
+
+    task = task_runner.registry().create("spawned-during-request", "do it")
+    try:
+        assert _stream_tasks_done(session) is False
+        assert task.id in session.task_ids
+        task_runner.registry().update(task.id, status=TaskStatus.DONE, result="ok")
+        assert _stream_tasks_done(session) is True
+    finally:
+        try:
+            task_runner.registry().update(task.id, status=TaskStatus.DONE, result="cleanup")
+        except Exception:
+            pass
+
+
 def test_ask_stream_emits_activity_then_answer(client, monkeypatch):
     c, srv = client
 

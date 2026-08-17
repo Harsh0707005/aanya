@@ -149,6 +149,164 @@ def latest_user_exchange_id(conversation_id: str) -> int | None:
         return None
 
 
+def latest_exchange_id_for_source(source: str) -> int | None:
+    """Most recent exchange logged with this exact ``source`` string
+    (``task:t1:…`` / ``schedule:…``). Used to attach a PWA thought trail
+    onto the worker's own row after it finishes."""
+    if not source:
+        return None
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id FROM exchanges
+                    WHERE source = %s
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (source,),
+                )
+                row = cur.fetchone()
+                return int(row[0]) if row else None
+    except Exception as exc:
+        print(
+            f"[orchestrator] warning: failed to look up source exchange: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def find_parent_exchange_for_task(conversation_id: str, task_id: str) -> int | None:
+    """The manager turn in this conversation that dispatched ``task_id``.
+
+    Looks at recent non-worker traces for the task id rather than blindly
+    taking the latest user-facing exchange — a follow-up message while the
+    worker was still running would otherwise steal the outcome.
+    """
+    if not conversation_id or not task_id:
+        return None
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, trace FROM exchanges
+                    WHERE conversation_id = %s
+                      AND (source IS NULL
+                           OR (source NOT LIKE 'task:%%'
+                               AND source NOT LIKE 'schedule:%%'))
+                    ORDER BY id DESC
+                    LIMIT 20
+                    """,
+                    (conversation_id,),
+                )
+                rows = cur.fetchall()
+    except Exception as exc:
+        print(
+            f"[orchestrator] warning: failed to find parent exchange: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    needle = str(task_id)
+    for eid, raw in rows:
+        parsed = _trace_as_dict(raw)
+        for task in parsed.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            if (task.get("id") or task.get("task_id")) == needle:
+                return int(eid)
+        for entry in parsed.get("activity") or []:
+            text = entry if isinstance(entry, str) else (entry or {}).get("text") or ""
+            if needle in text:
+                return int(eid)
+    return None
+
+
+def _trace_as_dict(raw) -> dict:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
+    """Best-effort: merge ``patch`` into an existing exchange trace.
+
+    Activity lines append (deduped by text); tasks upsert by id; ``outcome``
+    overwrites when provided. Never raises.
+    """
+    if not exchange_id or not isinstance(patch, dict):
+        return
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
+                row = cur.fetchone()
+                current = _trace_as_dict(row[0] if row else None)
+                if patch.get("activity"):
+                    existing = list(current.get("activity") or [])
+                    seen = {
+                        (a if isinstance(a, str) else (a or {}).get("text") or "")
+                        for a in existing
+                    }
+                    for entry in patch["activity"]:
+                        text = entry if isinstance(entry, str) else (entry or {}).get("text") or ""
+                        if text and text not in seen:
+                            existing.append(entry if isinstance(entry, dict) else {"text": text})
+                            seen.add(text)
+                    current["activity"] = existing[-400:]
+                if patch.get("tasks"):
+                    by_id: dict = {}
+                    for task in list(current.get("tasks") or []):
+                        if isinstance(task, dict):
+                            tid = task.get("id") or task.get("task_id")
+                            if tid:
+                                by_id[tid] = dict(task)
+                    for task in patch["tasks"]:
+                        if not isinstance(task, dict):
+                            continue
+                        tid = task.get("id") or task.get("task_id")
+                        if not tid:
+                            continue
+                        prev = by_id.get(tid, {})
+                        prev.update({k: v for k, v in task.items() if v is not None})
+                        prev["id"] = tid
+                        by_id[tid] = prev
+                    current["tasks"] = list(by_id.values())
+                if patch.get("outcome"):
+                    current["outcome"] = patch["outcome"]
+                cur.execute(
+                    "UPDATE exchanges SET trace = %s WHERE id = %s",
+                    (json.dumps(current, ensure_ascii=False, default=str), exchange_id),
+                )
+            conn.commit()
+    except Exception as exc:
+        print(
+            f"[orchestrator] warning: failed to merge exchange trace: {exc}",
+            file=sys.stderr,
+        )
+
+
 def update_exchange_trace(exchange_id: int | None, trace: dict) -> None:
     """Best-effort: persist the PWA thought/activity trail onto an exchange.
     Never raises — a DB blip must not break the live stream."""

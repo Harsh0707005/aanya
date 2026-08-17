@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from pydantic import BaseModel
@@ -25,6 +26,8 @@ from pydantic import BaseModel
 from . import conversations
 
 router = APIRouter()
+
+_TASK_ID_RE = re.compile(r"\b(t\d+)\b")
 
 # A push-to-talk clip is a few seconds to ~a minute of compressed opus/aac —
 # comfortably under a megabyte in practice. This is a generous ceiling against
@@ -142,14 +145,38 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
 
     User-facing manager turns become chat messages. Background-worker
     exchanges (source ``task:…`` / ``schedule:…``) are attached to the
-    preceding user turn as ``tasks`` + an ``outcome`` so a reload shows the
-    real result instead of the manager's 'started in the background' ack.
+    manager turn that dispatched that task (matched by task id on the
+    persisted trace), not blindly to whichever message happens to be last —
+    a follow-up while the worker was still running used to steal the result.
     A persisted ``trace`` (activity lines written by /ask/stream) is passed
     through so thoughts/tool steps re-render identically.
     """
     ids = [ex.get("id") for ex in exchanges if ex.get("id") is not None]
     actions = _actions_by_exchange(ids)
     out: list[dict] = []
+    by_task: dict[str, dict] = {}
+
+    def _index_tasks(parent: dict) -> None:
+        for t in parent.get("tasks") or []:
+            tid = t.get("id") or t.get("task_id")
+            if tid:
+                by_task[str(tid)] = parent
+        for entry in parent.get("activity") or []:
+            text = entry if isinstance(entry, str) else (entry or {}).get("text") or ""
+            for match in _TASK_ID_RE.findall(text):
+                by_task.setdefault(match, parent)
+
+    def _parent_for(task_id: str):
+        if task_id in by_task:
+            return by_task[task_id]
+        for parent in reversed(out):
+            activity_blob = " ".join(
+                (a if isinstance(a, str) else (a or {}).get("text") or "")
+                for a in (parent.get("activity") or [])
+            )
+            if "start_task" in activity_blob:
+                return parent
+        return out[-1] if out else None
 
     for ex in exchanges:
         parsed = _parse_task_source(ex.get("source"))
@@ -163,26 +190,32 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
                 "activity": _parse_trace(ex.get("trace")).get("activity") or [],
                 "steps": _steps_from_action_rows(actions.get(ex.get("id"), [])),
             }
-            if out:
-                parent = out[-1]
-                existing = {
-                    t.get("id") or t.get("task_id")
-                    for t in (parent.get("tasks") or [])
-                }
-                if task_id not in existing:
-                    parent.setdefault("tasks", []).append(task)
-                elif task["result"]:
-                    for t in parent["tasks"]:
-                        if (t.get("id") or t.get("task_id")) == task_id:
-                            t["result"] = t.get("result") or task["result"]
-                            t["status"] = t.get("status") or "done"
-                            break
-                if task["result"] and not parent.get("outcome"):
-                    parent["outcome"] = task["result"]
-                if task["activity"]:
-                    parent["activity"] = list(parent.get("activity") or []) + list(task["activity"])
-                if task["steps"]:
-                    parent.setdefault("steps", []).extend(task["steps"])
+            parent = _parent_for(task_id)
+            if parent is None:
+                continue
+            existing = {
+                t.get("id") or t.get("task_id")
+                for t in (parent.get("tasks") or [])
+            }
+            if task_id not in existing:
+                parent.setdefault("tasks", []).append(task)
+            elif task["result"]:
+                for t in parent["tasks"]:
+                    if (t.get("id") or t.get("task_id")) == task_id:
+                        t["result"] = t.get("result") or task["result"]
+                        t["status"] = t.get("status") or "done"
+                        if task["activity"] and not t.get("activity"):
+                            t["activity"] = task["activity"]
+                        if task["steps"] and not t.get("steps"):
+                            t["steps"] = task["steps"]
+                        break
+            if task["result"]:
+                parent["outcome"] = task["result"]
+            if task["activity"]:
+                parent["activity"] = list(parent.get("activity") or []) + list(task["activity"])
+            if task["steps"]:
+                parent.setdefault("steps", []).extend(task["steps"])
+            by_task[task_id] = parent
             continue
 
         trace = _parse_trace(ex.get("trace"))
@@ -201,6 +234,7 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
         if not item["steps"]:
             item["steps"] = _steps_from_action_rows(actions.get(ex.get("id"), []))
         out.append(item)
+        _index_tasks(item)
 
     return out
 

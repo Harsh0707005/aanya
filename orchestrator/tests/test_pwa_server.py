@@ -88,7 +88,7 @@ def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v9" in r.text
+    assert "aanya-shell-v10" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
     assert "/ws" in r.text
 
@@ -432,6 +432,51 @@ def test_format_pwa_messages_replays_persisted_trace_without_worker_row():
     assert msgs[0]["tasks"][0]["id"] == "t2"
 
 
+def test_format_pwa_messages_attaches_worker_to_dispatching_turn_not_later_one():
+    """A follow-up while t1 was still running must not steal t1's result."""
+    exchanges = [
+        {
+            "id": 1,
+            "query": "check my email",
+            "response": "I've started that in the background.",
+            "created_at": None,
+            "source": "api",
+            "actions": None,
+            "trace": json.dumps({
+                "activity": [{"text": "→ using tool: start_task(title=check email)"}],
+                "tasks": [{"id": "t1", "title": "check email", "status": "started"}],
+            }),
+        },
+        {
+            "id": 2,
+            "query": "what's 2+2",
+            "response": "4",
+            "created_at": None,
+            "source": "api",
+            "actions": None,
+            "trace": None,
+        },
+        {
+            "id": 3,
+            "query": "check Gmail for unread",
+            "response": "3 unread on primary.",
+            "created_at": None,
+            "source": "task:t1:check email",
+            "actions": None,
+            "trace": json.dumps({
+                "activity": [{"text": "using gmail integration...", "task_id": "t1"}],
+            }),
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 2
+    assert msgs[0]["query"] == "check my email"
+    assert msgs[0]["outcome"] == "3 unread on primary."
+    assert any(t.get("id") == "t1" and t.get("result") == "3 unread on primary." for t in msgs[0]["tasks"])
+    assert msgs[1]["query"] == "what's 2+2"
+    assert not msgs[1].get("outcome")
+
+
 def test_index_includes_collapsible_thought_markup(client):
     c, _ = client
     js = c.get("/app.js").text
@@ -447,6 +492,8 @@ def test_index_includes_collapsible_thought_markup(client):
     assert "syncTasksDrawer" in js
     assert "if (!wsLive) handleTaskEvent" not in js
     assert "findMessageForTask(taskId) || liveTurnMessage()" in js
+    assert "messageForActivity" in js
+    assert "ingestTaskActivity" in js
     css = c.get("/styles.css").text
     assert "ts-output" in css
     assert "thought-step > summary" in css
@@ -535,3 +582,47 @@ def test_ask_stream_persists_trace_onto_the_manager_exchange(client, monkeypatch
     assert "activity" in captured.get("trace", {})
     texts = [a.get("text", "") for a in captured["trace"]["activity"]]
     assert any("thinking" in t for t in texts)
+
+
+def test_ask_stream_forwards_worker_activity_after_manager_ack(client, monkeypatch):
+    """The live bug: manager acks 't1 started', stream closes, worker thoughts
+    never reach the PWA. After the fix the stream must stay open, emit the
+    worker's tool lines, and include the structured done event with the result."""
+    c, srv = client
+
+    def fake_run(text, **kw):
+        if kw.get("manager"):
+            from orchestrator.tasks import runner
+
+            runner.dispatch("count files", "count them", voice=False)
+            return "Started background task — I'll handle it."
+        source = kw.get("source") or "task:unknown"
+        srv.ui.set_run_label(source)
+        srv.ui.write_line("using tool: run_shell(command=find ~/Downloads | wc -l)")
+        srv.ui.write_line("tool run_shell done")
+        return "10,092 files"
+
+    monkeypatch.setattr(srv, "core_run", fake_run)
+    monkeypatch.setattr("orchestrator.core.run", fake_run)
+    monkeypatch.setattr(srv, "_STREAM_TAIL_SECONDS", 8)
+
+    with c.stream(
+        "POST",
+        "/ask/stream",
+        json={"text": "how many files in downloads"},
+        headers={**GOOD, **_ip(19)},
+    ) as resp:
+        body = "".join(resp.iter_text())
+
+    events = _parse_sse(body)
+    types = [e.get("type") for e in events]
+    assert "answer" in types
+    assert types[-1] == "done"
+    activity_texts = " ".join(e.get("text") or "" for e in events if e.get("type") == "activity")
+    assert "run_shell" in activity_texts
+    done_events = [
+        e for e in events
+        if e.get("type") == "task" and e.get("status") == "done"
+    ]
+    assert done_events, "expected a structured task-done event with the worker result"
+    assert any("10,092" in str(e.get("result") or "") for e in done_events)

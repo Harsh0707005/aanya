@@ -20,6 +20,7 @@ Background-task lines are attributed via the per-thread run label
 
 from __future__ import annotations
 
+import contextvars
 import queue
 import threading
 from contextlib import contextmanager
@@ -27,6 +28,17 @@ from typing import Iterator
 
 _lock = threading.Lock()
 _sessions: list["ActivitySession"] = []
+
+# Bound to the /ask/stream that spawned the current work. A ContextVar (not
+# thread_id) is what makes start_task attribute the worker to the right
+# stream when it runs on a tool-pool thread: core._run_parallel copies this
+# context into the pool, so note_task() still finds the session. Matching
+# only on thread_id was the live bug — the manager's start_task call landed
+# on a different thread, the stream never noted t1, and it closed right
+# after the "I've started it" ack, dropping every worker thought/tool line.
+_current_session: contextvars.ContextVar["ActivitySession | None"] = contextvars.ContextVar(
+    "activity_session", default=None
+)
 
 
 class ActivitySession:
@@ -41,6 +53,9 @@ class ActivitySession:
         # conversation exchange once the stream ends (see server.ask_stream).
         self.activity_log: list[dict] = []
         self.tasks: dict[str, dict] = {}
+        # Task ids that already existed when this stream opened — used to
+        # discover tasks THIS request spawned even if note_task missed them.
+        self.preexisting_task_ids: set[str] = set()
 
     def note_task(self, task_id: str) -> None:
         if task_id:
@@ -204,24 +219,59 @@ def publish_line(text: str, *, task_id: str | None = None) -> None:
     publish(event, task_id=resolved)
 
 
-def note_task(task_id: str) -> None:
-    """Attribute a background task to the session on the CURRENT thread.
+def current_session() -> ActivitySession | None:
+    return _current_session.get()
 
-    Called when the manager dispatches work so subsequent worker-thread
-    status lines (labeled with that task id) reach the right stream.
+
+def bind_current(session: ActivitySession | None):
+    """Bind this thread's (and any copy_context() child thread's) note_task
+    lookups to ``session``. Called from the /ask/stream agent thread — NOT
+    from the SSE generator — because that generator is resumed on a
+    rotating anyio threadpool and a ContextVar token cannot be reset from
+    a different context than the one that created it.
+    """
+    return _current_session.set(session)
+
+
+def reset_current(token) -> None:
+    try:
+        _current_session.reset(token)
+    except (ValueError, LookupError):
+        # Token came from a different context (shouldn't happen if bind
+        # stays on the agent thread). Leave the var as-is rather than
+        # crashing the stream teardown.
+        pass
+
+
+def note_task(task_id: str) -> None:
+    """Attribute a background task to the stream that dispatched it.
+
+    Prefers the session bound via ContextVar (survives tool-pool threads
+    because ``copy_context()`` carries it). Falls back to the session whose
+    thread_id matches this thread — that's the original, still-valid path
+    for the /ask/stream worker thread itself.
     """
     if not task_id or not _sessions:
+        return
+    session = _current_session.get()
+    if session is not None:
+        session.note_task(task_id)
         return
     tid = threading.get_ident()
     with _lock:
         sessions = [s for s in _sessions if s.thread_id == tid]
-    for session in sessions:
-        session.note_task(task_id)
+    for matched in sessions:
+        matched.note_task(task_id)
 
 
 @contextmanager
 def session() -> Iterator[ActivitySession]:
-    """Register a new activity session for the duration of an ``/ask/stream``."""
+    """Register a new activity session for the duration of an ``/ask/stream``.
+
+    Does not bind the ContextVar — see ``bind_current``. The generator that
+    owns this session is resumed across thread-pool threads, so a set/reset
+    pair here would raise ``Token was created in a different Context``.
+    """
     s = ActivitySession()
     with _lock:
         _sessions.append(s)

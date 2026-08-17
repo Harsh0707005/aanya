@@ -512,6 +512,9 @@
       el._thoughts.taskIds.add(step.taskId);
       upsertTaskChip(el, step.taskId);
     }
+    if (step.name === 'start_task') {
+      el._thoughts.expectingTask = true;
+    }
 
     const box = ensureThoughtsVisible(el);
     const stepsEl = box.querySelector('.thoughts-steps');
@@ -582,7 +585,22 @@
 
   function looksLikeBackgroundAck(text) {
     const t = (text || '').toLowerCase();
-    return /background|started (it|a task|working)|i('ll| will) (get|work|check|look|handle)|working on (that|it|this)/.test(t);
+    return /background|started (it|a task|working)|i('ll| will) (get|work|check|look|handle)|working on (that|it|this)|i have started|kicked off|on it\b|task t\d+|t\d+\s+started/.test(t);
+  }
+
+  function messageForActivity(taskId) {
+    if (taskId) {
+      const chip = messagesEl.querySelector(`.task-chip[data-task-id="${CSS.escape(taskId)}"]`);
+      if (chip) {
+        const msg = chip.closest('.msg');
+        if (msg && msg._thoughts) return msg;
+      }
+    }
+    if (activeThoughtsEl && activeThoughtsEl._thoughts && activeThoughtsEl._thoughts.live) {
+      return activeThoughtsEl;
+    }
+    if (streamAnchorEl && streamAnchorEl._thoughts) return streamAnchorEl;
+    return null;
   }
 
   function normalizeTaskId(id) {
@@ -628,7 +646,7 @@
 
   function shouldKeepStreamAnchor(el, answerText) {
     if (!el || !el._thoughts) return false;
-    if (el._thoughts.taskIds.size || tasksStillRunning(el)) return true;
+    if (el._thoughts.taskIds.size || tasksStillRunning(el) || el._thoughts.expectingTask) return true;
     if (looksLikeBackgroundAck(answerText || '')) return true;
     return false;
   }
@@ -693,8 +711,10 @@
     }
     if (!el || !el._thoughts) return;
     el._thoughts.taskIds.add(taskId);
+    el._thoughts.live = true;
     markBackgroundAnchor(el);
     upsertTaskChip(el, taskId);
+    ensureThoughtsVisible(el);
     const status = (event.status === 'started' || event.status === 'slow' || event.status === 'reviewing' || event.status === 'tool_failed')
       ? 'running'
       : event.status;
@@ -712,11 +732,33 @@
     }
   }
 
+  function ingestTaskActivity(el, task) {
+    if (!el || !el._thoughts || !task) return;
+    const seen = el._thoughts.seenActivity || (el._thoughts.seenActivity = new Set(
+      el._thoughts.steps.map((s) => (s.raw || s.args || s.name || '').trim()).filter(Boolean)
+    ));
+    const lines = [];
+    (task.recent_activity || []).forEach((a) => {
+      if (a && a.message) lines.push(a.message);
+    });
+    (task.activity || []).forEach((a) => {
+      const text = typeof a === 'string' ? a : (a && a.text) || (a && a.message) || '';
+      if (text) lines.push(text);
+    });
+    lines.forEach((text) => {
+      const key = String(text).trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      appendThoughtStep(el, text, normalizeTaskId(task.id || task.task_id));
+    });
+  }
+
   function fillTaskOntoChat(el, task) {
     if (!el || !task) return;
     const id = normalizeTaskId(task.id || task.task_id);
     if (!id) return;
     updateTaskChipStatus(el, id, task.status);
+    ingestTaskActivity(el, task);
     if (task.status === 'done' && task.result) {
       applyTaskOutcome(el, task.result, { speak: false });
       maybeCollapseAfterTasks(el);
@@ -741,14 +783,15 @@
 
   async function attachLiveTasks(el, answerText) {
     if (!el || !el._thoughts) return;
-    if (looksLikeBackgroundAck(answerText) || el._thoughts.taskIds.size) {
+    if (looksLikeBackgroundAck(answerText) || el._thoughts.taskIds.size || el._thoughts.expectingTask) {
       markBackgroundAnchor(el);
     }
     if (el._thoughts.taskIds.size) {
       [...el._thoughts.taskIds].forEach((id) => watchChatTask(el, id));
       return;
     }
-    if (!looksLikeBackgroundAck(answerText)) return;
+    const expecting = el._thoughts.expectingTask || looksLikeBackgroundAck(answerText);
+    if (!expecting) return;
     // WebSocket task events will attach chips as they arrive; only fall
     // back to a one-shot HTTP list when the socket isn't live.
     if (wsLive) return;
@@ -759,6 +802,7 @@
         el._thoughts.taskIds.add(id);
         upsertTaskChip(el, id);
         updateTaskChipStatus(el, id, t.status);
+        ingestTaskActivity(el, t);
         watchChatTask(el, id);
       });
     } catch (_) { /* best-effort */ }
@@ -797,6 +841,7 @@
       el._thoughts.taskIds.add(id);
       upsertTaskChip(el, id);
       updateTaskChipStatus(el, id, t.status || 'done');
+      ingestTaskActivity(el, t);
       if (t.status && !TERMINAL_TASK.has(t.status)) {
         watchChatTask(el, id);
         markBackgroundAnchor(el);
@@ -1002,7 +1047,11 @@
     const chatElForTask = findMessageForTask(taskId) || liveTurnMessage();
     if (chatElForTask && chatElForTask._thoughts) {
       chatElForTask._thoughts.live = true;
+      const wasExpecting = !!chatElForTask._thoughts.expectingTask;
       appendThoughtStep(chatElForTask, message, taskId);
+      if (chatElForTask._thoughts.expectingTask && !wasExpecting) {
+        attachLiveTasks(chatElForTask, 'background');
+      }
     }
     const entry = expandedTasks.get(taskId);
     const logEl = entry && entry.logEl;
@@ -1166,9 +1215,14 @@
         : (streamAnchorEl && streamAnchorEl._thoughts ? streamAnchorEl : null);
       if (!target && taskId) target = liveTurnMessage();
     }
+    if (!target) target = messageForActivity(taskId);
     if (target) {
       target._thoughts.live = true;
+      const wasExpecting = !!target._thoughts.expectingTask;
       appendThoughtStep(target, clean, taskId || null);
+      if (target._thoughts.expectingTask && !wasExpecting) {
+        attachLiveTasks(target, 'background');
+      }
     }
 
     // Keep an expanded drawer card's live log fresh as activity arrives.
@@ -1787,7 +1841,9 @@
               handleTaskEvent(pendingEl, event);
             } else if (event.type === 'answer') {
               answered = true;
-              const hasTasks = pendingEl._thoughts && pendingEl._thoughts.taskIds.size > 0;
+              const hasTasks = pendingEl._thoughts && (
+                pendingEl._thoughts.taskIds.size > 0 || pendingEl._thoughts.expectingTask
+              );
               const keep = hasTasks || looksLikeBackgroundAck(event.answer || '');
               resolveAanyaMessage(pendingEl, event.answer || '', {
                 speak: true,

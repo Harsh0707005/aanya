@@ -158,7 +158,7 @@ def _surface_undelivered(task: Task) -> str:
     )
 
 
-def _emit_terminal(kind: str, task: Task) -> None:
+def _emit_terminal(kind: str, task: Task, source: str | None = None, conversation_id: str | None = None) -> None:
     """Emit a terminal event, attaching undelivered-thought detail only when
     there actually are undelivered thoughts (no payload change otherwise)."""
     detail = _surface_undelivered(task)
@@ -166,6 +166,59 @@ def _emit_terminal(kind: str, task: Task) -> None:
         _emit(kind, task, detail)
     else:
         _emit(kind, task)
+    if source:
+        _persist_pwa_trail(task, source, conversation_id)
+
+
+def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> None:
+    """Write this worker's activity + result onto the conversation so a PWA
+    reload shows the real breakdown instead of the manager's 'started' ack.
+
+    Best-effort: a DB blip must never affect the actual task.
+    """
+    try:
+        from ..logging_store import (
+            find_parent_exchange_for_task,
+            latest_exchange_id_for_source,
+            merge_exchange_trace,
+        )
+    except Exception:
+        return
+    status = task.status.value if hasattr(task.status, "value") else str(task.status)
+    activity_entries = [
+        {"text": a.get("message", ""), "task_id": task.id}
+        for a in (task.activity or [])
+        if a.get("message")
+    ]
+    task_payload = {
+        "id": task.id,
+        "task_id": task.id,
+        "title": task.title,
+        "status": status,
+        "result": task.result,
+        "error": task.error,
+        "activity": activity_entries,
+    }
+    outcome = None
+    if status == "done" and task.result:
+        outcome = task.result
+    elif status == "failed" and task.error:
+        outcome = f"Task failed: {task.error}"
+    patch = {"tasks": [task_payload]}
+    if activity_entries:
+        patch["activity"] = activity_entries
+    if outcome:
+        patch["outcome"] = outcome
+    try:
+        worker_eid = latest_exchange_id_for_source(source)
+        if worker_eid:
+            merge_exchange_trace(worker_eid, patch)
+        if conversation_id:
+            parent_eid = find_parent_exchange_for_task(conversation_id, task.id)
+            if parent_eid and parent_eid != worker_eid:
+                merge_exchange_trace(parent_eid, patch)
+    except Exception:
+        pass
 
 
 def dispatch(
@@ -235,7 +288,7 @@ def _run_task(
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _persist(task, source)
-            _emit_terminal("cancelled", task)
+            _emit_terminal("cancelled", task, source, conversation_id)
             return
 
         _registry.update(task.id, status=TaskStatus.RUNNING, started_at=time.time())
@@ -302,20 +355,20 @@ def _run_task(
                 task.id, status=TaskStatus.FAILED, error=str(exc), finished_at=time.time()
             )
             _persist(task, source)
-            _emit_terminal("failed", task)
+            _emit_terminal("failed", task, source, conversation_id)
             return
 
         watchdog.cancel()
         if task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _persist(task, source)
-            _emit_terminal("cancelled", task)
+            _emit_terminal("cancelled", task, source, conversation_id)
         elif not (used_tools & CODE_TOOLS):
             # Not a code task (no tool-build / code change) — skip review; it's
             # only worth the cost on generated/changed code.
             _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
             _persist(task, source)
-            _emit_terminal("done", task)
+            _emit_terminal("done", task, source, conversation_id)
         else:
             # Code task: independent reviewer sub-agent — an unbiased pass over
             # the generated/changed code to catch bugs/failure before reporting.
@@ -331,7 +384,7 @@ def _run_task(
                 if task.cancel_event.is_set():
                     _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
                     _persist(task, source)
-                    _emit_terminal("cancelled", task)
+                    _emit_terminal("cancelled", task, source, conversation_id)
                     return
                 result = adjudicate(
                     task.request, result, note, source=source,
@@ -347,7 +400,7 @@ def _run_task(
                 finished_at=time.time(),
             )
             _persist(task, source)
-            _emit_terminal("done", task)
+            _emit_terminal("done", task, source, conversation_id)
     finally:
         # Each background task gets its own PTY session (keyed by task id);
         # tear it down here so a long-running process started mid-task can't
