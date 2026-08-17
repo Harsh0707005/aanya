@@ -7,6 +7,7 @@ degrades to empty/None rather than crashing. Schema is self-migrating.
 
 from __future__ import annotations
 
+import contextvars
 import datetime as _dt
 import os
 import sys
@@ -38,9 +39,33 @@ CREATE TABLE IF NOT EXISTS exchanges (
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
+-- JSON blob of the PWA thought/activity trail + background-task outcomes
+-- for this turn, so a reload can re-render Cursor-style steps instead of
+-- a bare assistant reply. Written by /ask/stream; ignored by TUI/history.
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
 CREATE INDEX IF NOT EXISTS exchanges_conversation_id_idx
     ON exchanges (conversation_id);
 """
+
+# The conversation the current run belongs to — so start_task (which has no
+# conversation_id parameter of its own) can tag the worker it dispatches with
+# the same thread the user is chatting in. Set by core.run, read by start_task.
+_current_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "conversation_current_id", default=None
+)
+
+
+def set_current_id(conversation_id: str | None):
+    """Bind this thread's run to a conversation. Returns a token for reset()."""
+    return _current_id.set(conversation_id or None)
+
+
+def reset_current_id(token) -> None:
+    _current_id.reset(token)
+
+
+def current_id() -> str | None:
+    return _current_id.get()
 
 _PLACEHOLDER_TITLE = "New conversation"
 
@@ -257,7 +282,7 @@ def conversation_exchanges(conversation_id: str) -> list[dict]:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT query, response, created_at, source, actions
+                SELECT id, query, response, created_at, source, actions, trace
                 FROM exchanges
                 WHERE conversation_id = %s
                 ORDER BY created_at ASC, id ASC
@@ -266,13 +291,15 @@ def conversation_exchanges(conversation_id: str) -> list[dict]:
             )
             return [
                 {
+                    "id": eid,
                     "query": q,
                     "response": r,
                     "created_at": created,
                     "source": source,
                     "actions": actions,
+                    "trace": trace,
                 }
-                for q, r, created, source, actions in cur.fetchall()
+                for eid, q, r, created, source, actions, trace in cur.fetchall()
             ]
     except Exception as exc:
         print(
@@ -293,7 +320,7 @@ def day_exchanges(day_start, day_end) -> list[dict]:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT query, response, created_at, source, actions
+                SELECT id, query, response, created_at, source, actions, trace
                 FROM exchanges
                 WHERE conversation_id IS NULL
                   AND created_at >= %s
@@ -304,13 +331,15 @@ def day_exchanges(day_start, day_end) -> list[dict]:
             )
             return [
                 {
+                    "id": eid,
                     "query": q,
                     "response": r,
                     "created_at": created,
                     "source": source,
                     "actions": actions,
+                    "trace": trace,
                 }
-                for q, r, created, source, actions in cur.fetchall()
+                for eid, q, r, created, source, actions, trace in cur.fetchall()
             ]
     except Exception as exc:
         print(f"[conversations] warning: failed to read day exchanges: {exc}", file=sys.stderr)

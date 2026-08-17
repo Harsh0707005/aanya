@@ -35,6 +35,10 @@ class ActivitySession:
         self.task_ids: set[str] = set()
         self.thread_id = threading.get_ident()
         self._closed = False
+        # Accumulated for persisting a reloadable thought trail on the
+        # conversation exchange once the stream ends (see server.ask_stream).
+        self.activity_log: list[dict] = []
+        self.tasks: dict[str, dict] = {}
 
     def note_task(self, task_id: str) -> None:
         if task_id:
@@ -62,6 +66,51 @@ class ActivitySession:
         if label and label[0] in self.task_ids:
             return True
         return False
+
+    def record_activity(self, event: dict) -> None:
+        text = (event.get("text") or "").strip()
+        if not text:
+            return
+        entry: dict = {"text": text}
+        if event.get("task_id"):
+            entry["task_id"] = event["task_id"]
+        self.activity_log.append(entry)
+        if len(self.activity_log) > 400:
+            self.activity_log = self.activity_log[-400:]
+
+    def record_task(self, event: dict) -> None:
+        tid = event.get("task_id")
+        if not tid:
+            return
+        prev = self.tasks.get(tid, {})
+        for key in ("task_id", "status", "title", "result", "error"):
+            value = event.get(key)
+            if value is not None:
+                prev[key] = value
+        if "id" not in prev:
+            prev["id"] = tid
+        self.tasks[tid] = prev
+
+    def trace_payload(self) -> dict:
+        payload: dict = {
+            "activity": list(self.activity_log),
+            "tasks": list(self.tasks.values()),
+        }
+        done = [
+            t for t in self.tasks.values()
+            if t.get("status") == "done" and t.get("result")
+        ]
+        if done:
+            payload["outcome"] = "\n\n".join(str(t["result"]) for t in done)
+        failed = [
+            t for t in self.tasks.values()
+            if t.get("status") == "failed" and t.get("error")
+        ]
+        if failed and "outcome" not in payload:
+            payload["outcome"] = "\n\n".join(
+                f"Task failed: {t.get('error')}" for t in failed
+            )
+        return payload
 
 
 def has_subscribers() -> bool:

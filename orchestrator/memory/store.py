@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
 
 -- Durable chat threads for the TUI (also created by logging_store /
 -- conversations.py — IF NOT EXISTS keeps all three paths aligned).

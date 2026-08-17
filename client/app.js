@@ -132,6 +132,8 @@
   let streamAnchorEl = null;
   // task_id → { intervalId, cardEl } for expanded drawer tasks being polled.
   const taskPollers = new Map();
+  const TASK_STATUS_CLASS = { queued: 'queued', running: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled' };
+  const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
 
   // ---------------------------------------------------------------------
   // Mobile viewport handling.
@@ -379,16 +381,46 @@
   }
 
   function renderThoughtStep(step) {
-    const row = document.createElement('div');
-    row.className = `thought-step kind-${step.kind}` + (step.kind === 'tool' ? ' running' : '');
+    const isTool = step.kind === 'tool' || step.kind === 'tool-done' || step.kind === 'tool-fail';
+    const running = isTool && step.status !== 'done' && step.status !== 'failed';
+    const row = document.createElement(isTool ? 'details' : 'div');
+    row.className = `thought-step kind-${step.kind}` + (running ? ' running' : '');
+    if (step.taskId) row.dataset.taskId = step.taskId;
+    if (step.name) row.dataset.toolName = step.name;
+
     const nameHtml = step.name
       ? `<span class="ts-name">${escapeHtml(step.name.replace(/_/g, ' '))}</span>`
       : '';
-    const argsHtml = step.args
-      ? `<span class="ts-args">${nameHtml ? ' ' : ''}${escapeHtml(step.args)}</span>`
-      : '';
-    row.innerHTML = `<span class="ts-icon" aria-hidden="true">${step.icon}</span>`
-      + `<div class="ts-body">${nameHtml}${argsHtml || escapeHtml(step.raw)}</div>`;
+    const preview = step.args
+      ? `<span class="ts-args">${nameHtml ? ' ' : ''}${escapeHtml(String(step.args).slice(0, 180))}</span>`
+      : (!nameHtml ? `<span class="ts-args">${escapeHtml(step.raw || '')}</span>` : '');
+    const status = step.status || (step.kind === 'tool-done' ? 'done' : step.kind === 'tool-fail' ? 'failed' : '');
+    const statusHtml = status ? `<span class="ts-status">${escapeHtml(status)}</span>` : '';
+    const inner = `<span class="ts-icon" aria-hidden="true">${step.icon}</span>`
+      + `<div class="ts-body">${nameHtml}${preview}${statusHtml}</div>`;
+
+    if (isTool) {
+      const summary = document.createElement('summary');
+      summary.innerHTML = inner;
+      row.appendChild(summary);
+      const detail = document.createElement('div');
+      detail.className = 'ts-detail';
+      if (step.args) {
+        const argsBlock = document.createElement('pre');
+        argsBlock.className = 'ts-args-block';
+        argsBlock.textContent = step.args;
+        detail.appendChild(argsBlock);
+      }
+      if (step.output) {
+        const out = document.createElement('pre');
+        out.className = 'ts-output';
+        out.textContent = step.output;
+        detail.appendChild(out);
+      }
+      row.appendChild(detail);
+    } else {
+      row.innerHTML = inner;
+    }
     return row;
   }
 
@@ -401,10 +433,74 @@
     return box;
   }
 
+  function updateThoughtMeta(el) {
+    if (!el || !el._thoughts) return;
+    const label = el.querySelector('.thoughts-label');
+    const meta = el.querySelector('.thoughts-meta');
+    const n = el._thoughts.steps.length;
+    if (el._thoughts.live) {
+      if (label) label.textContent = 'Working…';
+      if (meta) meta.textContent = n === 1 ? '1 step' : `${n} steps`;
+    }
+    const panel = el.querySelector('.thoughts-panel');
+    if (panel) panel.scrollTop = panel.scrollHeight;
+  }
+
+  function patchRunningToolStep(el, step, output) {
+    const steps = el._thoughts.steps;
+    const prev = [...steps].reverse().find((s) => (
+      (s.kind === 'tool' || s.kind === 'tool-done' || s.kind === 'tool-fail')
+      && s.name === step.name
+      && s.status !== 'done'
+      && s.status !== 'failed'
+      && (!step.taskId || !s.taskId || s.taskId === step.taskId)
+    ));
+    if (!prev) return false;
+    prev.status = step.kind === 'tool-fail' ? 'failed' : 'done';
+    prev.kind = step.kind;
+    prev.icon = step.icon;
+    if (output) prev.output = output;
+    const stepsEl = el.querySelector('.thoughts-steps');
+    if (!stepsEl) return true;
+    const node = [...stepsEl.querySelectorAll('.thought-step[data-tool-name]')].reverse()
+      .find((n) => n.dataset.toolName === prev.name && n.classList.contains('running'));
+    if (node) {
+      node.classList.remove('running');
+      node.className = `thought-step kind-${prev.kind}`;
+      if (prev.taskId) node.dataset.taskId = prev.taskId;
+      let st = node.querySelector('.ts-status');
+      if (!st) {
+        const body = node.querySelector('.ts-body');
+        st = document.createElement('span');
+        st.className = 'ts-status';
+        if (body) body.appendChild(st);
+      }
+      st.textContent = prev.status;
+      if (prev.output) {
+        const detail = node.querySelector('.ts-detail') || node;
+        let out = node.querySelector('.ts-output');
+        if (!out) {
+          out = document.createElement('pre');
+          out.className = 'ts-output';
+          detail.appendChild(out);
+        }
+        out.textContent = prev.output;
+      }
+    }
+    return true;
+  }
+
   function appendThoughtStep(el, text, taskId) {
     if (!el || !el._thoughts) return;
     const step = parseActivityStep(text, taskId);
     if (!step.raw.trim()) return;
+    if (step.kind === 'tool-done' || step.kind === 'tool-fail') {
+      if (patchRunningToolStep(el, step)) {
+        updateThoughtMeta(el);
+        scrollChatToEnd();
+        return;
+      }
+    }
     el._thoughts.steps.push(step);
     if (step.taskId) {
       el._thoughts.taskIds.add(step.taskId);
@@ -413,18 +509,13 @@
 
     const box = ensureThoughtsVisible(el);
     const stepsEl = box.querySelector('.thoughts-steps');
-    // Mark previous running tool steps as settled once a done/fail/next arrives.
-    if (step.kind === 'tool-done' || step.kind === 'tool-fail' || step.kind === 'tool') {
-      stepsEl.querySelectorAll('.thought-step.running').forEach((n) => n.classList.remove('running'));
+    if (step.kind === 'tool' || step.kind === 'tool-done' || step.kind === 'tool-fail') {
+      stepsEl.querySelectorAll('.thought-step.running').forEach((n) => {
+        if (n.dataset.toolName !== step.name) n.classList.remove('running');
+      });
     }
     stepsEl.appendChild(renderThoughtStep(step));
-    const label = el.querySelector('.thoughts-label');
-    const meta = el.querySelector('.thoughts-meta');
-    const n = el._thoughts.steps.length;
-    label.textContent = 'Working…';
-    meta.textContent = n === 1 ? '1 step' : `${n} steps`;
-    // Keep the live panel scrolled to the newest step.
-    box.querySelector('.thoughts-panel').scrollTop = box.querySelector('.thoughts-panel').scrollHeight;
+    updateThoughtMeta(el);
     scrollChatToEnd();
   }
 
@@ -477,6 +568,176 @@
     if (label) label.textContent = `${taskId} · ${status || 'running'}`;
   }
 
+  const chatTaskWatchers = new Map(); // taskId -> { el, intervalId, spoken }
+
+  function stopChatTaskWatch(taskId) {
+    const entry = chatTaskWatchers.get(taskId);
+    if (!entry) return;
+    if (entry.intervalId) clearInterval(entry.intervalId);
+    chatTaskWatchers.delete(taskId);
+  }
+
+  function looksLikeBackgroundAck(text) {
+    const t = (text || '').toLowerCase();
+    return /background|started (it|a task|working)|i('ll| will) (get|work|check|look|handle)|working on (that|it|this)/.test(t);
+  }
+
+  function applyTaskOutcome(el, text, opts = {}) {
+    if (!el || !text) return;
+    if (el._thoughts) el._thoughts.outcome = text;
+    const bubble = el.querySelector('.bubble');
+    if (!bubble) return;
+    if (opts.error) {
+      bubble.textContent = text;
+    } else {
+      bubble.innerHTML = renderMarkdownLite(text);
+    }
+    scrollChatToEnd();
+    if (opts.speak && text.trim() && !el._thoughts?.outcomeSpoken) {
+      if (el._thoughts) el._thoughts.outcomeSpoken = true;
+      speakText(stripMarkdownForSpeech(text));
+    }
+  }
+
+  function tasksStillRunning(el) {
+    if (!el || !el._thoughts) return false;
+    return [...el._thoughts.taskIds].some((id) => {
+      const chip = el.querySelector(`.task-chip[data-task-id="${CSS.escape(id)}"]`);
+      if (!chip) return true;
+      return chip.classList.contains('running') || chip.classList.contains('queued') ||
+        (!chip.classList.contains('done') && !chip.classList.contains('failed') && !chip.classList.contains('cancelled'));
+    });
+  }
+
+  function maybeCollapseAfterTasks(el) {
+    if (!el || !el._thoughts) return;
+    if (!tasksStillRunning(el)) {
+      collapseThoughts(el);
+      if (activeThoughtsEl === el) activeThoughtsEl = null;
+    }
+  }
+
+  function handleTaskEvent(el, event) {
+    if (!el || !el._thoughts) el = streamAnchorEl;
+    if (!el || !el._thoughts) return;
+    const taskId = event.task_id;
+    if (!taskId) return;
+    el._thoughts.taskIds.add(taskId);
+    upsertTaskChip(el, taskId);
+    const status = (event.status === 'started' || event.status === 'slow' || event.status === 'reviewing')
+      ? 'running'
+      : event.status;
+    updateTaskChipStatus(el, taskId, status);
+    if (event.status === 'done' && event.result) {
+      applyTaskOutcome(el, event.result, { speak: true });
+    } else if (event.status === 'failed' && event.error) {
+      applyTaskOutcome(el, `Task failed: ${event.error}`, { speak: false, error: true });
+    }
+    if (TERMINAL_TASK.has(status) || event.status === 'done' || event.status === 'failed' || event.status === 'cancelled') {
+      stopChatTaskWatch(taskId);
+      maybeCollapseAfterTasks(el);
+    } else {
+      watchChatTask(el, taskId);
+    }
+  }
+
+  function fillTaskOntoChat(el, task) {
+    if (!el || !task) return;
+    updateTaskChipStatus(el, task.id, task.status);
+    if (task.status === 'done' && task.result) {
+      applyTaskOutcome(el, task.result, { speak: false });
+      maybeCollapseAfterTasks(el);
+    } else if (task.status === 'failed' && task.error) {
+      applyTaskOutcome(el, `Task failed: ${task.error}`, { speak: false, error: true });
+      maybeCollapseAfterTasks(el);
+    }
+  }
+
+  function watchChatTask(el, taskId) {
+    if (!taskId) return;
+    const existing = chatTaskWatchers.get(taskId);
+    if (existing) {
+      existing.el = el;
+      return;
+    }
+    const intervalId = setInterval(async () => {
+      const entry = chatTaskWatchers.get(taskId);
+      const target = (entry && entry.el) || el;
+      try {
+        const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
+        fillTaskOntoChat(target, task);
+        if (TERMINAL_TASK.has(task.status)) stopChatTaskWatch(taskId);
+      } catch (err) {
+        if (err && (err.status === 404 || err.status === 401 || err.status === 403)) {
+          stopChatTaskWatch(taskId);
+        }
+      }
+    }, 2000);
+    chatTaskWatchers.set(taskId, { el, intervalId });
+  }
+
+  async function attachLiveTasks(el, answerText) {
+    if (!el || !el._thoughts) return;
+    if (el._thoughts.taskIds.size) {
+      [...el._thoughts.taskIds].forEach((id) => watchChatTask(el, id));
+      return;
+    }
+    if (!looksLikeBackgroundAck(answerText)) return;
+    try {
+      const data = await api('/tasks');
+      (data.tasks || []).filter((t) => !TERMINAL_TASK.has(t.status)).forEach((t) => {
+        el._thoughts.taskIds.add(t.id);
+        upsertTaskChip(el, t.id);
+        updateTaskChipStatus(el, t.id, t.status);
+        watchChatTask(el, t.id);
+      });
+    } catch (_) { /* best-effort */ }
+  }
+
+  function hydrateAanyaMessage(el, message) {
+    const activity = message.activity || [];
+    if (activity.length) {
+      activity.forEach((a) => {
+        const text = typeof a === 'string' ? a : (a && a.text) || '';
+        const taskId = (a && typeof a === 'object') ? (a.task_id || a.taskId || null) : null;
+        appendThoughtStep(el, text, taskId);
+      });
+    } else if (message.steps && message.steps.length) {
+      const box = ensureThoughtsVisible(el);
+      const stepsEl = box.querySelector('.thoughts-steps');
+      message.steps.forEach((s) => {
+        const step = {
+          kind: s.kind || 'info',
+          name: s.name || '',
+          args: s.args || '',
+          output: s.output || '',
+          icon: s.icon || '·',
+          raw: s.raw || s.args || s.name || '',
+          taskId: s.taskId || s.task_id || null,
+          status: s.status || '',
+        };
+        el._thoughts.steps.push(step);
+        stepsEl.appendChild(renderThoughtStep(step));
+      });
+      updateThoughtMeta(el);
+    }
+    (message.tasks || []).forEach((t) => {
+      const id = t.id || t.task_id;
+      if (!id) return;
+      el._thoughts.taskIds.add(id);
+      upsertTaskChip(el, id);
+      updateTaskChipStatus(el, id, t.status || 'done');
+      if (t.status && !TERMINAL_TASK.has(t.status)) watchChatTask(el, id);
+    });
+    const text = message.outcome || message.response || '';
+    const running = tasksStillRunning(el);
+    if (el._thoughts.steps.length || el._thoughts.taskIds.size) {
+      el._thoughts.live = running;
+      if (!running) collapseThoughts(el);
+    }
+    resolveAanyaMessage(el, text, { speak: false, keepLive: running });
+  }
+
   // `speak` must be explicitly opted into per call — it is NEVER inferred
   // from context. This is what stops opening a past conversation from the
   // sidebar (which resolves every one of its messages through this same
@@ -484,11 +745,13 @@
   // newly-streamed answer passes `speak: true` (see sendMessage's SSE
   // handler below); replaying history always passes false/omits it.
   function resolveAanyaMessage(el, text, opts = {}) {
-    const { speak = false } = opts;
+    const { speak = false, keepLive = false } = opts;
     const bubble = el.querySelector('.bubble');
     bubble.innerHTML = renderMarkdownLite(text);
-    collapseThoughts(el);
-    if (activeThoughtsEl === el) activeThoughtsEl = null;
+    if (!keepLive) {
+      collapseThoughts(el);
+      if (activeThoughtsEl === el) activeThoughtsEl = null;
+    }
     scrollChatToEnd();
     if (speak && text.trim()) {
       speakText(stripMarkdownForSpeech(text));
@@ -559,14 +822,15 @@
       activityBadge.hidden = false;
     }
 
-    // Mirror into the active chat message's thoughts panel (if any).
+    // Mirror into the chat message's thoughts panel. Keep attaching after the
+    // manager ack so background-worker steps stream inline, not only in the drawer.
     const taskId = opts.taskId || null;
-    if (activeThoughtsEl && activeThoughtsEl._thoughts && activeThoughtsEl._thoughts.live) {
-      appendThoughtStep(activeThoughtsEl, clean, taskId);
-    } else if (taskId && streamAnchorEl) {
-      // Post-answer tail: still attribute background workers to this turn.
-      upsertTaskChip(streamAnchorEl, taskId);
-      updateTaskChipStatus(streamAnchorEl, taskId, 'running');
+    const target = (activeThoughtsEl && activeThoughtsEl._thoughts && activeThoughtsEl._thoughts.live)
+      ? activeThoughtsEl
+      : (streamAnchorEl && streamAnchorEl._thoughts ? streamAnchorEl : null);
+    if (target) {
+      target._thoughts.live = true;
+      appendThoughtStep(target, clean, taskId);
     }
 
     // Keep an expanded drawer card's live log fresh without waiting for poll.
@@ -601,9 +865,6 @@
     activityLive.innerHTML = '';
     liveLineCount = 0;
   });
-
-  const TASK_STATUS_CLASS = { queued: 'queued', running: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled' };
-  const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
 
   function stopTaskPoll(taskId) {
     const entry = taskPollers.get(taskId);
@@ -672,10 +933,12 @@
       cancelBtn.hidden = TERMINAL_TASK.has(task.status);
     }
 
-    // Reflect status onto any chat chip that references this task.
+    // Reflect status onto any chat chip that references this task, and if
+    // the task finished, upgrade the chat bubble to the real result.
     document.querySelectorAll(`.task-chip[data-task-id="${CSS.escape(task.id)}"]`).forEach((chip) => {
       const msg = chip.closest('.msg');
       updateTaskChipStatus(msg, task.id, task.status);
+      fillTaskOntoChat(msg, task);
     });
   }
 
@@ -1094,8 +1357,7 @@
       msgs.forEach((m) => {
         addUserMessage(m.query);
         const el = addPendingAanyaMessage();
-        // Loading history must never auto-speak — see resolveAanyaMessage.
-        resolveAanyaMessage(el, m.response, { speak: false });
+        hydrateAanyaMessage(el, m);
       });
     } catch (err) {
       messagesEl.innerHTML = `<div id="empty-state"><p>Couldn't load this conversation: ${escapeHtml(err.message)}</p>
@@ -1200,11 +1462,20 @@
           parseSseBlock(block, (event) => {
             if (event.type === 'activity') {
               addActivityLine(event.text || '', { taskId: event.task_id || null });
+            } else if (event.type === 'task') {
+              handleTaskEvent(pendingEl, event);
             } else if (event.type === 'answer') {
               answered = true;
-              // Only a NEW, live incoming answer may be spoken.
-              resolveAanyaMessage(pendingEl, event.answer || '', { speak: true });
-              // Keep streamAnchorEl so post-answer task activity still chips here.
+              const hasTasks = pendingEl._thoughts && pendingEl._thoughts.taskIds.size > 0;
+              resolveAanyaMessage(pendingEl, event.answer || '', {
+                speak: true,
+                keepLive: hasTasks || looksLikeBackgroundAck(event.answer || ''),
+              });
+              if (pendingEl._thoughts && (hasTasks || looksLikeBackgroundAck(event.answer || ''))) {
+                pendingEl._thoughts.live = true;
+                ensureThoughtsVisible(pendingEl);
+              }
+              attachLiveTasks(pendingEl, event.answer || '');
               setBusy(false);
               setConn('idle');
             } else if (event.type === 'error') {
@@ -1213,7 +1484,9 @@
               setBusy(false);
               setConn('error');
             } else if (event.type === 'done') {
-              streamAnchorEl = null;
+              if (!pendingEl._thoughts || !tasksStillRunning(pendingEl)) {
+                streamAnchorEl = null;
+              }
             }
           });
         }
@@ -1224,7 +1497,9 @@
         setBusy(false);
         setConn('error');
       }
-      streamAnchorEl = null;
+      if (!pendingEl._thoughts || !tasksStillRunning(pendingEl)) {
+        streamAnchorEl = null;
+      }
     } catch (err) {
       if (!answered) {
         // Nothing was ever delivered — a genuine failure, surface it.

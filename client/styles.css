@@ -235,7 +235,7 @@ svg {
 
 .thoughts-panel {
   border-top: 1px solid var(--line-soft);
-  max-height: 280px;
+  max-height: 360px;
   overflow-y: auto;
   overscroll-behavior-y: contain;
   padding: 4px 0 6px;
@@ -270,6 +270,45 @@ svg {
 .thought-step .ts-body { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .thought-step .ts-name { color: var(--text); font-weight: 550; }
 .thought-step .ts-args { color: var(--text-faint); }
+.thought-step .ts-status {
+  margin-left: 8px;
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.thought-step.kind-tool-done .ts-status { color: var(--success); }
+.thought-step.kind-tool-fail .ts-status { color: var(--danger); }
+.thought-step > summary {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  align-items: start;
+}
+.thought-step > summary::-webkit-details-marker { display: none; }
+.thought-step .ts-detail {
+  margin: 0 12px 8px 38px;
+  display: grid;
+  gap: 6px;
+}
+.thought-step:not([open]) .ts-detail { display: none; }
+.thought-step .ts-args-block,
+.thought-step .ts-output {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line-soft);
+  color: var(--text-dim);
+  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow: auto;
+}
+.thought-step .ts-output { color: var(--text); }
 .thought-step.running .ts-icon::after {
   content: "";
   width: 5px; height: 5px; border-radius: 50%;

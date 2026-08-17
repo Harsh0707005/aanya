@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import threading
@@ -28,6 +29,7 @@ ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 -- NULL means unscoped (voice / one-shot / REPL) — those still show up in the
 -- TUI sidebar as synthetic Voice · day groups.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
 
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
@@ -110,3 +112,63 @@ def log_exchange(
     except Exception as exc:
         print(f"[orchestrator] warning: failed to log exchange: {exc}", file=sys.stderr)
         return None
+
+
+def latest_user_exchange_id(conversation_id: str) -> int | None:
+    """The most recent non-worker exchange in this conversation — the manager
+    turn the PWA should attach a live activity trace to. None if the DB is
+    down or the thread has no user-facing exchanges yet."""
+    if not conversation_id:
+        return None
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id FROM exchanges
+                    WHERE conversation_id = %s
+                      AND (source IS NULL
+                           OR (source NOT LIKE 'task:%%'
+                               AND source NOT LIKE 'schedule:%%'))
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (conversation_id,),
+                )
+                row = cur.fetchone()
+                return int(row[0]) if row else None
+    except Exception as exc:
+        print(
+            f"[orchestrator] warning: failed to look up latest exchange: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def update_exchange_trace(exchange_id: int | None, trace: dict) -> None:
+    """Best-effort: persist the PWA thought/activity trail onto an exchange.
+    Never raises — a DB blip must not break the live stream."""
+    if not exchange_id or not isinstance(trace, dict):
+        return
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return
+    try:
+        payload = json.dumps(trace, ensure_ascii=False, default=str)
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE exchanges SET trace = %s WHERE id = %s",
+                    (payload, exchange_id),
+                )
+            conn.commit()
+    except Exception as exc:
+        print(
+            f"[orchestrator] warning: failed to update exchange trace: {exc}",
+            file=sys.stderr,
+        )

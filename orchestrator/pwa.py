@@ -16,6 +16,7 @@ files.
 
 from __future__ import annotations
 
+import json
 import os
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
@@ -66,7 +67,142 @@ def create_conversation(payload: CreateConversationRequest) -> dict:
 @router.get("/conversations/{conversation_id}/messages")
 def get_conversation_messages(conversation_id: str) -> dict:
     exchanges = conversations.conversation_exchanges(conversation_id)
-    return {"messages": exchanges}
+    return {"messages": format_pwa_messages(exchanges)}
+
+
+def _iso(stamp) -> str | None:
+    if stamp is None:
+        return None
+    if hasattr(stamp, "isoformat"):
+        return stamp.isoformat()
+    return str(stamp)
+
+
+def _parse_trace(raw) -> dict:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _parse_task_source(source: str | None) -> tuple[str, str] | None:
+    source = source or ""
+    if source.startswith("task:") or source.startswith("schedule:"):
+        parts = source.split(":", 2)
+        if len(parts) >= 2:
+            return parts[1], (parts[2] if len(parts) > 2 else "")
+    return None
+
+
+def _steps_from_action_rows(rows: list[dict]) -> list[dict]:
+    steps = []
+    for row in rows:
+        status = (row.get("status") or "ok").lower()
+        failed = status in ("error", "refused", "failed")
+        name = row.get("tool_name") or ""
+        args = row.get("args_preview") or row.get("full_args") or ""
+        output = row.get("result_preview") or ""
+        steps.append(
+            {
+                "kind": "tool-fail" if failed else "tool",
+                "name": name,
+                "args": args,
+                "output": output,
+                "icon": "✗" if failed else "⚙",
+                "status": "failed" if failed else "done",
+            }
+        )
+    return steps
+
+
+def _actions_by_exchange(exchange_ids: list[int]) -> dict[int, list[dict]]:
+    if not exchange_ids:
+        return {}
+    try:
+        from .memory import store as memory_store
+
+        rows = memory_store.actions_for_exchanges(exchange_ids)
+    except Exception:
+        return {}
+    grouped: dict[int, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row.get("exchange_id"), []).append(row)
+    return grouped
+
+
+def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
+    """Shape conversation history for the PWA chat thread.
+
+    User-facing manager turns become chat messages. Background-worker
+    exchanges (source ``task:…`` / ``schedule:…``) are attached to the
+    preceding user turn as ``tasks`` + an ``outcome`` so a reload shows the
+    real result instead of the manager's 'started in the background' ack.
+    A persisted ``trace`` (activity lines written by /ask/stream) is passed
+    through so thoughts/tool steps re-render identically.
+    """
+    ids = [ex.get("id") for ex in exchanges if ex.get("id") is not None]
+    actions = _actions_by_exchange(ids)
+    out: list[dict] = []
+
+    for ex in exchanges:
+        parsed = _parse_task_source(ex.get("source"))
+        if parsed:
+            task_id, title = parsed
+            task = {
+                "id": task_id,
+                "title": title or task_id,
+                "status": "done",
+                "result": ex.get("response") or "",
+                "activity": _parse_trace(ex.get("trace")).get("activity") or [],
+                "steps": _steps_from_action_rows(actions.get(ex.get("id"), [])),
+            }
+            if out:
+                parent = out[-1]
+                existing = {
+                    t.get("id") or t.get("task_id")
+                    for t in (parent.get("tasks") or [])
+                }
+                if task_id not in existing:
+                    parent.setdefault("tasks", []).append(task)
+                elif task["result"]:
+                    for t in parent["tasks"]:
+                        if (t.get("id") or t.get("task_id")) == task_id:
+                            t["result"] = t.get("result") or task["result"]
+                            t["status"] = t.get("status") or "done"
+                            break
+                if task["result"] and not parent.get("outcome"):
+                    parent["outcome"] = task["result"]
+                if task["activity"]:
+                    parent["activity"] = list(parent.get("activity") or []) + list(task["activity"])
+                if task["steps"]:
+                    parent.setdefault("steps", []).extend(task["steps"])
+            continue
+
+        trace = _parse_trace(ex.get("trace"))
+        item = {
+            "id": ex.get("id"),
+            "query": ex.get("query") or "",
+            "response": ex.get("response") or "",
+            "created_at": _iso(ex.get("created_at")),
+            "source": ex.get("source"),
+            "actions": ex.get("actions"),
+            "activity": list(trace.get("activity") or []),
+            "tasks": list(trace.get("tasks") or []),
+            "steps": list(trace.get("steps") or []),
+            "outcome": trace.get("outcome"),
+        }
+        if not item["steps"]:
+            item["steps"] = _steps_from_action_rows(actions.get(ex.get("id"), []))
+        out.append(item)
+
+    return out
 
 
 def _is_non_speech(result) -> bool:

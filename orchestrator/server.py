@@ -55,6 +55,7 @@ from . import activity, coding_concurrency, ui
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
+from .logging_store import latest_user_exchange_id, update_exchange_trace
 from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -341,7 +342,31 @@ _SSE_COMMENT = ": keep-alive\n\n"
 
 
 def _sse(event: dict) -> str:
-    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    compact = {k: v for k, v in event.items() if v is not None}
+    return f"data: {json.dumps(compact, ensure_ascii=False)}\n\n"
+
+
+def _task_sse_event(kind: str, task) -> dict:
+    event = {
+        "type": "task",
+        "task_id": getattr(task, "id", None),
+        "status": kind,
+        "title": getattr(task, "title", None) or "",
+    }
+    if kind == "done":
+        event["result"] = getattr(task, "result", None)
+    elif kind == "failed":
+        event["error"] = getattr(task, "error", None)
+    return event
+
+
+def _persist_stream_trace(exchange_id: int | None, session: activity.ActivitySession) -> None:
+    if not exchange_id:
+        return
+    try:
+        update_exchange_trace(exchange_id, session.trace_payload())
+    except Exception:
+        pass
 
 
 @app.post("/ask/stream", dependencies=[Depends(_require_auth)])
@@ -351,6 +376,9 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     Event shapes (one JSON object per ``data:`` line):
         {"type":"activity","text":"→ thinking ...", "task_id":"t1"?}
             — status / task banners; ``task_id`` present for background workers
+        {"type":"task","task_id":"t1","status":"done","title":"...","result":"..."}
+            — structured background-task lifecycle (started/done/failed/…)
+            so the PWA can update the chat bubble with the real result
         {"type":"answer","answer":"..."}              — final reply (once)
         {"type":"error","error":"..."}                — agent failure
         {"type":"done"}                               — stream is finished
@@ -371,6 +399,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
                     session.note_task(task.id)
+                    session.put(_task_sse_event(kind, task))
                     if kind != "tool_failed":
                         ui.print_task_event(kind, task, stream=sys.stderr)
                     try:
@@ -381,6 +410,18 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                 task_runner.set_event_sink(_sink)
 
                 result: dict = {}
+                exchange_id: int | None = None
+
+                def _forward(event: dict) -> str | None:
+                    kind = event.get("type")
+                    if kind == "activity":
+                        session.record_activity(event)
+                        return _sse(event)
+                    if kind == "task":
+                        session.record_task(event)
+                        _persist_stream_trace(exchange_id, session)
+                        return _sse(event)
+                    return None
 
                 def _run() -> None:
                     # Status lines from core.run are attributed via this
@@ -423,10 +464,14 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         break
                     if event.get("type") == "_run_finished":
                         run_finished = True
+                        if payload.conversation_id:
+                            exchange_id = latest_user_exchange_id(payload.conversation_id)
                         if "error" in result:
                             yield _sse({"type": "error", "error": result["error"]})
+                            _persist_stream_trace(exchange_id, session)
                             break
                         yield _sse({"type": "answer", "answer": result.get("answer", "")})
+                        _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request
                         # spawned; stop once they're all terminal (or the
                         # tail budget expires — checked below).
@@ -441,13 +486,16 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                                 continue
                             if event is None:
                                 break
-                            if event.get("type") == "activity":
-                                yield _sse(event)
+                            forwarded = _forward(event)
+                            if forwarded:
+                                yield forwarded
                         break
 
-                    if event.get("type") == "activity":
-                        yield _sse(event)
+                    forwarded = _forward(event)
+                    if forwarded:
+                        yield forwarded
 
+                _persist_stream_trace(exchange_id, session)
                 yield _sse({"type": "done"})
                 worker.join(timeout=5)
         finally:

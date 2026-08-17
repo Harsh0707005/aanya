@@ -88,7 +88,7 @@ def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v6" in r.text
+    assert "aanya-shell-v7" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
 
 
@@ -185,7 +185,12 @@ def test_get_conversation_messages(client, monkeypatch):
     monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: exchanges)
     r = c.get("/conversations/abc/messages", headers={**GOOD, **_ip(6)})
     assert r.status_code == 200
-    assert r.json()["messages"] == exchanges
+    msgs = r.json()["messages"]
+    assert len(msgs) == 1
+    assert msgs[0]["query"] == "hi"
+    assert msgs[0]["response"] == "hello!"
+    assert msgs[0]["activity"] == []
+    assert msgs[0]["tasks"] == []
 
 
 # ---------------------------------------------------------------------
@@ -359,3 +364,137 @@ def test_ask_stream_passes_conversation_id_through(client, monkeypatch):
     events = _parse_sse(body)
     assert any(e.get("type") == "answer" and e.get("answer") == "ok" for e in events)
     assert seen.get("conversation_id") == "conv-9"
+
+
+# ---------------------------------------------------------------------
+# PWA message shaping: thoughts + background-task outcomes
+# ---------------------------------------------------------------------
+
+
+def test_format_pwa_messages_groups_worker_result_onto_parent():
+    exchanges = [
+        {
+            "id": 1,
+            "query": "check my email",
+            "response": "I'll start that in the background.",
+            "created_at": None,
+            "source": "api",
+            "actions": None,
+            "trace": json.dumps({
+                "activity": [{"text": "→ using tool: start_task(title=check email)"}],
+                "tasks": [{"id": "t1", "title": "check email", "status": "started"}],
+            }),
+        },
+        {
+            "id": 2,
+            "query": "check Gmail for unread",
+            "response": "3 unread on primary.",
+            "created_at": None,
+            "source": "task:t1:check email",
+            "actions": None,
+            "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 1
+    assert msgs[0]["query"] == "check my email"
+    assert msgs[0]["outcome"] == "3 unread on primary."
+    assert msgs[0]["activity"][0]["text"].startswith("→ using tool: start_task")
+    assert any((t.get("id") == "t1" and t.get("result") == "3 unread on primary.") for t in msgs[0]["tasks"])
+
+
+def test_format_pwa_messages_replays_persisted_trace_without_worker_row():
+    exchanges = [
+        {
+            "query": "deploy it",
+            "response": "Working on that in the background.",
+            "created_at": None,
+            "source": "api",
+            "actions": None,
+            "trace": json.dumps({
+                "activity": [
+                    {"text": "→ using tool: cursor_agent(prompt=deploy)"},
+                    {"text": "→ tool cursor_agent done"},
+                ],
+                "tasks": [{"id": "t2", "title": "deploy", "status": "done", "result": "deployed."}],
+                "outcome": "deployed.",
+            }),
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 1
+    assert msgs[0]["outcome"] == "deployed."
+    assert len(msgs[0]["activity"]) == 2
+    assert msgs[0]["tasks"][0]["id"] == "t2"
+
+
+def test_index_includes_collapsible_thought_markup(client):
+    c, _ = client
+    js = c.get("/app.js").text
+    assert "hydrateAanyaMessage" in js
+    assert "handleTaskEvent" in js
+    assert "applyTaskOutcome" in js
+    assert "watchChatTask" in js
+    css = c.get("/styles.css").text
+    assert "ts-output" in css
+    assert "thought-step > summary" in css
+
+
+def test_ask_stream_emits_structured_task_events(client, monkeypatch):
+    c, srv = client
+    from types import SimpleNamespace
+
+    def fake_run(text, **kw):
+        ui_mod = srv.ui
+        ui_mod.write_line("→ using tool: start_task(title=demo)")
+        task = SimpleNamespace(id="t1", title="demo", result="42 files", error=None, review=None)
+        srv.task_runner._event_sink("started", task, "")
+        srv.task_runner._event_sink("done", task, "")
+        return "Started that in the background."
+
+    monkeypatch.setattr(srv, "core_run", fake_run)
+    with c.stream(
+        "POST",
+        "/ask/stream",
+        json={"text": "count the files", "conversation_id": "conv-task"},
+        headers={**GOOD, **_ip(17)},
+    ) as resp:
+        body = "".join(resp.iter_text())
+
+    events = _parse_sse(body)
+    types = [e["type"] for e in events]
+    assert "task" in types
+    started = next(e for e in events if e.get("type") == "task" and e.get("status") == "started")
+    assert started["task_id"] == "t1"
+    done = next(e for e in events if e.get("type") == "task" and e.get("status") == "done")
+    assert done["result"] == "42 files"
+    assert types[-1] == "done"
+
+
+def test_ask_stream_persists_trace_onto_the_manager_exchange(client, monkeypatch):
+    c, srv = client
+    captured = {}
+
+    def fake_run(text, **kw):
+        srv.ui.write_line("→ thinking (test)...")
+        return "ok"
+
+    monkeypatch.setattr(srv, "core_run", fake_run)
+    monkeypatch.setattr(srv, "latest_user_exchange_id", lambda cid: 77)
+    monkeypatch.setattr(
+        srv,
+        "update_exchange_trace",
+        lambda eid, trace: captured.update({"id": eid, "trace": trace}),
+    )
+    with c.stream(
+        "POST",
+        "/ask/stream",
+        json={"text": "hi", "conversation_id": "conv-trace"},
+        headers={**GOOD, **_ip(18)},
+    ) as resp:
+        "".join(resp.iter_text())
+
+    assert captured.get("id") == 77
+    assert "activity" in captured.get("trace", {})
+    texts = [a.get("text", "") for a in captured["trace"]["activity"]]
+    assert any("thinking" in t for t in texts)

@@ -51,7 +51,14 @@ def _start_task(title: str, request: str) -> str:
             f"{existing.id} first with cancel_task."
         )
 
-    task = runner.dispatch(title=title, request=request, voice=True)
+    from .. import conversations as conv_store
+
+    task = runner.dispatch(
+        title=title,
+        request=request,
+        voice=True,
+        conversation_id=conv_store.current_id(),
+    )
     return (
         f"Started background task {task.id}: \"{task.title}\". It is running now in the "
         "background. Tell the user briefly that you've started it; do NOT report a result "

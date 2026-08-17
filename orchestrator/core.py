@@ -494,6 +494,7 @@ def run(
     scratch_key = source or f"run:{uuid.uuid4().hex}"
     scratchpad.set_current(scratch_key)
 
+    from . import conversations as conv_store
     from . import busy_marker
 
     # Signals the auto-reloader (a separate supervisor process — see
@@ -502,6 +503,7 @@ def run(
     # a long shell command, ...) out from under itself. Covers both the
     # foreground manager's own turn and every background worker, since both
     # reach this same function.
+    conv_token = conv_store.set_current_id(conversation_id)
     busy_marker.enter()
     try:
         return _run_loop(
@@ -514,6 +516,7 @@ def run(
         busy_marker.leave()
         scratchpad.clear(scratch_key)
         scratchpad.set_current(None)
+        conv_store.reset_current_id(conv_token)
 
 
 def _run_loop(

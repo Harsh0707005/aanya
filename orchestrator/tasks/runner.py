@@ -165,12 +165,17 @@ def dispatch(
     voice: bool = True,
     source_kind: str = "task",
     resumed_from: int | None = None,
+    conversation_id: str | None = None,
 ) -> Task:
     """Create a task and start it in the background. Returns immediately.
     source_kind tags the run's `source` (default 'task'; the scheduler passes
     'schedule' so scheduled runs are attributed as scheduled, not conversation).
     resumed_from, when set, links this task's durable row back to the earlier
-    (interrupted) task's durable id it's continuing — see resume_task."""
+    (interrupted) task's durable id it's continuing — see resume_task.
+    conversation_id, when set, is passed through to the worker's core.run so
+    its exchange (and the final result) land in the same chat thread the
+    manager turn that dispatched it belongs to — that's what lets the PWA
+    reload a background-task outcome instead of staying stuck on 'started'."""
     _sweep_orphans_once()
     task = _registry.create(title=title, request=request)
     source = f"{source_kind}:{task.id}:{task.title}"
@@ -183,12 +188,22 @@ def dispatch(
         activity.note_task(task.id)
     except Exception:
         pass
-    thread = threading.Thread(target=_run_task, args=(task, voice, source_kind, source), daemon=True)
+    thread = threading.Thread(
+        target=_run_task,
+        args=(task, voice, source_kind, source, conversation_id),
+        daemon=True,
+    )
     thread.start()
     return task
 
 
-def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | None = None) -> None:
+def _run_task(
+    task: Task,
+    voice: bool,
+    source_kind: str = "task",
+    source: str | None = None,
+    conversation_id: str | None = None,
+) -> None:
     import time
 
     source = source or f"{source_kind}:{task.id}:{task.title}"
@@ -254,16 +269,21 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | 
         def _thought_source() -> list[str]:
             return _registry.drain_thoughts(task.id)
 
+        run_kwargs = {
+            "voice": voice,
+            "source": source,
+            "cancel_event": task.cancel_event,
+            "thought_source": _thought_source,
+            "exclude_tools": MANAGER_ONLY_TOOLS,
+            "on_tool_start": _on_tool_start,
+            "on_tool_result": _on_tool_result,
+        }
+        if conversation_id is not None:
+            run_kwargs["conversation_id"] = conversation_id
         try:
             result = core_run(
                 task.request,
-                voice=voice,
-                source=source,
-                cancel_event=task.cancel_event,
-                thought_source=_thought_source,
-                exclude_tools=MANAGER_ONLY_TOOLS,
-                on_tool_start=_on_tool_start,
-                on_tool_result=_on_tool_result,
+                **run_kwargs,
             )
         except Exception as exc:
             watchdog.cancel()
@@ -302,7 +322,10 @@ def _run_task(task: Task, voice: bool, source_kind: str = "task", source: str | 
                     _persist(task, source)
                     _emit_terminal("cancelled", task)
                     return
-                result = adjudicate(task.request, result, note, source=source)
+                result = adjudicate(
+                    task.request, result, note, source=source,
+                    conversation_id=conversation_id,
+                )
                 rechecked = True
             _registry.update(
                 task.id,

@@ -63,7 +63,13 @@ def review(request: str, result: str) -> tuple[str, str, str]:
         return "ok", "", ""
 
 
-def adjudicate(request: str, result: str, concern: str, source: str | None = None) -> str:
+def adjudicate(
+    request: str,
+    result: str,
+    concern: str,
+    source: str | None = None,
+    conversation_id: str | None = None,
+) -> str:
     """Hand a severely-flagged result back to aanya to resolve, developer-vs-
     reviewer style. Returns the final result (corrected, or the original
     defended with a brief justification). Falls back to the original result on
@@ -88,11 +94,16 @@ def adjudicate(request: str, result: str, concern: str, source: str | None = Non
             "that case needs no extra tool calls at all. Then give ONLY your final answer for the user "
             "(corrected or defended) — not a meta-discussion of the review."
         )
+        run_kwargs = {
+            "voice": True,
+            "source": source,
+            "exclude_tools": MANAGER_ONLY_TOOLS,
+        }
+        if conversation_id is not None:
+            run_kwargs["conversation_id"] = conversation_id
         return core_run(
             prompt,
-            voice=True,
-            source=source,
-            exclude_tools=MANAGER_ONLY_TOOLS,
+            **run_kwargs,
         )
     except Exception as exc:
         print(f"[review] warning: adjudication failed: {exc}", file=sys.stderr)
