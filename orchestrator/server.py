@@ -15,6 +15,7 @@ Endpoints:
     GET  /tasks           — background tasks and their status/results
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
+    WS   /ws              — live activity + task events (replaces PWA polling)
     GET  /schedules       — scheduled jobs
     GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
     POST /settings/coding-concurrency — update that limit
@@ -45,13 +46,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import activity, coding_concurrency, ui
+from . import activity, coding_concurrency, ui, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -127,12 +128,8 @@ def _record_auth_failure(ip: str) -> None:
             print(f"[server] locking out {ip} after {len(failures)} bad tokens", file=sys.stderr, flush=True)
 
 
-def _require_auth(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-) -> None:
-    ip = _client_ip(request)
-
+def _authenticate(ip: str, supplied: str) -> None:
+    """Shared auth for HTTP and WebSocket. Raises HTTPException on failure."""
     with _lock:
         until = _locked_until.get(ip, 0.0)
         if until and time.monotonic() < until:
@@ -150,7 +147,6 @@ def _require_auth(
             detail="server misconfigured: AANYA_API_TOKEN is not set",
         )
 
-    supplied = credentials.credentials if credentials else ""
     # compare_digest, not ==, so response time doesn't leak the token prefix.
     if not supplied or not secrets.compare_digest(supplied, expected):
         _record_auth_failure(ip)
@@ -158,6 +154,29 @@ def _require_auth(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="invalid or missing bearer token",
         )
+
+
+def _require_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> None:
+    ip = _client_ip(request)
+    supplied = credentials.credentials if credentials else ""
+    _authenticate(ip, supplied)
+
+
+def _ws_token(websocket: WebSocket) -> str:
+    """Bearer header if present, else ``?token=`` — browsers can't set
+    Authorization on the WebSocket constructor, so the PWA uses the query
+    param. Programmatic clients (tests, other services) can still send the
+    header, which we prefer when both are supplied so the token stays out
+    of access logs that record the request-target."""
+    auth = websocket.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        header = auth.split(" ", 1)[1].strip()
+        if header:
+            return header
+    return (websocket.query_params.get("token") or "").strip()
 
 
 def headless_excluded_tools() -> set[str]:
@@ -581,6 +600,45 @@ def cancel_task(task_id: str) -> dict:
     return {"cancelled": True, "status": TaskStatus.CANCELLED.value}
 
 
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    """Persistent live feed for the PWA: activity lines, task lifecycle,
+    and per-task log entries, without polling GET /tasks.
+
+    Auth is the same bearer token as every other endpoint. Browsers pass it
+    as ``?token=``; other clients may send ``Authorization: Bearer``. After
+    a successful handshake the server sends ``hello`` then a ``snapshot`` of
+    current tasks, then streams events until the client disconnects.
+    """
+    ip = _client_ip(websocket)
+    try:
+        _authenticate(ip, _ws_token(websocket))
+    except HTTPException as exc:
+        # Accept-then-close so the client (and TestClient) gets a real
+        # WebSocket close with an error payload, not a failed HTTP upgrade.
+        await websocket.accept()
+        try:
+            await websocket.send_json({"type": "error", "error": str(exc.detail)})
+        except Exception:
+            pass
+        close_code = 4401
+        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            close_code = 4408
+        elif exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            close_code = 4503
+        await websocket.close(code=close_code)
+        return
+
+    await websocket.accept()
+    conn = ws_hub.connect(websocket)
+    try:
+        conn.put({"type": "hello"})
+        conn.put({"type": "snapshot", "tasks": ws_hub.tasks_snapshot()})
+        await ws_hub.serve(conn)
+    finally:
+        ws_hub.disconnect(conn)
+
+
 @app.get("/schedules", dependencies=[Depends(_require_auth)])
 def list_schedules() -> dict:
     return {"schedules": schedule_store.all_schedules()}
@@ -671,9 +729,10 @@ def _http_exception_handler(request: Request, exc: HTTPException) -> JSONRespons
 # so there's nothing here worth gating behind auth, and gating it would break
 # installability (a browser needs the manifest/icons reachable to offer
 # "Add to Home Screen"). Every *route* under this path (/ask, /conversations,
-# /transcribe, ...) is still fully authenticated above — this only serves
-# static files, and FastAPI matches those specific routes first since they
-# were registered earlier in this module.
+# /transcribe, /tasks, /ws, /schedules, /device, /sync, /health, /webhook)
+# is still fully authenticated above — this only serves static files, and
+# FastAPI matches those specific routes first since they were registered
+# earlier in this module.
 _CLIENT_DIR = Path(__file__).resolve().parents[1] / "client"
 if _CLIENT_DIR.is_dir():
     app.mount("/", StaticFiles(directory=str(_CLIENT_DIR), html=True), name="pwa")

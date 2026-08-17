@@ -1,19 +1,21 @@
 """Mirror live agent activity to remote thin-client streams.
 
 Local surfaces already print status via ``core._status``, ``ui.print_task_event``,
-and nested ``↳`` sub-status lines. When aanya-server runs an ``/ask/stream``
-request, those same emissions are ALSO forwarded into a per-request queue so
-the Mac thin client can render them in real time.
+and nested ``↳`` sub-status lines. When aanya-server has listeners — an
+``/ask/stream`` session and/or authenticated WebSocket clients — those same
+emissions are ALSO forwarded in real time.
 
 Design (mirrors ``voice/events.py``):
   - Zero cost when nothing is listening — ``publish`` is a list check + return.
   - A broken/slow subscriber must never break the agent loop.
   - Local-mode printing is unchanged: this module only ADDS a fan-out.
 
-Sessions are scoped so concurrent ``/ask/stream`` callers don't see each
-other's foreground lines. Background-task lines are attributed via the
-per-thread run label (``ui.current_label``) once the session has noted the
-task id (on ``dispatch`` / task events).
+SSE sessions are scoped so concurrent ``/ask/stream`` callers don't see each
+other's foreground lines. WebSocket clients (the PWA) receive every event —
+they're a single-user persistent connection, not a per-request stream.
+Background-task lines are attributed via the per-thread run label
+(``ui.current_label``) once the session has noted the task id (on
+``dispatch`` / task events).
 """
 
 from __future__ import annotations
@@ -114,21 +116,39 @@ class ActivitySession:
 
 
 def has_subscribers() -> bool:
+    """True when an ``/ask/stream`` session is listening.
+
+    WebSocket clients are tracked separately in ``ws_hub`` — this stays
+    SSE-only so existing callers (and tests) keep their original meaning.
+    """
     with _lock:
         return bool(_sessions)
 
 
+def _ws_listening() -> bool:
+    try:
+        from . import ws_hub
+
+        return ws_hub.has_subscribers()
+    except Exception:
+        return False
+
+
 def publish(event: dict, *, task_id: str | None = None) -> None:
-    """Fan an activity event out to every interested session.
+    """Fan an activity event out to every interested session AND any
+    WebSocket clients.
 
     Safe from any thread. No-op when nothing is streaming.
 
-    ``task_id`` routes to sessions that already noted that background task
-    (needed for task-lifecycle banners, which fire on the worker thread
-    before ``ui.set_run_label`` runs). Otherwise routing uses the current
-    thread id / run label.
+    ``task_id`` routes to SSE sessions that already noted that background
+    task (needed for task-lifecycle banners, which fire on the worker
+    thread before ``ui.set_run_label`` runs). Otherwise routing uses the
+    current thread id / run label. WebSocket clients receive every event
+    (they're a single-user persistent connection, not a per-request stream).
     """
-    if not _sessions:
+    sse = bool(_sessions)
+    ws = _ws_listening()
+    if not sse and not ws:
         return
     label = None
     try:
@@ -137,14 +157,22 @@ def publish(event: dict, *, task_id: str | None = None) -> None:
         label = ui.current_label()
     except Exception:
         label = None
-    with _lock:
-        sessions = list(_sessions)
-    for session in sessions:
+    if sse:
+        with _lock:
+            sessions = list(_sessions)
+        for session in sessions:
+            try:
+                if task_id and task_id in session.task_ids:
+                    session.put(event)
+                elif session.wants(label):
+                    session.put(event)
+            except Exception:
+                pass
+    if ws:
         try:
-            if task_id and task_id in session.task_ids:
-                session.put(event)
-            elif session.wants(label):
-                session.put(event)
+            from . import ws_hub
+
+            ws_hub.broadcast(event)
         except Exception:
             pass
 
@@ -156,7 +184,9 @@ def publish_line(text: str, *, task_id: str | None = None) -> None:
     current thread's run label) so PWA / thin clients can route a line to
     the right background-worker pane without re-parsing ANSI status text.
     """
-    if not text or not _sessions:
+    if not text:
+        return
+    if not _sessions and not _ws_listening():
         return
     resolved = task_id
     if not resolved:

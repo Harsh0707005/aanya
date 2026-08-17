@@ -176,7 +176,8 @@ def test_ask_forwards_voice_flag(client, monkeypatch):
 
 def test_task_endpoints(client):
     c, srv = client
-    assert c.get("/tasks", headers={**GOOD, **_ip(10)}).json() == {"tasks": []}
+    listed = c.get("/tasks", headers={**GOOD, **_ip(10)}).json()
+    assert "tasks" in listed
     assert c.get("/tasks/nope", headers={**GOOD, **_ip(10)}).status_code == 404
 
     task = srv.task_runner.registry().create(title="t", request="r")
@@ -186,6 +187,8 @@ def test_task_endpoints(client):
     assert body["current_step"] == "using run shell..."
     assert body["recent_activity"]
     assert body["recent_activity"][-1]["message"] == "using run shell..."
+    ids = [t["id"] for t in c.get("/tasks", headers={**GOOD, **_ip(10)}).json()["tasks"]]
+    assert task.id in ids
 
     cancelled = c.post(f"/tasks/{task.id}/cancel", headers={**GOOD, **_ip(10)}).json()
     assert cancelled["cancelled"] is True

@@ -1,0 +1,265 @@
+"""Process-wide WebSocket fan-out for live activity and background tasks.
+
+The PWA (and any other thin client) keeps one persistent ``/ws`` connection
+instead of polling ``GET /tasks``. Worker threads emit events through the
+same paths they already use (``activity.publish``, ``runner._emit``,
+``TaskRegistry.add_activity``); this module fans those out to every
+authenticated socket.
+
+Design (mirrors ``activity.py`` / ``voice/events.py``):
+  - Zero cost when nothing is listening — ``broadcast`` is a list check.
+  - A broken/slow subscriber must never break the agent loop.
+  - Thread-safe: worker threads enqueue via ``call_soon_threadsafe``;
+    only the asyncio loop ever touches the WebSocket.
+
+Event shapes (one JSON object per message), aligned with ``/ask/stream`` SSE
+so the PWA can share handlers:
+
+    {"type":"hello"}
+    {"type":"snapshot","tasks":[ <Task.summary()>, ... ]}
+    {"type":"activity","text":"...","task_id":"t1"?}
+    {"type":"task","task_id":"t1","status":"started|done|failed|...","title":"..."}
+    {"type":"task_log","task_id":"t1","message":"..."}
+    {"type":"ping"} / {"type":"pong"}
+    {"type":"error","error":"..."}
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from typing import Any
+
+from fastapi import WebSocket
+from starlette.websockets import WebSocketDisconnect, WebSocketState
+
+_QUEUE_MAX = 256
+_HEARTBEAT_SECONDS = 25.0
+
+_lock = threading.Lock()
+_connections: list["WsConnection"] = []
+
+
+class WsConnection:
+    """One authenticated ``/ws`` client."""
+
+    def __init__(self, ws: WebSocket, loop: asyncio.AbstractEventLoop) -> None:
+        self.ws = ws
+        self.loop = loop
+        self.q: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAX)
+        # None = receive every task; a set restricts to those ids.
+        self.task_ids: set[str] | None = None
+        self._closed = False
+
+    def wants(self, event: dict) -> bool:
+        if self.task_ids is None:
+            return True
+        kind = event.get("type")
+        if kind in {"hello", "snapshot", "ping", "pong", "error"}:
+            return True
+        tid = event.get("task_id")
+        if not tid:
+            # Foreground (no task) activity — always deliver.
+            return True
+        return tid in self.task_ids
+
+    def put(self, event: dict | None) -> None:
+        """Enqueue from ANY thread. Drops the event if the client is too slow."""
+        if self._closed:
+            return
+
+        def _enqueue() -> None:
+            if self._closed:
+                return
+            try:
+                self.q.put_nowait(event)
+            except asyncio.QueueFull:
+                # Prefer latest state over blocking a worker. Drop this one.
+                pass
+            except Exception:
+                pass
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self.loop:
+            _enqueue()
+            return
+        try:
+            self.loop.call_soon_threadsafe(_enqueue)
+        except RuntimeError:
+            # Loop closed — connection is gone.
+            pass
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self.loop.call_soon_threadsafe(lambda: self.q.put_nowait(None))
+        except Exception:
+            pass
+
+
+def has_subscribers() -> bool:
+    with _lock:
+        return bool(_connections)
+
+
+def reset() -> None:
+    """Drop every connection. Tests use this so module state doesn't leak."""
+    with _lock:
+        conns = list(_connections)
+        _connections.clear()
+    for conn in conns:
+        conn._closed = True
+
+
+def connect(ws: WebSocket) -> WsConnection:
+    loop = asyncio.get_running_loop()
+    conn = WsConnection(ws, loop)
+    with _lock:
+        _connections.append(conn)
+    return conn
+
+
+def disconnect(conn: WsConnection) -> None:
+    conn.close()
+    with _lock:
+        if conn in _connections:
+            _connections.remove(conn)
+
+
+def broadcast(event: dict) -> None:
+    """Fan an event out to every interested connection. Safe from any thread."""
+    if not event:
+        return
+    with _lock:
+        if not _connections:
+            return
+        conns = list(_connections)
+    for conn in conns:
+        try:
+            if conn.wants(event):
+                conn.put(event)
+        except Exception:
+            pass
+
+
+def task_event(kind: str, task: Any, detail: str = "") -> dict:
+    """Structured task-lifecycle event — same shape ``/ask/stream`` already uses."""
+    event: dict = {
+        "type": "task",
+        "task_id": getattr(task, "id", None),
+        "status": kind,
+        "title": getattr(task, "title", None) or "",
+    }
+    if kind == "done":
+        event["result"] = getattr(task, "result", None)
+    elif kind == "failed":
+        event["error"] = getattr(task, "error", None)
+    current = None
+    try:
+        activity = getattr(task, "activity", None) or []
+        if activity:
+            current = activity[-1].get("message")
+    except Exception:
+        current = None
+    if current:
+        event["current_step"] = current
+    if detail:
+        event["detail"] = detail
+    return event
+
+
+def broadcast_task(kind: str, task: Any, detail: str = "") -> None:
+    if not has_subscribers():
+        return
+    try:
+        broadcast(task_event(kind, task, detail))
+    except Exception:
+        pass
+
+
+def broadcast_task_log(task_id: str, message: str) -> None:
+    if not task_id or not message or not has_subscribers():
+        return
+    broadcast({"type": "task_log", "task_id": task_id, "message": message})
+
+
+def tasks_snapshot() -> list[dict]:
+    try:
+        from .tasks import runner as task_runner
+
+        return [t.summary() for t in task_runner.registry().all()]
+    except Exception:
+        return []
+
+
+def _handle_client_message(conn: WsConnection, msg: dict) -> None:
+    kind = (msg.get("type") or "").strip()
+    if kind == "ping":
+        conn.put({"type": "pong"})
+        return
+    if kind == "pong":
+        return
+    if kind == "subscribe":
+        ids = msg.get("task_ids")
+        if not ids:
+            conn.task_ids = None
+        elif isinstance(ids, list):
+            conn.task_ids = {str(i) for i in ids if i}
+        return
+    if kind == "unsubscribe":
+        conn.task_ids = None
+        return
+
+
+async def serve(conn: WsConnection) -> None:
+    """Read client messages, write queued events, and ping while idle.
+
+    All sends go through the writer so the WebSocket is never written from
+    two coroutines at once (Starlette sockets are not concurrent-send safe).
+    """
+    stop = asyncio.Event()
+
+    async def reader() -> None:
+        try:
+            while not stop.is_set():
+                raw = await conn.ws.receive_json()
+                if isinstance(raw, dict):
+                    _handle_client_message(conn, raw)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            stop.set()
+            conn.put(None)
+
+    async def writer() -> None:
+        try:
+            while True:
+                event = await conn.q.get()
+                if event is None or stop.is_set():
+                    break
+                if conn.ws.client_state != WebSocketState.CONNECTED:
+                    break
+                await conn.ws.send_json(event)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    async def heartbeat() -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=_HEARTBEAT_SECONDS)
+                break
+            except asyncio.TimeoutError:
+                conn.put({"type": "ping"})
+
+    await asyncio.gather(reader(), writer(), heartbeat())

@@ -127,6 +127,15 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
         _event_sink(kind, task, detail)
     except Exception as exc:  # a bad sink must never take down a worker
         print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
+    # Persistent WebSocket clients (the PWA) always get lifecycle events,
+    # even when no /ask/stream sink is installed — that's the whole point
+    # of replacing GET /tasks polling. Best-effort; never take down a worker.
+    try:
+        from .. import ws_hub
+
+        ws_hub.broadcast_task(kind, task, detail)
+    except Exception:
+        pass
 
 
 def _surface_undelivered(task: Task) -> str:

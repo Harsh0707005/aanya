@@ -141,7 +141,13 @@ class TaskRegistry:
             if task is None:
                 return False
             self._append_activity_unlocked(task, message)
-            return True
+        try:
+            from .. import ws_hub
+
+            ws_hub.broadcast_task_log(task_id, message[:300])
+        except Exception:
+            pass
+        return True
 
     def _append_activity_unlocked(self, task: Task, message: str) -> None:
         """Caller must already hold self._lock."""

@@ -2,7 +2,8 @@
 // extra toolchain" preference the rest of this project already follows
 // (see CLAUDE.md's HUD notes). Talks to the existing aanya-server API
 // (orchestrator/server.py + orchestrator/pwa.py): /ask/stream for chat +
-// live activity, /transcribe for push-to-speak, /conversations for history.
+  // live activity, /ws for persistent task/activity updates (no polling),
+  // /transcribe for push-to-speak, /conversations for history.
 
 (() => {
   'use strict';
@@ -65,8 +66,8 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // Retrying wrapper for idempotent reads only (conversation/task listing,
-  // task polling) — never used for a mutating POST, where a blind retry
+  // Retrying wrapper for idempotent reads only (conversation listing,
+  // one-shot task fetches) — never used for a mutating POST, where a blind retry
   // could duplicate an effect the first attempt actually completed.
   // Exponential backoff with jitter; only retries on a genuine transient
   // failure (network-level, or a 5xx) — a 401/404/400 retrying wouldn't fix
@@ -130,10 +131,11 @@
   // Message that owns the current /ask/stream (kept through the post-answer
   // task tail so background-worker chips still attach to this turn).
   let streamAnchorEl = null;
-  // task_id → { intervalId, cardEl } for expanded drawer tasks being polled.
-  const taskPollers = new Map();
+  // task_id → { cardEl, logEl } for expanded drawer tasks (live via WebSocket).
+  const expandedTasks = new Map();
   const TASK_STATUS_CLASS = { queued: 'queued', running: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled' };
   const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
+  let wsLive = false;
 
   // ---------------------------------------------------------------------
   // Mobile viewport handling.
@@ -568,12 +570,9 @@
     if (label) label.textContent = `${taskId} · ${status || 'running'}`;
   }
 
-  const chatTaskWatchers = new Map(); // taskId -> { el, intervalId, spoken }
+  const chatTaskWatchers = new Map(); // taskId -> { el }
 
   function stopChatTaskWatch(taskId) {
-    const entry = chatTaskWatchers.get(taskId);
-    if (!entry) return;
-    if (entry.intervalId) clearInterval(entry.intervalId);
     chatTaskWatchers.delete(taskId);
   }
 
@@ -660,20 +659,7 @@
       existing.el = el;
       return;
     }
-    const intervalId = setInterval(async () => {
-      const entry = chatTaskWatchers.get(taskId);
-      const target = (entry && entry.el) || el;
-      try {
-        const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
-        fillTaskOntoChat(target, task);
-        if (TERMINAL_TASK.has(task.status)) stopChatTaskWatch(taskId);
-      } catch (err) {
-        if (err && (err.status === 404 || err.status === 401 || err.status === 403)) {
-          stopChatTaskWatch(taskId);
-        }
-      }
-    }, 2000);
-    chatTaskWatchers.set(taskId, { el, intervalId });
+    chatTaskWatchers.set(taskId, { el });
   }
 
   async function attachLiveTasks(el, answerText) {
@@ -683,6 +669,9 @@
       return;
     }
     if (!looksLikeBackgroundAck(answerText)) return;
+    // WebSocket task events will attach chips as they arrive; only fall
+    // back to a one-shot HTTP list when the socket isn't live.
+    if (wsLive) return;
     try {
       const data = await api('/tasks');
       (data.tasks || []).filter((t) => !TERMINAL_TASK.has(t.status)).forEach((t) => {
@@ -794,6 +783,246 @@
   }
 
   // ---------------------------------------------------------------------
+  // Persistent WebSocket — live activity + task updates, no polling.
+  // ---------------------------------------------------------------------
+
+  const WS_PING_MS = 20000;
+  const WS_BACKOFF_START_MS = 500;
+  const WS_BACKOFF_CAP_MS = 15000;
+
+  let ws = null;
+  let wsPingTimer = null;
+  let wsReconnectTimer = null;
+  let wsAttempts = 0;
+  let wsGeneration = 0;
+  let haveTaskSnapshot = false;
+  let lastTaskSnapshot = [];
+
+  function wsUrl() {
+    const token = encodeURIComponent(getToken());
+    const base = getBaseUrl();
+    let proto;
+    let host;
+    if (base) {
+      try {
+        const u = new URL(base);
+        proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        host = u.host;
+      } catch (_) {
+        proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        host = location.host;
+      }
+    } else {
+      proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      host = location.host;
+    }
+    return `${proto}//${host}/ws?token=${token}`;
+  }
+
+  function setConnUnlessBusy(state) {
+    if (connDot.dataset.state === 'busy') return;
+    setConn(state);
+  }
+
+  function stopWsHeartbeat() {
+    if (wsPingTimer) {
+      clearInterval(wsPingTimer);
+      wsPingTimer = null;
+    }
+  }
+
+  function startWsHeartbeat(socket) {
+    stopWsHeartbeat();
+    wsPingTimer = setInterval(() => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      try { socket.send(JSON.stringify({ type: 'ping' })); } catch (_) { /* drop */ }
+    }, WS_PING_MS);
+  }
+
+  function applyTaskSnapshot(tasks) {
+    lastTaskSnapshot = Array.isArray(tasks) ? tasks : [];
+    haveTaskSnapshot = true;
+    lastTaskSnapshot.forEach((t) => {
+      const watcher = chatTaskWatchers.get(t.id);
+      if (watcher) fillTaskOntoChat(watcher.el, t);
+    });
+    if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks') {
+      renderTaskList(lastTaskSnapshot);
+    }
+  }
+
+  function patchTaskSnapshot(event) {
+    const taskId = event.task_id;
+    if (!taskId) return;
+    const status = (event.status === 'started' || event.status === 'slow' || event.status === 'reviewing')
+      ? 'running'
+      : event.status;
+    const idx = lastTaskSnapshot.findIndex((t) => t.id === taskId);
+    const prev = idx >= 0 ? lastTaskSnapshot[idx] : {};
+    const next = {
+      ...prev,
+      id: taskId,
+      title: event.title || prev.title || taskId,
+      status: status || prev.status,
+      result: event.result !== undefined ? event.result : prev.result,
+      error: event.error !== undefined ? event.error : prev.error,
+      current_step: event.current_step || prev.current_step,
+    };
+    if (idx >= 0) lastTaskSnapshot[idx] = next;
+    else lastTaskSnapshot.push(next);
+    return next;
+  }
+
+  function applyWsTaskEvent(event) {
+    const taskId = event.task_id;
+    if (!taskId) return;
+    const patched = patchTaskSnapshot(event);
+    handleTaskEvent(streamAnchorEl, event);
+    const watcher = chatTaskWatchers.get(taskId);
+    if (watcher && watcher.el && watcher.el !== streamAnchorEl) {
+      handleTaskEvent(watcher.el, event);
+    }
+    const card = tasksListEl.querySelector(`.task-card[data-task-id="${CSS.escape(taskId)}"]`);
+    if (card && patched) {
+      fillTaskDetail(card, patched);
+    } else if (
+      activityDrawer.classList.contains('open') &&
+      getActiveTab() === 'tasks' &&
+      haveTaskSnapshot &&
+      !card
+    ) {
+      renderTaskList(lastTaskSnapshot);
+    }
+  }
+
+  function applyWsTaskLog(event) {
+    const taskId = event.task_id;
+    const message = event.message || '';
+    if (!taskId || !message) return;
+    const entry = expandedTasks.get(taskId);
+    const logEl = entry && entry.logEl;
+    if (logEl) {
+      const empty = !logEl.childElementCount || logEl.textContent === 'No activity yet.' || logEl.textContent === 'Loading…';
+      if (empty) logEl.textContent = '';
+      const row = document.createElement('div');
+      row.className = 'log-line';
+      row.textContent = message;
+      logEl.appendChild(row);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    const card = tasksListEl.querySelector(`.task-card[data-task-id="${CSS.escape(taskId)}"]`);
+    if (card) {
+      const meta = card.querySelector('.t-meta');
+      if (meta) meta.textContent = message.slice(0, 160);
+    }
+    const idx = lastTaskSnapshot.findIndex((t) => t.id === taskId);
+    if (idx >= 0) lastTaskSnapshot[idx] = { ...lastTaskSnapshot[idx], current_step: message };
+  }
+
+  function handleWsMessage(event) {
+    const kind = event && event.type;
+    if (kind === 'hello') return;
+    if (kind === 'ping') {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: 'pong' })); } catch (_) { /* drop */ }
+      }
+      return;
+    }
+    if (kind === 'pong') return;
+    if (kind === 'snapshot') {
+      applyTaskSnapshot(event.tasks || []);
+      return;
+    }
+    if (kind === 'activity') {
+      addActivityLine(event.text || '', { taskId: event.task_id || null });
+      return;
+    }
+    if (kind === 'task') {
+      applyWsTaskEvent(event);
+      return;
+    }
+    if (kind === 'task_log') {
+      applyWsTaskLog(event);
+      return;
+    }
+    if (kind === 'error') {
+      addActivityLine(`✗ live feed: ${event.error || 'error'}`);
+    }
+  }
+
+  function scheduleWsReconnect() {
+    if (wsReconnectTimer) return;
+    const delay = Math.min(WS_BACKOFF_CAP_MS, WS_BACKOFF_START_MS * (2 ** wsAttempts));
+    const jitter = Math.random() * 250;
+    wsAttempts += 1;
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectWs();
+    }, delay + jitter);
+  }
+
+  function disconnectWs() {
+    wsGeneration += 1;
+    stopWsHeartbeat();
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    const socket = ws;
+    ws = null;
+    wsLive = false;
+    if (socket) {
+      try { socket.close(); } catch (_) { /* already closed */ }
+    }
+  }
+
+  function connectWs(opts = {}) {
+    if (!getToken()) {
+      disconnectWs();
+      return;
+    }
+    if (!opts.force && ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    disconnectWs();
+    const gen = wsGeneration;
+    let socket;
+    try {
+      socket = new WebSocket(wsUrl());
+    } catch (err) {
+      wsLive = false;
+      setConnUnlessBusy('error');
+      scheduleWsReconnect();
+      return;
+    }
+    ws = socket;
+    socket.addEventListener('open', () => {
+      if (gen !== wsGeneration || ws !== socket) return;
+      wsLive = true;
+      wsAttempts = 0;
+      startWsHeartbeat(socket);
+      setConnUnlessBusy('idle');
+    });
+    socket.addEventListener('message', (ev) => {
+      if (gen !== wsGeneration) return;
+      try {
+        handleWsMessage(JSON.parse(ev.data));
+      } catch (_) { /* ignore a malformed frame */ }
+    });
+    socket.addEventListener('close', () => {
+      if (gen !== wsGeneration) return;
+      stopWsHeartbeat();
+      wsLive = false;
+      if (ws === socket) ws = null;
+      setConnUnlessBusy('error');
+      scheduleWsReconnect();
+    });
+    socket.addEventListener('error', () => {
+      // close handler does the reconnect; this just marks the drop.
+      if (gen !== wsGeneration) return;
+      wsLive = false;
+    });
+  }
+
+  // ---------------------------------------------------------------------
   // Live activity drawer
   // ---------------------------------------------------------------------
 
@@ -833,9 +1062,9 @@
       appendThoughtStep(target, clean, taskId);
     }
 
-    // Keep an expanded drawer card's live log fresh without waiting for poll.
-    if (taskId && taskPollers.has(taskId)) {
-      const entry = taskPollers.get(taskId);
+    // Keep an expanded drawer card's live log fresh as activity arrives.
+    if (taskId && expandedTasks.has(taskId)) {
+      const entry = expandedTasks.get(taskId);
       if (entry && entry.logEl) {
         const row = document.createElement('div');
         row.className = 'log-line' + (isSub ? ' lvl-sub' : '');
@@ -854,7 +1083,10 @@
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     activityLive.hidden = tab !== 'live';
     activityTasksPane.hidden = tab !== 'tasks';
-    if (tab === 'tasks') refreshTasks();
+    if (tab === 'tasks') {
+      if (haveTaskSnapshot) renderTaskList(lastTaskSnapshot);
+      else refreshTasks();
+    }
   }
 
   document.querySelectorAll('.tab-btn').forEach((b) => {
@@ -867,14 +1099,11 @@
   });
 
   function stopTaskPoll(taskId) {
-    const entry = taskPollers.get(taskId);
-    if (!entry) return;
-    if (entry.intervalId) clearInterval(entry.intervalId);
-    taskPollers.delete(taskId);
+    expandedTasks.delete(taskId);
   }
 
   function stopAllTaskPolls() {
-    for (const id of [...taskPollers.keys()]) stopTaskPoll(id);
+    expandedTasks.clear();
   }
 
   function formatElapsed(sec) {
@@ -920,7 +1149,7 @@
     }
 
     const logEl = card.querySelector('.task-live-log');
-    if (logEl) renderTaskActivityLog(logEl, task.recent_activity);
+    if (logEl && Array.isArray(task.recent_activity)) renderTaskActivityLog(logEl, task.recent_activity);
 
     const outEl = card.querySelector('.task-output');
     if (outEl) {
@@ -943,24 +1172,16 @@
   }
 
   // A transient failure (network blip, or the server briefly too busy to
-  // answer) must NOT nuke a task card's already-shown log/output and must
-  // NOT permanently stop polling — that combination (destroy what's shown,
-  // then give up silently) is exactly the "polling failure -> destructive
-  // UI state" failure mode this exists to fix. Only a genuinely non-
-  // transient outcome (the task doesn't exist, or auth has gone bad) is
-  // worth stopping for — the interval's own next tick recovers everything
-  // else on its own once the server/network is available again.
+  // answer) must NOT nuke a task card's already-shown log/output. Only a
+  // genuinely non-transient outcome (the task doesn't exist, or auth has
+  // gone bad) is worth treating as terminal — WebSocket updates recover
+  // everything else once the connection is back.
   const _NON_TRANSIENT_STATUS = new Set([401, 403, 404]);
 
   async function fetchAndFillTask(card, taskId) {
     try {
       const task = await api(`/tasks/${encodeURIComponent(taskId)}`);
-      const entry = taskPollers.get(taskId);
-      if (entry) entry.consecutiveFailures = 0;
-      const meta = card.querySelector('.t-meta');
-      if (meta) delete meta.dataset.prevText;
       fillTaskDetail(card, task);
-      if (TERMINAL_TASK.has(task.status)) stopTaskPoll(taskId);
       return task;
     } catch (err) {
       if (err && _NON_TRANSIENT_STATUS.has(err.status)) {
@@ -969,33 +1190,15 @@
         stopTaskPoll(taskId);
         return null;
       }
-      // Transient — leave the card's content exactly as it was and keep the
-      // poller running; only note it (once it's persisted for a bit, so a
-      // single dropped poll stays invisible) rather than overwriting.
-      const entry = taskPollers.get(taskId);
-      if (entry) {
-        entry.consecutiveFailures = (entry.consecutiveFailures || 0) + 1;
-        const meta = card.querySelector('.t-meta');
-        if (meta && entry.consecutiveFailures === 3) {
-          meta.dataset.prevText = meta.dataset.prevText ?? meta.textContent;
-          meta.textContent = `Reconnecting… (${meta.dataset.prevText || ''})`.trim();
-        }
-      }
+      const meta = card.querySelector('.t-meta');
+      if (meta) meta.textContent = 'Reconnecting…';
       return null;
     }
   }
 
   function startTaskPoll(card, taskId) {
-    stopTaskPoll(taskId);
     const logEl = card.querySelector('.task-live-log');
-    const intervalId = setInterval(() => {
-      if (!card.isConnected || !card.classList.contains('expanded')) {
-        stopTaskPoll(taskId);
-        return;
-      }
-      fetchAndFillTask(card, taskId);
-    }, 1500);
-    taskPollers.set(taskId, { intervalId, cardEl: card, logEl, consecutiveFailures: 0 });
+    expandedTasks.set(taskId, { cardEl: card, logEl });
   }
 
   function buildTaskCard(t, { expand = false } = {}) {
@@ -1080,20 +1283,32 @@
     if (card) card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 
-  async function refreshTasks(opts = {}) {
-    const { preferExpandId = null } = opts;
-    // Preserve which cards were expanded across a refresh.
+  function renderTaskList(tasks, { preferExpandId = null } = {}) {
     const wasExpanded = new Set(
       [...tasksListEl.querySelectorAll('.task-card.expanded')].map((c) => c.dataset.taskId)
     );
     if (preferExpandId) wasExpanded.add(preferExpandId);
+    const previouslyExpanded = [...expandedTasks.keys()];
+    stopAllTaskPolls();
+    previouslyExpanded.forEach((id) => wasExpanded.add(id));
+    if (!tasks.length) {
+      tasksListEl.innerHTML = '<div class="log-empty">No background tasks.</div>';
+      return;
+    }
+    tasksListEl.innerHTML = '';
+    tasks.slice().reverse().forEach((t) => {
+      const expand = wasExpanded.has(t.id);
+      tasksListEl.appendChild(buildTaskCard(t, { expand }));
+    });
+  }
+
+  async function refreshTasks(opts = {}) {
     const hadCards = !!tasksListEl.querySelector('.task-card');
     if (!hadCards) tasksListEl.innerHTML = '<div class="log-empty">Loading…</div>';
 
     // Fetch BEFORE tearing anything down — a transient failure must leave
-    // whatever's already on screen (and its live pollers) untouched rather
-    // than wiping the list out from under the user with no way back short
-    // of a manual retry.
+    // whatever's already on screen untouched rather than wiping the list
+    // out from under the user with no way back short of a manual retry.
     let data;
     try {
       data = await apiRetry('/tasks');
@@ -1108,17 +1323,9 @@
       return;
     }
 
-    stopAllTaskPolls();
-    const tasks = data.tasks || [];
-    if (!tasks.length) {
-      tasksListEl.innerHTML = '<div class="log-empty">No background tasks.</div>';
-      return;
-    }
-    tasksListEl.innerHTML = '';
-    tasks.slice().reverse().forEach((t) => {
-      const expand = wasExpanded.has(t.id);
-      tasksListEl.appendChild(buildTaskCard(t, { expand }));
-    });
+    lastTaskSnapshot = data.tasks || [];
+    haveTaskSnapshot = true;
+    renderTaskList(lastTaskSnapshot, opts);
   }
 
   tasksRefreshBtn.addEventListener('click', () => refreshTasks());
@@ -1461,9 +1668,11 @@
           buf = buf.slice(idx + 2);
           parseSseBlock(block, (event) => {
             if (event.type === 'activity') {
-              addActivityLine(event.text || '', { taskId: event.task_id || null });
+              // When the WebSocket is live it already carries these lines —
+              // rendering both would duplicate every status line in the drawer.
+              if (!wsLive) addActivityLine(event.text || '', { taskId: event.task_id || null });
             } else if (event.type === 'task') {
-              handleTaskEvent(pendingEl, event);
+              if (!wsLive) handleTaskEvent(pendingEl, event);
             } else if (event.type === 'answer') {
               answered = true;
               const hasTasks = pendingEl._thoughts && pendingEl._thoughts.taskIds.size > 0;
@@ -1717,6 +1926,7 @@
 
     settingsDialog.close();
     refreshConversations(currentConversationId);
+    connectWs({ force: true });
     input.focus();
   });
 
@@ -1735,22 +1945,22 @@
     setConn('error');
   });
   window.addEventListener('online', () => {
-    setConn('idle');
-    // Whichever drawer content is currently visible is the most likely to
-    // be stale after a drop — refresh it now rather than waiting for the
-    // user to notice and manually retry.
+    connectWs();
+    setConnUnlessBusy('idle');
     if (getToken()) {
       refreshConversations(currentConversationId);
-      if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks') refreshTasks();
+      if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks' && !wsLive) {
+        refreshTasks();
+      }
     }
   });
-  // A backgrounded tab/PWA can miss the 'online' event entirely (some
-  // mobile browsers suspend timers/listeners while hidden) — catch up once
-  // it's visible again too.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !navigator.onLine || !getToken()) return;
+    connectWs();
     refreshConversations(currentConversationId);
-    if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks') refreshTasks();
+    if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks' && !wsLive) {
+      refreshTasks();
+    }
   });
 
   // ---------------------------------------------------------------------
@@ -1771,5 +1981,6 @@
     refreshConversations(null);
   }
 
+  connectWs();
   input.focus();
 })();

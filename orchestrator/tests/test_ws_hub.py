@@ -1,0 +1,302 @@
+"""Tests for the persistent ``/ws`` live-activity feed.
+
+Focus is the security boundary, the handshake (hello + snapshot), and
+thread-safe broadcasting from worker threads — the same shape that
+background tasks actually emit through. ``core_run`` is stubbed; these
+are hermetic.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from orchestrator import activity, ui, ws_hub
+from orchestrator.tasks.registry import TaskRegistry
+
+TOKEN = "unit-test-token"
+GOOD = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("AANYA_API_TOKEN", TOKEN)
+    import orchestrator.server as srv
+    from orchestrator.tasks import runner as task_runner
+
+    importlib.reload(srv)
+    srv._auth_failures.clear()
+    srv._locked_until.clear()
+    ws_hub.reset()
+    # The in-memory task registry is process-global. Isolate it so leftover
+    # rows from these tests can't make later files (e.g. test_task_endpoints
+    # asserting GET /tasks == []) fail, and so a leftover queued t1 can't
+    # pin /ask/stream's post-answer tail.
+    saved_tasks = dict(task_runner._registry._tasks)
+    task_runner._registry._tasks.clear()
+    yield TestClient(srv.app), srv
+    ws_hub.reset()
+    task_runner._registry._tasks.clear()
+    task_runner._registry._tasks.update(saved_tasks)
+
+
+def _ip(n: int) -> dict:
+    return {"X-Forwarded-For": f"10.0.3.{n}"}
+
+
+def _drain_hello(ws) -> dict:
+    """Consume the hello + snapshot handshake; return the snapshot event."""
+    hello = ws.receive_json()
+    assert hello["type"] == "hello"
+    snap = ws.receive_json()
+    assert snap["type"] == "snapshot"
+    assert "tasks" in snap
+    return snap
+
+
+# ---------------------------------------------------------------------
+# Hub unit tests (no HTTP)
+# ---------------------------------------------------------------------
+
+
+def test_broadcast_is_noop_without_subscribers():
+    ws_hub.reset()
+    assert ws_hub.has_subscribers() is False
+    ws_hub.broadcast({"type": "activity", "text": "gone"})
+    ws_hub.broadcast_task_log("t1", "also gone")
+
+
+def test_task_event_shape_matches_sse():
+    class _T:
+        id = "t4"
+        title = "demo"
+        result = "ok"
+        error = None
+        activity = [{"ts": 1.0, "message": "using run shell..."}]
+
+    event = ws_hub.task_event("done", _T())
+    assert event["type"] == "task"
+    assert event["task_id"] == "t4"
+    assert event["status"] == "done"
+    assert event["title"] == "demo"
+    assert event["result"] == "ok"
+    assert event["current_step"] == "using run shell..."
+
+
+def test_connection_wants_filters_by_task_id():
+    class _DummyWs:
+        pass
+
+    class _Loop:
+        pass
+
+    conn = ws_hub.WsConnection(_DummyWs(), _Loop())  # type: ignore[arg-type]
+    assert conn.wants({"type": "activity", "text": "hi"}) is True
+    conn.task_ids = {"t1"}
+    assert conn.wants({"type": "activity", "text": "hi"}) is True  # no task_id
+    assert conn.wants({"type": "activity", "task_id": "t1", "text": "a"}) is True
+    assert conn.wants({"type": "activity", "task_id": "t2", "text": "b"}) is False
+    assert conn.wants({"type": "hello"}) is True
+    assert conn.wants({"type": "snapshot", "tasks": []}) is True
+
+
+# ---------------------------------------------------------------------
+# Endpoint: auth + handshake
+# ---------------------------------------------------------------------
+
+
+def test_ws_requires_auth(client):
+    c, _ = client
+    with c.websocket_connect("/ws", headers=_ip(1)) as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == 4401
+
+
+def test_ws_rejects_wrong_token(client):
+    c, _ = client
+    with c.websocket_connect("/ws?token=nope", headers=_ip(2)) as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+
+
+def test_ws_accepts_query_token(client):
+    c, _ = client
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(3)) as ws:
+        snap = _drain_hello(ws)
+        assert snap["tasks"] == []
+
+
+def test_ws_accepts_bearer_header(client):
+    c, _ = client
+    with c.websocket_connect("/ws", headers={**GOOD, **_ip(4)}) as ws:
+        _drain_hello(ws)
+
+
+def test_ws_snapshot_includes_existing_tasks(client):
+    c, srv = client
+    task = srv.task_runner.registry().create(title="live one", request="r")
+    srv.task_runner.registry().add_activity(task.id, "using run shell...")
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(5)) as ws:
+        snap = _drain_hello(ws)
+    ids = [t["id"] for t in snap["tasks"]]
+    assert task.id in ids
+    match = next(t for t in snap["tasks"] if t["id"] == task.id)
+    assert match["title"] == "live one"
+    assert match["current_step"] == "using run shell..."
+
+
+def test_ws_ping_pong(client):
+    c, _ = client
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(6)) as ws:
+        _drain_hello(ws)
+        ws.send_json({"type": "ping"})
+        msg = ws.receive_json()
+        assert msg == {"type": "pong"}
+
+
+# ---------------------------------------------------------------------
+# Live fan-out from worker threads
+# ---------------------------------------------------------------------
+
+
+def test_ws_receives_activity_with_no_sse_session(client):
+    """The whole point of /ws: activity still flows after /ask/stream ends."""
+    c, _ = client
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(7)) as ws:
+        _drain_hello(ws)
+        assert ws_hub.has_subscribers() is True
+        assert activity.has_subscribers() is False
+
+        def worker():
+            ui.write_line("→ thinking (ws)...")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        event = ws.receive_json()
+        assert event["type"] == "activity"
+        assert "thinking (ws)" in event["text"]
+    assert ws_hub.has_subscribers() is False
+
+
+def test_ws_receives_task_lifecycle_from_runner_emit(client):
+    c, srv = client
+    task = srv.task_runner.registry().create(title="emit me", request="r")
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(8)) as ws:
+        _drain_hello(ws)
+
+        def worker():
+            srv.task_runner._emit("started", task)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        event = ws.receive_json()
+        assert event["type"] == "task"
+        assert event["task_id"] == task.id
+        assert event["status"] == "started"
+        assert event["title"] == "emit me"
+
+
+def test_ws_receives_task_log_from_add_activity(client):
+    c, srv = client
+    task = srv.task_runner.registry().create(title="log me", request="r")
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(9)) as ws:
+        _drain_hello(ws)
+
+        def worker():
+            srv.task_runner.registry().add_activity(task.id, "using aws integration...")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        event = ws.receive_json()
+        assert event["type"] == "task_log"
+        assert event["task_id"] == task.id
+        assert "aws integration" in event["message"]
+
+
+def test_ws_subscribe_filters_other_tasks(client):
+    c, _ = client
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(10)) as ws:
+        _drain_hello(ws)
+        ws.send_json({"type": "subscribe", "task_ids": ["t1"]})
+        # Ping/pong after subscribe proves the reader processed it (same
+        # socket, ordered) before we broadcast.
+        ws.send_json({"type": "ping"})
+        assert ws.receive_json() == {"type": "pong"}
+        ws_hub.broadcast({"type": "activity", "task_id": "t2", "text": "secret"})
+        ws_hub.broadcast({"type": "activity", "task_id": "t1", "text": "wanted"})
+        event = ws.receive_json()
+        assert event["type"] == "activity"
+        assert event["task_id"] == "t1"
+        assert event["text"] == "wanted"
+
+
+def test_ws_disconnect_clears_subscribers(client):
+    c, _ = client
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(11)) as ws:
+        _drain_hello(ws)
+        assert ws_hub.has_subscribers() is True
+    assert ws_hub.has_subscribers() is False
+
+
+def test_add_activity_still_works_without_ws_listeners():
+    """Broadcast is best-effort — registry behaviour is unchanged offline."""
+    ws_hub.reset()
+    reg = TaskRegistry()
+    task = reg.create(title="t", request="r")
+    assert reg.add_activity(task.id, "step one") is True
+    assert task.activity[-1]["message"] == "step one"
+
+
+def test_activity_publish_still_reaches_sse_when_ws_is_also_up(client, monkeypatch):
+    """SSE sessions must keep working; WS is additive, not a replacement
+    of /ask/stream (that still delivers the answer)."""
+    c, srv = client
+
+    def fake_run(text, **kw):
+        ui.write_line("→ thinking (both)...")
+        return "ok"
+
+    monkeypatch.setattr(srv, "core_run", fake_run)
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(12)) as ws:
+        _drain_hello(ws)
+        with c.stream(
+            "POST",
+            "/ask/stream",
+            json={"text": "hi"},
+            headers={**GOOD, **_ip(12)},
+        ) as resp:
+            body = "".join(resp.iter_text())
+        events = []
+        for block in body.split("\n\n"):
+            for line in block.splitlines():
+                if line.startswith("data:"):
+                    events.append(json.loads(line[5:].lstrip()))
+        assert any(
+            e.get("type") == "activity" and "thinking (both)" in e.get("text", "")
+            for e in events
+        )
+        saw = False
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                msg = ws.receive_json()
+            except Exception:
+                break
+            if msg.get("type") == "activity" and "thinking (both)" in msg.get("text", ""):
+                saw = True
+                break
+        assert saw

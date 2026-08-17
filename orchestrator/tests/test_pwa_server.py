@@ -88,8 +88,9 @@ def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v7" in r.text
+    assert "aanya-shell-v8" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
+    assert "/ws" in r.text
 
 
 def test_manifest_and_service_worker_and_icons_are_reachable(client):
@@ -122,6 +123,9 @@ def test_api_routes_are_not_shadowed_by_the_static_mount(client):
     c, _ = client
     assert c.get("/health").status_code == 200
     assert c.get("/conversations").status_code == 401  # real route, just unauthenticated
+    # /ws is a WebSocket route — a plain GET must not be the PWA HTML shell.
+    ws_get = c.get("/ws")
+    assert "text/html" not in (ws_get.headers.get("content-type") or "")
 
 
 # ---------------------------------------------------------------------
@@ -447,7 +451,7 @@ def test_ask_stream_emits_structured_task_events(client, monkeypatch):
     def fake_run(text, **kw):
         ui_mod = srv.ui
         ui_mod.write_line("→ using tool: start_task(title=demo)")
-        task = SimpleNamespace(id="t1", title="demo", result="42 files", error=None, review=None)
+        task = SimpleNamespace(id="t-stream-test", title="demo", result="42 files", error=None, review=None)
         srv.task_runner._event_sink("started", task, "")
         srv.task_runner._event_sink("done", task, "")
         return "Started that in the background."
@@ -465,7 +469,7 @@ def test_ask_stream_emits_structured_task_events(client, monkeypatch):
     types = [e["type"] for e in events]
     assert "task" in types
     started = next(e for e in events if e.get("type") == "task" and e.get("status") == "started")
-    assert started["task_id"] == "t1"
+    assert started["task_id"] == "t-stream-test"
     done = next(e for e in events if e.get("type") == "task" and e.get("status") == "done")
     assert done["result"] == "42 files"
     assert types[-1] == "done"
