@@ -32,6 +32,10 @@ class Task:
     id: str
     title: str          # short human label, written by the manager, for announcements
     request: str        # the actual instruction the worker's core.run executes
+    # Chat thread the manager turn that dispatched this task belonged to —
+    # PWA clients use it to map a WS completion event back to the right
+    # conversation even after the originating /ask/stream has ended.
+    conversation_id: str | None = None
     status: TaskStatus = TaskStatus.QUEUED
     result: str | None = None
     error: str | None = None
@@ -80,6 +84,7 @@ class Task:
             "id": self.id,
             "title": self.title,
             "status": self.status.value,
+            "conversation_id": self.conversation_id,
             "elapsed_seconds": round(self.elapsed_seconds(), 1),
             "result": self.result,
             "error": self.error,
@@ -100,10 +105,20 @@ class TaskRegistry:
         self._lock = threading.Lock()
         self._counter = itertools.count(1)
 
-    def create(self, title: str, request: str) -> Task:
+    def create(
+        self,
+        title: str,
+        request: str,
+        conversation_id: str | None = None,
+    ) -> Task:
         with self._lock:
             task_id = f"t{next(self._counter)}"
-            task = Task(id=task_id, title=title.strip(), request=request)
+            task = Task(
+                id=task_id,
+                title=title.strip(),
+                request=request,
+                conversation_id=conversation_id,
+            )
             self._tasks[task_id] = task
             return task
 

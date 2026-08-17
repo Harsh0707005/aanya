@@ -78,6 +78,7 @@ def test_task_event_shape_matches_sse():
         title = "demo"
         result = "ok"
         error = None
+        conversation_id = "conv-abc"
         activity = [{"ts": 1.0, "message": "using run shell..."}]
 
     event = ws_hub.task_event("done", _T())
@@ -87,6 +88,36 @@ def test_task_event_shape_matches_sse():
     assert event["title"] == "demo"
     assert event["result"] == "ok"
     assert event["current_step"] == "using run shell..."
+    assert event["conversation_id"] == "conv-abc"
+
+
+def test_task_event_stringifies_numeric_task_id():
+    class _T:
+        id = 7
+        title = "n"
+        result = None
+        error = None
+        conversation_id = None
+        activity = []
+
+    event = ws_hub.task_event("started", _T())
+    assert event["task_id"] == "7"
+    assert "conversation_id" not in event
+    assert "result" not in event
+
+
+def test_task_event_failed_carries_error():
+    class _T:
+        id = "t9"
+        title = "broke"
+        result = None
+        error = "boom"
+        conversation_id = None
+        activity = []
+
+    event = ws_hub.task_event("failed", _T())
+    assert event["error"] == "boom"
+    assert "result" not in event
 
 
 def test_connection_wants_filters_by_task_id():
@@ -207,6 +238,63 @@ def test_ws_receives_task_lifecycle_from_runner_emit(client):
         assert event["task_id"] == task.id
         assert event["status"] == "started"
         assert event["title"] == "emit me"
+
+
+def test_ws_receives_done_with_result_from_runner_emit(client):
+    """The PWA replaces the ack bubble from this payload — result must
+    be on the wire, not only in the in-memory Task."""
+    c, srv = client
+    task = srv.task_runner.registry().create(
+        title="finish me", request="r", conversation_id="conv-pwa"
+    )
+    srv.task_runner.registry().update(
+        task.id, status=srv.task_runner.TaskStatus.DONE, result="3 unread"
+    )
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(13)) as ws:
+        _drain_hello(ws)
+
+        def worker():
+            srv.task_runner._emit("done", task)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        event = ws.receive_json()
+        assert event["type"] == "task"
+        assert event["task_id"] == task.id
+        assert event["status"] == "done"
+        assert event["result"] == "3 unread"
+        assert event["conversation_id"] == "conv-pwa"
+
+
+def test_ws_snapshot_includes_conversation_id(client):
+    c, srv = client
+    task = srv.task_runner.registry().create(
+        title="snap", request="r", conversation_id="conv-snap"
+    )
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(14)) as ws:
+        snap = _drain_hello(ws)
+    match = next(t for t in snap["tasks"] if t["id"] == task.id)
+    assert match["conversation_id"] == "conv-snap"
+
+
+def test_dispatch_stamps_conversation_id_on_task(client, monkeypatch):
+    c, srv = client
+
+    def fake_core_run(request, **kw):
+        return "ok"
+
+    monkeypatch.setattr("orchestrator.core.run", fake_core_run)
+    task = srv.task_runner.dispatch(
+        title="cid", request="do it", voice=False, conversation_id="conv-d"
+    )
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if task.is_terminal():
+            break
+        time.sleep(0.01)
+    assert task.conversation_id == "conv-d"
+    assert task.summary()["conversation_id"] == "conv-d"
 
 
 def test_ws_receives_task_log_from_add_activity(client):

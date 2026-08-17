@@ -366,17 +366,8 @@ def _sse(event: dict) -> str:
 
 
 def _task_sse_event(kind: str, task) -> dict:
-    event = {
-        "type": "task",
-        "task_id": getattr(task, "id", None),
-        "status": kind,
-        "title": getattr(task, "title", None) or "",
-    }
-    if kind == "done":
-        event["result"] = getattr(task, "result", None)
-    elif kind == "failed":
-        event["error"] = getattr(task, "error", None)
-    return event
+    """Same payload the persistent WebSocket uses — one shape, both transports."""
+    return ws_hub.task_event(kind, task)
 
 
 def _persist_stream_trace(exchange_id: int | None, session: activity.ActivitySession) -> None:

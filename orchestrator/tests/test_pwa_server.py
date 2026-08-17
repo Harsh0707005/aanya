@@ -88,7 +88,7 @@ def test_service_worker_cache_is_versioned(client):
     c, _ = client
     r = c.get("/sw.js")
     assert r.status_code == 200
-    assert "aanya-shell-v8" in r.text
+    assert "aanya-shell-v9" in r.text
     assert "/ask" in r.text  # API paths still excluded from cache
     assert "/ws" in r.text
 
@@ -439,6 +439,14 @@ def test_index_includes_collapsible_thought_markup(client):
     assert "handleTaskEvent" in js
     assert "applyTaskOutcome" in js
     assert "watchChatTask" in js
+    assert "findMessageForTask" in js
+    assert "normalizeTaskId" in js
+    assert "backgroundAnchorEl" in js
+    assert "shouldKeepStreamAnchor" in js
+    assert "liveTurnMessage" in js
+    assert "syncTasksDrawer" in js
+    assert "if (!wsLive) handleTaskEvent" not in js
+    assert "findMessageForTask(taskId) || liveTurnMessage()" in js
     css = c.get("/styles.css").text
     assert "ts-output" in css
     assert "thought-step > summary" in css
@@ -473,6 +481,31 @@ def test_ask_stream_emits_structured_task_events(client, monkeypatch):
     done = next(e for e in events if e.get("type") == "task" and e.get("status") == "done")
     assert done["result"] == "42 files"
     assert types[-1] == "done"
+
+
+def test_ask_stream_task_payload_matches_ws_hub(client):
+    """SSE and WebSocket must carry the same completion fields so the PWA
+    can share one handler."""
+    from types import SimpleNamespace
+
+    from orchestrator import ws_hub
+
+    c, srv = client
+    task = SimpleNamespace(
+        id="t-align",
+        title="align",
+        result="done-now",
+        error=None,
+        conversation_id="conv-align",
+        activity=[{"message": "wrapping up"}],
+        review=None,
+    )
+    sse = srv._task_sse_event("done", task)
+    ws = ws_hub.task_event("done", task)
+    assert sse == ws
+    assert sse["result"] == "done-now"
+    assert sse["conversation_id"] == "conv-align"
+    assert sse["current_step"] == "wrapping up"
 
 
 def test_ask_stream_persists_trace_onto_the_manager_exchange(client, monkeypatch):

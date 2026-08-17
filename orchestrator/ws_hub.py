@@ -18,7 +18,7 @@ so the PWA can share handlers:
     {"type":"hello"}
     {"type":"snapshot","tasks":[ <Task.summary()>, ... ]}
     {"type":"activity","text":"...","task_id":"t1"?}
-    {"type":"task","task_id":"t1","status":"started|done|failed|...","title":"..."}
+    {"type":"task","task_id":"t1","status":"started|done|failed|...","title":"...","result"?,"error"?,"conversation_id"?}
     {"type":"task_log","task_id":"t1","message":"..."}
     {"type":"ping"} / {"type":"pong"}
     {"type":"error","error":"..."}
@@ -149,16 +149,24 @@ def broadcast(event: dict) -> None:
 
 def task_event(kind: str, task: Any, detail: str = "") -> dict:
     """Structured task-lifecycle event — same shape ``/ask/stream`` already uses."""
+    task_id = getattr(task, "id", None)
     event: dict = {
         "type": "task",
-        "task_id": getattr(task, "id", None),
+        "task_id": str(task_id) if task_id is not None else None,
         "status": kind,
         "title": getattr(task, "title", None) or "",
     }
+    cid = getattr(task, "conversation_id", None)
+    if cid:
+        event["conversation_id"] = str(cid)
     if kind == "done":
         event["result"] = getattr(task, "result", None)
     elif kind == "failed":
         event["error"] = getattr(task, "error", None)
+    elif kind == "cancelled":
+        result = getattr(task, "result", None)
+        if result:
+            event["result"] = result
     current = None
     try:
         activity = getattr(task, "activity", None) or []

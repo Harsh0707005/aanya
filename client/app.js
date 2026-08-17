@@ -131,6 +131,10 @@
   // Message that owns the current /ask/stream (kept through the post-answer
   // task tail so background-worker chips still attach to this turn).
   let streamAnchorEl = null;
+  // Aanya message that dispatched background work — survives the SSE stream
+  // ending (and a follow-up question stealing streamAnchorEl) so a later
+  // WebSocket `done` can still find the bubble to replace.
+  let backgroundAnchorEl = null;
   // task_id → { cardEl, logEl } for expanded drawer tasks (live via WebSocket).
   const expandedTasks = new Map();
   const TASK_STATUS_CLASS = { queued: 'queued', running: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled' };
@@ -573,7 +577,7 @@
   const chatTaskWatchers = new Map(); // taskId -> { el }
 
   function stopChatTaskWatch(taskId) {
-    chatTaskWatchers.delete(taskId);
+    chatTaskWatchers.delete(normalizeTaskId(taskId) || taskId);
   }
 
   function looksLikeBackgroundAck(text) {
@@ -581,8 +585,61 @@
     return /background|started (it|a task|working)|i('ll| will) (get|work|check|look|handle)|working on (that|it|this)/.test(t);
   }
 
+  function normalizeTaskId(id) {
+    if (id == null || id === '') return '';
+    return String(id);
+  }
+
+  function lastBackgroundAckMessage() {
+    const msgs = [...messagesEl.querySelectorAll('.msg.msg-aanya')];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const el = msgs[i];
+      if (!el || !el._thoughts) continue;
+      const bubble = el.querySelector('.bubble');
+      const text = bubble ? bubble.textContent : '';
+      if (el._thoughts.taskIds.size || looksLikeBackgroundAck(text)) return el;
+    }
+    return null;
+  }
+
+  function findMessageForTask(taskId) {
+    const id = normalizeTaskId(taskId);
+    if (!id) return null;
+    const watcher = chatTaskWatchers.get(id);
+    if (watcher && watcher.el && watcher.el._thoughts) return watcher.el;
+    const chip = document.querySelector(`.task-chip[data-task-id="${CSS.escape(id)}"]`);
+    if (chip) {
+      const msg = chip.closest('.msg');
+      if (msg && msg._thoughts) return msg;
+    }
+    return null;
+  }
+
+  function liveTurnMessage() {
+    // Current in-flight turn first (a newly dispatched task belongs here),
+    // then the bubble kept around after /ask/stream ended so a later
+    // WebSocket `done` still has a home.
+    const anchors = [streamAnchorEl, activeThoughtsEl, backgroundAnchorEl];
+    for (const el of anchors) {
+      if (el && el._thoughts) return el;
+    }
+    return null;
+  }
+
+  function shouldKeepStreamAnchor(el, answerText) {
+    if (!el || !el._thoughts) return false;
+    if (el._thoughts.taskIds.size || tasksStillRunning(el)) return true;
+    if (looksLikeBackgroundAck(answerText || '')) return true;
+    return false;
+  }
+
+  function markBackgroundAnchor(el) {
+    if (el && el._thoughts) backgroundAnchorEl = el;
+  }
+
   function applyTaskOutcome(el, text, opts = {}) {
     if (!el || !text) return;
+    if (el._thoughts && el._thoughts.outcome === text) return;
     if (el._thoughts) el._thoughts.outcome = text;
     const bubble = el.querySelector('.bubble');
     if (!bubble) return;
@@ -613,17 +670,32 @@
     if (!tasksStillRunning(el)) {
       collapseThoughts(el);
       if (activeThoughtsEl === el) activeThoughtsEl = null;
+      if (streamAnchorEl === el) streamAnchorEl = null;
+      if (backgroundAnchorEl === el) backgroundAnchorEl = null;
     }
   }
 
   function handleTaskEvent(el, event) {
-    if (!el || !el._thoughts) el = streamAnchorEl;
-    if (!el || !el._thoughts) return;
-    const taskId = event.task_id;
+    const taskId = normalizeTaskId(event && event.task_id);
     if (!taskId) return;
+    if (!el || !el._thoughts) el = findMessageForTask(taskId) || liveTurnMessage();
+    if (!el || !el._thoughts) {
+      // Pin a newly-started task to this turn's bubble — not to an
+      // unrelated last message, and never to a scheduled job with no
+      // conversation (those belong in the Tasks drawer only).
+      el = backgroundAnchorEl || streamAnchorEl;
+    }
+    if (!el || !el._thoughts) {
+      const cid = event.conversation_id ? String(event.conversation_id) : '';
+      if (cid && cid === String(currentConversationId || '')) {
+        el = lastBackgroundAckMessage();
+      }
+    }
+    if (!el || !el._thoughts) return;
     el._thoughts.taskIds.add(taskId);
+    markBackgroundAnchor(el);
     upsertTaskChip(el, taskId);
-    const status = (event.status === 'started' || event.status === 'slow' || event.status === 'reviewing')
+    const status = (event.status === 'started' || event.status === 'slow' || event.status === 'reviewing' || event.status === 'tool_failed')
       ? 'running'
       : event.status;
     updateTaskChipStatus(el, taskId, status);
@@ -642,28 +714,36 @@
 
   function fillTaskOntoChat(el, task) {
     if (!el || !task) return;
-    updateTaskChipStatus(el, task.id, task.status);
+    const id = normalizeTaskId(task.id || task.task_id);
+    if (!id) return;
+    updateTaskChipStatus(el, id, task.status);
     if (task.status === 'done' && task.result) {
       applyTaskOutcome(el, task.result, { speak: false });
       maybeCollapseAfterTasks(el);
     } else if (task.status === 'failed' && task.error) {
       applyTaskOutcome(el, `Task failed: ${task.error}`, { speak: false, error: true });
       maybeCollapseAfterTasks(el);
+    } else if (TERMINAL_TASK.has(task.status)) {
+      maybeCollapseAfterTasks(el);
     }
   }
 
   function watchChatTask(el, taskId) {
-    if (!taskId) return;
-    const existing = chatTaskWatchers.get(taskId);
+    const id = normalizeTaskId(taskId);
+    if (!id) return;
+    const existing = chatTaskWatchers.get(id);
     if (existing) {
       existing.el = el;
       return;
     }
-    chatTaskWatchers.set(taskId, { el });
+    chatTaskWatchers.set(id, { el });
   }
 
   async function attachLiveTasks(el, answerText) {
     if (!el || !el._thoughts) return;
+    if (looksLikeBackgroundAck(answerText) || el._thoughts.taskIds.size) {
+      markBackgroundAnchor(el);
+    }
     if (el._thoughts.taskIds.size) {
       [...el._thoughts.taskIds].forEach((id) => watchChatTask(el, id));
       return;
@@ -675,10 +755,11 @@
     try {
       const data = await api('/tasks');
       (data.tasks || []).filter((t) => !TERMINAL_TASK.has(t.status)).forEach((t) => {
-        el._thoughts.taskIds.add(t.id);
-        upsertTaskChip(el, t.id);
-        updateTaskChipStatus(el, t.id, t.status);
-        watchChatTask(el, t.id);
+        const id = normalizeTaskId(t.id);
+        el._thoughts.taskIds.add(id);
+        upsertTaskChip(el, id);
+        updateTaskChipStatus(el, id, t.status);
+        watchChatTask(el, id);
       });
     } catch (_) { /* best-effort */ }
   }
@@ -711,12 +792,15 @@
       updateThoughtMeta(el);
     }
     (message.tasks || []).forEach((t) => {
-      const id = t.id || t.task_id;
+      const id = normalizeTaskId(t.id || t.task_id);
       if (!id) return;
       el._thoughts.taskIds.add(id);
       upsertTaskChip(el, id);
       updateTaskChipStatus(el, id, t.status || 'done');
-      if (t.status && !TERMINAL_TASK.has(t.status)) watchChatTask(el, id);
+      if (t.status && !TERMINAL_TASK.has(t.status)) {
+        watchChatTask(el, id);
+        markBackgroundAnchor(el);
+      }
     });
     const text = message.outcome || message.response || '';
     const running = tasksStillRunning(el);
@@ -840,11 +924,26 @@
   }
 
   function applyTaskSnapshot(tasks) {
-    lastTaskSnapshot = Array.isArray(tasks) ? tasks : [];
+    lastTaskSnapshot = (Array.isArray(tasks) ? tasks : []).map((t) => ({
+      ...t,
+      id: normalizeTaskId(t.id),
+    }));
     haveTaskSnapshot = true;
     lastTaskSnapshot.forEach((t) => {
-      const watcher = chatTaskWatchers.get(t.id);
-      if (watcher) fillTaskOntoChat(watcher.el, t);
+      const id = t.id;
+      let el = findMessageForTask(id);
+      if (!el && !TERMINAL_TASK.has(t.status)) {
+        const cid = t.conversation_id ? String(t.conversation_id) : '';
+        if (cid && cid === String(currentConversationId || '')) {
+          el = lastBackgroundAckMessage();
+        }
+      }
+      if (!el || !el._thoughts) return;
+      el._thoughts.taskIds.add(id);
+      upsertTaskChip(el, id);
+      if (!TERMINAL_TASK.has(t.status)) watchChatTask(el, id);
+      else stopChatTaskWatch(id);
+      fillTaskOntoChat(el, t);
     });
     if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks') {
       renderTaskList(lastTaskSnapshot);
@@ -852,12 +951,12 @@
   }
 
   function patchTaskSnapshot(event) {
-    const taskId = event.task_id;
+    const taskId = normalizeTaskId(event.task_id);
     if (!taskId) return;
-    const status = (event.status === 'started' || event.status === 'slow' || event.status === 'reviewing')
+    const status = (event.status === 'started' || event.status === 'slow' || event.status === 'reviewing' || event.status === 'tool_failed')
       ? 'running'
       : event.status;
-    const idx = lastTaskSnapshot.findIndex((t) => t.id === taskId);
+    const idx = lastTaskSnapshot.findIndex((t) => normalizeTaskId(t.id) === taskId);
     const prev = idx >= 0 ? lastTaskSnapshot[idx] : {};
     const next = {
       ...prev,
@@ -867,38 +966,44 @@
       result: event.result !== undefined ? event.result : prev.result,
       error: event.error !== undefined ? event.error : prev.error,
       current_step: event.current_step || prev.current_step,
+      conversation_id: event.conversation_id || prev.conversation_id,
     };
     if (idx >= 0) lastTaskSnapshot[idx] = next;
     else lastTaskSnapshot.push(next);
+    haveTaskSnapshot = true;
     return next;
   }
 
-  function applyWsTaskEvent(event) {
-    const taskId = event.task_id;
-    if (!taskId) return;
-    const patched = patchTaskSnapshot(event);
-    handleTaskEvent(streamAnchorEl, event);
-    const watcher = chatTaskWatchers.get(taskId);
-    if (watcher && watcher.el && watcher.el !== streamAnchorEl) {
-      handleTaskEvent(watcher.el, event);
-    }
-    const card = tasksListEl.querySelector(`.task-card[data-task-id="${CSS.escape(taskId)}"]`);
+  function syncTasksDrawer(patched) {
+    if (!(activityDrawer.classList.contains('open') && getActiveTab() === 'tasks')) return;
+    const taskId = patched && patched.id;
+    const card = taskId && tasksListEl.querySelector(`.task-card[data-task-id="${CSS.escape(taskId)}"]`);
     if (card && patched) {
       fillTaskDetail(card, patched);
-    } else if (
-      activityDrawer.classList.contains('open') &&
-      getActiveTab() === 'tasks' &&
-      haveTaskSnapshot &&
-      !card
-    ) {
+    } else {
       renderTaskList(lastTaskSnapshot);
     }
   }
 
+  function applyWsTaskEvent(event) {
+    const taskId = normalizeTaskId(event.task_id);
+    if (!taskId) return;
+    event = { ...event, task_id: taskId };
+    const patched = patchTaskSnapshot(event);
+    const el = findMessageForTask(taskId) || liveTurnMessage();
+    handleTaskEvent(el, event);
+    syncTasksDrawer(patched);
+  }
+
   function applyWsTaskLog(event) {
-    const taskId = event.task_id;
+    const taskId = normalizeTaskId(event.task_id);
     const message = event.message || '';
     if (!taskId || !message) return;
+    const chatElForTask = findMessageForTask(taskId) || liveTurnMessage();
+    if (chatElForTask && chatElForTask._thoughts) {
+      chatElForTask._thoughts.live = true;
+      appendThoughtStep(chatElForTask, message, taskId);
+    }
     const entry = expandedTasks.get(taskId);
     const logEl = entry && entry.logEl;
     if (logEl) {
@@ -915,7 +1020,7 @@
       const meta = card.querySelector('.t-meta');
       if (meta) meta.textContent = message.slice(0, 160);
     }
-    const idx = lastTaskSnapshot.findIndex((t) => t.id === taskId);
+    const idx = lastTaskSnapshot.findIndex((t) => normalizeTaskId(t.id) === taskId);
     if (idx >= 0) lastTaskSnapshot[idx] = { ...lastTaskSnapshot[idx], current_step: message };
   }
 
@@ -1053,13 +1158,17 @@
 
     // Mirror into the chat message's thoughts panel. Keep attaching after the
     // manager ack so background-worker steps stream inline, not only in the drawer.
-    const taskId = opts.taskId || null;
-    const target = (activeThoughtsEl && activeThoughtsEl._thoughts && activeThoughtsEl._thoughts.live)
-      ? activeThoughtsEl
-      : (streamAnchorEl && streamAnchorEl._thoughts ? streamAnchorEl : null);
+    const taskId = normalizeTaskId(opts.taskId);
+    let target = taskId ? findMessageForTask(taskId) : null;
+    if (!target) {
+      target = (activeThoughtsEl && activeThoughtsEl._thoughts && activeThoughtsEl._thoughts.live)
+        ? activeThoughtsEl
+        : (streamAnchorEl && streamAnchorEl._thoughts ? streamAnchorEl : null);
+      if (!target && taskId) target = liveTurnMessage();
+    }
     if (target) {
       target._thoughts.live = true;
-      appendThoughtStep(target, clean, taskId);
+      appendThoughtStep(target, clean, taskId || null);
     }
 
     // Keep an expanded drawer card's live log fresh as activity arrives.
@@ -1672,17 +1781,22 @@
               // rendering both would duplicate every status line in the drawer.
               if (!wsLive) addActivityLine(event.text || '', { taskId: event.task_id || null });
             } else if (event.type === 'task') {
-              if (!wsLive) handleTaskEvent(pendingEl, event);
+              // Always apply to the chat bubble — WS may have missed the
+              // `started` (streamAnchor already cleared) and applyTaskOutcome
+              // is idempotent, so a duplicate `done` will not re-speak.
+              handleTaskEvent(pendingEl, event);
             } else if (event.type === 'answer') {
               answered = true;
               const hasTasks = pendingEl._thoughts && pendingEl._thoughts.taskIds.size > 0;
+              const keep = hasTasks || looksLikeBackgroundAck(event.answer || '');
               resolveAanyaMessage(pendingEl, event.answer || '', {
                 speak: true,
-                keepLive: hasTasks || looksLikeBackgroundAck(event.answer || ''),
+                keepLive: keep,
               });
-              if (pendingEl._thoughts && (hasTasks || looksLikeBackgroundAck(event.answer || ''))) {
+              if (pendingEl._thoughts && keep) {
                 pendingEl._thoughts.live = true;
                 ensureThoughtsVisible(pendingEl);
+                markBackgroundAnchor(pendingEl);
               }
               attachLiveTasks(pendingEl, event.answer || '');
               setBusy(false);
@@ -1693,8 +1807,8 @@
               setBusy(false);
               setConn('error');
             } else if (event.type === 'done') {
-              if (!pendingEl._thoughts || !tasksStillRunning(pendingEl)) {
-                streamAnchorEl = null;
+              if (!shouldKeepStreamAnchor(pendingEl, pendingEl.querySelector('.bubble')?.textContent || '')) {
+                if (streamAnchorEl === pendingEl) streamAnchorEl = null;
               }
             }
           });
@@ -1706,8 +1820,8 @@
         setBusy(false);
         setConn('error');
       }
-      if (!pendingEl._thoughts || !tasksStillRunning(pendingEl)) {
-        streamAnchorEl = null;
+      if (!shouldKeepStreamAnchor(pendingEl, pendingEl.querySelector('.bubble')?.textContent || '')) {
+        if (streamAnchorEl === pendingEl) streamAnchorEl = null;
       }
     } catch (err) {
       if (!answered) {
@@ -1715,6 +1829,7 @@
         resolveAanyaMessageAsError(pendingEl, err.message || 'network error');
         setBusy(false);
         setConn('error');
+        if (streamAnchorEl === pendingEl) streamAnchorEl = null;
       } else {
         // The real answer already arrived and is showing correctly; this
         // failure only dropped the POST-answer tail (live background-task
@@ -1724,8 +1839,12 @@
         // quietly instead and point at the Tasks tab for the real status.
         addActivityLine(`⚠ lost the live task feed (${err.message || 'network error'}) — check the Tasks tab for the latest status.`);
         setConn('idle');
+        if (shouldKeepStreamAnchor(pendingEl, pendingEl.querySelector('.bubble')?.textContent || '')) {
+          markBackgroundAnchor(pendingEl);
+        } else if (streamAnchorEl === pendingEl) {
+          streamAnchorEl = null;
+        }
       }
-      streamAnchorEl = null;
     }
   }
 

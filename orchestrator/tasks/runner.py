@@ -186,7 +186,9 @@ def dispatch(
     manager turn that dispatched it belongs to — that's what lets the PWA
     reload a background-task outcome instead of staying stuck on 'started'."""
     _sweep_orphans_once()
-    task = _registry.create(title=title, request=request)
+    task = _registry.create(
+        title=title, request=request, conversation_id=conversation_id
+    )
     source = f"{source_kind}:{task.id}:{task.title}"
     _persist(task, source, resumed_from=resumed_from)
     # Attribute this task to any active /ask/stream session on this thread so
