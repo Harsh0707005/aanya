@@ -2711,6 +2711,11 @@ if (typeof document !== 'undefined') {
   // Boot + service worker lifecycle
   // ---------------------------------------------------------------------
 
+  // Purge any legacy CacheStorage left by older service workers.
+  if ('caches' in window) {
+    caches.keys().then((keys) => keys.forEach((k) => caches.delete(k)));
+  }
+
   let swRefreshing = false;
   initMermaid();
 
