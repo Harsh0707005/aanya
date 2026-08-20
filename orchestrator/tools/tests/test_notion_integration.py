@@ -9,7 +9,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from orchestrator.tools.notion_integration import _VALID_ACTIONS, _notion_integration
+from orchestrator.tools.notion_integration import (
+    _VALID_ACTIONS,
+    _clear_token_cache,
+    _notion_integration,
+    _persist_tokens,
+)
 from orchestrator.tools.registry import get_schemas, registered_names
 
 
@@ -141,10 +146,19 @@ def _mock_urlopen(routes: dict[tuple[str, str], object]):
 
 
 @pytest.fixture(autouse=True)
-def _clear_notion_tokens(monkeypatch):
+def _clear_notion_env(monkeypatch):
     for key in list(os.environ):
-        if key.upper().startswith("NOTION_") and key.upper().endswith("_TOKEN"):
+        ku = key.upper()
+        if ku.startswith("NOTION_") and (
+            ku.endswith("_TOKEN")
+            or ku.endswith("_CLIENT_ID")
+            or ku.endswith("_CLIENT_SECRET")
+            or ku.endswith("_REDIRECT_URI")
+        ):
             monkeypatch.delenv(key, raising=False)
+    _clear_token_cache()
+    yield
+    _clear_token_cache()
 
 
 @pytest.fixture
@@ -179,6 +193,7 @@ def test_list_accounts_verifies_orderly_token(orderly_env):
     assert not result.startswith("error:")
     assert "orderly" in result
     assert "NOTION_ORDERLY_TOKEN" in result
+    assert "type=internal" in result
     assert "status=ok" in result
     assert "Orderly Bot" in result
     assert "secret-orderly-token" not in result
@@ -611,3 +626,108 @@ def test_pagination_on_search(orderly_env):
     assert calls["n"] == 2
     assert "Orderly Work Board" in result
     assert "Spec" in result
+
+
+# --- OAuth accounts ---
+
+
+@pytest.fixture
+def oauth_env(monkeypatch):
+    monkeypatch.setenv("NOTION_PERSONAL_CLIENT_ID", "oauth-client-id")
+    monkeypatch.setenv("NOTION_PERSONAL_CLIENT_SECRET", "oauth-client-secret")
+
+
+def test_list_accounts_oauth_not_authenticated(oauth_env):
+    result = _notion_integration(action="list_accounts")
+    assert not result.startswith("error:")
+    assert "personal" in result
+    assert "type=oauth" in result
+    assert "auth=not authenticated" in result
+    assert "NOTION_PERSONAL_CLIENT_ID" in result
+
+
+def test_list_accounts_oauth_authenticated(oauth_env):
+    _persist_tokens(
+        "personal",
+        {
+            "access_token": "oauth-access-token",
+            "workspace_name": "My Workspace",
+        },
+    )
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen({("GET", "/v1/users/me"): _ME}),
+    ):
+        result = _notion_integration(action="list_accounts")
+    assert "auth=authenticated" in result
+    assert "workspace=My Workspace" in result
+    assert "oauth-access-token" not in result
+
+
+def test_oauth_cached_token_preferred_over_env_token(oauth_env, monkeypatch):
+    monkeypatch.setenv("NOTION_PERSONAL_TOKEN", "internal-fallback-token")
+    _persist_tokens("personal", {"access_token": "cached-oauth-token"})
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen({("GET", "/v1/users/me"): _ME}),
+    ) as mock_open:
+        result = _notion_integration(action="get_user", account_name="personal", user_id="me")
+    assert not result.startswith("error:")
+    assert "Orderly Bot" in result
+    req = mock_open.call_args[0][0]
+    assert req.get_header("Authorization") == "Bearer cached-oauth-token"
+
+
+def test_oauth_unauthenticated_data_action_prompts_login(oauth_env):
+    result = _notion_integration(action="search", account_name="personal", query="")
+    assert result.startswith("error:")
+    assert "not authenticated" in result.lower()
+    assert "login" in result.lower()
+
+
+def test_logout_clears_cached_oauth_token(oauth_env):
+    _persist_tokens("personal", {"access_token": "cached-oauth-token"})
+    result = _notion_integration(action="logout", account_name="personal")
+    assert not result.startswith("error:")
+    assert "Cleared cached OAuth token" in result
+    listed = _notion_integration(action="list_accounts")
+    assert "auth=not authenticated" in listed
+
+
+def test_login_mocked_oauth_flow(oauth_env, monkeypatch):
+    from orchestrator.tools import notion_integration as ni
+
+    monkeypatch.setattr(
+        ni,
+        "_run_auth_code_flow",
+        lambda creds: {
+            "access_token": "fresh-oauth-token",
+            "workspace_name": "Signed In WS",
+        },
+    )
+    result = _notion_integration(action="login", account_name="personal")
+    assert not result.startswith("error:")
+    assert "Signed in" in result
+    listed = _notion_integration(action="list_accounts")
+    assert "auth=authenticated" in listed
+
+
+def test_oauth_401_suggests_relogin(oauth_env):
+    _persist_tokens("personal", {"access_token": "stale-oauth-token"})
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_mock_urlopen(
+            {
+                ("GET", "/v1/users/me"): (
+                    "http_error",
+                    401,
+                    {"object": "error", "status": 401, "message": "API token is invalid"},
+                )
+            }
+        ),
+    ):
+        result = _notion_integration(action="get_user", account_name="personal", user_id="me")
+    assert result.startswith("error:")
+    assert "401" in result
+    assert "login" in result.lower()
+    assert "not authenticated" in result.lower()

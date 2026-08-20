@@ -1,24 +1,54 @@
-"""Comprehensive multi-account Notion integration via the REST API (2022-06-28)."""
+"""Comprehensive multi-account Notion integration via the REST API (2022-06-28).
+
+Supports two auth modes per named account:
+
+Internal integration (static token):
+    NOTION_<ACCOUNT>_TOKEN
+
+OAuth public integration (browser login):
+    NOTION_<ACCOUNT>_CLIENT_ID
+    NOTION_<ACCOUNT>_CLIENT_SECRET
+    NOTION_<ACCOUNT>_REDIRECT_URI   (optional — default http://localhost:8080/callback)
+
+OAuth tokens are cached under ~/.aanya/notion_tokens/<account>.json.
+Data actions prefer a cached OAuth token when present, otherwise fall back to
+NOTION_<ACCOUNT>_TOKEN.
+"""
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import re
+import secrets
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .base import Tool
 from .registry import register
 
 _API_BASE = "https://api.notion.com/v1"
+_AUTHORIZE_URL = "https://api.notion.com/v1/oauth/authorize"
+_TOKEN_URL = "https://api.notion.com/v1/oauth/token"
 _NOTION_VERSION = "2022-06-28"
 _TIMEOUT = 30
 _MAX_PAGES = 20
 _MAX_BLOCK_DEPTH = 8
+_DEFAULT_REDIRECT_URI = "http://localhost:8080/callback"
+_AUTH_TIMEOUT_SECONDS = 300
+_TOKEN_DIR = Path.home() / ".aanya" / "notion_tokens"
 _TOKEN_ENV_RE = re.compile(r"^NOTION_(.+)_TOKEN$", re.IGNORECASE)
+_CLIENT_ID_ENV_RE = re.compile(r"^NOTION_(.+)_CLIENT_ID$", re.IGNORECASE)
+
+# In-process mirror of the on-disk OAuth cache (account_name -> token entry).
+_token_cache: dict[str, dict[str, Any]] = {}
 _DONE_STATUSES = frozenset(
     {
         "done",
@@ -34,6 +64,8 @@ _DONE_STATUSES = frozenset(
 
 _VALID_ACTIONS = (
     "list_accounts",
+    "login",
+    "logout",
     "search",
     "get_page",
     "get_page_blocks",
@@ -64,7 +96,16 @@ class _ConfigError(Exception):
     pass
 
 
-def _discover_accounts(environ: dict[str, str] | None = None) -> list[str]:
+def _clear_token_cache() -> None:
+    """Test helper — wipe in-memory OAuth tokens between cases."""
+    _token_cache.clear()
+
+
+def _env_prefix(account_name: str) -> str:
+    return f"NOTION_{account_name.upper()}"
+
+
+def _discover_token_accounts(environ: dict[str, str] | None = None) -> set[str]:
     env = environ if environ is not None else os.environ
     labels: set[str] = set()
     for key, value in env.items():
@@ -73,7 +114,111 @@ def _discover_accounts(environ: dict[str, str] | None = None) -> list[str]:
         m = _TOKEN_ENV_RE.match(key)
         if m:
             labels.add(m.group(1).strip().lower())
+    return labels
+
+
+def _discover_oauth_accounts(environ: dict[str, str] | None = None) -> set[str]:
+    """Accounts with NOTION_<ACCOUNT>_CLIENT_ID and matching CLIENT_SECRET."""
+    env = environ if environ is not None else os.environ
+    labels: set[str] = set()
+    for key, value in env.items():
+        if not value or not str(value).strip():
+            continue
+        m = _CLIENT_ID_ENV_RE.match(key)
+        if not m:
+            continue
+        name = m.group(1).strip().lower()
+        secret = _env_lookup(env, f"NOTION_{name.upper()}_CLIENT_SECRET")
+        if secret:
+            labels.add(name)
+    return labels
+
+
+def _discover_accounts(environ: dict[str, str] | None = None) -> list[str]:
+    env = environ if environ is not None else os.environ
+    labels = _discover_token_accounts(env) | _discover_oauth_accounts(env)
     return sorted(labels)
+
+
+def _account_auth_kind(label: str, environ: dict[str, str] | None = None) -> str:
+    env = environ if environ is not None else os.environ
+    has_token = bool(_env_lookup(env, f"NOTION_{label.upper()}_TOKEN"))
+    has_oauth = label in _discover_oauth_accounts(env)
+    if has_oauth and has_token:
+        return "oauth+internal"
+    if has_oauth:
+        return "oauth"
+    return "internal"
+
+
+def _load_oauth_credentials(account_name: str, environ: dict[str, str] | None = None) -> dict[str, str]:
+    env = environ if environ is not None else os.environ
+    label = account_name.strip().lower()
+    prefix = _env_prefix(label)
+    client_id = _env_lookup(env, f"{prefix}_CLIENT_ID")
+    client_secret = _env_lookup(env, f"{prefix}_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        raise _ConfigError(
+            f"OAuth credentials missing for account '{label}'. Set "
+            f"{prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET in .env."
+        )
+    redirect = _env_lookup(env, f"{prefix}_REDIRECT_URI") or _DEFAULT_REDIRECT_URI
+    return {
+        "account_name": label,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect,
+        "prefix": prefix,
+    }
+
+
+def _token_path(account_name: str) -> Path:
+    return _TOKEN_DIR / f"{account_name.lower()}.json"
+
+
+def _load_cached_tokens(account_name: str) -> dict[str, Any] | None:
+    label = account_name.lower()
+    if label in _token_cache:
+        return _token_cache[label]
+    path = _token_path(label)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not data.get("access_token"):
+        return None
+    _token_cache[label] = data
+    return data
+
+
+def _persist_tokens(account_name: str, entry: dict[str, Any]) -> None:
+    label = account_name.lower()
+    _token_cache[label] = entry
+    path = _token_path(label)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entry, indent=2), encoding="utf-8")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _delete_cached_tokens(account_name: str) -> None:
+    label = account_name.lower()
+    _token_cache.pop(label, None)
+    path = _token_path(label)
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _oauth_authenticated(account_name: str) -> bool:
+    cached = _load_cached_tokens(account_name)
+    return bool(cached and cached.get("access_token"))
 
 
 def _env_lookup(env: dict[str, str], name: str) -> str | None:
@@ -84,7 +229,10 @@ def _env_lookup(env: dict[str, str], name: str) -> str | None:
     return None
 
 
-def _resolve_account(account_name: str = "", environ: dict[str, str] | None = None) -> tuple[str, str]:
+def _resolve_account(
+    account_name: str = "", environ: dict[str, str] | None = None
+) -> tuple[str, str, str]:
+    """Return (label, access_token, auth_kind). auth_kind is oauth or internal."""
     env = environ if environ is not None else os.environ
     configured = _discover_accounts(env)
     label = (account_name or "").strip().lower()
@@ -95,8 +243,9 @@ def _resolve_account(account_name: str = "", environ: dict[str, str] | None = No
             label = configured[0]
         elif not configured:
             raise _ConfigError(
-                "no Notion token configured. Add NOTION_<ACCOUNT>_TOKEN "
-                "(e.g. NOTION_ORDERLY_TOKEN) to .env, then call list_accounts."
+                "no Notion account configured. Add NOTION_<ACCOUNT>_TOKEN for an "
+                "internal integration, or NOTION_<ACCOUNT>_CLIENT_ID + "
+                "NOTION_<ACCOUNT>_CLIENT_SECRET for OAuth, then call list_accounts."
             )
         else:
             raise _ConfigError(
@@ -104,13 +253,28 @@ def _resolve_account(account_name: str = "", environ: dict[str, str] | None = No
                 f"Configured: {', '.join(configured)}."
             )
 
-    token = _env_lookup(env, f"NOTION_{label.upper()}_TOKEN")
-    if not token:
+    if label not in configured:
         hint = f" Configured accounts: {', '.join(configured)}." if configured else ""
+        raise _ConfigError(f"Notion account '{label}' not found.{hint}")
+
+    cached = _load_cached_tokens(label)
+    if cached and cached.get("access_token"):
+        return label, str(cached["access_token"]), "oauth"
+
+    env_token = _env_lookup(env, f"NOTION_{label.upper()}_TOKEN")
+    if env_token:
+        return label, env_token, "internal"
+
+    if label in _discover_oauth_accounts(env):
         raise _ConfigError(
-            f"no Notion token for account '{label}'. Set NOTION_{label.upper()}_TOKEN.{hint}"
+            f"Notion OAuth account '{label}' is not authenticated. "
+            f"Run action='login' with account_name='{label}' to sign in via browser."
         )
-    return label, token
+
+    raise _ConfigError(
+        f"no Notion credentials for account '{label}'. Set NOTION_{label.upper()}_TOKEN "
+        "or OAuth client credentials plus login."
+    )
 
 
 def _normalize_id(value: str) -> str:
@@ -358,6 +522,8 @@ def _http(
     path: str,
     body: dict[str, Any] | None = None,
     query: dict[str, str] | None = None,
+    *,
+    auth_kind: str = "internal",
 ) -> Any:
     path = path if path.startswith("/") else f"/{path}"
     url = f"{_API_BASE}{path}"
@@ -378,7 +544,7 @@ def _http(
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        msg = _http_error_message(exc.code, detail)
+        msg = _http_error_message(exc.code, detail, auth_kind=auth_kind)
         raise _ApiError(msg, status=exc.code) from exc
     except urllib.error.URLError as exc:
         raise _ApiError(f"Notion API request failed: {exc.reason}") from exc
@@ -390,16 +556,25 @@ def _http(
         return {"raw": raw}
 
 
-def _http_error_message(code: int, detail: str) -> str:
+def _http_error_message(code: int, detail: str, *, auth_kind: str = "internal") -> str:
     parsed: dict[str, Any] = {}
     try:
         parsed = json.loads(detail) if detail else {}
     except json.JSONDecodeError:
         parsed = {}
     api_msg = parsed.get("message") or detail.strip() or "(no body)"
-    if code in (401, 403):
+    if code == 401:
+        if auth_kind == "oauth":
+            return (
+                "Notion API HTTP 401: not authenticated — OAuth token invalid or revoked. "
+                "Run action='login' for this account to sign in again."
+            )
         return (
-            f"Notion API HTTP {code}: token invalid or the integration lacks permission. {api_msg}"
+            f"Notion API HTTP 401: token invalid or the integration lacks permission. {api_msg}"
+        )
+    if code == 403:
+        return (
+            f"Notion API HTTP 403: token invalid or the integration lacks permission. {api_msg}"
         )
     if code == 404:
         return (
@@ -416,6 +591,8 @@ def _paginate(
     body: dict[str, Any] | None = None,
     query: dict[str, str] | None = None,
     page_size: int | None = None,
+    *,
+    auth_kind: str = "internal",
 ) -> list[Any]:
     results: list[Any] = []
     cursor: str | None = None
@@ -427,13 +604,13 @@ def _paginate(
                 q["page_size"] = str(page_size)
             if cursor:
                 q["start_cursor"] = cursor
-            data = _http(token, "GET", path, query=q)
+            data = _http(token, "GET", path, query=q, auth_kind=auth_kind)
         else:
             if page_size:
                 payload["page_size"] = page_size
             if cursor:
                 payload["start_cursor"] = cursor
-            data = _http(token, method, path, body=payload)
+            data = _http(token, method, path, body=payload, auth_kind=auth_kind)
         chunk = data.get("results") if isinstance(data, dict) else None
         if isinstance(chunk, list):
             results.extend(chunk)
@@ -447,9 +624,11 @@ def _paginate(
     return results
 
 
-def _fetch_children(token: str, block_id: str, depth: int = 0) -> list[dict[str, Any]]:
+def _fetch_children(
+    token: str, block_id: str, depth: int = 0, *, auth_kind: str = "internal"
+) -> list[dict[str, Any]]:
     bid = _normalize_id(block_id)
-    kids = _paginate(token, "GET", f"/blocks/{bid}/children", page_size=100)
+    kids = _paginate(token, "GET", f"/blocks/{bid}/children", page_size=100, auth_kind=auth_kind)
     if depth >= _MAX_BLOCK_DEPTH:
         return kids
     out: list[dict[str, Any]] = []
@@ -460,9 +639,247 @@ def _fetch_children(token: str, block_id: str, depth: int = 0) -> list[dict[str,
         if child.get("has_children"):
             cid = child.get("id")
             if cid:
-                node["_children"] = _fetch_children(token, str(cid), depth + 1)
+                node["_children"] = _fetch_children(
+                    token, str(cid), depth + 1, auth_kind=auth_kind
+                )
         out.append(node)
     return out
+
+
+def _parse_redirect_uri(redirect_uri: str) -> tuple[str, int, str]:
+    parsed = urlparse(redirect_uri)
+    host = parsed.hostname or "localhost"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    return host, port, path
+
+
+class _AuthCallbackHandler(http.server.BaseHTTPRequestHandler):
+    """Captures ?code= / ?error= from the OAuth redirect."""
+
+    expected_path: str = "/callback"
+    expected_state: str = ""
+    result: dict[str, str] | None = None
+    done_event: threading.Event | None = None
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path != self.expected_path:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
+            return
+
+        qs = urllib.parse.parse_qs(parsed.query)
+        state = (qs.get("state") or [""])[0]
+        if self.expected_state and state != self.expected_state:
+            self._respond_html(
+                400,
+                "Login failed",
+                "Invalid state parameter. You can close this window.",
+            )
+            if self.done_event:
+                type(self).result = {
+                    "error": "invalid_state",
+                    "error_description": "OAuth state mismatch",
+                }
+                self.done_event.set()
+            return
+
+        if "error" in qs:
+            err = (qs.get("error") or ["unknown"])[0]
+            desc = (qs.get("error_description") or [""])[0]
+            self._respond_html(
+                400,
+                "Login failed",
+                f"{err}: {desc}".strip(": ") + ". You can close this window.",
+            )
+            if self.done_event:
+                type(self).result = {"error": err, "error_description": desc}
+                self.done_event.set()
+            return
+
+        code = (qs.get("code") or [""])[0]
+        if not code:
+            self._respond_html(
+                400,
+                "Login failed",
+                "No authorization code received. You can close this window.",
+            )
+            if self.done_event:
+                type(self).result = {
+                    "error": "missing_code",
+                    "error_description": "No authorization code in callback",
+                }
+                self.done_event.set()
+            return
+
+        self._respond_html(
+            200,
+            "Login successful",
+            "You can close this window and return to aanya.",
+        )
+        if self.done_event:
+            type(self).result = {"code": code}
+            self.done_event.set()
+
+    def _respond_html(self, status: int, title: str, body: str) -> None:
+        html = (
+            f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+            f"<body><h1>{title}</h1><p>{body}</p></body></html>"
+        ).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(html)))
+        self.end_headers()
+        self.wfile.write(html)
+
+
+def _serve_until_done(
+    server: http.server.HTTPServer, done: threading.Event
+) -> None:
+    while not done.is_set():
+        server.handle_request()
+
+
+def _build_authorize_url(creds: dict[str, str], *, state: str) -> str:
+    params = {
+        "client_id": creds["client_id"],
+        "redirect_uri": creds["redirect_uri"],
+        "response_type": "code",
+        "owner": "user",
+        "state": state,
+    }
+    return _AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
+
+
+def _exchange_code(creds: dict[str, str], *, code: str) -> dict[str, Any]:
+    form = {
+        "grant_type": "authorization_code",
+        "client_id": creds["client_id"],
+        "client_secret": creds["client_secret"],
+        "code": code,
+        "redirect_uri": creds["redirect_uri"],
+    }
+    data = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        _TOKEN_URL,
+        data=data,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Notion-Version": _NOTION_VERSION,
+            "User-Agent": "aanya-notion-integration",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"OAuth token exchange failed (HTTP {exc.code}): {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"OAuth token exchange failed: {exc.reason}") from exc
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"OAuth token exchange returned invalid JSON: {raw[:200]}") from exc
+    if not isinstance(payload, dict) or not payload.get("access_token"):
+        raise RuntimeError(f"OAuth token response missing access_token: {payload}")
+    return payload
+
+
+def _run_auth_code_flow(creds: dict[str, str]) -> dict[str, Any]:
+    """Open the browser, capture the auth code, exchange it for tokens."""
+    host, port, path = _parse_redirect_uri(creds["redirect_uri"])
+    bind_host = "127.0.0.1" if host in ("localhost", "127.0.0.1") else host
+
+    state = secrets.token_urlsafe(24)
+    authorize_url = _build_authorize_url(creds, state=state)
+
+    done = threading.Event()
+    _AuthCallbackHandler.expected_path = path
+    _AuthCallbackHandler.expected_state = state
+    _AuthCallbackHandler.result = None
+    _AuthCallbackHandler.done_event = done
+
+    try:
+        server = http.server.HTTPServer((bind_host, port), _AuthCallbackHandler)
+    except OSError as exc:
+        raise RuntimeError(
+            f"could not start OAuth callback server on {bind_host}:{port}: {exc}. "
+            f"Set {creds['prefix']}_REDIRECT_URI to a free localhost port, or "
+            "stop whatever is already listening there."
+        ) from exc
+
+    server.timeout = 1.0
+    thread = threading.Thread(target=_serve_until_done, args=(server, done), daemon=True)
+    thread.start()
+
+    try:
+        webbrowser.open(authorize_url)
+
+        if not done.wait(timeout=_AUTH_TIMEOUT_SECONDS):
+            raise RuntimeError(
+                f"login timed out after {_AUTH_TIMEOUT_SECONDS}s waiting for the "
+                "browser callback. Open this URL and sign in, then retry: "
+                f"{authorize_url}"
+            )
+
+        result = _AuthCallbackHandler.result or {}
+        if result.get("error"):
+            desc = result.get("error_description") or result["error"]
+            raise RuntimeError(f"login failed: {desc}")
+
+        code = result.get("code")
+        if not code:
+            raise RuntimeError("login failed: no authorization code received")
+
+        return _exchange_code(creds, code=code)
+    finally:
+        done.set()
+        thread.join(timeout=3)
+        try:
+            server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _store_oauth_token(account_name: str, payload: dict[str, Any]) -> None:
+    entry: dict[str, Any] = {
+        "access_token": payload["access_token"],
+        "token_type": payload.get("token_type") or "bearer",
+    }
+    for key in ("workspace_id", "workspace_name", "workspace_icon", "bot_id", "owner"):
+        if key in payload:
+            entry[key] = payload[key]
+    _persist_tokens(account_name, entry)
+
+
+def _login(account_name: str) -> str:
+    creds = _load_oauth_credentials(account_name)
+    payload = _run_auth_code_flow(creds)
+    _store_oauth_token(account_name, payload)
+    workspace = payload.get("workspace_name") or payload.get("workspace_id") or ""
+    who = f" workspace={workspace}" if workspace else ""
+    return (
+        f"Signed in to Notion OAuth account '{account_name}'.{who} "
+        "Access token cached for reuse under ~/.aanya/notion_tokens/."
+    )
+
+
+def _logout(account_name: str) -> str:
+    label = account_name.strip().lower()
+    if not label:
+        raise _ConfigError("account_name is required for logout")
+    had = _oauth_authenticated(label)
+    _delete_cached_tokens(label)
+    if had:
+        return f"Cleared cached OAuth token for Notion account '{label}'."
+    return f"No cached OAuth token for Notion account '{label}' (already logged out)."
 
 
 def _list_accounts_action() -> str:
@@ -470,32 +887,75 @@ def _list_accounts_action() -> str:
     if not labels:
         return (
             "Notion accounts: 0 configured.\n"
-            "Add NOTION_<ACCOUNT>_TOKEN to .env (e.g. NOTION_ORDERLY_TOKEN) "
-            "and share pages/databases with the integration."
+            "Internal integration: add NOTION_<ACCOUNT>_TOKEN to .env.\n"
+            "OAuth public integration: add NOTION_<ACCOUNT>_CLIENT_ID and "
+            "NOTION_<ACCOUNT>_CLIENT_SECRET (optional NOTION_<ACCOUNT>_REDIRECT_URI), "
+            "then run action='login'."
         )
     lines = [f"Notion accounts: {len(labels)} configured."]
     for label in labels:
-        token = _env_lookup(os.environ, f"NOTION_{label.upper()}_TOKEN") or ""
-        env_name = f"NOTION_{label.upper()}_TOKEN"
+        kind = _account_auth_kind(label)
+        prefix = _env_prefix(label)
+        if kind in {"oauth", "oauth+internal"}:
+            authenticated = _oauth_authenticated(label)
+            auth_status = "authenticated" if authenticated else "not authenticated"
+            redirect = _env_lookup(os.environ, f"{prefix}_REDIRECT_URI") or _DEFAULT_REDIRECT_URI
+            line = (
+                f"- {label}  type=oauth  env={prefix}_CLIENT_ID  "
+                f"redirect={redirect}  auth={auth_status}"
+            )
+            if kind == "oauth+internal":
+                line += f"  fallback={prefix}_TOKEN"
+            if authenticated:
+                cached = _load_cached_tokens(label) or {}
+                workspace = cached.get("workspace_name") or cached.get("workspace_id") or ""
+                if workspace:
+                    line += f"  workspace={workspace}"
+                try:
+                    me = _http(
+                        str(cached["access_token"]),
+                        "GET",
+                        "/users/me",
+                        auth_kind="oauth",
+                    )
+                    name = me.get("name") or ""
+                    if name:
+                        line += f"  me={name}"
+                except _ApiError as exc:
+                    line += f"  api_check=error  {exc}"
+            lines.append(line)
+            continue
+
+        env_name = f"{prefix}_TOKEN"
+        token = _env_lookup(os.environ, env_name) or ""
         try:
-            me = _http(token, "GET", "/users/me")
+            me = _http(token, "GET", "/users/me", auth_kind="internal")
             name = (me.get("name") or me.get("bot", {}).get("owner", {}).get("user", {}).get("name") or "")
             bot = me.get("type") or "bot"
             who = name or me.get("id") or "ok"
-            lines.append(f"- {label}  env={env_name}  type={bot}  me={who}  status=ok")
+            lines.append(f"- {label}  type=internal  env={env_name}  bot={bot}  me={who}  status=ok")
         except _ApiError as exc:
-            lines.append(f"- {label}  env={env_name}  status=error  {exc}")
+            lines.append(f"- {label}  type=internal  env={env_name}  status=error  {exc}")
     return "\n".join(lines)
 
 
-def _search(token: str, query: str, object_type: str, page_size: int | None) -> str:
+def _search(
+    token: str,
+    query: str,
+    object_type: str,
+    page_size: int | None,
+    *,
+    auth_kind: str = "internal",
+) -> str:
     body: dict[str, Any] = {"query": query or ""}
     ot = (object_type or "").strip().lower()
     if ot in {"page", "database"}:
         body["filter"] = {"value": ot, "property": "object"}
     elif ot and ot not in {"", "all"}:
         return "error: object_type must be page, database, or all"
-    results = _paginate(token, "POST", "/search", body=body, page_size=page_size or 100)
+    results = _paginate(
+        token, "POST", "/search", body=body, page_size=page_size or 100, auth_kind=auth_kind
+    )
     if not results:
         return "No pages or databases found. Share them with the integration in Notion, then retry."
     pages = [r for r in results if isinstance(r, dict) and r.get("object") == "page"]
@@ -564,7 +1024,13 @@ def _format_page_row(page: dict[str, Any]) -> str:
     return f"- {title}{archived}  id={pid}{extra}"
 
 
-def _resolve_database_id(token: str, database_id: str, database_name: str) -> str:
+def _resolve_database_id(
+    token: str,
+    database_id: str,
+    database_name: str,
+    *,
+    auth_kind: str = "internal",
+) -> str:
     did = _normalize_id(database_id)
     if did:
         return did
@@ -577,6 +1043,7 @@ def _resolve_database_id(token: str, database_id: str, database_name: str) -> st
         "/search",
         body={"query": name, "filter": {"value": "database", "property": "object"}},
         page_size=100,
+        auth_kind=auth_kind,
     )
     needle = name.lower()
     exact: list[dict[str, Any]] = []
@@ -605,8 +1072,10 @@ def _query_database(
     sorts: Any,
     page_size: int | None,
     open_only: bool,
+    *,
+    auth_kind: str = "internal",
 ) -> str:
-    did = _resolve_database_id(token, database_id, database_name)
+    did = _resolve_database_id(token, database_id, database_name, auth_kind=auth_kind)
     body: dict[str, Any] = {}
     parsed_filter = _parse_json(filter_value, "filter")
     parsed_sorts = _parse_json(sorts, "sorts")
@@ -614,7 +1083,14 @@ def _query_database(
         body["filter"] = parsed_filter
     if parsed_sorts:
         body["sorts"] = parsed_sorts
-    rows = _paginate(token, "POST", f"/databases/{did}/query", body=body, page_size=page_size or 100)
+    rows = _paginate(
+        token,
+        "POST",
+        f"/databases/{did}/query",
+        body=body,
+        page_size=page_size or 100,
+        auth_kind=auth_kind,
+    )
     if open_only:
         rows = [r for r in rows if isinstance(r, dict) and _page_is_open(r)]
     label = database_name or did
@@ -691,22 +1167,48 @@ def _notion_integration(
         if act == "list_accounts":
             return _list_accounts_action()
 
-        _label, token = _resolve_account(account_name)
+        if act == "login":
+            label = (account_name or "").strip().lower()
+            if not label:
+                oauth_accounts = _discover_oauth_accounts()
+                if len(oauth_accounts) == 1:
+                    label = next(iter(oauth_accounts))
+                elif not oauth_accounts:
+                    return (
+                        "error: no OAuth Notion accounts configured. Set "
+                        "NOTION_<ACCOUNT>_CLIENT_ID and NOTION_<ACCOUNT>_CLIENT_SECRET."
+                    )
+                else:
+                    return (
+                        "error: account_name is required for login. "
+                        f"OAuth accounts: {', '.join(oauth_accounts)}."
+                    )
+            if label not in _discover_oauth_accounts():
+                return f"error: OAuth credentials not configured for account '{label}'."
+            return _login(label)
+
+        if act == "logout":
+            label = (account_name or "").strip().lower()
+            if not label:
+                return "error: account_name is required for logout"
+            return _logout(label)
+
+        _label, token, auth_kind = _resolve_account(account_name)
 
         if act == "search":
-            return _search(token, query, object_type, page_size)
+            return _search(token, query, object_type, page_size, auth_kind=auth_kind)
 
         if act == "get_page":
             pid = _normalize_id(page_id)
             if not pid:
                 return "error: page_id is required for get_page"
-            return _format_page(_http(token, "GET", f"/pages/{pid}"))
+            return _format_page(_http(token, "GET", f"/pages/{pid}", auth_kind=auth_kind))
 
         if act == "get_page_blocks":
             bid = _normalize_id(block_id or page_id)
             if not bid:
                 return "error: page_id or block_id is required for get_page_blocks"
-            tree = _fetch_children(token, bid)
+            tree = _fetch_children(token, bid, auth_kind=auth_kind)
             if not tree:
                 return f"Blocks for {bid}: (empty)"
             return f"Blocks for {bid}:\n{_render_blocks(tree)}"
@@ -715,7 +1217,7 @@ def _notion_integration(
             bid = _normalize_id(block_id)
             if not bid:
                 return "error: block_id is required for get_block"
-            block = _http(token, "GET", f"/blocks/{bid}")
+            block = _http(token, "GET", f"/blocks/{bid}", auth_kind=auth_kind)
             return f"Block {bid} ({block.get('type')}):\n{_block_plain(block)}"
 
         if act == "update_block":
@@ -725,23 +1227,30 @@ def _notion_integration(
             payload = _parse_json(properties, "properties") or {}
             if not payload:
                 return "error: properties JSON (block payload) is required for update_block"
-            block = _http(token, "PATCH", f"/blocks/{bid}", body=payload)
+            block = _http(token, "PATCH", f"/blocks/{bid}", body=payload, auth_kind=auth_kind)
             return f"Updated block {block.get('id')} ({block.get('type')}):\n{_block_plain(block)}"
 
         if act == "delete_block":
             bid = _normalize_id(block_id)
             if not bid:
                 return "error: block_id is required for delete_block"
-            block = _http(token, "DELETE", f"/blocks/{bid}")
+            block = _http(token, "DELETE", f"/blocks/{bid}", auth_kind=auth_kind)
             return f"Deleted (archived) block {block.get('id')} type={block.get('type')} archived={block.get('archived')}"
 
         if act == "get_database":
-            did = _resolve_database_id(token, database_id, database_name)
-            return _format_database(_http(token, "GET", f"/databases/{did}"))
+            did = _resolve_database_id(token, database_id, database_name, auth_kind=auth_kind)
+            return _format_database(_http(token, "GET", f"/databases/{did}", auth_kind=auth_kind))
 
         if act == "query_database":
             return _query_database(
-                token, database_id, database_name, filter, sorts, page_size, bool(open_only)
+                token,
+                database_id,
+                database_name,
+                filter,
+                sorts,
+                page_size,
+                bool(open_only),
+                auth_kind=auth_kind,
             )
 
         if act == "create_page":
@@ -764,7 +1273,7 @@ def _notion_integration(
             kids = _parse_json(children, "children")
             if kids:
                 body["children"] = kids
-            page = _http(token, "POST", "/pages", body=body)
+            page = _http(token, "POST", "/pages", body=body, auth_kind=auth_kind)
             return "Created " + _format_page(page)
 
         if act == "update_page":
@@ -783,14 +1292,14 @@ def _notion_integration(
                     body["properties"] = {**body["properties"], **_default_title_properties(title)}
             if not body:
                 return "error: provide properties, title, and/or archived for update_page"
-            page = _http(token, "PATCH", f"/pages/{pid}", body=body)
+            page = _http(token, "PATCH", f"/pages/{pid}", body=body, auth_kind=auth_kind)
             return "Updated " + _format_page(page)
 
         if act == "archive_page":
             pid = _normalize_id(page_id)
             if not pid:
                 return "error: page_id is required for archive_page"
-            page = _http(token, "PATCH", f"/pages/{pid}", body={"archived": True})
+            page = _http(token, "PATCH", f"/pages/{pid}", body={"archived": True}, auth_kind=auth_kind)
             return f"Archived page {page.get('id')} title={_title_from_object(page)} archived={page.get('archived')}"
 
         if act == "append_block_children":
@@ -800,13 +1309,15 @@ def _notion_integration(
             kids = _parse_json(children, "children")
             if not kids:
                 return "error: children JSON array is required for append_block_children"
-            data = _http(token, "POST", f"/blocks/{bid}/children", body={"children": kids})
+            data = _http(
+                token, "POST", f"/blocks/{bid}/children", body={"children": kids}, auth_kind=auth_kind
+            )
             results = data.get("results") if isinstance(data, dict) else None
             n = len(results) if isinstance(results, list) else 0
             return f"Appended {n} block(s) to {bid}."
 
         if act == "update_database":
-            did = _resolve_database_id(token, database_id, database_name)
+            did = _resolve_database_id(token, database_id, database_name, auth_kind=auth_kind)
             body = {}
             if title:
                 body["title"] = [{"type": "text", "text": {"content": title}}]
@@ -815,17 +1326,17 @@ def _notion_integration(
                 body["properties"] = props
             if not body:
                 return "error: title or properties is required for update_database"
-            db = _http(token, "PATCH", f"/databases/{did}", body=body)
+            db = _http(token, "PATCH", f"/databases/{did}", body=body, auth_kind=auth_kind)
             return "Updated " + _format_database(db)
 
         if act == "list_users":
-            users = _paginate(token, "GET", "/users", page_size=page_size or 100)
+            users = _paginate(token, "GET", "/users", page_size=page_size or 100, auth_kind=auth_kind)
             return _format_users(users)
 
         if act == "get_user":
             uid = _normalize_id(user_id) or "me"
             path = "/users/me" if uid == "me" else f"/users/{uid}"
-            u = _http(token, "GET", path)
+            u = _http(token, "GET", path, auth_kind=auth_kind)
             return _format_users([u])
 
         if act == "list_comments":
@@ -833,7 +1344,12 @@ def _notion_integration(
             if not bid:
                 return "error: page_id or block_id is required for list_comments"
             comments = _paginate(
-                token, "GET", "/comments", query={"block_id": bid}, page_size=page_size or 100
+                token,
+                "GET",
+                "/comments",
+                query={"block_id": bid},
+                page_size=page_size or 100,
+                auth_kind=auth_kind,
             )
             return _format_comments(comments)
 
@@ -850,7 +1366,7 @@ def _notion_integration(
                 body["parent"] = {"page_id": pid}
             else:
                 return "error: page_id or discussion_id is required for create_comment"
-            c = _http(token, "POST", "/comments", body=body)
+            c = _http(token, "POST", "/comments", body=body, auth_kind=auth_kind)
             return "Created " + _format_comments([c])
 
         return f"error: unhandled action {act}"
@@ -865,12 +1381,13 @@ register(
         name="notion_integration",
         description=(
             "Comprehensive Notion integration for reading and managing Notion workspaces "
-            "across multiple named accounts. Supports listing configured accounts (each from a "
-            "NOTION_<ACCOUNT>_TOKEN env var, e.g. NOTION_ORDERLY_TOKEN), searching the workspace, "
+            "across multiple named accounts. Auth: internal integrations use "
+            "NOTION_<ACCOUNT>_TOKEN; OAuth public integrations use NOTION_<ACCOUNT>_CLIENT_ID "
+            "and NOTION_<ACCOUNT>_CLIENT_SECRET (action login/logout). Supports searching, "
             "reading pages and databases (full block trees, database schemas, querying databases "
-            "with filters/sorts), creating/updating/archiving pages, appending blocks, and listing "
-            "users and comments. Use for anything about the user's Notion pages, databases, boards, "
-            "or projects."
+            "with filters/sorts), creating/updating/archiving pages, appending blocks, and "
+            "listing users and comments. Use for anything about the user's Notion pages, "
+            "databases, boards, or projects."
         ),
         parameters={
             "type": "object",
@@ -879,18 +1396,20 @@ register(
                     "type": "string",
                     "enum": list(_VALID_ACTIONS),
                     "description": (
-                        "Operation to run. list_accounts shows configured NOTION_<ACCOUNT>_TOKEN "
-                        "accounts (never errors when none). search lists pages/databases the "
-                        "integration can see (empty query = everything shared). query_database "
-                        "reads a board/database; set open_only=true for incomplete tasks. "
-                        "Resolve a board by database_name if you don't have the id."
+                        "Operation to run. list_accounts shows internal-token and OAuth accounts "
+                        "(never errors when none). login/logout manage OAuth browser sign-in. "
+                        "search lists pages/databases the integration can see (empty query = "
+                        "everything shared). query_database reads a board/database; set "
+                        "open_only=true for incomplete tasks. Resolve a board by database_name "
+                        "if you don't have the id."
                     ),
                 },
                 "account_name": {
                     "type": "string",
                     "description": (
-                        "Named account matching NOTION_<ACCOUNT>_TOKEN (e.g. orderly). "
-                        "Optional if only one account is configured or NOTION_DEFAULT_TOKEN exists."
+                        "Named account (e.g. orderly). Matches NOTION_<ACCOUNT>_TOKEN for "
+                        "internal integrations or NOTION_<ACCOUNT>_CLIENT_ID for OAuth. "
+                        "Optional if only one account is configured."
                     ),
                 },
                 "query": {
