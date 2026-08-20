@@ -71,6 +71,8 @@ _VALID_ACTIONS = frozenset(
         "logout",
         "delink_account",
         "get_emails",
+        "get_message",
+        "get_email_full",
         "get_calendar",
         "get_profile",
         "search_emails",
@@ -611,6 +613,238 @@ def _header_map(headers: list[dict[str, Any]] | None) -> dict[str, str]:
     return out
 
 
+_MAX_BODY_BYTES = 1_000_000
+_DEFAULT_DOWNLOAD_DIR = "/tmp/gmail_attachments"
+
+
+def _b64_decode_gmail(data: str) -> bytes:
+    """Decode Gmail body/attachment payloads (URL-safe or standard base64)."""
+    raw = (data or "").encode("ascii")
+    padded = raw + b"=" * ((4 - len(raw) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded)
+    except Exception:
+        return base64.b64decode(padded)
+
+
+def _decode_part_text(data: str) -> str:
+    return _b64_decode_gmail(data).decode("utf-8", errors="replace")
+
+
+def _safe_filename(name: str) -> str:
+    base = Path(str(name or "").replace("\\", "/")).name.strip()
+    base = base.replace("\x00", "")
+    if not base or base in {".", ".."}:
+        return "attachment"
+    return base
+
+
+def _unique_path(directory: Path, filename: str) -> Path:
+    dest = directory / filename
+    if not dest.exists():
+        return dest
+    stem, suffix = dest.stem, dest.suffix
+    n = 1
+    while True:
+        candidate = directory / f"{stem}_{n}{suffix}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def _part_is_attachment(part: dict[str, Any]) -> bool:
+    filename = (part.get("filename") or "").strip()
+    body = part.get("body") if isinstance(part.get("body"), dict) else {}
+    headers = _header_map(part.get("headers") if isinstance(part.get("headers"), list) else None)
+    disposition = (headers.get("content-disposition") or "").strip().lower()
+    disp_type = disposition.split(";", 1)[0].strip()
+    if filename and body.get("attachmentId"):
+        return True
+    if disp_type == "attachment":
+        return True
+    return False
+
+
+def _walk_mime(
+    part: dict[str, Any],
+    *,
+    text_parts: list[str],
+    html_parts: list[str],
+    attachment_parts: list[dict[str, Any]],
+) -> None:
+    if not isinstance(part, dict):
+        return
+    body = part.get("body") if isinstance(part.get("body"), dict) else {}
+    mime = (part.get("mimeType") or "").lower()
+    if _part_is_attachment(part):
+        attachment_parts.append(part)
+    elif mime == "text/plain" and body.get("data"):
+        text_parts.append(_decode_part_text(str(body["data"])))
+    elif mime == "text/html" and body.get("data"):
+        html_parts.append(_decode_part_text(str(body["data"])))
+    for child in part.get("parts") or []:
+        if isinstance(child, dict):
+            _walk_mime(
+                child,
+                text_parts=text_parts,
+                html_parts=html_parts,
+                attachment_parts=attachment_parts,
+            )
+
+
+def _maybe_cap_body(text: str, notes: list[str], label: str) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= _MAX_BODY_BYTES:
+        return text
+    notes.append(
+        f"{label} truncated from {len(encoded)} bytes to {_MAX_BODY_BYTES} bytes."
+    )
+    return encoded[:_MAX_BODY_BYTES].decode("utf-8", errors="replace")
+
+
+def _save_attachment(
+    account_name: str,
+    creds: dict[str, str],
+    message_id: str,
+    part: dict[str, Any],
+    download_dir: Path,
+) -> dict[str, Any]:
+    filename = _safe_filename(part.get("filename") or "")
+    mime_type = part.get("mimeType") or "application/octet-stream"
+    body = part.get("body") if isinstance(part.get("body"), dict) else {}
+    attachment_id = body.get("attachmentId")
+    raw: bytes | None = None
+    err: str | None = None
+
+    if attachment_id:
+        try:
+            data = _google_request(
+                account_name,
+                creds,
+                "GET",
+                (
+                    f"{_GMAIL_BASE}/users/me/messages/"
+                    f"{urllib.parse.quote(message_id)}/attachments/"
+                    f"{urllib.parse.quote(str(attachment_id))}"
+                ),
+            )
+            payload = data.get("data") if isinstance(data, dict) else None
+            if not payload:
+                err = "attachment API response missing data field"
+            else:
+                raw = _b64_decode_gmail(str(payload))
+        except RuntimeError as exc:
+            err = str(exc)
+    elif body.get("data"):
+        raw = _b64_decode_gmail(str(body["data"]))
+    else:
+        err = "no attachmentId or inline data on this part"
+
+    record: dict[str, Any] = {
+        "filename": filename,
+        "mime_type": mime_type,
+        "size_bytes": body.get("size") if body.get("size") is not None else None,
+        "saved_path": None,
+    }
+    if err:
+        record["error"] = err
+        return record
+
+    dest = _unique_path(download_dir, filename)
+    dest.write_bytes(raw or b"")
+    record["size_bytes"] = len(raw or b"")
+    record["saved_path"] = str(dest)
+    return record
+
+
+def _get_message(
+    account_name: str,
+    creds: dict[str, str],
+    message_id: str,
+    download_dir: str | None,
+) -> dict[str, Any]:
+    mid = (message_id or "").strip()
+    if not mid:
+        raise RuntimeError("error: message_id is required for get_message")
+
+    dest_dir = Path(
+        (download_dir or "").strip() or _DEFAULT_DOWNLOAD_DIR
+    )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    msg = _google_request(
+        account_name,
+        creds,
+        "GET",
+        f"{_GMAIL_BASE}/users/me/messages/{urllib.parse.quote(mid)}",
+        query={"format": "full"},
+    )
+    if not isinstance(msg, dict):
+        raise RuntimeError("error: unexpected Gmail message response")
+
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    raw_headers = payload.get("headers") if isinstance(payload.get("headers"), list) else []
+    headers_list = [
+        {"name": h.get("name") or "", "value": h.get("value") or ""}
+        for h in raw_headers
+        if isinstance(h, dict)
+    ]
+    hmap = _header_map(raw_headers)
+
+    text_parts: list[str] = []
+    html_parts: list[str] = []
+    attachment_parts: list[dict[str, Any]] = []
+    _walk_mime(
+        payload,
+        text_parts=text_parts,
+        html_parts=html_parts,
+        attachment_parts=attachment_parts,
+    )
+
+    notes: list[str] = []
+    body_text = _maybe_cap_body("\n\n".join(text_parts), notes, "body_text")
+    body_html = _maybe_cap_body("\n".join(html_parts), notes, "body_html")
+    if not body_text and body_html:
+        notes.append("HTML-only email: body_text is empty.")
+    if not attachment_parts:
+        notes.append("No attachments on this message.")
+
+    attachments = [
+        _save_attachment(account_name, creds, mid, part, dest_dir)
+        for part in attachment_parts
+    ]
+
+    date_raw = hmap.get("date", "")
+    date_iso = date_raw
+    if date_raw:
+        try:
+            date_iso = parsedate_to_datetime(date_raw).isoformat()
+        except (TypeError, ValueError, IndexError):
+            pass
+    elif msg.get("internalDate"):
+        try:
+            ms = int(msg["internalDate"])
+            date_iso = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat()
+        except (TypeError, ValueError, OSError):
+            date_iso = str(msg.get("internalDate") or "")
+
+    return {
+        "account": account_name,
+        "message_id": msg.get("id") or mid,
+        "thread_id": msg.get("threadId"),
+        "internal_date": msg.get("internalDate"),
+        "date": date_iso,
+        "headers": headers_list,
+        "subject": hmap.get("subject") or "(no subject)",
+        "from": hmap.get("from") or "",
+        "to": hmap.get("to") or "",
+        "body_text": body_text,
+        "body_html": body_html,
+        "attachments": attachments,
+        "note": " ".join(notes).strip(),
+    }
+
+
 def _summarize_gmail_message(msg: dict[str, Any]) -> dict[str, Any]:
     payload = msg.get("payload") or {}
     headers = _header_map(payload.get("headers"))
@@ -1085,6 +1319,8 @@ def _google_integration(
     end_time: str | None = None,
     attendees: str | None = None,
     date: str | None = None,
+    message_id: str | None = None,
+    download_dir: str | None = None,
 ) -> str:
     try:
         act = (action or "").strip()
@@ -1117,6 +1353,10 @@ def _google_integration(
             result = _logout(name)
         elif act == "get_emails":
             result = _get_emails(name, creds, folder, lim)
+        elif act in ("get_message", "get_email_full"):
+            if not (message_id or "").strip():
+                return "error: message_id is required for get_message"
+            result = _get_message(name, creds, message_id or "", download_dir)
         elif act == "get_calendar":
             result = _get_calendar(name, creds, lim)
         elif act == "get_profile":
@@ -1184,7 +1424,10 @@ register(
                         "'logout' (clear cached tokens), 'delink_account' "
                         "(remove a named account's token file and cache; "
                         "requires account_name), 'get_emails' (list messages "
-                        "in a folder, default INBOX), 'get_calendar' (list "
+                        "in a folder, default INBOX), 'get_message' (fetch one "
+                        "Gmail message in full including all headers, body, and "
+                        "downloaded attachments; alias 'get_email_full'; "
+                        "requires message_id), 'get_calendar' (list "
                         "upcoming calendar events), 'get_profile' (signed-in "
                         "user profile), 'search_emails' (search Gmail across "
                         "folders; requires query), 'create_calendar_event' "
@@ -1265,6 +1508,20 @@ register(
                     "description": (
                         "Day to list for list_meetings_by_day, as YYYY-MM-DD "
                         "(required for that action)."
+                    ),
+                },
+                "message_id": {
+                    "type": "string",
+                    "description": (
+                        "Gmail message id for get_message / get_email_full "
+                        "(required for that action)."
+                    ),
+                },
+                "download_dir": {
+                    "type": "string",
+                    "description": (
+                        "Absolute directory to save get_message attachments. "
+                        "Created if missing. Defaults to /tmp/gmail_attachments."
                     ),
                 },
             },
