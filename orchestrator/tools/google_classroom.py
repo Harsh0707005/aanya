@@ -13,6 +13,7 @@ import base64
 import hashlib
 import http.server
 import json
+import mimetypes
 import os
 import secrets
 import threading
@@ -43,6 +44,7 @@ _SCOPES = " ".join(
         "https://www.googleapis.com/auth/classroom.profile.emails",
         "https://www.googleapis.com/auth/classroom.courseworkmaterials",
         "https://www.googleapis.com/auth/classroom.topics",
+        "https://www.googleapis.com/auth/drive.file",
     ]
 )
 
@@ -74,6 +76,7 @@ _VALID_ACTIONS = frozenset(
         "grade_submission",
         "return_submission",
         "turn_in_submission",
+        "attach_submission_file",
         "list_students",
         "list_teachers",
         "list_announcements",
@@ -187,6 +190,8 @@ def _http_json(
     headers: dict[str, str] | None = None,
     form: dict[str, str] | None = None,
     json_body: dict[str, Any] | None = None,
+    raw_body: bytes | None = None,
+    raw_content_type: str | None = None,
     timeout: float = 30,
 ) -> Any:
     body: bytes | None = None
@@ -199,6 +204,10 @@ def _http_json(
         req_headers.setdefault(
             "Content-Type", "application/x-www-form-urlencoded"
         )
+    elif raw_body is not None:
+        body = raw_body
+        if raw_content_type:
+            req_headers["Content-Type"] = raw_content_type
 
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
@@ -1491,6 +1500,121 @@ def _turn_in_submission(
     }
 
 
+def _drive_upload(
+    account_name: str,
+    creds: dict[str, str],
+    file_path: str,
+    display_name: str,
+    *,
+    _retried: bool = False,
+) -> dict:
+    token = _get_access_token(account_name, creds, interactive=False)
+    mime, _ = mimetypes.guess_type(file_path)
+    mime = mime or "application/octet-stream"
+    file_bytes = Path(file_path).read_bytes()
+    boundary = f"aanya_{secrets.token_hex(8)}"
+    metadata = json.dumps({"name": display_name}).encode("utf-8")
+    body = (
+        f"--{boundary}\r\n".encode("utf-8")
+        + b"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        + metadata
+        + b"\r\n"
+        + f"--{boundary}\r\n".encode("utf-8")
+        + f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+        + file_bytes
+        + b"\r\n"
+        + f"--{boundary}--\r\n".encode("utf-8")
+    )
+    url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+    try:
+        data = _http_json(
+            "POST",
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+            raw_body=body,
+            raw_content_type=f"multipart/related; boundary={boundary}",
+        )
+    except RuntimeError as exc:
+        msg = str(exc)
+        if (msg.startswith("HTTP 401") or msg.startswith("HTTP 403")) and not _retried:
+            _invalidate_access_token(account_name)
+            return _drive_upload(
+                account_name,
+                creds,
+                file_path,
+                display_name,
+                _retried=True,
+            )
+        raise
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Drive upload returned unexpected payload: {data!r}")
+    return data
+
+
+def _attach_submission_file(
+    account_name: str,
+    creds: dict[str, str],
+    course_id: str,
+    coursework_id: str,
+    file_path: str,
+    file_name: str | None = None,
+) -> dict:
+    path = Path(file_path).expanduser()
+    if not path.is_file():
+        raise RuntimeError(f"no such file: {path}")
+    display_name = file_name or path.name
+    uploaded = _drive_upload(account_name, creds, str(path), display_name)
+    subs = _paginate(
+        account_name,
+        creds,
+        (
+            f"{_CLASSROOM_BASE}/courses/{urllib.parse.quote(course_id)}"
+            f"/courseWork/{urllib.parse.quote(coursework_id)}/studentSubmissions"
+        ),
+        "studentSubmissions",
+        query={"userId": "me"},
+        limit=1,
+    )
+    if not subs:
+        raise RuntimeError(
+            "no student submission found for userId='me' on this coursework"
+        )
+    submission_id = subs[0]["id"]
+    existing = (subs[0].get("assignmentSubmission") or {}).get("attachments") or []
+    updated = _classroom_request(
+        account_name,
+        creds,
+        "POST",
+        (
+            f"{_CLASSROOM_BASE}/courses/{urllib.parse.quote(course_id)}"
+            f"/courseWork/{urllib.parse.quote(coursework_id)}"
+            f"/studentSubmissions/{urllib.parse.quote(str(submission_id))}"
+            ":modifyAttachments"
+        ),
+        json_body={
+            "addAttachments": [
+                {"driveFile": {"id": uploaded["id"]}}
+            ]
+        },
+    )
+    if not isinstance(updated, dict):
+        updated = {}
+    return {
+        "account": account_name,
+        "course_id": course_id,
+        "coursework_id": coursework_id,
+        "submission_id": submission_id,
+        "state": updated.get("state"),
+        "attachment_count": len(existing) + 1,
+        "drive_file": {"id": uploaded["id"], "name": uploaded["name"]},
+        "draft": updated.get("state") != "TURNED_IN",
+        "message": "attached as draft (state CREATED, not turned in)",
+    }
+
+
 def _list_students(
     account_name: str, creds: dict[str, str], course_id: str, *, limit: int
 ) -> dict[str, Any]:
@@ -1813,6 +1937,8 @@ def _google_classroom(
     max_points: float | int | str | None = None,
     due_date: str | None = None,
     due_time: str | None = None,
+    file_name: str | None = None,
+    file_path: str | None = None,
     course_state: str | None = None,
     states: str | None = None,
     limit: int | str | None = None,
@@ -2080,6 +2206,15 @@ def _google_classroom(
                 _need(course_id, "course_id"),
                 _need(topic_id, "topic_id"),
             )
+        elif act == "attach_submission_file":
+            result = _attach_submission_file(
+                name_key,
+                creds,
+                _need(course_id, "course_id"),
+                _need(coursework_id, "coursework_id"),
+                _need(file_path, "file_path"),
+                file_name=file_name,
+            )
         else:
             return f"error: unhandled action: {act}"
 
@@ -2107,8 +2242,10 @@ register(
             "Supports OAuth 2.0 delegated login, listing signed-in accounts, listing "
             "courses, getting course details, listing coursework/assignments and "
             "their student submissions, listing rosters (students/teachers), and "
-            "listing/creating announcements and coursework. Call action='list_accounts' "
-            "first whenever the user asks which Classroom accounts are linked."
+            "listing/creating announcements and coursework, and attaching a local file "
+            "to the calling student's own submission as a draft (never turns it in). "
+            "Call action='list_accounts' first whenever the user asks which Classroom "
+            "accounts are linked."
         ),
         parameters={
             "type": "object",
@@ -2122,7 +2259,8 @@ register(
                         "list_coursework, get_coursework, create_coursework, "
                         "update_coursework, delete_coursework, list_due_coursework, "
                         "list_submissions, get_submission, grade_submission, "
-                        "return_submission, turn_in_submission, list_students, "
+                        "return_submission, turn_in_submission, attach_submission_file, "
+                        "list_students, "
                         "list_teachers, list_announcements, get_announcement, "
                         "create_announcement, update_announcement, "
                         "delete_announcement, list_materials, get_material, "
@@ -2163,7 +2301,10 @@ register(
                 "submission_id": {
                     "type": "string",
                     "description": (
-                        "Student submission id for get/grade/return/turn_in."
+                        "Student submission id for get/grade/return/turn_in. "
+                        "attach_submission_file finds the caller's own submission "
+                        "(userId='me') and returns this id; do not pass it for that "
+                        "action."
                     ),
                 },
                 "student_id": {
@@ -2268,6 +2409,21 @@ register(
                     "description": (
                         "Case-insensitive substring filter on course name/section "
                         "for list_courses and list_due_coursework (e.g. 'history')."
+                    ),
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": (
+                        "Absolute or ~-relative path to a local file to upload and "
+                        "attach to the student's own submission as a draft (used by "
+                        "attach_submission_file)."
+                    ),
+                },
+                "file_name": {
+                    "type": "string",
+                    "description": (
+                        "Optional display name for the uploaded file; defaults to "
+                        "the file's basename."
                     ),
                 },
             },
