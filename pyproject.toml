@@ -45,6 +45,7 @@ aanya-autostart = "orchestrator.autostart:main"
 aanya-reload = "orchestrator.reloader:main"
 aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
 aanya-tui = "orchestrator.tui:main"
+aanya-transcribe = "orchestrator.tools.audio_transcribe:main"
 
 [build-system]
 requires = ["setuptools>=68"]
