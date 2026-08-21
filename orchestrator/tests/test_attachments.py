@@ -55,6 +55,59 @@ def test_augment_query_injects_text_file(upload_root):
     assert "Summarize this" in out
 
 
+def test_display_query_strips_attached_file_blocks():
+    """PWA bubble must show only the user's typed text, not the vision dump."""
+    injected = attachments.format_attachment_block(
+        "IMG_1037.png",
+        "Here's a detailed, plain-language description of the screenshot:\n"
+        "- Dark monospace panel\n"
+        "- Bullet list of UI chrome",
+    )
+    augmented = f"{injected}\n\nwhat does this mean?"
+    assert attachments.display_query(augmented) == "what does this mean?"
+    assert attachments.display_query(injected) == ""
+    assert attachments.display_query("just hello") == "just hello"
+    # Nested fences (body itself contains ```) use a longer fence.
+    nested = attachments.format_attachment_block(
+        "snippet.md",
+        "see:\n```\ncode\n```\nend",
+    )
+    assert attachments.display_query(f"{nested}\n\nexplain") == "explain"
+
+
+def test_display_query_strips_multiple_attachment_blocks():
+    a = attachments.format_attachment_block("a.txt", "aaa")
+    b = attachments.format_attachment_block("b.txt", "bbb")
+    assert attachments.display_query(f"{a}\n\n{b}\n\nmy question") == "my question"
+
+
+def test_public_attachment_meta_omits_path():
+    meta = {
+        "id": "abc",
+        "filename": "x.png",
+        "content_type": "image/png",
+        "size": 12,
+        "path": "/secret/path",
+    }
+    pub = attachments.public_attachment_meta(meta)
+    assert pub == {
+        "id": "abc",
+        "filename": "x.png",
+        "content_type": "image/png",
+        "size": 12,
+    }
+    assert "path" not in pub
+
+
+def test_resolve_upload_by_id(upload_root):
+    meta = attachments.save_upload(b"png-bytes", "shot.png", "image/png")
+    path = attachments.resolve_upload(meta["id"])
+    assert path is not None
+    assert path.read_bytes() == b"png-bytes"
+    assert attachments.resolve_upload("not-a-real-id") is None
+    assert attachments.resolve_upload("../etc/passwd") is None
+
+
 def test_augment_query_noop_without_attachments():
     assert attachments.augment_query("hello", []) == "hello"
     assert attachments.augment_query("hello", None) == "hello"

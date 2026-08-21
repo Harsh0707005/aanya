@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -334,8 +335,8 @@ def test_index_html_has_cache_busting(client):
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=23" in html
-    assert "styles.css?v=23" in html
+    assert re.search(r'app\.js\?v=\d+', html)
+    assert re.search(r'styles\.css\?v=\d+', html)
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):

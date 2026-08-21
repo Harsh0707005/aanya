@@ -326,6 +326,11 @@ def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
                             existing_files.append(f)
                             seen_ids.add(f["id"])
                     current["attachments"] = existing_files
+                # Inbound uploads the user attached to this turn — replace
+                # (not append): one ask has one definitive list. Distinct
+                # from outbound ``attachments`` (files aanya sends back).
+                if "user_attachments" in patch:
+                    current["user_attachments"] = list(patch["user_attachments"] or [])
                 cur.execute(
                     "UPDATE exchanges SET trace = %s WHERE id = %s",
                     (json.dumps(current, ensure_ascii=False, default=str), exchange_id),
@@ -360,12 +365,23 @@ def update_exchange_trace(exchange_id: int | None, trace: dict) -> None:
         with psycopg.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
-                if "attachments" not in trace:
+                # Full REPLACE would wipe fields session.trace_payload()
+                # doesn't know about — preserve outbound + inbound file
+                # lists unless the caller set them explicitly.
+                need_preserve = (
+                    "attachments" not in trace or "user_attachments" not in trace
+                )
+                if need_preserve:
                     cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
                     row = cur.fetchone()
-                    existing_attachments = _trace_as_dict(row[0] if row else None).get("attachments")
-                    if existing_attachments:
-                        trace = {**trace, "attachments": existing_attachments}
+                    existing = _trace_as_dict(row[0] if row else None)
+                    if "attachments" not in trace and existing.get("attachments"):
+                        trace = {**trace, "attachments": existing["attachments"]}
+                    if "user_attachments" not in trace and existing.get("user_attachments"):
+                        trace = {
+                            **trace,
+                            "user_attachments": existing["user_attachments"],
+                        }
                 payload = json.dumps(trace, ensure_ascii=False, default=str)
                 cur.execute(
                     "UPDATE exchanges SET trace = %s WHERE id = %s",

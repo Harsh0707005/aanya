@@ -229,6 +229,68 @@ def format_attachment_block(filename: str, body: str) -> str:
     return f"[Attached File: {filename}]\n{fence}\n{body}\n{fence}"
 
 
+# One auto-injected block from format_attachment_block / augment_query.
+# Fence length matches whatever format_attachment_block chose (``` or ````).
+_ATTACHED_FILE_BLOCK_RE = re.compile(
+    r"^\[Attached File: [^\]]+\]\n(`{3,})\n.*?\n\1(?:\n+|$)",
+    re.DOTALL,
+)
+
+
+def display_query(query: str) -> str:
+    """User-visible chat text: strip auto-injected ``[Attached File: …]``
+    blocks that ``augment_query`` prepends for the model.
+
+    The augmented form is what gets logged / replayed into the LLM; the PWA
+    bubble must show only what the user actually typed. Safe on already-
+    polluted history rows — strips every leading attachment block.
+    """
+    text = query or ""
+    while True:
+        match = _ATTACHED_FILE_BLOCK_RE.match(text)
+        if not match:
+            break
+        text = text[match.end() :]
+    return text.strip()
+
+
+def public_attachment_meta(meta: dict) -> dict:
+    """Client-safe attachment fields (no on-disk ``path``)."""
+    return {
+        "id": meta.get("id") or "",
+        "filename": meta.get("filename") or meta.get("name") or "file",
+        "content_type": meta.get("content_type") or "",
+        "size": int(meta.get("size") or 0),
+    }
+
+
+def resolve_upload(file_id: str) -> Path | None:
+    """On-disk path for a previously saved upload, or None.
+
+    Same id-prefix glob as outbound_files.resolve — never trusts a
+    client-supplied path.
+    """
+    file_id = (file_id or "").strip()
+    if not file_id or not re.fullmatch(r"[0-9a-f]{32}", file_id):
+        return None
+    root = upload_dir()
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return None
+    if not root_resolved.is_dir():
+        return None
+    matches = list(root_resolved.glob(f"{file_id}_*"))
+    if not matches:
+        return None
+    candidate = matches[0].resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
 def augment_query(text: str, attachments: list[dict] | None) -> str:
     """Prepend extracted attachment context. No-op when *attachments* is empty."""
     text = (text or "").strip()

@@ -107,6 +107,20 @@ var AanyaMarkdown = (function () {
     );
   }
 
+  // Strip auto-injected "[Attached File: …]" blocks that the server prepends
+  // for the model (vision description / file text). The chat bubble must
+  // show only what the user typed. Mirrors attachments.display_query().
+  function stripAttachedFileBlocks(text) {
+    let s = String(text || '');
+    const re = /^\[Attached File: [^\]]+\]\n(`{3,})\n[\s\S]*?\n\1(?:\n+|$)/;
+    while (true) {
+      const m = s.match(re);
+      if (!m) break;
+      s = s.slice(m[0].length);
+    }
+    return s.trim();
+  }
+
   function renderMarkdownLite(text) {
     const escaped = escapeHtml(text || '');
     const lines = escaped.split('\n');
@@ -312,6 +326,7 @@ var AanyaMarkdown = (function () {
     escapeHtml,
     renderInline,
     renderMarkdownLite,
+    stripAttachedFileBlocks,
     initMermaid,
     hydrateMermaid,
     _resetForTests,
@@ -326,13 +341,19 @@ if (typeof document !== 'undefined') {
 (() => {
   'use strict';
 
-  const { renderMarkdownLite, hydrateMermaid, initMermaid, escapeHtml } = AanyaMarkdown;
+  const {
+    renderMarkdownLite,
+    hydrateMermaid,
+    initMermaid,
+    escapeHtml,
+    stripAttachedFileBlocks,
+  } = AanyaMarkdown;
 
   // ---------------------------------------------------------------------
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '23';
+  const SHELL_VERSION = '25';
 
   const LS = {
     token: 'aanya_token',
@@ -677,18 +698,30 @@ if (typeof document !== 'undefined') {
 
   function renderMessageAttachments(container, attachments) {
     if (!container || !attachments || !attachments.length) return;
+    const body = container.querySelector('.msg-body') || container;
+    const bubble = body.querySelector('.bubble');
     const wrap = document.createElement('div');
     wrap.className = 'msg-attachments';
     attachments.forEach((att) => {
       const chip = document.createElement('div');
       chip.className = 'msg-attachment';
+      if (att && att.id) chip.dataset.fileId = String(att.id);
       const name = att.filename || att.name || 'file';
       const size = att.size || 0;
+      const isImage = isImageAttachment(att, null) || !!att.previewUrl;
       if (att.previewUrl) {
         const img = document.createElement('img');
         img.src = att.previewUrl;
         img.alt = name;
         chip.appendChild(img);
+      } else if (isImage && att.id) {
+        // Reload path: auth-gated /files/{id} — hydrate via fetch+blob below.
+        const img = document.createElement('img');
+        img.alt = name;
+        img.dataset.fileId = String(att.id);
+        img.className = 'att-pending-preview';
+        chip.appendChild(img);
+        chip.classList.add('has-image');
       } else {
         const icon = document.createElement('div');
         icon.className = 'att-icon';
@@ -701,7 +734,32 @@ if (typeof document !== 'undefined') {
       chip.appendChild(label);
       wrap.appendChild(chip);
     });
-    container.insertBefore(wrap, container.firstChild);
+    if (bubble) body.insertBefore(wrap, bubble);
+    else body.insertBefore(wrap, body.firstChild);
+    hydratePendingAttachmentPreviews(wrap);
+  }
+
+  async function hydratePendingAttachmentPreviews(root) {
+    if (!root) return;
+    const imgs = root.querySelectorAll('img.att-pending-preview[data-file-id]');
+    for (const img of imgs) {
+      const id = img.dataset.fileId;
+      if (!id) continue;
+      try {
+        const res = await fetch(apiUrl('/files/' + encodeURIComponent(id)), {
+          headers: { Authorization: 'Bearer ' + getToken() },
+        });
+        if (!res.ok) {
+          img.remove();
+          continue;
+        }
+        const blob = await res.blob();
+        img.src = URL.createObjectURL(blob);
+        img.classList.remove('att-pending-preview');
+      } catch (_) {
+        img.remove();
+      }
+    }
   }
 
   function renderAssistantAttachments(msgEl, attachments) {
@@ -738,10 +796,11 @@ if (typeof document !== 'undefined') {
       chip.addEventListener('click', () => downloadAttachment(att, chip));
       wrap.appendChild(chip);
     });
-    const bubble = msgEl.querySelector('.bubble');
-    if (bubble && bubble.parentElement) {
-      bubble.parentElement.insertBefore(wrap, bubble.nextSibling);
-    }
+    const body = msgEl.querySelector('.msg-body') || msgEl;
+    const bubble = body.querySelector('.bubble');
+    // Same stacked-above-text layout as user attachments.
+    if (bubble) body.insertBefore(wrap, bubble);
+    else body.appendChild(wrap);
   }
 
   async function downloadAttachment(att, chipEl) {
@@ -1025,14 +1084,28 @@ if (typeof document !== 'undefined') {
     const node = document.getElementById('tpl-msg-user').content.cloneNode(true);
     const msg = node.querySelector('.msg');
     const bubble = node.querySelector('.bubble');
+    const clean = stripAttachedFileBlocks(text);
     if (attachmentItems && attachmentItems.length) {
-      renderMessageAttachments(msg, attachmentItems.map((a) => ({
-        filename: (a.meta && a.meta.filename) || (a.file && a.file.name),
-        size: (a.meta && a.meta.size) || (a.file && a.file.size),
-        previewUrl: a.previewUrl,
-      })));
+      renderMessageAttachments(msg, attachmentItems.map((a) => {
+        // Live send: staged items have meta/file/previewUrl.
+        // Reload: plain {id,filename,content_type,size} from the API.
+        if (a && (a.meta || a.file || a.previewUrl)) {
+          return {
+            id: (a.meta && a.meta.id) || a.id,
+            filename: (a.meta && a.meta.filename) || (a.file && a.file.name),
+            content_type: (a.meta && a.meta.content_type) || (a.file && a.file.type) || '',
+            size: (a.meta && a.meta.size) || (a.file && a.file.size),
+            previewUrl: a.previewUrl,
+          };
+        }
+        return a;
+      }));
     }
-    setBubbleMarkdown(bubble, text);
+    if (clean) {
+      setBubbleMarkdown(bubble, clean);
+    } else {
+      bubble.hidden = true;
+    }
     messagesEl.appendChild(node);
     scrollChatToEnd();
   }
@@ -2495,7 +2568,12 @@ if (typeof document !== 'undefined') {
         messagesEl.innerHTML = '<div id="empty-state"><p>No messages in this conversation yet.</p></div>';
       }
       msgs.forEach((m) => {
-        addUserMessage(m.query);
+        const userText = stripAttachedFileBlocks(m.query || '');
+        const userAtts = m.user_attachments || [];
+        addUserMessage(
+          userText || (userAtts.length ? '' : m.query || ''),
+          userAtts,
+        );
         const el = addPendingAanyaMessage();
         hydrateAanyaMessage(el, m);
       });

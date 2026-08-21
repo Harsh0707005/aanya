@@ -263,9 +263,12 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
             continue
 
         trace = _parse_trace(ex.get("trace"))
+        raw_query = ex.get("query") or ""
         item = {
             "id": ex.get("id"),
-            "query": ex.get("query") or "",
+            # Strip auto-injected [Attached File: …] vision/text blocks —
+            # those are for the model, not the chat bubble.
+            "query": attachments.display_query(raw_query),
             "response": ex.get("response") or "",
             "created_at": _iso(ex.get("created_at")),
             "source": ex.get("source"),
@@ -275,6 +278,11 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
             "steps": list(trace.get("steps") or []),
             "outcome": trace.get("outcome"),
             "attachments": list(trace.get("attachments") or []),
+            "user_attachments": [
+                attachments.public_attachment_meta(a)
+                for a in (trace.get("user_attachments") or [])
+                if isinstance(a, dict)
+            ],
         }
         if not item["steps"]:
             item["steps"] = _steps_from_action_rows(actions.get(ex.get("id"), []))
@@ -413,8 +421,11 @@ async def upload_file(file: UploadFile = File(...)) -> dict:
 
 @router.get("/files/{file_id}")
 def download_file(file_id: str):
-    """Serve a file aanya sent back (see outbound_files.py / the send_file
-    tool) for the PWA to download.
+    """Serve a file for the PWA to download or preview.
+
+    Looks up outbound files first (aanya → user via send_file), then inbound
+    uploads (user → aanya via POST /upload) so a reloaded conversation can
+    still show image thumbnails for the user's own attachments.
 
     Auth is the standard Bearer-token dependency on this whole router — the
     client fetches this with fetch()+Authorization and turns the response
@@ -426,9 +437,12 @@ def download_file(file_id: str):
     """
     path = outbound_files.resolve(file_id)
     if path is None:
+        path = attachments.resolve_upload(file_id)
+    if path is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
-    # Strip the "<uuid>_" prefix save_outbound added, so the browser's Save
-    # dialog offers the original filename, not the internal storage name.
+    # Strip the "<uuid>_" prefix save_outbound / save_upload added, so the
+    # browser's Save dialog offers the original filename, not the internal
+    # storage name.
     display_name = path.name.split("_", 1)[1] if "_" in path.name else path.name
     return FileResponse(
         path,

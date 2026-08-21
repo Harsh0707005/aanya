@@ -58,7 +58,12 @@ from . import activity, coding_concurrency, ui, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
-from .logging_store import get_exchange_trace, latest_user_exchange_id, update_exchange_trace
+from .logging_store import (
+    get_exchange_trace,
+    latest_user_exchange_id,
+    merge_exchange_trace,
+    update_exchange_trace,
+)
 from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -272,6 +277,18 @@ def _query_from_payload(payload: AskRequest) -> str:
     return augment_query(payload.text, metas)
 
 
+def _persist_user_attachments(exchange_id: int | None, payload: AskRequest) -> None:
+    """Remember inbound uploads on the exchange so a conversation reload can
+    show the attachment card (filename / thumbnail) without re-injecting the
+    vision description into the user bubble."""
+    if not exchange_id or not payload.attachments:
+        return
+    from .attachments import public_attachment_meta
+
+    metas = [public_attachment_meta(a.model_dump()) for a in payload.attachments]
+    merge_exchange_trace(exchange_id, {"user_attachments": metas})
+
+
 class AskResponse(BaseModel):
     answer: str
     attachments: list[dict] = Field(default_factory=list)
@@ -420,6 +437,7 @@ def ask(payload: AskRequest) -> AskResponse:
         files: list[dict] = []
         if payload.conversation_id:
             exchange_id = latest_user_exchange_id(payload.conversation_id)
+            _persist_user_attachments(exchange_id, payload)
             files = get_exchange_trace(exchange_id).get("attachments") or []
         return AskResponse(answer=answer, attachments=files)
     finally:
@@ -581,6 +599,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         run_finished = True
                         if payload.conversation_id:
                             exchange_id = latest_user_exchange_id(payload.conversation_id)
+                            _persist_user_attachments(exchange_id, payload)
                         if "error" in result:
                             yield _sse({"type": "error", "error": result["error"]})
                             _persist_stream_trace(exchange_id, session)
