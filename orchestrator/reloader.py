@@ -51,6 +51,23 @@ _EXCLUDE_DIR_NAMES = frozenset({
     "build",
     ".eggs",
     ".cursor",
+    # Build OUTPUT, not source. A generated tree is written on every build,
+    # and watching it turns one deploy into a restart loop: the build writes
+    # manifests here -> the reloader restarts -> startup_recovery deploys ->
+    # that build rewrites them -> restart... Measured live at 27 restarts in
+    # 30 minutes after the PWA moved to Next.js, every single one triggered
+    # by a web/.next/*.json manifest. Each restart is a window where the
+    # reverse proxy has no upstream, which is what surfaced as intermittent
+    # 502s. Nothing in here is source, so a change here never warrants a
+    # restart — and static output is read from disk per-request anyway.
+    ".next",       # Next.js build cache/output
+    "out",         # Next.js static export (what FastAPI serves)
+    ".turbo",
+    ".swc",
+    ".parcel-cache",
+    ".nuxt",
+    ".svelte-kit",
+    "coverage",
 })
 
 # Prompt/config/code that affects the running agent.

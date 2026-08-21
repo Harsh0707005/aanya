@@ -76,7 +76,50 @@ def test_editing_env_in_an_editor_does_not_trigger_a_restart(tree: Path):
     assert R.diff_mtimes(before, after) == []
 
 
+def test_a_frontend_build_does_not_trigger_a_restart(tree: Path):
+    """Real incident: after the PWA moved to Next.js, the server restarted 27
+    times in 30 minutes and served intermittent 502s (each restart leaves the
+    reverse proxy with no upstream for a moment).
+
+    Every restart was triggered by a `.json` manifest inside web/.next/ —
+    Next's BUILD OUTPUT. `.json` is a watched suffix, so a build looked like
+    a source change: build writes manifests -> reloader restarts ->
+    startup_recovery deploys -> that build rewrites them -> restart, forever.
+
+    Exercised through the real scan/diff path a running reloader uses, not
+    just is_excluded() in isolation, and with the exact filenames observed in
+    the incident logs."""
+    web = tree / "web"
+    (web / ".next" / "server").mkdir(parents=True)
+    (web / ".next" / "types").mkdir(parents=True)
+    (web / "out" / "_next").mkdir(parents=True)
+    before = R.scan_mtimes(tree)
+
+    # The precise files that caused the restart loop.
+    for rel in (
+        ".next/package.json",
+        ".next/app-build-manifest.json",
+        ".next/app-path-routes-manifest.json",
+        ".next/types/package.json",
+        ".next/server/app-paths-manifest.json",
+        ".next/server/middleware-manifest.json",
+    ):
+        (web / rel).write_text('{"built": true}\n')
+    (web / "out" / "index.html").write_text("<html></html>\n")
+
+    after = R.scan_mtimes(tree)
+    assert R.diff_mtimes(before, after) == []
+
+    # ...while a real source change in the SAME frontend tree still restarts.
+    (web / "src").mkdir(parents=True, exist_ok=True)
+    (web / "package.json").write_text('{"name": "web"}\n')
+    after_src = R.scan_mtimes(tree)
+    assert str(web / "package.json") in R.diff_mtimes(after, after_src)
+
+
 def test_is_excluded_skips_noise_dirs(tree: Path):
+    assert R.is_excluded(tree / "web" / ".next" / "package.json", tree)
+    assert R.is_excluded(tree / "web" / "out" / "index.html", tree)
     assert R.is_excluded(tree / ".git" / "ignored.py", tree)
     assert R.is_excluded(tree / ".venv" / "ignored.py", tree)
     assert R.is_excluded(tree / "venv" / "ignored.py", tree)
