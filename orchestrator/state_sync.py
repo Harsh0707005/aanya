@@ -792,6 +792,45 @@ def apply_rows(
                             file=sys.stderr,
                         )
 
+                # procedures UNIQUE(steps) collision — two sides can independently
+                # mine the identical step sequence as separate ids (mined data,
+                # not a synced fact — see memory/consolidate.py's mine_procedures).
+                # Map to the existing row rather than leaving it permanently
+                # failed on every future sync (this was observed live: 21 real
+                # collisions stalled the procedures watermark forever, since
+                # nothing else recovers a plain UNIQUE violation on this table).
+                if (
+                    table == "procedures"
+                    and _is_unique_violation(exc)
+                    and isinstance(raw, dict)
+                    and raw.get("steps") is not None
+                ):
+                    try:
+                        with conn.transaction():
+                            combined = _combined_id_map(state, {table: deltas})
+                            row = _remap_refs(raw, table, combined)
+                            cur.execute(
+                                "SELECT * FROM procedures WHERE steps = %s",
+                                (row["steps"],),
+                            )
+                            existing = cur.fetchone()
+                            if existing:
+                                existing = dict(existing)
+                                local_key = _pk_key(table, existing, tables)
+                                deltas[remote_key] = local_key
+                                skipped += 1
+                                print(
+                                    f"[state_sync] unique skip {table} id={remote_key} "
+                                    f"→ existing id={local_key}: {exc}",
+                                    file=sys.stderr,
+                                )
+                                continue
+                    except Exception as proc_exc:
+                        print(
+                            f"[state_sync] procedures steps-fallback failed: {proc_exc}",
+                            file=sys.stderr,
+                        )
+
                 # entity_aliases lower(alias) collision — map to the existing row.
                 if (
                     table == "entity_aliases"

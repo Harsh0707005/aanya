@@ -756,6 +756,49 @@ def test_entity_aliases_content_dedup_maps_to_existing(sync_env):
 
 
 @requires_db
+def test_procedures_steps_collision_maps_to_existing_row(sync_env):
+    """Regression: two independently-mined procedures rows with identical
+    ``steps`` but different ids (a real live incident — 21 such collisions
+    stalled the procedures watermark on every sync) must map to the existing
+    row instead of permanently failing."""
+    marker, tracked, _ = sync_env
+    steps_json = f'["run_shell", "{marker}-tool(action)"]'
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO procedures (steps, support_count) VALUES (%s, 3) RETURNING id",
+                (steps_json,),
+            )
+            local_id = cur.fetchone()[0]
+            tracked["procedures"].append(local_id)
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 93000 FROM procedures")
+            remote_id = cur.fetchone()[0]
+        conn.commit()
+        tracked["procedures"].append(remote_id)
+
+        state = ss.empty_state()
+        result = ss.apply_rows(
+            conn,
+            "procedures",
+            [{"id": str(remote_id), "steps": steps_json, "support_count": 5}],
+            state,
+        )
+        conn.commit()
+
+        assert result["applied"] == 0
+        assert result["failed"] == 0
+        assert result["skipped"] == 1
+        assert state["map"]["procedures"][str(remote_id)] == str(local_id)
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM procedures WHERE id = %s", (remote_id,))
+            assert cur.fetchone()[0] == 0
+            cur.execute(
+                "SELECT COUNT(*) FROM procedures WHERE steps = %s", (steps_json,)
+            )
+            assert cur.fetchone()[0] == 1
+
+
+@requires_db
 def test_failing_alias_row_first_does_not_block_later_rows(sync_env):
     """Conflicting row first in a batch must not prevent later valid rows."""
     marker, tracked, _ = sync_env
