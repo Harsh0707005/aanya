@@ -240,6 +240,22 @@ def test_opening_settings_does_not_raise_the_keyboard(client):
         assert "autofocus" not in line, f"{field} must not autofocus: {line!r}"
 
 
+def test_settings_close_button_has_no_default_focus_ring(client):
+    """That autofocus firing on EVERY open also drew the browser's default
+    focus rectangle around the Cancel button on every open — real on a real
+    device, screenshotted live, not a rendering guess. A plain outline
+    reflects real keyboard navigation correctly elsewhere in the app; it's
+    only wrong here because it fires unconditionally, not from an actual
+    keyboard/switch-control navigation."""
+    c, _ = client
+    css = c.get("/styles.css").text
+    assert "#settings-close:focus {" in css
+    rule = css.split("#settings-close:focus {", 1)[1].split("}", 1)[0]
+    assert "outline: none" in rule
+    # A real keyboard-nav focus must still be visible (accessibility).
+    assert "#settings-close:focus-visible {" in css
+
+
 def test_composer_focus_is_guarded_for_touch_devices(client):
     """Programmatic focus on a touch device raises the keyboard over half the
     screen — never wanted from 'app opened' or 'settings saved'. Every
@@ -269,8 +285,8 @@ def test_index_html_has_cache_busting(client):
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=19" in html
-    assert "styles.css?v=19" in html
+    assert "app.js?v=20" in html
+    assert "styles.css?v=20" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):
