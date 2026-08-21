@@ -23,6 +23,10 @@
   --safe-b: env(safe-area-inset-bottom);
   --safe-l: env(safe-area-inset-left);
   --safe-r: env(safe-area-inset-right);
+  /* Extra bottom padding while the keyboard is genuinely open (focus-
+     tracked in app.js) — 0 the rest of the time. See #app's own comment
+     for why keyboard avoidance lives here instead of resizing #app. */
+  --kb-inset: 0px;
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -58,21 +62,25 @@ body {
 }
 
 #app {
-  /* Pinned to the VISUAL viewport (top + height), not just sized to it —
-     app.js keeps --app-top/--app-height in sync with
-     window.visualViewport, since iOS can shift the visible viewport's
-     offset (not only shrink its height) when the keyboard opens or after a
-     lock/unlock cycle. 100dvh/top:0 stay as the fallback for the instant
-     before JS runs and for browsers with no visualViewport support. */
+  /* Always exactly the real screen — never resized by JS. An earlier
+     version drove this from window.visualViewport (to shrink around the
+     keyboard) and that under-reported the true height at rest specifically
+     in the installed/standalone home-screen PWA (no browser chrome there
+     to disambiguate a real keyboard from a viewport-reporting quirk),
+     leaving a permanent dead zone below the composer. 100dvh alone is what
+     the standalone shell used before that change and is reliable there —
+     no address bar exists in standalone mode for it to need to track.
+     Keyboard avoidance is handled separately, as an additive --kb-inset on
+     #composer's own padding (see app.js) — #app's own size is never at
+     stake, so a wrong keyboard reading can misplace the composer relative
+     to the keyboard but can never reproduce this dead-zone bug again. */
   position: fixed;
   left: 0;
   right: 0;
   top: 0;
-  top: var(--app-top, 0px);
   display: flex;
   flex-direction: column;
   height: 100dvh;
-  height: var(--app-height, 100dvh);
   overflow: hidden;
 }
 
@@ -94,6 +102,21 @@ body {
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); transition: background .25s; }
 .dot[data-state="busy"] { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .dot[data-state="error"] { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+
+/* Server build / last-restart stamp — deliberately in the topbar, not only
+   in Settings, so "did my fix actually deploy" is answerable at a glance. */
+#build-stamp {
+  margin-left: 8px;
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+#build-stamp:empty { display: none; }
 
 .sp { flex: 1; }
 
@@ -453,7 +476,7 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 10px calc(var(--safe-r) + 10px) calc(var(--safe-b) + 10px) calc(var(--safe-l) + 10px);
+  padding: 10px calc(var(--safe-r) + 10px) calc(var(--safe-b) + var(--kb-inset) + 10px) calc(var(--safe-l) + 10px);
   border-top: 1px solid var(--line);
   background: var(--bg-elevated);
 }

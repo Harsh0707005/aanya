@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '15';
+  const SHELL_VERSION = '16';
 
   const LS = {
     token: 'aanya_token',
@@ -479,6 +479,7 @@ if (typeof document !== 'undefined') {
   const settingsSave = $('#settings-save');
   const settingsAuthHint = $('#settings-auth-hint');
   const settingsBuildInfo = $('#settings-build-info');
+  const buildStamp = $('#build-stamp');
   const tokenInput = $('#token-input');
   const baseUrlInput = $('#base-url-input');
   const speakToggle = $('#speak-toggle');
@@ -728,81 +729,72 @@ if (typeof document !== 'undefined') {
   setupAttachmentHandlers();
 
   // ---------------------------------------------------------------------
-  // Mobile viewport handling.
+  // Mobile keyboard handling.
   //
-  // iOS Safari resizes the *visual* viewport — not the layout viewport —
-  // when the on-screen keyboard opens/closes, and can leave the layout
-  // viewport scrolled after a lock/unlock cycle. html/body are pinned via
-  // position:fixed so the outer page itself can never end up scrolled/
-  // offset; #app's real height (--app-height) is driven from here.
+  // #app is plain `position:fixed; inset-top:0; height:100dvh` — its size is
+  // NEVER driven from JS. Two successive attempts to size it from
+  // window.visualViewport (first with a height-difference heuristic, then
+  // with focus-gated tracking) both still left a permanent dead zone below
+  // the composer in the installed/standalone home-screen PWA — and only
+  // there, never in an ordinary Safari tab. Whatever the precise cause,
+  // the lesson is structural: if #app's own height depends on a runtime
+  // measurement, any bad measurement becomes visible dead space. 100dvh
+  // has no such failure mode in standalone mode (there is no address bar
+  // for it to mistrack), and it is what the shell used before this bug
+  // was ever introduced.
   //
-  // A height-comparison heuristic (correct visualViewport unless it's only
-  // a LITTLE shorter than window.innerHeight) was tried first and reported
-  // to still leave dead space below the composer, but ONLY in the
-  // installed/standalone home-screen PWA, never in an ordinary Safari tab.
-  // That is consistent with standalone mode's innerHeight/visualViewport
-  // BOTH under-reporting by the same spurious amount at rest (no browser
-  // chrome to tell them apart by) — a height-only heuristic can't
-  // distinguish that from a real keyboard when both signals agree.
-  //
-  // Fixed properly instead: don't infer "is a keyboard open" from a height
-  // comparison at all. Track it directly from focus/blur on the one input
-  // that can ever raise a keyboard here (#input). At rest (not focused),
-  // #app always uses the full layout-viewport height — never
-  // visualViewport — so a standalone-mode reporting quirk at rest can no
-  // longer produce a dead zone. Only while #input is genuinely focused do
-  // we switch to tracking visualViewport, to shrink #app around a real
-  // keyboard and keep the composer visible above it.
+  // So keyboard avoidance is additive instead: --kb-inset is extra BOTTOM
+  // PADDING on #composer, nothing more. Worst case a wrong reading offsets
+  // the composer relative to the keyboard; it can never shrink the shell
+  // and expose background below it. The inset is only ever non-zero while
+  // the composer's textarea is genuinely focused (the only thing here that
+  // can raise a keyboard), and is hard-reset to 0 on blur, tab-return, and
+  // pageshow so it cannot get stuck open.
   // ---------------------------------------------------------------------
 
-  let keyboardLikelyOpen = false;
+  let keyboardOpen = false;
 
-  function syncViewportHeight() {
+  function setKeyboardInset(px) {
+    document.documentElement.style.setProperty('--kb-inset', `${Math.max(0, Math.round(px))}px`);
+  }
+
+  function syncKeyboardInset() {
     const vv = window.visualViewport;
-    let h = window.innerHeight;
-    let top = 0;
-    if (vv && keyboardLikelyOpen) {
-      h = vv.height;
-      top = vv.offsetTop;
+    if (!keyboardOpen || !vv) {
+      setKeyboardInset(0);
+      return;
     }
-    document.documentElement.style.setProperty('--app-height', `${h}px`);
-    document.documentElement.style.setProperty('--app-top', `${top}px`);
+    // How much of the layout viewport the keyboard is covering.
+    const covered = window.innerHeight - (vv.height + vv.offsetTop);
+    setKeyboardInset(covered);
+  }
+
+  function closeKeyboardState() {
+    keyboardOpen = false;
+    setKeyboardInset(0);
     // The layout viewport can end up scrolled behind the pinned shell after
     // the keyboard animates or the screen locks/unlocks — snap it back.
     if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
   }
 
   input?.addEventListener('focus', () => {
-    keyboardLikelyOpen = true;
-    syncViewportHeight();
+    keyboardOpen = true;
+    // The keyboard animates in; visualViewport is not yet correct on focus.
+    [50, 200, 450].forEach((ms) => setTimeout(syncKeyboardInset, ms));
   });
-  input?.addEventListener('blur', () => {
-    keyboardLikelyOpen = false;
-    syncViewportHeight();
-  });
+  input?.addEventListener('blur', closeKeyboardState);
 
-  syncViewportHeight();
+  setKeyboardInset(0);
   if (window.visualViewport) {
-    // Only meaningful while keyboardLikelyOpen — a resting-state resize
-    // (rotation, split view, etc.) is caught by the plain window listeners
-    // below via window.innerHeight instead.
-    window.visualViewport.addEventListener('resize', syncViewportHeight);
-    window.visualViewport.addEventListener('scroll', syncViewportHeight);
+    window.visualViewport.addEventListener('resize', syncKeyboardInset);
+    window.visualViewport.addEventListener('scroll', syncKeyboardInset);
   }
-  window.addEventListener('resize', syncViewportHeight);
-  window.addEventListener('orientationchange', () => setTimeout(syncViewportHeight, 60));
-  // Screen lock/unlock and app-switch-back both fire these — iOS can report
-  // a stale visualViewport size for a beat after either, and a keyboard
-  // that was open before backgrounding is always closed on return.
+  window.addEventListener('orientationchange', () => setTimeout(syncKeyboardInset, 120));
+  // A keyboard that was open before backgrounding is always closed on return.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
-    keyboardLikelyOpen = false;
-    setTimeout(syncViewportHeight, 60);
+    if (!document.hidden) closeKeyboardState();
   });
-  window.addEventListener('pageshow', () => {
-    keyboardLikelyOpen = false;
-    setTimeout(syncViewportHeight, 60);
-  });
+  window.addEventListener('pageshow', closeKeyboardState);
 
   function stripMarkdownForSpeech(text) {
     return text
@@ -2664,23 +2656,41 @@ if (typeof document !== 'undefined') {
   // "was my fix actually deployed" signal instead of trusting the shell
   // version alone (which only proves the STATIC files reloaded, not that
   // the server-side process behind them is the new build).
+  //
+  // Rendered in TWO places: a compact date/time in the topbar (visible at a
+  // glance, no interaction) and the full build+timestamp line in Settings.
   async function refreshBuildInfo() {
-    if (!settingsBuildInfo) return;
+    if (!settingsBuildInfo && !buildStamp) return;
     try {
       const health = await api('/health');
       const parts = [];
       if (health.commit) parts.push(`build ${health.commit}`);
+
+      let when = null;
       if (health.started_at) {
-        const when = new Date(health.started_at);
-        if (!Number.isNaN(when.getTime())) {
-          parts.push(`restarted ${when.toLocaleString(undefined, {
-            dateStyle: 'medium', timeStyle: 'short',
-          })}`);
+        const parsed = new Date(health.started_at);
+        if (!Number.isNaN(parsed.getTime())) when = parsed;
+      }
+      if (when) {
+        parts.push(`restarted ${when.toLocaleString(undefined, {
+          dateStyle: 'medium', timeStyle: 'short',
+        })}`);
+      }
+      if (settingsBuildInfo) settingsBuildInfo.textContent = parts.join(' · ');
+      if (buildStamp) {
+        buildStamp.textContent = when
+          ? when.toLocaleString(undefined, {
+              day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+            })
+          : '';
+        if (when) {
+          buildStamp.title = parts.join(' · ') || 'Server build / last restart';
         }
       }
-      settingsBuildInfo.textContent = parts.join(' · ');
     } catch (_) {
-      settingsBuildInfo.textContent = '';
+      if (settingsBuildInfo) settingsBuildInfo.textContent = '';
+      // Leave any previously-shown topbar stamp alone — a transient /health
+      // blip shouldn't blank a stamp that was correct a moment ago.
     }
   }
 
@@ -2784,7 +2794,11 @@ if (typeof document !== 'undefined') {
     }
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden || !navigator.onLine || !getToken()) return;
+    if (document.hidden || !navigator.onLine) return;
+    // Re-read the build stamp on return: the server may have redeployed
+    // (and therefore restarted) while this tab was backgrounded.
+    refreshBuildInfo();
+    if (!getToken()) return;
     connectWs();
     refreshConversations(currentConversationId);
     if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks' && !wsLive) {
@@ -2836,6 +2850,9 @@ if (typeof document !== 'undefined') {
   }
 
   async function boot() {
+    // /health needs no auth, so the build stamp works even before a token
+    // is entered — useful precisely when something looks broken.
+    refreshBuildInfo();
     if (!getToken()) {
       openSettings('Enter your API token to connect.');
       connectWs();

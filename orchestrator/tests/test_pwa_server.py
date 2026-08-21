@@ -159,13 +159,48 @@ def test_health_reports_started_at_and_commit(client):
     assert "commit" in body  # may be None off a non-git checkout, but the key exists
 
 
+def test_build_stamp_is_visible_without_opening_settings(client):
+    """Regression: the deploy-time stamp must be in the topbar, not only in
+    the Settings dialog — the whole point is answering "did my fix deploy"
+    at a glance."""
+    c, _ = client
+    html = c.get("/").text
+    assert 'id="build-stamp"' in html
+    # ...and inside the topbar specifically, not buried in the settings dialog.
+    topbar = html.split('<header id="topbar">', 1)[1].split("</header>", 1)[0]
+    assert 'id="build-stamp"' in topbar
+
+    js = c.get("/app.js").text
+    assert "refreshBuildInfo" in js
+    assert "buildStamp" in js
+
+
+def test_app_shell_height_is_not_driven_from_javascript(client):
+    """Regression guard for the standalone-PWA dead-zone bug: #app must be a
+    plain 100dvh box. Two separate attempts to size it from a runtime
+    visualViewport measurement both left permanent dead space below the
+    composer in the installed home-screen PWA. Keyboard avoidance is
+    additive padding (--kb-inset) on #composer instead, which cannot shrink
+    the shell no matter how wrong the reading is."""
+    c, _ = client
+    css = c.get("/styles.css").text
+    assert "--app-height" not in css
+    assert "--app-top" not in css
+    assert "--kb-inset" in css
+
+    js = c.get("/app.js").text
+    assert "--app-height" not in js
+    assert "--app-top" not in js
+    assert "--kb-inset" in js
+
+
 def test_index_html_has_cache_busting(client):
     c, _ = client
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=15" in html
-    assert "styles.css?v=15" in html
+    assert "app.js?v=16" in html
+    assert "styles.css?v=16" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):
