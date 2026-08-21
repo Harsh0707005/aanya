@@ -23,6 +23,12 @@ export function Message({ message }: { message: ChatMessage }) {
     {message.thoughts && <ThoughtsPanel thoughts={message.thoughts}/>}
     {message.thoughts?.taskIds.length ? <div className="task-chips">{message.thoughts.taskIds.map((id) => <button className={`task-chip ${message.taskStatuses?.[id] || ""}`} key={id} type="button"><i className="tc-dot"/> {id}</button>)}</div> : null}
     <Attachments attachments={message.attachments}/>
-    <div className="bubble" ref={bubble}>{message.pending ? <span className="typing"><i/><i/><i/></span> : <span dangerouslySetInnerHTML={{ __html: renderMarkdownLite(message.text) }}/>}</div>
+    <div className={`bubble${message.background ? " bubble-bg-pending" : ""}`} ref={bubble}>
+      {message.pending
+        ? (message.background
+          ? <span className="bg-pending">{message.text || "processing in background…"}</span>
+          : <span className="typing"><i/><i/><i/></span>)
+        : <span dangerouslySetInnerHTML={{ __html: renderMarkdownLite(message.text) }}/>}
+    </div>
   </div></div>;
 }

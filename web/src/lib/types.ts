@@ -47,6 +47,9 @@ export interface RawMessage {
 
 export interface ConversationMessagesResponse {
   messages: RawMessage[];
+  /** True while an agent run for this conversation is still in-flight server-side
+   *  (even if the client's SSE stream was aborted — e.g. iOS suspend). */
+  processing?: boolean;
 }
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | string;
@@ -149,6 +152,9 @@ export interface ChatMessage {
   role: MessageRole;
   text: string;
   pending?: boolean;
+  /** SSE aborted (e.g. iOS suspend) but the server is still working — keep
+   *  showing a soft "processing in background" state, not a hard error. */
+  background?: boolean;
   attachments?: AttachmentMeta[];
   thoughts?: ChatThoughts;
   taskStatuses?: Record<string, TaskStatus>;

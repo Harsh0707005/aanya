@@ -197,6 +197,7 @@ export function hydrateHistory(rows: RawMessage[]): ChatMessage[] {
 export type ChatAction =
   | { type: 'add_user'; id: string; text: string; attachments?: ChatMessage['attachments'] }
   | { type: 'add_pending_aanya'; id: string }
+  | { type: 'background_pending'; id: string; text?: string }
   | { type: 'activity'; text: string; taskId?: string | null }
   | { type: 'task_event'; event: TaskEventLike }
   | { type: 'answer'; id: string; text: string; attachments?: ChatMessage['attachments']; speak?: boolean }
@@ -204,6 +205,9 @@ export type ChatAction =
   | { type: 'ingest_task_snapshot'; task: TaskEventLike }
   | { type: 'hydrate'; messages: ChatMessage[] }
   | { type: 'clear' };
+
+export const BACKGROUND_PENDING_TEXT = 'processing in background — this can take a while';
+export const BACKGROUND_STILL_WAITING_TEXT = 'still processing — check back in a moment';
 
 export interface ChatSideEffect {
   speak?: string;
@@ -222,6 +226,22 @@ export function chatReducer(
       return [...messages, {
         id: action.id, role: 'aanya', text: '', pending: true, thoughts: emptyThoughts(), taskStatuses: {},
       }];
+
+    case 'background_pending': {
+      // SSE aborted (network / iOS suspend) before an answer arrived — keep
+      // the pending bubble, mark it as background work, never flip to error.
+      const idx = messages.findIndex((m) => m.id === action.id);
+      if (idx < 0) return messages;
+      const next = messages.slice();
+      next[idx] = {
+        ...next[idx],
+        pending: true,
+        background: true,
+        text: action.text || BACKGROUND_PENDING_TEXT,
+        role: 'aanya',
+      };
+      return next;
+    }
 
     case 'activity': {
       const idx = liveTurnIndex(messages) >= 0 ? liveTurnIndex(messages) : messages.length - 1;
@@ -315,6 +335,7 @@ export function chatReducer(
         ...msg,
         text: action.text,
         pending: false,
+        background: false,
         attachments: action.attachments ?? msg.attachments,
         thoughts: msg.thoughts ? (keepLive ? msg.thoughts : collapse(msg.thoughts)) : msg.thoughts,
       };
@@ -326,7 +347,14 @@ export function chatReducer(
       const idx = messages.findIndex((m) => m.id === action.id);
       if (idx < 0) return [...messages, { id: action.id, role: 'error', text: action.text }];
       const next = messages.slice();
-      next[idx] = { ...next[idx], role: 'error', text: action.text, pending: false, thoughts: undefined };
+      next[idx] = {
+        ...next[idx],
+        role: 'error',
+        text: action.text,
+        pending: false,
+        background: false,
+        thoughts: undefined,
+      };
       return next;
     }
 

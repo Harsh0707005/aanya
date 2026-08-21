@@ -83,7 +83,16 @@ def create_conversation(payload: CreateConversationRequest) -> dict:
 @router.get("/conversations/{conversation_id}/messages")
 def get_conversation_messages(conversation_id: str) -> dict:
     exchanges = conversations.conversation_exchanges(conversation_id)
-    return {"messages": format_pwa_messages(exchanges)}
+    # ``processing`` tells a re-attaching PWA client (e.g. after iOS suspend
+    # aborted /ask/stream) whether an agent run for this conversation is
+    # still going server-side — the work already continues after disconnect;
+    # this flag is what lets the client wait instead of showing "load failed".
+    from . import inflight
+
+    return {
+        "messages": format_pwa_messages(exchanges),
+        "processing": inflight.is_processing(conversation_id),
+    }
 
 
 def _iso(stamp) -> str | None:

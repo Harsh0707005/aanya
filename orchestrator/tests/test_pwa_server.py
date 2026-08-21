@@ -533,12 +533,98 @@ def test_get_conversation_messages(client, monkeypatch):
     monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: exchanges)
     r = c.get("/conversations/abc/messages", headers={**GOOD, **_ip(6)})
     assert r.status_code == 200
-    msgs = r.json()["messages"]
+    body = r.json()
+    msgs = body["messages"]
     assert len(msgs) == 1
     assert msgs[0]["query"] == "hi"
     assert msgs[0]["response"] == "hello!"
     assert msgs[0]["activity"] == []
     assert msgs[0]["tasks"] == []
+    assert body["processing"] is False
+
+
+def test_get_conversation_messages_processing_flag(client, monkeypatch):
+    """Re-attaching clients need processing=true while a run is in-flight."""
+    from orchestrator import inflight
+
+    c, _srv = client
+    monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: [])
+    inflight.reset_for_tests()
+    try:
+        r = c.get("/conversations/conv-x/messages", headers={**GOOD, **_ip(61)})
+        assert r.status_code == 200
+        assert r.json()["processing"] is False
+
+        inflight.begin("conv-x")
+        r = c.get("/conversations/conv-x/messages", headers={**GOOD, **_ip(62)})
+        assert r.status_code == 200
+        assert r.json()["processing"] is True
+        assert r.json()["messages"] == []
+
+        inflight.end("conv-x")
+        r = c.get("/conversations/conv-x/messages", headers={**GOOD, **_ip(63)})
+        assert r.json()["processing"] is False
+    finally:
+        inflight.reset_for_tests()
+
+
+def test_ask_stream_marks_conversation_processing(client, monkeypatch):
+    """While /ask/stream's worker is running, the in-flight registry is set.
+
+    TestClient's ``stream()`` context can block until the body finishes, so
+    the request runs on a background thread and we assert mid-flight from
+    the main thread.
+    """
+    import threading
+    import time
+
+    from orchestrator import inflight
+
+    c, srv = client
+    inflight.reset_for_tests()
+    started = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def slow_run(text, **kw):
+        started.set()
+        release.wait(timeout=10)
+        return "done"
+
+    monkeypatch.setattr(srv, "core_run", slow_run)
+
+    def _drive():
+        try:
+            with c.stream(
+                "POST",
+                "/ask/stream",
+                json={"text": "hi", "conversation_id": "conv-inflight"},
+                headers={**GOOD, **_ip(64)},
+            ) as resp:
+                for _ in resp.iter_text():
+                    pass
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    try:
+        t = threading.Thread(target=_drive, daemon=True)
+        t.start()
+        assert started.wait(timeout=5), "worker never started"
+        # Mid-flight: registry must show this conversation as processing.
+        assert inflight.is_processing("conv-inflight") is True
+        release.set()
+        assert done.wait(timeout=10), "stream never finished"
+        assert not errors, f"stream thread failed: {errors}"
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and inflight.is_processing("conv-inflight"):
+            time.sleep(0.05)
+        assert inflight.is_processing("conv-inflight") is False
+    finally:
+        release.set()
+        inflight.reset_for_tests()
 
 
 # ---------------------------------------------------------------------
@@ -972,9 +1058,12 @@ def test_index_includes_collapsible_thought_markup(client):
     assert "normalizeTaskId" in js
     assert "liveTurnIndex" in js
     assert "ThoughtsPanel" in js
+    assert "background_pending" in js
+    assert "isNetworkError" in js
     css = WEB_CSS
     assert "ts-output" in css
     assert "thought-step > summary" in css
+    assert "bg-pending" in css
 
 
 def test_ask_stream_emits_structured_task_events(client, monkeypatch):

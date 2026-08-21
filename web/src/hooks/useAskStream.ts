@@ -94,7 +94,13 @@ export function useAskStream(): UseAskStreamHandle {
       handlers.onDone(answered);
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
-      handlers.onFailure(err as Error, answered);
+      // fetch() itself throws on a network drop (iOS suspend → "Load failed" /
+      // "Network request failed") with no HTTP status. Tag it the same way
+      // lib/api does so App can treat it as "may still be processing
+      // server-side" instead of a permanent error bubble.
+      const e = err as Error & { status?: number; isNetworkError?: boolean };
+      if (e.status == null) e.isNetworkError = true;
+      handlers.onFailure(e, answered);
     }
   }, []);
 

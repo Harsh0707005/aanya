@@ -6,12 +6,13 @@ import { useAttachments } from "@/hooks/useAttachments";
 import { useConversations } from "@/hooks/useConversations";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { api, apiRetry, isAuthError } from "@/lib/api";
-import { chatReducer, hydrateHistory, newId } from "@/lib/chat";
+import { BACKGROUND_PENDING_TEXT, BACKGROUND_STILL_WAITING_TEXT, chatReducer, hydrateHistory, newId } from "@/lib/chat";
 import type { ChatAction } from "@/lib/chat";
 import { stripMarkdownForSpeech } from "@/lib/activity";
+import { stripAttachedFileBlocks } from "@/lib/markdown";
 import { initMermaid } from "@/lib/markdown";
 import { clearLastConversation, getLastConversation, getSpeak, getToken, setLastConversation, setRememberedKeyboardHeight } from "@/lib/storage";
-import type { AttachmentMeta, ChatMessage, ConnState, ConversationMessagesResponse, SseEvent, TaskEventLike, WsEvent } from "@/lib/types";
+import type { ApiError, AttachmentMeta, ChatMessage, ConnState, ConversationMessagesResponse, RawMessage, SseEvent, TaskEventLike, WsEvent } from "@/lib/types";
 import { ActivityDrawer } from "./ActivityDrawer";
 import { Chat } from "./Chat";
 import { Composer, focusComposer } from "./Composer";
@@ -19,9 +20,39 @@ import { ConvoDrawer } from "./ConvoDrawer";
 import { SettingsDialog } from "./SettingsDialog";
 import { Topbar } from "./Topbar";
 
+const RESYNC_POLL_MS = 3000;
+const RESYNC_MAX_TRIES = 10;
+
 function speak(text: string) {
   if (!getSpeak() || !("speechSynthesis" in window)) return;
   try { window.speechSynthesis.cancel(); const utterance = new SpeechSynthesisUtterance(stripMarkdownForSpeech(text)); utterance.rate = 1.02; window.speechSynthesis.speak(utterance); } catch {}
+}
+
+function normQuery(text: string | undefined | null): string {
+  return stripAttachedFileBlocks(text || "").trim();
+}
+
+/** Newest exchange whose query matches the pending user text and has a reply. */
+function findCompletedReply(rows: RawMessage[], userText: string): RawMessage | null {
+  const want = normQuery(userText);
+  if (!want) return null;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const q = normQuery(rows[i].query);
+    if (!q) continue;
+    if (q === want || q.includes(want) || want.includes(q)) {
+      const resp = (rows[i].outcome || rows[i].response || "").trim();
+      if (resp) return rows[i];
+    }
+  }
+  return null;
+}
+
+interface PendingBackground {
+  pendingId: string;
+  conversationId: string | number;
+  userText: string;
+  tries: number;
+  pollTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export function App() {
@@ -33,11 +64,19 @@ export function App() {
   const [activity, setActivity] = useState<string[]>([]); const [tasks, setTasks] = useState<TaskEventLike[]>([]);
   const [buildInfo, setBuildInfo] = useState(""); const [buildStamp, setBuildStamp] = useState("");
   const appRef = useRef<HTMLDivElement>(null);
+  const pendingBgRef = useRef<PendingBackground | null>(null);
+  const resyncPendingRef = useRef<() => Promise<void>>(async () => {});
   const { staged, stageFiles, remove, clear } = useAttachments();
   const notice = useCallback((text: string) => setActivity((x) => [...x, text]), []);
   const onAuthError = useCallback((message: string) => { setAuthHint(message); setSettingsOpen(true); }, []);
   const conversations = useConversations(onAuthError);
   const ask = useAskStream();
+
+  const clearPendingBg = useCallback(() => {
+    const cur = pendingBgRef.current;
+    if (cur?.pollTimer) clearTimeout(cur.pollTimer);
+    pendingBgRef.current = null;
+  }, []);
 
   const refreshTasks = useCallback(async () => {
     try { const body = await apiRetry<{ tasks?: TaskEventLike[] }>("/tasks"); setTasks(body.tasks || []); body.tasks?.forEach((task) => dispatch({ type: "ingest_task_snapshot", task })); } catch (err) { notice(`⚠ Couldn't refresh tasks: ${(err as Error).message}`); }
@@ -53,6 +92,73 @@ export function App() {
     if (event.type === "snapshot") (event.tasks || []).forEach(handleTask);
   }, onOpen: () => setConnState((state) => state === "busy" ? state : "idle"), onClose: () => setConnState("error"), onErrorState: () => setConnState("error") });
 
+  const resolvePendingAnswer = useCallback((pendingId: string, conversationId: string | number | undefined, text: string, attachments?: AttachmentMeta[]) => {
+    clearPendingBg();
+    dispatch({ type: "answer", id: pendingId, text, attachments, speak: false });
+    speak(text);
+    setBusy(false);
+    setConnState("idle");
+    if (conversationId != null) void conversations.refresh(conversationId);
+  }, [clearPendingBg, conversations]);
+
+  const resyncPending = useCallback(async () => {
+    const pending = pendingBgRef.current;
+    if (!pending) return;
+    const { pendingId, conversationId, userText } = pending;
+    try {
+      const body = await apiRetry<ConversationMessagesResponse>(`/conversations/${conversationId}/messages`);
+      // Stale if a newer send replaced the pending tracker.
+      if (pendingBgRef.current?.pendingId !== pendingId) return;
+      const reply = findCompletedReply(body.messages || [], userText);
+      if (reply) {
+        const text = stripAttachedFileBlocks(reply.outcome || reply.response || "");
+        resolvePendingAnswer(pendingId, conversationId, text, reply.attachments);
+        return;
+      }
+      if (body.processing) {
+        // Still in-flight — keep the soft pending state and poll again.
+        dispatch({ type: "background_pending", id: pendingId, text: BACKGROUND_PENDING_TEXT });
+        setBusy(true);
+        setConnState("busy");
+      } else if (pending.tries >= RESYNC_MAX_TRIES) {
+        dispatch({ type: "background_pending", id: pendingId, text: BACKGROUND_STILL_WAITING_TEXT });
+        setBusy(false);
+        setConnState("idle");
+        return;
+      }
+    } catch {
+      if (pendingBgRef.current?.pendingId !== pendingId) return;
+      if (pending.tries >= RESYNC_MAX_TRIES) {
+        dispatch({ type: "background_pending", id: pendingId, text: BACKGROUND_STILL_WAITING_TEXT });
+        setBusy(false);
+        setConnState("idle");
+        return;
+      }
+    }
+    if (pendingBgRef.current?.pendingId !== pendingId) return;
+    const cur = pendingBgRef.current;
+    if (!cur) return;
+    if (cur.pollTimer) clearTimeout(cur.pollTimer);
+    cur.tries += 1;
+    if (cur.tries > RESYNC_MAX_TRIES) {
+      dispatch({ type: "background_pending", id: pendingId, text: BACKGROUND_STILL_WAITING_TEXT });
+      setBusy(false);
+      setConnState("idle");
+      return;
+    }
+    cur.pollTimer = setTimeout(() => { void resyncPending(); }, RESYNC_POLL_MS);
+  }, [resolvePendingAnswer]);
+
+  const markBackgroundPending = useCallback((pendingId: string, conversationId: string | number | undefined, userText: string) => {
+    dispatch({ type: "background_pending", id: pendingId, text: BACKGROUND_PENDING_TEXT });
+    setBusy(true);
+    setConnState("busy");
+    if (conversationId == null) return;
+    if (pendingBgRef.current?.pollTimer) clearTimeout(pendingBgRef.current.pollTimer);
+    pendingBgRef.current = { pendingId, conversationId, userText, tries: 0, pollTimer: null };
+    void resyncPending();
+  }, [resyncPending]);
+
   const ensureConversation = useCallback(async (firstText: string) => {
     if (currentConversation != null) return currentConversation;
     try { const created = await api<{ id: string | number }>("/conversations", { method: "POST", body: JSON.stringify({ title: firstText.slice(0, 100) }) }); setCurrentConversation(created.id); setLastConversation(created.id); void conversations.refresh(created.id); return created.id; } catch { return undefined; }
@@ -64,6 +170,8 @@ export function App() {
     if (!getToken()) { setAuthHint("Enter your API token to send messages."); setSettingsOpen(true); return; }
     if (staged.some((a) => a.uploading)) return notice("⚠ wait for attachments to finish uploading.");
     const failed = staged.find((a) => a.error); if (failed) return notice(`⚠ ${failed.file.name} failed to attach: ${failed.error} — remove it before sending.`);
+    // Guard against duplicate sends while a background-pending reply is unresolved.
+    if (busy || pendingBgRef.current) return;
     const displayText = text || "(attached files)"; const pendingId = newId("a");
     dispatch({ type: "add_user", id: newId("u"), text: displayText, attachments: attachmentMeta });
     dispatch({ type: "add_pending_aanya", id: pendingId }); clear(); setBusy(true); setConnState("busy");
@@ -72,20 +180,65 @@ export function App() {
       onEvent: (event: SseEvent) => {
         if (event.type === "activity" && !ws.isLive()) handleActivity(event.text || "", event.task_id);
         if (event.type === "task") handleTask(event as TaskEventLike);
-        if (event.type === "answer") { dispatch({ type: "answer", id: pendingId, text: event.answer || "", attachments: event.attachments, speak: false }); speak(event.answer || ""); setBusy(false); setConnState("idle"); void conversations.refresh(conversationId); }
-        if (event.type === "error") { dispatch({ type: "error", id: pendingId, text: event.error || "something went wrong" }); setBusy(false); setConnState("error"); }
+        if (event.type === "answer") {
+          resolvePendingAnswer(pendingId, conversationId, event.answer || "", event.attachments);
+        }
+        if (event.type === "error") {
+          clearPendingBg();
+          dispatch({ type: "error", id: pendingId, text: event.error || "something went wrong" });
+          setBusy(false);
+          setConnState("error");
+        }
       },
-      onDone: (answered) => { if (!answered) { dispatch({ type: "error", id: pendingId, text: "Connection closed before an answer arrived." }); setConnState("error"); } setBusy(false); },
-      onFailure: (error, answered) => { if (!answered) { if (isAuthError(error)) onAuthError(error.message); dispatch({ type: "error", id: pendingId, text: error.message || "network error" }); setConnState("error"); } else { notice(`⚠ lost the live task feed (${error.message || "network error"}) — check the Tasks tab for the latest status.`); setConnState("idle"); } setBusy(false); },
+      onDone: (answered) => {
+        if (!answered) {
+          // Stream ended with no answer — typically iOS suspend / network cut.
+          // Server work continues; show soft pending + resync instead of "load failed".
+          markBackgroundPending(pendingId, conversationId, displayText);
+          return;
+        }
+        setBusy(false);
+      },
+      onFailure: (error, answered) => {
+        if (!answered) {
+          if (isAuthError(error)) {
+            onAuthError(error.message);
+            clearPendingBg();
+            dispatch({ type: "error", id: pendingId, text: error.message || "network error" });
+            setConnState("error");
+            setBusy(false);
+            return;
+          }
+          const net = !!(error as ApiError).isNetworkError || (error as ApiError).status == null;
+          if (net) {
+            markBackgroundPending(pendingId, conversationId, displayText);
+            return;
+          }
+          clearPendingBg();
+          dispatch({ type: "error", id: pendingId, text: error.message || "network error" });
+          setConnState("error");
+          setBusy(false);
+          return;
+        }
+        notice(`⚠ lost the live task feed (${error.message || "network error"}) — check the Tasks tab for the latest status.`);
+        setConnState("idle");
+        setBusy(false);
+      },
     });
-  }, [ask, clear, conversations, ensureConversation, handleActivity, handleTask, notice, onAuthError, staged, ws]);
+  }, [ask, busy, clear, clearPendingBg, conversations, ensureConversation, handleActivity, handleTask, markBackgroundPending, notice, onAuthError, resolvePendingAnswer, staged, ws]);
 
   const selectConversation = useCallback(async (id: string | number) => {
+    clearPendingBg();
+    setBusy(false);
     setCurrentConversation(id); setLastConversation(id); setConvoOpen(false);
     try { const body = await apiRetry<ConversationMessagesResponse>(`/conversations/${id}/messages`); dispatch({ type: "hydrate", messages: hydrateHistory(body.messages || []) }); }
     catch (err) { dispatch({ type: "clear" }); notice(`Couldn't load this conversation: ${(err as Error).message}`); }
-  }, [notice]);
-  const newConversation = useCallback(() => { setCurrentConversation(null); clearLastConversation(); dispatch({ type: "clear" }); setConvoOpen(false); }, []);
+  }, [clearPendingBg, notice]);
+  const newConversation = useCallback(() => {
+    clearPendingBg();
+    setBusy(false);
+    setCurrentConversation(null); clearLastConversation(); dispatch({ type: "clear" }); setConvoOpen(false);
+  }, [clearPendingBg]);
 
   useEffect(() => {
     initMermaid();
@@ -93,12 +246,32 @@ export function App() {
     if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=28").catch(() => {});
     const health = async () => { try { const h = await api<{ commit?: string; started_at?: string }>("/health"); const when = h.started_at ? new Date(h.started_at) : null; const parts = [h.commit && `build ${h.commit}`, when && `restarted ${when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`].filter(Boolean).join(" · "); setBuildInfo(parts); setBuildStamp(when ? when.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""); } catch {} };
     void health(); if (getToken()) { ws.connect(); void conversations.refresh(); const remembered = getLastConversation(); if (remembered) void selectConversation(remembered); } else { setAuthHint("Enter your API token to connect."); setSettingsOpen(true); }
-    const onOnline = () => { ws.connect(); void conversations.refresh(); }; window.addEventListener("online", onOnline);
+    const onOnline = () => { ws.connect(); void conversations.refresh(); if (pendingBgRef.current) void resyncPendingRef.current(); };
+    window.addEventListener("online", onOnline);
     const drop = (event: DragEvent) => { event.preventDefault(); appRef.current?.classList.remove("drag-over"); if (event.dataTransfer?.files) void stageFiles(event.dataTransfer.files); };
     const over = (event: DragEvent) => { event.preventDefault(); appRef.current?.classList.add("drag-over"); }; const leave = () => appRef.current?.classList.remove("drag-over");
     const app = appRef.current; app?.addEventListener("drop", drop); app?.addEventListener("dragover", over); app?.addEventListener("dragleave", leave);
     return () => { window.removeEventListener("online", onOnline); app?.removeEventListener("drop", drop); app?.removeEventListener("dragover", over); app?.removeEventListener("dragleave", leave); };
   }, [conversations.refresh, selectConversation, stageFiles, ws.connect]);
+
+  // Re-attach when the PWA returns from iOS suspend / background: reconnect WS
+  // and resync any in-flight reply the aborted SSE left unresolved.
+  resyncPendingRef.current = resyncPending;
+  useEffect(() => {
+    const onForeground = () => {
+      if (!ws.isLive()) ws.connect();
+      if (pendingBgRef.current) void resyncPendingRef.current();
+    };
+    const onVisibility = () => { if (document.visibilityState === "visible") onForeground(); };
+    window.addEventListener("focus", onForeground);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onForeground);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [ws]);
+
+  useEffect(() => () => { clearPendingBg(); }, [clearPendingBg]);
 
   useEffect(() => {
     const viewport = window.visualViewport;

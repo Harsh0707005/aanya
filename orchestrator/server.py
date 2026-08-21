@@ -54,7 +54,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, coding_concurrency, ui, ws_hub
+from . import activity, coding_concurrency, inflight, ui, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -414,6 +414,7 @@ def ask(payload: AskRequest) -> AskResponse:
     rather than holding an HTTP connection open for minutes.
     """
     _ask_enter()
+    inflight.begin(payload.conversation_id)
     try:
         try:
             answer = core_run(
@@ -441,6 +442,7 @@ def ask(payload: AskRequest) -> AskResponse:
             files = get_exchange_trace(exchange_id).get("attachments") or []
         return AskResponse(answer=answer, attachments=files)
     finally:
+        inflight.end(payload.conversation_id)
         _ask_leave()
 
 
@@ -573,13 +575,26 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         print(f"[server] /ask/stream failed: {exc}", file=sys.stderr, flush=True)
                         result["error"] = str(exc)
                     finally:
+                        # Decrement here (inside the worker), NOT in the SSE
+                        # generator — the generator is abandoned when the
+                        # client disconnects (iOS suspend), but this finally
+                        # always runs when core_run finishes.
+                        inflight.end(payload.conversation_id)
                         activity.reset_current(_token)
                         # Unblock the generator if it's waiting on the queue
                         # with nothing left to drain from core_run itself.
                         session.put({"type": "_run_finished"})
 
-                worker = threading.Thread(target=_run, name="ask-stream", daemon=True)
-                worker.start()
+                # Track in-flight BEFORE starting the worker so a reconnecting
+                # client that polls /messages immediately sees processing=true.
+                # Paired with inflight.end in _run's finally (survives SSE cancel).
+                inflight.begin(payload.conversation_id)
+                try:
+                    worker = threading.Thread(target=_run, name="ask-stream", daemon=True)
+                    worker.start()
+                except Exception:
+                    inflight.end(payload.conversation_id)
+                    raise
 
                 run_finished = False
                 while True:

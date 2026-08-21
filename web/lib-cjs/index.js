@@ -26,3 +26,8 @@ module.exports.AanyaPwaUI = {
 };
 
 module.exports.stripAttachedFileBlocks = markdown.stripAttachedFileBlocks;
+
+const chat = require('./chat');
+module.exports.chatReducer = chat.chatReducer;
+module.exports.BACKGROUND_PENDING_TEXT = chat.BACKGROUND_PENDING_TEXT;
+module.exports.BACKGROUND_STILL_WAITING_TEXT = chat.BACKGROUND_STILL_WAITING_TEXT;
