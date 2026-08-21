@@ -251,6 +251,43 @@ Leave `AANYA_SERVER_CA_CERT` unset once the server has a real domain and a
 Let's Encrypt certificate — normal verification against the system trust
 store takes over automatically, nothing to unwind.
 
+## Elastic IP self-association (spot instances)
+
+If aanya-server runs on a spot instance (as this deployment does, on a
+persistent spot request for cost — AWS relaunches a replacement automatically
+on interruption), the replacement gets a fresh instance-id and a fresh
+ephemeral public IP every time. Nothing re-attaches your known Elastic IP to
+it automatically, so the server silently becomes unreachable at its known
+address until someone notices.
+
+`aanya-associate-eip.py` + `aanya-eip-associate.service` close that gap: a
+systemd oneshot service that runs on every boot (`After=network-online.target`)
+and associates a fixed Elastic IP with whatever instance it's running on,
+using the instance's own IAM role credentials (no keys on disk). Idempotent —
+a no-op if already correctly associated.
+
+**One-time setup on a box that will run on spot:**
+1. Allocate an Elastic IP in the console/CLI and note it.
+2. Edit the `EIP = "..."` constant at the top of `aanya-associate-eip.py` to
+   your Elastic IP.
+3. Attach an inline policy to the instance's IAM role granting at least
+   `ec2:AssociateAddress` and `ec2:DescribeAddresses` on `Resource: "*"`
+   (scope further to the specific EIP's ARN if you prefer).
+4. Copy both files onto the instance and enable the service:
+   ```bash
+   sudo cp aanya-associate-eip.py /usr/local/bin/aanya-associate-eip.py
+   sudo chmod 755 /usr/local/bin/aanya-associate-eip.py
+   sudo cp aanya-eip-associate.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now aanya-eip-associate.service
+   ```
+5. Verify: `systemctl status aanya-eip-associate.service` and
+   `journalctl -u aanya-eip-associate.service` should show a successful
+   association. Re-running (`systemctl restart`) at any time is safe.
+
+This only needs to be set up once per instance image/AMI if you bake it in;
+otherwise repeat step 4 after any manual re-provision.
+
 ## Known gaps (deliberate, for now)
 
 - **Background tasks are in-memory** — a restart loses their status/results.

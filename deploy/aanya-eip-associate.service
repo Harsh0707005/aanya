@@ -1,0 +1,14 @@
+[Unit]
+Description=Associate the aanya-server Elastic IP with this instance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/aanya-associate-eip.py
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
