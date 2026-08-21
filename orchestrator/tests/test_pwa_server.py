@@ -396,12 +396,63 @@ def test_list_conversations_filters_out_voice_day_groups(client, monkeypatch):
         {"id": "abc", "kind": "conversation", "title": "real thread", "message_count": 2, "updated_at": None},
         {"id": "day:2026-08-01", "kind": "day", "title": "Voice · Sat Aug 1", "message_count": 5, "updated_at": None},
     ]
-    monkeypatch.setattr(conversations, "list_conversations", lambda: rows)
+    monkeypatch.setattr(conversations, "list_conversations", lambda limit=None, offset=0: rows)
+    monkeypatch.setattr(conversations, "count_conversations", lambda: 1)
     r = c.get("/conversations", headers={**GOOD, **_ip(2)})
     assert r.status_code == 200
     got = r.json()["conversations"]
     assert len(got) == 1
     assert got[0]["id"] == "abc"
+
+
+def test_list_conversations_paginates_with_limit_offset(client, monkeypatch):
+    c, _srv = client
+    calls = {}
+    all_rows = [
+        {"id": f"c{i}", "kind": "conversation", "title": f"t{i}", "message_count": 1, "updated_at": None}
+        for i in range(35)
+    ]
+
+    def fake_list(limit=None, offset=0):
+        calls["limit"] = limit
+        calls["offset"] = offset
+        return all_rows[offset : offset + limit] if limit is not None else all_rows
+
+    monkeypatch.setattr(conversations, "list_conversations", fake_list)
+    monkeypatch.setattr(conversations, "count_conversations", lambda: 35)
+
+    # First page: default limit of 30, offset 0, has_more true.
+    r = c.get("/conversations", headers={**GOOD, **_ip(7)})
+    assert r.status_code == 200
+    body = r.json()
+    assert calls["limit"] == 30 and calls["offset"] == 0
+    assert len(body["conversations"]) == 30
+    assert body["total"] == 35
+    assert body["has_more"] is True
+    assert body["conversations"][0]["id"] == "c0"
+
+    # Second page: explicit offset past the end, has_more false.
+    r = c.get("/conversations?limit=30&offset=30", headers={**GOOD, **_ip(8)})
+    assert r.status_code == 200
+    body = r.json()
+    assert calls["limit"] == 30 and calls["offset"] == 30
+    assert len(body["conversations"]) == 5
+    assert body["has_more"] is False
+
+
+def test_list_conversations_clamps_pagination_params(client, monkeypatch):
+    c, _srv = client
+    calls = {}
+    monkeypatch.setattr(conversations, "list_conversations",
+                        lambda limit=None, offset=0: calls.update(limit=limit, offset=offset) or [])
+    monkeypatch.setattr(conversations, "count_conversations", lambda: 0)
+    r = c.get("/conversations?limit=99999&offset=-5", headers={**GOOD, **_ip(9)})
+    assert r.status_code == 200
+    assert calls["limit"] == 100   # clamped to max
+    assert calls["offset"] == 0    # clamped to 0
+    r = c.get("/conversations?limit=0", headers={**GOOD, **_ip(10)})
+    assert r.status_code == 200
+    assert calls["limit"] == 1     # clamped to min
 
 
 def test_create_conversation_success(client, monkeypatch):

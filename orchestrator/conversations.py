@@ -230,27 +230,35 @@ def _voice_day_groups(conn) -> list[dict]:
     return rows
 
 
-def list_conversations() -> list[dict]:
+def list_conversations(limit: int | None = None, offset: int = 0) -> list[dict]:
     """Real conversations (newest first), then Voice · day groups (newest first).
 
     Each row is a dict with at least: id, title, updated_at, message_count, kind
     ('conversation' | 'day'). Day rows also carry day_start / day_end.
+
+    When ``limit`` is given, the real-conversation query is paginated with
+    LIMIT/OFFSET (day groups are always appended afterwards, so callers that
+    only want real threads should filter by ``kind == 'conversation'`` after
+    paginating). Pass ``limit=None`` for the full list (TUI use).
     """
     conn = _connect()
     if conn is None:
         return []
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
+            sql = """
                 SELECT c.id, c.title, c.updated_at, c.source,
                        COUNT(e.id) AS message_count
                 FROM conversations c
                 LEFT JOIN exchanges e ON e.conversation_id = c.id
                 GROUP BY c.id, c.title, c.updated_at, c.source
                 ORDER BY c.updated_at DESC
-                """
-            )
+            """
+            params: list = []
+            if limit is not None:
+                sql += " LIMIT %s OFFSET %s"
+                params.extend([int(limit), int(offset)])
+            cur.execute(sql, params)
             real = [
                 {
                     "id": r[0],
@@ -269,6 +277,22 @@ def list_conversations() -> list[dict]:
     except Exception as exc:
         print(f"[conversations] warning: failed to list conversations: {exc}", file=sys.stderr)
         return []
+    finally:
+        conn.close()
+
+
+def count_conversations() -> int:
+    """Total number of real conversation threads (used for pagination)."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM conversations")
+            return int(cur.fetchone()[0])
+    except Exception as exc:
+        print(f"[conversations] warning: failed to count conversations: {exc}", file=sys.stderr)
+        return 0
     finally:
         conn.close()
 

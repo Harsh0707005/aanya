@@ -333,8 +333,35 @@ var AanyaMarkdown = (function () {
   };
 })();
 
+// Pure, testable PWA UI helpers (no DOM) — used by the shell below and by
+// the hermetic Node suite (orchestrator/tests/pwa_convo_pager_cases.js).
+const AanyaPwaUI = (function () {
+  function relTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    const mins = Math.round((Date.now() - d.getTime()) / 60000);
+    if (mins < 1) return 'just now';
+    if (mins < 60) return `${mins}m ago`;
+    const hours = Math.round(mins / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.round(hours / 24)}d ago`;
+  }
+
+  function convoItemHTML(r, activeId) {
+    const count = r && r.message_count != null ? r.message_count : 0;
+    const active = !!(r && r.id === activeId);
+    return `<button type="button" class="convo-item${active ? ' active' : ''}">
+      <div class="ci-title">${AanyaMarkdown.escapeHtml((r && r.title) || 'Untitled')}</div>
+      <div class="ci-meta">${count} msg${count === 1 ? '' : 's'} · ${relTime(r && r.updated_at)}</div>
+    </button>`;
+  }
+
+  return { relTime, convoItemHTML };
+})();
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = AanyaMarkdown;
+  module.exports.AanyaPwaUI = AanyaPwaUI;
 }
 
 if (typeof document !== 'undefined') {
@@ -859,24 +886,78 @@ if (typeof document !== 'undefined') {
       });
     }
 
+    // File drag-over state is tracked with a depth counter: dragenter/leave
+    // fire per child element as the cursor moves across nested nodes, so a
+    // naive leave handler clears the highlight mid-hover. The state is also
+    // force-cleared on drop, dragend, and any document-level drag end — a
+    // drop outside the window (or Esc) never fires drop/dragleave on us.
     const dropTargets = [composer, chatEl].filter(Boolean);
+    let dragDepth = 0;
+    const clearDragOver = () => {
+      dragDepth = 0;
+      composer.classList.remove('drag-over');
+    };
+
+    function isFileDrag(e) {
+      const types = e.dataTransfer && e.dataTransfer.types;
+      if (!types) return false;
+      if (typeof types.includes === 'function') return types.includes('Files');
+      if (typeof types.contains === 'function') return types.contains('Files'); // older Safari DOMStringList
+      return false;
+    }
+
+    function filesFromDataTransfer(dt) {
+      const out = [];
+      if (!dt) return out;
+      if (dt.files && dt.files.length) {
+        for (const f of dt.files) out.push(f);
+      }
+      // Some browsers (incl. iOS Safari) expose the dropped file only via
+      // items, not files — fall back so the drop actually attaches.
+      if (dt.items) {
+        for (const item of dt.items) {
+          if (item.kind === 'file' && typeof item.getAsFile === 'function') {
+            const f = item.getAsFile();
+            if (f && !out.some((x) => x.name === f.name && x.size === f.size)) out.push(f);
+          }
+        }
+      }
+      return out;
+    }
+
     dropTargets.forEach((el) => {
-      el.addEventListener('dragover', (e) => {
-        if (!e.dataTransfer || !e.dataTransfer.types.includes('Files')) return;
+      el.addEventListener('dragenter', (e) => {
+        if (!isFileDrag(e)) return;
         e.preventDefault();
+        dragDepth += 1;
         composer.classList.add('drag-over');
       });
-      el.addEventListener('dragleave', (e) => {
-        if (e.target === el || !el.contains(e.relatedTarget)) {
-          composer.classList.remove('drag-over');
-        }
+      el.addEventListener('dragover', (e) => {
+        if (!isFileDrag(e)) return;
+        e.preventDefault(); // required for the drop to be allowed at all
+        composer.classList.add('drag-over');
+      });
+      el.addEventListener('dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) composer.classList.remove('drag-over');
       });
       el.addEventListener('drop', (e) => {
-        if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+        const files = filesFromDataTransfer(e.dataTransfer);
+        if (!files.length) return;
         e.preventDefault();
-        composer.classList.remove('drag-over');
-        stageFiles(e.dataTransfer.files);
+        // #composer sits inside #chat — without this, the bubbled drop
+        // re-runs the handler and stages every file twice.
+        e.stopPropagation();
+        clearDragOver();
+        stageFiles(files);
       });
+      el.addEventListener('dragend', clearDragOver);
+    });
+    // Safety net for drags that end outside our drop zones (released over
+    // another window/app, Esc-cancelled, OS-level end): any drag ending
+    // anywhere must clear the stuck highlight.
+    ['dragend', 'drop'].forEach((evtName) => {
+      document.addEventListener(evtName, clearDragOver, true);
     });
 
     input.addEventListener('paste', (e) => {
@@ -2493,40 +2574,98 @@ if (typeof document !== 'undefined') {
   // Conversations
   // ---------------------------------------------------------------------
 
-  function relTime(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    const mins = Math.round((Date.now() - d.getTime()) / 60000);
-    if (mins < 1) return 'just now';
-    if (mins < 60) return `${mins}m ago`;
-    const hours = Math.round(mins / 60);
-    if (hours < 24) return `${hours}h ago`;
-    return `${Math.round(hours / 24)}d ago`;
+  const relTime = AanyaPwaUI.relTime;
+  const CONVO_PAGE_SIZE = 30;
+  const convoPager = {
+    offset: 0,
+    total: null,
+    hasMore: true,
+    loading: false,
+  };
+  let convoListEpoch = 0; // invalidates a stale loadMore landing after a refresh
+
+  function renderConvoRow(r, activeId) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.innerHTML = AanyaPwaUI.convoItemHTML(r, activeId || currentConversationId);
+    btn.addEventListener('click', () => selectConversation(r.id, r.title));
+    return btn;
   }
 
+  function updateConvoMoreIndicator() {
+    let more = convoList.querySelector('.convo-more');
+    if (convoPager.loading) {
+      if (!more) {
+        more = document.createElement('div');
+        more.className = 'convo-more';
+        convoList.appendChild(more);
+      }
+      more.textContent = 'Loading…';
+    } else if (more) {
+      more.remove();
+    }
+  }
+
+  function shouldLoadMoreConversations() {
+    // ~100px from the bottom of the scrollable list.
+    return convoList.scrollHeight - convoList.scrollTop - convoList.clientHeight <= 100;
+  }
+
+  async function loadMoreConversations() {
+    if (convoPager.loading || !convoPager.hasMore) return;
+    const epoch = convoListEpoch;
+    convoPager.loading = true;
+    updateConvoMoreIndicator();
+    try {
+      const data = await apiRetry(`/conversations?limit=${CONVO_PAGE_SIZE}&offset=${convoPager.offset}`);
+      if (epoch !== convoListEpoch) return; // drawer was refreshed while we fetched
+      const rows = data.conversations || [];
+      convoPager.total = typeof data.total === 'number' ? data.total : convoPager.total;
+      convoPager.offset += rows.length;
+      convoPager.hasMore = typeof data.has_more === 'boolean' ? data.has_more : rows.length >= CONVO_PAGE_SIZE;
+      rows.forEach((r) => convoList.appendChild(renderConvoRow(r, currentConversationId)));
+    } catch (err) {
+      if (isAuthError(err)) {
+        convoPager.hasMore = false;
+        openSettingsWithAuthError(err.message || 'Invalid or expired API token.');
+        return;
+      }
+      addActivityLine(`⚠ couldn't load more conversations: ${err.message}`);
+    } finally {
+      convoPager.loading = false;
+      updateConvoMoreIndicator();
+    }
+  }
+
+  convoList.addEventListener('scroll', () => {
+    if (shouldLoadMoreConversations()) loadMoreConversations();
+  }, { passive: true });
+
   async function refreshConversations(selectId) {
+    // Reset pagination — this is a fresh load of the drawer.
+    convoListEpoch += 1;
+    convoPager.offset = 0;
+    convoPager.total = null;
+    convoPager.hasMore = true;
+    convoPager.loading = false;
     // Don't destroy an already-populated list just because ONE refresh
     // failed — a transient blip shouldn't erase something the user can
     // already see and interact with.
     const hadContent = !!convoList.querySelector('.convo-item');
     if (!hadContent) convoList.innerHTML = '<div class="convo-empty">Loading…</div>';
     try {
-      const data = await apiRetry('/conversations');
+      const data = await apiRetry(`/conversations?limit=${CONVO_PAGE_SIZE}&offset=0`);
       const rows = data.conversations || [];
+      convoPager.total = typeof data.total === 'number' ? data.total : null;
+      convoPager.offset = rows.length;
+      convoPager.hasMore = typeof data.has_more === 'boolean' ? data.has_more : rows.length >= CONVO_PAGE_SIZE;
       if (!rows.length) {
         convoList.innerHTML = '<div class="convo-empty">No conversations yet — send a message to start one.</div>';
         return;
       }
       convoList.innerHTML = '';
-      rows.forEach((r) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'convo-item' + (r.id === (selectId || currentConversationId) ? ' active' : '');
-        btn.innerHTML = `<div class="ci-title">${escapeHtml(r.title || 'Untitled')}</div>
-          <div class="ci-meta">${r.message_count} msg${r.message_count === 1 ? '' : 's'} · ${relTime(r.updated_at)}</div>`;
-        btn.addEventListener('click', () => selectConversation(r.id, r.title));
-        convoList.appendChild(btn);
-      });
+      rows.forEach((r) => convoList.appendChild(renderConvoRow(r, selectId)));
+      updateConvoMoreIndicator();
     } catch (err) {
       if (isAuthError(err)) {
         openSettingsWithAuthError(err.message || 'Invalid or expired API token.');

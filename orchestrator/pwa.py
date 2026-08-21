@@ -48,12 +48,24 @@ class CreateConversationRequest(BaseModel):
 
 
 @router.get("/conversations")
-def list_conversations() -> dict:
+def list_conversations(limit: int = 30, offset: int = 0) -> dict:
     """Real conversation threads only (not the voice 'day' groups — those
-    are unscoped voice history the PWA doesn't create or need to browse)."""
-    rows = conversations.list_conversations()
+    are unscoped voice history the PWA doesn't create or need to browse).
+
+    Paginated for the drawer's infinite scroll: the client requests
+    ?limit=N&offset=M and stops when ``has_more`` is false. ``total`` lets
+    the client reason about the full list without fetching it.
+    """
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    rows = conversations.list_conversations(limit=limit, offset=offset)
     real = [r for r in rows if r.get("kind") == "conversation"]
-    return {"conversations": real}
+    total = conversations.count_conversations()
+    return {
+        "conversations": real,
+        "total": total,
+        "has_more": offset + len(real) < total,
+    }
 
 
 @router.post("/conversations")
