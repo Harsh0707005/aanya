@@ -145,13 +145,27 @@ def test_api_responses_have_no_store(client):
     assert r.headers.get("expires") == "0"
 
 
+def test_health_reports_started_at_and_commit(client):
+    """The PWA's Settings dialog surfaces these as a live "was my fix
+    actually deployed" signal — must always include a parseable
+    started_at even when git metadata (commit) isn't available (e.g. a
+    non-git checkout, or the git binary missing)."""
+    c, _ = client
+    body = c.get("/health").json()
+    assert "started_at" in body
+    from datetime import datetime
+
+    datetime.fromisoformat(body["started_at"])  # raises if not a real ISO timestamp
+    assert "commit" in body  # may be None off a non-git checkout, but the key exists
+
+
 def test_index_html_has_cache_busting(client):
     c, _ = client
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=13" in html
-    assert "styles.css?v=13" in html
+    assert "app.js?v=15" in html
+    assert "styles.css?v=15" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):

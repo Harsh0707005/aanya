@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '14';
+  const SHELL_VERSION = '15';
 
   const LS = {
     token: 'aanya_token',
@@ -478,6 +478,7 @@ if (typeof document !== 'undefined') {
   const settingsClose = $('#settings-close');
   const settingsSave = $('#settings-save');
   const settingsAuthHint = $('#settings-auth-hint');
+  const settingsBuildInfo = $('#settings-build-info');
   const tokenInput = $('#token-input');
   const baseUrlInput = $('#base-url-input');
   const speakToggle = $('#speak-toggle');
@@ -729,34 +730,41 @@ if (typeof document !== 'undefined') {
   // ---------------------------------------------------------------------
   // Mobile viewport handling.
   //
-  // iOS Safari (especially an installed/standalone PWA) resizes the *visual*
-  // viewport — not the layout viewport — when the on-screen keyboard opens/
-  // closes, and can leave the layout viewport scrolled after a lock/unlock
-  // cycle. 100dvh on its own doesn't reliably track either of those, which
-  // is what produces a black gap above the header or dead space below the
-  // composer. Track window.visualViewport ourselves and drive #app's real
-  // height from it (--app-height, read by #app in styles.css); html/body are
-  // pinned via position:fixed so the outer page itself can never end up
-  // scrolled/offset in the first place.
+  // iOS Safari resizes the *visual* viewport — not the layout viewport —
+  // when the on-screen keyboard opens/closes, and can leave the layout
+  // viewport scrolled after a lock/unlock cycle. html/body are pinned via
+  // position:fixed so the outer page itself can never end up scrolled/
+  // offset; #app's real height (--app-height) is driven from here.
+  //
+  // A height-comparison heuristic (correct visualViewport unless it's only
+  // a LITTLE shorter than window.innerHeight) was tried first and reported
+  // to still leave dead space below the composer, but ONLY in the
+  // installed/standalone home-screen PWA, never in an ordinary Safari tab.
+  // That is consistent with standalone mode's innerHeight/visualViewport
+  // BOTH under-reporting by the same spurious amount at rest (no browser
+  // chrome to tell them apart by) — a height-only heuristic can't
+  // distinguish that from a real keyboard when both signals agree.
+  //
+  // Fixed properly instead: don't infer "is a keyboard open" from a height
+  // comparison at all. Track it directly from focus/blur on the one input
+  // that can ever raise a keyboard here (#input). At rest (not focused),
+  // #app always uses the full layout-viewport height — never
+  // visualViewport — so a standalone-mode reporting quirk at rest can no
+  // longer produce a dead zone. Only while #input is genuinely focused do
+  // we switch to tracking visualViewport, to shrink #app around a real
+  // keyboard and keep the composer visible above it.
   // ---------------------------------------------------------------------
 
-  // A real on-screen keyboard shrinks the visual viewport by a LOT (roughly
-  // 200-350px on any iPhone) — nowhere near enough room for a false positive.
-  // Below this, treat a vv.height < innerHeight gap as viewport-reporting
-  // noise (observed live: standalone-PWA launch can report a visualViewport
-  // a small amount short of the true screen height and never correct
-  // itself, since no further resize event ever fires at rest) rather than a
-  // keyboard, and fall back to the full layout-viewport height — which is
-  // what left a permanent dead zone below the composer, matching #app to a
-  // too-short height with the plain body background showing through below.
-  const KEYBOARD_SHRINK_THRESHOLD = 150;
+  let keyboardLikelyOpen = false;
 
   function syncViewportHeight() {
     const vv = window.visualViewport;
-    const layoutH = window.innerHeight;
-    let h = vv ? vv.height : layoutH;
-    if (vv && layoutH - h < KEYBOARD_SHRINK_THRESHOLD) h = layoutH;
-    const top = vv ? vv.offsetTop : 0;
+    let h = window.innerHeight;
+    let top = 0;
+    if (vv && keyboardLikelyOpen) {
+      h = vv.height;
+      top = vv.offsetTop;
+    }
     document.documentElement.style.setProperty('--app-height', `${h}px`);
     document.documentElement.style.setProperty('--app-top', `${top}px`);
     // The layout viewport can end up scrolled behind the pinned shell after
@@ -764,24 +772,37 @@ if (typeof document !== 'undefined') {
     if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
   }
 
+  input?.addEventListener('focus', () => {
+    keyboardLikelyOpen = true;
+    syncViewportHeight();
+  });
+  input?.addEventListener('blur', () => {
+    keyboardLikelyOpen = false;
+    syncViewportHeight();
+  });
+
   syncViewportHeight();
   if (window.visualViewport) {
+    // Only meaningful while keyboardLikelyOpen — a resting-state resize
+    // (rotation, split view, etc.) is caught by the plain window listeners
+    // below via window.innerHeight instead.
     window.visualViewport.addEventListener('resize', syncViewportHeight);
     window.visualViewport.addEventListener('scroll', syncViewportHeight);
-  } else {
-    window.addEventListener('resize', syncViewportHeight);
   }
+  window.addEventListener('resize', syncViewportHeight);
   window.addEventListener('orientationchange', () => setTimeout(syncViewportHeight, 60));
   // Screen lock/unlock and app-switch-back both fire these — iOS can report
-  // a stale visualViewport size for a beat after either.
+  // a stale visualViewport size for a beat after either, and a keyboard
+  // that was open before backgrounding is always closed on return.
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) setTimeout(syncViewportHeight, 60);
+    if (document.hidden) return;
+    keyboardLikelyOpen = false;
+    setTimeout(syncViewportHeight, 60);
   });
-  window.addEventListener('pageshow', () => setTimeout(syncViewportHeight, 60));
-  // Standalone-PWA cold launch: visualViewport can take a beat to settle
-  // and nothing else re-fires resize if it settles wrong — re-check a few
-  // times shortly after load rather than trusting the very first reading.
-  [150, 400, 900].forEach((ms) => setTimeout(syncViewportHeight, ms));
+  window.addEventListener('pageshow', () => {
+    keyboardLikelyOpen = false;
+    setTimeout(syncViewportHeight, 60);
+  });
 
   function stripMarkdownForSpeech(text) {
     return text
@@ -2638,6 +2659,31 @@ if (typeof document !== 'undefined') {
   // Settings
   // ---------------------------------------------------------------------
 
+  // Shows when the SERVER process last (re)started — this deploy pipeline
+  // restarts the process on every push, so this is a live, verifiable
+  // "was my fix actually deployed" signal instead of trusting the shell
+  // version alone (which only proves the STATIC files reloaded, not that
+  // the server-side process behind them is the new build).
+  async function refreshBuildInfo() {
+    if (!settingsBuildInfo) return;
+    try {
+      const health = await api('/health');
+      const parts = [];
+      if (health.commit) parts.push(`build ${health.commit}`);
+      if (health.started_at) {
+        const when = new Date(health.started_at);
+        if (!Number.isNaN(when.getTime())) {
+          parts.push(`restarted ${when.toLocaleString(undefined, {
+            dateStyle: 'medium', timeStyle: 'short',
+          })}`);
+        }
+      }
+      settingsBuildInfo.textContent = parts.join(' · ');
+    } catch (_) {
+      settingsBuildInfo.textContent = '';
+    }
+  }
+
   async function openSettings(authMessage) {
     if (settingsAuthHint) {
       if (authMessage) {
@@ -2653,6 +2699,7 @@ if (typeof document !== 'undefined') {
     speakToggle.checked = getSpeak();
     concurrencyInput.value = String(loadedConcurrencyLimit);
     settingsDialog.showModal();
+    refreshBuildInfo();
     if (!getToken()) return;
     try {
       const status = await api('/settings/coding-concurrency');

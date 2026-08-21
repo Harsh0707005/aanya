@@ -39,10 +39,12 @@ import json
 import os
 import queue
 import secrets
+import subprocess
 import sys
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -101,6 +103,35 @@ deploy_queue = DeployQueue(
     in_flight=_ask_busy,
     active_tasks=lambda: len(task_runner.registry().active()),
 )
+
+# Process start time — this pipeline restarts the process on every deploy
+# (see autodeploy.py), so this doubles as "when was this build last
+# deployed/restarted", surfaced via /health for the PWA's "last updated"
+# indicator. Captured once at import, not per-request.
+_STARTED_AT = datetime.now(timezone.utc).isoformat()
+
+
+def _git_commit() -> str | None:
+    """Short HEAD hash of the deployed checkout, cached after the first read
+    (it cannot change without a process restart in this deploy pipeline)."""
+    if _git_commit._cache is not None:
+        return _git_commit._cache or None
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        commit = out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        commit = ""
+    _git_commit._cache = commit
+    return commit or None
+
+
+_git_commit._cache = None
 
 class PwaStaticFiles(StarletteStaticFiles):
     """StaticFiles — cache headers applied globally by middleware."""
@@ -304,6 +335,8 @@ def health() -> dict:
         "platform": sys.platform,
         "excluded_tools": sorted(headless_excluded_tools()),
         "database": bool(os.environ.get("DATABASE_URL")),
+        "started_at": _STARTED_AT,
+        "commit": _git_commit(),
     }
 
 
