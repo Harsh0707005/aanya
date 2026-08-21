@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '21';
+  const SHELL_VERSION = '22';
 
   const LS = {
     token: 'aanya_token',
@@ -581,6 +581,32 @@ if (typeof document !== 'undefined') {
     renderAttachmentStrip();
   }
 
+  // FastAPI's OWN request-validation failures (a malformed multipart body, a
+  // missing/misnamed form field, a body the reverse proxy or framework
+  // rejects before our handler ever runs) return {"detail": [{loc, msg,
+  // type}, ...]} — an ARRAY of objects, not the plain string our own
+  // handlers raise. `new Error(anArrayOfObjects)` stringifies it via
+  // ToString(), which is exactly how a real upload failure rendered as the
+  // literal text "[object Object]" in the attachment chip (reported live,
+  // screenshotted) instead of any usable reason. This normalizes every
+  // shape `detail`/`error` can come back as into one readable string.
+  function describeErrorBody(body, status) {
+    const d = body && (body.detail ?? body.error);
+    if (typeof d === 'string' && d) return d;
+    if (Array.isArray(d) && d.length) {
+      const first = d[0];
+      if (first && typeof first === 'object') {
+        const where = Array.isArray(first.loc) ? first.loc.join('.') : '';
+        if (first.msg) return where ? `${where}: ${first.msg}` : String(first.msg);
+      }
+      return JSON.stringify(d).slice(0, 200);
+    }
+    if (d && typeof d === 'object') {
+      return d.msg || d.message || JSON.stringify(d).slice(0, 200);
+    }
+    return `HTTP ${status}`;
+  }
+
   async function uploadAttachmentFile(file) {
     if (!getToken()) throw new Error('API token required');
     const form = new FormData();
@@ -596,12 +622,15 @@ if (typeof document !== 'undefined') {
       err.isNetworkError = true;
       throw err;
     }
-    const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const err = new Error(body.detail || body.error || `HTTP ${res.status}`);
+      const body = await res.json().catch(() => null);
+      const err = new Error(describeErrorBody(body, res.status));
       err.status = res.status;
       throw err;
     }
+    const body = await res.json().catch(() => {
+      throw new Error('server sent a non-JSON response');
+    });
     return body;
   }
 
@@ -2414,8 +2443,10 @@ if (typeof document !== 'undefined') {
       addActivityLine('⚠ wait for attachments to finish uploading.');
       return;
     }
-    if (attachmentItems.some((a) => a.error)) {
-      addActivityLine('⚠ remove failed attachments before sending.');
+    const failed = attachmentItems.find((a) => a.error);
+    if (failed) {
+      const name = (failed.file && failed.file.name) || 'a file';
+      addActivityLine(`⚠ ${name} failed to attach: ${failed.error} — remove it before sending.`);
       return;
     }
 

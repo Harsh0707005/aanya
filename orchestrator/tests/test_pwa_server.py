@@ -50,6 +50,24 @@ def _parse_sse(text: str) -> list[dict]:
 # ---------------------------------------------------------------------
 
 
+def test_attachment_upload_error_never_renders_as_object_object(client):
+    """Reported live with a screenshot: a failed attachment showed the
+    literal text "[object Object]" instead of any usable reason. Cause:
+    FastAPI's OWN request-validation failures return {"detail": [{loc, msg,
+    type}, ...]} — an array of objects — while our own handlers only ever
+    raise a plain string detail. `new Error(anArrayOfObjects)` stringifies
+    it via the array's default toString, producing exactly that text.
+    describeErrorBody() must normalize every shape into a real string."""
+    c, _ = client
+    js = c.get("/app.js").text
+    assert "function describeErrorBody" in js
+    # Must actually be USED by the upload path, not just defined.
+    assert "describeErrorBody(body, res.status)" in js
+    # Must handle the array-of-objects shape specifically (FastAPI's 422s).
+    assert "Array.isArray(d)" in js
+    assert "first.loc" in js and "first.msg" in js
+
+
 def test_index_serves_pwa_shell(client):
     c, _ = client
     r = c.get("/")
@@ -288,8 +306,8 @@ def test_index_html_has_cache_busting(client):
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=21" in html
-    assert "styles.css?v=21" in html
+    assert "app.js?v=22" in html
+    assert "styles.css?v=22" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):
