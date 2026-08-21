@@ -312,6 +312,10 @@ body {
 .thought-step.kind-tool-done .ts-status { color: var(--success); }
 .thought-step.kind-tool-fail .ts-status { color: var(--danger); }
 .thought-step > summary {
+  /* Full-width row (icon + body). Explicit placement so the row can't be
+     auto-placed into the 18px icon column, which crushes its text to one
+     character per line on some engines. */
+  grid-column: 1 / -1;
   display: grid;
   grid-template-columns: 18px 1fr;
   gap: 8px;
@@ -321,8 +325,14 @@ body {
 }
 .thought-step > summary::-webkit-details-marker { display: none; }
 .thought-step .ts-detail {
+  /* Own full-width row beneath the summary — never auto-placed into the
+     18px icon column (where the console would be ~0px wide and pre-wrap
+     text would stack one character per line). */
+  grid-column: 1 / -1;
   margin: 0 12px 8px 38px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 6px;
 }
 .thought-step:not([open]) .ts-detail { display: none; }
