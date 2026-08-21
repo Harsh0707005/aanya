@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '17';
+  const SHELL_VERSION = '18';
 
   const LS = {
     token: 'aanya_token',
@@ -759,29 +759,46 @@ if (typeof document !== 'undefined') {
     document.documentElement.style.setProperty('--kb-inset', `${Math.max(0, Math.round(px))}px`);
   }
 
+  // iOS "scrolls" a fixed page by sliding the VISUAL viewport down inside the
+  // layout viewport (vv.offsetTop > 0) to reveal a focused input. That is what
+  // dragged the top bar off-screen. Once the shell shrinks above the keyboard
+  // the input is already visible, so any offset left over is spurious — undo
+  // it so the top bar stays pinned exactly like a native app's.
+  function pinToTop() {
+    if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
+  }
+
   function syncKeyboardInset() {
     const vv = window.visualViewport;
     if (!keyboardOpen || !vv) {
       setKeyboardInset(0);
+      pinToTop();
       return;
     }
-    // How much of the layout viewport the keyboard is covering.
+    // How much of the layout viewport the keyboard is covering. offsetTop is
+    // included so a mid-animation offset doesn't over-report the coverage.
     const covered = window.innerHeight - (vv.height + vv.offsetTop);
     setKeyboardInset(covered);
+    pinToTop();
   }
 
   function closeKeyboardState() {
     keyboardOpen = false;
     setKeyboardInset(0);
-    // The layout viewport can end up scrolled behind the pinned shell after
-    // the keyboard animates or the screen locks/unlocks — snap it back.
-    if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
+    pinToTop();
   }
 
   input?.addEventListener('focus', () => {
     keyboardOpen = true;
-    // The keyboard animates in; visualViewport is not yet correct on focus.
-    [50, 200, 450].forEach((ms) => setTimeout(syncKeyboardInset, ms));
+    // The keyboard animates in over ~250-400ms and visualViewport is not yet
+    // correct at focus time, so re-measure across the animation instead of
+    // trusting a single early reading.
+    [0, 50, 150, 300, 500].forEach((ms) => setTimeout(() => {
+      syncKeyboardInset();
+      // Keep the newest message in view as the shell shrinks — a chat that
+      // silently scrolls away from the latest line feels broken.
+      scrollChatToEnd();
+    }, ms));
   });
   input?.addEventListener('blur', closeKeyboardState);
 
@@ -790,6 +807,7 @@ if (typeof document !== 'undefined') {
     window.visualViewport.addEventListener('resize', syncKeyboardInset);
     window.visualViewport.addEventListener('scroll', syncKeyboardInset);
   }
+  window.addEventListener('scroll', pinToTop, { passive: true });
   window.addEventListener('orientationchange', () => setTimeout(syncKeyboardInset, 120));
   // A keyboard that was open before backgrounding is always closed on return.
   document.addEventListener('visibilitychange', () => {

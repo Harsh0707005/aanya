@@ -177,11 +177,11 @@ def test_build_stamp_is_visible_without_opening_settings(client):
 
 def test_app_shell_height_comes_from_no_measurement_at_all(client):
     """Regression guard for the standalone-PWA dead-zone bug, which survived
-    three fixes. #app must be stretched between top:0 and bottom:0 with NO
-    height property — not a JS-set height (two attempts, both failed on a
-    real device) and not 100dvh (also confirmed short in the installed
-    standalone PWA). Keyboard avoidance is additive padding (--kb-inset) on
-    #composer instead, which cannot shrink the shell however wrong it is."""
+    three fixes. #app must be stretched between top and bottom with NO height
+    property — not a JS-set height (two attempts, both failed on a real
+    device) and not 100dvh (also confirmed short in the installed standalone
+    PWA). The only runtime input is --kb-inset on `bottom`, which defaults to
+    0px, so a bad keyboard reading can never affect the resting shell."""
     import re
 
     c, _ = client
@@ -190,8 +190,10 @@ def test_app_shell_height_comes_from_no_measurement_at_all(client):
     # Strip /* ... */ comments — this rule's own comment explains WHY there is
     # no height, so a naive substring check would match its prose.
     decls = re.sub(r"/\*.*?\*/", "", app_rule, flags=re.S)
-    assert "bottom: 0" in decls
     assert "top: 0" in decls
+    # bottom is the keyboard inset, which defaults to 0px — so at rest this is
+    # a plain `bottom: 0` and the shell still depends on no measurement.
+    assert "bottom: var(--kb-inset, 0px)" in decls
     assert "height" not in decls, f"#app must not set a height: {decls!r}"
     assert "dvh" not in decls
 
@@ -203,6 +205,23 @@ def test_app_shell_height_comes_from_no_measurement_at_all(client):
     assert "--app-height" not in js
     assert "--app-top" not in js
     assert "--kb-inset" in js
+
+
+def test_message_input_font_is_at_least_16px(client):
+    """iOS Safari force-zooms the page when focusing an input whose font is
+    under 16px, and ignores maximum-scale/user-scalable for accessibility —
+    so this cannot be blocked from the viewport meta. That zoom made the
+    whole shell (top bar included) pannable as soon as the keyboard opened.
+    #input previously inherited the body's 15.5px, which was enough."""
+    import re
+
+    c, _ = client
+    css = c.get("/styles.css").text
+    rule = css.split("#input {", 1)[1].split("}", 1)[0]
+    decls = re.sub(r"/\*.*?\*/", "", rule, flags=re.S)
+    match = re.search(r"font-size:\s*([\d.]+)px", decls)
+    assert match, f"#input must set an explicit font-size: {decls!r}"
+    assert float(match.group(1)) >= 16, "iOS zooms inputs under 16px"
 
 
 def test_viewport_diagnostics_are_available(client):
@@ -222,8 +241,8 @@ def test_index_html_has_cache_busting(client):
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=17" in html
-    assert "styles.css?v=17" in html
+    assert "app.js?v=18" in html
+    assert "styles.css?v=18" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):

@@ -78,7 +78,14 @@ body {
   left: 0;
   right: 0;
   top: 0;
-  bottom: 0;
+  /* --kb-inset is 0px at rest, so this is a plain `bottom: 0` and the shell
+     depends on no measurement at all (see above). While the keyboard is up
+     it becomes the covered height, shrinking the shell to sit ON TOP of the
+     keyboard. That is what makes this behave like a native app: the composer
+     is already inside the visible area when focus lands, so iOS never needs
+     to auto-scroll the page to reveal it — which is what used to drag the
+     top bar and everything else out of place. */
+  bottom: var(--kb-inset, 0px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -476,7 +483,9 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 10px calc(var(--safe-r) + 10px) calc(var(--safe-b) + var(--kb-inset) + 10px) calc(var(--safe-l) + 10px);
+  /* No --kb-inset here: the SHELL shrinks above the keyboard (see #app), so
+     the composer is already clear of it. Adding it here too would double up. */
+  padding: 10px calc(var(--safe-r) + 10px) calc(var(--safe-b) + 10px) calc(var(--safe-l) + 10px);
   border-top: 1px solid var(--line);
   background: var(--bg-elevated);
 }
@@ -641,7 +650,16 @@ body {
   flex: 1;
   min-width: 0;
   resize: none;
-  font: inherit; color: var(--text); background: var(--panel);
+  font: inherit;
+  /* MUST stay >= 16px. iOS Safari force-zooms the page when focusing any
+     input with a smaller font, and it ignores maximum-scale/user-scalable
+     for accessibility — so the zoom cannot be blocked via the viewport meta.
+     That zoom is what made the whole shell (top bar included) pannable the
+     moment the keyboard opened: once zoomed, the visual viewport is smaller
+     than the layout viewport, so the page becomes draggable. Inheriting the
+     body's 15.5px was enough to trigger it. */
+  font-size: 16px;
+  color: var(--text); background: var(--panel);
   border: 1px solid var(--line); border-radius: 18px;
   padding: 10px 15px; max-height: 140px; line-height: 1.4;
 }
