@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '20';
+  const SHELL_VERSION = '21';
 
   const LS = {
     token: 'aanya_token',

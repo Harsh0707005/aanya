@@ -775,15 +775,15 @@ body {
 .text-btn { font: inherit; font-size: 13px; border: none; background: none; color: var(--text-dim); cursor: pointer; padding: 6px 8px; border-radius: 6px; }
 .text-btn:active { color: var(--text); }
 /* #settings-close carries `autofocus` (see index.html) purely to keep
-   showModal() off the API token field — it draws the browser's default
-   focus rectangle around the button on open even though nothing was
-   actually navigated to it via keyboard/switch control. A visible ring is
-   right when focus reflects real keyboard navigation (kept for
-   :focus-visible in general, e.g. tabbing through Settings) but wrong for
-   one that fires on every single open — replaced with a quieter tint that
-   still shows SOMETHING is focused (accessibility) without reading as a
-   rendering glitch. */
-#settings-close:focus { outline: none; background: var(--accent-soft); }
+   showModal() off the API token field. That draws a visible focus
+   indicator on the button on every single open — first the browser's
+   default outline, then (an overcorrection) a background tint that read as
+   its own ugly color box on a real device. Neither belongs here: this
+   focus never came from real keyboard/switch-control navigation, so there
+   is nothing for it to indicate. Plain `outline: none`, nothing added in
+   its place. :focus-visible is untouched below it, so Tab-navigating here
+   for real still shows a ring — only the autofocus-on-open case is silent. */
+#settings-close:focus { outline: none; }
 #settings-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .drawer-close {
   flex: 0 0 auto; width: 34px; height: 34px;
