@@ -334,7 +334,7 @@ var AanyaMarkdown = (function () {
 })();
 
 // Pure, testable PWA UI helpers (no DOM) — used by the shell below and by
-// the hermetic Node suite (orchestrator/tests/pwa_convo_pager_cases.js).
+// the hermetic Node suite (orchestrator/tests/pwa_*_cases.js).
 const AanyaPwaUI = (function () {
   function relTime(iso) {
     if (!iso) return '';
@@ -356,7 +356,70 @@ const AanyaPwaUI = (function () {
     </button>`;
   }
 
-  return { relTime, convoItemHTML };
+  function looksLikeImage(file) {
+    const ct = (file && file.type) || '';
+    if (ct.startsWith('image/')) return true;
+    const name = (file && file.name) || '';
+    return /\.(png|jpe?g|gif|webp|svg)$/i.test(name);
+  }
+
+  // POST /upload requires the multipart field to be named exactly `file`
+  // (orchestrator/pwa.py: `file: UploadFile = File(...)`). Always pass the
+  // filename as the 3rd FormData.append arg so a Blob without .name still
+  // arrives as a file part, not a plain form string.
+  function buildUploadFormData(file) {
+    const form = new FormData();
+    if (!file) return form;
+    const filename = (file.name && String(file.name)) || 'upload';
+    form.append('file', file, filename);
+    return form;
+  }
+
+  // DataTransfer File objects (esp. from item.getAsFile() — the fa38272
+  // iOS Safari fallback) can stop yielding readable bytes once the drop
+  // event's call stack finishes. Pinning via slice() while still inside
+  // that stack keeps a stable Blob/File for the later async upload; an
+  // unreadable/empty body is what FastAPI reports as "body.file: Field
+  // required" (no parsable multipart file part).
+  function pinDroppedFile(file) {
+    if (!file || typeof file.slice !== 'function') return file || null;
+    const type = file.type || 'application/octet-stream';
+    const name = (file.name && String(file.name)) || 'upload';
+    const pinned = file.slice(0, file.size, type);
+    if (typeof File === 'function') {
+      try {
+        return new File([pinned], name, {
+          type,
+          lastModified: file.lastModified || Date.now(),
+        });
+      } catch (_) { /* older engines — Blob is enough for FormData */ }
+    }
+    return pinned;
+  }
+
+  // Never surface raw FastAPI/Pydantic validation text ("body.file: Field
+  // required", "body: field required") in the chat UI — map those to a
+  // short human phrase. Other errors stay as their readable message.
+  function humanizeUploadError(raw, file) {
+    const s = String(raw || '').trim();
+    const isImg = looksLikeImage(file);
+    const fallback = isImg ? 'Image upload failed' : 'File upload failed';
+    if (!s) return fallback;
+    if (/body\.file|field required|value_error|type_error|validation error/i.test(s)) {
+      return fallback;
+    }
+    if (/^body\b/i.test(s)) return fallback;
+    return s;
+  }
+
+  return {
+    relTime,
+    convoItemHTML,
+    looksLikeImage,
+    buildUploadFormData,
+    pinDroppedFile,
+    humanizeUploadError,
+  };
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
@@ -380,7 +443,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '26';
+  const SHELL_VERSION = '27';
 
   const LS = {
     token: 'aanya_token',
@@ -657,8 +720,12 @@ if (typeof document !== 'undefined') {
 
   async function uploadAttachmentFile(file) {
     if (!getToken()) throw new Error('API token required');
-    const form = new FormData();
-    form.append('file', file, file.name || 'upload');
+    const form = AanyaPwaUI.buildUploadFormData(file);
+    // Defensive: never POST an empty multipart — that is exactly the
+    // "body.file: Field required" 422 from FastAPI.
+    if (typeof form.get === 'function' && !form.get('file')) {
+      throw new Error(AanyaPwaUI.humanizeUploadError('body.file: Field required', file));
+    }
     let res;
     try {
       res = await fetch(apiUrl('/upload'), {
@@ -672,7 +739,9 @@ if (typeof document !== 'undefined') {
     }
     if (!res.ok) {
       const body = await res.json().catch(() => null);
-      const err = new Error(describeErrorBody(body, res.status));
+      const err = new Error(
+        AanyaPwaUI.humanizeUploadError(describeErrorBody(body, res.status), file),
+      );
       err.status = res.status;
       throw err;
     }
@@ -683,7 +752,14 @@ if (typeof document !== 'undefined') {
   }
 
   async function stageFiles(fileList) {
-    const files = [...(fileList || [])].filter((f) => f && f.size > 0);
+    // Pin EVERY file synchronously before the first await. Drop/paste
+    // DataTransfer files (and getAsFile() results) can go stale once the
+    // originating event handler returns; file-picker Files are stable but
+    // pinning them is harmless and keeps one code path.
+    const files = [...(fileList || [])]
+      .filter((f) => f && f.size > 0)
+      .map((f) => AanyaPwaUI.pinDroppedFile(f) || f)
+      .filter((f) => f && f.size > 0);
     if (!files.length) return;
     clearEmptyState();
 
@@ -705,7 +781,10 @@ if (typeof document !== 'undefined') {
         item.uploading = false;
       } catch (err) {
         item.uploading = false;
-        item.error = err.message || 'upload failed';
+        item.error = AanyaPwaUI.humanizeUploadError(
+          err && err.message ? err.message : 'upload failed',
+          file,
+        );
       }
       renderAttachmentStrip();
     }
@@ -1772,7 +1851,14 @@ if (typeof document !== 'undefined') {
     el.classList.add('msg-error');
     // Keep thoughts if any were streamed, but drop the typing bubble chrome.
     const bubble = el.querySelector('.bubble');
-    if (bubble) bubble.textContent = message;
+    // Never paint raw FastAPI validation text into the bubble (e.g.
+    // "body.file: Field required" from a failed upload/send).
+    if (bubble) {
+      const raw = String(message || '').trim() || 'something went wrong';
+      bubble.textContent = /body\.file|field required|value_error|type_error|^body\b/i.test(raw)
+        ? AanyaPwaUI.humanizeUploadError(raw, null)
+        : raw;
+    }
     collapseThoughts(el);
     if (activeThoughtsEl === el) activeThoughtsEl = null;
     scrollChatToEnd();
@@ -2801,7 +2887,8 @@ if (typeof document !== 'undefined') {
     const failed = attachmentItems.find((a) => a.error);
     if (failed) {
       const name = (failed.file && failed.file.name) || 'a file';
-      addActivityLine(`⚠ ${name} failed to attach: ${failed.error} — remove it before sending.`);
+      const why = AanyaPwaUI.humanizeUploadError(failed.error, failed.file);
+      addActivityLine(`⚠ ${name} failed to attach: ${why} — remove it before sending.`);
       return;
     }
 

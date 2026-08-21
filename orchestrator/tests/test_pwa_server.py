@@ -58,7 +58,8 @@ def test_attachment_upload_error_never_renders_as_object_object(client):
     type}, ...]} — an array of objects — while our own handlers only ever
     raise a plain string detail. `new Error(anArrayOfObjects)` stringifies
     it via the array's default toString, producing exactly that text.
-    describeErrorBody() must normalize every shape into a real string."""
+    describeErrorBody() must normalize every shape into a real string, and
+    humanizeUploadError must map raw validation text away from the UI."""
     c, _ = client
     js = c.get("/app.js").text
     assert "function describeErrorBody" in js
@@ -67,6 +68,11 @@ def test_attachment_upload_error_never_renders_as_object_object(client):
     # Must handle the array-of-objects shape specifically (FastAPI's 422s).
     assert "Array.isArray(d)" in js
     assert "first.loc" in js and "first.msg" in js
+    # Drag-drop / 422 validation noise must not reach the chip or bubble.
+    assert "humanizeUploadError" in js
+    assert "Image upload failed" in js
+    assert "buildUploadFormData" in js
+    assert "pinDroppedFile" in js
 
 
 def test_index_serves_pwa_shell(client):
