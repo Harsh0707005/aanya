@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '13';
+  const SHELL_VERSION = '14';
 
   const LS = {
     token: 'aanya_token',
@@ -740,9 +740,22 @@ if (typeof document !== 'undefined') {
   // scrolled/offset in the first place.
   // ---------------------------------------------------------------------
 
+  // A real on-screen keyboard shrinks the visual viewport by a LOT (roughly
+  // 200-350px on any iPhone) — nowhere near enough room for a false positive.
+  // Below this, treat a vv.height < innerHeight gap as viewport-reporting
+  // noise (observed live: standalone-PWA launch can report a visualViewport
+  // a small amount short of the true screen height and never correct
+  // itself, since no further resize event ever fires at rest) rather than a
+  // keyboard, and fall back to the full layout-viewport height — which is
+  // what left a permanent dead zone below the composer, matching #app to a
+  // too-short height with the plain body background showing through below.
+  const KEYBOARD_SHRINK_THRESHOLD = 150;
+
   function syncViewportHeight() {
     const vv = window.visualViewport;
-    const h = vv ? vv.height : window.innerHeight;
+    const layoutH = window.innerHeight;
+    let h = vv ? vv.height : layoutH;
+    if (vv && layoutH - h < KEYBOARD_SHRINK_THRESHOLD) h = layoutH;
     const top = vv ? vv.offsetTop : 0;
     document.documentElement.style.setProperty('--app-height', `${h}px`);
     document.documentElement.style.setProperty('--app-top', `${top}px`);
@@ -765,6 +778,10 @@ if (typeof document !== 'undefined') {
     if (!document.hidden) setTimeout(syncViewportHeight, 60);
   });
   window.addEventListener('pageshow', () => setTimeout(syncViewportHeight, 60));
+  // Standalone-PWA cold launch: visualViewport can take a beat to settle
+  // and nothing else re-fires resize if it settles wrong — re-check a few
+  // times shortly after load rather than trusting the very first reading.
+  [150, 400, 900].forEach((ms) => setTimeout(syncViewportHeight, ms));
 
   function stripMarkdownForSpeech(text) {
     return text
