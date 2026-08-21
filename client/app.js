@@ -1489,7 +1489,13 @@ if (typeof document !== 'undefined') {
     lastTaskSnapshot.forEach((t) => {
       const id = t.id;
       let el = findMessageForTask(id);
-      if (!el && !TERMINAL_TASK.has(t.status)) {
+      // Same fallback for a task that's ALREADY terminal by the time this
+      // snapshot arrives (e.g. reconnecting well after it finished, or it
+      // never got a chip established before a disconnect) — without this,
+      // a finished task with nowhere to land was silently dropped, leaving
+      // the chat bubble stuck on the manager's original "started" ack
+      // forever even though the real result was sitting right here.
+      if (!el) {
         const cid = t.conversation_id ? String(t.conversation_id) : '';
         if (cid && cid === String(currentConversationId || '')) {
           el = lastBackgroundAckMessage();

@@ -442,7 +442,10 @@ def test_ask_stream_passes_conversation_id_through(client, monkeypatch):
 # ---------------------------------------------------------------------
 
 
-def test_format_pwa_messages_groups_worker_result_onto_parent():
+def test_format_pwa_messages_groups_worker_result_onto_parent(monkeypatch):
+    # find_by_local_id hits the real DB otherwise -- make these tests
+    # hermetic and exercise the "no durable row" fallback path explicitly.
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
     exchanges = [
         {
             "id": 1,
@@ -474,7 +477,8 @@ def test_format_pwa_messages_groups_worker_result_onto_parent():
     assert any((t.get("id") == "t1" and t.get("result") == "3 unread on primary.") for t in msgs[0]["tasks"])
 
 
-def test_format_pwa_messages_replays_persisted_trace_without_worker_row():
+def test_format_pwa_messages_replays_persisted_trace_without_worker_row(monkeypatch):
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
     exchanges = [
         {
             "query": "deploy it",
@@ -499,8 +503,9 @@ def test_format_pwa_messages_replays_persisted_trace_without_worker_row():
     assert msgs[0]["tasks"][0]["id"] == "t2"
 
 
-def test_format_pwa_messages_attaches_worker_to_dispatching_turn_not_later_one():
+def test_format_pwa_messages_attaches_worker_to_dispatching_turn_not_later_one(monkeypatch):
     """A follow-up while t1 was still running must not steal t1's result."""
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
     exchanges = [
         {
             "id": 1,
@@ -542,6 +547,141 @@ def test_format_pwa_messages_attaches_worker_to_dispatching_turn_not_later_one()
     assert any(t.get("id") == "t1" and t.get("result") == "3 unread on primary." for t in msgs[0]["tasks"])
     assert msgs[1]["query"] == "what's 2+2"
     assert not msgs[1].get("outcome")
+
+
+def test_format_pwa_messages_shows_failed_not_done_for_a_genuinely_failed_task(monkeypatch):
+    """Real bug: the worker's own task:-sourced exchange always exists on ANY
+    terminal outcome (success or failure), but the status was hardcoded to
+    "done" regardless -- a failed task was misrepresented as successful in
+    the chat UI. tasks_store carries the real status."""
+    from datetime import datetime, timezone
+
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "orchestrator.tasks.store.find_by_local_id",
+        lambda tid: {"status": "failed", "error": "disk full", "result": None, "created_at": created}
+        if tid == "t1" else None,
+    )
+    exchanges = [
+        {
+            "id": 1, "query": "back up the DB", "response": "Started that in the background.",
+            "created_at": created, "source": "api", "actions": None,
+            "trace": json.dumps({"tasks": [{"id": "t1", "title": "back up", "status": "started"}]}),
+        },
+        {
+            "id": 2, "query": "run the backup", "response": "(failed) disk full",
+            "created_at": created, "source": "task:t1:back up", "actions": None, "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    task = next(t for t in msgs[0]["tasks"] if t["id"] == "t1")
+    assert task["status"] == "failed"
+    assert task["error"] == "disk full"
+    # The worker's own exchange response already describes the failure
+    # (core.run()'s own "(failed) ..." convention), so that's what surfaces
+    # as the outcome -- the synthesized "Task failed: {error}" text is only
+    # a fallback for when there's no result text at all (see the next test).
+    assert msgs[0]["outcome"] == "(failed) disk full"
+
+
+def test_format_pwa_messages_synthesizes_outcome_when_the_exchange_has_no_response_text(monkeypatch):
+    """When the worker's own exchange response is empty (e.g. an exception
+    path that logged no text) but tasks_store has the real error, the chat
+    bubble must still say SOMETHING instead of staying blank."""
+    from datetime import datetime, timezone
+
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "orchestrator.tasks.store.find_by_local_id",
+        lambda tid: {"status": "failed", "error": "disk full", "result": None, "created_at": created}
+        if tid == "t1" else None,
+    )
+    exchanges = [
+        {
+            "id": 1, "query": "back up the DB", "response": "Started that in the background.",
+            "created_at": created, "source": "api", "actions": None,
+            "trace": json.dumps({"tasks": [{"id": "t1", "title": "back up", "status": "started"}]}),
+        },
+        {
+            "id": 2, "query": "run the backup", "response": "",
+            "created_at": created, "source": "task:t1:back up", "actions": None, "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    task = next(t for t in msgs[0]["tasks"] if t["id"] == "t1")
+    assert task["status"] == "failed"
+    assert msgs[0]["outcome"] == "Task failed: disk full"
+
+
+def test_format_pwa_messages_ignores_a_stale_reused_local_id_from_a_later_process(monkeypatch):
+    """local_id (e.g. "t1") is only unique within one process lifetime -- a
+    tasks_store row created AFTER this exchange belongs to some unrelated,
+    later dispatch that happened to reuse the same id, not this one."""
+    from datetime import datetime, timezone
+
+    exchange_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    later_unrelated_row_time = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "orchestrator.tasks.store.find_by_local_id",
+        lambda tid: {
+            "status": "failed", "error": "unrelated later failure", "result": None,
+            "created_at": later_unrelated_row_time,
+        },
+    )
+    exchanges = [
+        {
+            "id": 1, "query": "check email", "response": "Started in the background.",
+            "created_at": exchange_time, "source": "api", "actions": None,
+            "trace": json.dumps({"tasks": [{"id": "t1", "title": "check email", "status": "started"}]}),
+        },
+        {
+            "id": 2, "query": "check gmail", "response": "3 unread.",
+            "created_at": exchange_time, "source": "task:t1:check email", "actions": None, "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    task = next(t for t in msgs[0]["tasks"] if t["id"] == "t1")
+    # Must fall back to the exchange's own (correct) data, not the stale row.
+    assert task["status"] == "done"
+    assert msgs[0]["outcome"] == "3 unread."
+
+
+def test_format_pwa_messages_catches_up_an_interrupted_task_with_no_worker_exchange(monkeypatch):
+    """A task INTERRUPTED by its process dying mid-work never logs its own
+    exchange at all (core.run() only logs on completion) -- without the
+    tasks_store catch-up, the manager's ack bubble has nothing to update
+    from and stays stuck on "started" forever."""
+    from datetime import datetime, timezone
+
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "orchestrator.tasks.store.find_by_local_id",
+        lambda tid: {"status": "interrupted", "error": None, "result": None, "created_at": created}
+        if tid == "t9" else None,
+    )
+    monkeypatch.setattr("orchestrator.tasks.store.INTERRUPTED", "interrupted")
+    exchanges = [
+        {
+            "id": 1, "query": "deploy the new build", "response": "Started that in the background.",
+            "created_at": created, "source": "api", "actions": None,
+            "trace": json.dumps({"tasks": [{"id": "t9", "title": "deploy", "status": "started"}]}),
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 1
+    task = next(t for t in msgs[0]["tasks"] if t["id"] == "t9")
+    assert task["status"] == "interrupted"
+    assert "interrupted" in msgs[0]["outcome"].lower()
+
+
+def test_format_pwa_messages_never_leaks_the_internal_timestamp_key(monkeypatch):
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+    exchanges = [{
+        "id": 1, "query": "hi", "response": "hello", "created_at": None,
+        "source": "api", "actions": None, "trace": None,
+    }]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert "_created_at_raw" not in msgs[0]
 
 
 def test_index_includes_collapsible_thought_markup(client):

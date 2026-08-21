@@ -182,11 +182,35 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
         parsed = _parse_task_source(ex.get("source"))
         if parsed:
             task_id, title = parsed
+            # Prefer the durable task-shadow's real final status/result over
+            # assuming "done" -- a task's own exchange gets logged on ANY
+            # terminal outcome (success, a caught exception, a turn-limit
+            # failure), so hardcoding "done" here mislabeled a genuinely
+            # failed task as successful in the chat UI. tasks/store.py
+            # (built for cross-restart resumability) already tracks the
+            # real status/error, so reuse it instead of re-deriving.
+            status_val, result_val, error_val = "done", ex.get("response") or "", ""
+            try:
+                from .tasks import store as tasks_store
+
+                row = tasks_store.find_by_local_id(task_id)
+                ex_created = ex.get("created_at")
+                # local_id (e.g. "t1") is only unique WITHIN one process
+                # lifetime -- guard against matching an unrelated row from a
+                # later process that happened to reuse the same id.
+                stale = bool(ex_created and row and row.get("created_at") and row["created_at"] > ex_created)
+                if row and not stale and row.get("status") in {"done", "failed", "cancelled", "interrupted"}:
+                    status_val = row["status"]
+                    result_val = row.get("result") or result_val
+                    error_val = row.get("error") or ""
+            except Exception:
+                pass
             task = {
                 "id": task_id,
                 "title": title or task_id,
-                "status": "done",
-                "result": ex.get("response") or "",
+                "status": status_val,
+                "result": result_val,
+                "error": error_val,
                 "activity": _parse_trace(ex.get("trace")).get("activity") or [],
                 "steps": _steps_from_action_rows(actions.get(ex.get("id"), [])),
             }
@@ -199,18 +223,28 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
             }
             if task_id not in existing:
                 parent.setdefault("tasks", []).append(task)
-            elif task["result"]:
+            elif task["result"] or task["error"]:
                 for t in parent["tasks"]:
                     if (t.get("id") or t.get("task_id")) == task_id:
                         t["result"] = t.get("result") or task["result"]
-                        t["status"] = t.get("status") or "done"
+                        t["error"] = t.get("error") or task["error"]
+                        # The freshly-derived status (from tasks_store, when
+                        # available) is authoritative -- don't let a stale
+                        # placeholder status from earlier in this same loop
+                        # (e.g. from the trace) win over it.
+                        t["status"] = task["status"]
                         if task["activity"] and not t.get("activity"):
                             t["activity"] = task["activity"]
                         if task["steps"] and not t.get("steps"):
                             t["steps"] = task["steps"]
                         break
+            # A failed task has no `result` but must still surface something
+            # in the chat bubble instead of leaving it stuck on the manager's
+            # original "started in the background" ack forever.
             if task["result"]:
                 parent["outcome"] = task["result"]
+            elif task["error"]:
+                parent["outcome"] = f"Task failed: {task['error']}"
             if task["activity"]:
                 parent["activity"] = list(parent.get("activity") or []) + list(task["activity"])
             if task["steps"]:
@@ -233,10 +267,68 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
         }
         if not item["steps"]:
             item["steps"] = _steps_from_action_rows(actions.get(ex.get("id"), []))
+        item["_created_at_raw"] = ex.get("created_at")
         out.append(item)
         _index_tasks(item)
 
+    _catch_up_interrupted_tasks(out)
+    for item in out:
+        item.pop("_created_at_raw", None)
     return out
+
+
+def _catch_up_interrupted_tasks(out: list[dict]) -> None:
+    """A task INTERRUPTED by its process dying mid-work never logs its own
+    exchange (core.run() only logs on completion), so the main loop above
+    never sees it and a manager's "started in the background" bubble would
+    otherwise stay stuck forever with nothing to catch up to -- there's no
+    later exchange for it to merge in. Close that gap directly from the
+    durable task-shadow store (tasks/store.py), which tracks a task's real
+    final status even when it never got to log anything itself. Best-effort:
+    any failure here just leaves those bubbles as they were (still correct,
+    just not caught up).
+
+    local_id (e.g. "t1") is only unique WITHIN one process lifetime (see
+    tasks/store.py's own docstring), so an unguarded lookup could match a
+    completely unrelated, LATER task that happened to reuse the same id in
+    a future process. A genuine match is always dispatched (and so already
+    exists in tasks_store) BEFORE the manager's own "started in the
+    background" exchange gets logged -- dispatch happens mid-turn, the
+    exchange logs only once that whole turn finishes -- so the matched
+    row's created_at can never legitimately be AFTER the exchange's. Reject
+    it if it is."""
+    try:
+        from .tasks import store as tasks_store
+    except Exception:
+        return
+    for item in out:
+        parent_created = item.get("_created_at_raw")
+        for t in item.get("tasks") or []:
+            if t.get("status") in {"done", "failed", "cancelled", "interrupted"}:
+                continue
+            tid = t.get("id") or t.get("task_id")
+            if not tid:
+                continue
+            try:
+                row = tasks_store.find_by_local_id(str(tid))
+            except Exception:
+                row = None
+            if not row or row.get("status") not in {"done", "failed", "cancelled", "interrupted"}:
+                continue
+            if parent_created and row.get("created_at") and row["created_at"] > parent_created:
+                continue
+            t["status"] = row["status"]
+            if row.get("result"):
+                t["result"] = row["result"]
+                item["outcome"] = item.get("outcome") or row["result"]
+            elif row.get("error"):
+                t["error"] = row["error"]
+                item["outcome"] = item.get("outcome") or f"Task failed: {row['error']}"
+            elif row["status"] == tasks_store.INTERRUPTED:
+                item["outcome"] = item.get("outcome") or (
+                    "This task was interrupted before it finished (the server restarted "
+                    "mid-work) and hasn't been resumed."
+                )
 
 
 def _is_non_speech(result) -> bool:
