@@ -84,6 +84,9 @@ check(hasCode("convoList.addEventListener('scroll'"), 'scroll listener attached 
 check(hasCode("more.textContent = 'Loading…'"), 'loading indicator shown while fetching');
 check(hasCode("typeof data.has_more === 'boolean'"), 'client trusts server has_more flag');
 check(hasCode('convoListEpoch'), 'epoch guard invalidates stale load-more after a refresh');
+check(hasCode('seenIds'), 'rendered row ids tracked for dedupe');
+check(hasCode('rows.filter((r) => !convoPager.seenIds.has(r.id))'), 'load-more skips already-rendered rows');
+check(hasCode('fresh.length > 0 &&'), 'no-new-rows page stops loading (old server / offset shift safety)');
 check(hasCode('renderConvoRow'), 'rows rendered via shared renderConvoRow (same metadata)');
 check(hasCode('.convo-more') && css.includes('.convo-more {'), 'styles.css defines .convo-more');
 check(css.includes('.convo-more { padding: 10px 6px 14px;'), '.convo-more has padding styling');

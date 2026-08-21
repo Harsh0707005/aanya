@@ -2581,6 +2581,7 @@ if (typeof document !== 'undefined') {
     total: null,
     hasMore: true,
     loading: false,
+    seenIds: new Set(), // dedupes appended rows (offset shifts, pre-restart old server)
   };
   let convoListEpoch = 0; // invalidates a stale loadMore landing after a refresh
 
@@ -2622,8 +2623,16 @@ if (typeof document !== 'undefined') {
       const rows = data.conversations || [];
       convoPager.total = typeof data.total === 'number' ? data.total : convoPager.total;
       convoPager.offset += rows.length;
-      convoPager.hasMore = typeof data.has_more === 'boolean' ? data.has_more : rows.length >= CONVO_PAGE_SIZE;
-      rows.forEach((r) => convoList.appendChild(renderConvoRow(r, currentConversationId)));
+      // Never render a row twice: offset pagination can shift when a
+      // conversation is created/deleted between pages, and a not-yet
+      // restarted server ignores limit/offset entirely and returns the
+      // whole list again. If a page yields no NEW rows, stop for good.
+      const fresh = rows.filter((r) => !convoPager.seenIds.has(r.id));
+      fresh.forEach((r) => {
+        convoPager.seenIds.add(r.id);
+        convoList.appendChild(renderConvoRow(r, currentConversationId));
+      });
+      convoPager.hasMore = fresh.length > 0 && (typeof data.has_more === 'boolean' ? data.has_more : rows.length >= CONVO_PAGE_SIZE);
     } catch (err) {
       if (isAuthError(err)) {
         convoPager.hasMore = false;
@@ -2648,6 +2657,7 @@ if (typeof document !== 'undefined') {
     convoPager.total = null;
     convoPager.hasMore = true;
     convoPager.loading = false;
+    convoPager.seenIds = new Set();
     // Don't destroy an already-populated list just because ONE refresh
     // failed — a transient blip shouldn't erase something the user can
     // already see and interact with.
@@ -2664,7 +2674,10 @@ if (typeof document !== 'undefined') {
         return;
       }
       convoList.innerHTML = '';
-      rows.forEach((r) => convoList.appendChild(renderConvoRow(r, selectId)));
+      rows.forEach((r) => {
+        convoPager.seenIds.add(r.id);
+        convoList.appendChild(renderConvoRow(r, selectId));
+      });
       updateConvoMoreIndicator();
     } catch (err) {
       if (isAuthError(err)) {
