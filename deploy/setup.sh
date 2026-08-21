@@ -531,6 +531,33 @@ write_env_file() {
         # Headless auth for cursor_agent / Cursor CLI (no browser login on a server).
         # Always emit the key line when set so re-runs don't silently drop it.
         [[ -n "${ENV_VALUES[CURSOR_API_KEY]:-}" ]] && echo "CURSOR_API_KEY=${ENV_VALUES[CURSOR_API_KEY]}"
+
+        # Pass through everything else. write_env_file only knows how to emit
+        # the fixed KNOWN_KEYS above — but ENV_VALUES (loaded from the
+        # existing deployed .env) can hold ANY key at all: every per-service
+        # integration a tool reads via os.environ (AWS_*, GITHUB_*,
+        # GOOGLE_CLIENT_*, TRELLO_*, NOTION_*, GEMINI_*, RENDER_*, etc.),
+        # none of which this script knows the name of in advance. Without
+        # this, a re-run silently DROPS every such key from the written
+        # .env — a real incident: re-running for a domain/TLS change alone
+        # wiped GITHUB_WEBHOOK_SECRET (breaking auto-deploy) plus every
+        # other integration credential that had been added by hand after
+        # the initial setup, with no error or warning.
+        declare -A _known_key_set=()
+        for k in "${KNOWN_KEYS[@]}"; do _known_key_set["$k"]=1; done
+        _extra_keys=()
+        for k in "${!ENV_VALUES[@]}"; do
+            [[ -n "${_known_key_set[$k]:-}" ]] && continue
+            _extra_keys+=("$k")
+        done
+        if [[ ${#_extra_keys[@]} -gt 0 ]]; then
+            echo
+            echo "# ---- Passed through as-is (not a key this script hardcodes) ----"
+            IFS=$'\n' _extra_keys_sorted=($(sort <<<"${_extra_keys[*]}")); unset IFS
+            for k in "${_extra_keys_sorted[@]}"; do
+                echo "$k=${ENV_VALUES[$k]}"
+            done
+        fi
     } > "$tmp"
     install -o "$APP_USER" -g "$APP_USER" -m 600 "$tmp" "$out"
     rm -f "$tmp"
