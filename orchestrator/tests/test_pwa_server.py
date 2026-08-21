@@ -175,15 +175,26 @@ def test_build_stamp_is_visible_without_opening_settings(client):
     assert "buildStamp" in js
 
 
-def test_app_shell_height_is_not_driven_from_javascript(client):
-    """Regression guard for the standalone-PWA dead-zone bug: #app must be a
-    plain 100dvh box. Two separate attempts to size it from a runtime
-    visualViewport measurement both left permanent dead space below the
-    composer in the installed home-screen PWA. Keyboard avoidance is
-    additive padding (--kb-inset) on #composer instead, which cannot shrink
-    the shell no matter how wrong the reading is."""
+def test_app_shell_height_comes_from_no_measurement_at_all(client):
+    """Regression guard for the standalone-PWA dead-zone bug, which survived
+    three fixes. #app must be stretched between top:0 and bottom:0 with NO
+    height property — not a JS-set height (two attempts, both failed on a
+    real device) and not 100dvh (also confirmed short in the installed
+    standalone PWA). Keyboard avoidance is additive padding (--kb-inset) on
+    #composer instead, which cannot shrink the shell however wrong it is."""
+    import re
+
     c, _ = client
     css = c.get("/styles.css").text
+    app_rule = css.split("#app {", 1)[1].split("}", 1)[0]
+    # Strip /* ... */ comments — this rule's own comment explains WHY there is
+    # no height, so a naive substring check would match its prose.
+    decls = re.sub(r"/\*.*?\*/", "", app_rule, flags=re.S)
+    assert "bottom: 0" in decls
+    assert "top: 0" in decls
+    assert "height" not in decls, f"#app must not set a height: {decls!r}"
+    assert "dvh" not in decls
+
     assert "--app-height" not in css
     assert "--app-top" not in css
     assert "--kb-inset" in css
@@ -194,13 +205,25 @@ def test_app_shell_height_is_not_driven_from_javascript(client):
     assert "--kb-inset" in js
 
 
+def test_viewport_diagnostics_are_available(client):
+    """Real on-device numbers, reachable by tapping the build line in
+    Settings — this bug has now been mis-diagnosed from a screenshot more
+    than once, so the measurements need to be obtainable directly."""
+    c, _ = client
+    assert 'id="viewport-diag"' in c.get("/").text
+    js = c.get("/app.js").text
+    assert "viewportDiagnostics" in js
+    for probe in ("visualViewport", "100dvh", "safe-area-inset-bottom", "standalone"):
+        assert probe in js
+
+
 def test_index_html_has_cache_busting(client):
     c, _ = client
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=16" in html
-    assert "styles.css?v=16" in html
+    assert "app.js?v=17" in html
+    assert "styles.css?v=17" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):

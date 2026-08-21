@@ -62,25 +62,25 @@ body {
 }
 
 #app {
-  /* Always exactly the real screen — never resized by JS. An earlier
-     version drove this from window.visualViewport (to shrink around the
-     keyboard) and that under-reported the true height at rest specifically
-     in the installed/standalone home-screen PWA (no browser chrome there
-     to disambiguate a real keyboard from a viewport-reporting quirk),
-     leaving a permanent dead zone below the composer. 100dvh alone is what
-     the standalone shell used before that change and is reliable there —
-     no address bar exists in standalone mode for it to need to track.
-     Keyboard avoidance is handled separately, as an additive --kb-inset on
-     #composer's own padding (see app.js) — #app's own size is never at
-     stake, so a wrong keyboard reading can misplace the composer relative
-     to the keyboard but can never reproduce this dead-zone bug again. */
+  /* STRETCHED between top:0 and bottom:0 — deliberately NO height property.
+     Confirmed on a real device (build stamp verified in the screenshot):
+     `height:100dvh` renders SHORT of the real screen in the installed
+     standalone PWA, leaving dead space below the composer. A fixed element
+     with both top and bottom set derives its height from the containing
+     block — for fixed positioning that's the initial containing block
+     (the viewport) — which WebKit resolves separately from, and more
+     reliably than, the dvh unit. Nothing here depends on a measurement
+     that can come back wrong: no dvh, no JS-set height.
+     Keyboard avoidance is additive instead — a --kb-inset on #composer's
+     own padding (see app.js) — so a bad keyboard reading can only offset
+     the composer, never shrink the shell. */
   position: fixed;
   left: 0;
   right: 0;
   top: 0;
+  bottom: 0;
   display: flex;
   flex-direction: column;
-  height: 100dvh;
   overflow: hidden;
 }
 
@@ -855,9 +855,21 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .settings-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .settings-build-info {
   margin: 0; font-size: 11.5px; color: var(--text-faint); text-align: center;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums; cursor: pointer;
 }
 .settings-build-info:empty { display: none; }
+
+/* Viewport diagnostics — revealed by tapping the build line. Exists because
+   this shell's height has now been mis-measured on a real device in ways
+   not reproducible from a desktop browser; real numbers beat guessing. */
+.viewport-diag {
+  margin: 0; padding: 8px 10px; border-radius: 8px;
+  background: var(--bg); border: 1px solid var(--line);
+  color: var(--text-dim); font-size: 10.5px; line-height: 1.45;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap; overflow-x: auto;
+}
+.viewport-diag[hidden] { display: none; }
 .pill-btn {
   font: inherit; font-size: 13.5px; padding: 8px 14px; border-radius: 20px;
   border: 1px solid var(--line); background: var(--panel-2); color: var(--text); cursor: pointer;

@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '16';
+  const SHELL_VERSION = '17';
 
   const LS = {
     token: 'aanya_token',
@@ -480,6 +480,7 @@ if (typeof document !== 'undefined') {
   const settingsAuthHint = $('#settings-auth-hint');
   const settingsBuildInfo = $('#settings-build-info');
   const buildStamp = $('#build-stamp');
+  const viewportDiag = $('#viewport-diag');
   const tokenInput = $('#token-input');
   const baseUrlInput = $('#base-url-input');
   const speakToggle = $('#speak-toggle');
@@ -2694,6 +2695,58 @@ if (typeof document !== 'undefined') {
     }
   }
 
+  // Real measurements from the actual device. The shell height has now been
+  // wrong on a real iPhone in ways not reproducible from a desktop browser,
+  // so this exists to answer "which number is lying" with evidence instead
+  // of another round of theorising. Tap the build line in Settings to show.
+  function viewportDiagnostics() {
+    const vv = window.visualViewport;
+    const probe = document.createElement('div');
+    probe.style.cssText =
+      'position:fixed;top:0;left:0;width:0;height:100dvh;' +
+      'padding-bottom:env(safe-area-inset-bottom);' +
+      'padding-top:env(safe-area-inset-top);visibility:hidden;pointer-events:none';
+    document.body.appendChild(probe);
+    const probeStyle = getComputedStyle(probe);
+    const dvh = probe.getBoundingClientRect().height;
+    const safeB = probeStyle.paddingBottom;
+    const safeT = probeStyle.paddingTop;
+    probe.remove();
+
+    const appRect = document.getElementById('app')?.getBoundingClientRect();
+    const composerRect = composer?.getBoundingClientRect();
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      window.navigator.standalone === true;
+
+    const rows = [
+      `standalone   ${standalone}`,
+      `dpr          ${window.devicePixelRatio}`,
+      `screen       ${screen.width}x${screen.height}`,
+      `inner        ${window.innerWidth}x${window.innerHeight}`,
+      `clientHeight ${document.documentElement.clientHeight}`,
+      `100dvh       ${dvh.toFixed(1)}`,
+      `safe top/bot ${safeT} / ${safeB}`,
+      vv ? `visualVP     ${vv.width.toFixed(1)}x${vv.height.toFixed(1)} @top ${vv.offsetTop.toFixed(1)} scale ${vv.scale}` : 'visualVP     (none)',
+      appRect ? `#app         top ${appRect.top.toFixed(1)} h ${appRect.height.toFixed(1)} bottom ${appRect.bottom.toFixed(1)}` : '',
+      composerRect ? `#composer    top ${composerRect.top.toFixed(1)} h ${composerRect.height.toFixed(1)} bottom ${composerRect.bottom.toFixed(1)}` : '',
+      appRect ? `gap below app ${(window.innerHeight - appRect.bottom).toFixed(1)}` : '',
+      `--kb-inset   ${getComputedStyle(document.documentElement).getPropertyValue('--kb-inset').trim()}`,
+      `shell        v${SHELL_VERSION}`,
+    ];
+    return rows.filter(Boolean).join('\n');
+  }
+
+  settingsBuildInfo?.addEventListener('click', () => {
+    if (!viewportDiag) return;
+    if (viewportDiag.hidden) {
+      viewportDiag.textContent = viewportDiagnostics();
+      viewportDiag.hidden = false;
+    } else {
+      viewportDiag.hidden = true;
+    }
+  });
+
   async function openSettings(authMessage) {
     if (settingsAuthHint) {
       if (authMessage) {
@@ -2709,6 +2762,7 @@ if (typeof document !== 'undefined') {
     speakToggle.checked = getSpeak();
     concurrencyInput.value = String(loadedConcurrencyLimit);
     settingsDialog.showModal();
+    if (viewportDiag) viewportDiag.hidden = true;  // collapsed on each open
     refreshBuildInfo();
     if (!getToken()) return;
     try {

@@ -12,13 +12,13 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="aanya">
-<meta name="aanya-shell-version" content="16">
+<meta name="aanya-shell-version" content="17">
 <title>aanya</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icons/icon-32.png" sizes="32x32" type="image/png">
 <link rel="icon" href="/icons/icon-192.png" sizes="192x192" type="image/png">
 <link rel="apple-touch-icon" href="/icons/icon-180.png">
-<link rel="stylesheet" href="/styles.css?v=16">
+<link rel="stylesheet" href="/styles.css?v=17">
 </head>
 <body>
 <!-- Scrim MUST live inside #app (same stacking context as the drawers).
@@ -132,7 +132,8 @@
       <button id="settings-save" class="pill-btn primary" type="button">Save</button>
     </div>
 
-    <p id="settings-build-info" class="settings-build-info"></p>
+    <p id="settings-build-info" class="settings-build-info" title="Tap for viewport diagnostics"></p>
+    <pre id="viewport-diag" class="viewport-diag" hidden></pre>
   </form>
 </dialog>
 
@@ -163,6 +164,6 @@
 </template>
 
 <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js" defer></script>
-<script src="/app.js?v=16" defer></script>
+<script src="/app.js?v=17" defer></script>
 </body>
 </html>
