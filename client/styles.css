@@ -578,7 +578,44 @@ body {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  margin-top: 0;
   margin-bottom: 8px;
+}
+
+.msg-attachment.downloadable {
+  cursor: pointer;
+}
+
+.msg-attachment.downloadable:hover {
+  border-color: var(--accent);
+}
+
+.msg-attachment .att-dl {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-faint);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  padding: 0;
+}
+
+.msg-attachment .att-dl svg {
+  width: 14px;
+  height: 14px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+}
+
+.msg-attachment .att-dl:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .msg-attachment {

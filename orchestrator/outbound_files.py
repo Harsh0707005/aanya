@@ -106,7 +106,7 @@ def save_outbound(src_path: str, filename: str | None = None) -> dict:
     meta = {
         "id": file_id,
         "filename": safe,
-        "content_type": _guess_content_type(safe),
+        "content_type": guess_content_type(safe),
         "size": size,
     }
     key = _current_key.get()

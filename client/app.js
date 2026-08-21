@@ -704,6 +704,87 @@ if (typeof document !== 'undefined') {
     container.insertBefore(wrap, container.firstChild);
   }
 
+  function renderAssistantAttachments(msgEl, attachments) {
+    if (!msgEl || !attachments || !attachments.length) return;
+    const existing = msgEl.querySelector('.msg-attachments');
+    if (existing) existing.remove();
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-attachments';
+    attachments.forEach((att) => {
+      const chip = document.createElement('div');
+      chip.className = 'msg-attachment downloadable';
+      if (att && att.id) chip.dataset.fileId = String(att.id);
+      const name = att.filename || att.name || 'file';
+      const size = att.size || 0;
+      const icon = document.createElement('div');
+      icon.className = 'att-icon';
+      icon.innerHTML = fileIconSvg();
+      chip.appendChild(icon);
+      const label = document.createElement('div');
+      label.className = 'att-label';
+      label.innerHTML = `<strong>${escapeHtml(name)}</strong>${escapeHtml(formatFileSize(size))}`;
+      chip.appendChild(label);
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'att-dl';
+      dlBtn.setAttribute('aria-label', `Download ${name}`);
+      dlBtn.title = `Download ${name}`;
+      dlBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M5 21h14"/></svg>';
+      dlBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        downloadAttachment(att, chip);
+      });
+      chip.appendChild(dlBtn);
+      chip.addEventListener('click', () => downloadAttachment(att, chip));
+      wrap.appendChild(chip);
+    });
+    const bubble = msgEl.querySelector('.bubble');
+    if (bubble && bubble.parentElement) {
+      bubble.parentElement.insertBefore(wrap, bubble.nextSibling);
+    }
+  }
+
+  async function downloadAttachment(att, chipEl) {
+    const id = att && att.id;
+    if (!id) return;
+    try {
+      const res = await fetch(apiUrl('/files/' + encodeURIComponent(id)), {
+        headers: { Authorization: 'Bearer ' + getToken() },
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const ct = String(att.content_type || blob.type || '').toLowerCase();
+      let opened = false;
+      if (ct.startsWith('image/') || ct === 'application/pdf') {
+        const w = window.open(url, '_blank');
+        opened = !!w;
+      }
+      if (!opened) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = att.filename || 'file';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err) {
+      console.error(err);
+      const chip = chipEl || (att && att.id
+        ? document.querySelector(`.msg-attachment[data-file-id="${CSS.escape(String(att.id))}"]`)
+        : null);
+      if (chip) {
+        const label = chip.querySelector('.att-label');
+        if (label) {
+          const prev = label.innerHTML;
+          label.textContent = 'Download failed';
+          setTimeout(() => { label.innerHTML = prev; }, 2500);
+        }
+      }
+    }
+  }
+
   function clearStagedAttachments() {
     while (stagedAttachments.length) {
       removeStagedAttachment(stagedAttachments[0].localId);
@@ -1504,7 +1585,11 @@ if (typeof document !== 'undefined') {
       el._thoughts.live = running;
       if (!running) collapseThoughts(el);
     }
-    resolveAanyaMessage(el, text, { speak: false, keepLive: running });
+    resolveAanyaMessage(el, text, {
+      speak: false,
+      keepLive: running,
+      attachments: message.attachments,
+    });
   }
 
   // `speak` must be explicitly opted into per call — it is NEVER inferred
@@ -1514,9 +1599,10 @@ if (typeof document !== 'undefined') {
   // newly-streamed answer passes `speak: true` (see sendMessage's SSE
   // handler below); replaying history always passes false/omits it.
   function resolveAanyaMessage(el, text, opts = {}) {
-    const { speak = false, keepLive = false } = opts;
+    const { speak = false, keepLive = false, attachments } = opts;
     const bubble = el.querySelector('.bubble');
     setBubbleMarkdown(bubble, text);
+    if (attachments && attachments.length) renderAssistantAttachments(el, attachments);
     if (!keepLive) {
       collapseThoughts(el);
       if (activeThoughtsEl === el) activeThoughtsEl = null;
@@ -2565,6 +2651,7 @@ if (typeof document !== 'undefined') {
               resolveAanyaMessage(pendingEl, event.answer || '', {
                 speak: true,
                 keepLive: keep,
+                attachments: event.attachments,
               });
               if (pendingEl._thoughts && keep) {
                 pendingEl._thoughts.live = true;
