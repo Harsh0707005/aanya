@@ -224,6 +224,34 @@ def test_message_input_font_is_at_least_16px(client):
     assert float(match.group(1)) >= 16, "iOS zooms inputs under 16px"
 
 
+def test_opening_settings_does_not_raise_the_keyboard(client):
+    """showModal() focuses the first focusable child by default — the API
+    token field — which throws the on-screen keyboard over the dialog the
+    user just opened. autofocus is parked on the Cancel button instead, and
+    any text field that still ends up focused is blurred defensively."""
+    c, _ = client
+    html = c.get("/").text
+    dialog = html.split('<dialog id="settings-dialog">', 1)[1].split("</dialog>", 1)[0]
+    assert "autofocus" in dialog
+    # ...on the button, not on a text field.
+    assert 'id="settings-close" class="text-btn" type="button" autofocus' in dialog
+    for field in ('id="token-input"', 'id="base-url-input"'):
+        line = next(ln for ln in dialog.splitlines() if field in ln)
+        assert "autofocus" not in line, f"{field} must not autofocus: {line!r}"
+
+
+def test_composer_focus_is_guarded_for_touch_devices(client):
+    """Programmatic focus on a touch device raises the keyboard over half the
+    screen — never wanted from 'app opened' or 'settings saved'. Every
+    programmatic focus goes through focusComposer(), which no-ops without a
+    physical keyboard; direct input.focus() calls must not creep back."""
+    c, _ = client
+    js = c.get("/app.js").text
+    assert "function focusComposer" in js
+    assert "(hover: hover) and (pointer: fine)" in js
+    assert "input.focus();" not in js, "use focusComposer() instead"
+
+
 def test_viewport_diagnostics_are_available(client):
     """Real on-device numbers, reachable by tapping the build line in
     Settings — this bug has now been mis-diagnosed from a screenshot more
@@ -241,8 +269,8 @@ def test_index_html_has_cache_busting(client):
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=18" in html
-    assert "styles.css?v=18" in html
+    assert "app.js?v=19" in html
+    assert "styles.css?v=19" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):

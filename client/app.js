@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '18';
+  const SHELL_VERSION = '19';
 
   const LS = {
     token: 'aanya_token',
@@ -754,9 +754,11 @@ if (typeof document !== 'undefined') {
   // ---------------------------------------------------------------------
 
   let keyboardOpen = false;
+  let kbInsetPx = 0;
 
   function setKeyboardInset(px) {
-    document.documentElement.style.setProperty('--kb-inset', `${Math.max(0, Math.round(px))}px`);
+    kbInsetPx = Math.max(0, Math.round(px));
+    document.documentElement.style.setProperty('--kb-inset', `${kbInsetPx}px`);
   }
 
   // iOS "scrolls" a fixed page by sliding the VISUAL viewport down inside the
@@ -765,6 +767,12 @@ if (typeof document !== 'undefined') {
   // the input is already visible, so any offset left over is spurious — undo
   // it so the top bar stays pinned exactly like a native app's.
   function pinToTop() {
+    // ...but ONLY once we have actually made room. Before the inset lands,
+    // iOS's own scroll is the only thing keeping the input visible, and
+    // snapping it back strands the input behind the keyboard — which is
+    // exactly what made the FIRST focus fail while a second one worked (by
+    // then the keyboard is warm and visualViewport reports immediately).
+    if (keyboardOpen && kbInsetPx <= 0) return;
     if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
   }
 
@@ -790,10 +798,13 @@ if (typeof document !== 'undefined') {
 
   input?.addEventListener('focus', () => {
     keyboardOpen = true;
-    // The keyboard animates in over ~250-400ms and visualViewport is not yet
-    // correct at focus time, so re-measure across the animation instead of
-    // trusting a single early reading.
-    [0, 50, 150, 300, 500].forEach((ms) => setTimeout(() => {
+    // The keyboard animates in over ~250-400ms — and the very FIRST time it
+    // appears in a session it is slower still — so re-measure repeatedly
+    // across the animation rather than trusting one early reading. The
+    // visualViewport resize event is the authoritative signal; these are the
+    // safety net for the case where it fires late or not at all.
+    [0, 60, 150, 300, 500, 800, 1200].forEach((ms) => setTimeout(() => {
+      if (!keyboardOpen) return;
       syncKeyboardInset();
       // Keep the newest message in view as the shell shrinks — a chat that
       // silently scrolls away from the latest line feels broken.
@@ -801,6 +812,17 @@ if (typeof document !== 'undefined') {
     }, ms));
   });
   input?.addEventListener('blur', closeKeyboardState);
+
+  // Focus the composer only where focusing is free — i.e. a device with a
+  // real keyboard. On a touch device every programmatic focus throws the
+  // on-screen keyboard up over half the screen, which is never what someone
+  // wants from "app opened" or "settings saved".
+  const hasPhysicalKeyboard = () =>
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+
+  function focusComposer() {
+    if (hasPhysicalKeyboard()) input?.focus();
+  }
 
   setKeyboardInset(0);
   if (window.visualViewport) {
@@ -2344,7 +2366,7 @@ if (typeof document !== 'undefined') {
     messagesEl.innerHTML = '<div id="empty-state"><p>Ask aanya anything, or attach files for context.</p></div>';
     closeConvoDrawer();
     refreshConversations(null);
-    input.focus();
+    focusComposer();
   });
 
   async function ensureConversation(firstMessageText) {
@@ -2780,6 +2802,13 @@ if (typeof document !== 'undefined') {
     speakToggle.checked = getSpeak();
     concurrencyInput.value = String(loadedConcurrencyLimit);
     settingsDialog.showModal();
+    // Belt-and-braces for the autofocus attribute on #settings-close: older
+    // WebKit focuses the first focusable child regardless, and a focused text
+    // field means the keyboard covers the dialog the user just opened.
+    const focused = document.activeElement;
+    if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA')) {
+      focused.blur();
+    }
     if (viewportDiag) viewportDiag.hidden = true;  // collapsed on each open
     refreshBuildInfo();
     if (!getToken()) return;
@@ -2838,7 +2867,7 @@ if (typeof document !== 'undefined') {
     settingsDialog.close();
     refreshConversations(currentConversationId);
     connectWs({ force: true });
-    input.focus();
+    focusComposer();
   });
 
   // ---------------------------------------------------------------------
@@ -2928,7 +2957,8 @@ if (typeof document !== 'undefined') {
     if (!getToken()) {
       openSettings('Enter your API token to connect.');
       connectWs();
-      input.focus();
+      // No focus here: the Settings modal is open on top, and focusing the
+      // composer behind it just raises the keyboard over the dialog.
       return;
     }
     if (currentConversationId) {
@@ -2937,7 +2967,7 @@ if (typeof document !== 'undefined') {
       refreshConversations(null);
     }
     connectWs();
-    input.focus();
+    focusComposer();
   }
 
   boot();
