@@ -77,14 +77,16 @@ body {
   position: fixed;
   left: 0;
   right: 0;
-  top: 0;
-  /* --kb-inset is 0px at rest, so this is a plain `bottom: 0` and the shell
-     depends on no measurement at all (see above). While the keyboard is up
-     it becomes the covered height, shrinking the shell to sit ON TOP of the
-     keyboard. That is what makes this behave like a native app: the composer
-     is already inside the visible area when focus lands, so iOS never needs
-     to auto-scroll the page to reveal it — which is what used to drag the
-     top bar and everything else out of place. */
+  /* Both insets are 0px at rest, so this is a plain `top: 0; bottom: 0` and
+     the shell depends on no measurement at all (see above). While the
+     keyboard is up they track the VISUAL viewport instead: --kb-inset is
+     the height the keyboard covers (shell shrinks to sit on top of it) and
+     --vv-top is how far iOS has slid the visual viewport down inside the
+     layout viewport (shell follows it, so the top bar stays on screen
+     rather than being pushed out of view). Together they make the shell
+     span exactly the visible area, which is what makes this behave like a
+     native app instead of a page that scrolls under the keyboard. */
+  top: var(--vv-top, 0px);
   bottom: var(--kb-inset, 0px);
   display: flex;
   flex-direction: column;

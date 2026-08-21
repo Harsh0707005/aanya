@@ -332,7 +332,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '22';
+  const SHELL_VERSION = '23';
 
   const LS = {
     token: 'aanya_token',
@@ -785,9 +785,31 @@ if (typeof document !== 'undefined') {
   let keyboardOpen = false;
   let kbInsetPx = 0;
 
+  // Remembering the last real keyboard height lets the NEXT focus make room
+  // instantly instead of waiting for visualViewport to report. That gap is
+  // what let iOS scroll the page to reveal the input — dragging the top bar
+  // off-screen until a manual scroll snapped it back. Persisted so even the
+  // first focus after a cold launch is already correct.
+  const LS_KB_HEIGHT = 'aanya_kb_height';
+  function rememberedKeyboardHeight() {
+    const stored = Number(localStorage.getItem(LS_KB_HEIGHT));
+    if (Number.isFinite(stored) && stored > 80) return stored;
+    // No memory yet — a phone keyboard is reliably a large fraction of the
+    // screen, and overshooting only costs a brief gap that the real
+    // measurement corrects milliseconds later. Undershooting lets iOS
+    // scroll, which is the bug being avoided.
+    return Math.round(window.innerHeight * 0.45);
+  }
+
   function setKeyboardInset(px) {
     kbInsetPx = Math.max(0, Math.round(px));
     document.documentElement.style.setProperty('--kb-inset', `${kbInsetPx}px`);
+  }
+
+  function setViewportTop(px) {
+    document.documentElement.style.setProperty(
+      '--vv-top', `${Math.max(0, Math.round(px))}px`,
+    );
   }
 
   // iOS "scrolls" a fixed page by sliding the VISUAL viewport down inside the
@@ -809,30 +831,47 @@ if (typeof document !== 'undefined') {
     const vv = window.visualViewport;
     if (!keyboardOpen || !vv) {
       setKeyboardInset(0);
+      setViewportTop(0);
       pinToTop();
       return;
     }
     // How much of the layout viewport the keyboard is covering. offsetTop is
     // included so a mid-animation offset doesn't over-report the coverage.
     const covered = window.innerHeight - (vv.height + vv.offsetTop);
-    setKeyboardInset(covered);
+    // Only trust a reading that actually looks like a keyboard. Mid-animation
+    // (and before the keyboard exists at all) this reads ~0, and accepting
+    // that would drop the optimistic inset back to nothing — reopening the
+    // very gap iOS scrolls into.
+    if (covered > 80) {
+      setKeyboardInset(covered);
+      try { localStorage.setItem(LS_KB_HEIGHT, String(Math.round(covered))); } catch (_) { /* private mode */ }
+    }
+    // Follow the visual viewport's own offset so the top bar stays on screen
+    // even if iOS did manage to slide it before our inset landed.
+    setViewportTop(vv.offsetTop);
     pinToTop();
   }
 
   function closeKeyboardState() {
     keyboardOpen = false;
     setKeyboardInset(0);
+    setViewportTop(0);
     pinToTop();
   }
 
   input?.addEventListener('focus', () => {
     keyboardOpen = true;
-    // The keyboard animates in over ~250-400ms — and the very FIRST time it
-    // appears in a session it is slower still — so re-measure repeatedly
-    // across the animation rather than trusting one early reading. The
+    // Make room IMMEDIATELY from the remembered height, before the keyboard
+    // has even finished animating in. Waiting for visualViewport to report
+    // leaves a window in which the composer is still behind the keyboard, and
+    // iOS fills that window by scrolling the page to reveal it — which is
+    // what pushed the top bar out of view until a manual scroll fixed it.
+    setKeyboardInset(rememberedKeyboardHeight());
+    scrollChatToEnd();
+    // ...then correct to the real measurement as it becomes available. The
     // visualViewport resize event is the authoritative signal; these are the
     // safety net for the case where it fires late or not at all.
-    [0, 60, 150, 300, 500, 800, 1200].forEach((ms) => setTimeout(() => {
+    [60, 150, 300, 500, 800, 1200].forEach((ms) => setTimeout(() => {
       if (!keyboardOpen) return;
       syncKeyboardInset();
       // Keep the newest message in view as the shell shrinks — a chat that
@@ -2803,6 +2842,8 @@ if (typeof document !== 'undefined') {
       composerRect ? `#composer    top ${composerRect.top.toFixed(1)} h ${composerRect.height.toFixed(1)} bottom ${composerRect.bottom.toFixed(1)}` : '',
       appRect ? `gap below app ${(window.innerHeight - appRect.bottom).toFixed(1)}` : '',
       `--kb-inset   ${getComputedStyle(document.documentElement).getPropertyValue('--kb-inset').trim()}`,
+      `--vv-top     ${getComputedStyle(document.documentElement).getPropertyValue('--vv-top').trim()}`,
+      `kb remembered ${localStorage.getItem('aanya_kb_height') || '(none)'}`,
       `shell        v${SHELL_VERSION}`,
     ];
     return rows.filter(Boolean).join('\n');

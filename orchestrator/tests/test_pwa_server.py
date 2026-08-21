@@ -142,6 +142,33 @@ def test_service_worker_is_network_only(client):
     assert "cache.put" not in r.text
 
 
+def test_service_worker_never_intercepts_non_get_requests(client):
+    """Every PWA file upload failed with FastAPI's "body.file: Field
+    required" — the server received a POST with no parsable multipart body —
+    while the identical curl upload succeeded. The service worker was the
+    only thing in the browser's path that curl bypasses: it re-issued every
+    request via `event.respondWith(fetch(event.request))`, and on iOS Safari
+    a multipart/form-data body does not reliably survive being re-fetched
+    from the Request object.
+
+    Non-GET requests must be handed to the browser untouched (return early,
+    no respondWith). This worker caches nothing, so intercepting them buys
+    nothing and risks exactly this."""
+    import re
+
+    c, _ = client
+    sw = c.get("/sw.js").text
+    # Strip // comments — this worker's own comment quotes the offending
+    # `event.respondWith(fetch(event.request))` line to explain the bug, so
+    # a naive index() would find the prose instead of the code.
+    code = re.sub(r"^\s*//.*$", "", sw, flags=re.M)
+    assert "event.request.method !== 'GET'" in code
+    # The guard must come BEFORE the respondWith, or it guards nothing.
+    guard_at = code.index("event.request.method !== 'GET'")
+    respond_at = code.index("event.respondWith")
+    assert guard_at < respond_at, "method guard must precede respondWith"
+
+
 def test_shell_assets_have_no_cache_headers(client):
     c, _ = client
     for path in ("/", "/sw.js", "/app.js", "/styles.css", "/icons/icon-192.png"):
@@ -198,8 +225,9 @@ def test_app_shell_height_comes_from_no_measurement_at_all(client):
     three fixes. #app must be stretched between top and bottom with NO height
     property — not a JS-set height (two attempts, both failed on a real
     device) and not 100dvh (also confirmed short in the installed standalone
-    PWA). The only runtime input is --kb-inset on `bottom`, which defaults to
-    0px, so a bad keyboard reading can never affect the resting shell."""
+    PWA). The only runtime inputs are --vv-top / --kb-inset, and BOTH default
+    to 0px, so at rest this is a plain `top: 0; bottom: 0` and no keyboard
+    reading — however wrong — can affect the resting shell."""
     import re
 
     c, _ = client
@@ -208,9 +236,9 @@ def test_app_shell_height_comes_from_no_measurement_at_all(client):
     # Strip /* ... */ comments — this rule's own comment explains WHY there is
     # no height, so a naive substring check would match its prose.
     decls = re.sub(r"/\*.*?\*/", "", app_rule, flags=re.S)
-    assert "top: 0" in decls
-    # bottom is the keyboard inset, which defaults to 0px — so at rest this is
-    # a plain `bottom: 0` and the shell still depends on no measurement.
+    # Both insets MUST carry a 0px fallback — that fallback is the entire
+    # reason the resting shell is measurement-free.
+    assert "top: var(--vv-top, 0px)" in decls
     assert "bottom: var(--kb-inset, 0px)" in decls
     assert "height" not in decls, f"#app must not set a height: {decls!r}"
     assert "dvh" not in decls
@@ -306,8 +334,8 @@ def test_index_html_has_cache_busting(client):
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert "app.js?v=22" in html
-    assert "styles.css?v=22" in html
+    assert "app.js?v=23" in html
+    assert "styles.css?v=23" in html
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):
