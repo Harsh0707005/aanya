@@ -642,7 +642,12 @@ def apply_rows(
     """Apply remote rows into the local DB using id-map + fingerprint + LWW.
 
     Mutates ``state["map"]`` with new remote→local mappings. NEVER deletes.
-    Returns ``{"applied": N, "skipped": N, "map_deltas": {...}}``.
+    Returns ``{"applied": N, "skipped": N, "failed": N, "map_deltas": {...}}``.
+    "skipped" is a legitimate no-op (content already matched, a map entry was
+    recorded); "failed" is a genuinely unrecovered row (e.g. an FK violation)
+    with no map entry at all — the two must never be conflated, since a
+    caller advancing a sync watermark needs to know a row truly landed
+    somewhere, not just that the batch didn't raise.
 
     Each row runs inside its own savepoint (nested ``conn.transaction()``) so a
     single conflict — e.g. ``entity_aliases_lower_idx`` — rolls back ONLY that
@@ -663,10 +668,11 @@ def apply_rows(
     """
     tables = tables or _active_tables()
     if table not in tables:
-        return {"applied": 0, "skipped": 0, "map_deltas": {}}
+        return {"applied": 0, "skipped": 0, "failed": 0, "map_deltas": {}}
 
     applied = 0
     skipped = 0
+    failed = 0
     deltas: dict[str, str] = {}
     cfg = tables[table]
     _dedup_logged = False
@@ -819,6 +825,12 @@ def apply_rows(
                             file=sys.stderr,
                         )
 
+                # Genuinely unrecovered: unlike every other skipped += 1 above,
+                # nothing here records a deltas[remote_key] map entry — this
+                # row's content never landed anywhere. Counted separately from
+                # "skipped" so a caller (run_sync's watermark gate) can tell a
+                # real failure apart from a legitimate no-op and never treat
+                # the row as processed.
                 if _is_unique_violation(exc):
                     print(
                         f"[state_sync] unique skip {table} id={remote_key}: {exc}",
@@ -829,7 +841,7 @@ def apply_rows(
                         f"[state_sync] insert {table} id={remote_key} failed: {exc}",
                         file=sys.stderr,
                     )
-                skipped += 1
+                failed += 1
 
         # Commit map deltas into state before second-pass ref rewrite.
         for rid, lid in deltas.items():
@@ -879,7 +891,7 @@ def apply_rows(
                         file=sys.stderr,
                     )
 
-    return {"applied": applied, "skipped": skipped, "map_deltas": deltas}
+    return {"applied": applied, "skipped": skipped, "failed": failed, "map_deltas": deltas}
 
 
 def apply_push(
@@ -901,9 +913,21 @@ def apply_push(
     transaction on ``conn``, ``conn.transaction()`` is only a SAVEPOINT and
     releasing it does not persist — closing without commit would roll back
     every applied row (silent data loss on the client pull path).
+
+    Returns ``{table: {"applied": N, "skipped": N, "failed": N}}`` — the
+    first two counts matter to a caller deciding whether to advance a sync
+    watermark: "applied" is a real write, "skipped" is a legitimate no-op
+    (content already present, matched by id/fingerprint, map recorded) — NOT
+    a failure. "failed" (from apply_rows — see its own docstring) is the
+    only real failure count; a row here recorded no map entry at all.
+    Collapsing "skipped" and "failed" together (an earlier version of this
+    function did, by folding both into apply_rows' old two-counter shape)
+    made a genuinely failed row look processed and let the watermark gate
+    in ``run_sync`` refuse to ever advance, causing every sync to
+    full-resend forever.
     """
     tables = tables or _active_tables()
-    counts: dict[str, int] = {}
+    counts: dict[str, dict[str, int]] = {}
     order = [t for t in _APPLY_ORDER if t in tables] + [
         t for t in tables if t not in _APPLY_ORDER
     ]
@@ -914,7 +938,11 @@ def apply_push(
                 if not rows:
                     continue
                 result = apply_rows(conn, table, rows, state, tables=tables)
-                counts[table] = result["applied"]
+                counts[table] = {
+                    "applied": result["applied"],
+                    "skipped": result["skipped"],
+                    "failed": result.get("failed", 0),
+                }
         # Persist even when the with-block was a savepoint over an already-open
         # implicit transaction (harmless no-op if it was a real transaction).
         conn.commit()
@@ -1215,12 +1243,36 @@ def run_sync(
             if not isinstance(data, dict) or not data.get("ok"):
                 raise RemoteAskError(f"sync response not ok: {data!r}")
 
-            # Advance pushed watermarks after a successful round trip.
+            # Advance pushed watermarks after a successful round trip — but only
+            # for a table where the server actually PROCESSED every row we
+            # sent (applied as a real write, OR legitimately skipped because
+            # the content already matched — see apply_push's docstring for
+            # why "skipped" must count too). A 200/ok response only means the
+            # HTTP round trip succeeded; apply_push swallows per-row failures
+            # (FK violations, a stale server schema missing a column, etc.)
+            # via per-row savepoints and still returns 200. Advancing on "ok"
+            # alone would push the watermark past rows that never actually
+            # landed, permanently skipping them on every future sync (this
+            # caused a real incident: a stale server schema missing
+            # exchanges.trace made every exchange insert fail, and the
+            # watermark still advanced past all of them).
             if direction in {"full", "push"}:
+                applied_counts = data.get("applied") or {}
                 pushed = state.setdefault("watermarks", {}).setdefault("pushed", {})
                 for table, mx in sent_max.items():
-                    if mx:
-                        pushed[table] = mx
+                    if not mx:
+                        continue
+                    sent_count = len(push.get(table) or [])
+                    counts = applied_counts.get(table) or {}
+                    processed = counts.get("applied", 0) + counts.get("skipped", 0)
+                    if sent_count and processed < sent_count:
+                        print(
+                            f"[state_sync] {table}: server processed {processed}/"
+                            f"{sent_count} rows — not advancing watermark, will retry",
+                            file=sys.stderr,
+                        )
+                        continue
+                    pushed[table] = mx
 
             applied_pull: dict[str, int] = {}
             if direction in {"full", "pull"}:
@@ -1243,10 +1295,25 @@ def run_sync(
                 pull = data.get("pull") or {}
                 applied_pull = apply_push(conn, pull, state, tables=tables)
 
+                # Mirror of the push-side gate above: only advance a table's
+                # received watermark once every pulled row was genuinely
+                # applied or legitimately skipped locally — never just
+                # because the HTTP round trip succeeded.
                 received = state.setdefault("watermarks", {}).setdefault("received", {})
                 for table, mx in (data.get("server_max_ts") or {}).items():
-                    if mx:
-                        received[table] = mx
+                    if not mx:
+                        continue
+                    pulled_count = len(pull.get(table) or [])
+                    counts = applied_pull.get(table) or {}
+                    processed = counts.get("applied", 0) + counts.get("skipped", 0)
+                    if pulled_count and processed < pulled_count:
+                        print(
+                            f"[state_sync] {table}: locally processed {processed}/"
+                            f"{pulled_count} pulled rows — not advancing watermark, will retry",
+                            file=sys.stderr,
+                        )
+                        continue
+                    received[table] = mx
 
             state["last_sync"] = datetime.now(timezone.utc).isoformat()
             save_state(state, state_file)
@@ -1366,12 +1433,18 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     print(f"sync {summary.get('direction')} ok")
-    for table, n in sorted((summary.get("server_applied") or {}).items()):
-        if n:
-            print(f"  server applied {table}: {n}")
-    for table, n in sorted((summary.get("pulled") or {}).items()):
-        if n:
-            print(f"  local applied {table}: {n}")
+    for table, counts in sorted((summary.get("server_applied") or {}).items()):
+        applied = (counts or {}).get("applied", 0)
+        skipped = (counts or {}).get("skipped", 0)
+        if applied or skipped:
+            suffix = f" (+{skipped} already in sync)" if skipped else ""
+            print(f"  server applied {table}: {applied}{suffix}")
+    for table, counts in sorted((summary.get("pulled") or {}).items()):
+        applied = (counts or {}).get("applied", 0)
+        skipped = (counts or {}).get("skipped", 0)
+        if applied or skipped:
+            suffix = f" (+{skipped} already in sync)" if skipped else ""
+            print(f"  local applied {table}: {applied}{suffix}")
     pushed = summary.get("pushed") or {}
     for table, n in sorted(pushed.items()):
         if n:

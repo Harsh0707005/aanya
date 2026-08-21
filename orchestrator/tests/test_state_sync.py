@@ -469,7 +469,7 @@ def test_apply_push_commits_despite_open_implicit_transaction(sync_env):
         assert conn.info.transaction_status == 2
 
         counts = ss.apply_push(conn, {"conversations": [row]}, state)
-        assert counts.get("conversations", 0) == 1
+        assert counts.get("conversations", {}).get("applied", 0) == 1
         # Close WITHOUT an extra commit — apply_push itself must have committed.
         conn.close()
     finally:
@@ -505,9 +505,10 @@ def test_apply_push_on_fresh_connection_persists_and_is_idempotent(sync_env):
     with _conn() as conn:
         assert conn.info.transaction_status == 0  # IDLE
         r1 = ss.apply_push(conn, {"conversations": [row]}, state)
-        assert r1.get("conversations", 0) == 1
+        assert r1.get("conversations", {}).get("applied", 0) == 1
         r2 = ss.apply_push(conn, {"conversations": [row]}, state)
-        assert r2.get("conversations", 0) == 0
+        assert r2.get("conversations", {}).get("applied", 0) == 0
+        assert r2.get("conversations", {}).get("skipped", 0) == 1
 
     with _conn() as verify:
         with verify.cursor() as cur:
@@ -556,7 +557,7 @@ def test_handle_sync_request_applies_push_and_returns_pull(sync_env):
     )
     assert code == 200
     assert body["ok"] is True
-    assert body["applied"].get("conversations", 0) >= 1
+    assert body["applied"].get("conversations", {}).get("applied", 0) >= 1
     assert "pull" in body
     assert "server_max_ts" in body
     assert "server_state" in body
@@ -845,3 +846,169 @@ def test_cli_main_help(capsys):
     out = capsys.readouterr().out
     assert "--pull" in out
     assert "--push" in out
+
+
+@requires_db
+def test_run_sync_does_not_advance_push_watermark_on_partial_server_apply(
+    monkeypatch, sync_env
+):
+    """Regression: a 200/ok response with a partial per-table apply count must
+    NOT advance that table's pushed watermark — else a real server-side
+    failure (a stale schema, a broken FK, anything apply_push swallows via
+    its per-row savepoints) permanently strands the unsent rows, since a
+    later sync's ``WHERE ts > watermark`` would skip right past them.
+
+    This is exactly the incident that motivated the fix: exchanges.trace
+    was missing on the server, every exchange insert failed, and the old
+    code advanced the watermark anyway because it only checked "ok", not
+    the real per-table applied count.
+    """
+    marker, tracked, state_path = sync_env
+    cid = f"{marker}-partial"
+    tracked["conversations"].append(cid)
+    now = datetime.now(timezone.utc).isoformat()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO conversations (id, title, source, created_at, updated_at) "
+                "VALUES (%s, %s, 'tui', %s, %s)",
+                (cid, f"{marker} partial", now, now),
+            )
+        conn.commit()
+
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://example.invalid")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "ok": True,
+                # Server reports it applied/skipped NOTHING for this table —
+                # simulating every row failing server-side (e.g. a missing
+                # column) while the HTTP round trip itself still succeeded.
+                "applied": {"conversations": {"applied": 0, "skipped": 0}},
+                "pull": {},
+                "server_max_ts": {},
+                "server_state": {"map": {}},
+            }
+
+    import requests
+
+    monkeypatch.setattr(requests, "post", lambda *a, **k: FakeResp())
+
+    state = ss.empty_state()
+    ss.save_state(state, state_path)
+
+    with _conn() as conn:
+        result = ss.run_sync("push", state_file=state_path, conn=conn)
+
+    assert result["ok"] is True
+    saved = ss.load_state(state_path)
+    assert saved["watermarks"]["pushed"].get("conversations") is None, (
+        "watermark must not advance when the server didn't actually apply the row"
+    )
+
+
+@requires_db
+def test_run_sync_advances_push_watermark_when_server_fully_processes(
+    monkeypatch, sync_env
+):
+    """Mirror of the above: a table where the server reports every sent row
+    as applied (or legitimately skipped) DOES get its watermark advanced."""
+    marker, tracked, state_path = sync_env
+    cid = f"{marker}-full"
+    tracked["conversations"].append(cid)
+    now = datetime.now(timezone.utc).isoformat()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO conversations (id, title, source, created_at, updated_at) "
+                "VALUES (%s, %s, 'tui', %s, %s)",
+                (cid, f"{marker} full", now, now),
+            )
+        conn.commit()
+
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://example.invalid")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+
+    def fake_post(url, json=None, **kwargs):
+        # Report every pushed conversations row as applied — regardless of
+        # how many real conversations already exist locally in this shared
+        # dev DB — so the test's watermark assertion is robust to that count.
+        sent = len((json or {}).get("push", {}).get("conversations") or [])
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "ok": True,
+                    "applied": {"conversations": {"applied": sent, "skipped": 0}},
+                    "pull": {},
+                    "server_max_ts": {},
+                    "server_state": {"map": {}},
+                }
+
+        return FakeResp()
+
+    import requests
+
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    state = ss.empty_state()
+    ss.save_state(state, state_path)
+
+    with _conn() as conn:
+        result = ss.run_sync("push", state_file=state_path, conn=conn)
+
+    assert result["ok"] is True
+    saved = ss.load_state(state_path)
+    assert saved["watermarks"]["pushed"].get("conversations") is not None
+
+
+@requires_db
+def test_run_sync_does_not_advance_received_watermark_on_partial_local_apply(
+    monkeypatch, sync_env
+):
+    """Pull-side mirror: a table where the LOCAL apply_push (of pulled rows)
+    reports fewer processed rows than were pulled must not advance the
+    received watermark — otherwise a local-side failure (e.g. a broken FK
+    on this Mac) would permanently skip re-pulling that row too."""
+    marker, tracked, state_path = sync_env
+    now = datetime.now(timezone.utc).isoformat()
+
+    monkeypatch.setenv("AANYA_SERVER_URL", "https://example.invalid")
+    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
+
+    # A pulled memory_entities row referencing a memory_id that does not
+    # exist locally — a guaranteed FK failure, so apply_push's local
+    # apply_rows call will report 0 applied/skipped for this table.
+    bogus_row = {"memory_id": "999999999", "entity_id": "999999999"}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "ok": True,
+                "applied": {},
+                "pull": {"memory_entities": [bogus_row]},
+                "server_max_ts": {"memory_entities": now},
+                "server_state": {"map": {}},
+            }
+
+    import requests
+
+    monkeypatch.setattr(requests, "post", lambda *a, **k: FakeResp())
+
+    state = ss.empty_state()
+    ss.save_state(state, state_path)
+
+    with _conn() as conn:
+        result = ss.run_sync("pull", state_file=state_path, conn=conn)
+
+    assert result["ok"] is True
+    saved = ss.load_state(state_path)
+    assert saved["watermarks"]["received"].get("memory_entities") is None

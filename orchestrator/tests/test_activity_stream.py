@@ -213,12 +213,15 @@ def test_ask_stream_error_becomes_error_event(client, monkeypatch):
 
 
 def test_plain_ask_still_works_unchanged(client, monkeypatch):
-    """The non-streaming /ask endpoint must stay byte-compatible for the phone UI."""
+    """The non-streaming /ask endpoint must stay byte-compatible for the phone UI
+    (aside from the additive "attachments" field — always empty here since no
+    conversation_id was sent, so there's no exchange to look up outbound
+    files against)."""
     c, srv = client
     monkeypatch.setattr(srv, "core_run", lambda text, **kw: f"answered:{text}")
     r = c.post("/ask", json={"text": "hi"}, headers={**GOOD, **_ip(5)})
     assert r.status_code == 200
-    assert r.json() == {"answer": "answered:hi"}
+    assert r.json() == {"answer": "answered:hi", "attachments": []}
 
 
 def test_write_line_still_prints_when_no_session(capsys):

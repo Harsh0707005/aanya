@@ -56,7 +56,7 @@ from . import activity, coding_concurrency, ui, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
-from .logging_store import latest_user_exchange_id, update_exchange_trace
+from .logging_store import get_exchange_trace, latest_user_exchange_id, update_exchange_trace
 from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -243,6 +243,7 @@ def _query_from_payload(payload: AskRequest) -> str:
 
 class AskResponse(BaseModel):
     answer: str
+    attachments: list[dict] = Field(default_factory=list)
 
 
 class CodingConcurrencyRequest(BaseModel):
@@ -378,7 +379,16 @@ def ask(payload: AskRequest) -> AskResponse:
             # (it isn't in scope here) or the full request body.
             print(f"[server] /ask failed: {exc}", file=sys.stderr, flush=True)
             raise HTTPException(status_code=500, detail=f"agent error: {exc}") from exc
-        return AskResponse(answer=answer)
+        # A send_file call this turn (foreground only — a dispatched
+        # background task's attachments surface on conversation reload
+        # instead, via pwa.format_pwa_messages' tasks_store catch-up) is
+        # already merged onto the exchange's trace by core.run() itself;
+        # surface it here so the caller doesn't have to reload to see it.
+        files: list[dict] = []
+        if payload.conversation_id:
+            exchange_id = latest_user_exchange_id(payload.conversation_id)
+            files = get_exchange_trace(exchange_id).get("attachments") or []
+        return AskResponse(answer=answer, attachments=files)
     finally:
         _ask_leave()
 
@@ -542,7 +552,17 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                             yield _sse({"type": "error", "error": result["error"]})
                             _persist_stream_trace(exchange_id, session)
                             break
-                        yield _sse({"type": "answer", "answer": result.get("answer", "")})
+                        # A send_file call this turn is already merged onto the
+                        # exchange's trace by core.run() itself (foreground case;
+                        # a dispatched background task's files surface on
+                        # conversation reload instead) — surface it here too so
+                        # the PWA doesn't need to reload to see it.
+                        answer_files = get_exchange_trace(exchange_id).get("attachments") or []
+                        yield _sse({
+                            "type": "answer",
+                            "answer": result.get("answer", ""),
+                            "attachments": answer_files or None,
+                        })
                         _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request
                         # spawned. Drain the queue FIRST — a fast worker can

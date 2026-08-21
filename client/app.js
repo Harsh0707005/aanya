@@ -1508,6 +1508,21 @@ if (typeof document !== 'undefined') {
       else stopChatTaskWatch(id);
       fillTaskOntoChat(el, t);
     });
+    // The Live tab is purely ephemeral (WS `activity` lines, never persisted
+    // server-side) — a mobile cold reload (iOS Safari discarding the page
+    // while backgrounded is common) wipes it to blank with nothing to
+    // recover from, even while a task is still genuinely running. Seed it
+    // from the snapshot so reopening the app shows real current state
+    // instead of an empty pane that looks broken.
+    if (!liveLineCount) {
+      const active = lastTaskSnapshot.filter((t) => !TERMINAL_TASK.has(t.status));
+      if (active.length) {
+        addActivityLine(`— reconnected — ${active.length} task(s) still running —`);
+        active.forEach((t) => {
+          if (t.current_step) addActivityLine(`[${t.id}] ${t.current_step}`, { taskId: t.id });
+        });
+      }
+    }
     if (activityDrawer.classList.contains('open') && getActiveTab() === 'tasks') {
       renderTaskList(lastTaskSnapshot);
     }

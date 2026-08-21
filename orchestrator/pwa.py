@@ -21,9 +21,10 @@ import os
 import re
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import attachments, conversations
+from . import attachments, conversations, outbound_files
 
 router = APIRouter()
 
@@ -212,6 +213,7 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
                 "result": result_val,
                 "error": error_val,
                 "activity": _parse_trace(ex.get("trace")).get("activity") or [],
+                "attachments": _parse_trace(ex.get("trace")).get("attachments") or [],
                 "steps": _steps_from_action_rows(actions.get(ex.get("id"), [])),
             }
             parent = _parent_for(task_id)
@@ -249,6 +251,14 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
                 parent["activity"] = list(parent.get("activity") or []) + list(task["activity"])
             if task["steps"]:
                 parent.setdefault("steps", []).extend(task["steps"])
+            if task["attachments"]:
+                existing_files = list(parent.get("attachments") or [])
+                seen_ids = {f.get("id") for f in existing_files if isinstance(f, dict)}
+                for f in task["attachments"]:
+                    if isinstance(f, dict) and f.get("id") and f["id"] not in seen_ids:
+                        existing_files.append(f)
+                        seen_ids.add(f["id"])
+                parent["attachments"] = existing_files
             by_task[task_id] = parent
             continue
 
@@ -264,6 +274,7 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
             "tasks": list(trace.get("tasks") or []),
             "steps": list(trace.get("steps") or []),
             "outcome": trace.get("outcome"),
+            "attachments": list(trace.get("attachments") or []),
         }
         if not item["steps"]:
             item["steps"] = _steps_from_action_rows(actions.get(ex.get("id"), []))
@@ -398,6 +409,32 @@ async def upload_file(file: UploadFile = File(...)) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return meta
+
+
+@router.get("/files/{file_id}")
+def download_file(file_id: str):
+    """Serve a file aanya sent back (see outbound_files.py / the send_file
+    tool) for the PWA to download.
+
+    Auth is the standard Bearer-token dependency on this whole router — the
+    client fetches this with fetch()+Authorization and turns the response
+    into a Blob URL, rather than a plain <a href> navigation, specifically
+    because a browser can't attach a custom header to a plain link click (the
+    same reason /ws takes its token as a query param — but a query-param
+    token would sit in server logs/browser history for a FILE URL a user
+    might share, so fetch()-then-Blob is the better fit here instead).
+    """
+    path = outbound_files.resolve(file_id)
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
+    # Strip the "<uuid>_" prefix save_outbound added, so the browser's Save
+    # dialog offers the original filename, not the internal storage name.
+    display_name = path.name.split("_", 1)[1] if "_" in path.name else path.name
+    return FileResponse(
+        path,
+        filename=display_name,
+        media_type=outbound_files.guess_content_type(display_name),
+    )
 
 
 @router.post("/transcribe")

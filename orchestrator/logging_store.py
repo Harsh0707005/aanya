@@ -245,11 +245,34 @@ def _trace_as_dict(raw) -> dict:
     return {}
 
 
+def get_exchange_trace(exchange_id: int | None) -> dict:
+    """One exchange's trace dict (activity/tasks/outcome/attachments), or {}
+    if missing/unreachable. Used to surface a just-attached file (see
+    outbound_files.py / the send_file tool) immediately in the /ask and
+    /ask/stream responses, without waiting for the client to reload the
+    conversation."""
+    if not exchange_id:
+        return {}
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return {}
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
+                row = cur.fetchone()
+                return _trace_as_dict(row[0] if row else None)
+    except Exception:
+        return {}
+
+
 def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
     """Best-effort: merge ``patch`` into an existing exchange trace.
 
     Activity lines append (deduped by text); tasks upsert by id; ``outcome``
-    overwrites when provided. Never raises.
+    overwrites when provided; ``attachments`` (files aanya sends back, see
+    outbound_files.py) append (deduped by id). Never raises.
     """
     if not exchange_id or not isinstance(patch, dict):
         return
@@ -295,6 +318,14 @@ def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
                     current["tasks"] = list(by_id.values())
                 if patch.get("outcome"):
                     current["outcome"] = patch["outcome"]
+                if patch.get("attachments"):
+                    existing_files = list(current.get("attachments") or [])
+                    seen_ids = {f.get("id") for f in existing_files if isinstance(f, dict)}
+                    for f in patch["attachments"]:
+                        if isinstance(f, dict) and f.get("id") and f["id"] not in seen_ids:
+                            existing_files.append(f)
+                            seen_ids.add(f["id"])
+                    current["attachments"] = existing_files
                 cur.execute(
                     "UPDATE exchanges SET trace = %s WHERE id = %s",
                     (json.dumps(current, ensure_ascii=False, default=str), exchange_id),
@@ -309,17 +340,33 @@ def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
 
 def update_exchange_trace(exchange_id: int | None, trace: dict) -> None:
     """Best-effort: persist the PWA thought/activity trail onto an exchange.
-    Never raises — a DB blip must not break the live stream."""
+    Never raises — a DB blip must not break the live stream.
+
+    This is a full REPLACE of the trace column (unlike merge_exchange_trace's
+    incremental merge) — session.trace_payload() (activity.py) has no notion
+    of outbound-file attachments, so a blind replace here would silently wipe
+    out anything core.run() already merged in via merge_exchange_trace before
+    this fires (real ordering risk: /ask/stream calls this on every `task`
+    event AND right after the run finishes, which is AFTER core.run() already
+    did its own merge). Preserve whatever attachments are already on the row
+    unless the caller explicitly provided some in `trace` itself.
+    """
     if not exchange_id or not isinstance(trace, dict):
         return
     dsn = os.environ.get("DATABASE_URL")
     if not dsn or psycopg is None:
         return
     try:
-        payload = json.dumps(trace, ensure_ascii=False, default=str)
         with psycopg.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
+                if "attachments" not in trace:
+                    cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
+                    row = cur.fetchone()
+                    existing_attachments = _trace_as_dict(row[0] if row else None).get("attachments")
+                    if existing_attachments:
+                        trace = {**trace, "attachments": existing_attachments}
+                payload = json.dumps(trace, ensure_ascii=False, default=str)
                 cur.execute(
                     "UPDATE exchanges SET trace = %s WHERE id = %s",
                     (payload, exchange_id),

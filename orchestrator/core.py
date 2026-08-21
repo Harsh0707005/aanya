@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from .config import detect_provider_override, load_provider
-from .logging_store import log_exchange
+from .logging_store import log_exchange, merge_exchange_trace
 from .memory import history, retrieval
 from .workflows import capture as workflow_capture
 from .workflows import retrieval as saved_workflows
@@ -494,6 +494,9 @@ def run(
     scratch_key = source or f"run:{uuid.uuid4().hex}"
     scratchpad.set_current(scratch_key)
 
+    from . import outbound_files
+    outbound_files.set_current(scratch_key)
+
     from . import conversations as conv_store
     from . import busy_marker
 
@@ -516,6 +519,8 @@ def run(
         busy_marker.leave()
         scratchpad.clear(scratch_key)
         scratchpad.set_current(None)
+        outbound_files.clear(scratch_key)
+        outbound_files.set_current(None)
         conv_store.reset_current_id(conv_token)
 
 
@@ -598,6 +603,15 @@ def _run_loop(
                 source=source,
                 conversation_id=conversation_id,
             )
+            # Any files a send_file call produced this run — merged onto the
+            # exchange's trace (same column the PWA already reads
+            # activity/tasks/outcome from) so they reach the chat regardless
+            # of whether anything is live-streaming right now.
+            from . import outbound_files as _outbound_files
+
+            files = _outbound_files.pending(scratch_key)
+            if files and exchange_id is not None:
+                merge_exchange_trace(exchange_id, {"attachments": files})
             # Structured, queryable action history (one row per tool call).
             if action_records:
                 from .memory import store as _mem_store
@@ -738,6 +752,13 @@ def _run_loop(
             source=source,
             conversation_id=conversation_id,
         )
+        # A partial success before running out of budget can still have
+        # produced a real file worth keeping (see the success path above).
+        from . import outbound_files as _outbound_files
+
+        files = _outbound_files.pending(scratch_key)
+        if files and exchange_id is not None:
+            merge_exchange_trace(exchange_id, {"attachments": files})
         if action_records:
             from .memory import store as _mem_store
 
