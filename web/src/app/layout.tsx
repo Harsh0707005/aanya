@@ -4,7 +4,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "aanya",
-  description: "Talk to aanya — chat, live activity, and push-to-speak.",
+  description: "Talk to aanya — chat and live activity.",
   manifest: "/manifest.webmanifest",
   icons: {
     icon: [
@@ -14,7 +14,7 @@ export const metadata: Metadata = {
     apple: "/icons/icon-180.png",
   },
   other: {
-    "aanya-shell-version": "27",
+    "aanya-shell-version": "28",
     "apple-mobile-web-app-capable": "yes",
     "apple-mobile-web-app-status-bar-style": "black-translucent",
     "apple-mobile-web-app-title": "aanya",

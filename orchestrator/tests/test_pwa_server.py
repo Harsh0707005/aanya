@@ -118,7 +118,8 @@ def test_index_serves_pwa_shell(client):
     assert 'class="composer-inner"' in r.text
     assert 'id="attach-btn"' in r.text
     assert 'id="attachment-strip"' in r.text
-    assert 'id="mic-btn"' in r.text and 'hidden' in r.text
+    # Push-to-talk mic input was removed; composer is attach + text + send only.
+    assert 'id="mic-btn"' not in r.text
     assert "cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js" in r.text
 
 
@@ -373,8 +374,13 @@ def test_index_html_has_cache_busting(client):
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
     assert 'name="aanya-shell-version"' in html
+    assert re.search(
+        r'name=["\']aanya-shell-version["\'][^>]*content=["\']28["\']'
+        r'|content=["\']28["\'][^>]*name=["\']aanya-shell-version["\']',
+        html,
+    )
     assert re.search(r'/_next/static/[^"]+\.js', html)
-    assert "register(\"/sw.js?v=27\")" in WEB_JS
+    assert "register(\"/sw.js?v=28\")" in WEB_JS
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):

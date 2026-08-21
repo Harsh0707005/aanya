@@ -4,7 +4,6 @@ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { useAskStream } from "@/hooks/useAskStream";
 import { useAttachments } from "@/hooks/useAttachments";
 import { useConversations } from "@/hooks/useConversations";
-import { useMic } from "@/hooks/useMic";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { api, apiRetry, isAuthError } from "@/lib/api";
 import { chatReducer, hydrateHistory, newId } from "@/lib/chat";
@@ -33,7 +32,7 @@ export function App() {
   const [currentConversation, setCurrentConversation] = useState<string | number | null>(null);
   const [activity, setActivity] = useState<string[]>([]); const [tasks, setTasks] = useState<TaskEventLike[]>([]);
   const [buildInfo, setBuildInfo] = useState(""); const [buildStamp, setBuildStamp] = useState("");
-  const appRef = useRef<HTMLDivElement>(null); const sendRef = useRef<(text: string) => void>(() => {});
+  const appRef = useRef<HTMLDivElement>(null);
   const { staged, stageFiles, remove, clear } = useAttachments();
   const notice = useCallback((text: string) => setActivity((x) => [...x, text]), []);
   const onAuthError = useCallback((message: string) => { setAuthHint(message); setSettingsOpen(true); }, []);
@@ -80,8 +79,6 @@ export function App() {
       onFailure: (error, answered) => { if (!answered) { if (isAuthError(error)) onAuthError(error.message); dispatch({ type: "error", id: pendingId, text: error.message || "network error" }); setConnState("error"); } else { notice(`⚠ lost the live task feed (${error.message || "network error"}) — check the Tasks tab for the latest status.`); setConnState("idle"); } setBusy(false); },
     });
   }, [ask, clear, conversations, ensureConversation, handleActivity, handleTask, notice, onAuthError, staged, ws]);
-  sendRef.current = (text) => { void send(text); };
-  const mic = useMic({ onTranscribed: (text) => sendRef.current(text), onNotice: notice });
 
   const selectConversation = useCallback(async (id: string | number) => {
     setCurrentConversation(id); setLastConversation(id); setConvoOpen(false);
@@ -93,7 +90,7 @@ export function App() {
   useEffect(() => {
     initMermaid();
     if ("caches" in window) void caches.keys().then((keys) => keys.forEach((k) => caches.delete(k)));
-    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=27").catch(() => {});
+    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=28").catch(() => {});
     const health = async () => { try { const h = await api<{ commit?: string; started_at?: string }>("/health"); const when = h.started_at ? new Date(h.started_at) : null; const parts = [h.commit && `build ${h.commit}`, when && `restarted ${when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`].filter(Boolean).join(" · "); setBuildInfo(parts); setBuildStamp(when ? when.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""); } catch {} };
     void health(); if (getToken()) { ws.connect(); void conversations.refresh(); const remembered = getLastConversation(); if (remembered) void selectConversation(remembered); } else { setAuthHint("Enter your API token to connect."); setSettingsOpen(true); }
     const onOnline = () => { ws.connect(); void conversations.refresh(); }; window.addEventListener("online", onOnline);
@@ -124,7 +121,7 @@ export function App() {
     <ConvoDrawer open={convoOpen} conversations={conversations.conversations} activeId={currentConversation} loading={conversations.loading} loadingMore={conversations.loadingMore} hasMore={conversations.hasMore} error={conversations.error} onNew={newConversation} onSelect={selectConversation} onLoadMore={() => void conversations.loadMore()}/>
     <Chat messages={messages}/>
     <ActivityDrawer open={activityOpen} lines={activity} tasks={tasks} onClose={() => setActivityOpen(false)} onClear={() => setActivity([])} onRefresh={() => void refreshTasks()}/>
-    <Composer staged={staged} onStage={(files) => void stageFiles(files)} onRemove={remove} onSubmit={(text) => void send(text)} busy={busy} micSupported={mic.supported} recording={mic.recording} onMic={mic.toggle}/>
+    <Composer staged={staged} onStage={(files) => void stageFiles(files)} onRemove={remove} onSubmit={(text) => void send(text)} busy={busy}/>
     <SettingsDialog open={settingsOpen} authHint={authHint} buildInfo={buildInfo} onClose={() => setSettingsOpen(false)} onSaved={() => { setSettingsOpen(false); ws.connect({ force: true }); void conversations.refresh(currentConversation); focusComposer(); }}/>
   </div>;
 }

@@ -1,7 +1,7 @@
 {
   "name": "aanya",
   "short_name": "aanya",
-  "description": "Talk to aanya — chat, live activity, and push-to-speak.",
+  "description": "Talk to aanya — chat and live activity.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
