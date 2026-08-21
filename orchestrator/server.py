@@ -876,7 +876,8 @@ def _http_exception_handler(request: Request, exc: HTTPException) -> JSONRespons
     return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
 
 
-# The PWA client (chat UI, manifest, service worker, icons — see client/).
+# The PWA client (Next.js static export when available; legacy client/
+# otherwise). It contains the chat UI, manifest, service worker, and icons.
 # Mounted LAST and deliberately unauthenticated: this is the same trade-off
 # web_ui.py's page made before it — the served files contain no secrets (the
 # API token lives only in the browser's localStorage, entered by the user),
@@ -887,7 +888,13 @@ def _http_exception_handler(request: Request, exc: HTTPException) -> JSONRespons
 # is still fully authenticated above — this only serves static files, and
 # FastAPI matches those specific routes first since they were registered
 # earlier in this module.
-_CLIENT_DIR = Path(__file__).resolve().parents[1] / "client"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_NEXT_EXPORT_DIR = _REPO_ROOT / "web" / "out"
+_CLIENT_DIR = (
+    _NEXT_EXPORT_DIR
+    if (_NEXT_EXPORT_DIR / "index.html").is_file()
+    else _REPO_ROOT / "client"
+)
 if _CLIENT_DIR.is_dir():
     app.mount("/", PwaStaticFiles(directory=str(_CLIENT_DIR), html=True), name="pwa")
 

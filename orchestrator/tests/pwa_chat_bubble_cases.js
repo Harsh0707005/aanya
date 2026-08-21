@@ -11,13 +11,13 @@
 const path = require('path');
 const fs = require('fs');
 
-const APP_PATH = path.join(__dirname, '../../client/app.js');
-const CSS_PATH = path.join(__dirname, '../../client/styles.css');
-const HTML_PATH = path.join(__dirname, '../../client/index.html');
+const WEB = path.join(__dirname, '../../web');
+const CSS_PATH = path.join(WEB, 'src/app/globals.css');
+const MESSAGE_PATH = path.join(WEB, 'src/components/Message.tsx');
 
-const md = require(APP_PATH);
+const md = require(path.join(WEB, 'lib-cjs'));
 const css = fs.readFileSync(CSS_PATH, 'utf8');
-const html = fs.readFileSync(HTML_PATH, 'utf8');
+const message = fs.readFileSync(MESSAGE_PATH, 'utf8');
 
 let failed = 0;
 function check(cond, name) {
@@ -110,10 +110,10 @@ check(
   'cleaned text has no Attached File marker',
 );
 
-// --- HTML: user messages use msg-body (column stack, not side-by-side) ---
+// --- React message component: user messages use msg-body (column stack) ---
 check(
-  /tpl-msg-user[\s\S]*msg-body[\s\S]*bubble/.test(html),
-  'user message template wraps bubble in .msg-body',
+  /msg-user[\s\S]*msg-body[\s\S]*bubble/.test(message),
+  'user message component wraps bubble in .msg-body',
 );
 
 // --- CSS: vertical attachment stack + safe pre blocks ---

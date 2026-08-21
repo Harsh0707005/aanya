@@ -309,7 +309,16 @@ def test_ws_receives_task_log_from_add_activity(client):
         t = threading.Thread(target=worker)
         t.start()
         t.join()
-        event = ws.receive_json()
+        # Drain until our task_log arrives — a prior test's late `task`
+        # lifecycle frame can still be sitting on the hub when this socket
+        # connects (order-dependent flake when the full suite runs).
+        deadline = time.monotonic() + 2.0
+        event = None
+        while time.monotonic() < deadline:
+            event = ws.receive_json()
+            if event.get("type") == "task_log" and event.get("task_id") == task.id:
+                break
+        assert event is not None
         assert event["type"] == "task_log"
         assert event["task_id"] == task.id
         assert "aws integration" in event["message"]
@@ -326,7 +335,14 @@ def test_ws_subscribe_filters_other_tasks(client):
         assert ws.receive_json() == {"type": "pong"}
         ws_hub.broadcast({"type": "activity", "task_id": "t2", "text": "secret"})
         ws_hub.broadcast({"type": "activity", "task_id": "t1", "text": "wanted"})
-        event = ws.receive_json()
+        # Skip any leftover frames from earlier tests on a shared hub.
+        deadline = time.monotonic() + 2.0
+        event = None
+        while time.monotonic() < deadline:
+            event = ws.receive_json()
+            if event.get("type") == "activity" and event.get("task_id") == "t1":
+                break
+        assert event is not None
         assert event["type"] == "activity"
         assert event["task_id"] == "t1"
         assert event["text"] == "wanted"

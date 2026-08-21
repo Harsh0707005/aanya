@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = Path(__file__).resolve().parent / "pwa_thought_layout_cases.js"
-STYLES_CSS = ROOT / "client" / "styles.css"
+STYLES_CSS = ROOT / "web" / "src" / "app" / "globals.css"
 
 
 def _node() -> str:

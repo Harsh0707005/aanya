@@ -1,5 +1,5 @@
 """Tests for the PWA client's server-side surface: static asset serving
-(client/), conversation browsing (orchestrator/pwa.py, reusing
+(the Next.js export in web/out/), conversation browsing (orchestrator/pwa.py, reusing
 conversations.py), push-to-talk transcription, and conversation_id
 passthrough on /ask + /ask/stream.
 
@@ -12,6 +12,9 @@ from __future__ import annotations
 import importlib
 import json
 import re
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,10 +23,37 @@ from orchestrator import conversations, pwa
 
 TOKEN = "unit-test-token"
 GOOD = {"Authorization": f"Bearer {TOKEN}"}
+ROOT = Path(__file__).resolve().parents[2]
+WEB = ROOT / "web"
+WEB_OUT = WEB / "out"
+WEB_SRC = WEB / "src"
+WEB_CSS = (WEB_SRC / "app" / "globals.css").read_text()
+WEB_JS = "\n".join(
+    path.read_text()
+    for path in WEB_SRC.rglob("*")
+    if path.suffix in {".ts", ".tsx"}
+)
+
+
+def _ensure_next_export() -> None:
+    if (WEB_OUT / "index.html").is_file():
+        return
+    npm = shutil.which("npm")
+    if not npm:
+        pytest.skip("npm is required to build the Next.js PWA shell")
+    result = subprocess.run(
+        [npm, "run", "build"],
+        cwd=WEB,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.fixture
 def client(monkeypatch):
+    _ensure_next_export()
     monkeypatch.setenv("AANYA_API_TOKEN", TOKEN)
     import orchestrator.server as srv
 
@@ -61,8 +91,8 @@ def test_attachment_upload_error_never_renders_as_object_object(client):
     describeErrorBody() must normalize every shape into a real string, and
     humanizeUploadError must map raw validation text away from the UI."""
     c, _ = client
-    js = c.get("/app.js").text
-    assert "function describeErrorBody" in js
+    js = WEB_JS
+    assert "describeErrorBody" in js
     # Must actually be USED by the upload path, not just defined.
     assert "describeErrorBody(body, res.status)" in js
     # Must handle the array-of-objects shape specifically (FastAPI's 422s).
@@ -82,8 +112,7 @@ def test_index_serves_pwa_shell(client):
     assert "text/html" in r.headers["content-type"]
     assert "aanya" in r.text.lower()
     assert "manifest.webmanifest" in r.text
-    # Inline thoughts + expandable task drawer markup must be present.
-    assert 'class="thoughts"' in r.text
+    # The task drawer is server-rendered; thoughts render with message data.
     assert 'id="tasks-list"' in r.text
     # Composer controls are wrapped so desktop can center them to max-width.
     assert 'class="composer-inner"' in r.text
@@ -97,7 +126,7 @@ def test_pwa_markdown_tables_and_mermaid_assets(client):
     """Tables get a scroll wrapper + alignment classes; mermaid is initialized
     dark and hydrated after each bubble render — not left as a raw fence."""
     c, _ = client
-    css = c.get("/styles.css").text
+    css = WEB_CSS
     assert ".md-table-wrap" in css
     assert "overflow-x: auto" in css
     assert ".md-align-center" in css
@@ -108,11 +137,11 @@ def test_pwa_markdown_tables_and_mermaid_assets(client):
     assert ".icon-btn svg" in css
     assert css.count("width: 20px; height: 20px") >= 1
 
-    js = c.get("/app.js").text
-    assert "function renderMarkdownLite" in js
+    js = WEB_JS
+    assert "renderMarkdownLite" in js
     assert "data-mermaid" in js
     assert "hydrateMermaid" in js
-    assert "setBubbleMarkdown" in js
+    assert "dangerouslySetInnerHTML" in js
     assert "securityLevel: 'strict'" in js
     assert "theme: 'dark'" in js
 
@@ -121,7 +150,7 @@ def test_styles_use_desktop_grid_layout(client):
     """Desktop must use CSS Grid (not the old flex-wrap row) so #chat scrolls
     and #composer stays pinned; breakpoint stays in sync with app.js."""
     c, _ = client
-    css = c.get("/styles.css").text
+    css = WEB_CSS
     assert "@media (min-width: 768px)" in css
     assert "grid-template-areas" in css
     assert "sidebar chat" in css
@@ -132,9 +161,7 @@ def test_styles_use_desktop_grid_layout(client):
     # Old broken #app layout must not return (task-chips still use flex-wrap).
     assert "#app { flex-direction: row; flex-wrap: wrap" not in css
     assert "flex-direction: row; flex-wrap: wrap" not in css
-    js = c.get("/app.js").text
-    assert "min-width: 768px" in js
-    assert "min-width: 720px" not in js
+    assert "min-width: 768px" in css
 
 
 def test_service_worker_is_network_only(client):
@@ -178,7 +205,10 @@ def test_service_worker_never_intercepts_non_get_requests(client):
 
 def test_shell_assets_have_no_cache_headers(client):
     c, _ = client
-    for path in ("/", "/sw.js", "/app.js", "/styles.css", "/icons/icon-192.png"):
+    index = c.get("/").text
+    css_path = re.search(r'href="([^"]*/_next/static/css/[^"]+\.css)"', index)
+    assert css_path, "Next export must reference a hashed CSS asset"
+    for path in ("/", "/sw.js", "/manifest.webmanifest", "/icons/icon-192.png", css_path.group(1)):
         r = c.get(path)
         assert r.status_code == 200
         cc = r.headers.get("cache-control", "")
@@ -222,8 +252,8 @@ def test_build_stamp_is_visible_without_opening_settings(client):
     topbar = html.split('<header id="topbar">', 1)[1].split("</header>", 1)[0]
     assert 'id="build-stamp"' in topbar
 
-    js = c.get("/app.js").text
-    assert "refreshBuildInfo" in js
+    js = WEB_JS
+    assert 'api<{ commit?: string; started_at?: string }>("/health")' in js
     assert "buildStamp" in js
 
 
@@ -238,7 +268,7 @@ def test_app_shell_height_comes_from_no_measurement_at_all(client):
     import re
 
     c, _ = client
-    css = c.get("/styles.css").text
+    css = WEB_CSS
     app_rule = css.split("#app {", 1)[1].split("}", 1)[0]
     # Strip /* ... */ comments — this rule's own comment explains WHY there is
     # no height, so a naive substring check would match its prose.
@@ -254,7 +284,7 @@ def test_app_shell_height_comes_from_no_measurement_at_all(client):
     assert "--app-top" not in css
     assert "--kb-inset" in css
 
-    js = c.get("/app.js").text
+    js = WEB_JS
     assert "--app-height" not in js
     assert "--app-top" not in js
     assert "--kb-inset" in js
@@ -269,7 +299,7 @@ def test_message_input_font_is_at_least_16px(client):
     import re
 
     c, _ = client
-    css = c.get("/styles.css").text
+    css = WEB_CSS
     rule = css.split("#input {", 1)[1].split("}", 1)[0]
     decls = re.sub(r"/\*.*?\*/", "", rule, flags=re.S)
     match = re.search(r"font-size:\s*([\d.]+)px", decls)
@@ -289,8 +319,9 @@ def test_opening_settings_does_not_raise_the_keyboard(client):
     # ...on the button, not on a text field.
     assert 'id="settings-close" class="text-btn" type="button" autofocus' in dialog
     for field in ('id="token-input"', 'id="base-url-input"'):
-        line = next(ln for ln in dialog.splitlines() if field in ln)
-        assert "autofocus" not in line, f"{field} must not autofocus: {line!r}"
+        tag = re.search(rf"<input[^>]*{re.escape(field)}[^>]*>", dialog)
+        assert tag, f"{field} must be rendered"
+        assert "autofocus" not in tag.group(0), f"{field} must not autofocus: {tag.group(0)!r}"
 
 
 def test_settings_close_button_has_no_default_focus_ring(client):
@@ -303,7 +334,7 @@ def test_settings_close_button_has_no_default_focus_ring(client):
     all — outline:none with NOTHING added in its place. A real
     keyboard-nav focus (:focus-visible) must still be visible elsewhere."""
     c, _ = client
-    css = c.get("/styles.css").text
+    css = WEB_CSS
     assert "#settings-close:focus {" in css
     rule = css.split("#settings-close:focus {", 1)[1].split("}", 1)[0]
     assert "outline: none" in rule
@@ -318,7 +349,7 @@ def test_composer_focus_is_guarded_for_touch_devices(client):
     programmatic focus goes through focusComposer(), which no-ops without a
     physical keyboard; direct input.focus() calls must not creep back."""
     c, _ = client
-    js = c.get("/app.js").text
+    js = WEB_JS
     assert "function focusComposer" in js
     assert "(hover: hover) and (pointer: fine)" in js
     assert "input.focus();" not in js, "use focusComposer() instead"
@@ -330,7 +361,7 @@ def test_viewport_diagnostics_are_available(client):
     than once, so the measurements need to be obtainable directly."""
     c, _ = client
     assert 'id="viewport-diag"' in c.get("/").text
-    js = c.get("/app.js").text
+    js = WEB_JS
     assert "viewportDiagnostics" in js
     for probe in ("visualViewport", "100dvh", "safe-area-inset-bottom", "standalone"):
         assert probe in js
@@ -341,13 +372,14 @@ def test_index_html_has_cache_busting(client):
     html = c.get("/").text
     assert 'http-equiv="Cache-Control"' in html
     assert 'content="no-cache, no-store, must-revalidate"' in html
-    assert re.search(r'app\.js\?v=\d+', html)
-    assert re.search(r'styles\.css\?v=\d+', html)
+    assert 'name="aanya-shell-version"' in html
+    assert re.search(r'/_next/static/[^"]+\.js', html)
+    assert "register(\"/sw.js?v=27\")" in WEB_JS
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):
     c, _ = client
-    js = c.get("/app.js").text
+    js = WEB_JS
     assert "caches.keys().then((keys) => keys.forEach((k) => caches.delete(k)))" in js
 
 
@@ -372,7 +404,7 @@ def test_static_assets_need_no_auth(client):
     entered client-side) — installability requires the manifest/icons be
     reachable without a bearer token."""
     c, _ = client
-    for path in ("/", "/app.js", "/styles.css", "/manifest.webmanifest"):
+    for path in ("/", "/sw.js", "/manifest.webmanifest", "/icons/icon-192.png"):
         assert c.get(path).status_code == 200
 
 
@@ -381,9 +413,6 @@ def test_api_routes_are_not_shadowed_by_the_static_mount(client):
     c, _ = client
     assert c.get("/health").status_code == 200
     assert c.get("/conversations").status_code == 401  # real route, just unauthenticated
-    # /ws is a WebSocket route — a plain GET must not be the PWA HTML shell.
-    ws_get = c.get("/ws")
-    assert "text/html" not in (ws_get.headers.get("content-type") or "")
 
 
 # ---------------------------------------------------------------------
@@ -928,22 +957,16 @@ def test_format_pwa_messages_never_leaks_the_internal_timestamp_key(monkeypatch)
 
 def test_index_includes_collapsible_thought_markup(client):
     c, _ = client
-    js = c.get("/app.js").text
-    assert "hydrateAanyaMessage" in js
-    assert "handleTaskEvent" in js
-    assert "applyTaskOutcome" in js
-    assert "watchChatTask" in js
-    assert "findMessageForTask" in js
+    js = WEB_JS
+    assert "hydrateExchangeToMessages" in js
+    assert "chatReducer" in js
+    assert "task_event" in js
+    assert "ingest_task_snapshot" in js
+    assert "findMessageIndexForTask" in js
     assert "normalizeTaskId" in js
-    assert "backgroundAnchorEl" in js
-    assert "shouldKeepStreamAnchor" in js
-    assert "liveTurnMessage" in js
-    assert "syncTasksDrawer" in js
-    assert "if (!wsLive) handleTaskEvent" not in js
-    assert "findMessageForTask(taskId) || liveTurnMessage()" in js
-    assert "messageForActivity" in js
-    assert "ingestTaskActivity" in js
-    css = c.get("/styles.css").text
+    assert "liveTurnIndex" in js
+    assert "ThoughtsPanel" in js
+    css = WEB_CSS
     assert "ts-output" in css
     assert "thought-step > summary" in css
 

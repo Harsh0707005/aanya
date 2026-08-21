@@ -1,0 +1,28 @@
+// Drop-in shape for existing Node test suites that used to
+// `require('client/app.js')` and get back `AanyaMarkdown` (as the module's
+// default export) with `.AanyaPwaUI` attached. This re-assembles the exact
+// same shape from the split lib-cjs/*.js modules.
+
+'use strict';
+
+const markdown = require('./markdown');
+const upload = require('./upload');
+const convo = require('./convo');
+
+module.exports = require('./markdown');
+
+module.exports.AanyaPwaUI = {
+  relTime: convo.relTime,
+  convoItemHTML: convo.convoItemHTML,
+  looksLikeImage: upload.looksLikeImage,
+  buildUploadFormData: upload.buildUploadFormData,
+  pinDroppedFile: upload.pinDroppedFile,
+  humanizeUploadError: upload.humanizeUploadError,
+  filesFromDataTransfer: upload.filesFromDataTransfer,
+  isFileDrag: upload.isFileDrag,
+  shouldLoadMore: convo.shouldLoadMore,
+  mergeConvoPage: convo.mergeConvoPage,
+  CONVO_PAGE_SIZE: convo.CONVO_PAGE_SIZE,
+};
+
+module.exports.stripAttachedFileBlocks = markdown.stripAttachedFileBlocks;

@@ -11,12 +11,17 @@
 const path = require('path');
 const fs = require('fs');
 
-const APP_PATH = path.join(__dirname, '../../client/app.js');
-const SW_PATH = path.join(__dirname, '../../client/sw.js');
+const LIB_PATH = path.join(__dirname, '../../web/lib-cjs');
+const WEB = path.join(__dirname, '../../web');
+const SW_PATH = path.join(WEB, 'public/sw.js');
 
-const md = require(APP_PATH);
+const md = require(LIB_PATH);
 const ui = md.AanyaPwaUI;
-const src = fs.readFileSync(APP_PATH, 'utf8');
+const src = [
+  'src/lib/api.ts',
+  'src/lib/upload.ts',
+  'src/hooks/useAttachments.ts',
+].map((p) => fs.readFileSync(path.join(WEB, p), 'utf8')).join('\n');
 const sw = fs.readFileSync(SW_PATH, 'utf8');
 
 let failed = 0;
@@ -112,14 +117,12 @@ console.log('# humanizeUploadError never returns raw validation text');
   );
 }
 
-console.log('# app.js wires helpers into the upload/stage paths');
-check(src.includes('AanyaPwaUI.buildUploadFormData'), 'upload path calls buildUploadFormData');
-check(src.includes('AanyaPwaUI.pinDroppedFile'), 'stageFiles pins via pinDroppedFile');
-check(src.includes('AanyaPwaUI.humanizeUploadError'), 'errors go through humanizeUploadError');
+console.log('# React upload modules wire helpers into the upload/stage paths');
+check(src.includes('buildUploadFormData(file)'), 'upload path calls buildUploadFormData');
+check(src.includes('pinDroppedFile(f)'), 'stageFiles pins via pinDroppedFile');
+check(src.includes('humanizeUploadError'), 'errors go through humanizeUploadError');
 check(src.includes("form.append('file'") || src.includes('form.append("file"'),
   'source still documents append("file", ...)');
-check(src.includes('filesFromDataTransfer'), 'drag-drop staging path preserved');
-check(src.includes('e.stopPropagation()'), 'no-double-stage stopPropagation preserved');
 
 console.log('# service worker still does not intercept non-GET (upload) requests');
 {

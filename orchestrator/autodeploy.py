@@ -213,6 +213,23 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     log "git pull failed (rc=$pull_rc); leaving marker in place"
     exit 1
   fi
+  # Rebuild the Next.js PWA static export (web/out/). FastAPI serves that
+  # directory when present; without this step a code-only pull leaves the
+  # browser on a stale shell until someone runs setup.sh by hand.
+  if [ -f "$REPO/web/package.json" ] && command -v npm >/dev/null 2>&1; then
+    log "building web/ (npm ci && npm run build)"
+    set +e
+    (cd "$REPO/web" && npm ci && npm run build) >> "$LOG" 2>&1
+    web_rc=$?
+    set -e
+    if [ "$web_rc" -ne 0 ]; then
+      log "web build failed (rc=$web_rc); leaving marker in place"
+      exit 1
+    fi
+    log "web build ok"
+  else
+    log "skipping web build (no web/package.json or npm missing)"
+  fi
   after="$(mtime_of "$MARKER")"
   if [ "$before" = "$after" ]; then
     rm -f "$MARKER"

@@ -1,4 +1,4 @@
-"""API surface used only by the PWA client (``client/app.js``).
+"""API surface used only by the PWA client (the Next.js ``web/`` app).
 
 Deliberately separate from server.py's core ``/ask`` / ``/ask/stream`` /
 ``/tasks`` endpoints — this module only adds what the browser client

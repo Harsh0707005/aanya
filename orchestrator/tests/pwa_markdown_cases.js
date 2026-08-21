@@ -1,10 +1,8 @@
-// Hermetic Node checks for client/app.js's AanyaMarkdown (tables + mermaid
-// placeholders + hydrate). No browser, no network — require() skips the
-// app IIFE because `document` is undefined here.
+// Hermetic Node checks for the React PWA's CommonJS markdown mirror.
 'use strict';
 
 const path = require('path');
-const md = require(path.join(__dirname, '../../client/app.js'));
+const md = require(path.join(__dirname, '../../web/lib-cjs'));
 
 let failed = 0;
 function check(cond, name) {

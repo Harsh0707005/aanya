@@ -163,6 +163,9 @@ def test_deploy_script_content(tmp_path):
     assert str(q._marker_path) in script
     assert "rm -f" in script
     assert "secret" not in script.lower()
+    # Next.js PWA must rebuild after pull so FastAPI's web/out mount stays fresh.
+    assert "npm ci" in script and "npm run build" in script
+    assert 'cd "$REPO/web"' in script
 
 
 def test_launch_deploy_writes_script_and_popen(tmp_path, monkeypatch):

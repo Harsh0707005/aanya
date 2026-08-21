@@ -1,5 +1,5 @@
 // Hermetic Node checks for the PWA thought-panel console layout fix
-// (client/styles.css). No browser, no network.
+// (web/src/app/globals.css). No browser, no network.
 //
 // The bug (reported on iPhone): inside the collapsible "Working… N steps"
 // thought panel, the dark console blocks (pre.ts-args-block / pre.ts-output)
@@ -19,7 +19,7 @@
 const path = require('path');
 const fs = require('fs');
 
-const CSS_PATH = path.join(__dirname, '../../client/styles.css');
+const CSS_PATH = path.join(__dirname, '../../web/src/app/globals.css');
 const css = fs.readFileSync(CSS_PATH, 'utf8');
 
 let failed = 0;

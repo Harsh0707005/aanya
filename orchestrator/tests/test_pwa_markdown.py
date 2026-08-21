@@ -1,8 +1,4 @@
-"""Node-level checks for the PWA markdown-lite renderer (tables + mermaid).
-
-client/app.js exports AanyaMarkdown when required from Node (the app IIFE
-is skipped without a DOM). These cases are the actual parser, not greps.
-"""
+"""Node-level checks for the React PWA markdown-lite renderer."""
 
 from __future__ import annotations
 
@@ -13,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = Path(__file__).resolve().parent / "pwa_markdown_cases.js"
-APP_JS = ROOT / "client" / "app.js"
+MARKDOWN_JS = ROOT / "web" / "lib-cjs" / "markdown.js"
 
 
 def _node() -> str:
@@ -22,9 +18,9 @@ def _node() -> str:
     return exe
 
 
-def test_pwa_app_js_syntax():
+def test_pwa_markdown_commonjs_syntax():
     result = subprocess.run(
-        [_node(), "--check", str(APP_JS)],
+        [_node(), "--check", str(MARKDOWN_JS)],
         capture_output=True,
         text=True,
         timeout=20,
