@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { formatFileSize, isImageAttachment, isPdfAttachment } from "@/lib/format";
 import type { AttachmentMeta } from "@/lib/types";
 
@@ -28,7 +29,12 @@ export function AttachmentModal({
     };
   }, [onClose]);
 
-  return (
+  // Portal to <body>: the modal is opened from inside .msg / composer
+  // subtrees, and a stacking context or transform on any ancestor (the
+  // message enter animation, drawers, etc.) would otherwise trap the
+  // position:fixed scrim BELOW the activity drawer. At body level with
+  // z-index 999 it sits above everything.
+  return createPortal(
     <div className="att-modal-scrim" role="dialog" aria-modal="true" aria-label={name} onClick={onClose}>
       <div className="att-modal" onClick={(e) => e.stopPropagation()}>
         <header className="att-modal-head">
@@ -54,6 +60,7 @@ export function AttachmentModal({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

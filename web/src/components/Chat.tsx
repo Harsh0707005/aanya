@@ -13,6 +13,7 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
   const [datePill, setDatePill] = useState("");
   const [datePillVisible, setDatePillVisible] = useState(false);
   const hidePillTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pillRaf = useRef<number | null>(null);
 
   const updateScrollState = useCallback(() => {
     const el = chatRef.current;
@@ -25,6 +26,12 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
   const updateDatePill = useCallback(() => {
     const root = chatRef.current;
     if (!root) return;
+    // At the newest position (bottom) there's nothing to orient to — hide.
+    if (nearBottomRef.current) {
+      if (hidePillTimer.current) { clearTimeout(hidePillTimer.current); hidePillTimer.current = null; }
+      setDatePillVisible(false);
+      return;
+    }
     const nodes = root.querySelectorAll<HTMLElement>(".msg[data-created-at]");
     if (!nodes.length) {
       setDatePillVisible(false);
@@ -55,7 +62,7 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
     setDatePill(label);
     setDatePillVisible(true);
     if (hidePillTimer.current) clearTimeout(hidePillTimer.current);
-    hidePillTimer.current = setTimeout(() => setDatePillVisible(false), 1400);
+    hidePillTimer.current = setTimeout(() => setDatePillVisible(false), 700);
   }, []);
 
   useEffect(() => {
@@ -67,7 +74,7 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
       ro = new ResizeObserver(updateScrollState);
       ro.observe(el);
     }
-    return () => ro?.disconnect();
+    return () => { ro?.disconnect(); if (pillRaf.current != null) cancelAnimationFrame(pillRaf.current); };
   }, [updateScrollState]);
 
   useEffect(() => {
@@ -77,8 +84,13 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
   }, [messages]);
 
   const onScroll = useCallback(() => {
-    updateScrollState();
-    updateDatePill();
+    // One rAF per frame — setState on every scroll event is jank on iPhone.
+    if (pillRaf.current != null) return;
+    pillRaf.current = requestAnimationFrame(() => {
+      pillRaf.current = null;
+      updateScrollState();
+      updateDatePill();
+    });
   }, [updateScrollState, updateDatePill]);
 
   const scrollToBottom = useCallback(() => {

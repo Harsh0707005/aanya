@@ -98,9 +98,9 @@ console.log('# WS snapshot / refresh wiring');
 {
   check(/applySnapshot/.test(appSrc), 'App applies WS snapshot');
   check(/activity_backfill/.test(appSrc), 'App consumes activity_backfill');
-  check(/sw\.js\?v=31/.test(appSrc), 'service worker bumped to v31');
-  check(/aanya-shell-version.: .31/.test(layoutSrc) || /"aanya-shell-version": "31"/.test(layoutSrc),
-    'shell version meta is 31');
+  check(/sw\.js\?v=32/.test(appSrc), 'service worker bumped to v32');
+  check(/aanya-shell-version.: .32/.test(layoutSrc) || /"aanya-shell-version": "32"/.test(layoutSrc),
+    'shell version meta is 32');
 }
 
 if (failed) {

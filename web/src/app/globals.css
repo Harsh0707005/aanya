@@ -166,11 +166,14 @@ a { color: inherit; text-decoration: none; }
 }
 
 .date-pill {
-  position: absolute;
+  /* sticky (not absolute): inside the #chat scroll container an absolute
+     pill anchors to the full content height and scrolls away with the
+     messages — only visible at the very top. sticky pins it to the
+     scrollport so it stays centered near the top WHILE the user scrolls. */
+  position: sticky;
   top: 10px;
-  left: 50%;
   z-index: 15;
-  transform: translate(-50%, -4px);
+  margin: 0 auto;
   width: fit-content;
   max-width: calc(100% - 32px);
   padding: 4px 12px;
@@ -184,10 +187,11 @@ a { color: inherit; text-decoration: none; }
   pointer-events: none;
   opacity: 0;
   transition: opacity .25s ease, transform .25s ease;
+  transform: translateY(-4px);
 }
 .date-pill.visible {
   opacity: 1;
-  transform: translate(-50%, 0);
+  transform: translateY(0);
 }
 
 #messages {
@@ -249,8 +253,13 @@ a { color: inherit; text-decoration: none; }
   .msg { animation: none; }
 }
 @keyframes msg-enter {
+  /* NOTE: the `to` frame must end at transform:none (never a zero translateY):
+     animation-fill-mode:both keeps the final frame applied forever, and any
+     non-none transform on .msg permanently creates a stacking context +
+     containing block — which trapped the position:fixed attachment modal
+     inside each message, painting it BELOW the drawers (z-index 40). */
   from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
+  to { opacity: 1; transform: none; }
 }
 .msg-user { justify-content: flex-end; }
 .msg-aanya, .msg-error { justify-content: flex-start; }
@@ -1301,7 +1310,7 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .att-modal-scrim {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 999;
   background: rgba(0, 0, 0, .72);
   display: flex;
   align-items: center;
