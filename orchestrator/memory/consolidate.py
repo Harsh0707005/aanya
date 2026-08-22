@@ -306,6 +306,22 @@ def mine_procedures() -> int:
 
 
 def main() -> None:
+    # Only one consolidation at a time, process-wide. Overlapping runs both
+    # read the same backlog and both extract the same facts, and cannot dedup
+    # against each other (each snapshots all_memories() once, up front). See
+    # store.consolidation_lock for the incident this prevents.
+    with store.consolidation_lock() as may_run:
+        if not may_run:
+            print(
+                "[memory] another consolidation is already running — skipping "
+                "(the marker has not advanced, so this backlog is not lost)",
+                file=sys.stderr,
+            )
+            return
+        _consolidate()
+
+
+def _consolidate() -> None:
     exchanges, max_id = store.exchanges_since_marker()
     if not exchanges:
         return

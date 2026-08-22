@@ -1,3 +1,4 @@
+import contextlib
 import os
 import sys
 import threading
@@ -213,6 +214,60 @@ _schema_lock = threading.Lock()
 # system-wide mutex for it is simpler than a lock per table set and just as
 # effective.
 _SCHEMA_LOCK_KEY = 727001
+
+
+# Separate key from the schema lock above — a consolidation run and a schema
+# migration have nothing to do with each other and must never block one another.
+_CONSOLIDATION_LOCK_KEY = 727002
+
+
+@contextlib.contextmanager
+def consolidation_lock():
+    """Yields True if THIS process may consolidate, False if another already is.
+
+    Consolidation reads the unconsolidated backlog, extracts facts from it, and
+    only advances the marker at the very end. Two runs overlapping therefore
+    both see the same backlog and both extract the same facts — and neither can
+    dedup against the other, because each snapshots `all_memories()` once at the
+    start and never sees rows the other inserts afterwards.
+
+    That is not hypothetical: a run reporting "9 memories" actually created 70,
+    because a second run was started concurrently by the live voice process.
+    Measured afterwards, the duplicate pairs scored 0.95-0.96 cosine — well
+    above the dedup threshold — so they would have been caught easily had a
+    single process seen both. The defect was concurrency, not the threshold.
+
+    Deliberately pg_try_advisory_lock (non-blocking): a skipped run costs
+    nothing, since the marker has not advanced and the very next trigger
+    picks the same backlog up. Queueing instead would just run the duplicate
+    work later. Session-scoped, so closing the connection always releases it,
+    even if this process is killed mid-run.
+    """
+    conn = _connect()
+    if conn is None:
+        # No database: nothing else can be consolidating either, and every
+        # store call downstream degrades to a no-op. Don't block the caller.
+        yield True
+        return
+    acquired = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (_CONSOLIDATION_LOCK_KEY,))
+            acquired = bool(cur.fetchone()[0])
+        conn.commit()
+        yield acquired
+    finally:
+        try:
+            if acquired:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (_CONSOLIDATION_LOCK_KEY,))
+                conn.commit()
+        except Exception:
+            pass  # closing the connection releases it anyway
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _ensure_schema(conn) -> None:
