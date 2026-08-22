@@ -1047,6 +1047,195 @@ def test_format_pwa_messages_never_leaks_the_internal_timestamp_key(monkeypatch)
     assert "_created_at_raw" not in msgs[0]
 
 
+def test_format_pwa_messages_reused_local_ids_attach_to_correct_dispatchers(monkeypatch):
+    """Local ids (t1) are reused across dispatches — outcomes must land on
+    the dispatcher that started THAT title, not clobber a follow-up or an
+    earlier t1 with a different title. Activity mentions of t1 must not
+    hijack the parent map either."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 1, 12, 2, tzinfo=timezone.utc)
+    t3 = datetime(2026, 1, 1, 12, 3, tzinfo=timezone.utc)
+    t4 = datetime(2026, 1, 1, 12, 4, tzinfo=timezone.utc)
+    t5 = datetime(2026, 1, 1, 12, 5, tzinfo=timezone.utc)
+    exchanges = [
+        {
+            "id": 1, "query": "check my email",
+            "response": "I've started that in the background.",
+            "created_at": t0, "source": "api", "actions": None,
+            "trace": json.dumps({
+                "activity": [{"text": "→ using tool: start_task(title=check email)"}],
+                "tasks": [{"id": "t1", "title": "check email", "status": "started"}],
+            }),
+        },
+        {
+            "id": 2, "query": "what are you doing",
+            "response": "Still working on t1.",
+            "created_at": t1, "source": "api", "actions": None,
+            # Unrelated message whose activity mentions t1 — old bug hijacked
+            # the by_task map onto this follow-up.
+            "trace": json.dumps({
+                "activity": [{"text": "user asked about t1 status"}],
+            }),
+        },
+        {
+            "id": 3, "query": "check Gmail for unread",
+            "response": "3 unread on primary.",
+            "created_at": t2, "source": "task:t1:check email", "actions": None, "trace": None,
+        },
+        {
+            "id": 4, "query": "remove the mic",
+            "response": "Started that in the background.",
+            "created_at": t3, "source": "api", "actions": None,
+            "trace": json.dumps({
+                "activity": [{"text": "→ using tool: start_task(title=remove mic)"}],
+                "tasks": [{"id": "t1", "title": "remove mic", "status": "started"}],
+            }),
+        },
+        {
+            "id": 5, "query": "status?",
+            "response": "Working on it.",
+            "created_at": t4, "source": "api", "actions": None, "trace": None,
+        },
+        {
+            "id": 6, "query": "remove mic UI",
+            "response": "Mic controls removed.",
+            "created_at": t5, "source": "task:t1:remove mic", "actions": None, "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 4
+    email = next(m for m in msgs if m["query"] == "check my email")
+    follow = next(m for m in msgs if m["query"] == "what are you doing")
+    mic = next(m for m in msgs if m["query"] == "remove the mic")
+    status = next(m for m in msgs if m["query"] == "status?")
+    assert email["outcome"] == "3 unread on primary."
+    assert any(t.get("id") == "t1" and t.get("title") == "check email"
+               and t.get("result") == "3 unread on primary." for t in email["tasks"])
+    assert not follow.get("outcome")
+    assert not any(t.get("result") for t in (follow.get("tasks") or []))
+    assert mic["outcome"] == "Mic controls removed."
+    assert any(t.get("id") == "t1" and t.get("title") == "remove mic"
+               and t.get("result") == "Mic controls removed." for t in mic["tasks"])
+    assert not status.get("outcome")
+
+
+def test_format_pwa_messages_suspend_case_no_trace_attaches_via_ack_hint(monkeypatch):
+    """iOS suspend aborts the SSE stream → manager exchange has trace=None.
+    Outcome must still attach to the dispatcher via ack-hint scan, not the
+    follow-up that sits between dispatcher and worker."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 1, 12, 2, tzinfo=timezone.utc)
+    exchanges = [
+        {
+            "id": 1, "query": "fix the live 500",
+            "response": (
+                "Started — the fix task is running now in the background. "
+                "Here's what it's doing: 1. **B…"
+            ),
+            "created_at": t0, "source": "api", "actions": None, "trace": None,
+        },
+        {
+            "id": 2, "query": "what are you doing",
+            "response": "Still on it.",
+            "created_at": t1, "source": "api", "actions": None, "trace": None,
+        },
+        {
+            "id": 3, "query": "fix live 500",
+            "response": "Fixed the 500 — root cause was a null cursor.",
+            "created_at": t2, "source": "task:t1:fix live 500",
+            "actions": None, "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 2
+    assert msgs[0]["query"] == "fix the live 500"
+    assert msgs[0]["outcome"] == "Fixed the 500 — root cause was a null cursor."
+    assert msgs[1]["query"] == "what are you doing"
+    assert not msgs[1].get("outcome")
+
+
+def test_format_pwa_messages_followup_quoting_title_does_not_steal_outcome(monkeypatch):
+    """Ack-hint match must beat bare title match — a follow-up that quotes
+    the task title must not steal the outcome from the dispatcher."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 1, 12, 2, tzinfo=timezone.utc)
+    exchanges = [
+        {
+            "id": 1, "query": "fix it",
+            "response": "Started — the fix task is running now in the background.",
+            "created_at": t0, "source": "api", "actions": None, "trace": None,
+        },
+        {
+            "id": 2, "query": "is it done?",
+            "response": "is the 'Fix live 500' task done?",
+            "created_at": t1, "source": "api", "actions": None, "trace": None,
+        },
+        {
+            "id": 3, "query": "fix live 500",
+            "response": "All fixed.",
+            "created_at": t2, "source": "task:t1:Fix live 500",
+            "actions": None, "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert msgs[0]["outcome"] == "All fixed."
+    assert not msgs[1].get("outcome")
+
+
+def test_format_pwa_messages_strips_start_task_tool_chatter(monkeypatch):
+    """Raw start_task tool echo must leave the chat bubble and become a
+    thought line; trailing model prose is kept."""
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+    raw_echo = (
+        'Started background task t1: "check email". It is running now in the '
+        "background. Tell the user briefly that you've started it; do NOT "
+        "report a result yet — you'll be notified when it finishes."
+    )
+    exchanges = [{
+        "id": 1, "query": "check email", "response": raw_echo,
+        "created_at": None, "source": "api", "actions": None, "trace": None,
+    }]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 1
+    assert "Tell the user briefly" not in msgs[0]["response"]
+    assert "It is running now in the background" not in msgs[0]["response"]
+    assert any(
+        (a if isinstance(a, str) else a.get("text", "")).lower().startswith(
+            "started background task t1"
+        )
+        for a in msgs[0]["activity"]
+    )
+    assert "Started background task t1 — check email (running in the background)." == msgs[0]["response"]
+
+    # Variant: echo + trailing model text — keep the trailing prose.
+    with_tail = raw_echo + " I've started that, will report when done."
+    exchanges2 = [{
+        "id": 2, "query": "check email", "response": with_tail,
+        "created_at": None, "source": "api", "actions": None, "trace": None,
+    }]
+    msgs2 = pwa.format_pwa_messages(exchanges2)
+    assert "Tell the user briefly" not in msgs2[0]["response"]
+    assert "I've started that, will report when done." in msgs2[0]["response"]
+    assert any(
+        (a if isinstance(a, str) else a.get("text", "")).lower().startswith(
+            "started background task t1"
+        )
+        for a in msgs2[0]["activity"]
+    )
+
+
 def test_index_includes_collapsible_thought_markup(client):
     c, _ = client
     js = WEB_JS

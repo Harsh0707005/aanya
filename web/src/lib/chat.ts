@@ -10,6 +10,36 @@ import type { ChatMessage, ChatThoughts, RawMessage, TaskEventLike, TaskStatus }
 
 const TERMINAL_TASK = new Set(['done', 'failed', 'cancelled']);
 
+const START_TASK_ECHO_RE =
+  /Started background task (t\d+)\s*:\s*"([^"]*)"\s*\.?\s*It is running now in the background\s*[.—\-–]*/i;
+const START_TASK_INSTRUCTION_RE =
+  /Tell the user briefly that you've started it;\s*do NOT report a result yet\s*[—\-–-]\s*you'll be notified when it finishes\s*\.?/gi;
+const DO_NOT_DISPATCH_AGAIN_RE = /Do NOT dispatch this work again\s*\.?/gi;
+
+/** Strip raw start_task tool echo + internal instruction from bubble text.
+ *  Returns cleaned text and a thoughts-panel ack line when an echo was found. */
+export function stripDispatchAck(text: string): { clean: string; ack: string | null } {
+  let clean = text || '';
+  let ack: string | null = null;
+  const m = START_TASK_ECHO_RE.exec(clean);
+  if (m) {
+    ack = `started background task ${m[1]} — ${m[2]}`;
+    clean = clean.replace(START_TASK_ECHO_RE, '');
+  }
+  clean = clean.replace(START_TASK_INSTRUCTION_RE, '');
+  clean = clean.replace(DO_NOT_DISPATCH_AGAIN_RE, '');
+  clean = clean.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  return { clean, ack };
+}
+
+function friendlyDispatchPlaceholder(ack: string): string {
+  // ack: "started background task <id> — <title>"
+  const rest = ack.startsWith('started background task ')
+    ? ack.slice('started background task '.length)
+    : ack;
+  return `Started background task ${rest} (running in the background).`;
+}
+
 export function newId(prefix = 'm'): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -174,7 +204,22 @@ export function hydrateExchangeToMessages(raw: RawMessage, index: number): ChatM
   const running = tasksStillRunning(thoughts, taskStatuses);
   thoughts = { ...thoughts, live: running };
 
-  const text = stripAttachedFileBlocks(raw.outcome || raw.response || '');
+  const rawResponse = raw.response || '';
+  const stripped = stripDispatchAck(rawResponse);
+  let text: string;
+  if (raw.outcome) {
+    text = stripAttachedFileBlocks(raw.outcome);
+    if (stripped.ack) {
+      thoughts = appendStep(thoughts, stripped.ack);
+    }
+  } else if (stripped.ack) {
+    const clean = stripAttachedFileBlocks(stripped.clean);
+    text = clean || friendlyDispatchPlaceholder(stripped.ack);
+    thoughts = appendStep(thoughts, stripped.ack);
+  } else {
+    text = stripAttachedFileBlocks(rawResponse);
+  }
+
   out.push({
     id: `hist-a-${index}`,
     role: 'aanya',
@@ -326,20 +371,29 @@ export function chatReducer(
       if (idx < 0) return messages;
       const msg = messages[idx];
       const next = messages.slice();
-      const keepLive = msg.thoughts && (
-        msg.thoughts.taskIds.length > 0
-        || msg.thoughts.expectingTask
-        || looksLikeBackgroundAck(action.text)
+      const stripped = stripDispatchAck(action.text);
+      let text = action.text;
+      let thoughts = msg.thoughts;
+      if (stripped.ack) {
+        text = stripped.clean.trim()
+          ? stripped.clean
+          : friendlyDispatchPlaceholder(stripped.ack);
+        thoughts = appendStep(thoughts || emptyThoughts(), stripped.ack);
+      }
+      const keepLive = thoughts && (
+        thoughts.taskIds.length > 0
+        || thoughts.expectingTask
+        || looksLikeBackgroundAck(text)
       );
       next[idx] = {
         ...msg,
-        text: action.text,
+        text,
         pending: false,
         background: false,
         attachments: action.attachments ?? msg.attachments,
-        thoughts: msg.thoughts ? (keepLive ? msg.thoughts : collapse(msg.thoughts)) : msg.thoughts,
+        thoughts: thoughts ? (keepLive ? thoughts : collapse(thoughts)) : thoughts,
       };
-      if (action.speak && action.text.trim()) onSideEffect?.({ speak: action.text });
+      if (action.speak && text.trim()) onSideEffect?.({ speak: text });
       return next;
     }
 

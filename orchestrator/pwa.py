@@ -28,7 +28,29 @@ from . import attachments, conversations, outbound_files
 
 router = APIRouter()
 
-_TASK_ID_RE = re.compile(r"\b(t\d+)\b")
+# Dispatch-ack phrasing used when the manager stream was aborted (trace NULL)
+# and we must recover the dispatcher by scanning response text.
+_DISPATCH_ACK_HINT_RE = re.compile(
+    r"background task|dispatched|kicked off|started (a|the|it) task|"
+    r"running in the background|in the background|i'?ve started|i started|"
+    r"on it now|working on (that|it|this)",
+    re.IGNORECASE,
+)
+
+# Raw start_task tool echo + internal instruction tail (stored in manager
+# exchange responses when the model doesn't rewrite them).
+_START_TASK_ECHO_RE = re.compile(
+    r'Started background task (t\d+)\s*:\s*"([^"]*)"\s*\.?\s*'
+    r"It is running now in the background\s*[.—\-–]*",
+    re.IGNORECASE,
+)
+_START_TASK_INSTRUCTION_RE = re.compile(
+    r"Tell the user briefly that you've started it;\s*"
+    r"do NOT report a result yet\s*[—\-–-]\s*"
+    r"you'll be notified when it finishes\s*\.?",
+    re.IGNORECASE,
+)
+_DO_NOT_DISPATCH_AGAIN_RE = re.compile(r"Do NOT dispatch this work again\s*\.?", re.IGNORECASE)
 
 # A push-to-talk clip is a few seconds to ~a minute of compressed opus/aac —
 # comfortably under a megabyte in practice. This is a generous ceiling against
@@ -162,42 +184,95 @@ def _actions_by_exchange(exchange_ids: list[int]) -> dict[int, list[dict]]:
     return grouped
 
 
+def _strip_start_task_chatter(response: str) -> tuple[str, str | None]:
+    """Remove raw start_task tool echo + internal instruction from a manager
+    response. Returns (cleaned_response, thought_line_or_None). Idempotent."""
+    text = response or ""
+    ack: str | None = None
+    m = _START_TASK_ECHO_RE.search(text)
+    if m:
+        ack = f"started background task {m.group(1)} — {m.group(2)}"
+        text = _START_TASK_ECHO_RE.sub("", text)
+    text = _START_TASK_INSTRUCTION_RE.sub("", text)
+    text = _DO_NOT_DISPATCH_AGAIN_RE.sub("", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text, ack
+
+
+def _activity_has_ack_line(activity: list, ack: str) -> bool:
+    for entry in activity or []:
+        text = entry if isinstance(entry, str) else (entry or {}).get("text") or ""
+        if text.strip() == ack:
+            return True
+    return False
+
+
 def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
     """Shape conversation history for the PWA chat thread.
 
     User-facing manager turns become chat messages. Background-worker
     exchanges (source ``task:…`` / ``schedule:…``) are attached to the
-    manager turn that dispatched that task (matched by task id on the
-    persisted trace), not blindly to whichever message happens to be last —
-    a follow-up while the worker was still running used to steal the result.
-    A persisted ``trace`` (activity lines written by /ask/stream) is passed
-    through so thoughts/tool steps re-render identically.
+    manager turn that dispatched that task (matched by task id + title on
+    the persisted trace), not blindly to whichever message happens to be
+    last — a follow-up while the worker was still running used to steal the
+    result. Local task ids (t1, t2, …) collide across dispatches, so the
+    parent map is keyed by ``(task_id, title)``. A persisted ``trace``
+    (activity lines written by /ask/stream) is passed through so
+    thoughts/tool steps re-render identically.
     """
     ids = [ex.get("id") for ex in exchanges if ex.get("id") is not None]
     actions = _actions_by_exchange(ids)
     out: list[dict] = []
-    by_task: dict[str, dict] = {}
+    by_task: dict[tuple[str, str], dict] = {}
 
     def _index_tasks(parent: dict) -> None:
+        # Only structured trace tasks — activity-text mentions of "t1" used
+        # to hijack the map onto unrelated follow-ups.
         for t in parent.get("tasks") or []:
             tid = t.get("id") or t.get("task_id")
             if tid:
-                by_task[str(tid)] = parent
-        for entry in parent.get("activity") or []:
-            text = entry if isinstance(entry, str) else (entry or {}).get("text") or ""
-            for match in _TASK_ID_RE.findall(text):
-                by_task.setdefault(match, parent)
+                by_task[(str(tid), t.get("title") or "")] = parent
 
-    def _parent_for(task_id: str):
-        if task_id in by_task:
-            return by_task[task_id]
-        for parent in reversed(out):
-            activity_blob = " ".join(
-                (a if isinstance(a, str) else (a or {}).get("text") or "")
-                for a in (parent.get("activity") or [])
-            )
-            if "start_task" in activity_blob:
-                return parent
+    def _predates(parent: dict, worker_created) -> bool:
+        pc = parent.get("_created_at_raw")
+        if pc is not None and worker_created is not None:
+            try:
+                return pc < worker_created
+            except TypeError:
+                return True
+        return True
+
+    def _parent_for(task_id: str, title: str, worker_created):
+        key = (str(task_id), title or "")
+        if key in by_task:
+            return by_task[key]
+
+        # Stream aborted (trace NULL) / missing structured tasks: scan
+        # newest→oldest among messages that predate the worker exchange.
+        candidates = [p for p in reversed(out) if _predates(p, worker_created)]
+        title_l = (title or "").lower()
+
+        def _resp(p: dict) -> str:
+            return p.get("response") or ""
+
+        def _has_hint(p: dict) -> bool:
+            return bool(_DISPATCH_ACK_HINT_RE.search(_resp(p)))
+
+        def _has_title(p: dict) -> bool:
+            return bool(title_l) and title_l in _resp(p).lower()
+
+        for p in candidates:
+            if _has_title(p) and _has_hint(p):
+                return p
+        for p in candidates:
+            if _has_hint(p):
+                return p
+        for p in candidates:
+            if _has_title(p):
+                return p
+        if candidates:
+            return candidates[0]
         return out[-1] if out else None
 
     for ex in exchanges:
@@ -237,7 +312,7 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
                 "attachments": _parse_trace(ex.get("trace")).get("attachments") or [],
                 "steps": _steps_from_action_rows(actions.get(ex.get("id"), [])),
             }
-            parent = _parent_for(task_id)
+            parent = _parent_for(task_id, title, ex.get("created_at"))
             if parent is None:
                 continue
             existing = {
@@ -280,21 +355,29 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
                         existing_files.append(f)
                         seen_ids.add(f["id"])
                 parent["attachments"] = existing_files
-            by_task[task_id] = parent
+            by_task[(str(task_id), title or "")] = parent
             continue
 
         trace = _parse_trace(ex.get("trace"))
         raw_query = ex.get("query") or ""
+        raw_response = ex.get("response") or ""
+        cleaned, ack = _strip_start_task_chatter(raw_response)
+        activity = list(trace.get("activity") or [])
+        if ack and not _activity_has_ack_line(activity, ack):
+            activity = [ack] + activity
+        if ack and not cleaned.strip() and not trace.get("outcome"):
+            # ack is "started background task <id> — <title>"
+            cleaned = f"Started background task {ack[len('started background task '):]} (running in the background)."
         item = {
             "id": ex.get("id"),
             # Strip auto-injected [Attached File: …] vision/text blocks —
             # those are for the model, not the chat bubble.
             "query": attachments.display_query(raw_query),
-            "response": ex.get("response") or "",
+            "response": cleaned,
             "created_at": _iso(ex.get("created_at")),
             "source": ex.get("source"),
             "actions": ex.get("actions"),
-            "activity": list(trace.get("activity") or []),
+            "activity": activity,
             "tasks": list(trace.get("tasks") or []),
             "steps": list(trace.get("steps") or []),
             "outcome": trace.get("outcome"),
