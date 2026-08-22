@@ -17,19 +17,23 @@ const START_TASK_INSTRUCTION_RE =
 const DO_NOT_DISPATCH_AGAIN_RE = /Do NOT dispatch this work again\s*\.?/gi;
 
 /** Strip raw start_task tool echo + internal instruction from bubble text.
- *  Returns cleaned text and a thoughts-panel ack line when an echo was found. */
-export function stripDispatchAck(text: string): { clean: string; ack: string | null } {
+ *  Returns cleaned text, a thoughts-panel ack line, and the parsed task id
+ *  when an echo was found — pinning the id early is what lets a later WS
+ *  `done` event land on this bubble instead of a newer live turn. */
+export function stripDispatchAck(text: string): { clean: string; ack: string | null; taskId: string | null } {
   let clean = text || '';
   let ack: string | null = null;
+  let taskId: string | null = null;
   const m = START_TASK_ECHO_RE.exec(clean);
   if (m) {
+    taskId = m[1];
     ack = `started background task ${m[1]} — ${m[2]}`;
     clean = clean.replace(START_TASK_ECHO_RE, '');
   }
   clean = clean.replace(START_TASK_INSTRUCTION_RE, '');
   clean = clean.replace(DO_NOT_DISPATCH_AGAIN_RE, '');
   clean = clean.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return { clean, ack };
+  return { clean, ack, taskId };
 }
 
 function friendlyDispatchPlaceholder(ack: string): string {
@@ -84,11 +88,14 @@ export function lastBackgroundAckIndex(messages: ChatMessage[]): number {
 }
 
 function resolveTargetIndex(messages: ChatMessage[], taskId: string): number {
+  // Prefer an already-pinned chip, then the manager's "started…" ack bubble,
+  // and only then the newest live turn — a newer follow-up while a worker
+  // runs must not steal the completion.
   const byTask = findMessageIndexForTask(messages, taskId);
   if (byTask >= 0) return byTask;
-  const live = liveTurnIndex(messages);
-  if (live >= 0) return live;
-  return lastBackgroundAckIndex(messages);
+  const ack = lastBackgroundAckIndex(messages);
+  if (ack >= 0) return ack;
+  return liveTurnIndex(messages);
 }
 
 // ---------------------------------------------------------------------
@@ -151,12 +158,14 @@ function collapse(thoughts: ChatThoughts): ChatThoughts {
 
 export function hydrateExchangeToMessages(raw: RawMessage, index: number): ChatMessage[] {
   const out: ChatMessage[] = [];
+  const createdAt = raw.created_at || undefined;
   if (raw.query) {
     out.push({
       id: `hist-u-${index}`,
       role: 'user',
       text: stripAttachedFileBlocks(raw.query),
       attachments: raw.user_attachments,
+      createdAt,
     });
   }
 
@@ -219,11 +228,15 @@ export function hydrateExchangeToMessages(raw: RawMessage, index: number): ChatM
   } else {
     text = stripAttachedFileBlocks(rawResponse);
   }
+  if (stripped.taskId && !thoughts.taskIds.includes(stripped.taskId)) {
+    thoughts = { ...thoughts, taskIds: [...thoughts.taskIds, stripped.taskId] };
+  }
 
   out.push({
     id: `hist-a-${index}`,
     role: 'aanya',
     text,
+    createdAt,
     thoughts: (thoughts.steps.length || thoughts.taskIds.length) ? thoughts : undefined,
     taskStatuses,
     attachments: raw.attachments,
@@ -265,7 +278,13 @@ export function chatReducer(
 ): ChatMessage[] {
   switch (action.type) {
     case 'add_user':
-      return [...messages, { id: action.id, role: 'user', text: action.text, attachments: action.attachments }];
+      return [...messages, {
+        id: action.id,
+        role: 'user',
+        text: action.text,
+        attachments: action.attachments,
+        createdAt: new Date().toISOString(),
+      }];
 
     case 'add_pending_aanya':
       return [...messages, {
@@ -289,7 +308,10 @@ export function chatReducer(
     }
 
     case 'activity': {
-      const idx = liveTurnIndex(messages) >= 0 ? liveTurnIndex(messages) : messages.length - 1;
+      let idx = -1;
+      if (action.taskId) idx = findMessageIndexForTask(messages, action.taskId);
+      if (idx < 0) idx = liveTurnIndex(messages) >= 0 ? liveTurnIndex(messages) : lastBackgroundAckIndex(messages);
+      if (idx < 0) idx = messages.length - 1;
       if (idx < 0 || !messages[idx].thoughts) return messages;
       const next = messages.slice();
       next[idx] = { ...next[idx], thoughts: appendStep(next[idx].thoughts!, action.text, action.taskId) };
@@ -306,6 +328,25 @@ export function chatReducer(
       if (!thoughts.taskIds.includes(taskId)) thoughts = { ...thoughts, taskIds: [...thoughts.taskIds, taskId] };
       thoughts = { ...thoughts, live: true };
 
+      // Snapshot / rich task payloads can carry recent_activity — ingest so
+      // reconnect backfill and drawer refresh populate thoughts live.
+      const seen = new Set(thoughts.seenActivity || []);
+      const lines: string[] = [];
+      (action.event.recent_activity || []).forEach((a) => { if (a?.message) lines.push(a.message); });
+      (action.event.activity || []).forEach((a) => {
+        const text = typeof a === 'string' ? a : (a as { text?: string; message?: string })?.text
+          || (a as { message?: string })?.message || '';
+        if (text) lines.push(text);
+      });
+      if (action.event.current_step) lines.push(action.event.current_step);
+      lines.forEach((line) => {
+        const key = line.trim();
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        thoughts = appendStep(thoughts, line, taskId);
+      });
+      thoughts = { ...thoughts, seenActivity: [...seen] };
+
       const rawStatus = action.event.status;
       const displayStatus: TaskStatus = (rawStatus === 'started' || rawStatus === 'slow' || rawStatus === 'reviewing' || rawStatus === 'tool_failed')
         ? 'running'
@@ -318,6 +359,8 @@ export function chatReducer(
         onSideEffect?.({ speak: text });
       } else if (rawStatus === 'failed' && action.event.error) {
         text = `Task failed: ${action.event.error}`;
+      } else if (rawStatus === 'cancelled' && action.event.result) {
+        text = action.event.result;
       }
 
       if (TERMINAL_TASK.has(displayStatus) && !tasksStillRunning(thoughts, taskStatuses)) {
@@ -325,7 +368,14 @@ export function chatReducer(
       }
 
       const next = messages.slice();
-      next[idx] = { ...msg, thoughts, taskStatuses, text, pending: false };
+      next[idx] = {
+        ...msg,
+        thoughts,
+        taskStatuses,
+        text,
+        pending: false,
+        background: TERMINAL_TASK.has(displayStatus) ? false : msg.background,
+      };
       return next;
     }
 
@@ -379,6 +429,16 @@ export function chatReducer(
           ? stripped.clean
           : friendlyDispatchPlaceholder(stripped.ack);
         thoughts = appendStep(thoughts || emptyThoughts(), stripped.ack);
+        if (stripped.taskId) {
+          const ids = thoughts.taskIds.includes(stripped.taskId)
+            ? thoughts.taskIds
+            : [...thoughts.taskIds, stripped.taskId];
+          thoughts = { ...thoughts, taskIds: ids, expectingTask: true, live: true };
+        }
+      }
+      const taskStatuses = { ...(msg.taskStatuses || {}) };
+      if (stripped.taskId && !taskStatuses[stripped.taskId]) {
+        taskStatuses[stripped.taskId] = 'running';
       }
       const keepLive = thoughts && (
         thoughts.taskIds.length > 0
@@ -391,6 +451,7 @@ export function chatReducer(
         pending: false,
         background: false,
         attachments: action.attachments ?? msg.attachments,
+        taskStatuses,
         thoughts: thoughts ? (keepLive ? thoughts : collapse(thoughts)) : thoughts,
       };
       if (action.speak && text.trim()) onSideEffect?.({ speak: text });

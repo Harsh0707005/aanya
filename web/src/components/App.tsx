@@ -79,17 +79,133 @@ export function App() {
   }, []);
 
   const refreshTasks = useCallback(async () => {
-    try { const body = await apiRetry<{ tasks?: TaskEventLike[] }>("/tasks"); setTasks(body.tasks || []); body.tasks?.forEach((task) => dispatch({ type: "ingest_task_snapshot", task })); } catch (err) { notice(`⚠ Couldn't refresh tasks: ${(err as Error).message}`); }
+    try {
+      const body = await apiRetry<{ tasks?: TaskEventLike[] }>("/tasks");
+      setTasks(body.tasks || []);
+      (body.tasks || []).forEach((task) => {
+        dispatch({ type: "ingest_task_snapshot", task });
+        // Also mirror status/result through task_event so chat bubbles update
+        // even when the user never received the live WS done frame.
+        dispatch({ type: "task_event", event: task });
+      });
+    } catch (err) {
+      notice(`⚠ Couldn't refresh tasks: ${(err as Error).message}`);
+    }
   }, [notice]);
+
   const handleTask = useCallback((event: TaskEventLike) => {
     dispatch({ type: "task_event", event });
-    setTasks((previous) => { const id = String(event.task_id ?? event.id ?? ""); const index = previous.findIndex((t) => String(t.task_id ?? t.id) === id); return index < 0 ? [...previous, event] : previous.map((t, i) => i === index ? { ...t, ...event } : t); });
+    // Rich snapshots also carry recent_activity — ingest those lines into
+    // thoughts so reconnect/backfill isn't just a status chip.
+    if (event.recent_activity?.length || event.activity?.length) {
+      dispatch({ type: "ingest_task_snapshot", task: event });
+    }
+    const status = (event.status === "started" || event.status === "slow"
+      || event.status === "reviewing" || event.status === "tool_failed")
+      ? "running"
+      : (event.status || "running");
+    if (status === "done" && event.result) speak(String(event.result));
+    setTasks((previous) => {
+      const id = String(event.task_id ?? event.id ?? "");
+      if (!id) return previous;
+      const index = previous.findIndex((t) => String(t.task_id ?? t.id) === id);
+      const merged: TaskEventLike = index < 0
+        ? { ...event, id, task_id: id, status }
+        : {
+          ...previous[index],
+          ...event,
+          id,
+          task_id: id,
+          status,
+          result: event.result !== undefined ? event.result : previous[index].result,
+          error: event.error !== undefined ? event.error : previous[index].error,
+          recent_activity: event.recent_activity?.length
+            ? event.recent_activity
+            : previous[index].recent_activity,
+        };
+      if (index < 0) return [...previous, merged];
+      return previous.map((t, i) => (i === index ? merged : t));
+    });
   }, []);
-  const handleActivity = useCallback((text: string, taskId?: string | number) => { if (!text) return; setActivity((x) => [...x, text]); dispatch({ type: "activity", text, taskId: taskId == null ? null : String(taskId) }); }, []);
+
+  const handleActivity = useCallback((text: string, taskId?: string | number) => {
+    if (!text) return;
+    setActivity((x) => [...x, text]);
+    const tid = taskId == null ? null : String(taskId);
+    dispatch({ type: "activity", text, taskId: tid });
+    // Keep the Tasks-tab cards' recent_activity in sync with live logs so
+    // opening the drawer doesn't look empty until a manual Refresh.
+    if (tid) {
+      setTasks((previous) => {
+        const index = previous.findIndex((t) => String(t.task_id ?? t.id) === tid);
+        if (index < 0) {
+          return [...previous, {
+            id: tid,
+            task_id: tid,
+            status: "running",
+            current_step: text,
+            recent_activity: [{ message: text }],
+          }];
+        }
+        const prev = previous[index];
+        const recent = [...(prev.recent_activity || [])];
+        if (!recent.some((a) => a.message === text)) recent.push({ message: text });
+        const next = {
+          ...prev,
+          current_step: text,
+          recent_activity: recent.slice(-80),
+        };
+        return previous.map((t, i) => (i === index ? next : t));
+      });
+    }
+  }, []);
+
+  const applySnapshot = useCallback((snapshotTasks: TaskEventLike[], backfill?: Array<{ task_id?: string | number; message?: string }>) => {
+    setTasks(snapshotTasks || []);
+    const active = (snapshotTasks || []).filter((t) => {
+      const s = t.status || "running";
+      return s !== "done" && s !== "failed" && s !== "cancelled" && s !== "interrupted";
+    });
+    // Seed the Live tab from the snapshot / explicit backfill when empty so
+    // returning to the app mid-task isn't a blank pane.
+    setActivity((lines) => {
+      if (lines.length) return lines;
+      const seeded: string[] = [];
+      if (active.length) seeded.push(`— reconnected — ${active.length} task(s) still running —`);
+      const fromBackfill = (backfill || []).filter((e) => e?.message);
+      if (fromBackfill.length) {
+        fromBackfill.forEach((e) => {
+          const id = e.task_id != null ? String(e.task_id) : "";
+          seeded.push(id ? `[${id}] ${e.message}` : String(e.message));
+        });
+      } else {
+        active.forEach((t) => {
+          const id = String(t.task_id ?? t.id ?? "");
+          (t.recent_activity || []).forEach((a) => {
+            if (a?.message) seeded.push(id ? `[${id}] ${a.message}` : a.message);
+          });
+          if (!(t.recent_activity || []).length && t.current_step) {
+            seeded.push(id ? `[${id}] ${t.current_step}` : t.current_step);
+          }
+        });
+      }
+      return seeded.length ? seeded : lines;
+    });
+    (snapshotTasks || []).forEach((task) => {
+      dispatch({ type: "ingest_task_snapshot", task });
+      dispatch({ type: "task_event", event: task });
+    });
+  }, []);
+
   const ws = useWebSocket({ onMessage: (event: WsEvent) => {
-    if (event.type === "activity" || event.type === "task_log") handleActivity(String(event.text || event.message || ""), event.task_id);
+    if (event.type === "activity" || event.type === "task_log") {
+      // Ignore handshake backfill frames if they somehow arrive as standalone
+      // task_log events with backfill:true after we've already seeded — the
+      // reducer dedupes by seenActivity / exact line match.
+      handleActivity(String(event.text || event.message || ""), event.task_id);
+    }
     if (event.type === "task") handleTask(event as TaskEventLike);
-    if (event.type === "snapshot") (event.tasks || []).forEach(handleTask);
+    if (event.type === "snapshot") applySnapshot(event.tasks || [], event.activity_backfill);
   }, onOpen: () => setConnState((state) => state === "busy" ? state : "idle"), onClose: () => setConnState("error"), onErrorState: () => setConnState("error") });
 
   const resolvePendingAnswer = useCallback((pendingId: string, conversationId: string | number | undefined, text: string, attachments?: AttachmentMeta[]) => {
@@ -243,7 +359,7 @@ export function App() {
   useEffect(() => {
     initMermaid();
     if ("caches" in window) void caches.keys().then((keys) => keys.forEach((k) => caches.delete(k)));
-    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=30").catch(() => {});
+    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=31").catch(() => {});
     const health = async () => { try { const h = await api<{ commit?: string; started_at?: string }>("/health"); const when = h.started_at ? new Date(h.started_at) : null; const parts = [h.commit && `build ${h.commit}`, when && `restarted ${when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`].filter(Boolean).join(" · "); setBuildInfo(parts); setBuildStamp(when ? when.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""); } catch {} };
     void health(); if (getToken()) { ws.connect(); void conversations.refresh(); const remembered = getLastConversation(); if (remembered) void selectConversation(remembered); } else { setAuthHint("Enter your API token to connect."); setSettingsOpen(true); }
     const onOnline = () => { ws.connect(); void conversations.refresh(); if (pendingBgRef.current) void resyncPendingRef.current(); };
@@ -293,7 +409,14 @@ export function App() {
     <Topbar connState={connState} buildStamp={buildStamp} convoOpen={convoOpen} activityOpen={activityOpen} activityCount={activity.length} onConversations={() => setConvoOpen(!convoOpen)} onActivity={() => setActivityOpen(!activityOpen)} onSettings={() => { setAuthHint(null); setSettingsOpen(true); }}/>
     <ConvoDrawer open={convoOpen} conversations={conversations.conversations} activeId={currentConversation} loading={conversations.loading} loadingMore={conversations.loadingMore} hasMore={conversations.hasMore} error={conversations.error} onNew={newConversation} onSelect={selectConversation} onLoadMore={() => void conversations.loadMore()}/>
     <Chat messages={messages}/>
-    <ActivityDrawer open={activityOpen} lines={activity} tasks={tasks} onClose={() => setActivityOpen(false)} onClear={() => setActivity([])} onRefresh={() => void refreshTasks()}/>
+    <ActivityDrawer
+      open={activityOpen}
+      lines={activity}
+      tasks={tasks}
+      onClose={() => setActivityOpen(false)}
+      onClear={() => setActivity([])}
+      onRefresh={() => void refreshTasks()}
+    />
     <Composer staged={staged} onStage={(files) => void stageFiles(files)} onRemove={remove} onSubmit={(text) => void send(text)} busy={busy}/>
     <SettingsDialog open={settingsOpen} authHint={authHint} buildInfo={buildInfo} onClose={() => setSettingsOpen(false)} onSaved={() => { setSettingsOpen(false); ws.connect({ force: true }); void conversations.refresh(currentConversation); focusComposer(); }}/>
   </div>;

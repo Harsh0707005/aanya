@@ -802,7 +802,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     conn = ws_hub.connect(websocket)
     try:
         conn.put({"type": "hello"})
-        conn.put({"type": "snapshot", "tasks": ws_hub.tasks_snapshot()})
+        # Snapshot includes task summaries + recent-log backfill so a
+        # reconnecting client can paint Live/Tasks immediately.
+        frames = ws_hub.snapshot_with_backfill()
+        conn.put(frames[0] if frames else {"type": "snapshot", "tasks": []})
         await ws_hub.serve(conn)
     finally:
         ws_hub.disconnect(conn)

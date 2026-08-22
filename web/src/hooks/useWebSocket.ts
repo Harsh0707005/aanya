@@ -112,6 +112,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketHandle {
       return;
     }
     disconnect();
+    if (opts.force) attemptsRef.current = 0;
     const gen = generationRef.current;
     let socket: WebSocket;
     try {
@@ -149,6 +150,32 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketHandle {
       liveRef.current = false;
     });
   }, [disconnect, scheduleReconnect, startHeartbeat, stopHeartbeat]);
+
+  // Foreground / online: if the socket died while we were backgrounded,
+  // force an immediate reconnect (reset backoff) so the snapshot/backfill
+  // arrives without waiting out a multi-second delay.
+  useEffect(() => {
+    const bump = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (!getToken()) return;
+      if (liveRef.current && socketRef.current?.readyState === WebSocket.OPEN) return;
+      attemptsRef.current = 0;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      connect({ force: true });
+    };
+    const onVis = () => { if (document.visibilityState === 'visible') bump(); };
+    window.addEventListener('online', bump);
+    window.addEventListener('focus', bump);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('online', bump);
+      window.removeEventListener('focus', bump);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [connect]);
 
   useEffect(() => () => disconnect(), [disconnect]);
 

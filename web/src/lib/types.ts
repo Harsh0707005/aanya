@@ -38,6 +38,7 @@ export interface RawMessage {
   query?: string;
   response?: string;
   outcome?: string;
+  created_at?: string;
   user_attachments?: AttachmentMeta[];
   attachments?: AttachmentMeta[];
   activity?: Array<string | { text?: string; task_id?: string; taskId?: string }>;
@@ -99,6 +100,8 @@ export interface WsEvent {
   text?: string;
   task_id?: string | number;
   tasks?: TaskEventLike[];
+  /** Recent task_log lines included on the handshake snapshot. */
+  activity_backfill?: Array<{ type?: string; task_id?: string | number; message?: string }>;
   message?: string;
   error?: string;
   [key: string]: unknown;
@@ -155,6 +158,8 @@ export interface ChatMessage {
   /** SSE aborted (e.g. iOS suspend) but the server is still working — keep
    *  showing a soft "processing in background" state, not a hard error. */
   background?: boolean;
+  /** ISO timestamp — user bubbles show a WhatsApp-style clock under the text. */
+  createdAt?: string;
   attachments?: AttachmentMeta[];
   thoughts?: ChatThoughts;
   taskStatuses?: Record<string, TaskStatus>;

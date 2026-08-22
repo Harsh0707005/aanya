@@ -26,6 +26,42 @@ _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
 # task-inspection drawer (and task_status) to show a useful live trail.
 _MAX_ACTIVITY = 80
 
+# Throttle incremental conversation-trace writes: at most one merge per
+# task every N seconds (the terminal persist still writes the full trail).
+_PERSIST_MIN_INTERVAL_S = 4.0
+_last_persist_at: dict[str, float] = {}
+_persist_lock = threading.Lock()
+
+
+def _persist_activity_line(conversation_id: str, task_id: str, message: str) -> None:
+    """Best-effort: append one activity line onto the parent exchange so a
+    PWA reload mid-task still shows the thoughts/log stream."""
+    now = time.monotonic()
+    with _persist_lock:
+        last = _last_persist_at.get(task_id, 0.0)
+        if now - last < _PERSIST_MIN_INTERVAL_S:
+            return
+        _last_persist_at[task_id] = now
+    try:
+        from ..logging_store import find_parent_exchange_for_task, merge_exchange_trace
+    except Exception:
+        return
+    try:
+        parent_eid = find_parent_exchange_for_task(conversation_id, task_id)
+        if not parent_eid:
+            return
+        merge_exchange_trace(parent_eid, {
+            "activity": [{"text": message, "task_id": task_id}],
+            "tasks": [{
+                "id": task_id,
+                "task_id": task_id,
+                "status": "running",
+                "activity": [{"text": message, "task_id": task_id}],
+            }],
+        })
+    except Exception:
+        pass
+
 
 @dataclass
 class Task:
@@ -151,17 +187,26 @@ class TaskRegistry:
         message = (message or "").strip()
         if not message:
             return False
+        conversation_id = None
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
                 return False
             self._append_activity_unlocked(task, message)
+            conversation_id = task.conversation_id
         try:
             from .. import ws_hub
 
             ws_hub.broadcast_task_log(task_id, message[:300])
         except Exception:
             pass
+        # Persist incrementally onto the conversation so a reload mid-task
+        # (or after a crash before the terminal merge) still shows the log.
+        if conversation_id:
+            try:
+                _persist_activity_line(conversation_id, task_id, message[:300])
+            except Exception:
+                pass
         return True
 
     def _append_activity_unlocked(self, task: Task, message: str) -> None:

@@ -205,6 +205,30 @@ def tasks_snapshot() -> list[dict]:
         return []
 
 
+def snapshot_with_backfill() -> list[dict]:
+    """Handshake payload: task summaries PLUS a list of recent task_log
+    events the client should treat as if they just arrived — so opening the
+    activity drawer (or reconnecting mid-task) immediately shows live logs
+    without waiting for a new tool call or a manual Refresh.
+    """
+    tasks = tasks_snapshot()
+    backfill: list[dict] = []
+    for t in tasks:
+        tid = t.get("id") or t.get("task_id")
+        if not tid:
+            continue
+        for entry in t.get("recent_activity") or []:
+            msg = (entry or {}).get("message") if isinstance(entry, dict) else None
+            if msg:
+                backfill.append({
+                    "type": "task_log",
+                    "task_id": str(tid),
+                    "message": msg,
+                    "backfill": True,
+                })
+    return [{"type": "snapshot", "tasks": tasks, "activity_backfill": backfill}]
+
+
 def _handle_client_message(conn: WsConnection, msg: dict) -> None:
     kind = (msg.get("type") or "").strip()
     if kind == "ping":
