@@ -595,10 +595,17 @@ def download_file(file_id: str):
     # browser's Save dialog offers the original filename, not the internal
     # storage name.
     display_name = path.name.split("_", 1)[1] if "_" in path.name else path.name
+    media_type = outbound_files.guess_content_type(display_name)
+    # Images + PDFs must render inline in the PWA's preview modal (iframe /
+    # <img>). Starlette's FileResponse defaults to content-disposition:
+    # attachment whenever filename= is set, which forces a download and
+    # blank iframes for application/pdf.
+    inline = media_type.startswith("image/") or media_type == "application/pdf"
     return FileResponse(
         path,
         filename=display_name,
-        media_type=outbound_files.guess_content_type(display_name),
+        media_type=media_type,
+        content_disposition_type="inline" if inline else "attachment",
     )
 
 

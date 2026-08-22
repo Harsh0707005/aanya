@@ -74,7 +74,8 @@ export function useAttachments(): UseAttachmentsHandle {
     for (const file of files) {
       const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const isImg = isImageAttachment({ content_type: file.type, filename: file.name });
-      const previewUrl = isImg ? URL.createObjectURL(file) : null;
+      const isPdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+      const previewUrl = (isImg || isPdf) ? URL.createObjectURL(file) : null;
       if (previewUrl) previewUrlsRef.current.set(localId, previewUrl);
 
       const item: StagedAttachment = {
