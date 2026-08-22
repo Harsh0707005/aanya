@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatMessage } from "@/lib/types";
+import { dayKey, formatDatePill } from "@/lib/format";
 import { Message } from "./Message";
 import { isNearBottom } from "@/lib/scroll";
 
@@ -9,6 +10,9 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
   const chatRef = useRef<HTMLElement>(null);
   const nearBottomRef = useRef(true);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const [datePill, setDatePill] = useState("");
+  const [datePillVisible, setDatePillVisible] = useState(false);
+  const hidePillTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const updateScrollState = useCallback(() => {
     const el = chatRef.current;
@@ -18,8 +22,42 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
     setShowScrollBtn(!near);
   }, []);
 
-  // Track scroll position; also re-evaluate on content-size changes (images
-  // loading, fonts, etc.) so the button never stays stuck visible at bottom.
+  const updateDatePill = useCallback(() => {
+    const root = chatRef.current;
+    if (!root) return;
+    const nodes = root.querySelectorAll<HTMLElement>(".msg[data-created-at]");
+    if (!nodes.length) {
+      setDatePillVisible(false);
+      return;
+    }
+    const top = root.getBoundingClientRect().top + 24;
+    let bestEl: HTMLElement | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const rect = node.getBoundingClientRect();
+      const dist = Math.abs(rect.top - top);
+      if (rect.bottom > top - 40 && dist < bestDist) {
+        bestDist = dist;
+        bestEl = node;
+      }
+    }
+    const iso = bestEl ? bestEl.dataset.createdAt : undefined;
+    if (!iso) {
+      setDatePillVisible(false);
+      return;
+    }
+    const label = formatDatePill(iso);
+    if (!label) {
+      setDatePillVisible(false);
+      return;
+    }
+    setDatePill(label);
+    setDatePillVisible(true);
+    if (hidePillTimer.current) clearTimeout(hidePillTimer.current);
+    hidePillTimer.current = setTimeout(() => setDatePillVisible(false), 1400);
+  }, []);
+
   useEffect(() => {
     const el = chatRef.current;
     if (!el) return;
@@ -32,21 +70,35 @@ export function Chat({ messages }: { messages: ChatMessage[] }) {
     return () => ro?.disconnect();
   }, [updateScrollState]);
 
-  // Auto-follow new messages only while the user is already at/near the
-  // bottom; if they've scrolled up, don't yank them down — the
-  // scroll-to-bottom button appears instead.
   useEffect(() => {
     if (nearBottomRef.current) {
       chatRef.current?.scrollTo({ top: chatRef.current.scrollHeight, behavior: "smooth" });
     }
   }, [messages]);
 
+  const onScroll = useCallback(() => {
+    updateScrollState();
+    updateDatePill();
+  }, [updateScrollState, updateDatePill]);
+
   const scrollToBottom = useCallback(() => {
     chatRef.current?.scrollTo({ top: chatRef.current.scrollHeight, behavior: "smooth" });
   }, []);
 
+  // Group key for tests / future day separators — also seeds the pill on mount.
+  useEffect(() => {
+    if (messages.some((m) => m.createdAt && dayKey(m.createdAt))) updateDatePill();
+  }, [messages, updateDatePill]);
+
   return (
-    <main id="chat" ref={chatRef} onScroll={updateScrollState}>
+    <main id="chat" ref={chatRef} onScroll={onScroll}>
+      <div
+        id="date-pill"
+        className={`date-pill${datePillVisible && datePill ? " visible" : ""}`}
+        aria-hidden={!datePillVisible}
+      >
+        {datePill}
+      </div>
       <div id="messages">
         {!messages.length ? (
           <div id="empty-state">

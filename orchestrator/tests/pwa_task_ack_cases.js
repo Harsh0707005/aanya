@@ -28,8 +28,9 @@ const RAW_ECHO =
 
 console.log('# stripDispatchAck');
 {
-  const { clean, ack } = chat.stripDispatchAck(RAW_ECHO);
+  const { clean, ack, taskId } = chat.stripDispatchAck(RAW_ECHO);
   check(ack === 'started background task t1 — check email', 'returns ack thought line');
+  check(taskId === 't1', 'returns taskId from echo');
   check(!/Tell the user briefly/i.test(clean), 'strips instruction tail');
   check(!/It is running now in the background/i.test(clean), 'strips running-in-background echo');
   check(clean === '', 'pure echo cleans to empty');

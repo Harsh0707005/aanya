@@ -37,7 +37,10 @@ check(ui.distanceFromBottom(700, 600, 900) === 0, 'distanceFromBottom clamped >=
 check(ui.SCROLL_NEAR_BOTTOM_PX === 100, 'default threshold constant exported');
 
 console.log('# Chat component');
-check(chatSrc.includes('onScroll={updateScrollState}'), 'chat list wires onScroll');
+check(
+  chatSrc.includes('onScroll={updateScrollState}') || chatSrc.includes('onScroll={onScroll}'),
+  'chat list wires onScroll',
+);
 check(chatSrc.includes('isNearBottom(el.scrollTop, el.clientHeight, el.scrollHeight)'), 'near-bottom computed from scroll values');
 check(chatSrc.includes('id="scroll-bottom-btn"'), 'button element rendered');
 check(chatSrc.includes('showScrollBtn &&'), 'button rendered conditionally (only when scrolled up)');
