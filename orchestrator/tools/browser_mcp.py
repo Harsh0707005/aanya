@@ -1,0 +1,375 @@
+"""Browser automation via Microsoft's Playwright MCP server, mounted as
+ordinary aanya tools (browser_snapshot, browser_click, browser_fill_form, …).
+
+This replaced the in-house `browse_chrome` extension on 2026-08-23. That tool
+gave the model no way to SEE a page — only raw HTML, a text dump, or a
+screenshot it couldn't look at — so every click was a guessed CSS selector,
+its `eval_js` was blocked by any site with a Content-Security-Policy, and its
+typing was synthetic (`isTrusted: false`) events that real forms ignore. A
+three-field Google signup burned ~70 tool calls and hit the turn cap.
+Playwright MCP is the same recipe Claude's own browser extension uses:
+an accessibility-tree SNAPSHOT with stable element refs (`e12`), act-by-ref,
+whole-form fills in one call, and real CDP input indistinguishable from a
+human's.
+
+How it connects — aanya's OWN Chrome, not the user's daily browser:
+a Google Chrome instance launched on demand with a persistent profile under
+~/.aanya/chrome-profile and a remote-debugging port that Playwright attaches
+to. Two reasons it is deliberately not the user's Opera GX:
+  1. Measured: in Opera GX attached over CDP, requestAnimationFrame never
+     fires in the page, so Playwright's "element is stable" actionability
+     check can never pass and EVERY click times out — links included, window
+     frontmost or not — while text entry still works. The identical click
+     against Chrome succeeds in ~0.6s. Most likely Opera's GX CPU-limiter/
+     throttling; not something we can fix from this side.
+  2. A dedicated profile means automation never fights the user's open
+     tabs, never needs their browser restarted, and keeps its own logins
+     (sign in once, it persists) — the model is told to ask the user to
+     sign in inside that window when a site needs an account.
+Attaching (rather than letting Playwright launch Chrome itself) keeps the
+browser free of automation flags that some sites, Google's sign-in
+included, refuse to work with. AANYA_BROWSER_APP / AANYA_BROWSER_PROFILE /
+AANYA_BROWSER_CDP override all of this, e.g. to point at a browser the
+user has started with --remote-debugging-port themselves.
+
+Startup cost is zero: tools register from a checked-in schema cache
+(mcp/playwright_tools.json) and the MCP server subprocess is only spawned on
+the first real call. `python -m orchestrator.tools.browser_mcp refresh`
+regenerates the cache after bumping the pinned Playwright MCP version.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from .. import mcp_client
+from .base import Tool
+from .registry import register
+
+PACKAGE = "@playwright/mcp"
+PINNED_VERSION = "0.0.79"
+CACHE_PATH = Path(__file__).resolve().parent / "mcp" / "playwright_tools.json"
+
+# Arbitrary Playwright code execution — unnecessary for the model's job and a
+# far larger blast radius than the rest of the surface. Never mounted.
+EXCLUDED_TOOLS = frozenset({"browser_run_code_unsafe"})
+
+_DEFAULT_CDP = "http://127.0.0.1:9222"
+_DEFAULT_APP = "Google Chrome"
+_DEFAULT_PROFILE = Path.home() / ".aanya" / "chrome-profile"
+_MAX_RESULT_CHARS = 30_000
+_OUTPUT_DIR = Path.home() / ".aanya" / "browser"
+
+# Playwright's own descriptions are terse. A little steering on the calls that
+# matter most keeps the model from reverting to selector-guessing.
+_DESCRIPTION_HINTS = {
+    "browser_snapshot": (
+        " CALL THIS FIRST on any page before clicking or typing: it returns every "
+        "interactive element with a stable ref like `e12`, which is what `target` "
+        "takes in the other browser_* tools. Never guess CSS selectors. On a huge "
+        "page, pass `depth` or use browser_find instead of re-snapshotting."
+    ),
+    "browser_click": " `target` is a ref from browser_snapshot (e.g. 'e12'), not a CSS guess.",
+    "browser_type": (
+        " `target` is a ref from browser_snapshot. For several fields at once use "
+        "browser_fill_form (one call instead of one per field)."
+    ),
+    "browser_fill_form": (
+        " Preferred way to fill any form: one call for all fields. Each field needs "
+        "`name` (label), `type` (textbox/checkbox/radio/combobox/slider), `target` "
+        "(a ref from browser_snapshot) and `value`. Then snapshot again to confirm "
+        "before submitting."
+    ),
+    "browser_wait_for": (
+        " Use this (text appearing/disappearing, or seconds) instead of the shell "
+        "`wait_for` tool for anything happening inside the page."
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Enablement + connection
+# ---------------------------------------------------------------------------
+
+
+def enabled() -> bool:
+    """Mounted on macOS by default (that is where a desktop browser is); a
+    headless Linux server would only ever fail the preflight, so it is off
+    there unless AANYA_BROWSER=1 says otherwise."""
+    flag = os.environ.get("AANYA_BROWSER", "").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
+        return False
+    if flag in {"1", "true", "yes", "on"}:
+        return True
+    return sys.platform == "darwin"
+
+
+def cdp_endpoint() -> str:
+    return os.environ.get("AANYA_BROWSER_CDP", "").strip() or _DEFAULT_CDP
+
+
+def browser_app() -> str:
+    return os.environ.get("AANYA_BROWSER_APP", "").strip() or _DEFAULT_APP
+
+
+def profile_dir() -> Path:
+    raw = os.environ.get("AANYA_BROWSER_PROFILE", "").strip()
+    return Path(raw).expanduser() if raw else _DEFAULT_PROFILE
+
+
+def _cdp_port() -> int:
+    try:
+        return int(cdp_endpoint().rsplit(":", 1)[1].split("/")[0])
+    except (ValueError, IndexError):
+        return 9222
+
+
+def cdp_alive(timeout: float = 1.5) -> bool:
+    try:
+        with urllib.request.urlopen(f"{cdp_endpoint()}/json/version", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def instance_running() -> bool:
+    """Is OUR automation instance (identified by its profile dir) alive? The
+    user's own copy of the same browser, with its own profile, never matches."""
+    try:
+        out = subprocess.run(
+            ["pgrep", "-f", f"--user-data-dir={profile_dir()}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return bool(out.stdout.strip())
+    except Exception:
+        return False
+
+
+def launch_instance() -> None:
+    """Start a separate instance of the browser on our profile with remote
+    debugging on. `-n` forces a new instance even if the user already has the
+    same app open on their own profile."""
+    profile_dir().mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "open", "-na", browser_app(), "--args",
+            f"--remote-debugging-port={_cdp_port()}",
+            f"--user-data-dir={profile_dir()}",
+            "--no-first-run", "--no-default-browser-check",
+            "about:blank",
+        ],
+        check=False, capture_output=True, timeout=15,
+    )
+
+
+def kill_instance() -> None:
+    """Stop only OUR instance — matched by profile dir, so the user's own
+    browser windows are never touched."""
+    subprocess.run(["pkill", "-f", f"--user-data-dir={profile_dir()}"], check=False, capture_output=True, timeout=10)
+    for _ in range(40):
+        if not instance_running():
+            return
+        time.sleep(0.25)
+
+
+def _wait_cdp(seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if cdp_alive():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def ensure_browser_reachable(wait: float = 20.0) -> str | None:
+    """None if the CDP endpoint answers; otherwise an error string that tells
+    the model exactly what to do next. Launches our own instance when nothing
+    is listening — that is always safe, it is a separate profile."""
+    if cdp_alive():
+        return None
+    if sys.platform != "darwin" and not os.environ.get("AANYA_BROWSER_CDP"):
+        return (
+            f"error: browser not reachable at {cdp_endpoint()} — no browser with remote "
+            "debugging is running on this host (set AANYA_BROWSER_CDP to attach to one)"
+        )
+    if not instance_running():
+        launch_instance()
+    if _wait_cdp(wait):
+        return None
+    if instance_running():
+        return (
+            f"error: the automation browser ({browser_app()}) is running but {cdp_endpoint()} "
+            "is not answering. Call browser_connect with relaunch=true to restart it."
+        )
+    return (
+        f"error: could not launch {browser_app()} for automation. Check the app is installed "
+        "(AANYA_BROWSER_APP names it) and is a Chromium-family browser."
+    )
+
+
+def _connect(relaunch: bool = False, **_) -> str:
+    if relaunch:
+        kill_instance()
+        launch_instance()
+        if _wait_cdp(25):
+            return f"connected: relaunched the automation browser; {cdp_endpoint()} is up."
+        return f"error: relaunched {browser_app()} but {cdp_endpoint()} never answered."
+    problem = ensure_browser_reachable()
+    return problem or (
+        f"connected: automation browser reachable at {cdp_endpoint()} "
+        f"(own profile at {profile_dir()} — logins made in that window persist)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# The MCP server + per-tool handlers
+# ---------------------------------------------------------------------------
+
+_SERVER: mcp_client.MCPServer | None = None
+
+
+def _server() -> mcp_client.MCPServer:
+    global _SERVER
+    if _SERVER is None:
+        _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        _SERVER = mcp_client.MCPServer(
+            name="playwright",
+            command="npx",
+            args=[
+                "-y", f"{PACKAGE}@{PINNED_VERSION}",
+                "--cdp-endpoint", cdp_endpoint(),
+                "--image-responses", "omit",       # screenshots go to files; providers here are text-first
+                "--output-dir", str(_OUTPUT_DIR),
+                # Playwright's defaults (5s action / 60s navigation) are tuned
+                # for test suites on fast fixtures; a real site over a real
+                # network needs more slack before an action counts as failed.
+                "--timeout-action", "15000",
+                "--timeout-navigation", "45000",
+            ],
+        )
+    return _SERVER
+
+
+def _truncate(text: str, limit: int = _MAX_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return (
+        text[:limit]
+        + f"\n…[truncated: {len(text) - limit:,} more chars — narrow it with browser_find, "
+        "a `target`, or a smaller `depth`]"
+    )
+
+
+def _make_handler(tool_name: str):
+    def handler(cancel_event=None, **arguments) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            return "(cancelled)"
+        problem = ensure_browser_reachable()
+        if problem:
+            return problem
+        try:
+            outcome = _server().call(tool_name, arguments)
+        except mcp_client.MCPServerError as exc:
+            return f"error: browser automation unavailable: {exc}"
+        text = outcome.text or "(no output)"
+        return _truncate(text)
+
+    handler.__name__ = f"browser_mcp_{tool_name}"
+    return handler
+
+
+def _sanitize_schema(schema: dict | None) -> dict:
+    schema = dict(schema or {})
+    schema.setdefault("type", "object")
+    schema.setdefault("properties", {})
+    return schema
+
+
+def load_cached_tools() -> list[dict]:
+    try:
+        data = json.loads(CACHE_PATH.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"[browser_mcp] warning: schema cache unreadable ({exc}); browser tools not mounted", file=sys.stderr)
+        return []
+    return [t for t in data.get("tools", []) if t.get("name") not in EXCLUDED_TOOLS]
+
+
+def mount() -> list[str]:
+    """Register every cached Playwright tool. Returns the names mounted."""
+    names: list[str] = []
+    for spec in load_cached_tools():
+        name = spec["name"]
+        description = (spec.get("description") or "").rstrip(".") + "." + _DESCRIPTION_HINTS.get(name, "")
+        register(Tool(
+            name=name,
+            description=description,
+            parameters=_sanitize_schema(spec.get("inputSchema")),
+            handler=_make_handler(name),
+            # All of these act on ONE shared browser/page; concurrent calls
+            # would race each other on the same tab.
+            parallel_safe=False,
+        ))
+        names.append(name)
+    register(Tool(
+        name="browser_connect",
+        description=(
+            "Check that the automation browser is reachable (it is aanya's own Chrome "
+            "window with a persistent profile — logins made there stick, so if a site "
+            "needs the user's account, ask them to sign in once in that window). With "
+            "relaunch=true, restarts that browser instance — use it when another "
+            "browser_* tool reports the browser is running but not answering."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "relaunch": {
+                    "type": "boolean",
+                    "description": "Kill and relaunch aanya's automation browser instance (never the user's own browser).",
+                }
+            },
+        },
+        handler=_connect,
+        parallel_safe=False,
+    ))
+    names.append("browser_connect")
+    return names
+
+
+def refresh() -> int:
+    """Regenerate the schema cache from a live server (dev-time command)."""
+    srv = _server()
+    tools = [
+        {"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+        for t in srv.tools()
+        if t.name not in EXCLUDED_TOOLS
+    ]
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CACHE_PATH.write_text(json.dumps({
+        "_comment": (
+            "Schema cache for the Playwright MCP server, generated by "
+            "`python -m orchestrator.tools.browser_mcp refresh`. Lets the browser tools "
+            "register at startup without spawning the server; the server is only started "
+            "on the first real call."
+        ),
+        "server": {"package": PACKAGE, "version": PINNED_VERSION},
+        "tools": tools,
+    }, indent=1))
+    srv.stop()
+    return len(tools)
+
+
+if enabled():
+    mount()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "refresh":
+        print(f"cache refreshed: {refresh()} tools -> {CACHE_PATH}")
+    else:
+        print("usage: python -m orchestrator.tools.browser_mcp refresh")

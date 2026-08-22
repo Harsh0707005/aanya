@@ -9,3 +9,4 @@ orchestrator/voice/models/*.onnx
 orchestrator/voice/models/*.onnx.data
 orchestrator/voice/wakeword_training/positive_samples/
 orchestrator/voice/wakeword_training/training_data/
+.playwright-mcp/

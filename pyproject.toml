@@ -16,6 +16,7 @@ dependencies = [
     "onnxruntime>=1.15",
     "boto3>=1.34",
     "requests>=2.31",
+    "mcp>=2.0",  # stdio client for MCP servers (orchestrator/mcp_client.py) — browser tools via Playwright MCP
     "PyNaCl>=1.5",
     "responses>=0.25",
     "cryptography>=42.0",

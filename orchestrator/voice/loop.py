@@ -198,12 +198,31 @@ _TOOL_PHRASES = {
     "word_count_file": "Counting that up.",
     "terminal": "Using the terminal.",
     "run_shell": "Running that command.",
+    "browser_snapshot": "Reading the page.",
+    "browser_navigate": "Opening that page.",
+    "browser_fill_form": "Filling in the form.",
+    "browser_click": "Clicking that.",
+    "browser_type": "Typing that in.",
+    "browser_wait_for": "Waiting for the page.",
+    "browser_take_screenshot": "Taking a screenshot.",
+    "browser_connect": "Connecting to the browser.",
+}
+
+# Any other browser_* tool (tabs, find, hover, select…) gets one generic
+# phrase rather than a spoken-out identifier like "Using browser select option."
+_TOOL_PHRASE_PREFIXES = {
+    "browser_": "Working in the browser.",
 }
 
 
 def _speak_progress(tool_name: str) -> None:
     events.publish("tool", name=tool_name)
     phrase = _TOOL_PHRASES.get(tool_name)
+    if phrase is None:
+        for prefix, generic in _TOOL_PHRASE_PREFIXES.items():
+            if tool_name.startswith(prefix):
+                phrase = generic
+                break
     if phrase is None:
         # Unknown/dynamically-created tool — say its name rather than guess
         # detail or fall back to something generic.
