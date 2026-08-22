@@ -30,18 +30,18 @@ router = APIRouter()
 
 # Dispatch-ack phrasing used when the manager stream was aborted (trace NULL)
 # and we must recover the dispatcher by scanning response text.
-# Keep tight: bare "running" alone must NOT match (status chatter like
-# "Still running — ~30 minutes in"); require "running now".
+# Keep tight: bare "started"/"running"/"working on" must NOT match status
+# chatter like "Still running — ~30 minutes in".
 _DISPATCH_ACK_HINT_RE = re.compile(
-    r"\bstarted\b|"
-    r"\brunning now\b|"
-    r"\bin progress\b|"
-    r"\bworking on\b|"
-    r"\bon it now\b|"
-    r"background task|dispatched|kicked off|"
-    r"running in the background|\bin the background\b|"
+    r"\bbackground\b|"
+    r"dispatch(?:ed|ing)?|"
+    r"kicked off|"
+    r"^\s*started\b|"
+    r"\bstarted (?:a|the|an|it) task\b|"
+    r"\btask[\w '\-]{0,40}?\brunning\b|"
+    r"running in the background|"
     r"i'?ve started|i started",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 
 # Raw start_task tool echo + internal instruction tail (stored in manager
@@ -236,10 +236,32 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
     def _index_tasks(parent: dict) -> None:
         # Only structured trace tasks — activity-text mentions of "t1" used
         # to hijack the map onto unrelated follow-ups.
+        # Terminal entries are merged later by _persist_pwa_trail and can be
+        # attached to the wrong exchange (title match via local id in activity
+        # text). Trust them only when the message response references the
+        # task title; non-terminal entries are recorded live and are fine.
+        resp_l = (parent.get("response") or "").lower()
+        kept: list[dict] = []
+        filtered_results: list[str] = []
         for t in parent.get("tasks") or []:
             tid = t.get("id") or t.get("task_id")
+            title = t.get("title") or ""
+            status = (t.get("status") or "").lower()
+            if status in {"done", "failed", "cancelled", "interrupted"} and (
+                not title or title.lower() not in resp_l
+            ):
+                if t.get("result"):
+                    filtered_results.append(t["result"])
+                continue
+            kept.append(t)
             if tid:
-                by_task[(str(tid), t.get("title") or "")] = parent
+                by_task[(str(tid), title)] = parent
+        parent["tasks"] = kept
+        outcome = parent.get("outcome")
+        if outcome and (
+            (not kept and filtered_results) or outcome in filtered_results
+        ):
+            parent["outcome"] = None
 
     def _predates(parent: dict, worker_created) -> bool:
         pc = parent.get("_created_at_raw")

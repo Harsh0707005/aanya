@@ -845,7 +845,7 @@ def test_format_pwa_messages_replays_persisted_trace_without_worker_row(monkeypa
     exchanges = [
         {
             "query": "deploy it",
-            "response": "Working on that in the background.",
+            "response": "Working on deploy in the background.",
             "created_at": None,
             "source": "api",
             "actions": None,
@@ -1285,6 +1285,80 @@ def test_format_pwa_messages_dispatch_ack_started_running_now_and_same_id_collis
         (t.get("result") or "") == "Done — background processing fixed."
         for t in b["tasks"]
     )
+
+
+def test_format_pwa_messages_ignores_mismerged_terminal_trace_entry(monkeypatch):
+    """OLD _persist_pwa_trail could merge a finished task into the wrong
+    exchange's trace (matched by local id in activity text). Terminal
+    trace entries whose title is not mentioned in the parent response must
+    not claim the by_task slot — the real dispatcher (ack-hint match) wins.
+    """
+    import json
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 1, 12, 2, tzinfo=timezone.utc)
+    mismerged_trace = json.dumps(
+        {
+            "tasks": [
+                {
+                    "id": "t1",
+                    "task_id": "t1",
+                    "title": "Remove voice mic from Aanya PWA",
+                    "status": "done",
+                    "result": "Done — the mic is gone.",
+                }
+            ],
+            "outcome": "Done — the mic is gone.",
+        }
+    )
+    exchanges = [
+        {
+            "id": 1,
+            "query": "Now update your pwa",
+            "response": (
+                "Started. The removal task is running in the background: "
+                "it'll strip the mic button"
+            ),
+            "created_at": t0,
+            "source": "api",
+            "actions": None,
+            "trace": None,
+        },
+        {
+            "id": 2,
+            "query": "What are you doing",
+            "response": (
+                'Right now I\'m running the **"Fix live 500 after Next.js '
+                'migration"** task (started ~2 min ago) — it\'s deep in the '
+                "middle of a live investigation into why the deployed site errors."
+            ),
+            "created_at": t1,
+            "source": "api",
+            "actions": None,
+            "trace": mismerged_trace,
+        },
+        {
+            "id": 3,
+            "query": "remove the mic",
+            "response": "Done — the mic is gone.",
+            "created_at": t2,
+            "source": "task:t1:Remove voice mic from Aanya PWA",
+            "actions": None,
+            "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 2
+    assert msgs[0]["id"] == 1
+    assert msgs[0]["outcome"] == "Done — the mic is gone."
+    assert msgs[0]["tasks"] and msgs[0]["tasks"][0]["id"] == "t1"
+    assert msgs[1]["id"] == 2
+    assert not msgs[1].get("tasks")
+    assert not msgs[1].get("outcome")
 
 
 def test_format_pwa_messages_strips_start_task_tool_chatter(monkeypatch):
