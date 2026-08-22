@@ -50,15 +50,20 @@ console.log('# styles');
 const btnIdx = css.indexOf('#scroll-bottom-btn');
 check(btnIdx !== -1, '#scroll-bottom-btn rule exists');
 const btnRule = css.slice(btnIdx, css.indexOf('}', btnIdx));
-check(/position:\s*absolute/.test(btnRule), 'absolutely positioned in the chat area');
-check(/left:\s*50%/.test(btnRule) && /translateX\(-50%\)/.test(btnRule), 'horizontally centered');
-check(/bottom:\s*14px/.test(btnRule), 'near the bottom, above the composer');
+// position:sticky (NOT absolute): inside the #chat scroll container an
+// absolute button is positioned against the full content height and scrolls
+// away with the messages — never visible when scrolled up. sticky pins it to
+// the visible scrollport.
+check(/position:\s*sticky/.test(btnRule), 'sticky inside the scroll container (absolute would scroll with content)');
+check(/bottom:\s*14px/.test(btnRule), 'pinned 14px above the scrollport bottom');
+check(/margin:\s*0 auto/.test(btnRule), 'horizontally centered via auto margins');
+check(!/left:\s*50%/.test(btnRule), 'no absolute left-offset centering (breaks sticky pinning)');
 check(/border-radius:\s*50%/.test(btnRule), 'circular button');
 check(/animation:\s*scroll-btn-in/.test(btnRule), 'fade/slide-in transition');
 
 console.log('# shell version bump');
 const m = layout.match(/"aanya-shell-version":\s*"(\d+)"/);
-check(m && parseInt(m[1], 10) >= 29, 'shell version bumped to 29+ for SW refresh (got ' + (m && m[1]) + ')');
+check(m && parseInt(m[1], 10) >= 30, 'shell version bumped to 30+ for SW refresh (got ' + (m && m[1]) + ')');
 
 if (failed) { console.error('\n' + failed + ' scroll-button check(s) FAILED'); process.exit(1); }
 console.log('\nall scroll-button checks passed');

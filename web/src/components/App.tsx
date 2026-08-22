@@ -243,7 +243,7 @@ export function App() {
   useEffect(() => {
     initMermaid();
     if ("caches" in window) void caches.keys().then((keys) => keys.forEach((k) => caches.delete(k)));
-    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=29").catch(() => {});
+    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=30").catch(() => {});
     const health = async () => { try { const h = await api<{ commit?: string; started_at?: string }>("/health"); const when = h.started_at ? new Date(h.started_at) : null; const parts = [h.commit && `build ${h.commit}`, when && `restarted ${when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`].filter(Boolean).join(" · "); setBuildInfo(parts); setBuildStamp(when ? when.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""); } catch {} };
     void health(); if (getToken()) { ws.connect(); void conversations.refresh(); const remembered = getLastConversation(); if (remembered) void selectConversation(remembered); } else { setAuthHint("Enter your API token to connect."); setSettingsOpen(true); }
     const onOnline = () => { ws.connect(); void conversations.refresh(); if (pendingBgRef.current) void resyncPendingRef.current(); };
