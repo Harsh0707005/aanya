@@ -14,7 +14,7 @@ export const metadata: Metadata = {
     apple: "/icons/icon-180.png",
   },
   other: {
-    "aanya-shell-version": "28",
+    "aanya-shell-version": "29",
     "apple-mobile-web-app-capable": "yes",
     "apple-mobile-web-app-status-bar-style": "black-translucent",
     "apple-mobile-web-app-title": "aanya",

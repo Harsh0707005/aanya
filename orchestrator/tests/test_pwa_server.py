@@ -375,12 +375,12 @@ def test_index_html_has_cache_busting(client):
     assert 'content="no-cache, no-store, must-revalidate"' in html
     assert 'name="aanya-shell-version"' in html
     assert re.search(
-        r'name=["\']aanya-shell-version["\'][^>]*content=["\']28["\']'
-        r'|content=["\']28["\'][^>]*name=["\']aanya-shell-version["\']',
+        r'name=["\']aanya-shell-version["\'][^>]*content=["\']29["\']'
+        r'|content=["\']29["\'][^>]*name=["\']aanya-shell-version["\']',
         html,
     )
     assert re.search(r'/_next/static/[^"]+\.js', html)
-    assert "register(\"/sw.js?v=28\")" in WEB_JS
+    assert "register(\"/sw.js?v=29\")" in WEB_JS
 
 
 def test_app_js_purges_legacy_caches_on_boot(client):

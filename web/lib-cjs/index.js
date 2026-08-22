@@ -8,6 +8,7 @@
 const markdown = require('./markdown');
 const upload = require('./upload');
 const convo = require('./convo');
+const scroll = require('./scroll');
 
 module.exports = require('./markdown');
 
@@ -23,6 +24,9 @@ module.exports.AanyaPwaUI = {
   shouldLoadMore: convo.shouldLoadMore,
   mergeConvoPage: convo.mergeConvoPage,
   CONVO_PAGE_SIZE: convo.CONVO_PAGE_SIZE,
+  isNearBottom: scroll.isNearBottom,
+  distanceFromBottom: scroll.distanceFromBottom,
+  SCROLL_NEAR_BOTTOM_PX: scroll.SCROLL_NEAR_BOTTOM_PX,
 };
 
 module.exports.stripAttachedFileBlocks = markdown.stripAttachedFileBlocks;
