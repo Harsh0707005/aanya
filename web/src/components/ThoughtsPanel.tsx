@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChatThoughts, ThoughtStepData } from "@/lib/types";
 
 function Step({ step }: { step: ThoughtStepData }) {
@@ -10,11 +10,33 @@ function Step({ step }: { step: ThoughtStepData }) {
 }
 
 export function ThoughtsPanel({ thoughts }: { thoughts: ChatThoughts }) {
-  const [open, setOpen] = useState(true);
+  // Collapsed by default; only the currently-running task stays open.
+  // When live flips false (task finished), smoothly collapse closed.
+  const [open, setOpen] = useState(!!thoughts.live);
+  const [userToggled, setUserToggled] = useState(false);
+  const prevLive = useRef(!!thoughts.live);
+
+  useEffect(() => {
+    if (userToggled && thoughts.live === prevLive.current) return;
+    // Auto-open while live; auto-collapse when it finishes — unless the
+    // user has manually toggled during this live run (respect that until
+    // the run ends, then force-collapse).
+    if (thoughts.live) {
+      setOpen(true);
+      setUserToggled(false);
+    } else if (prevLive.current && !thoughts.live) {
+      setOpen(false);
+      setUserToggled(false);
+    } else if (!userToggled) {
+      setOpen(false);
+    }
+    prevLive.current = !!thoughts.live;
+  }, [thoughts.live, userToggled]);
+
   const label = thoughts.live ? "Working…" : "Activity";
   const meta = thoughts.steps.length ? `${thoughts.steps.length} step${thoughts.steps.length === 1 ? "" : "s"}` : "";
   return <div className={`thoughts${open ? " open" : ""}${thoughts.live ? " live" : ""}`}>
-    <button type="button" className="thoughts-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <button type="button" className="thoughts-toggle" aria-expanded={open} onClick={() => { setUserToggled(true); setOpen(!open); }}>
       <span className="thoughts-spinner" aria-hidden="true"/><span className="thoughts-label">{label}</span><span className="thoughts-meta">{meta}</span><span className="thoughts-chevron" aria-hidden="true">▾</span>
     </button>
     <div className="thoughts-panel"><div className="thoughts-steps">{thoughts.steps.map((step, i) => <Step key={`${i}-${step.raw}`} step={step}/>)}</div></div>
