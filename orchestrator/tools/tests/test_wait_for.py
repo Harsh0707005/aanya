@@ -100,6 +100,39 @@ def test_plain_substring_wins_over_regex_interpretation():
     assert "condition met" in result
 
 
+def test_tab_separated_output_matches_a_space_separated_expect():
+    """Real incident, cost ~20 minutes of pointless polling.
+
+    Waiting on two AWS snapshots with `--output text` produced
+    "completed\\tcompleted" (the AWS CLI separates list values with a TAB),
+    while `expect` was the space-separated "completed completed" that anyone
+    would naturally write. They render identically in a terminal, so the logs
+    showed the condition apparently met on every line while the wait never
+    ended — and the progress inspector, reading output that looked correct,
+    twice EXTENDED the wait instead of stopping it.
+
+    The exact run of whitespace between fields is essentially never what the
+    caller meant, so matching collapses it on both sides.
+    """
+    assert wf._matches("completed\tcompleted", "completed completed")
+    assert wf._matches("completed    completed", "completed completed")
+    assert wf._matches("stopping\n\nstopped", "stopping stopped")
+    # ...end to end through the real polling path, not just the matcher.
+    result = wf._wait_for(check="printf 'completed\tcompleted\\n'",
+                          expect="completed completed", timeout_seconds=8)
+    assert "condition met" in result
+
+
+def test_whitespace_collapsing_does_not_match_unrelated_tokens():
+    """Collapsing must not become "matches anything" — same tokens, same
+    order is still required."""
+    assert not wf._matches("pending\tcompleted", "completed completed")
+    assert not wf._matches("completed", "completed completed")
+    assert not wf._matches("completed\tpending", "completed completed")
+    # Order still matters.
+    assert not wf._matches("failed\tcompleted", "completed failed")
+
+
 def test_cancellation_returns_promptly():
     cancel = threading.Event()
     threading.Timer(1.5, cancel.set).start()

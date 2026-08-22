@@ -44,16 +44,45 @@ _CHECK_TIMEOUT = 60.0
 _MAX_OUTPUT = 2000
 
 
+def _collapse_ws(s: str) -> str:
+    """Runs of any whitespace -> one space, trimmed."""
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _matches(text: str, expect: str) -> bool:
     """Substring first, then regex. Substring covers most real conditions and
     never surprises anyone with metacharacters; regex is there when the
-    condition genuinely needs it."""
+    condition genuinely needs it.
+
+    Both are also tried against a whitespace-COLLAPSED copy, because the exact
+    run of whitespace between fields is almost never what the caller meant and
+    is routinely not what they can predict. Real incident: waiting on two AWS
+    snapshots with
+
+        check  = aws ec2 describe-snapshots ... --output text
+        expect = "completed completed"
+
+    never matched and span ~20 minutes of polling, because `--output text`
+    separates list values with a TAB, so the real output was
+    "completed\\tcompleted". The condition had genuinely been met at the third
+    check. Nothing in the output hinted at the cause — both strings render
+    identically in a terminal — and the progress inspector, reading an output
+    that looked correct, twice EXTENDED the wait instead of stopping it.
+    Collapsing whitespace on both sides makes the intended match succeed while
+    still requiring the same tokens in the same order.
+    """
     if expect in text:
         return True
-    try:
-        return re.search(expect, text, re.I | re.S) is not None
-    except re.error:
-        return False  # not valid regex — plain substring was the intent
+    flat_text, flat_expect = _collapse_ws(text), _collapse_ws(expect)
+    if flat_expect and flat_expect in flat_text:
+        return True
+    for haystack in (text, flat_text):
+        try:
+            if re.search(expect, haystack, re.I | re.S) is not None:
+                return True
+        except re.error:
+            return False  # not valid regex — plain substring was the intent
+    return False
 
 
 def _wait_for(
