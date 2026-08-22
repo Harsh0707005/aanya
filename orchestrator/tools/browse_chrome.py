@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import socket
 import struct
@@ -26,6 +27,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 from .base import Tool
 from .registry import register
@@ -333,17 +336,43 @@ class _Bridge:
         with self._start_lock:
             if self._started:
                 return
-            # Replace any stale socket file.
+            # If another process already has a live listener, leave it alone.
+            if os.path.exists(self.sock_path):
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.settimeout(0.3)
+                    probe.connect(self.sock_path)
+                except OSError:
+                    # Stale socket file — safe to replace.
+                    try:
+                        os.unlink(self.sock_path)
+                    except OSError:
+                        pass
+                else:
+                    _log.warning(
+                        "browse_chrome bridge: %s already has a live listener "
+                        "in another process; not binding here",
+                        self.sock_path,
+                    )
+                    return
+                finally:
+                    try:
+                        probe.close()
+                    except OSError:
+                        pass
             try:
-                if os.path.exists(self.sock_path):
-                    os.unlink(self.sock_path)
-            except OSError:
-                pass
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(self.sock_path)
-            srv.listen(8)
-            srv.settimeout(0.5)
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(self.sock_path)
+                srv.listen(8)
+                srv.settimeout(0.5)
+            except OSError as e:
+                _log.warning(
+                    "browse_chrome bridge: failed to bind %s: %s",
+                    self.sock_path,
+                    e,
+                )
+                return
             self._server = srv
             self._stop.clear()
             self._thread = threading.Thread(
@@ -530,6 +559,10 @@ class _Bridge:
 
 
 _bridge = _Bridge()
+try:
+    _bridge.start()
+except Exception as e:  # noqa: BLE001 — import must never crash
+    _log.warning("browse_chrome bridge failed to start at import: %s", e)
 
 
 def _get_bridge() -> _Bridge:

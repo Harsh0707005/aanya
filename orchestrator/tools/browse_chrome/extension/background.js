@@ -84,6 +84,22 @@ function scheduleReconnect() {
   }, 1500);
 }
 
+/** Wake a suspended MV3 service worker so native reconnect can run. */
+function ensureReconnectAlarm() {
+  try {
+    chrome.alarms.create("aanya-reconnect", { periodInMinutes: 0.5 });
+  } catch (e) {
+    console.warn("alarms.create failed", e);
+  }
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (!alarm || alarm.name !== "aanya-reconnect") return;
+  if (!nativePort && !connecting) {
+    connectNative();
+  }
+});
+
 function postBack(msg) {
   if (!nativePort) return;
   try {
@@ -307,10 +323,12 @@ function currentStatus() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  ensureReconnectAlarm();
   chrome.tabs.create({ url: chrome.runtime.getURL("connect.html") });
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  ensureReconnectAlarm();
   connectNative();
 });
 
@@ -341,4 +359,5 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 });
 
+ensureReconnectAlarm();
 connectNative();
