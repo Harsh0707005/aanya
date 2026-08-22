@@ -198,3 +198,35 @@ def test_ask_without_attachments_unchanged(client, monkeypatch):
     r = c.post("/ask", json={"text": "12 times 12"}, headers={**GOOD, **_ip(4)})
     assert r.status_code == 200
     assert seen["query"] == "12 times 12"
+
+
+def test_files_endpoint_accepts_query_token(client, upload_root, tmp_path):
+    """PWA renders attachments inside <img>/<object>/<iframe>, which cannot
+    send an Authorization header — the /files route must accept the same
+    ?token= fallback the WebSocket uses (scoped to /files only)."""
+    test_client, srv = client
+    data = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+    meta = attachments.save_upload(data, "shot.png", "image/png")
+    fid = meta["id"]
+
+    # Query-token auth: this is what an <img src="/files/..?token=.."> sends.
+    resp = test_client.get(f"/files/{fid}", params={"token": TOKEN}, headers=_ip(41))
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("image/png")
+    assert "inline" in resp.headers.get("content-disposition", "")
+    assert resp.content == data
+
+    # Bearer auth still works (defense in depth).
+    resp = test_client.get(f"/files/{fid}", headers={**_ip(42), **GOOD})
+    assert resp.status_code == 200
+    assert resp.content == data
+
+    # No auth at all -> 401 (never open).
+    srv._auth_failures.clear()
+    resp = test_client.get(f"/files/{fid}", headers=_ip(43))
+    assert resp.status_code == 401
+
+    # Query token must NOT open non-file endpoints.
+    srv._auth_failures.clear()
+    resp = test_client.get("/conversations", params={"token": TOKEN}, headers=_ip(44))
+    assert resp.status_code == 401

@@ -5,6 +5,22 @@ import { getToken } from './storage';
 
 const cache = new Map<string, string>();
 
+
+// Stable, directly-loadable URL for an attachment render. Images and PDFs
+// are drawn inside <img>/<object>/<iframe> elements, which browsers cannot
+// attach an Authorization header to — so this reuses the exact ?token=
+// pattern the WebSocket already uses (_ws_token in server.py). Pure: the
+// token is a parameter so the Node test suite can exercise it without
+// storage. A missing id or token returns "" (callers fall back to the
+// generic file icon).
+export function fileUrlWithToken(fileId: string | number, token?: string): string {
+  const id = String(fileId || '').trim();
+  if (!id) return '';
+  const t = (token !== undefined ? token : getToken()).trim();
+  if (!t) return '';
+  return `${apiUrl(`/files/${encodeURIComponent(id)}`)}?token=${encodeURIComponent(t)}`;
+}
+
 export async function fetchFileBlobUrl(fileId: string | number): Promise<string | null> {
   const id = String(fileId || '').trim();
   if (!id) return null;

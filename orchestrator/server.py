@@ -204,6 +204,12 @@ def _require_auth(
 ) -> None:
     ip = _client_ip(request)
     supplied = credentials.credentials if credentials else ""
+    # /files/ is rendered inside <img>/<object>/<iframe> tags, and browsers
+    # cannot attach an Authorization header to those element requests. Same
+    # tradeoff the WebSocket already makes (_ws_token): accept ?token= for
+    # file GETs only, never for API/streaming endpoints.
+    if not supplied and request.url.path.startswith("/files/"):
+        supplied = (request.query_params.get("token") or "").strip()
     _authenticate(ip, supplied)
 
 

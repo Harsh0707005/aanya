@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { fetchFileBlobUrl } from "@/lib/files";
+import { fileUrlWithToken } from "@/lib/files";
 import { formatMessageTime, isImageAttachment, isPdfAttachment } from "@/lib/format";
 import { hydrateMermaid, renderMarkdownLite } from "@/lib/markdown";
 import type { AttachmentMeta, ChatMessage } from "@/lib/types";
@@ -20,25 +20,8 @@ function PdfThumb({ url, name }: { url: string; name: string }) {
 }
 
 function Attachments({ attachments }: { attachments?: AttachmentMeta[] }) {
-  const [urls, setUrls] = useState<Record<string, string>>({});
   const [viewer, setViewer] = useState<{ att: AttachmentMeta; url: string } | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    (attachments || []).forEach((a) => {
-      const id = String(a.id || "");
-      if (!id) return;
-      if (a.previewUrl) {
-        setUrls((prev) => (prev[id] ? prev : { ...prev, [id]: a.previewUrl! }));
-        return;
-      }
-      if (!isImageAttachment(a) && !isPdfAttachment(a)) return;
-      void fetchFileBlobUrl(id).then((url) => {
-        if (!cancelled && url) setUrls((prev) => ({ ...prev, [id]: url }));
-      });
-    });
-    return () => { cancelled = true; };
-  }, [attachments]);
+  const [failed, setFailed] = useState<Set<string>>(new Set());
 
   if (!attachments?.length) return null;
 
@@ -48,10 +31,17 @@ function Attachments({ attachments }: { attachments?: AttachmentMeta[] }) {
         {attachments.map((a, i) => {
           const name = a.filename || a.name || "Attachment";
           const id = String(a.id || i);
-          const url = a.previewUrl || urls[String(a.id)] || "";
+          // Stable server URL (token in query, same as the WebSocket) — NOT
+          // a blob URL: blob URLs created by fetch() die or render
+          // unreliably after the PWA is reopened / iOS suspends and restores
+          // the page, which is exactly the "works now, placeholder after
+          // reopen" failure. <img>/<object> can't send an Authorization
+          // header, hence the ?token= (server accepts it on /files only).
+          const url = a.previewUrl || fileUrlWithToken(String(a.id || "")) || "";
           const isImage = isImageAttachment(a);
           const isPdf = isPdfAttachment(a);
           const canOpen = !!(url && (isImage || isPdf));
+          const broken = failed.has(id);
           return (
             <button
               type="button"
@@ -61,10 +51,10 @@ function Attachments({ attachments }: { attachments?: AttachmentMeta[] }) {
               disabled={!canOpen}
               aria-label={canOpen ? `Open ${name}` : name}
             >
-              {isImage && url ? (
+              {isImage && url && !broken ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={url} alt={name} />
-              ) : isPdf && url ? (
+                <img src={url} alt={name} loading="lazy" onError={() => setFailed((prev) => new Set(prev).add(id))} />
+              ) : isPdf && url && !broken ? (
                 <PdfThumb url={url} name={name} />
               ) : (
                 <div className={`att-icon${isPdf ? " att-icon-pdf" : ""}`}>{isPdf ? "PDF" : "⌁"}</div>
