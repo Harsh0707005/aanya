@@ -1194,6 +1194,99 @@ def test_format_pwa_messages_followup_quoting_title_does_not_steal_outcome(monke
     assert not msgs[1].get("outcome")
 
 
+def test_format_pwa_messages_dispatch_ack_started_running_now_and_same_id_collision(monkeypatch):
+    """Production edge cases (851452/851454):
+
+    1. Ack "Started — … is running now." (no "in the background") must match
+       the dispatch-ack hint regex so the worker attaches to the right parent.
+    2. Two different tasks can share local id t1; a later dispatcher that
+       already owns t1 under a different title must be skipped so outcomes
+       do not silently merge/overwrite across tasks.
+
+    Exchange order mirrors production: A, B, B's worker (id=4), A's worker
+    (id=5) — B's worker finishes first even though A dispatched first.
+    """
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+
+    # Sanity: the production ack must match; ordinary status chatter must not.
+    assert pwa._DISPATCH_ACK_HINT_RE.search(
+        "Started — the fix task is running now. Here's what it's doing:"
+    )
+    assert not pwa._DISPATCH_ACK_HINT_RE.search("What are you doing")
+    assert not pwa._DISPATCH_ACK_HINT_RE.search("Still running — ~30 minutes in")
+    assert not pwa._DISPATCH_ACK_HINT_RE.search("Done — corrected and verified")
+
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 1, 12, 2, tzinfo=timezone.utc)
+    t3 = datetime(2026, 1, 1, 12, 3, tzinfo=timezone.utc)
+    exchanges = [
+        {
+            "id": 1,
+            "query": "fix this",
+            "response": (
+                "Started — the fix task is running now. Here's what it's doing: "
+                "1. **Backend**: …"
+            ),
+            "created_at": t0,
+            "source": "api",
+            "actions": None,
+            "trace": None,
+        },
+        {
+            "id": 2,
+            "query": "update your pwa",
+            "response": (
+                "Started. The removal task is running in the background: "
+                "it'll strip the mic button"
+            ),
+            "created_at": t1,
+            "source": "api",
+            "actions": None,
+            "trace": None,
+        },
+        {
+            "id": 4,
+            "query": "remove mic",
+            "response": "Done — mic removed.",
+            "created_at": t2,
+            "source": "task:t1:Remove voice mic from PWA",
+            "actions": None,
+            "trace": None,
+        },
+        {
+            "id": 5,
+            "query": "fix pwa bg",
+            "response": "Done — background processing fixed.",
+            "created_at": t3,
+            "source": "task:t1:Fix PWA background processing",
+            "actions": None,
+            "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 2
+    a = next(m for m in msgs if m["query"] == "fix this")
+    b = next(m for m in msgs if m["query"] == "update your pwa")
+    assert a["outcome"] == "Done — background processing fixed."
+    assert b["outcome"] == "Done — mic removed."
+    assert a["tasks"] and a["tasks"][0]["id"] == "t1"
+    assert a["tasks"][0]["title"] == "Fix PWA background processing"
+    assert b["tasks"] and b["tasks"][0]["id"] == "t1"
+    assert b["tasks"][0]["title"] == "Remove voice mic from PWA"
+    # Neither outcome leaks onto the other message.
+    assert a["outcome"] != b["outcome"]
+    assert not any(
+        (t.get("result") or "") == "Done — mic removed." for t in a["tasks"]
+    )
+    assert not any(
+        (t.get("result") or "") == "Done — background processing fixed."
+        for t in b["tasks"]
+    )
+
+
 def test_format_pwa_messages_strips_start_task_tool_chatter(monkeypatch):
     """Raw start_task tool echo must leave the chat bubble and become a
     thought line; trailing model prose is kept."""

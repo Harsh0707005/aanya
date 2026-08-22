@@ -30,10 +30,17 @@ router = APIRouter()
 
 # Dispatch-ack phrasing used when the manager stream was aborted (trace NULL)
 # and we must recover the dispatcher by scanning response text.
+# Keep tight: bare "running" alone must NOT match (status chatter like
+# "Still running — ~30 minutes in"); require "running now".
 _DISPATCH_ACK_HINT_RE = re.compile(
-    r"background task|dispatched|kicked off|started (a|the|it) task|"
-    r"running in the background|in the background|i'?ve started|i started|"
-    r"on it now|working on (that|it|this)",
+    r"\bstarted\b|"
+    r"\brunning now\b|"
+    r"\bin progress\b|"
+    r"\bworking on\b|"
+    r"\bon it now\b|"
+    r"background task|dispatched|kicked off|"
+    r"running in the background|\bin the background\b|"
+    r"i'?ve started|i started",
     re.IGNORECASE,
 )
 
@@ -243,15 +250,27 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
                 return True
         return True
 
+    def _conflicts(parent: dict, task_id: str, title: str) -> bool:
+        # Same local id already claimed on this message under a different
+        # title → belongs to another dispatch; do not attach/merge here.
+        return any(
+            (t.get("id") or t.get("task_id")) == task_id
+            and (t.get("title") or "") != title
+            for t in (parent.get("tasks") or [])
+        )
+
     def _parent_for(task_id: str, title: str, worker_created):
-        key = (str(task_id), title or "")
+        title = title or ""
+        key = (str(task_id), title)
         if key in by_task:
-            return by_task[key]
+            parent = by_task[key]
+            if not _conflicts(parent, task_id, title):
+                return parent
 
         # Stream aborted (trace NULL) / missing structured tasks: scan
         # newest→oldest among messages that predate the worker exchange.
         candidates = [p for p in reversed(out) if _predates(p, worker_created)]
-        title_l = (title or "").lower()
+        title_l = title.lower()
 
         def _resp(p: dict) -> str:
             return p.get("response") or ""
@@ -262,18 +281,20 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
         def _has_title(p: dict) -> bool:
             return bool(title_l) and title_l in _resp(p).lower()
 
-        for p in candidates:
-            if _has_title(p) and _has_hint(p):
-                return p
-        for p in candidates:
-            if _has_hint(p):
-                return p
-        for p in candidates:
-            if _has_title(p):
-                return p
-        if candidates:
-            return candidates[0]
-        return out[-1] if out else None
+        def _pick(pred) -> dict | None:
+            for p in candidates:
+                if _conflicts(p, task_id, title):
+                    continue
+                if pred(p):
+                    return p
+            return None
+
+        return (
+            _pick(lambda p: _has_title(p) and _has_hint(p))
+            or _pick(lambda p: _has_hint(p))
+            or _pick(lambda p: _has_title(p))
+            or _pick(lambda _p: True)
+        )
 
     for ex in exchanges:
         parsed = _parse_task_source(ex.get("source"))
@@ -315,27 +336,31 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
             parent = _parent_for(task_id, title, ex.get("created_at"))
             if parent is None:
                 continue
-            existing = {
-                t.get("id") or t.get("task_id")
-                for t in (parent.get("tasks") or [])
-            }
-            if task_id not in existing:
+            # Merge only into an existing same-(id, title) entry (started→done
+            # lifecycle). Same local id with a different title is a foreign
+            # task — never overwrite its outcome.
+            matched = None
+            for t in parent.get("tasks") or []:
+                if (t.get("id") or t.get("task_id")) == task_id and (
+                    t.get("title") or ""
+                ) == (title or ""):
+                    matched = t
+                    break
+            if matched is None:
                 parent.setdefault("tasks", []).append(task)
             elif task["result"] or task["error"]:
-                for t in parent["tasks"]:
-                    if (t.get("id") or t.get("task_id")) == task_id:
-                        t["result"] = t.get("result") or task["result"]
-                        t["error"] = t.get("error") or task["error"]
-                        # The freshly-derived status (from tasks_store, when
-                        # available) is authoritative -- don't let a stale
-                        # placeholder status from earlier in this same loop
-                        # (e.g. from the trace) win over it.
-                        t["status"] = task["status"]
-                        if task["activity"] and not t.get("activity"):
-                            t["activity"] = task["activity"]
-                        if task["steps"] and not t.get("steps"):
-                            t["steps"] = task["steps"]
-                        break
+                t = matched
+                t["result"] = t.get("result") or task["result"]
+                t["error"] = t.get("error") or task["error"]
+                # The freshly-derived status (from tasks_store, when
+                # available) is authoritative -- don't let a stale
+                # placeholder status from earlier in this same loop
+                # (e.g. from the trace) win over it.
+                t["status"] = task["status"]
+                if task["activity"] and not t.get("activity"):
+                    t["activity"] = task["activity"]
+                if task["steps"] and not t.get("steps"):
+                    t["steps"] = task["steps"]
             # A failed task has no `result` but must still surface something
             # in the chat bubble instead of leaving it stuck on the manager's
             # original "started in the background" ack forever.
