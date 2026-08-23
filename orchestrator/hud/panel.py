@@ -140,15 +140,22 @@ _MIN_LOG_H = 26.0
 _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
 
 # Live browser projection — a true 16:9 picture-in-picture, right-aligned
-# above the footer, shown only while the CDP screencast is active. It used to
-# be a full-width squat slab (2.2:1) that overlapped the transcript and looked
-# squashed; it is now a real 16:9 box with breathing room on both sides.
+# above the footer, shown only while the CDP screencast is active. The outer
+# frame IS the 16:9 picture (label overlays the bottom of the JPEG); the
+# transcript scroll view is raised by `_PROJ_RESERVE_H` so text never sits
+# under the thumbnail. (An earlier pass set width/height on paper but still
+# stretched frames via the wrong NSImageScaling value and left the scroll
+# view height-sizable, so AppKit could fight the manual layout.)
 _PROJ_W = 300.0
-_PROJ_IMG_H = _PROJ_W * 9.0 / 16.0        # ~168.75 — actual 16:9
-_PROJ_LABEL_H = 16.0
-_PROJ_GAP = 6.0                           # below -> footer
+_PROJ_H = _PROJ_W * 9.0 / 16.0            # ~168.75 — outer frame is 16:9
+_PROJ_LABEL_H = 22.0                      # overlay bar inside the frame
+_PROJ_GAP = 8.0                           # below -> footer
 _PROJ_GAP_TOP = 10.0                      # above -> transcript
-_PROJ_BLOCK_H = _PROJ_IMG_H + _PROJ_LABEL_H
+_PROJ_BLOCK_H = _PROJ_H
+_PROJ_RESERVE_H = _PROJ_GAP + _PROJ_BLOCK_H + _PROJ_GAP_TOP
+# NSImageScaleProportionallyUpOrDown — NOT AxesIndependently (1), which
+# stretches and was the source of the visually "squashed" thumbnail.
+_IMAGE_SCALE_PROPORTIONAL = 3
 
 # Mini pill shown while muted (never fully hides) or when the user collapses
 # the full HUD via the chevron. Always-on-top; click-on-mic unmutes / expands.
@@ -497,8 +504,9 @@ class ControlButton(NSView):
 class BrowserProjectionView(NSView):
     """Compact live thumbnail of the automation browser (CDP screencast).
 
-    Frosted border, 16:9 letterboxed JPEG, tiny LIVE label. Hidden until the
-    projector delivers a frame; the HUD owns show/hide.
+    Frosted border, true 16:9 frame, JPEG letterboxed (never stretched), LIVE
+    + URL overlay along the bottom inside the rounded rect. Hidden until the
+    projector delivers a frame; the HUD owns show/hide and reserved layout.
     """
 
     def initWithFrame_(self, frame):
@@ -506,41 +514,66 @@ class BrowserProjectionView(NSView):
         if self is None:
             return None
         self.setWantsLayer_(True)
-        self.layer().setCornerRadius_(8.0)
+        self.layer().setCornerRadius_(10.0)
         self.layer().setMasksToBounds_(True)
         self.layer().setBorderWidth_(1.0)
         self.layer().setBorderColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.12).CGColor()
+            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.14).CGColor()
         )
         self.layer().setBackgroundColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.35).CGColor()
+            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.40).CGColor()
         )
 
+        # Image fills the whole 16:9 frame; label overlays the bottom edge.
         self._image = NSImageView.alloc().initWithFrame_(
-            NSMakeRect(0, _PROJ_LABEL_H, frame.size.width, _PROJ_IMG_H)
+            NSMakeRect(0, 0, frame.size.width, frame.size.height)
         )
-        self._image.setImageScaling_(1)  # NSImageScaleProportionallyUpOrDown
+        self._image.setImageScaling_(_IMAGE_SCALE_PROPORTIONAL)
         self._image.setImageAlignment_(5)  # center
         self._image.setAnimates_(False)
         self.addSubview_(self._image)
 
+        self._label_bg = NSView.alloc().initWithFrame_(
+            NSMakeRect(0, 0, frame.size.width, _PROJ_LABEL_H)
+        )
+        self._label_bg.setWantsLayer_(True)
+        self._label_bg.layer().setBackgroundColor_(
+            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.55).CGColor()
+        )
+        self.addSubview_(self._label_bg)
+
         self._label = NSTextField.alloc().initWithFrame_(
-            NSMakeRect(8, 0, max(40.0, frame.size.width - 16), _PROJ_LABEL_H)
+            NSMakeRect(10, 0, max(40.0, frame.size.width - 20), _PROJ_LABEL_H)
         )
         self._label.setBezeled_(False)
         self._label.setBordered_(False)
         self._label.setDrawsBackground_(False)
         self._label.setEditable_(False)
         self._label.setSelectable_(False)
-        self._label.setFont_(NSFont.systemFontOfSize_weight_(10.0, 0.4))
+        self._label.setFont_(NSFont.systemFontOfSize_weight_(11.0, 0.5))
         self._label.setTextColor_(
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 0.9)
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 0.95)
         )
-        self._label.setStringValue_("LIVE")
+        self._label.setStringValue_("● LIVE")
         self.addSubview_(self._label)
         self._pulse_on = True
         self._url = ""
+        self._layout_subviews()
         return self
+
+    def resizeSubviewsWithOldSize_(self, _old):
+        self._layout_subviews()
+
+    def _layout_subviews(self):
+        """Keep image + overlay fitted when the outer frame is set explicitly."""
+        b = self.bounds()
+        w = float(b.size.width)
+        h = float(b.size.height)
+        label_h = min(_PROJ_LABEL_H, h)
+        self._image.setFrame_(NSMakeRect(0, 0, w, h))
+        self._label_bg.setFrame_(NSMakeRect(0, 0, w, label_h))
+        # Vertically center the text in the overlay bar.
+        self._label.setFrame_(NSMakeRect(10, 0, max(40.0, w - 20), label_h))
 
     def setJpeg_url_(self, jpeg_bytes, url):
         """Update the preview from JPEG bytes. None clears the image."""
@@ -702,7 +735,10 @@ class HudPanel:
         self._scroll.setHasVerticalScroller_(True)
         self._scroll.setScrollerStyle_(1)          # overlay: no width stolen
         self._scroll.setAutohidesScrollers_(True)
-        self._scroll.setAutoresizingMask_(18)
+        # Manual layout in `_resize_to_fit` only — height-sizable (18) let
+        # AppKit expand the scroll into the projection band during animated
+        # window resizes, which put transcript text under the thumbnail.
+        self._scroll.setAutoresizingMask_(0)
 
         self._log = NSTextView.alloc().initWithFrame_(
             NSMakeRect(0, 0, _PANEL_W - 2 * _PAD + 8, _MIN_LOG_H)
@@ -725,11 +761,12 @@ class HudPanel:
                 _PANEL_W - _PAD - _PROJ_W,
                 _FOOTER_H + _PROJ_GAP,
                 _PROJ_W,
-                _PROJ_IMG_H + _PROJ_LABEL_H,
+                _PROJ_H,
             )
         )
         self._proj_view.setHidden_(True)
-        self._proj_view.setAutoresizingMask_(1)  # flexible left margin -> stays right
+        # Manual layout only (same reason as the scroll view).
+        self._proj_view.setAutoresizingMask_(0)
         blur.addSubview_(self._proj_view)
         self._proj_pulse = None  # NSTimer started when projection shows
 
@@ -954,7 +991,7 @@ class HudPanel:
                     color = aanya
                 body.appendAttributedString_(_attr(run.text, font, color, para))
 
-    def _resize_to_fit(self):
+    def _resize_to_fit(self, animate: bool = True):
         if self._compact:
             self._apply_compact_frame()
             return
@@ -963,14 +1000,18 @@ class HudPanel:
         used = lm.usedRectForTextContainer_(self._log.textContainer())
         log_h = max(_MIN_LOG_H, min(_MAX_LOG_H, used.size.height + 6))
 
-        proj_h = (
-            _PROJ_GAP + _PROJ_BLOCK_H + _PROJ_GAP_TOP if self._proj_visible else 0.0
-        )
+        # Reserve a full band above the footer so the transcript's bottom edge
+        # sits cleanly above the PiP (right-aligned inside that band).
+        proj_h = _PROJ_RESERVE_H if self._proj_visible else 0.0
         height = _PAD + _HEADER_H + log_h + proj_h + _FOOTER_H
         # Top edge stays put; the window grows DOWNWARD. Since macOS frames
         # are measured from the bottom-left, origin.y drops as height grows.
+        # Projection show/hide uses animate=False so autoresizing can't leave
+        # the scroll overlapping the thumbnail mid-animation.
         self._panel.setFrame_display_animate_(
-            NSMakeRect(self._x, self._top - height, _PANEL_W, height), True, True
+            NSMakeRect(self._x, self._top - height, _PANEL_W, height),
+            True,
+            bool(animate),
         )
         self._scroll.setFrame_(
             NSMakeRect(
@@ -986,7 +1027,7 @@ class HudPanel:
                     _PANEL_W - _PAD - _PROJ_W,
                     _FOOTER_H + _PROJ_GAP,
                     _PROJ_W,
-                    _PROJ_IMG_H + _PROJ_LABEL_H,
+                    _PROJ_H,
                 )
             )
             self._proj_view.setHidden_(False)
@@ -1352,20 +1393,23 @@ class HudPanel:
             if self._proj_pulse is not None:
                 self._proj_pulse.invalidate()
                 self._proj_pulse = None
-            self._resize_to_fit()
+            self._resize_to_fit(animate=False)
             return
 
         was = self._proj_visible
         self._proj_visible = True
         self._proj_view.setJpeg_url_(jpeg, url)
-        self._proj_view.setHidden_(False)
         if self._proj_pulse is None:
             self._proj_pulse = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
                 0.8, True, lambda _t: self._proj_view.pulse_(_t)
             )
         if not was:
-            self._resize_to_fit()
+            # Reserve transcript space BEFORE unhiding (resize unhides).
+            self._resize_to_fit(animate=False)
             self.wake()
+        else:
+            # Already laid out — don't thrash the window on every JPEG.
+            self._proj_view.setHidden_(False)
 
     def set_compact(self, compact: bool):
         """Switch between the full conversation HUD and the mini pill."""
@@ -1381,12 +1425,11 @@ class HudPanel:
         self._mute_btn.setHidden_(compact)
         self._pill_btn.setHidden_(not compact)
         self._kb_btn.setHidden_(compact)
-        # Projection is a full-HUD affordance — never on the pill.
+        # Projection is a full-HUD affordance — never on the pill. When
+        # expanding with an active cast, `_resize_to_fit` unhides after
+        # reserving transcript space — don't flash it over the log first.
         if compact:
             self._proj_view.setHidden_(True)
-        elif self._proj_visible:
-            self._proj_view.setHidden_(False)
-        if compact:
             # No room for a third control on the pill — hide immediately
             # rather than waiting for the next poll tick.
             self._skip_btn.setHidden_(True)
@@ -1409,7 +1452,9 @@ class HudPanel:
                 - _PANEL_W
                 - _RIGHT_MARGIN
             )
-            self._resize_to_fit()
+            # No animation when revealing a reserved projection band — otherwise
+            # the scroll can briefly draw through the PiP area mid-tween.
+            self._resize_to_fit(animate=not self._proj_visible)
             # Root fills the panel as contentView; blur must fill the root again
             # after leaving the inset compact layout.
             self._blur.setFrame_(self._root.bounds())

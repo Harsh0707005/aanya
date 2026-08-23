@@ -812,3 +812,49 @@ def test_detectors_abort_listen_when_keyboard_input():
         assert "keyboard_input.is_set()" in src, (
             f"{cls.__name__} must abort on keyboard_input"
         )
+
+
+def test_hud_browser_projection_is_true_16x9_pip():
+    """Projection thumbnail must be a real 16:9 PiP that reserves transcript space.
+
+    Guards the regressions that made the live HUD look broken even after an
+    earlier "fix" commit: stretched JPEG scaling, a full-width squat frame,
+    and a height-sizable scroll view that could redraw under the thumbnail.
+    """
+    import inspect
+
+    from AppKit import NSImageScaleAxesIndependently, NSImageScaleProportionallyUpOrDown
+
+    from orchestrator.hud import panel
+
+    # Outer frame is exactly 16:9 (label overlays inside; does not add height).
+    assert panel._PROJ_W > 0
+    assert abs(panel._PROJ_H / panel._PROJ_W - 9.0 / 16.0) < 1e-9
+    assert panel._PROJ_BLOCK_H == panel._PROJ_H
+    assert panel._PROJ_W < panel._PANEL_W - 2 * panel._PAD  # not full-width
+    assert panel._PROJ_RESERVE_H == (
+        panel._PROJ_GAP + panel._PROJ_BLOCK_H + panel._PROJ_GAP_TOP
+    )
+
+    # Must letterbox, never stretch-to-fill (AxesIndependently was the bug).
+    assert panel._IMAGE_SCALE_PROPORTIONAL == NSImageScaleProportionallyUpOrDown
+    assert panel._IMAGE_SCALE_PROPORTIONAL != NSImageScaleAxesIndependently
+
+    resize = inspect.getsource(panel.HudPanel._resize_to_fit)
+    assert "_PROJ_RESERVE_H" in resize
+    assert "_FOOTER_H + proj_h" in resize  # scroll raised above the PiP band
+    assert "animate" in resize
+
+    apply = inspect.getsource(panel.HudPanel._apply_projection)
+    # Reserve space before the thumbnail is shown on first frame.
+    assert "animate=False" in apply
+
+    build = inspect.getsource(panel.HudPanel._build)
+    # Manual layout only — AppKit must not expand the scroll into the PiP band.
+    assert "self._scroll.setAutoresizingMask_(0)" in build
+    assert "self._proj_view.setAutoresizingMask_(0)" in build
+
+    view_src = inspect.getsource(panel.BrowserProjectionView)
+    assert "setImageScaling_(_IMAGE_SCALE_PROPORTIONAL)" in view_src
+    assert "_layout_subviews" in view_src
+    assert "_label_bg" in view_src  # overlay bar, not a cramped external strip
