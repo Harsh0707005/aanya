@@ -43,11 +43,12 @@ Behaviours worth knowing:
   * **Keyboard-input button.** A small keyboard-icon control at the BOTTOM
     RIGHT of the full HUD. Clicking it enters typed-command mode: the shared
     `audio.keyboard_input` Event (same pattern as `muted`/`speaking`) stands
-    the mic down, a text field appears in the footer, and keystrokes are
+    the mic down, a borderless text field appears in the footer and is
+    focused automatically so typing starts immediately, and keystrokes are
     captured live. Enter submits via `audio.submit_typed_command()` into the
-    voice loop's exact same command path as a spoken transcript; Esc (or
-    clicking the icon again) cancels without sending. Hidden in compact/
-    pill mode.
+    voice loop's exact same command path as a spoken transcript (STT skipped
+    only because the text is already available); Esc (or clicking the icon
+    again) cancels without sending. Hidden in compact/pill mode.
   * **Reload continuity.** When ``aanya-reload`` respawns this process after
     a code/config change, HUD turns (and the voice session / conversation id)
     are restored from ``~/.aanya/reload_session.json``. A normal manual launch
@@ -105,6 +106,10 @@ _VE_BLENDING_BEHIND_WINDOW = 0
 _VE_STATE_ACTIVE = 1
 
 _ACTIVATION_ACCESSORY = 1      # no Dock icon, no menu bar
+
+# NSFocusRingTypeNone — hide the system focus ring so the keyboard field
+# stays a plain caret on glass, not a boxed outline.
+_FOCUS_RING_NONE = 1
 
 # How often the main thread re-enters Python so a pending SIGINT handler can
 # run. Small enough that Ctrl+C feels instant, coarse enough to be free.
@@ -351,6 +356,20 @@ class PanelView(NSVisualEffectView):
             self._owner.end_pill_gesture(event)
 
 
+class KeyableHudPanel(NSPanel):
+    """Borderless panel that can become key for the keyboard-input field.
+
+    Stock borderless ``NSPanel`` returns NO from ``canBecomeKeyWindow``, so
+    ``makeKeyAndOrderFront_`` / ``makeFirstResponder_`` silently no-op — the
+    keyboard icon would show the field but keystrokes would never land in it.
+    Nonactivating style still keeps ordinary HUD clicks from activating the
+    app; we only call ``makeKey…`` when entering keyboard-input mode.
+    """
+
+    def canBecomeKeyWindow(self):
+        return True
+
+
 class KeyboardFieldDelegate(objc.lookUpClass("NSObject")):
     """NSTextField delegate: Enter submits, Esc cancels keyboard-input mode.
 
@@ -522,7 +541,7 @@ class HudPanel:
         self._top = vf.origin.y + vf.size.height - _TOP_MARGIN
 
         height = _PAD + _HEADER_H + _MIN_LOG_H + _FOOTER_H
-        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+        panel = KeyableHudPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(self._x, self._top - height, _PANEL_W, height),
             _STYLE_BORDERLESS | _STYLE_NONACTIVATING_PANEL, 2, False,
         )
@@ -652,19 +671,20 @@ class HudPanel:
 
         # Text field for typed commands — hidden until keyboard mode. Sits in
         # the footer to the left of the keyboard button; live typing shows here.
+        # Borderless / no bezel / no focus ring / no fill so it reads as plain
+        # text on the frosted HUD rather than a boxed form control.
         self._kb_field = NSTextField.alloc().initWithFrame_(
             NSMakeRect(_PAD, _PAD, _PANEL_W - 2 * _PAD - _CTRL_SIZE - 8, _CTRL_SIZE)
         )
-        self._kb_field.setBezeled_(True)
-        self._kb_field.setBordered_(True)
+        self._kb_field.setBezeled_(False)
+        self._kb_field.setBordered_(False)
+        self._kb_field.setDrawsBackground_(False)
+        self._kb_field.setFocusRingType_(_FOCUS_RING_NONE)
         self._kb_field.setEditable_(True)
         self._kb_field.setSelectable_(True)
         self._kb_field.setFont_(NSFont.systemFontOfSize_weight_(13.0, 0.0))
         self._kb_field.setTextColor_(
             NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.95)
-        )
-        self._kb_field.setBackgroundColor_(
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.12, 0.11, 0.10, 0.85)
         )
         self._kb_field.setPlaceholderString_("Type a command…")
         self._kb_field.setHidden_(True)
@@ -1421,16 +1441,43 @@ class HudPanel:
         self._kb_btn.setNeedsDisplay_(True)
         # Non-activating panels can't become key. Drop that bit for the
         # duration of typing so the field editor can receive keystrokes;
-        # restored on exit.
+        # restored on exit. Focus is deferred one run-loop tick so the
+        # keyboard-button mouse-up does not immediately steal first-responder
+        # back from the field.
         try:
             self._kb_saved_style = self._panel.styleMask()
             self._panel.setStyleMask_(_STYLE_BORDERLESS)
             self._panel.setBecomesKeyOnlyIfNeeded_(False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] keyboard focus prep failed: {exc}", file=sys.stderr, flush=True)
+            return
+        AppHelper.callAfter(self._focus_keyboard_field)
+
+    def _focus_keyboard_field(self):
+        """Make the typed-command field first responder so typing starts immediately."""
+        if not self._keyboard_mode:
+            return
+        try:
             NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
             self._panel.makeKeyAndOrderFront_(None)
-            self._panel.makeFirstResponder_(self._kb_field)
+            if not self._panel.makeFirstResponder_(self._kb_field):
+                # One more attempt next tick — AppKit sometimes refuses while
+                # still finishing the control-button mouse tracking.
+                AppHelper.callAfter(self._focus_keyboard_field_retry)
+                return
+            self._kb_field.selectText_(None)
         except Exception as exc:  # noqa: BLE001
             print(f"[hud] keyboard focus failed: {exc}", file=sys.stderr, flush=True)
+
+    def _focus_keyboard_field_retry(self):
+        if not self._keyboard_mode:
+            return
+        try:
+            self._panel.makeKeyAndOrderFront_(None)
+            self._panel.makeFirstResponder_(self._kb_field)
+            self._kb_field.selectText_(None)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] keyboard focus retry failed: {exc}", file=sys.stderr, flush=True)
 
     def cancel_keyboard_input(self):
         """Esc / keyboard-button toggle-off: leave mode without sending."""
@@ -1441,7 +1488,13 @@ class HudPanel:
         self._leave_keyboard_ui()
 
     def submit_keyboard_input(self):
-        """Enter: enqueue the typed text for the voice loop as a spoken command."""
+        """Enter: enqueue the typed text for the voice loop as a spoken command.
+
+        Same downstream path as a spoken transcript — ``submit_typed_command``
+        puts the string on ``typed_commands``; the voice loop drains it into
+        the identical handler (events → manager/brain → reply). No STT step
+        because the text is already available.
+        """
         try:
             text = str(self._kb_field.stringValue() or "")
         except Exception:

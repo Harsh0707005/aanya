@@ -779,6 +779,22 @@ def test_hud_keyboard_button_wires_shared_flag_and_submit():
     # Hidden in compact / pill mode.
     compact = src[src.index("def set_compact") : src.index("def toggle_compact")]
     assert "_kb_btn.setHidden_(compact)" in compact
+    # Auto-focus on icon click (deferred past the button mouse-up).
+    assert "_focus_keyboard_field" in src
+    assert "AppHelper.callAfter(self._focus_keyboard_field)" in src
+    assert "makeFirstResponder_(self._kb_field)" in src
+    assert "selectText_(None)" in src
+    # Borderless NSPanel must allow key status or focus silently fails.
+    assert "canBecomeKeyWindow" in src
+    assert "KeyableHudPanel" in src
+    # Minimal field chrome — not a boxed bezel.
+    assert "setBezeled_(False)" in src
+    assert "setBordered_(False)" in src
+    assert "setDrawsBackground_(False)" in src
+    assert "setFocusRingType_(_FOCUS_RING_NONE)" in src
+    # Typed text still joins the same voice-loop path (no separate brain).
+    submit = inspect.getsource(panel.HudPanel.submit_keyboard_input)
+    assert "audio.submit_typed_command" in submit
 
 
 def test_detectors_abort_listen_when_keyboard_input():
