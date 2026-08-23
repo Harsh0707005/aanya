@@ -71,6 +71,8 @@ from AppKit import (
     NSFontAttributeName,
     NSFontManager,
     NSForegroundColorAttributeName,
+    NSImage,
+    NSImageView,
     NSMakeRect,
     NSMutableParagraphStyle,
     NSPanel,
@@ -84,11 +86,14 @@ from AppKit import (
     NSView,
     NSVisualEffectView,
 )
-from Foundation import NSMakeSize, NSMutableAttributedString
+from Foundation import NSData, NSMakeSize, NSMutableAttributedString
 from PyObjCTools import AppHelper
 
 from .. import markdown_lite
 from ..voice import audio, events, tts
+
+# Set by run(); cleared on shutdown so the CDP screencast stops cleanly.
+_active_panel = None
 
 # --- AppKit constants, spelled out so this doesn't depend on which names a
 # given PyObjC version happens to re-export. ---
@@ -133,6 +138,13 @@ _HEADER_H = 28.0               # mute + chevron controls along the top
 _FOOTER_H = 70.0               # waveform + status strip, fixed at the bottom
 _MIN_LOG_H = 26.0
 _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
+
+# Live browser projection — compact 16:9 thumbnail above the footer, shown
+# only while the CDP screencast is active. Unobtrusive window-into-automation.
+_PROJ_IMG_H = 150.0
+_PROJ_LABEL_H = 16.0
+_PROJ_GAP = 6.0
+_PROJ_BLOCK_H = _PROJ_IMG_H + _PROJ_LABEL_H + _PROJ_GAP
 
 # Mini pill shown while muted (never fully hides) or when the user collapses
 # the full HUD via the chevron. Always-on-top; click-on-mic unmutes / expands.
@@ -478,6 +490,88 @@ class ControlButton(NSView):
             _draw_keyboard_icon(bounds, accent, active=kb_on)
 
 
+class BrowserProjectionView(NSView):
+    """Compact live thumbnail of the automation browser (CDP screencast).
+
+    Frosted border, 16:9 letterboxed JPEG, tiny LIVE label. Hidden until the
+    projector delivers a frame; the HUD owns show/hide.
+    """
+
+    def initWithFrame_(self, frame):
+        self = objc.super(BrowserProjectionView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self.setWantsLayer_(True)
+        self.layer().setCornerRadius_(8.0)
+        self.layer().setMasksToBounds_(True)
+        self.layer().setBorderWidth_(1.0)
+        self.layer().setBorderColor_(
+            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.12).CGColor()
+        )
+        self.layer().setBackgroundColor_(
+            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.35).CGColor()
+        )
+
+        self._image = NSImageView.alloc().initWithFrame_(
+            NSMakeRect(0, _PROJ_LABEL_H, frame.size.width, _PROJ_IMG_H)
+        )
+        self._image.setImageScaling_(1)  # NSImageScaleProportionallyUpOrDown
+        self._image.setImageAlignment_(5)  # center
+        self._image.setAnimates_(False)
+        self.addSubview_(self._image)
+
+        self._label = NSTextField.alloc().initWithFrame_(
+            NSMakeRect(8, 0, max(40.0, frame.size.width - 16), _PROJ_LABEL_H)
+        )
+        self._label.setBezeled_(False)
+        self._label.setBordered_(False)
+        self._label.setDrawsBackground_(False)
+        self._label.setEditable_(False)
+        self._label.setSelectable_(False)
+        self._label.setFont_(NSFont.systemFontOfSize_weight_(10.0, 0.4))
+        self._label.setTextColor_(
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT, 0.9)
+        )
+        self._label.setStringValue_("LIVE")
+        self.addSubview_(self._label)
+        self._pulse_on = True
+        self._url = ""
+        return self
+
+    def setJpeg_url_(self, jpeg_bytes, url):
+        """Update the preview from JPEG bytes. None clears the image."""
+        if not jpeg_bytes:
+            self._image.setImage_(None)
+            return
+        data = NSData.dataWithBytes_length_(jpeg_bytes, len(jpeg_bytes))
+        image = NSImage.alloc().initWithData_(data)
+        if image is not None:
+            self._image.setImage_(image)
+        if url:
+            self._url = url
+            self._refresh_label()
+
+    def setUrl_(self, url):
+        self._url = url or ""
+        self._refresh_label()
+
+    def pulse_(self, _timer):
+        """Subtle LIVE dot blink — only while the view is visible."""
+        if self.isHidden():
+            return
+        self._pulse_on = not self._pulse_on
+        self._refresh_label()
+
+    def _refresh_label(self):
+        from ..browser.projector import short_url
+        dot = "●" if self._pulse_on else "○"
+        label = f"{dot} LIVE"
+        short = short_url(self._url)
+        if short:
+            label = f"{label}  ·  {short}"
+        self._label.setStringValue_(label)
+
+
 class HudPanel:
     """Owns the window and its subviews. All methods assume the main thread.
 
@@ -618,6 +712,22 @@ class HudPanel:
         )
         self._scroll.setDocumentView_(self._log)
         blur.addSubview_(self._scroll)
+
+        # --- live browser projection (above footer; hidden until active) ---
+        self._proj_visible = False
+        self._projector = None
+        self._proj_view = BrowserProjectionView.alloc().initWithFrame_(
+            NSMakeRect(
+                _PAD,
+                _FOOTER_H + _PROJ_GAP,
+                _PANEL_W - 2 * _PAD,
+                _PROJ_IMG_H + _PROJ_LABEL_H,
+            )
+        )
+        self._proj_view.setHidden_(True)
+        self._proj_view.setAutoresizingMask_(2)  # pin to bottom
+        blur.addSubview_(self._proj_view)
+        self._proj_pulse = None  # NSTimer started when projection shows
 
         # --- header controls (mute + chevron), pinned to the top ---
         # y is set in _place_controls after we know the current height.
@@ -849,15 +959,30 @@ class HudPanel:
         used = lm.usedRectForTextContainer_(self._log.textContainer())
         log_h = max(_MIN_LOG_H, min(_MAX_LOG_H, used.size.height + 6))
 
-        height = _PAD + _HEADER_H + log_h + _FOOTER_H
+        proj_h = _PROJ_BLOCK_H if self._proj_visible else 0.0
+        height = _PAD + _HEADER_H + log_h + proj_h + _FOOTER_H
         # Top edge stays put; the window grows DOWNWARD. Since macOS frames
         # are measured from the bottom-left, origin.y drops as height grows.
         self._panel.setFrame_display_animate_(
             NSMakeRect(self._x, self._top - height, _PANEL_W, height), True, True
         )
         self._scroll.setFrame_(
-            NSMakeRect(_PAD - 4, _FOOTER_H, _PANEL_W - 2 * _PAD + 8, log_h)
+            NSMakeRect(
+                _PAD - 4,
+                _FOOTER_H + proj_h,
+                _PANEL_W - 2 * _PAD + 8,
+                log_h,
+            )
         )
+        if self._proj_visible:
+            self._proj_view.setFrame_(
+                NSMakeRect(
+                    _PAD,
+                    _FOOTER_H + _PROJ_GAP,
+                    _PANEL_W - 2 * _PAD,
+                    _PROJ_IMG_H + _PROJ_LABEL_H,
+                )
+            )
         self._place_controls(height)
 
     def _place_controls(self, height: float):
@@ -1167,6 +1292,72 @@ class HudPanel:
 
     # ---------- interaction ----------
 
+    # ---------- browser projection ----------
+
+    def attach_browser_projection(self) -> None:
+        """Start the CDP screencast and show frames in the HUD thumbnail."""
+        if self._projector is not None:
+            return
+        from ..browser.projector import get_projector
+
+        self._projector = get_projector()
+        self._projector.add_listener(self._on_browser_frame)
+        self._projector.start()
+
+    def detach_browser_projection(self) -> None:
+        """Stop listening and tear down the screencast client."""
+        projector = self._projector
+        self._projector = None
+        if projector is not None:
+            try:
+                projector.remove_listener(self._on_browser_frame)
+            except Exception:
+                pass
+            try:
+                projector.stop()
+            except Exception:
+                pass
+        self._apply_projection(None, None)
+
+    def _on_browser_frame(self, jpeg, url) -> None:
+        # Projector callbacks arrive on the worker thread — AppKit needs main.
+        AppHelper.callAfter(self._apply_projection, jpeg, url)
+
+    def _apply_projection(self, jpeg, url) -> None:
+        """Show/update/hide the thumbnail. Main thread only."""
+        if self._compact:
+            # Keep state so expanding the pill can reveal an active cast.
+            if jpeg:
+                self._proj_visible = True
+                self._proj_view.setJpeg_url_(jpeg, url)
+            else:
+                self._proj_visible = False
+            return
+
+        if jpeg is None:
+            if not self._proj_visible:
+                return
+            self._proj_visible = False
+            self._proj_view.setHidden_(True)
+            self._proj_view.setJpeg_url_(None, None)
+            if self._proj_pulse is not None:
+                self._proj_pulse.invalidate()
+                self._proj_pulse = None
+            self._resize_to_fit()
+            return
+
+        was = self._proj_visible
+        self._proj_visible = True
+        self._proj_view.setJpeg_url_(jpeg, url)
+        self._proj_view.setHidden_(False)
+        if self._proj_pulse is None:
+            self._proj_pulse = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+                0.8, True, lambda _t: self._proj_view.pulse_(_t)
+            )
+        if not was:
+            self._resize_to_fit()
+            self.wake()
+
     def set_compact(self, compact: bool):
         """Switch between the full conversation HUD and the mini pill."""
         compact = bool(compact)
@@ -1181,6 +1372,11 @@ class HudPanel:
         self._mute_btn.setHidden_(compact)
         self._pill_btn.setHidden_(not compact)
         self._kb_btn.setHidden_(compact)
+        # Projection is a full-HUD affordance — never on the pill.
+        if compact:
+            self._proj_view.setHidden_(True)
+        elif self._proj_visible:
+            self._proj_view.setHidden_(False)
         if compact:
             # No room for a third control on the pill — hide immediately
             # rather than waiting for the next poll tick.
@@ -1707,6 +1903,9 @@ def run(on_ready=None, restored_snapshot=None) -> None:
     if restored_snapshot:
         panel.restore_from_snapshot(restored_snapshot)
     install(panel)
+    panel.attach_browser_projection()
+    global _active_panel
+    _active_panel = panel
     _install_interrupt_handling()
     if on_ready is not None:
         on_ready()
@@ -1724,6 +1923,14 @@ def _shutdown() -> None:
     exit. Skipping this leaves the user's shell with no echo and no line
     editing.
     """
+    global _active_panel
+    panel = _active_panel
+    _active_panel = None
+    if panel is not None:
+        try:
+            panel.detach_browser_projection()
+        except Exception:
+            pass
     from ..voice import keys
 
     keys.restore_terminal()

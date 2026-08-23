@@ -17,6 +17,7 @@ dependencies = [
     "boto3>=1.34",
     "requests>=2.31",
     "mcp>=2.0",  # stdio client for MCP servers (orchestrator/mcp_client.py) — browser tools via Playwright MCP
+    "websockets>=12.0",  # CDP screencast client for HUD live browser projection (orchestrator/browser/projector.py)
     "PyNaCl>=1.5",
     "responses>=0.25",
     "cryptography>=42.0",
