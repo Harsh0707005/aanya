@@ -48,6 +48,7 @@ aanya-reload = "orchestrator.reloader:main"
 aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
 aanya-tui = "orchestrator.tui:main"
 aanya-transcribe = "orchestrator.tools.audio_transcribe:main"
+aanya-watchers = "orchestrator.watchers.daemon:main"
 
 [build-system]
 requires = ["setuptools>=68"]

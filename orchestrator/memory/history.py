@@ -29,12 +29,18 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
         actions = ex.get("actions")
         source = ex.get("source") or ""
 
-        if source.startswith("task:") or source.startswith("schedule:"):
-            # A background worker OR a scheduled job ran this — it was NOT
-            # something the user said in conversation, so replay it as a single
-            # attributed assistant note (not a user/assistant pair), so aanya
-            # can correctly say "that ran as a scheduled/background task" later.
-            kind = "Scheduled task" if source.startswith("schedule:") else "Background task"
+        if source.startswith(("task:", "schedule:", "watcher:")):
+            # A background worker, a scheduled job, or a fired watcher ran
+            # this — it was NOT something the user said in conversation, so
+            # replay it as a single attributed assistant note (not a user/
+            # assistant pair), so aanya can correctly say "that ran as a
+            # scheduled/background/watcher-triggered task" later.
+            if source.startswith("schedule:"):
+                kind = "Scheduled task"
+            elif source.startswith("watcher:"):
+                kind = "Watcher-triggered task"
+            else:
+                kind = "Background task"
             title = source.split(":", 2)[2] if source.count(":") >= 2 else kind.lower()
             note = f"[{kind} '{title}' that I ran completed. Result: {_truncate(ex['response'])}]"
             if actions:
@@ -125,9 +131,14 @@ def recent_work() -> str:
             stamp = stamp.astimezone()
         when = _ago(now - stamp)
         source = row["source"]
-        if source.startswith(("task:", "schedule:")):
+        if source.startswith(("task:", "schedule:", "watcher:")):
             label = source.split(":", 2)[2] if source.count(":") >= 2 else source
-            kind = "scheduled job" if source.startswith("schedule:") else "background task"
+            if source.startswith("schedule:"):
+                kind = "scheduled job"
+            elif source.startswith("watcher:"):
+                kind = "watcher-triggered task"
+            else:
+                kind = "background task"
             lines.append(f"- {when}: {kind} \u2014 {label[:110]}")
         else:
             lines.append(f"- {when}: you asked \u2014 {(row['query'] or '')[:110]}")
