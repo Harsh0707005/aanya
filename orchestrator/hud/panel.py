@@ -1632,33 +1632,44 @@ def _draw_skip_icon(bounds, color):
 
 
 def _draw_keyboard_icon(bounds, color, active: bool = False):
-    """Simple keyboard glyph — rounded body with a few key rectangles.
+    """Clean keyboard glyph — rounded slab, two rows of key squares and a wide
+    space bar, matching the stroke style of the other HUD icons.
 
     When `active` (keyboard-input mode is on) the outline is drawn slightly
     heavier so the toggle state is visible at a glance.
     """
     color.set()
     w, h = bounds.size.width, bounds.size.height
-    # Inset so the glyph sits inside the 22px hit target like the other icons.
+    cx = w / 2.0
+    lw = 1.8 if active else 1.4
+    # Body: a wide, flat slab, vertically centred in the 22px hit target.
     body = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-        NSMakeRect(3.5, 5.0, w - 7.0, h - 10.0), 2.0, 2.0
+        NSMakeRect(3.5, 6.0, w - 7.0, h - 12.0), 2.0, 2.0
     )
-    body.setLineWidth_(1.8 if active else 1.4)
+    body.setLineWidth_(lw)
+    body.setLineCapStyle_(1)
+    body.setLineJoinStyle_(1)
     body.stroke()
-    # Three rows of tiny key dots — enough to read as a keyboard, not a grid.
-    key_w, key_h, gap = 2.2, 1.6, 1.4
+    # Top + middle rows of key squares, then a wide space bar — reads as a
+    # keyboard at a glance instead of a squashed grid of dots.
+    key_w, key_h, gap = 2.6, 2.0, 1.0
     rows = (
-        (6.5, 12.5, 4),
-        (7.5, 9.5, 3),
-        (8.5, 6.5, 2),
+        (4, 12.8),
+        (3, 10.1),
     )
-    for x0, y, n in rows:
+    for n, y in rows:
+        row_w = n * key_w + (n - 1) * gap
+        x0 = cx - row_w / 2.0
         for i in range(n):
-            x = x0 + i * (key_w + gap)
             key = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                NSMakeRect(x, y, key_w, key_h), 0.4, 0.4
+                NSMakeRect(x0 + i * (key_w + gap), y, key_w, key_h), 0.5, 0.5
             )
             key.fill()
+    # Space bar along the bottom of the slab.
+    space = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        NSMakeRect(cx - 6.5, 7.4, 13.0, 2.0), 1.0, 1.0
+    )
+    space.fill()
 
 
 def create_panel():
