@@ -12,11 +12,13 @@ from . import bargein, events
 from .audio import (
     capture_active,
     is_barge_in_enabled,
+    keyboard_input,
     muted,
     play_wake_chime,
     record_utterance,
     speaking,
     stop_requested,
+    typed_commands,
 )
 from .keys import EscListener, is_enter
 from .stt import transcribe_pcm16
@@ -58,6 +60,10 @@ def _wait_while_muted() -> None:
     While muted, do not call listen_for_command() — no wake-word detection and
     no command capture. The voice loop, detector, and audio stack stay up so
     unmute is just clearing the flag and falling through to listen again.
+    Keyboard-input mode is allowed to interrupt this standby (typed commands
+    are the noiseless fallback, often used *because* mute is on / the room
+    is noisy) — if `keyboard_input` flips while muted, return so the loop
+    can take the typed-command path.
     Default is unmuted; a missing/broken HUD never sets the flag, so this is
     a no-op and listening continues.
     """
@@ -69,7 +75,42 @@ def _wait_while_muted() -> None:
     except Exception:  # noqa: BLE001 — HUD/bus faults must never stop the loop
         pass
     while muted.is_set():
+        if keyboard_input.is_set():
+            return
         time.sleep(0.15)
+
+
+def _await_typed_command() -> str | None:
+    """Block while HUD keyboard-input mode is active; return the submitted
+    text, or None if the user cancelled (Esc / toggle off) without sending.
+
+    Mirrors `_wait_while_muted`: a single choke point so listen_for_command
+    is never running while the user is typing. Enter enqueues on
+    `typed_commands` and clears `keyboard_input`; Esc only clears the flag.
+    """
+    if not keyboard_input.is_set():
+        # A submit that raced ahead of this call may already have cleared
+        # the flag and left the text on the queue — drain it.
+        try:
+            return typed_commands.get_nowait()
+        except queue.Empty:
+            return None
+    _status("keyboard input — type a command, Enter to send, Esc to cancel")
+    try:
+        events.publish("state", phase="keyboard")
+    except Exception:  # noqa: BLE001
+        pass
+    while keyboard_input.is_set():
+        try:
+            return typed_commands.get(timeout=0.15)
+        except queue.Empty:
+            continue
+    # Mode cleared without a submit — or the submit already drained into
+    # the queue before clearing the flag; check once more.
+    try:
+        return typed_commands.get_nowait()
+    except queue.Empty:
+        return None
 
 
 _MODE_NAMES = {
@@ -445,21 +486,39 @@ def run_forever() -> None:
                     try:
                         command = _barge_commands.get_nowait()
                     except queue.Empty:
+                        try:
+                            command = typed_commands.get_nowait()
+                        except queue.Empty:
+                            command = None
+                    if command is None:
                         # Distinct highlighted banner so you can tell at a glance
                         # that aanya is idle and ready for the wake word (vs.
                         # busy working). Mute is checked HERE — the single
                         # choke point before listen_for_command — so a muted
-                        # HUD never reaches wake detection.
+                        # HUD never reaches wake detection. Keyboard-input
+                        # mode is the noiseless sibling of that choke point.
                         _wait_while_muted()
-                        print(ui.listening_indicator(), file=sys.stderr, flush=True)
-                        events.publish("state", phase="listening")
-                        command = detector.listen_for_command()
-                        # Mute flipped while we were inside listen_for_command
-                        # (the normal idle state). Detectors abort with "" —
-                        # don't treat that as "wake word with no command", just
-                        # loop back so _wait_while_muted parks until unmute.
-                        if muted.is_set():
-                            continue
+                        if keyboard_input.is_set():
+                            command = _await_typed_command()
+                            if not command:
+                                continue
+                        else:
+                            print(ui.listening_indicator(), file=sys.stderr, flush=True)
+                            events.publish("state", phase="listening")
+                            command = detector.listen_for_command()
+                            # Mute flipped while we were inside listen_for_command
+                            # (the normal idle state). Detectors abort with "" —
+                            # don't treat that as "wake word with no command", just
+                            # loop back so _wait_while_muted parks until unmute.
+                            if muted.is_set():
+                                continue
+                            # Keyboard mode entered mid-listen — same abort
+                            # shape as mute, then wait for the typed command
+                            # instead of reporting an empty wake-word capture.
+                            if keyboard_input.is_set():
+                                command = _await_typed_command()
+                                if not command:
+                                    continue
                 if not command.strip():
                     _status("heard the wake word but no command — listening again.")
                     events.publish("state", phase="idle")

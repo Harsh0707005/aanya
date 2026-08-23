@@ -1,4 +1,5 @@
 import io
+import queue
 import subprocess
 import threading
 import wave
@@ -36,12 +37,57 @@ speaking = threading.Event()
 # continues normally. Does NOT tear down the mic/audio pipeline — warm standby.
 muted = threading.Event()
 
+# Set while the HUD is in keyboard-input mode (noiseless typed commands).
+# Same Event pattern as `muted` / `speaking`: the HUD sets it when the user
+# clicks the keyboard button; wake detectors and record_utterance abort so
+# the mic stands down while typing; the voice loop waits for a submitted
+# string on `typed_commands` instead. Default clear — a missing HUD never
+# blocks listening. Fail-safe: clearing the flag (Esc / toggle off) without
+# a submit just returns to wake-word listening.
+keyboard_input = threading.Event()
+
+# Typed commands submitted from the HUD (Enter in keyboard mode). The voice
+# loop drains this the same way it drains barge-in commands — into the exact
+# same handler path as a spoken transcript. Kept here (not in loop.py) so the
+# HUD can enqueue without importing the voice loop.
+typed_commands: queue.Queue = queue.Queue()
+
 # Set while barge-in (talk-over interruption during TTS) is enabled.
 # Default CLEAR = DISABLED: she keeps speaking if the user talks over her.
 # Same Event pattern as `speaking` / `muted`. Flip on later via
 # `set_barge_in_enabled(True)` when interruption should be live again.
 # Fail-safe: if reading the flag errors, treat as disabled (never interrupt).
 barge_in_enabled = threading.Event()
+
+
+def listen_interrupted() -> bool:
+    """True when the HUD wants the mic to stand down (mute or keyboard mode).
+
+    Wake detectors and record_utterance check this mid-listen so flipping
+    either flag while already inside listen_for_command aborts cleanly.
+    """
+    return muted.is_set() or keyboard_input.is_set()
+
+
+def submit_typed_command(text: str) -> None:
+    """HUD Enter: leave keyboard mode and enqueue `text` for the voice loop.
+
+    Empty/whitespace-only input is ignored (mode still exits — same as Esc
+    for a blank field). The loop treats a queued string exactly like a
+    spoken command. Put-then-clear order matters: the awaiter may observe
+    the flag drop between the two, and must still find the text on the queue.
+    """
+    text = (text or "").strip()
+    if not text:
+        keyboard_input.clear()
+        return
+    typed_commands.put(text)
+    keyboard_input.clear()
+
+
+def cancel_keyboard_input() -> None:
+    """HUD Esc / keyboard-button toggle-off: leave mode without sending."""
+    keyboard_input.clear()
 
 
 def set_barge_in_enabled(enabled: bool) -> None:
@@ -435,8 +481,8 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
     block_size = int(SAMPLE_RATE * block_ms / 1000)
     max_blocks = int(_MAX_UTTERANCE_S * 1000 / block_ms)
 
-    # Already muted before we start — do not open the mic at all.
-    if muted.is_set():
+    # Already muted / in keyboard mode before we start — do not open the mic.
+    if muted.is_set() or keyboard_input.is_set():
         return b""
 
     endpointer = _Endpointer(block_ms, speaker_level=speaker_level)
@@ -455,10 +501,11 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
             blocksize=block_size,
         ) as stream:
             while len(frames) < max_blocks:
-                # Mute mid-capture: drop everything. The outer voice loop
-                # parks at _wait_while_muted until unmuted — returning any
-                # partial audio here would still get transcribed/processed.
-                if muted.is_set():
+                # Mute or keyboard-input mid-capture: drop everything. The
+                # outer voice loop parks at the matching choke point —
+                # returning any partial audio here would still get
+                # transcribed/processed.
+                if muted.is_set() or keyboard_input.is_set():
                     return b""
                 # An explicit "done" ends the capture immediately, with no
                 # silence wait and no minimum-length check — the user said
@@ -487,7 +534,7 @@ def record_utterance(block_ms: int = 30, speaker_level: float = 0.0) -> bytes:
         capture_active.clear()
         stop_requested.clear()
 
-    if muted.is_set() or not frames:
+    if muted.is_set() or keyboard_input.is_set() or not frames:
         return b""
     return np.concatenate(frames).astype(np.int16).tobytes()
 

@@ -238,9 +238,10 @@ class BargeInMonitor:
             with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
                                 dtype="int16", blocksize=step) as stream:
                 while not self._stop.is_set():
-                    # Mute means do not listen at all — including over TTS.
-                    from .audio import muted
-                    if muted.is_set():
+                    # Mute / keyboard mode means do not listen — including
+                    # over TTS (same abort shape as wake detectors).
+                    from .audio import keyboard_input, muted
+                    if muted.is_set() or keyboard_input.is_set():
                         return
                     data, _overflow = stream.read(step)
                     data = data.reshape(-1)

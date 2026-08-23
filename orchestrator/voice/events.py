@@ -20,7 +20,7 @@ Design constraints, in priority order:
 
 Event kinds (payload keys in brackets):
     state       [phase]  — 'idle' | 'listening' | 'capturing' | 'processing'
-                           | 'speaking' | 'muted'
+                           | 'speaking' | 'muted' | 'keyboard'
     level       [rms]    — mic loudness for the live waveform, ~33x/second
     transcript  [text]   — what was actually heard, once transcribed
     tool        [name]   — a tool call is starting

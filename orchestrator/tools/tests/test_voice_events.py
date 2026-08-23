@@ -593,3 +593,206 @@ def test_loop_skip_watcher_mirrors_snip_and_stops_playback():
     assert "def _skip_watcher" in src
     assert "stop_playback()" in inspect.getsource(loop._skip_watcher)
     assert "target=_skip_watcher" in inspect.getsource(loop.run_forever)
+
+
+# ---------------- HUD keyboard-input mode ----------------
+
+def test_keyboard_input_flag_defaults_clear_like_muted():
+    """Fail-safe: default off, same threading.Event shape as muted/speaking."""
+    import queue
+    import threading
+
+    from orchestrator.voice import audio
+
+    assert isinstance(audio.keyboard_input, threading.Event)
+    assert not audio.keyboard_input.is_set()
+    assert isinstance(audio.keyboard_input, type(audio.muted))
+    assert isinstance(audio.typed_commands, queue.Queue)
+
+
+def test_submit_typed_command_enqueues_and_clears_mode():
+    """Enter must put text on the queue THEN clear the flag (race-safe)."""
+    import queue
+
+    from orchestrator.voice import audio
+
+    # Drain any leftover from earlier tests.
+    while True:
+        try:
+            audio.typed_commands.get_nowait()
+        except queue.Empty:
+            break
+    audio.keyboard_input.set()
+    audio.submit_typed_command("  count my files  ")
+    assert not audio.keyboard_input.is_set()
+    assert audio.typed_commands.get_nowait() == "count my files"
+
+
+def test_submit_typed_command_blank_exits_without_enqueue():
+    import queue
+
+    from orchestrator.voice import audio
+
+    while True:
+        try:
+            audio.typed_commands.get_nowait()
+        except queue.Empty:
+            break
+    audio.keyboard_input.set()
+    audio.submit_typed_command("   ")
+    assert not audio.keyboard_input.is_set()
+    try:
+        audio.typed_commands.get_nowait()
+        raise AssertionError("blank submit must not enqueue")
+    except queue.Empty:
+        pass
+
+
+def test_cancel_keyboard_input_clears_without_enqueue():
+    import queue
+
+    from orchestrator.voice import audio
+
+    while True:
+        try:
+            audio.typed_commands.get_nowait()
+        except queue.Empty:
+            break
+    audio.keyboard_input.set()
+    audio.cancel_keyboard_input()
+    assert not audio.keyboard_input.is_set()
+    try:
+        audio.typed_commands.get_nowait()
+        raise AssertionError("cancel must not enqueue")
+    except queue.Empty:
+        pass
+
+
+def test_await_typed_command_returns_submitted_text():
+    """The loop choke point must deliver Enter'd text the same way barge does."""
+    import threading
+    import time
+
+    from orchestrator.voice import audio
+    from orchestrator.voice.loop import _await_typed_command
+
+    while True:
+        try:
+            audio.typed_commands.get_nowait()
+        except Exception:
+            break
+    audio.keyboard_input.set()
+    result: list[str | None] = []
+
+    def _wait():
+        result.append(_await_typed_command())
+
+    t = threading.Thread(target=_wait, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    assert t.is_alive(), "must park while keyboard mode is active with no text"
+    audio.submit_typed_command("what time is it")
+    t.join(timeout=2.0)
+    assert result == ["what time is it"]
+
+
+def test_await_typed_command_returns_none_on_cancel():
+    import threading
+    import time
+
+    from orchestrator.voice import audio
+    from orchestrator.voice.loop import _await_typed_command
+
+    audio.keyboard_input.set()
+    result: list[str | None] = []
+
+    def _wait():
+        result.append(_await_typed_command())
+
+    t = threading.Thread(target=_wait, daemon=True)
+    t.start()
+    time.sleep(0.15)
+    audio.cancel_keyboard_input()
+    t.join(timeout=2.0)
+    assert result == [None]
+
+
+def test_loop_checks_keyboard_before_listen_for_command():
+    """Structural: typed-command choke sits ahead of listen_for_command."""
+    import inspect
+
+    from orchestrator.voice import loop
+
+    src = inspect.getsource(loop.run_forever)
+    listen_at = src.index("detector.listen_for_command()")
+    await_at = src.index("_await_typed_command()")
+    assert await_at < listen_at
+    assert "typed_commands.get_nowait()" in src
+
+
+def test_wait_while_muted_yields_to_keyboard_input():
+    """Muted + keyboard mode must not park forever — typing is the fallback."""
+    import threading
+    import time
+
+    from orchestrator.voice import audio
+    from orchestrator.voice.loop import _wait_while_muted
+
+    audio.muted.set()
+    audio.keyboard_input.clear()
+    done = threading.Event()
+
+    def _wait():
+        try:
+            _wait_while_muted()
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_wait, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    assert not done.is_set()
+    audio.keyboard_input.set()
+    assert done.wait(timeout=2.0), "keyboard mode must release mute standby"
+    t.join(timeout=1.0)
+    audio.muted.clear()
+    audio.keyboard_input.clear()
+
+
+def test_hud_keyboard_button_wires_shared_flag_and_submit():
+    """HUD must toggle audio.keyboard_input and submit via the shared helper."""
+    import inspect
+
+    from orchestrator.hud import panel
+
+    src = inspect.getsource(panel)
+    assert 'kind == "keyboard"' in src or '_kind == "keyboard"' in src
+    assert "toggle_keyboard_input" in src
+    assert "submit_keyboard_input" in src
+    assert "cancel_keyboard_input" in src
+    assert "audio.keyboard_input.set()" in src
+    assert "audio.submit_typed_command" in src
+    assert "audio.cancel_keyboard_input" in src
+    assert "_draw_keyboard_icon" in src
+    # Bottom-right placement (footer y ≈ _PAD).
+    assert "_kb_btn" in src and "_kb_field" in src
+    # Hidden in compact / pill mode.
+    compact = src[src.index("def set_compact") : src.index("def toggle_compact")]
+    assert "_kb_btn.setHidden_(compact)" in compact
+
+
+def test_detectors_abort_listen_when_keyboard_input():
+    """Same mid-listen abort as mute — idle is spent inside listen_for_command."""
+    import inspect
+
+    from orchestrator.voice import wake
+
+    for cls in (
+        wake.PorcupineWakeDetector,
+        wake.OpenWakeWordDetector,
+        wake.FallbackWakeDetector,
+    ):
+        src = inspect.getsource(cls)
+        assert "keyboard_input.is_set()" in src, (
+            f"{cls.__name__} must abort on keyboard_input"
+        )

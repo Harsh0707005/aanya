@@ -40,6 +40,14 @@ Behaviours worth knowing:
     exact same stop mechanism barge-in already uses to cut audio short — so
     there's one stop path in the whole codebase, not two. Hidden in compact
     /pill mode, same as the mute button.
+  * **Keyboard-input button.** A small keyboard-icon control at the BOTTOM
+    RIGHT of the full HUD. Clicking it enters typed-command mode: the shared
+    `audio.keyboard_input` Event (same pattern as `muted`/`speaking`) stands
+    the mic down, a text field appears in the footer, and keystrokes are
+    captured live. Enter submits via `audio.submit_typed_command()` into the
+    voice loop's exact same command path as a spoken transcript; Esc (or
+    clicking the icon again) cancels without sending. Hidden in compact/
+    pill mode.
   * **Reload continuity.** When ``aanya-reload`` respawns this process after
     a code/config change, HUD turns (and the voice session / conversation id)
     are restored from ``~/.aanya/reload_session.json``. A normal manual launch
@@ -68,6 +76,7 @@ from AppKit import (
     NSParagraphStyleAttributeName,
     NSScreen,
     NSScrollView,
+    NSTextField,
     NSTextView,
     NSTimer,
     NSTrackingArea,
@@ -342,6 +351,41 @@ class PanelView(NSVisualEffectView):
             self._owner.end_pill_gesture(event)
 
 
+class KeyboardFieldDelegate(objc.lookUpClass("NSObject")):
+    """NSTextField delegate: Enter submits, Esc cancels keyboard-input mode.
+
+    HudPanel itself is a plain Python class (no ObjC callbacks), so this thin
+    NSObject owns the field-editor command selectors and forwards to the panel.
+    """
+
+    def initWithOwner_(self, owner):
+        self = objc.super(KeyboardFieldDelegate, self).init()
+        if self is None:
+            return None
+        self._owner = owner
+        return self
+
+    def control_textView_doCommandBySelector_(self, control, textView, commandSelector):
+        # PyObjC may hand the selector as a str or bytes depending on version.
+        name = commandSelector
+        if isinstance(name, bytes):
+            name = name.decode("ascii", errors="replace")
+        name = str(name)
+        try:
+            if name in ("insertNewline:", "insertNewlineIgnoringFieldEditor:"):
+                if self._owner is not None:
+                    self._owner.submit_keyboard_input()
+                return True
+            if name in ("cancelOperation:", "cancel:"):
+                if self._owner is not None:
+                    self._owner.cancel_keyboard_input()
+                return True
+        except Exception as exc:  # noqa: BLE001 — HUD must never break voice
+            print(f"[hud] keyboard field command failed: {exc}", file=sys.stderr, flush=True)
+            return True
+        return False
+
+
 class ControlButton(NSView):
     """Tiny hit-target drawn with a callback — mute / chevron / pill icon.
 
@@ -379,6 +423,8 @@ class ControlButton(NSView):
                 self._owner.toggle_compact()
             elif self._kind == "skip":
                 self._owner.skip_speech()
+            elif self._kind == "keyboard":
+                self._owner.toggle_keyboard_input()
         except Exception as exc:  # noqa: BLE001 — HUD must never break voice
             print(f"[hud] control '{self._kind}' failed: {exc}", file=sys.stderr, flush=True)
 
@@ -398,6 +444,7 @@ class ControlButton(NSView):
             muted_on = audio.muted.is_set()
         except Exception:
             muted_on = False
+        kb_on = bool(getattr(self._owner, "_keyboard_mode", False)) if self._owner else False
         if self._kind == "mute":
             _draw_mic_icon(bounds, accent, slashed=muted_on)
         elif self._kind == "chevron":
@@ -408,6 +455,8 @@ class ControlButton(NSView):
             _draw_mic_icon(bounds, accent, slashed=True)
         elif self._kind == "skip":
             _draw_skip_icon(bounds, accent)
+        elif self._kind == "keyboard":
+            _draw_keyboard_icon(bounds, accent, active=kb_on)
 
 
 class HudPanel:
@@ -447,6 +496,12 @@ class HudPanel:
         # back on for ~one tick: stop_playback() returns immediately but
         # speak()'s finally (which clears the flag) hasn't run yet.
         self._skip_suppressed = False
+        # Keyboard-input mode (typed commands). Tracks local UI state so the
+        # icon can highlight and the text field show/hide without waiting on
+        # a state event; the shared audio.keyboard_input Event is the source
+        # of truth the voice loop reads.
+        self._keyboard_mode = False
+        self._kb_saved_style = None
         self._build()
         # Keep the timer referenced on self. scheduledTimer… adds it to the
         # run loop (which also retains it), but a discarded result is an easy
@@ -580,6 +635,43 @@ class HudPanel:
         )
         self._skip_btn.setHidden_(True)
         blur.addSubview_(self._skip_btn)
+
+        # Keyboard-input button — bottom-right of the full HUD. Always visible
+        # in full mode (unlike skip, which only appears while speaking).
+        self._kb_btn = ControlButton.alloc().initWithFrame_kind_owner_(
+            NSMakeRect(
+                _PANEL_W - _PAD - _CTRL_SIZE,
+                _PAD,
+                _CTRL_SIZE,
+                _CTRL_SIZE,
+            ),
+            "keyboard",
+            self,
+        )
+        blur.addSubview_(self._kb_btn)
+
+        # Text field for typed commands — hidden until keyboard mode. Sits in
+        # the footer to the left of the keyboard button; live typing shows here.
+        self._kb_field = NSTextField.alloc().initWithFrame_(
+            NSMakeRect(_PAD, _PAD, _PANEL_W - 2 * _PAD - _CTRL_SIZE - 8, _CTRL_SIZE)
+        )
+        self._kb_field.setBezeled_(True)
+        self._kb_field.setBordered_(True)
+        self._kb_field.setEditable_(True)
+        self._kb_field.setSelectable_(True)
+        self._kb_field.setFont_(NSFont.systemFontOfSize_weight_(13.0, 0.0))
+        self._kb_field.setTextColor_(
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT_YOU, 0.95)
+        )
+        self._kb_field.setBackgroundColor_(
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.12, 0.11, 0.10, 0.85)
+        )
+        self._kb_field.setPlaceholderString_("Type a command…")
+        self._kb_field.setHidden_(True)
+        self._kb_field.setAutoresizingMask_(2)  # pin to bottom
+        self._kb_delegate = KeyboardFieldDelegate.alloc().initWithOwner_(self)
+        self._kb_field.setDelegate_(self._kb_delegate)
+        blur.addSubview_(self._kb_field)
 
         # Pill-body hit target (muted-mic icon). Hidden until compact mode.
         self._pill_btn = ControlButton.alloc().initWithFrame_kind_owner_(
@@ -749,7 +841,7 @@ class HudPanel:
         self._place_controls(height)
 
     def _place_controls(self, height: float):
-        """Pin mute/skip/chevron to the top edge of the current full-HUD frame."""
+        """Pin mute/skip/chevron to the top edge; keyboard to the bottom-right."""
         y = height - _PAD - _CTRL_SIZE
         self._mute_btn.setFrame_(NSMakeRect(_PAD, y, _CTRL_SIZE, _CTRL_SIZE))
         self._chevron_btn.setFrame_(
@@ -757,6 +849,14 @@ class HudPanel:
         )
         self._skip_btn.setFrame_(
             NSMakeRect((_PANEL_W - _CTRL_SIZE) / 2.0, y, _CTRL_SIZE, _CTRL_SIZE)
+        )
+        # Keyboard button + field stay pinned to the bottom of the panel
+        # (origin is bottom-left), so they don't move with height changes.
+        self._kb_btn.setFrame_(
+            NSMakeRect(_PANEL_W - _PAD - _CTRL_SIZE, _PAD, _CTRL_SIZE, _CTRL_SIZE)
+        )
+        self._kb_field.setFrame_(
+            NSMakeRect(_PAD, _PAD, _PANEL_W - 2 * _PAD - _CTRL_SIZE - 8, _CTRL_SIZE)
         )
 
     def _default_pill_origin(self) -> tuple[float, float]:
@@ -866,15 +966,21 @@ class HudPanel:
         self._apply_alpha(_ALPHA_ACTIVE)
 
     def _busy(self) -> bool:
-        """True while either party is mid-sentence.
+        """True while either party is mid-sentence, or the user is typing.
 
         Checked against the live audio state rather than inferred from event
         ordering, so the panel can't dim while aanya is still talking or while
         the user is still being recorded — which event ordering alone got
         wrong, since an answer's fade timer keeps running through the speech
-        that follows it.
+        that follows it. Keyboard-input mode is the same class of "someone is
+        mid-turn" — fading under the text field would be wrong.
         """
-        return audio.capture_active.is_set() or audio.speaking.is_set() or self._hovering
+        return (
+            audio.capture_active.is_set()
+            or audio.speaking.is_set()
+            or self._hovering
+            or self._keyboard_mode
+        )
 
     def _schedule_fade(self, kind: str, dwell: float, hold: float):
         """dwell → ghost → gone, pausing for as long as anything is happening.
@@ -916,6 +1022,10 @@ class HudPanel:
 
     def _finish_idle_fade(self):
         """Last step of an idle fade: hide, or settle on the muted mini pill."""
+        if self._keyboard_mode:
+            # Still typing — never orderOut under the text field.
+            self._apply_alpha(_ALPHA_ACTIVE)
+            return
         if self._muted():
             self.set_compact(True)
             self._apply_alpha(_PILL_ALPHA)
@@ -1001,6 +1111,16 @@ class HudPanel:
             self._apply_alpha(_PILL_ALPHA)
             self._mute_btn.setNeedsDisplay_(True)
             self._pill_btn.setNeedsDisplay_(True)
+        elif phase == "keyboard":
+            # Typed-command mode — keep the full HUD up with the text field.
+            self._fade_token += 1
+            self._pending_kind = None
+            self._thinking = False
+            self.wake()
+            self.set_status("typing — Enter to send, Esc to cancel")
+            self._wave.setActive_(False)
+            self._wave.setHidden_(True)
+            self._status.setHidden_(True)
         elif phase in ("idle", "listening"):
             # Waiting for the wake word. Dim quickly to a ghost so the last
             # exchange is still glanceable, then disappear entirely — unless
@@ -1008,6 +1128,9 @@ class HudPanel:
             # currently dwelling keeps its own longer schedule — this event
             # fires immediately after speaking and would otherwise cut it short.
             if self._pending_kind == "answer":
+                return
+            if self._keyboard_mode:
+                # Still in typed-command mode — don't start an idle fade.
                 return
             self._thinking = False
             # Clear the label, or it keeps reading "speaking"/"thinking…"
@@ -1037,11 +1160,18 @@ class HudPanel:
         self._status.setHidden_(compact)
         self._mute_btn.setHidden_(compact)
         self._pill_btn.setHidden_(not compact)
+        self._kb_btn.setHidden_(compact)
         if compact:
             # No room for a third control on the pill — hide immediately
             # rather than waiting for the next poll tick.
             self._skip_btn.setHidden_(True)
             self._skip_visible = False
+            # Compact has no text field — leave keyboard mode without sending
+            # rather than leaving a dangling Event the loop would park on.
+            if self._keyboard_mode:
+                self.cancel_keyboard_input()
+            else:
+                self._kb_field.setHidden_(True)
             self._apply_compact_frame()
         else:
             self._blur.layer().setCornerRadius_(_CORNER)
@@ -1064,6 +1194,7 @@ class HudPanel:
         self._chevron_btn.setNeedsDisplay_(True)
         self._mute_btn.setNeedsDisplay_(True)
         self._pill_btn.setNeedsDisplay_(True)
+        self._kb_btn.setNeedsDisplay_(True)
 
     def toggle_compact(self):
         """Chevron: minimize full HUD ↔ expand pill. Works while muted too."""
@@ -1256,6 +1387,98 @@ class HudPanel:
         self._skip_visible = False
         self._skip_btn.setHidden_(True)
 
+    # ---------- keyboard-input mode ----------
+
+    def toggle_keyboard_input(self):
+        """Keyboard button: enter typed-command mode, or cancel if already in it.
+
+        Entering sets the shared `audio.keyboard_input` Event (wake detectors
+        abort; the voice loop parks on `_await_typed_command`) and makes the
+        panel briefly keyable so the text field can receive keystrokes — the
+        HUD is otherwise a non-activating panel that never steals focus.
+        """
+        if self._keyboard_mode:
+            self.cancel_keyboard_input()
+            return
+        self._enter_keyboard_input()
+
+    def _enter_keyboard_input(self):
+        if self._compact:
+            self.set_compact(False)
+        self.wake()
+        self._keyboard_mode = True
+        try:
+            audio.keyboard_input.set()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] keyboard mode flag failed: {exc}", file=sys.stderr, flush=True)
+            self._keyboard_mode = False
+            return
+        self._kb_field.setStringValue_("")
+        self._kb_field.setHidden_(False)
+        self._wave.setHidden_(True)
+        self._status.setHidden_(True)
+        self.set_status("typing — Enter to send, Esc to cancel")
+        self._kb_btn.setNeedsDisplay_(True)
+        # Non-activating panels can't become key. Drop that bit for the
+        # duration of typing so the field editor can receive keystrokes;
+        # restored on exit.
+        try:
+            self._kb_saved_style = self._panel.styleMask()
+            self._panel.setStyleMask_(_STYLE_BORDERLESS)
+            self._panel.setBecomesKeyOnlyIfNeeded_(False)
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            self._panel.makeKeyAndOrderFront_(None)
+            self._panel.makeFirstResponder_(self._kb_field)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] keyboard focus failed: {exc}", file=sys.stderr, flush=True)
+
+    def cancel_keyboard_input(self):
+        """Esc / keyboard-button toggle-off: leave mode without sending."""
+        try:
+            audio.cancel_keyboard_input()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] keyboard cancel failed: {exc}", file=sys.stderr, flush=True)
+        self._leave_keyboard_ui()
+
+    def submit_keyboard_input(self):
+        """Enter: enqueue the typed text for the voice loop as a spoken command."""
+        try:
+            text = str(self._kb_field.stringValue() or "")
+        except Exception:
+            text = ""
+        try:
+            audio.submit_typed_command(text)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] keyboard submit failed: {exc}", file=sys.stderr, flush=True)
+        self._leave_keyboard_ui()
+
+    def _leave_keyboard_ui(self):
+        """Restore the non-activating HUD after keyboard mode ends."""
+        was = self._keyboard_mode
+        self._keyboard_mode = False
+        self._kb_field.setStringValue_("")
+        self._kb_field.setHidden_(True)
+        if not self._compact:
+            self._wave.setHidden_(False)
+            self._status.setHidden_(False)
+        self._kb_btn.setNeedsDisplay_(True)
+        # Put the panel back to glanceable / non-activating.
+        try:
+            if self._panel.isKeyWindow():
+                self._panel.resignKeyWindow()
+            if self._kb_saved_style is not None:
+                self._panel.setStyleMask_(self._kb_saved_style)
+                self._kb_saved_style = None
+            else:
+                self._panel.setStyleMask_(
+                    _STYLE_BORDERLESS | _STYLE_NONACTIVATING_PANEL
+                )
+            self._panel.setBecomesKeyOnlyIfNeeded_(True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hud] keyboard leave failed: {exc}", file=sys.stderr, flush=True)
+        if was:
+            self.set_status("")
+
 
 def _italic(font):
     """Italic variant, falling back to the upright face if the family has
@@ -1353,6 +1576,36 @@ def _draw_skip_icon(bounds, color):
         NSMakeRect(center + 5.5, cy - tri_h / 2.0, 1.6, tri_h), 0.8, 0.8
     )
     bar.fill()
+
+
+def _draw_keyboard_icon(bounds, color, active: bool = False):
+    """Simple keyboard glyph — rounded body with a few key rectangles.
+
+    When `active` (keyboard-input mode is on) the outline is drawn slightly
+    heavier so the toggle state is visible at a glance.
+    """
+    color.set()
+    w, h = bounds.size.width, bounds.size.height
+    # Inset so the glyph sits inside the 22px hit target like the other icons.
+    body = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        NSMakeRect(3.5, 5.0, w - 7.0, h - 10.0), 2.0, 2.0
+    )
+    body.setLineWidth_(1.8 if active else 1.4)
+    body.stroke()
+    # Three rows of tiny key dots — enough to read as a keyboard, not a grid.
+    key_w, key_h, gap = 2.2, 1.6, 1.4
+    rows = (
+        (6.5, 12.5, 4),
+        (7.5, 9.5, 3),
+        (8.5, 6.5, 2),
+    )
+    for x0, y, n in rows:
+        for i in range(n):
+            x = x0 + i * (key_w + gap)
+            key = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                NSMakeRect(x, y, key_w, key_h), 0.4, 0.4
+            )
+            key.fill()
 
 
 def create_panel():

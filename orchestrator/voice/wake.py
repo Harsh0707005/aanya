@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .. import busy_marker
 from . import aec
-from .audio import SAMPLE_RATE, _rms, muted, record_utterance, speaking
+from .audio import SAMPLE_RATE, _rms, keyboard_input, muted, record_utterance, speaking
 from .stt import transcribe_pcm16
 
 _MODELS_DIR = Path(__file__).parent / "models"
@@ -106,7 +106,7 @@ class PorcupineWakeDetector:
             while True:
                 # Mute mid-listen must abort back to the loop choke point —
                 # otherwise the HUD looks muted while we keep detecting.
-                if muted.is_set():
+                if muted.is_set() or keyboard_input.is_set():
                     return False
                 block, _overflow = stream.read(self._porcupine.frame_length)
                 block = block.reshape(-1)
@@ -116,16 +116,16 @@ class PorcupineWakeDetector:
                     return True
 
     def listen_for_command(self) -> str:
-        if muted.is_set() or not self._wait_for_wake_word():
+        if muted.is_set() or keyboard_input.is_set() or not self._wait_for_wake_word():
             return ""
-        if muted.is_set():
+        if muted.is_set() or keyboard_input.is_set():
             return ""
         # Busy only from HERE — the wake word is already confirmed, so this is
         # genuinely capturing something addressed to aanya. The wait above is
         # the idle state a reload is supposed to be free to happen during.
         with busy_marker.busy():
             pcm = record_utterance()
-            if muted.is_set() or not pcm:
+            if muted.is_set() or keyboard_input.is_set() or not pcm:
                 return ""
             return transcribe_pcm16(pcm)
 
@@ -262,7 +262,7 @@ class OpenWakeWordDetector:
             blocksize=self._STEP_SAMPLES,
         ) as stream:
             while True:
-                if muted.is_set():
+                if muted.is_set() or keyboard_input.is_set():
                     return None
                 block, _overflow = stream.read(self._STEP_SAMPLES)
                 block = block.reshape(-1)
@@ -327,17 +327,17 @@ class OpenWakeWordDetector:
         return max(_rms(window[i:i + chunk]) for i in range(0, len(window) - chunk, chunk))
 
     def listen_for_command(self) -> str:
-        if muted.is_set():
+        if muted.is_set() or keyboard_input.is_set():
             return ""
         lead_in = self._wait_for_wake_word()
         # None = muted mid-wait; abort without capturing or transcribing.
-        if lead_in is None or muted.is_set():
+        if lead_in is None or muted.is_set() or keyboard_input.is_set():
             return ""
         # Same reasoning as PorcupineWakeDetector: busy only starts once the
         # wake word itself has already fired, not during the idle scan above.
         with busy_marker.busy():
             rest = record_utterance(speaker_level=self.last_wake_peak)
-            if muted.is_set():
+            if muted.is_set() or keyboard_input.is_set():
                 return ""
             transcript = transcribe_pcm16(lead_in + rest)
         # The lead-in usually still contains a trailing fragment of "aanya"
@@ -397,10 +397,10 @@ class FallbackWakeDetector:
             # Mute mid-listen aborts to the outer loop choke point — same as
             # the dedicated wake detectors. Without this, Fallback keeps
             # recording+transcribing every utterance while the HUD shows muted.
-            if muted.is_set():
+            if muted.is_set() or keyboard_input.is_set():
                 return ""
             pcm = record_utterance()
-            if muted.is_set():
+            if muted.is_set() or keyboard_input.is_set():
                 return ""
             if not pcm:
                 continue
@@ -418,7 +418,7 @@ class FallbackWakeDetector:
             said_at = _rms(np.frombuffer(pcm, dtype=np.int16))
             with busy_marker.busy():
                 rest = record_utterance(speaker_level=said_at)
-            if muted.is_set():
+            if muted.is_set() or keyboard_input.is_set():
                 return ""
             return transcribe_pcm16(rest)
 
