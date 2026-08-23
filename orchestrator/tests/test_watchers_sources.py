@@ -330,10 +330,12 @@ def test_get_imap_token_refreshes_expired_token_using_refresh_token(tmp_path, mo
 
 class _FakeSock:
     def __init__(self):
-        self.timeout = None
+        self.timeout_calls = []
 
     def settimeout(self, t):
-        self.timeout = t
+        # _idle_once must never set a timeout on the SSL socket directly —
+        # see the regression test below.
+        self.timeout_calls.append(t)
 
 
 class _FakeImap:
@@ -353,48 +355,71 @@ class _FakeImap:
         return self._lines.pop(0)
 
 
-def test_idle_once_detects_exists():
+class _FakeSelect:
+    """Drop-in replacement for the `select` module, implementing only the
+    `.select()` call `_idle_once` makes. `script` is a list of bools
+    (readable or not), one consumed per call — extra calls fall back to
+    "not readable" so a test doesn't have to predict every poll tick."""
+
+    def __init__(self, script):
+        self._script = list(script)
+        self.calls = []
+
+    def select(self, rlist, wlist, xlist, timeout):
+        self.calls.append(timeout)
+        readable = self._script.pop(0) if self._script else False
+        return (list(rlist) if readable else [], [], [])
+
+
+def test_idle_once_detects_exists(monkeypatch):
     imap = _FakeImap([b"+ idling\r\n", b"* 5 EXISTS\r\n", b"IA1 OK IDLE terminated\r\n"])
+    monkeypatch.setattr(gmail_imap, "select", _FakeSelect([True]))
     stop = threading.Event()
     result = gmail_imap._idle_once(imap, deadline=time.monotonic() + 5, stop_event=stop)
     assert result == "exists"
     assert imap.sent[-1] == b"DONE\r\n"
 
 
-def test_idle_once_times_out_when_deadline_passes():
+def test_idle_once_never_sets_a_socket_timeout(monkeypatch):
+    """Regression guard: setting a timeout on the SSL socket makes every
+    read after the FIRST timeout raise `OSError: cannot read from timed out
+    object` instead of `socket.timeout`, which killed the IDLE loop
+    permanently (root cause of the original bug). `_idle_once` must poll via
+    `select.select` and leave the socket in blocking mode."""
+    imap = _FakeImap([b"+ idling\r\n", b"* 1 EXISTS\r\n", b"IA1 OK IDLE terminated\r\n"])
+    monkeypatch.setattr(gmail_imap, "select", _FakeSelect([True]))
+    stop = threading.Event()
+    result = gmail_imap._idle_once(imap, deadline=time.monotonic() + 5, stop_event=stop)
+    assert result == "exists"
+    assert imap.sock.timeout_calls == []
+
+
+def test_idle_once_polls_with_a_bounded_interval(monkeypatch):
+    """Each select() wait is capped (~1s), so stop_event/deadline are
+    honored promptly instead of blocking for the whole IDLE window."""
+    imap = _FakeImap([b"+ idling\r\n", b"* 2 EXISTS\r\n", b"IA1 OK IDLE terminated\r\n"])
+    fake_select = _FakeSelect([False, False, True])
+    monkeypatch.setattr(gmail_imap, "select", fake_select)
+    stop = threading.Event()
+    result = gmail_imap._idle_once(imap, deadline=time.monotonic() + 5, stop_event=stop)
+    assert result == "exists"
+    assert len(fake_select.calls) == 3
+    assert all(0 < t <= 1.0 for t in fake_select.calls)
+
+
+def test_idle_once_times_out_when_deadline_passes(monkeypatch):
     imap = _FakeImap([b"+ idling\r\n"])
-    # No further lines -> readline() returns b"" which this fake treats as
-    # "no data"; to simulate a real blocking socket timeout instead, patch
-    # readline to raise socket.timeout after the greeting.
-    import socket
-
-    calls = {"n": 0}
-
-    def readline():
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return b"+ idling\r\n"
-        raise socket.timeout()
-
-    imap.readline = readline
+    # Never readable -> the loop just keeps polling select() until the
+    # deadline passes on its own.
+    monkeypatch.setattr(gmail_imap, "select", _FakeSelect([]))
     stop = threading.Event()
     result = gmail_imap._idle_once(imap, deadline=time.monotonic() + 0.2, stop_event=stop)
     assert result == "timeout"
 
 
-def test_idle_once_honors_stop_event():
-    import socket
-
-    calls = {"n": 0}
-
-    def readline():
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return b"+ idling\r\n"
-        raise socket.timeout()
-
-    imap = _FakeImap([])
-    imap.readline = readline
+def test_idle_once_honors_stop_event(monkeypatch):
+    imap = _FakeImap([b"+ idling\r\n"])
+    monkeypatch.setattr(gmail_imap, "select", _FakeSelect([]))
     stop = threading.Event()
     stop.set()
     result = gmail_imap._idle_once(imap, deadline=time.monotonic() + 5, stop_event=stop)

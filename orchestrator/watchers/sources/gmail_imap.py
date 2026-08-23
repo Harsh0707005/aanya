@@ -36,7 +36,7 @@ import http.server
 import imaplib
 import json
 import secrets
-import socket
+import select
 import sys
 import threading
 import time
@@ -219,7 +219,18 @@ def _idle_once(imap: imaplib.IMAP4_SSL, deadline: float, stop_event: threading.E
     """Issue IDLE, block until new mail arrives, `stop_event` fires, or
     `deadline` (monotonic) passes — renewing before Gmail's own ~29 minute
     IDLE limit — then send DONE. Returns 'exists' | 'timeout' | 'stopped' |
-    'closed'."""
+    'closed'.
+
+    Polls socket readability with `select.select` rather than setting a
+    timeout on the SSL socket directly: Python's ssl module permanently
+    marks an SSLSocket as "timed out" after its FIRST read timeout, so every
+    read after that raises `OSError: cannot read from timed out object`
+    instead of `socket.timeout` — which killed the IDLE loop on its second
+    poll, every time. The socket stays in blocking mode with no timeout set
+    on it at all; `imap.readline()` is only called once `select` has
+    confirmed data is actually waiting, so it never blocks long enough to
+    matter.
+    """
     tag = f"IA{int(time.time() * 1000) % 1_000_000}".encode()
     imap.send(tag + b" IDLE\r\n")
     line = imap.readline()
@@ -227,20 +238,20 @@ def _idle_once(imap: imaplib.IMAP4_SSL, deadline: float, stop_event: threading.E
         raise RuntimeError(f"IDLE not accepted by server: {line!r}")
 
     sock = imap.sock
-    sock.settimeout(1.0)
     result = "timeout"
     try:
         while True:
             if stop_event.is_set():
                 result = "stopped"
                 break
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 result = "timeout"
                 break
-            try:
-                raw = imap.readline()
-            except socket.timeout:
+            readable, _, _ = select.select([sock], [], [], min(remaining, 1.0))
+            if not readable:
                 continue
+            raw = imap.readline()
             if not raw:
                 result = "closed"
                 break
@@ -248,7 +259,6 @@ def _idle_once(imap: imaplib.IMAP4_SSL, deadline: float, stop_event: threading.E
                 result = "exists"
                 break
     finally:
-        sock.settimeout(None)
         try:
             imap.send(b"DONE\r\n")
             for _ in range(5):
