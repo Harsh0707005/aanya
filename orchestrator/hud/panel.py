@@ -139,12 +139,16 @@ _FOOTER_H = 70.0               # waveform + status strip, fixed at the bottom
 _MIN_LOG_H = 26.0
 _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
 
-# Live browser projection — compact 16:9 thumbnail above the footer, shown
-# only while the CDP screencast is active. Unobtrusive window-into-automation.
-_PROJ_IMG_H = 150.0
+# Live browser projection — a true 16:9 picture-in-picture, right-aligned
+# above the footer, shown only while the CDP screencast is active. It used to
+# be a full-width squat slab (2.2:1) that overlapped the transcript and looked
+# squashed; it is now a real 16:9 box with breathing room on both sides.
+_PROJ_W = 300.0
+_PROJ_IMG_H = _PROJ_W * 9.0 / 16.0        # ~168.75 — actual 16:9
 _PROJ_LABEL_H = 16.0
-_PROJ_GAP = 6.0
-_PROJ_BLOCK_H = _PROJ_IMG_H + _PROJ_LABEL_H + _PROJ_GAP
+_PROJ_GAP = 6.0                           # below -> footer
+_PROJ_GAP_TOP = 10.0                      # above -> transcript
+_PROJ_BLOCK_H = _PROJ_IMG_H + _PROJ_LABEL_H
 
 # Mini pill shown while muted (never fully hides) or when the user collapses
 # the full HUD via the chevron. Always-on-top; click-on-mic unmutes / expands.
@@ -718,14 +722,14 @@ class HudPanel:
         self._projector = None
         self._proj_view = BrowserProjectionView.alloc().initWithFrame_(
             NSMakeRect(
-                _PAD,
+                _PANEL_W - _PAD - _PROJ_W,
                 _FOOTER_H + _PROJ_GAP,
-                _PANEL_W - 2 * _PAD,
+                _PROJ_W,
                 _PROJ_IMG_H + _PROJ_LABEL_H,
             )
         )
         self._proj_view.setHidden_(True)
-        self._proj_view.setAutoresizingMask_(2)  # pin to bottom
+        self._proj_view.setAutoresizingMask_(1)  # flexible left margin -> stays right
         blur.addSubview_(self._proj_view)
         self._proj_pulse = None  # NSTimer started when projection shows
 
@@ -959,7 +963,9 @@ class HudPanel:
         used = lm.usedRectForTextContainer_(self._log.textContainer())
         log_h = max(_MIN_LOG_H, min(_MAX_LOG_H, used.size.height + 6))
 
-        proj_h = _PROJ_BLOCK_H if self._proj_visible else 0.0
+        proj_h = (
+            _PROJ_GAP + _PROJ_BLOCK_H + _PROJ_GAP_TOP if self._proj_visible else 0.0
+        )
         height = _PAD + _HEADER_H + log_h + proj_h + _FOOTER_H
         # Top edge stays put; the window grows DOWNWARD. Since macOS frames
         # are measured from the bottom-left, origin.y drops as height grows.
@@ -977,12 +983,15 @@ class HudPanel:
         if self._proj_visible:
             self._proj_view.setFrame_(
                 NSMakeRect(
-                    _PAD,
+                    _PANEL_W - _PAD - _PROJ_W,
                     _FOOTER_H + _PROJ_GAP,
-                    _PANEL_W - 2 * _PAD,
+                    _PROJ_W,
                     _PROJ_IMG_H + _PROJ_LABEL_H,
                 )
             )
+            self._proj_view.setHidden_(False)
+        else:
+            self._proj_view.setHidden_(True)
         self._place_controls(height)
 
     def _place_controls(self, height: float):
