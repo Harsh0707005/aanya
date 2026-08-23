@@ -815,11 +815,14 @@ def test_detectors_abort_listen_when_keyboard_input():
 
 
 def test_hud_browser_projection_is_true_16x9_pip():
-    """Projection thumbnail must be a real 16:9 PiP that reserves transcript space.
+    """Projection thumbnail must be a real, correctly-shaped PiP that reserves
+    transcript space and never shows black letterbox bars.
 
-    Guards the regressions that made the live HUD look broken even after an
-    earlier "fix" commit: stretched JPEG scaling, a full-width squat frame,
-    and a height-sizable scroll view that could redraw under the thumbnail.
+    Guards the regressions that made the live HUD look broken across several
+    fix commits: stretched JPEG scaling, a full-width squat frame, a
+    height-sizable scroll view that could redraw under the thumbnail,
+    right-alignment instead of centering, and a hardcoded 16:9 box height
+    that letterboxed real captured frames whose actual aspect ratio differs.
     """
     import inspect
 
@@ -827,34 +830,79 @@ def test_hud_browser_projection_is_true_16x9_pip():
 
     from orchestrator.hud import panel
 
-    # Outer frame is exactly 16:9 (label overlays inside; does not add height).
+    # `_PROJ_H` is only the FALLBACK used before frame 1 — still 16:9 at the
+    # fixed width, but the real box height now tracks each frame's actual
+    # aspect ratio (see below) instead of assuming this forever.
     assert panel._PROJ_W > 0
     assert abs(panel._PROJ_H / panel._PROJ_W - 9.0 / 16.0) < 1e-9
-    assert panel._PROJ_BLOCK_H == panel._PROJ_H
     assert panel._PROJ_W < panel._PANEL_W - 2 * panel._PAD  # not full-width
-    assert panel._PROJ_RESERVE_H == (
-        panel._PROJ_GAP + panel._PROJ_BLOCK_H + panel._PROJ_GAP_TOP
-    )
+    assert panel._PROJ_H_MIN < panel._PROJ_H < panel._PROJ_H_MAX  # fallback is sane
 
-    # Must letterbox, never stretch-to-fill (AxesIndependently was the bug).
+    # Horizontally centered in the panel, not right-aligned.
+    assert panel._PROJ_X == (panel._PANEL_W - panel._PROJ_W) / 2.0
+    assert 0 <= panel._PROJ_X <= panel._PANEL_W - panel._PROJ_W
+
+    # Must letterbox-fit, never stretch-to-fill (AxesIndependently was the bug) —
+    # safe now that the box is sized to the frame's own ratio, so fit and fill
+    # produce the same result and there is nothing left to letterbox.
     assert panel._IMAGE_SCALE_PROPORTIONAL == NSImageScaleProportionallyUpOrDown
     assert panel._IMAGE_SCALE_PROPORTIONAL != NSImageScaleAxesIndependently
 
     resize = inspect.getsource(panel.HudPanel._resize_to_fit)
-    assert "_PROJ_RESERVE_H" in resize
+    assert "self._proj_h" in resize  # dynamic height, not a fixed constant
     assert "_FOOTER_H + proj_h" in resize  # scroll raised above the PiP band
     assert "animate" in resize
 
     apply = inspect.getsource(panel.HudPanel._apply_projection)
     # Reserve space before the thumbnail is shown on first frame.
     assert "animate=False" in apply
+    # Adopts the real frame's aspect ratio rather than trusting a fixed one.
+    assert "natural_height" in apply
+    assert "self._proj_h = natural_h" in apply
 
     build = inspect.getsource(panel.HudPanel._build)
     # Manual layout only — AppKit must not expand the scroll into the PiP band.
     assert "self._scroll.setAutoresizingMask_(0)" in build
     assert "self._proj_view.setAutoresizingMask_(0)" in build
+    assert "_PROJ_X" in build  # centered placement, not _PANEL_W - _PAD - _PROJ_W
 
     view_src = inspect.getsource(panel.BrowserProjectionView)
     assert "setImageScaling_(_IMAGE_SCALE_PROPORTIONAL)" in view_src
     assert "_layout_subviews" in view_src
     assert "_label_bg" in view_src  # overlay bar, not a cramped external strip
+    assert "_compute_natural_height" in view_src
+
+
+def test_hud_browser_projection_natural_height_matches_real_aspect_ratio():
+    """The box height computed for a captured frame must match that frame's
+    OWN pixel aspect ratio at the fixed width — not the 16:9 fallback — so a
+    browser window shaped differently than 16:9 never letterboxes."""
+    from AppKit import NSBitmapImageFileTypeJPEG, NSBitmapImageRep, NSMakeRect
+
+    from orchestrator.hud.panel import (
+        _PROJ_H_MAX,
+        _PROJ_H_MIN,
+        _PROJ_W,
+        BrowserProjectionView,
+    )
+
+    view = BrowserProjectionView.alloc().initWithFrame_(NSMakeRect(0, 0, _PROJ_W, 100))
+    assert view.natural_height is None  # nothing seen yet
+
+    # Build a real, tiny JPEG at a DELIBERATELY non-16:9 ratio (4:3) via
+    # AppKit itself (no extra dependency) so a regression back to a
+    # hardcoded 16:9 box would be caught.
+    w, h = 400, 300
+    rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+        None, w, h, 8, 3, False, False, "NSCalibratedRGBColorSpace", 0, 0
+    )
+    jpeg_data = rep.representationUsingType_properties_(NSBitmapImageFileTypeJPEG, {})
+    jpeg_bytes = bytes(jpeg_data)
+    assert jpeg_bytes[:2] == b"\xff\xd8"  # real JPEG, not a placeholder
+
+    view.setJpeg_url_(jpeg_bytes, "https://example.com")
+
+    assert view.natural_height is not None
+    expected = _PROJ_W * h / w  # 4:3, not 16:9
+    assert abs(view.natural_height - expected) < 1.0
+    assert _PROJ_H_MIN <= view.natural_height <= _PROJ_H_MAX

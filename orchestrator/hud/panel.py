@@ -139,22 +139,33 @@ _FOOTER_H = 70.0               # waveform + status strip, fixed at the bottom
 _MIN_LOG_H = 26.0
 _MAX_LOG_H = 460.0             # beyond this the transcript scrolls instead
 
-# Live browser projection — a true 16:9 picture-in-picture, right-aligned
+# Live browser projection — a true picture-in-picture, horizontally centered
 # above the footer, shown only while the CDP screencast is active. The outer
-# frame IS the 16:9 picture (label overlays the bottom of the JPEG); the
-# transcript scroll view is raised by `_PROJ_RESERVE_H` so text never sits
-# under the thumbnail. (An earlier pass set width/height on paper but still
-# stretched frames via the wrong NSImageScaling value and left the scroll
-# view height-sizable, so AppKit could fight the manual layout.)
+# frame IS the picture (label overlays the bottom of the JPEG); the
+# transcript scroll view is raised by the panel's current projection height
+# so text never sits under the thumbnail. (An earlier pass set width/height
+# on paper but still stretched frames via the wrong NSImageScaling value and
+# left the scroll view height-sizable, so AppKit could fight the manual
+# layout.)
+#
+# Width is fixed; HEIGHT tracks the real captured frame's aspect ratio
+# (`HudPanel._proj_h`, updated from `BrowserProjectionView.natural_height`)
+# instead of assuming 16:9 — the automation window's actual shape rarely
+# matches that exactly, and forcing it produced visible black letterbox bars
+# around the real content. `_PROJ_H` below is only the fallback used before
+# the first real frame arrives.
 _PROJ_W = 300.0
-_PROJ_H = _PROJ_W * 9.0 / 16.0            # ~168.75 — outer frame is 16:9
+_PROJ_H = _PROJ_W * 9.0 / 16.0            # ~168.75 — fallback before frame 1
+_PROJ_H_MIN = 90.0                        # sane bounds so a stray aspect
+_PROJ_H_MAX = 420.0                       # ratio can't wreck the layout
 _PROJ_LABEL_H = 22.0                      # overlay bar inside the frame
 _PROJ_GAP = 8.0                           # below -> footer
 _PROJ_GAP_TOP = 10.0                      # above -> transcript
-_PROJ_BLOCK_H = _PROJ_H
-_PROJ_RESERVE_H = _PROJ_GAP + _PROJ_BLOCK_H + _PROJ_GAP_TOP
+_PROJ_X = (_PANEL_W - _PROJ_W) / 2.0      # horizontally centered in the panel
 # NSImageScaleProportionallyUpOrDown — NOT AxesIndependently (1), which
-# stretches and was the source of the visually "squashed" thumbnail.
+# stretches and was the source of the visually "squashed" thumbnail. Safe to
+# keep as a fit (not fill/crop) scaler now that the box itself is sized to
+# match the frame's real aspect ratio, so there is nothing left over to letterbox.
 _IMAGE_SCALE_PROPORTIONAL = 3
 
 # Mini pill shown while muted (never fully hides) or when the user collapses
@@ -558,6 +569,10 @@ class BrowserProjectionView(NSView):
         self.addSubview_(self._label)
         self._pulse_on = True
         self._url = ""
+        # Height the box SHOULD be for the most recently seen frame's real
+        # aspect ratio, at the fixed `_PROJ_W` — read (and acted on) by the
+        # owning HudPanel after each setJpeg_url_ call. None until frame 1.
+        self.natural_height = None
         self._layout_subviews()
         return self
 
@@ -584,9 +599,28 @@ class BrowserProjectionView(NSView):
         image = NSImage.alloc().initWithData_(data)
         if image is not None:
             self._image.setImage_(image)
+            self.natural_height = self._compute_natural_height(image)
         if url:
             self._url = url
             self._refresh_label()
+
+    def _compute_natural_height(self, image):
+        """Box height (at the fixed `_PROJ_W`) matching this frame's real
+        pixel aspect ratio, clamped to sane bounds. Read pixel dimensions
+        from the bitmap representation, not `image.size()` — a JPEG can
+        carry a non-72 DPI tag that would otherwise skew the ratio."""
+        try:
+            reps = image.representations()
+            if reps:
+                w, h = float(reps[0].pixelsWide()), float(reps[0].pixelsHigh())
+            else:
+                sz = image.size()
+                w, h = float(sz.width), float(sz.height)
+            if w <= 0 or h <= 0:
+                return None
+            return max(_PROJ_H_MIN, min(_PROJ_H_MAX, _PROJ_W * h / w))
+        except Exception:
+            return None
 
     def setUrl_(self, url):
         self._url = url or ""
@@ -756,12 +790,16 @@ class HudPanel:
         # --- live browser projection (above footer; hidden until active) ---
         self._proj_visible = False
         self._projector = None
+        # Current box height — starts at the 16:9 fallback, replaced by the
+        # real captured frame's aspect ratio the moment frame 1 arrives (see
+        # `_apply_projection`), so the box never has to letterbox its content.
+        self._proj_h = _PROJ_H
         self._proj_view = BrowserProjectionView.alloc().initWithFrame_(
             NSMakeRect(
-                _PANEL_W - _PAD - _PROJ_W,
+                _PROJ_X,
                 _FOOTER_H + _PROJ_GAP,
                 _PROJ_W,
-                _PROJ_H,
+                self._proj_h,
             )
         )
         self._proj_view.setHidden_(True)
@@ -1001,8 +1039,10 @@ class HudPanel:
         log_h = max(_MIN_LOG_H, min(_MAX_LOG_H, used.size.height + 6))
 
         # Reserve a full band above the footer so the transcript's bottom edge
-        # sits cleanly above the PiP (right-aligned inside that band).
-        proj_h = _PROJ_RESERVE_H if self._proj_visible else 0.0
+        # sits cleanly above the PiP (horizontally centered inside that band).
+        # `self._proj_h` — not a fixed constant — so the reserved band always
+        # matches the box's real, aspect-correct current height.
+        proj_h = (_PROJ_GAP + self._proj_h + _PROJ_GAP_TOP) if self._proj_visible else 0.0
         height = _PAD + _HEADER_H + log_h + proj_h + _FOOTER_H
         # Top edge stays put; the window grows DOWNWARD. Since macOS frames
         # are measured from the bottom-left, origin.y drops as height grows.
@@ -1024,10 +1064,10 @@ class HudPanel:
         if self._proj_visible:
             self._proj_view.setFrame_(
                 NSMakeRect(
-                    _PANEL_W - _PAD - _PROJ_W,
+                    _PROJ_X,
                     _FOOTER_H + _PROJ_GAP,
                     _PROJ_W,
-                    _PROJ_H,
+                    self._proj_h,
                 )
             )
             self._proj_view.setHidden_(False)
@@ -1380,6 +1420,12 @@ class HudPanel:
             if jpeg:
                 self._proj_visible = True
                 self._proj_view.setJpeg_url_(jpeg, url)
+                # Update the target height too, even while compact, so
+                # expanding later lays out at the right size on the first
+                # frame instead of the 16:9 fallback.
+                natural_h = getattr(self._proj_view, "natural_height", None)
+                if natural_h is not None:
+                    self._proj_h = natural_h
             else:
                 self._proj_visible = False
             return
@@ -1403,12 +1449,22 @@ class HudPanel:
             self._proj_pulse = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
                 0.8, True, lambda _t: self._proj_view.pulse_(_t)
             )
-        if not was:
+        # Adopt the real frame's aspect ratio the moment it's known, so the
+        # box height matches the actual content instead of an assumed 16:9 —
+        # that mismatch is what showed up as black letterbox bars. Only a
+        # genuine change (not every JPEG) triggers a relayout.
+        natural_h = getattr(self._proj_view, "natural_height", None)
+        ratio_changed = natural_h is not None and abs(natural_h - self._proj_h) > 1.0
+        if ratio_changed:
+            self._proj_h = natural_h
+        if not was or ratio_changed:
             # Reserve transcript space BEFORE unhiding (resize unhides).
             self._resize_to_fit(animate=False)
-            self.wake()
+            if not was:
+                self.wake()
         else:
-            # Already laid out — don't thrash the window on every JPEG.
+            # Already laid out at the right size — don't thrash the window
+            # on every JPEG.
             self._proj_view.setHidden_(False)
 
     def set_compact(self, compact: bool):
