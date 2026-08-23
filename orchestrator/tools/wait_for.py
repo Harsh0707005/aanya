@@ -220,7 +220,14 @@ register(
             "Give a `check` command and either an `expect` string to look for in its "
             "output, or nothing — in which case it waits for the command to exit 0. "
             "Returns as soon as the condition holds, or reports what the last check "
-            "showed if it times out."
+            "showed if it times out. "
+            "Never use this to wait for aanya's OWN running process to restart, reload, "
+            "or for its own pid to die/change after you edit aanya's own source code — "
+            "the auto-reloader intentionally defers restarting for as long as this task "
+            "counts as busy, with no cap, so that condition can never become true while "
+            "this call (or this task) is still running. It will just keep extending and "
+            "going nowhere. Verify a self-edit some other way (re-read the diff, a "
+            "syntax/compile check, a quick test) instead."
         ),
         parameters={
             "type": "object",
