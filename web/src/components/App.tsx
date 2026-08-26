@@ -11,7 +11,6 @@ import type { ChatAction } from "@/lib/chat";
 import { stripMarkdownForSpeech } from "@/lib/activity";
 import { stripAttachedFileBlocks } from "@/lib/markdown";
 import { initMermaid } from "@/lib/markdown";
-import { titleFromFirstText } from "@/lib/convo";
 import { clearLastConversation, getLastConversation, getSpeak, getToken, setLastConversation, setRememberedKeyboardHeight } from "@/lib/storage";
 import type { ApiError, AttachmentMeta, ChatMessage, ConnState, ConversationMessagesResponse, RawMessage, SseEvent, TaskEventLike, WsEvent } from "@/lib/types";
 import { ActivityDrawer } from "./ActivityDrawer";
@@ -278,7 +277,7 @@ export function App() {
 
   const ensureConversation = useCallback(async (firstText: string) => {
     if (currentConversation != null) return currentConversation;
-    try { const created = await api<{ id: string | number }>("/conversations", { method: "POST", body: JSON.stringify({ title: titleFromFirstText(firstText) }) }); setCurrentConversation(created.id); setLastConversation(created.id); void conversations.refresh(created.id); return created.id; } catch { return undefined; }
+    try { const created = await api<{ id: string | number }>("/conversations", { method: "POST", body: JSON.stringify({ title: firstText.slice(0, 100) }) }); setCurrentConversation(created.id); setLastConversation(created.id); void conversations.refresh(created.id); return created.id; } catch { return undefined; }
   }, [conversations, currentConversation]);
 
   const send = useCallback(async (rawText: string) => {

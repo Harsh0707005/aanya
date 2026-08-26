@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS conversations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 'seed' = creation-time placeholder (safe to overwrite with an AI title);
+-- 'ai' = AI-generated summary (do not regenerate);
+-- 'user' = deliberate manual rename (never overwrite).
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS title_source TEXT NOT NULL DEFAULT 'seed';
 
 CREATE TABLE IF NOT EXISTS exchanges (
     id SERIAL PRIMARY KEY,
@@ -69,6 +73,26 @@ def current_id() -> str | None:
     return _current_id.get()
 
 _PLACEHOLDER_TITLE = "New conversation"
+_MEDIA_TITLE = "📎 Attachment"
+_ATTACHED_FILES_PLACEHOLDER = "(attached files)"
+
+# In-flight AI title generation — one daemon thread per conversation at a time.
+_title_inflight: set[str] = set()
+_title_inflight_lock = threading.Lock()
+
+_TITLE_SYSTEM_PROMPT = """\
+You write short conversation-list titles for a personal assistant. Given the \
+start of a chat, reply with a concise 2-6 word topic title that captures what \
+the conversation is about. Plain text only — no quotes, no preamble, no \
+trailing period, no emoji unless the topic itself is about emoji.
+"""
+
+# Same shape as attachments._ATTACHED_FILE_BLOCK_RE — kept local so a failed
+# import of attachments never breaks conversation listing.
+_ATTACHED_FILE_BLOCK_RE = re.compile(
+    r"^\[Attached File: [^\]]+\]\n(`{3,})\n.*?\n\1(?:\n+|$)",
+    re.DOTALL,
+)
 
 
 # DDL run at most once per process, not on every connection — a real deadlock
@@ -118,7 +142,8 @@ def create_conversation(title: str, source: str = "tui") -> str | None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO conversations (id, title, source) VALUES (%s, %s, %s)",
+                "INSERT INTO conversations (id, title, source, title_source) "
+                "VALUES (%s, %s, %s, 'seed')",
                 (cid, title or _PLACEHOLDER_TITLE, source or "tui"),
             )
         conn.commit()
@@ -130,17 +155,26 @@ def create_conversation(title: str, source: str = "tui") -> str | None:
         conn.close()
 
 
-def set_conversation_title(conversation_id: str, title: str) -> bool:
-    """Rename a conversation. Returns True on success."""
+def set_conversation_title(
+    conversation_id: str,
+    title: str,
+    source: str = "user",
+) -> bool:
+    """Rename a conversation. Returns True on success.
+
+    ``source`` is stored as ``title_source``: ``'user'`` (default, manual
+    rename — AI must not clobber), ``'seed'`` (creation-time placeholder —
+    AI may overwrite), or ``'ai'`` (generated summary — do not regenerate).
+    """
     conn = _connect()
     if conn is None:
         return False
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE conversations SET title = %s, updated_at = now() "
-                "WHERE id = %s",
-                (title, conversation_id),
+                "UPDATE conversations SET title = %s, title_source = %s, "
+                "updated_at = now() WHERE id = %s",
+                (title, source or "user", conversation_id),
             )
             updated = cur.rowcount > 0
         conn.commit()
@@ -249,12 +283,7 @@ def list_conversations(limit: int | None = None, offset: int = 0) -> list[dict]:
         with conn.cursor() as cur:
             sql = """
                 SELECT c.id, c.title, c.updated_at, c.source,
-                       COUNT(e.id) AS message_count,
-                       (SELECT x.query FROM exchanges x
-                        WHERE x.conversation_id = c.id
-                          AND btrim(x.query, E' \t\n\r') <> ''
-                        ORDER BY x.created_at ASC, x.id ASC
-                        LIMIT 1) AS first_query
+                       COUNT(e.id) AS message_count
                 FROM conversations c
                 LEFT JOIN exchanges e ON e.conversation_id = c.id
                 GROUP BY c.id, c.title, c.updated_at, c.source
@@ -269,7 +298,7 @@ def list_conversations(limit: int | None = None, offset: int = 0) -> list[dict]:
                 {
                     "id": r[0],
                     "kind": "conversation",
-                    "title": title_from_first_message_text(r[5], fallback=r[1]),
+                    "title": r[1],
                     "updated_at": r[2],
                     "source": r[3],
                     "message_count": int(r[4]),
@@ -396,7 +425,8 @@ def upgrade_day_to_conversation(
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO conversations (id, title, source) VALUES (%s, %s, %s)",
+                "INSERT INTO conversations (id, title, source, title_source) "
+                "VALUES (%s, %s, %s, 'seed')",
                 (cid, title or _PLACEHOLDER_TITLE, source or "tui"),
             )
             cur.execute(
@@ -425,19 +455,8 @@ def upgrade_day_to_conversation(
         conn.close()
 
 
-_MEDIA_TITLE = "📎 Attachment"
-_ATTACHED_FILES_PLACEHOLDER = "(attached files)"
-
-# Same shape as attachments._ATTACHED_FILE_BLOCK_RE — kept local so a failed
-# import of attachments never breaks conversation listing.
-_ATTACHED_FILE_BLOCK_RE = re.compile(
-    r"^\[Attached File: [^\]]+\]\n(`{3,})\n.*?\n\1(?:\n+|$)",
-    re.DOTALL,
-)
-
-
 def title_from_query(query: str, limit: int = 40) -> str:
-    """Compact title derived from the user's first message."""
+    """Compact creation-time seed title derived from the user's first message."""
     text = " ".join((query or "").strip().split())
     if not text:
         return _PLACEHOLDER_TITLE
@@ -470,24 +489,151 @@ def _strip_attached_file_blocks(query: str) -> str:
         return text.strip()
 
 
-def title_from_first_message_text(
-    text: str | None,
-    fallback: str = _PLACEHOLDER_TITLE,
-) -> str:
-    """Title for a conversation list row, derived from the first message text.
+def _media_only_query(query: str) -> bool:
+    """True when the query is empty/whitespace after stripping attachment blocks,
+    or is exactly the PWA's ``(attached files)`` placeholder."""
+    remaining = _strip_attached_file_blocks(query or "")
+    collapsed = " ".join(remaining.strip().split())
+    return not collapsed or collapsed == _ATTACHED_FILES_PLACEHOLDER
 
-    Empty/whitespace → ``fallback``. Media-only (attachment blocks and/or the
-    PWA's ``(attached files)`` placeholder) → ``_MEDIA_TITLE``. Otherwise the
-    first ~40 characters of the user-visible text, word-bounded.
+
+def _normalize_title(raw: str | None, limit: int = 60) -> str:
+    """Clean an LLM (or other) title into a short list label.
+
+    Collapses whitespace, strips wrapping quotes, drops a single trailing
+    period, and truncates at a word boundary with ``…`` when over ``limit``.
+    Returns ``""`` if nothing usable remains.
     """
-    raw = text or ""
-    collapsed = " ".join(raw.strip().split())
-    if not collapsed:
-        return fallback or _PLACEHOLDER_TITLE
-    if collapsed == _ATTACHED_FILES_PLACEHOLDER:
-        return _MEDIA_TITLE
-    remaining = _strip_attached_file_blocks(raw)
-    remaining_collapsed = " ".join(remaining.strip().split())
-    if not remaining_collapsed or remaining_collapsed == _ATTACHED_FILES_PLACEHOLDER:
-        return _MEDIA_TITLE
-    return title_from_query(remaining)
+    text = " ".join((raw or "").strip().split())
+    if not text:
+        return ""
+    if (text[0] == text[-1]) and text[0] in "'\"":
+        text = text[1:-1].strip()
+    if text.endswith(".") and not text.endswith("..."):
+        text = text[:-1].rstrip()
+    if not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    space = window.rfind(" ")
+    if space > 0:
+        cut = window[:space]
+    else:
+        cut = text[: limit - 1]
+    return cut.rstrip() + "…"
+
+
+def _read_title_source(conversation_id: str) -> str | None:
+    """Return the row's ``title_source``, or None if missing/unreachable."""
+    if not conversation_id:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT title_source FROM conversations WHERE id = %s",
+                (conversation_id,),
+            )
+            row = cur.fetchone()
+            return row[0] if row else None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def maybe_generate_title(conversation_id: str) -> None:
+    """Cheap synchronous trigger: spawn a daemon worker to AI-title a seed thread.
+
+    No-ops when the id is missing, the title is already ``ai``/``user``, or a
+    generation is already in flight for this conversation. All DB failures are
+    silent (best-effort).
+    """
+    if not conversation_id:
+        return
+    try:
+        source = _read_title_source(conversation_id)
+        if source in ("ai", "user"):
+            return
+        with _title_inflight_lock:
+            if conversation_id in _title_inflight:
+                return
+            _title_inflight.add(conversation_id)
+        try:
+            threading.Thread(
+                target=_generate_title_worker,
+                args=(conversation_id,),
+                daemon=True,
+            ).start()
+        except Exception:
+            with _title_inflight_lock:
+                _title_inflight.discard(conversation_id)
+    except Exception:
+        return
+
+
+def _generate_title_worker(conversation_id: str) -> None:
+    """Background: build an AI (or media) title for a seed-titled conversation."""
+    try:
+        try:
+            source = _read_title_source(conversation_id)
+            if source in ("ai", "user"):
+                return
+
+            exchanges = conversation_exchanges(conversation_id)
+            first_text: str | None = None
+            first_idx: int | None = None
+            for i, ex in enumerate(exchanges):
+                q = ex.get("query") or ""
+                if q.strip():
+                    first_text = q
+                    first_idx = i
+                    break
+            if first_text is None:
+                return  # nothing to title — leave the seed/"New conversation"
+
+            if _media_only_query(first_text):
+                set_conversation_title(conversation_id, _MEDIA_TITLE, source="ai")
+                return
+
+            # Context from the first up-to-2 exchanges that have content.
+            parts: list[str] = []
+            total = 0
+            for ex in exchanges[first_idx : first_idx + 2]:
+                user_text = _strip_attached_file_blocks(ex.get("query") or "")
+                if not user_text.strip():
+                    continue
+                block = f"User: {user_text}"
+                resp = (ex.get("response") or "").strip()
+                if resp:
+                    if len(resp) > 600:
+                        resp = resp[:600].rstrip() + "…"
+                    block += f"\nAanya: {resp}"
+                if total + len(block) > 1500 and parts:
+                    break
+                parts.append(block)
+                total += len(block) + 2
+            context = "\n\n".join(parts)
+            if not context.strip():
+                return
+
+            from .config import load_provider
+            from .providers.base import Message
+
+            provider = load_provider()
+            resp = provider.complete(
+                messages=[Message(role="user", content=context)],
+                system=_TITLE_SYSTEM_PROMPT,
+            )
+            title = _normalize_title(resp.content if resp else None)
+            if not title:
+                return
+            set_conversation_title(conversation_id, title, source="ai")
+        except Exception as exc:
+            print(f"[conversations] warning: title generation failed: {exc}", file=sys.stderr)
+    finally:
+        with _title_inflight_lock:
+            _title_inflight.discard(conversation_id)

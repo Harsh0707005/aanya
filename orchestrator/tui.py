@@ -471,7 +471,7 @@ class AanyaTUI(App):
                 "message_count"
             ):
                 title = conv.title_from_query(first_message)
-                conv.set_conversation_title(cid, title)
+                conv.set_conversation_title(cid, title, source="seed")
                 self._current["title"] = title
                 self._set_thread_title(title)
         return cid if cid and not str(cid).startswith("local:") else None

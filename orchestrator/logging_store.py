@@ -108,6 +108,13 @@ def log_exchange(
                         (conversation_id,),
                     )
             conn.commit()
+            if conversation_id:
+                try:
+                    from .conversations import maybe_generate_title
+
+                    maybe_generate_title(conversation_id)
+                except Exception:
+                    pass
             return new_id
     except Exception as exc:
         print(f"[orchestrator] warning: failed to log exchange: {exc}", file=sys.stderr)

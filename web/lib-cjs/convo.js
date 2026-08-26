@@ -6,34 +6,6 @@ const { escapeHtml } = require('./markdown');
 
 const CONVO_PAGE_SIZE = 30;
 
-const PLACEHOLDER_TITLE = 'New conversation';
-const MEDIA_TITLE = '📎 Attachment';
-const ATTACHED_FILES_PLACEHOLDER = '(attached files)';
-const TITLE_LIMIT = 40;
-
-function titleFromFirstText(text) {
-  const raw = text || '';
-  const collapsed = raw.trim().replace(/\s+/g, ' ');
-  if (!collapsed) return PLACEHOLDER_TITLE;
-  if (collapsed === ATTACHED_FILES_PLACEHOLDER) return MEDIA_TITLE;
-
-  let remaining = raw;
-  const blockRe = /^\[Attached File: [^\]]+\]\n(`{3,})\n[\s\S]*?\n\1(?:\n+|$)/;
-  while (true) {
-    const m = remaining.match(blockRe);
-    if (!m) break;
-    remaining = remaining.slice(m[0].length);
-  }
-  remaining = remaining.trim().replace(/\s+/g, ' ');
-  if (!remaining || remaining === ATTACHED_FILES_PLACEHOLDER) return MEDIA_TITLE;
-
-  if (remaining.length <= TITLE_LIMIT) return remaining;
-  const window = remaining.slice(0, TITLE_LIMIT);
-  const space = window.lastIndexOf(' ');
-  const cut = space > 0 ? window.slice(0, space) : remaining.slice(0, TITLE_LIMIT - 1);
-  return cut.replace(/\s+$/, '') + '…';
-}
-
 function relTime(iso) {
   if (!iso) return '';
   const d = new Date(iso);
@@ -75,7 +47,6 @@ function mergeConvoPage({ existingIds, rows, hasMoreFromServer, pageSize = CONVO
 
 module.exports = {
   CONVO_PAGE_SIZE,
-  titleFromFirstText,
   relTime,
   convoItemHTML,
   shouldLoadMore,

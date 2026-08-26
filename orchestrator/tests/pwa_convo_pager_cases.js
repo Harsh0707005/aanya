@@ -82,20 +82,6 @@ console.log('# prior PWA protections intact');
 check(hasCode('stripAttachedFileBlocks'), 'image-description stripping helper still present');
 check(typeof md.stripAttachedFileBlocks === 'function', 'stripAttachedFileBlocks exported');
 
-console.log('# titleFromFirstText');
-const { titleFromFirstText } = require(path.join(WEB, 'lib-cjs/convo'));
-check(typeof titleFromFirstText === 'function', 'titleFromFirstText is exported');
-check(hasCode('export function titleFromFirstText'), 'titleFromFirstText defined in src/lib/convo.ts');
-check(hasCode('titleFromFirstText(firstText)'), 'App seeds conversation title via titleFromFirstText');
-check(titleFromFirstText('') === 'New conversation', 'empty -> "New conversation"');
-check(titleFromFirstText('   ') === 'New conversation', 'whitespace -> "New conversation"');
-check(titleFromFirstText('(attached files)') === '📎 Attachment', '"(attached files)" -> Attachment');
-check(titleFromFirstText('short title') === 'short title', 'short string returned verbatim');
-const longTitle = 'word '.repeat(20).trim();
-const truncated = titleFromFirstText(longTitle);
-check(truncated.endsWith('…'), '40+ char string truncated with …');
-check(truncated.length <= 41, 'truncated title length <= ~41');
-
 if (failed) {
   console.error(`\n${failed} pager checks FAILED`);
   process.exit(1);

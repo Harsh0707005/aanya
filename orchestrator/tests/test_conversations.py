@@ -16,7 +16,11 @@ import pytest
 from orchestrator import conversations as conv
 from orchestrator.logging_store import log_exchange
 from orchestrator.memory import history
-from orchestrator.providers.base import Message
+from orchestrator.providers.base import Message, Response
+
+# Captured at import time so tests can call the real dispatcher even when
+# ``clean_conv`` stubs ``conv.maybe_generate_title`` to suppress LLM threads.
+_REAL_MAYBE_GENERATE_TITLE = conv.maybe_generate_title
 
 
 def _db_available() -> bool:
@@ -38,9 +42,14 @@ requires_db = pytest.mark.skipif(not _db_available(), reason="DATABASE_URL not u
 
 
 @pytest.fixture
-def clean_conv():
+def clean_conv(monkeypatch):
     """Create isolated conversation rows and wipe them (plus their exchanges)
-    after the test. Never touches unrelated conversations."""
+    after the test. Never touches unrelated conversations.
+
+    Stubs ``maybe_generate_title`` so ``log_exchange`` never spawns LLM
+    title-generation threads during tests.
+    """
+    monkeypatch.setattr(conv, "maybe_generate_title", lambda cid: None)
     created: list[str] = []
     exchange_ids: list[int] = []
 
@@ -95,6 +104,7 @@ def test_create_and_list_conversation(clean_conv):
     assert match["title"] == title
     assert match["kind"] == "conversation"
     assert match["message_count"] == 0
+    assert conv._read_title_source(cid) == "seed"
 
 
 @requires_db
@@ -119,6 +129,8 @@ def test_log_exchange_writes_conversation_id_and_lists_count(clean_conv):
     rows = conv.list_conversations()
     match = next(r for r in rows if r["id"] == cid)
     assert match["message_count"] == 1
+    # Stored title is unchanged (title generation stubbed in clean_conv).
+    assert match["title"] == "count-me"
 
 
 @requires_db
@@ -170,6 +182,7 @@ def test_voice_day_group_and_upgrade(clean_conv):
         )
     )
     assert cid
+    assert conv._read_title_source(cid) == "seed"
     upgraded = conv.conversation_exchanges(cid)
     upgraded_queries = {e["query"] for e in upgraded}
     assert f"{marker}-one" in upgraded_queries
@@ -235,6 +248,14 @@ def test_set_conversation_title(clean_conv):
     rows = conv.list_conversations()
     match = next(r for r in rows if r["id"] == cid)
     assert match["title"] == "Renamed"
+    assert conv._read_title_source(cid) == "user"
+
+    assert conv.set_conversation_title(cid, "Seed again", source="seed")
+    assert conv._read_title_source(cid) == "seed"
+    assert conv.set_conversation_title(cid, "AI title", source="ai")
+    assert conv._read_title_source(cid) == "ai"
+    match = next(r for r in conv.list_conversations() if r["id"] == cid)
+    assert match["title"] == "AI title"
 
 
 def test_title_from_query_truncates():
@@ -246,11 +267,23 @@ def test_title_from_query_truncates():
     assert conv.title_from_query("   ") == conv._PLACEHOLDER_TITLE
 
 
-def test_title_from_first_message_text_pure():
-    assert conv.title_from_first_message_text("") == conv._PLACEHOLDER_TITLE
-    assert conv.title_from_first_message_text("   ") == conv._PLACEHOLDER_TITLE
-    assert conv.title_from_first_message_text(None, fallback="Stored") == "Stored"
-    assert conv.title_from_first_message_text("(attached files)") == conv._MEDIA_TITLE
+def test_normalize_title_pure():
+    assert conv._normalize_title(None) == ""
+    assert conv._normalize_title("   ") == ""
+    assert conv._normalize_title('"Project Planning"') == "Project Planning"
+    assert conv._normalize_title("'Weekly Sync.'") == "Weekly Sync"
+    assert conv._normalize_title("  too   many   spaces  ") == "too many spaces"
+    long = "alpha beta gamma delta epsilon zeta eta theta"
+    titled = conv._normalize_title(long, limit=20)
+    assert titled.endswith("…")
+    assert len(titled) <= 20
+    assert " " not in titled[-2:] or titled.endswith("…")
+    # Hard cut when no space in the window.
+    assert conv._normalize_title("abcdefghijklmnopqrstuvwxyz", limit=10) == "abcdefghi…"
+
+
+def test_media_only_query_pure():
+    assert conv._media_only_query("(attached files)") is True
     media = (
         "[Attached File: notes.txt]\n"
         "```\n"
@@ -258,64 +291,73 @@ def test_title_from_first_message_text_pure():
         "```\n"
         "(attached files)"
     )
-    assert conv.title_from_first_message_text(media) == conv._MEDIA_TITLE
-    long = "word " * 20  # well over 40 chars
-    titled = conv.title_from_first_message_text(long)
-    assert titled.endswith("…")
-    assert len(titled) <= 41
+    assert conv._media_only_query(media) is True
+    assert conv._media_only_query(
+        "[Attached File: photo.png]\n"
+        "```\n"
+        "(Binary file attached: photo.png, type image/png, 12 bytes — "
+        "content not inlined; only metadata is available.)\n"
+        "```\n"
+    ) is True
+    assert conv._media_only_query("please review this") is False
+    assert conv._media_only_query(
+        "[Attached File: notes.txt]\n"
+        "```\n"
+        "x\n"
+        "```\n"
+        "please review this"
+    ) is False
 
 
 @requires_db
-def test_list_title_from_first_message_overrides_stored(clean_conv):
+def test_generate_title_worker_sets_ai_title(clean_conv, monkeypatch):
     track_cid, track_ex = clean_conv
-    cid = track_cid(conv.create_conversation("Old summary", source="tui"))
+
+    class FakeProvider:
+        def complete(self, messages, tools=None, system=None):
+            return Response(model="test", content="Project Planning Chat")
+
+    monkeypatch.setattr("orchestrator.config.load_provider", lambda: FakeProvider())
+
+    cid = track_cid(conv.create_conversation("Seed title", source="tui"))
     track_ex(
         log_exchange(
             "TestProvider",
             "test",
-            "Hello world, this is my first message",
-            "ok",
+            "Let's plan the Q3 roadmap for the product launch",
+            "Sure, here is a draft plan.",
             source="tui",
             conversation_id=cid,
         )
     )
+    assert conv._read_title_source(cid) == "seed"
+    conv._generate_title_worker(cid)
+    assert conv._read_title_source(cid) == "ai"
     match = next(r for r in conv.list_conversations() if r["id"] == cid)
-    assert match["title"] == "Hello world, this is my first message"
+    assert match["title"] == "Project Planning Chat"
+
+    # Calling again does nothing (source='ai' guard).
+    class BoomProvider:
+        def complete(self, messages, tools=None, system=None):
+            raise AssertionError("should not call provider again")
+
+    monkeypatch.setattr("orchestrator.config.load_provider", lambda: BoomProvider())
+    conv._generate_title_worker(cid)
+    match = next(r for r in conv.list_conversations() if r["id"] == cid)
+    assert match["title"] == "Project Planning Chat"
 
 
 @requires_db
-def test_list_title_skips_whitespace_first_exchange(clean_conv):
+def test_generate_title_worker_media_only(clean_conv, monkeypatch):
     track_cid, track_ex = clean_conv
-    cid = track_cid(conv.create_conversation("Old summary", source="tui"))
-    import psycopg
 
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO exchanges (provider, model, query, response, conversation_id) "
-                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                ("TestProvider", "test", "   \n  ", "skip", cid),
-            )
-            track_ex(cur.fetchone()[0])
-        conn.commit()
-    track_ex(
-        log_exchange(
-            "TestProvider",
-            "test",
-            "Second message is the real start",
-            "ok",
-            source="tui",
-            conversation_id=cid,
-        )
-    )
-    match = next(r for r in conv.list_conversations() if r["id"] == cid)
-    assert match["title"] == "Second message is the real start"
+    class BoomProvider:
+        def complete(self, messages, tools=None, system=None):
+            raise AssertionError("media-only must not call the provider")
 
+    monkeypatch.setattr("orchestrator.config.load_provider", lambda: BoomProvider())
 
-@requires_db
-def test_list_title_media_only_first_exchange(clean_conv):
-    track_cid, track_ex = clean_conv
-    cid = track_cid(conv.create_conversation("Old summary", source="tui"))
+    cid = track_cid(conv.create_conversation("Seed title", source="tui"))
     media_query = (
         "[Attached File: photo.png]\n"
         "```\n"
@@ -334,17 +376,78 @@ def test_list_title_media_only_first_exchange(clean_conv):
             conversation_id=cid,
         )
     )
+    conv._generate_title_worker(cid)
+    assert conv._read_title_source(cid) == "ai"
     match = next(r for r in conv.list_conversations() if r["id"] == cid)
     assert match["title"] == conv._MEDIA_TITLE
 
 
 @requires_db
-def test_list_title_empty_conversation_keeps_stored(clean_conv):
-    track_cid, _ = clean_conv
-    cid = track_cid(conv.create_conversation("Seeded client title", source="tui"))
+def test_generate_title_worker_respects_user_source(clean_conv, monkeypatch):
+    track_cid, track_ex = clean_conv
+
+    class BoomProvider:
+        def complete(self, messages, tools=None, system=None):
+            raise AssertionError("user title must not be overwritten")
+
+    monkeypatch.setattr("orchestrator.config.load_provider", lambda: BoomProvider())
+
+    cid = track_cid(conv.create_conversation("Seed", source="tui"))
+    assert conv.set_conversation_title(cid, "My Manual Name", source="user")
+    track_ex(
+        log_exchange(
+            "TestProvider",
+            "test",
+            "something about planning",
+            "ok",
+            source="tui",
+            conversation_id=cid,
+        )
+    )
+    conv._generate_title_worker(cid)
+    assert conv._read_title_source(cid) == "user"
     match = next(r for r in conv.list_conversations() if r["id"] == cid)
-    assert match["title"] == "Seeded client title"
-    assert match["message_count"] == 0
+    assert match["title"] == "My Manual Name"
+
+
+@requires_db
+def test_maybe_generate_title_dispatches_only_for_seed(clean_conv, monkeypatch):
+    track_cid, _ = clean_conv
+    seen: list[str] = []
+    monkeypatch.setattr(conv, "_generate_title_worker", lambda cid: seen.append(cid))
+
+    class ImmediateThread:
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+            self._target = target
+            self._args = args or ()
+
+        def start(self):
+            if self._target:
+                self._target(*self._args)
+
+    monkeypatch.setattr(conv.threading, "Thread", ImmediateThread)
+
+    cid_seed = track_cid(conv.create_conversation("Seed", source="tui"))
+    with conv._title_inflight_lock:
+        conv._title_inflight.discard(cid_seed)
+    _REAL_MAYBE_GENERATE_TITLE(cid_seed)
+    assert seen == [cid_seed]
+
+    cid_ai = track_cid(conv.create_conversation("AI already", source="tui"))
+    conv.set_conversation_title(cid_ai, "Done", source="ai")
+    seen.clear()
+    with conv._title_inflight_lock:
+        conv._title_inflight.discard(cid_ai)
+    _REAL_MAYBE_GENERATE_TITLE(cid_ai)
+    assert seen == []
+
+    cid_user = track_cid(conv.create_conversation("User already", source="tui"))
+    conv.set_conversation_title(cid_user, "Mine", source="user")
+    seen.clear()
+    with conv._title_inflight_lock:
+        conv._title_inflight.discard(cid_user)
+    _REAL_MAYBE_GENERATE_TITLE(cid_user)
+    assert seen == []
 
 
 def test_store_degrades_without_database(monkeypatch):
@@ -363,6 +466,8 @@ def test_store_degrades_without_database(monkeypatch):
     )
     assert conv.set_conversation_title("x", "y") is False
     assert history.turns_for_conversation("missing") == []
+    # Trigger is a silent no-op with no DB.
+    conv.maybe_generate_title("x")
 
 
 def test_log_exchange_accepts_conversation_id_kwarg_without_db(monkeypatch):
