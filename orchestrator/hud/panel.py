@@ -379,6 +379,17 @@ class PanelView(NSVisualEffectView):
         if self._owner._compact:
             self._owner.begin_pill_gesture(event, "none")
             return
+        # Keyboard mode turns off movableByWindowBackground so the text field
+        # / field editor can receive clicks. Chrome still has to be draggable
+        # — hand the event to the window when AppKit isn't doing it for us.
+        # Subviews (field, buttons, scroll) get hit-tested first, so this only
+        # runs for empty frosted chrome.
+        try:
+            window = self.window()
+            if window is not None and not window.isMovableByWindowBackground():
+                window.performWindowDragWithEvent_(event)
+        except Exception:  # noqa: BLE001 — drag is best-effort
+            pass
         self._owner.click()
 
     def mouseDragged_(self, event):
@@ -402,6 +413,85 @@ class KeyableHudPanel(NSPanel):
 
     def canBecomeKeyWindow(self):
         return True
+
+
+# NSEventTypeKeyDown / modifier flag bits — spelled out like the other AppKit
+# constants above so we don't depend on which names a given PyObjC exports.
+_EVENT_KEY_DOWN = 10
+_MOD_COMMAND = 1 << 20
+_MOD_SHIFT = 1 << 17
+_MOD_DEVICE_INDEPENDENT = 0xFFFF0000
+
+
+class KeyboardInputField(NSTextField):
+    """Typed-command field that accepts Cmd+V/C/X/A without an Edit menu.
+
+    The HUD runs under ``NSApplicationActivationPolicyAccessory`` and never
+    installs a main menu, so Cocoa has nowhere to bind the standard Edit key
+    equivalents. Plain typing still reaches the field editor via ``keyDown:``,
+    but Cmd+V (and copy/cut/select-all) are silent no-ops — exactly the
+    reported paste bug. Map those equivalents to the first-responder actions
+    here so paste lands in the field and survives Enter → submit.
+
+    Mouse handling is also custom: the panel is
+    ``movableByWindowBackground`` and this field is bezel-/background-less, so
+    AppKit otherwise treats clicks (and the field editor's clicks) as window
+    drags — no refocus after blur, no click-to-place-caret. Initial focus only
+    worked because ``_focus_keyboard_field`` activated the app programmatically;
+    a later click never repeated that step under accessory policy.
+    """
+
+    def acceptsFirstMouse_(self, event):
+        # First click on an inactive accessory panel should hit the field,
+        # not merely order the window front without engaging the editor.
+        return True
+
+    def mouseDownCanMoveWindow(self):
+        # Bezel-less / no-fill fields look like chrome to movable-by-background.
+        return False
+
+    def mouseDown_(self, event):
+        # Same activate+key path as _focus_keyboard_field: after the field
+        # resigns (click elsewhere / another app), a plain click will not make
+        # an accessory panel key again, so makeFirstResponder_ would no-op and
+        # the caret would never move. Do not selectText_ here — that would
+        # select-all and defeat click-to-position; super places the caret.
+        try:
+            window = self.window()
+            if window is not None:
+                NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+                window.makeKeyAndOrderFront_(None)
+                window.makeFirstResponder_(self)
+        except Exception as exc:  # noqa: BLE001 — HUD must never break voice
+            print(f"[hud] keyboard field mouseDown failed: {exc}", file=sys.stderr, flush=True)
+        return objc.super(KeyboardInputField, self).mouseDown_(event)
+
+    def performKeyEquivalent_(self, event):
+        try:
+            if int(event.type()) == _EVENT_KEY_DOWN:
+                flags = int(event.modifierFlags()) & _MOD_DEVICE_INDEPENDENT
+                chars = str(event.charactersIgnoringModifiers() or "").lower()
+                app = NSApplication.sharedApplication()
+                action = None
+                if flags == _MOD_COMMAND:
+                    action = {
+                        "v": "paste:",
+                        "c": "copy:",
+                        "x": "cut:",
+                        "a": "selectAll:",
+                        "z": "undo:",
+                    }.get(chars)
+                elif flags == (_MOD_COMMAND | _MOD_SHIFT) and chars == "z":
+                    action = "redo:"
+                if action and app.sendAction_to_from_(action, None, self):
+                    return True
+        except Exception as exc:  # noqa: BLE001 — HUD must never break voice
+            print(
+                f"[hud] keyboard field keyEquivalent failed: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return objc.super(KeyboardInputField, self).performKeyEquivalent_(event)
 
 
 class KeyboardFieldDelegate(objc.lookUpClass("NSObject")):
@@ -862,7 +952,9 @@ class HudPanel:
         # the footer to the left of the keyboard button; live typing shows here.
         # Borderless / no bezel / no focus ring / no fill so it reads as plain
         # text on the frosted HUD rather than a boxed form control.
-        self._kb_field = NSTextField.alloc().initWithFrame_(
+        # KeyboardInputField (not stock NSTextField): accessory apps have no
+        # Edit menu, so Cmd+V must be wired explicitly — see that class.
+        self._kb_field = KeyboardInputField.alloc().initWithFrame_(
             NSMakeRect(_PAD, _PAD, _PANEL_W - 2 * _PAD - _CTRL_SIZE - 8, _CTRL_SIZE)
         )
         self._kb_field.setBezeled_(False)
@@ -1747,13 +1839,17 @@ class HudPanel:
         self._kb_btn.setNeedsDisplay_(True)
         # Non-activating panels can't become key. Drop that bit for the
         # duration of typing so the field editor can receive keystrokes;
-        # restored on exit. Focus is deferred one run-loop tick so the
+        # restored on exit. Also disable movable-by-background: with it on,
+        # clicks on this bezel-less field (and its field editor) are treated
+        # as window drags — PanelView.mouseDown_ takes over chrome dragging
+        # while this is off. Focus is deferred one run-loop tick so the
         # keyboard-button mouse-up does not immediately steal first-responder
         # back from the field.
         try:
             self._kb_saved_style = self._panel.styleMask()
             self._panel.setStyleMask_(_STYLE_BORDERLESS)
             self._panel.setBecomesKeyOnlyIfNeeded_(False)
+            self._panel.setMovableByWindowBackground_(False)
         except Exception as exc:  # noqa: BLE001
             print(f"[hud] keyboard focus prep failed: {exc}", file=sys.stderr, flush=True)
             return
@@ -1833,6 +1929,10 @@ class HudPanel:
                     _STYLE_BORDERLESS | _STYLE_NONACTIVATING_PANEL
                 )
             self._panel.setBecomesKeyOnlyIfNeeded_(True)
+            # Compact mode manages its own drag gestures; full HUD uses
+            # movable-by-background again now that the field is gone.
+            if not self._compact:
+                self._panel.setMovableByWindowBackground_(True)
         except Exception as exc:  # noqa: BLE001
             print(f"[hud] keyboard leave failed: {exc}", file=sys.stderr, flush=True)
         if was:

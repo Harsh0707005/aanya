@@ -787,6 +787,18 @@ def test_hud_keyboard_button_wires_shared_flag_and_submit():
     # Borderless NSPanel must allow key status or focus silently fails.
     assert "canBecomeKeyWindow" in src
     assert "KeyableHudPanel" in src
+    # Accessory policy has no Edit menu — Cmd+V must be wired on the field.
+    assert "KeyboardInputField" in src
+    assert "performKeyEquivalent_" in src
+    assert '"paste:"' in src or "'paste:'" in src
+    # Clicks must re-key the accessory panel and not start a window drag
+    # (movable-by-background + bezel-less field otherwise eats refocus /
+    # click-to-caret). Chrome dragging is handed off in PanelView while
+    # keyboard mode disables movableByWindowBackground.
+    assert "acceptsFirstMouse_" in src
+    assert "mouseDownCanMoveWindow" in src
+    assert "performWindowDragWithEvent_" in src
+    assert "setMovableByWindowBackground_(False)" in src
     # Minimal field chrome — not a boxed bezel.
     assert "setBezeled_(False)" in src
     assert "setBordered_(False)" in src
