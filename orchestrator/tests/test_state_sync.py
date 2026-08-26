@@ -1146,6 +1146,84 @@ def test_entities_name_lower_collision_does_not_abort_batch_and_remaps_dependent
     # when the tracked entity/memory rows are deleted in fixture teardown.
 
 
+@requires_db
+def test_stale_composite_ref_mapping_self_heals_instead_of_reclobbering(sync_env):
+    """Regression: a composite-pk reference row (memory_entities.entity_id ->
+    entities) whose OWN mapping was cached BEFORE the referenced entity got
+    remapped (e.g. renamed and merged into an existing "hud" entity — the
+    exact scenario the collision fallback above handles) kept re-inserting
+    with the STALE, no-longer-valid entity id FOREVER, even after the
+    entities-level mapping had already been corrected — because the
+    "known mapping" branch trusted a cached composite key over the row's own
+    freshly remapped reference columns. Live failure, reproduced exactly:
+    memory_entities id=1000949:948 kept failing its FK check on every single
+    retry with the identical error, never advancing, even with the entities
+    collision itself already fixed and persisted.
+    """
+    marker, tracked, _ = sync_env
+    state = ss.empty_state()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO entities (name, type, summary) VALUES (%s, 'project', 'sync-test') RETURNING id",
+                (f"{marker}-hud",),
+            )
+            local_entity_id = cur.fetchone()[0]
+            tracked["entities"].append(local_entity_id)
+            cur.execute(
+                "INSERT INTO memories (type, content, embedding) VALUES (%s, %s, %s) RETURNING id",
+                ("fact", f"{marker} memory", [0.0] * 8),
+            )
+            local_memory_id = cur.fetchone()[0]
+            tracked["memories"].append(local_memory_id)
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 91000 FROM entities")
+            remote_entity_id = cur.fetchone()[0]
+        conn.commit()
+        tracked["entities"].append(remote_entity_id)
+
+        # entities-level remap already resolved+persisted (simulates the
+        # collision fallback having already run in an EARLIER sync).
+        state.setdefault("map", {}).setdefault("entities", {})[
+            str(remote_entity_id)
+        ] = str(local_entity_id)
+        # ...but the DEPENDENT memory_entities row's own composite mapping
+        # is STALE — cached back when entity_id was still self-mapped, i.e.
+        # before it was ever remapped. This is the exact shape found on the
+        # live server's persisted sync_state.json.
+        raw_key = f"{local_memory_id}:{remote_entity_id}"
+        state.setdefault("map", {}).setdefault("memory_entities", {})[
+            raw_key
+        ] = raw_key
+
+        push = {
+            "memory_entities": [
+                {"memory_id": str(local_memory_id), "entity_id": str(remote_entity_id)}
+            ],
+        }
+        result = ss.apply_push(conn, push, state, tables=ss.TABLES)
+        conn.commit()
+
+        assert result["memory_entities"]["failed"] == 0
+        assert result["memory_entities"]["applied"] == 1
+        # The row must land under the CURRENT (remapped) local entity id.
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM memory_entities WHERE memory_id = %s AND entity_id = %s",
+                (local_memory_id, local_entity_id),
+            )
+            assert cur.fetchone()[0] == 1
+
+        # The cache itself must self-heal — no longer point at the stale id —
+        # so this correction doesn't have to be redone on every future sync.
+        assert state["map"]["memory_entities"][raw_key] == f"{local_memory_id}:{local_entity_id}"
+
+        # A second apply with the now-healed cache is a clean idempotent
+        # no-op, not a repeat failure.
+        result2 = ss.apply_push(conn, push, state, tables=ss.TABLES)
+        conn.commit()
+        assert result2["memory_entities"] == {"applied": 0, "skipped": 1, "failed": 0}
+
+
 # --------------------------------------------------------------------------
 # schema drift (2026-08-26 incident: conversations.title_source missing
 # locally because nothing but conversations.py's own _connect() ever

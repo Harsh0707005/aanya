@@ -737,6 +737,27 @@ def apply_rows(
                         if cfg["id_type"] == "composite":
                             parts = str(mapped_local).split(":")
                             pk_vals = {c: parts[i] for i, c in enumerate(cfg["pk"])}
+                            # A composite pk column that is ALSO a reference
+                            # column (e.g. memory_entities.entity_id ->
+                            # entities) can go stale: this composite mapping
+                            # may have been cached back when the referenced
+                            # row (entity_id) was still self-mapped, and the
+                            # referenced table can be remapped LATER (its row
+                            # renamed/merged into an existing one — see the
+                            # entities collision fallback above). Real
+                            # incident: a memory_entities row cached as
+                            # "1000949:948" kept re-inserting with the STALE
+                            # raw entity_id 948 forever, even after 948 had
+                            # since been correctly remapped to 920 — because
+                            # this branch trusted the cached split over the
+                            # CURRENT map. `row` was just remapped against
+                            # `combined` (the current map) a moment ago, so
+                            # its value for any such column is always
+                            # up-to-date — prefer it over the cached part.
+                            ref_cols = {c for c, _ in _REF_COLUMNS.get(table, [])}
+                            for c in cfg["pk"]:
+                                if c in ref_cols and c in row:
+                                    pk_vals[c] = str(row[c])
                         else:
                             pk_vals = {cfg["pk"][0]: mapped_local}
                         local = _fetch_row_by_pk(cur, table, pk_vals, tables)
@@ -754,7 +775,17 @@ def apply_rows(
                                 applied += 1
                             else:
                                 skipped += 1
-                        deltas[remote_key] = str(mapped_local)
+                        # Re-derive the cached composite key from the
+                        # (possibly just-corrected) pk_vals, not the raw
+                        # mapped_local string, so a corrected mapping
+                        # self-heals in the persisted map instead of needing
+                        # the same correction applied on every future retry.
+                        if cfg["id_type"] == "composite":
+                            deltas[remote_key] = ":".join(
+                                str(pk_vals[c]) for c in cfg["pk"]
+                            )
+                        else:
+                            deltas[remote_key] = str(mapped_local)
                         continue
 
                     # Step 3: no map entry
