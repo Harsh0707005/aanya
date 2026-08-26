@@ -8,6 +8,37 @@ import type { Conversation } from './types';
 
 export const CONVO_PAGE_SIZE = 30;
 
+const PLACEHOLDER_TITLE = 'New conversation';
+const MEDIA_TITLE = '📎 Attachment';
+const ATTACHED_FILES_PLACEHOLDER = '(attached files)';
+const TITLE_LIMIT = 40;
+
+/** Compact list title from the first message text (mirrors server helper). */
+export function titleFromFirstText(text: string): string {
+  const raw = text || '';
+  const collapsed = raw.trim().replace(/\s+/g, ' ');
+  if (!collapsed) return PLACEHOLDER_TITLE;
+  if (collapsed === ATTACHED_FILES_PLACEHOLDER) return MEDIA_TITLE;
+
+  // Strip leading [Attached File: …] fenced blocks (same shape as
+  // attachments.display_query / the Python title_from_first_message_text).
+  let remaining = raw;
+  const blockRe = /^\[Attached File: [^\]]+\]\n(`{3,})\n[\s\S]*?\n\1(?:\n+|$)/;
+  while (true) {
+    const m = remaining.match(blockRe);
+    if (!m) break;
+    remaining = remaining.slice(m[0].length);
+  }
+  remaining = remaining.trim().replace(/\s+/g, ' ');
+  if (!remaining || remaining === ATTACHED_FILES_PLACEHOLDER) return MEDIA_TITLE;
+
+  if (remaining.length <= TITLE_LIMIT) return remaining;
+  const window = remaining.slice(0, TITLE_LIMIT);
+  const space = window.lastIndexOf(' ');
+  const cut = space > 0 ? window.slice(0, space) : remaining.slice(0, TITLE_LIMIT - 1);
+  return cut.replace(/\s+$/, '') + '…';
+}
+
 export function relTime(iso: string | null | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);

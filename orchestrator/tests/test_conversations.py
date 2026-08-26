@@ -246,6 +246,107 @@ def test_title_from_query_truncates():
     assert conv.title_from_query("   ") == conv._PLACEHOLDER_TITLE
 
 
+def test_title_from_first_message_text_pure():
+    assert conv.title_from_first_message_text("") == conv._PLACEHOLDER_TITLE
+    assert conv.title_from_first_message_text("   ") == conv._PLACEHOLDER_TITLE
+    assert conv.title_from_first_message_text(None, fallback="Stored") == "Stored"
+    assert conv.title_from_first_message_text("(attached files)") == conv._MEDIA_TITLE
+    media = (
+        "[Attached File: notes.txt]\n"
+        "```\n"
+        "hello\n"
+        "```\n"
+        "(attached files)"
+    )
+    assert conv.title_from_first_message_text(media) == conv._MEDIA_TITLE
+    long = "word " * 20  # well over 40 chars
+    titled = conv.title_from_first_message_text(long)
+    assert titled.endswith("…")
+    assert len(titled) <= 41
+
+
+@requires_db
+def test_list_title_from_first_message_overrides_stored(clean_conv):
+    track_cid, track_ex = clean_conv
+    cid = track_cid(conv.create_conversation("Old summary", source="tui"))
+    track_ex(
+        log_exchange(
+            "TestProvider",
+            "test",
+            "Hello world, this is my first message",
+            "ok",
+            source="tui",
+            conversation_id=cid,
+        )
+    )
+    match = next(r for r in conv.list_conversations() if r["id"] == cid)
+    assert match["title"] == "Hello world, this is my first message"
+
+
+@requires_db
+def test_list_title_skips_whitespace_first_exchange(clean_conv):
+    track_cid, track_ex = clean_conv
+    cid = track_cid(conv.create_conversation("Old summary", source="tui"))
+    import psycopg
+
+    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO exchanges (provider, model, query, response, conversation_id) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                ("TestProvider", "test", "   \n  ", "skip", cid),
+            )
+            track_ex(cur.fetchone()[0])
+        conn.commit()
+    track_ex(
+        log_exchange(
+            "TestProvider",
+            "test",
+            "Second message is the real start",
+            "ok",
+            source="tui",
+            conversation_id=cid,
+        )
+    )
+    match = next(r for r in conv.list_conversations() if r["id"] == cid)
+    assert match["title"] == "Second message is the real start"
+
+
+@requires_db
+def test_list_title_media_only_first_exchange(clean_conv):
+    track_cid, track_ex = clean_conv
+    cid = track_cid(conv.create_conversation("Old summary", source="tui"))
+    media_query = (
+        "[Attached File: photo.png]\n"
+        "```\n"
+        "(Binary file attached: photo.png, type image/png, 12 bytes — "
+        "content not inlined; only metadata is available.)\n"
+        "```\n"
+        "(attached files)"
+    )
+    track_ex(
+        log_exchange(
+            "TestProvider",
+            "test",
+            media_query,
+            "ok",
+            source="tui",
+            conversation_id=cid,
+        )
+    )
+    match = next(r for r in conv.list_conversations() if r["id"] == cid)
+    assert match["title"] == conv._MEDIA_TITLE
+
+
+@requires_db
+def test_list_title_empty_conversation_keeps_stored(clean_conv):
+    track_cid, _ = clean_conv
+    cid = track_cid(conv.create_conversation("Seeded client title", source="tui"))
+    match = next(r for r in conv.list_conversations() if r["id"] == cid)
+    assert match["title"] == "Seeded client title"
+    assert match["message_count"] == 0
+
+
 def test_store_degrades_without_database(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     assert conv.create_conversation("x") is None

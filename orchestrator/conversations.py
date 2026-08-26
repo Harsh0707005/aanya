@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextvars
 import datetime as _dt
 import os
+import re
 import sys
 import threading
 import uuid
@@ -248,7 +249,12 @@ def list_conversations(limit: int | None = None, offset: int = 0) -> list[dict]:
         with conn.cursor() as cur:
             sql = """
                 SELECT c.id, c.title, c.updated_at, c.source,
-                       COUNT(e.id) AS message_count
+                       COUNT(e.id) AS message_count,
+                       (SELECT x.query FROM exchanges x
+                        WHERE x.conversation_id = c.id
+                          AND btrim(x.query, E' \t\n\r') <> ''
+                        ORDER BY x.created_at ASC, x.id ASC
+                        LIMIT 1) AS first_query
                 FROM conversations c
                 LEFT JOIN exchanges e ON e.conversation_id = c.id
                 GROUP BY c.id, c.title, c.updated_at, c.source
@@ -263,7 +269,7 @@ def list_conversations(limit: int | None = None, offset: int = 0) -> list[dict]:
                 {
                     "id": r[0],
                     "kind": "conversation",
-                    "title": r[1],
+                    "title": title_from_first_message_text(r[5], fallback=r[1]),
                     "updated_at": r[2],
                     "source": r[3],
                     "message_count": int(r[4]),
@@ -419,11 +425,69 @@ def upgrade_day_to_conversation(
         conn.close()
 
 
-def title_from_query(query: str, limit: int = 60) -> str:
+_MEDIA_TITLE = "📎 Attachment"
+_ATTACHED_FILES_PLACEHOLDER = "(attached files)"
+
+# Same shape as attachments._ATTACHED_FILE_BLOCK_RE — kept local so a failed
+# import of attachments never breaks conversation listing.
+_ATTACHED_FILE_BLOCK_RE = re.compile(
+    r"^\[Attached File: [^\]]+\]\n(`{3,})\n.*?\n\1(?:\n+|$)",
+    re.DOTALL,
+)
+
+
+def title_from_query(query: str, limit: int = 40) -> str:
     """Compact title derived from the user's first message."""
     text = " ".join((query or "").strip().split())
     if not text:
         return _PLACEHOLDER_TITLE
     if len(text) <= limit:
         return text
-    return text[: limit - 1].rstrip() + "…"
+    # Prefer a word boundary at/before the limit; hard-cut only when there
+    # is no space in the window (keeps len(result) <= limit).
+    window = text[:limit]
+    space = window.rfind(" ")
+    if space > 0:
+        cut = window[:space]
+    else:
+        cut = text[: limit - 1]
+    return cut.rstrip() + "…"
+
+
+def _strip_attached_file_blocks(query: str) -> str:
+    """Strip leading ``[Attached File: …]`` fenced blocks from a stored query."""
+    try:
+        from orchestrator.attachments import display_query
+
+        return display_query(query)
+    except Exception:
+        text = query or ""
+        while True:
+            match = _ATTACHED_FILE_BLOCK_RE.match(text)
+            if not match:
+                break
+            text = text[match.end() :]
+        return text.strip()
+
+
+def title_from_first_message_text(
+    text: str | None,
+    fallback: str = _PLACEHOLDER_TITLE,
+) -> str:
+    """Title for a conversation list row, derived from the first message text.
+
+    Empty/whitespace → ``fallback``. Media-only (attachment blocks and/or the
+    PWA's ``(attached files)`` placeholder) → ``_MEDIA_TITLE``. Otherwise the
+    first ~40 characters of the user-visible text, word-bounded.
+    """
+    raw = text or ""
+    collapsed = " ".join(raw.strip().split())
+    if not collapsed:
+        return fallback or _PLACEHOLDER_TITLE
+    if collapsed == _ATTACHED_FILES_PLACEHOLDER:
+        return _MEDIA_TITLE
+    remaining = _strip_attached_file_blocks(raw)
+    remaining_collapsed = " ".join(remaining.strip().split())
+    if not remaining_collapsed or remaining_collapsed == _ATTACHED_FILES_PLACEHOLDER:
+        return _MEDIA_TITLE
+    return title_from_query(remaining)
