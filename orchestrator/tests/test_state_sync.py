@@ -1055,3 +1055,200 @@ def test_run_sync_does_not_advance_received_watermark_on_partial_local_apply(
     assert result["ok"] is True
     saved = ss.load_state(state_path)
     assert saved["watermarks"]["received"].get("memory_entities") is None
+
+
+# --------------------------------------------------------------------------
+# entities_name_lower_idx collision (2026-08-26 incident)
+# --------------------------------------------------------------------------
+
+
+@requires_db
+def test_entities_name_lower_collision_does_not_abort_batch_and_remaps_dependents(
+    sync_env,
+):
+    """Regression: two sides independently create an entity with the same
+    name (e.g. "hud") under different ids. Live failure: the remote id was
+    left unmapped forever ("unique skip entities id=920: ..."), so every
+    dependent row in the SAME batch referencing it (memory_entities) then
+    failed its own FK check ("Key (entity_id)=(920) is not present"), and
+    the whole batch permanently failed to advance its watermark on every
+    subsequent sync run.
+    """
+    marker, tracked, _ = sync_env
+    state = ss.empty_state()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            # Local entity that will collide by name (case-insensitively).
+            cur.execute(
+                "INSERT INTO entities (name, type, summary) VALUES (%s, 'project', 'sync-test') RETURNING id",
+                (f"{marker}-Hud",),
+            )
+            local_entity_id = cur.fetchone()[0]
+            tracked["entities"].append(local_entity_id)
+
+            # A real local memory row to attach the (remapped) entity to.
+            cur.execute(
+                "INSERT INTO memories (type, content, embedding) VALUES (%s, %s, %s) RETURNING id",
+                ("fact", f"{marker} memory", [0.0] * 8),
+            )
+            local_memory_id = cur.fetchone()[0]
+            tracked["memories"].append(local_memory_id)
+
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 90000 FROM entities")
+            remote_entity_id = cur.fetchone()[0]
+        conn.commit()
+        tracked["entities"].append(remote_entity_id)
+
+        push = {
+            "entities": [
+                {
+                    "id": str(remote_entity_id),
+                    "name": f"{marker}-hud",  # lower() collides with local
+                    "type": "project",
+                    "summary": "sync-test remote",
+                }
+            ],
+            "memory_entities": [
+                {
+                    "memory_id": str(local_memory_id),
+                    "entity_id": str(remote_entity_id),
+                }
+            ],
+        }
+        result = ss.apply_push(conn, push, state, tables=ss.TABLES)
+        conn.commit()
+
+        # The colliding entity must map to the EXISTING local row, not fail.
+        assert state["map"]["entities"][str(remote_entity_id)] == str(local_entity_id)
+        assert result["entities"]["failed"] == 0
+
+        # The dependent memory_entities row must land under the REMAPPED
+        # local entity id — not fail with a dangling FK, and not be
+        # attempted against the nonexistent remote id.
+        assert result["memory_entities"]["failed"] == 0
+        assert result["memory_entities"]["applied"] >= 1
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM memory_entities WHERE memory_id = %s AND entity_id = %s",
+                (local_memory_id, local_entity_id),
+            )
+            assert cur.fetchone()[0] == 1
+            cur.execute(
+                "SELECT COUNT(*) FROM memory_entities WHERE entity_id = %s",
+                (remote_entity_id,),
+            )
+            assert cur.fetchone()[0] == 0
+            # Transaction still usable after the conflict.
+            cur.execute("SELECT 1")
+            assert cur.fetchone()[0] == 1
+
+    # Cleanup of the memory_entities join row happens via ON DELETE CASCADE
+    # when the tracked entity/memory rows are deleted in fixture teardown.
+
+
+# --------------------------------------------------------------------------
+# schema drift (2026-08-26 incident: conversations.title_source missing
+# locally because nothing but conversations.py's own _connect() ever
+# applied its migration, and a standalone `aanya sync` never called that)
+# --------------------------------------------------------------------------
+
+
+def test_ensure_owning_schemas_calls_each_owning_module(monkeypatch):
+    calls = []
+
+    class _Fake:
+        def __init__(self, name):
+            self.__name__ = name
+
+        def _ensure_schema(self, conn):
+            calls.append((self.__name__, conn))
+
+    fake_conversations = _Fake("orchestrator.conversations")
+    fake_memory_store = _Fake("orchestrator.memory.store")
+    fake_workflows_store = _Fake("orchestrator.workflows.store")
+
+    monkeypatch.setattr(ss, "_connect", ss._connect)  # sanity: not shadowed
+    import orchestrator.conversations as real_conversations
+    import orchestrator.memory.store as real_memory_store
+    import orchestrator.workflows.store as real_workflows_store
+
+    monkeypatch.setattr(real_conversations, "_ensure_schema", fake_conversations._ensure_schema)
+    monkeypatch.setattr(real_memory_store, "_ensure_schema", fake_memory_store._ensure_schema)
+    monkeypatch.setattr(real_workflows_store, "_ensure_schema", fake_workflows_store._ensure_schema)
+
+    sentinel_conn = object()
+    ss._ensure_owning_schemas(sentinel_conn)
+
+    called_names = {name for name, _ in calls}
+    assert called_names == {
+        "orchestrator.conversations",
+        "orchestrator.memory.store",
+        "orchestrator.workflows.store",
+    }
+    assert all(conn is sentinel_conn for _, conn in calls)
+
+
+def test_ensure_owning_schemas_is_best_effort_across_module_failures(monkeypatch):
+    """One module's migration failing must not block the others (or raise) —
+    same best-effort contract as every other DB helper in this project."""
+    import orchestrator.conversations as real_conversations
+    import orchestrator.memory.store as real_memory_store
+    import orchestrator.workflows.store as real_workflows_store
+
+    calls = []
+    monkeypatch.setattr(
+        real_conversations,
+        "_ensure_schema",
+        lambda conn: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    monkeypatch.setattr(
+        real_memory_store, "_ensure_schema", lambda conn: calls.append("memory")
+    )
+    monkeypatch.setattr(
+        real_workflows_store, "_ensure_schema", lambda conn: calls.append("workflows")
+    )
+
+    ss._ensure_owning_schemas(object())  # must not raise
+
+    assert calls == ["memory", "workflows"]
+
+
+@requires_db
+def test_connect_in_a_fresh_process_ensures_conversations_schema():
+    """Integration proof for the real incident, without ever touching the
+    live table's actual columns (this DB is shared with real processes —
+    dropping a column, even briefly, is not a safe way to test this).
+
+    A brand-new Python process has every module's `_schema_ready` flag at
+    its default False, exactly like a genuinely fresh `aanya sync` run — so
+    spawning one and calling state_sync._connect() there is a faithful,
+    non-destructive stand-in for "a process that never touched
+    conversations.py directly". It must not error, and the column it would
+    have needed to migrate must exist afterward.
+    """
+    import subprocess
+    import sys
+
+    script = (
+        "from orchestrator import state_sync as ss\n"
+        "conn = ss._connect()\n"
+        "assert conn is not None, 'connect failed'\n"
+        "with conn.cursor() as cur:\n"
+        "    cur.execute(\n"
+        "        \"SELECT column_name FROM information_schema.columns \"\n"
+        "        \"WHERE table_name = 'conversations' AND column_name = 'title_source'\"\n"
+        "    )\n"
+        "    row = cur.fetchone()\n"
+        "assert row is not None, 'title_source column missing after _connect()'\n"
+        "conn.close()\n"
+        "print('OK')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout

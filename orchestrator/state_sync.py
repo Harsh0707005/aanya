@@ -467,15 +467,54 @@ def _normalize_row_types(table: str, row: dict, tables: dict | None = None) -> d
 # ---------------------------------------------------------------------------
 
 
+def _ensure_owning_schemas(conn) -> None:
+    """Run every owning module's own self-migrating schema DDL against this
+    connection before syncing.
+
+    state_sync is often the FIRST thing to touch the database in a process —
+    a standalone ``aanya sync`` CLI run, or a detached auto-sync hook — with
+    no other code path having called e.g. ``conversations._connect()`` yet to
+    apply its migrations. Real incident: a fresh column
+    (``conversations.title_source``) existed in code and on the long-running
+    server (whose schema stays current from ordinary request traffic) but not
+    in a local DB that had only ever been touched by ``aanya sync`` — every
+    conversations row failed to insert with "column ... does not exist" on
+    every run, forever, since state_sync had no schema of its own to fall
+    back on. Reusing each module's real ``_ensure_schema(conn)`` (not a
+    second copy of the DDL here) means it can never drift from what that
+    module actually defines, and each is already cheap/idempotent after the
+    first call in a process (a `_schema_ready` flag + shared advisory lock —
+    see conversations.py's own docstring for the full history).
+    Deliberately excludes ``tools/meetings.py``: it lives in the tools/
+    subsystem (state_sync is core infra tools depend on, not vice versa) and
+    isn't implicated in any observed drift — its own `_connect()` re-applies
+    its schema unconditionally on every call anyway.
+    """
+    from . import conversations as _conversations
+    from .memory import store as _memory_store
+    from .workflows import store as _workflows_store
+
+    for mod in (_conversations, _memory_store, _workflows_store):
+        try:
+            mod._ensure_schema(conn)
+        except Exception as exc:
+            print(
+                f"[state_sync] warning: schema ensure for {mod.__name__} failed: {exc}",
+                file=sys.stderr,
+            )
+
+
 def _connect():
     dsn = os.environ.get("DATABASE_URL")
     if not dsn or psycopg is None:
         return None
     try:
-        return psycopg.connect(dsn, connect_timeout=5)
+        conn = psycopg.connect(dsn, connect_timeout=5)
     except Exception as exc:
         print(f"[state_sync] warning: DB unavailable: {exc}", file=sys.stderr)
         return None
+    _ensure_owning_schemas(conn)
+    return conn
 
 
 def _fetch_row_by_pk(cur, table: str, pk_vals: dict, tables: dict | None = None) -> dict | None:
@@ -861,6 +900,48 @@ def apply_rows(
                     except Exception as alias_exc:
                         print(
                             f"[state_sync] entity_aliases alias-fallback failed: {alias_exc}",
+                            file=sys.stderr,
+                        )
+
+                # entities_name_lower_idx collision — both sides can
+                # independently create an entity with the same name (e.g.
+                # "hud") under different ids. Without a map entry here the
+                # remote id is left dangling forever, and every dependent row
+                # elsewhere in this same batch (memory_entities,
+                # episode_entities, relations) that references it then fails
+                # its own FK check — this was observed live: a single
+                # unmapped "hud" collision permanently stalled the
+                # memory_entities/episode_entities watermarks on every sync
+                # run. Map to the existing row, same as entity_aliases above.
+                if (
+                    table == "entities"
+                    and _is_unique_violation(exc)
+                    and isinstance(raw, dict)
+                    and raw.get("name") is not None
+                ):
+                    try:
+                        with conn.transaction():
+                            combined = _combined_id_map(state, {table: deltas})
+                            row = _remap_refs(raw, table, combined)
+                            cur.execute(
+                                "SELECT * FROM entities WHERE lower(name) = lower(%s)",
+                                (row["name"],),
+                            )
+                            existing = cur.fetchone()
+                            if existing:
+                                existing = dict(existing)
+                                local_key = _pk_key(table, existing, tables)
+                                deltas[remote_key] = local_key
+                                skipped += 1
+                                print(
+                                    f"[state_sync] unique skip {table} id={remote_key} "
+                                    f"→ existing id={local_key}: {exc}",
+                                    file=sys.stderr,
+                                )
+                                continue
+                    except Exception as entity_exc:
+                        print(
+                            f"[state_sync] entities name-fallback failed: {entity_exc}",
                             file=sys.stderr,
                         )
 
