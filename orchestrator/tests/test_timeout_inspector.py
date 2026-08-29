@@ -29,7 +29,6 @@ def _ctx(**overrides) -> TimeoutInspectionContext:
         recent_output="editing foo.py\nrunning tests",
         progress_events=["editing foo.py", "running tests"],
         extension_round=0,
-        max_extensions=2,
     )
     base.update(overrides)
     return TimeoutInspectionContext(**base)
@@ -133,17 +132,25 @@ def test_should_extend_stuck():
     assert result.stuck is True
 
 
-def test_should_extend_respects_max_extensions_without_calling_llm():
-    provider = _FakeProvider("VERDICT: PROGRESS\nREASON: would extend")
+def test_high_extension_round_still_extends_on_progress():
+    """No cap: PROGRESS at round 10 still extends and the LLM is consulted."""
+    provider = _FakeProvider("VERDICT: PROGRESS\nREASON: still going")
     extend, result = should_extend(
-        _ctx(extension_round=2, max_extensions=2),
-        provider=provider,
-        llm_timeout_seconds=5,
+        _ctx(extension_round=10), provider=provider, llm_timeout_seconds=5
+    )
+    assert extend is True
+    assert result.stuck is False
+    assert provider.calls == 1  # inspector always runs; no up-front cap short-circuit
+
+
+def test_high_extension_round_stops_on_stuck():
+    """STUCK at a high round still stops."""
+    provider = _FakeProvider("VERDICT: STUCK\nREASON: dead")
+    extend, result = should_extend(
+        _ctx(extension_round=10), provider=provider, llm_timeout_seconds=5
     )
     assert extend is False
     assert result.stuck is True
-    assert "already used" in result.reason
-    assert provider.calls == 0  # capped before any LLM call
 
 
 def test_load_provider_failure_fails_closed(monkeypatch):

@@ -9,7 +9,6 @@ from pathlib import Path
 
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
-    DEFAULT_MAX_EXTENSIONS,
     TimeoutInspectionContext,
     should_extend,
 )
@@ -240,7 +239,6 @@ def execute(
                     ),
                     progress_events=[],
                     extension_round=extensions_used[0],
-                    max_extensions=DEFAULT_MAX_EXTENSIONS,
                     extra_notes=f"cwd={workdir}; process still running (poll=None)",
                 )
             )
@@ -254,7 +252,7 @@ def execute(
                         ui.sub_status_line(
                             ui.current_label(),
                             f"run_shell: still progressing — extending "
-                            f"({extensions_used[0]}/{DEFAULT_MAX_EXTENSIONS}): {result.reason}",
+                            f"(extension {extensions_used[0]}): {result.reason}",
                         )
                     )
                 except Exception:

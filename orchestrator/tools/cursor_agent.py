@@ -10,7 +10,6 @@ from pathlib import Path
 from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
-    DEFAULT_MAX_EXTENSIONS,
     TimeoutInspectionContext,
     should_extend,
 )
@@ -27,8 +26,8 @@ from .registry import register
 #
 # Hitting idle/total no longer auto-kills: the default LLM is asked whether
 # the process looks stuck vs still progressing (see timeout_inspector). Stuck
-# → kill; progress → grant a grace extension. Extensions are capped so a
-# runaway can't run forever.
+# → kill; progress → grant a grace extension (no fixed extension count —
+# the stuck-check is the guard).
 _IDLE_TIMEOUT_SECONDS = 300
 # Still bounded overall, so something that keeps printing SOMETHING forever
 # (a stuck retry loop, runaway output) without ever actually finishing can't
@@ -206,7 +205,6 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
                     recent_output="\n".join(recent_lines),
                     progress_events=list(progress_events),
                     extension_round=extensions_used[0],
-                    max_extensions=DEFAULT_MAX_EXTENSIONS,
                     extra_notes=f"workspace={cwd}",
                 )
             )
@@ -224,7 +222,7 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
                         ui.sub_status_line(
                             ui.current_label(),
                             f"cursor-agent: still progressing — extending "
-                            f"({extensions_used[0]}/{DEFAULT_MAX_EXTENSIONS}): {result.reason}",
+                            f"(extension {extensions_used[0]}): {result.reason}",
                         )
                     )
                 except Exception:

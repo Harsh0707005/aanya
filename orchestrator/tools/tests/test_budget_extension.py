@@ -7,7 +7,7 @@ reported only "exceeded 30 tool-call turns", which told the user nothing about
 what had or hadn't been done.
 
 The decision now goes through turn_limit_inspector (same fail-closed /
-bounded-extension shape as timeout_inspector).
+unlimited-extensions-with-stuck-check shape as timeout_inspector).
 """
 
 import pytest
@@ -47,7 +47,6 @@ def _provider(verdict, on_assess=None):
 def small_budget(monkeypatch):
     monkeypatch.setattr(core, "MAX_TOOL_TURNS", 3)
     monkeypatch.setattr(core, "_BUDGET_EXTENSION_TURNS", 2)
-    monkeypatch.setattr(core, "_MAX_BUDGET_EXTENSIONS", 2)
     monkeypatch.setattr(core, "log_exchange", lambda **k: None)
     monkeypatch.setattr(core.retrieval, "relevant_memories", lambda *a, **k: "")
     monkeypatch.setattr(core.history, "recent_turns", lambda *a, **k: [])
@@ -65,20 +64,61 @@ def test_thrashing_stops_at_the_original_budget(monkeypatch, small_budget):
 
 
 def test_progress_earns_more_turns(monkeypatch, small_budget):
-    monkeypatch.setattr(core, "load_provider", lambda: _provider("PROGRESS"))
+    """PROGRESS extends past the original budget; STUCK later still stops."""
+    assessments = [0]
+
+    class P:
+        model = "fake"
+
+        def complete(self, messages, tools=None, system=None):
+            if tools is None:
+                assessments[0] += 1
+                # First exhaustion → PROGRESS (one extension); then STUCK.
+                verdict = "PROGRESS" if assessments[0] == 1 else "STUCK"
+                return Response(
+                    content=f"VERDICT: {verdict}\nREASON: because\n"
+                            f"DONE: installed the driver\nREMAINING: verify it",
+                    model="fake", tool_calls=[], raw={},
+                )
+            return Response(content="", model="fake", raw={}, tool_calls=[
+                ToolCall(id="1", name="run_shell", arguments={"command": "echo tick"})
+            ])
+
+    monkeypatch.setattr(core, "load_provider", lambda: P())
     with pytest.raises(RuntimeError) as e:
         core.run("go")
-    # 3 + two extensions of 2
-    assert _turns_used(str(e.value)) == 7
-
-
-def test_extensions_are_bounded(monkeypatch, small_budget):
-    """'Grant more turns' must never become an infinite loop."""
-    monkeypatch.setattr(core, "_MAX_BUDGET_EXTENSIONS", 1)
-    monkeypatch.setattr(core, "load_provider", lambda: _provider("PROGRESS"))
-    with pytest.raises(RuntimeError) as e:
-        core.run("go")
+    # 3 original + one extension of 2
     assert _turns_used(str(e.value)) == 5
+    assert assessments[0] == 2
+
+
+def test_progress_can_extend_repeatedly(monkeypatch, small_budget):
+    """No fixed extension cap — PROGRESS keeps granting more turns."""
+    assessments = [0]
+
+    class P:
+        model = "fake"
+
+        def complete(self, messages, tools=None, system=None):
+            if tools is None:
+                assessments[0] += 1
+                # Five PROGRESS extensions, then STUCK so the test terminates.
+                verdict = "PROGRESS" if assessments[0] <= 5 else "STUCK"
+                return Response(
+                    content=f"VERDICT: {verdict}\nREASON: because\n"
+                            f"DONE: installed the driver\nREMAINING: verify it",
+                    model="fake", tool_calls=[], raw={},
+                )
+            return Response(content="", model="fake", raw={}, tool_calls=[
+                ToolCall(id="1", name="run_shell", arguments={"command": "echo tick"})
+            ])
+
+    monkeypatch.setattr(core, "load_provider", lambda: P())
+    with pytest.raises(RuntimeError) as e:
+        core.run("go")
+    # 3 + five extensions of 2
+    assert _turns_used(str(e.value)) == 13
+    assert assessments[0] == 6
 
 
 def test_the_failure_carries_the_workers_own_account(monkeypatch, small_budget):

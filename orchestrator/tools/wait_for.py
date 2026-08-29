@@ -23,7 +23,6 @@ import time
 
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
-    DEFAULT_MAX_EXTENSIONS,
     TimeoutInspectionContext,
     should_extend,
 )
@@ -165,7 +164,6 @@ def _wait_for(
                         f"check {attempts}: exit={returncode} status={status}"
                     ],
                     extension_round=extensions_used,
-                    max_extensions=DEFAULT_MAX_EXTENSIONS,
                     extra_notes=(
                         f"expect={expect!r}; interval={interval}s; "
                         "this is a polling wait — STUCK means give up, "
@@ -183,7 +181,7 @@ def _wait_for(
                         ui.sub_status_line(
                             ui.current_label(),
                             f"waiting: still progressing — extending "
-                            f"({extensions_used}/{DEFAULT_MAX_EXTENSIONS}): {result.reason}",
+                            f"(extension {extensions_used}): {result.reason}",
                         )
                     )
                 except Exception:

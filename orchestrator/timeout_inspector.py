@@ -9,8 +9,9 @@ If STUCK (or the inspector itself fails / times out): the caller terminates.
 If PROGRESS: the caller grants a grace extension and leaves the process alone.
 
 The hard timeout is therefore a *trigger to inspect*, not an automatic kill.
-Extensions are still bounded (`DEFAULT_MAX_EXTENSIONS`) so a broken inspector
-or a runaway process cannot run forever.
+Extensions are NOT capped — the only stop conditions are a STUCK verdict or
+inspector failure (fail-closed). As long as the inspector keeps judging
+PROGRESS, the caller keeps granting grace.
 """
 
 from __future__ import annotations
@@ -21,8 +22,6 @@ from dataclasses import dataclass, field
 
 from .providers.base import Message
 
-# Cap how many times a single invocation can be extended after an inspect.
-DEFAULT_MAX_EXTENSIONS = 2
 # Extra wall-clock granted when the LLM says the work is still progressing.
 DEFAULT_EXTENSION_GRACE_SECONDS = 300.0
 # The inspector must never hang the watchdog — fail closed (treat as stuck).
@@ -72,7 +71,6 @@ class TimeoutInspectionContext:
     recent_output: str = ""
     progress_events: list[str] = field(default_factory=list)
     extension_round: int = 0
-    max_extensions: int = DEFAULT_MAX_EXTENSIONS
     extra_notes: str = ""
 
 
@@ -106,7 +104,7 @@ def _build_user_prompt(ctx: TimeoutInspectionContext) -> str:
         f"Timeout kind: {ctx.timeout_kind}",
         f"Elapsed: {ctx.elapsed_seconds:.0f}s",
         f"Configured timeout window: {ctx.configured_timeout_seconds:.0f}s",
-        f"Extension round so far: {ctx.extension_round}/{ctx.max_extensions}",
+        f"Extension round so far: {ctx.extension_round}",
     ]
     if ctx.idle_seconds is not None:
         parts.append(f"Seconds since last output: {ctx.idle_seconds:.0f}s")
@@ -234,16 +232,10 @@ def should_extend(
     provider=None,
     llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
 ) -> tuple[bool, InspectionResult]:
-    """Convenience: (extend?, result). Respects the extension cap up front."""
-    if ctx.extension_round >= ctx.max_extensions:
-        result = InspectionResult(
-            stuck=True,
-            reason=(
-                f"already used {ctx.extension_round}/{ctx.max_extensions} "
-                "timeout extensions; stopping"
-            ),
-            fallback=False,
-        )
-        return False, result
+    """Convenience: (extend?, result).
+
+    There is no extension cap — always consults the inspector. The only stop
+    conditions are a STUCK verdict or inspector failure (fail-closed).
+    """
     result = inspect_timeout(ctx, provider=provider, llm_timeout_seconds=llm_timeout_seconds)
     return (not result.stuck), result

@@ -22,7 +22,6 @@ from .tools.registry import families as tool_families
 from .tools.registry import parallel_safe as tool_parallel_safe
 from .turn_limit_inspector import (
     DEFAULT_EXTENSION_TURNS,
-    DEFAULT_MAX_EXTENSIONS,
     TurnLimitInspectionContext,
     should_extend_turns,
 )
@@ -39,12 +38,12 @@ MAX_TOOL_TURNS = 60
 # two very different things — genuine progress that needs more room, or going
 # in circles — and they deserve opposite responses. So an independent LLM
 # inspector (turn_limit_inspector, same shape as timeout_inspector) judges
-# which, and a bounded number of extensions is available when it is actually
-# getting somewhere. Bounded because "grant more turns" must never become an
-# infinite loop. Values live on the inspector module so tests / callers share
-# one source of truth; re-exported here for the existing test surface.
+# which. The loop keeps granting extensions as long as the inspector judges
+# progress, with NO fixed cap — the stuck-check (STUCK / fail-closed) is what
+# prevents infinite loops, not a count. Values live on the inspector module so
+# tests / callers share one source of truth; re-exported here for the existing
+# test surface.
 _BUDGET_EXTENSION_TURNS = DEFAULT_EXTENSION_TURNS
-_MAX_BUDGET_EXTENSIONS = DEFAULT_MAX_EXTENSIONS
 
 # Tools whose schemas are always sent in full, regardless of how many other
 # tools exist — they're the mechanism for the lightweight-disclosure path
@@ -322,7 +321,6 @@ def _assess_budget(
         turns_used=turns_used,
         turn_budget=turn_budget,
         extension_round=extension_round,
-        max_extensions=_MAX_BUDGET_EXTENSIONS,
         action_history=list(action_history),
         extra_notes=extra_notes,
     )
@@ -788,9 +786,10 @@ def _run_loop(
 
         # Budget exhausted. Before giving up, ask an independent inspector
         # whether this is a job worth finishing or one going in circles —
-        # see turn_limit_inspector. Always ask, even when no extensions remain,
-        # because the answer is also the report the user gets instead of a
-        # bare turn count.
+        # see turn_limit_inspector. Ask on every budget exhaustion: there is
+        # no extension cap, so the inspector's verdict alone decides whether
+        # the run continues (PROGRESS → extend) or stops (STUCK / fail-closed).
+        # Its report is also what the user gets instead of a bare turn count.
         if turn >= budget:
             keep_going, budget_report = _assess_budget(
                 provider,
@@ -801,12 +800,12 @@ def _run_loop(
                 action_history=action_records,
                 extra_notes=f"source={source}" if source else "",
             )
-            if keep_going and extensions < _MAX_BUDGET_EXTENSIONS:
+            if keep_going:
                 extensions += 1
                 budget += _BUDGET_EXTENSION_TURNS
                 _status(
                     f"budget extended (+{_BUDGET_EXTENSION_TURNS} turns, "
-                    f"{extensions}/{_MAX_BUDGET_EXTENSIONS}) — still making progress"
+                    f"extension round {extensions}) — still making progress"
                 )
                 messages.append(Message(role="user", content=(
                     "You have been given more tool calls because you are making progress. "

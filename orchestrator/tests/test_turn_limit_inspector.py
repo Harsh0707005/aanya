@@ -24,7 +24,6 @@ def _ctx(**overrides) -> TurnLimitInspectionContext:
         turns_used=60,
         turn_budget=60,
         extension_round=0,
-        max_extensions=2,
         action_history=[
             {
                 "tool_name": "aws_integration",
@@ -161,23 +160,29 @@ def test_llm_timeout_fails_closed_without_blocking_forever():
     assert elapsed < 2.0, f"inspector blocked for {elapsed:.1f}s despite 0.4s cap"
 
 
-def test_max_extension_cap_prevents_infinite_loops():
-    """Even a PROGRESS verdict cannot extend past the cap."""
+def test_high_extension_round_still_extends_on_progress():
+    """No cap: PROGRESS at round 10 still extends."""
     provider = _FakeProvider(
         "VERDICT: PROGRESS\nREASON: still going\nDONE: a lot\nREMAINING: a bit"
     )
     extend, result = should_extend_turns(
-        _ctx(extension_round=2, max_extensions=2),
-        provider=provider,
-        llm_timeout_seconds=5,
+        _ctx(extension_round=10), provider=provider, llm_timeout_seconds=5
+    )
+    assert extend is True
+    assert result.stuck is False
+    assert provider.calls == 1
+
+
+def test_high_extension_round_stops_on_stuck():
+    """STUCK at a high round still stops — the stuck-check is the guard."""
+    provider = _FakeProvider(
+        "VERDICT: STUCK\nREASON: looping\nDONE: x\nREMAINING: y"
+    )
+    extend, result = should_extend_turns(
+        _ctx(extension_round=10), provider=provider, llm_timeout_seconds=5
     )
     assert extend is False
     assert result.stuck is True
-    assert "already used" in result.reason
-    # Inspector still ran so DONE/REMAINING survive into the failure report.
-    assert provider.calls == 1
-    assert "a lot" in result.done
-    assert "a bit" in result.remaining
 
 
 def test_report_includes_done_and_remaining():

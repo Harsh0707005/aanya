@@ -6,12 +6,13 @@ given the original goal, the tool-call history, recent outputs, and
 extension state, and returns a structured STUCK / PROGRESS verdict.
 
 If STUCK (or the inspector itself fails / times out): the caller stops.
-If PROGRESS: the caller grants a bounded turn extension and continues.
+If PROGRESS: the caller grants another turn extension and continues — as
+many times as the inspector keeps judging progress; there is no fixed cap.
 
 Mirrors ``timeout_inspector`` (subprocess wall/idle timeouts) for the
-turn-budget case — same fail-closed posture, same extension-cap safety,
-same VERDICT/REASON reply shape. The hard turn limit is therefore a
-*trigger to inspect*, not an automatic halt.
+turn-budget case — same fail-closed posture, same unlimited-extensions-
+with-stuck-check design, same VERDICT/REASON reply shape. The hard turn
+limit is therefore a *trigger to inspect*, not an automatic halt.
 """
 
 from __future__ import annotations
@@ -23,8 +24,6 @@ from dataclasses import dataclass, field
 from .providers.base import Message
 from .timeout_inspector import InspectionResult
 
-# Cap how many times a single run can be extended after an inspect.
-DEFAULT_MAX_EXTENSIONS = 2
 # Extra tool-call turns granted when the LLM says work is still progressing.
 DEFAULT_EXTENSION_TURNS = 25
 # The inspector must never hang the agent loop — fail closed (treat as stuck).
@@ -39,7 +38,7 @@ You are inspecting an AI agent's tool-call budget exhaustion.
 The agent has used its entire allotted tool-call turns without producing a
 final answer. Your ONLY job is to decide whether it is genuinely stuck
 (thrashing, repeating identical failures, looping without progress) or still
-legitimately making forward progress toward the goal and deserves a bounded
+legitimately making forward progress toward the goal and deserves a further
 extension.
 
 Reply with EXACTLY this shape (no markdown, no preamble):
@@ -78,7 +77,6 @@ class TurnLimitInspectionContext:
     turns_used: int
     turn_budget: int
     extension_round: int = 0
-    max_extensions: int = DEFAULT_MAX_EXTENSIONS
     # Structured tool trail from core.action_records (tool_name/status/
     # args_preview/result_preview/duration_ms). Oldest → newest.
     action_history: list[dict] = field(default_factory=list)
@@ -169,7 +167,7 @@ def _build_user_prompt(ctx: TurnLimitInspectionContext) -> str:
     parts = [
         f"Original goal:\n{_truncate(ctx.goal, 2000)}",
         f"Turns used: {ctx.turns_used} / budget {ctx.turn_budget}",
-        f"Extension round so far: {ctx.extension_round}/{ctx.max_extensions}",
+        f"Extension round so far: {ctx.extension_round}",
         f"Tool-call history (oldest → newest):\n{_format_action_history(ctx.action_history)}",
         f"Recent tool outputs (oldest → newest among the tail):\n"
         f"{_format_recent_results(ctx.action_history)}",
@@ -315,26 +313,11 @@ def should_extend_turns(
 ) -> tuple[bool, TurnLimitInspectionResult]:
     """Convenience: (extend?, result).
 
-    Always runs the inspector (the DONE/REMAINING account is useful even when
-    the extension cap is already hit), but refuses to extend past
-    ``max_extensions``.
+    There is no extension cap — the only stop conditions are a STUCK verdict
+    or inspector failure (fail-closed). PROGRESS always extends, regardless
+    of how many times the run has already been extended.
     """
     result = inspect_turn_limit(
         ctx, provider=provider, llm_timeout_seconds=llm_timeout_seconds
     )
-    if ctx.extension_round >= ctx.max_extensions:
-        # Preserve the inspector's DONE/REMAINING so the failure message still
-        # explains what was achieved — only override the stuck/reason.
-        capped = TurnLimitInspectionResult(
-            stuck=True,
-            reason=(
-                f"already used {ctx.extension_round}/{ctx.max_extensions} "
-                "turn-budget extensions; stopping"
-            ),
-            raw=result.raw,
-            fallback=result.fallback,
-            done=result.done,
-            remaining=result.remaining,
-        )
-        return False, capped
     return (not result.stuck), result
