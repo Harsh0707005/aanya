@@ -162,22 +162,48 @@ def _normalize(scores: dict) -> dict:
     return {k: v / top for k, v in scores.items()}
 
 
+def _expand_families(chosen: set[str], families: dict | None) -> set[str]:
+    """If any member of a family is in `chosen`, add every member of it.
+
+    A family (Tool.family) is a set of tools designed to be used together —
+    typically everything mounted from one MCP server. Selecting them one at a
+    time is how a browser task ended up with schemas for click/snapshot/find
+    (its most-used members) but EMPTY parameter lists for select_option,
+    wait_for, file_upload, type and evaluate — and then guessed their
+    parameters wrong 15 times in one run. Expansion is free (not charged to
+    the budget) for the same reason `always` is: it isn't a relevance guess,
+    it's structural.
+    """
+    if not families or not chosen:
+        return chosen
+    active = {families[n] for n in chosen if n in families}
+    if not active:
+        return chosen
+    return chosen | {n for n, fam in families.items() if fam in active}
+
+
 def select_full_schema_tools(
     query: str,
     schemas: list[dict],
     always: set[str] | None = None,
     budget: int = _BUDGET,
+    families: dict | None = None,
 ) -> set[str]:
     """Names whose FULL parameter schema should be sent this turn.
 
     `always` is included unconditionally and does not consume budget — it
     carries the tools the mechanism itself needs, plus anything already
     unlocked earlier in this same run.
+
+    `families` (tool name -> family name, from registry.families()) makes a
+    declared family an all-or-nothing unit: if any member is chosen — by
+    relevance, by usage, or because it is in `always` — the whole family is
+    returned. See _expand_families for the incident this fixes.
     """
     always = set(always or set())
     candidates = [s for s in schemas if s["name"] not in always]
     if budget <= 0 or not candidates:
-        return set(always)
+        return _expand_families(set(always), families)
 
     usage = _usage_weights()
     # Relevance is scaled against a FIXED reference, not against the best score
@@ -208,4 +234,4 @@ def select_full_schema_tools(
     # six unrelated parameter schemas.
     ranked = sorted(scored.items(), key=lambda kv: (-kv[1], kv[0]))
     chosen = {name for name, score in ranked[:budget] if score >= _MIN_SCORE}
-    return chosen | always
+    return _expand_families(chosen | always, families)

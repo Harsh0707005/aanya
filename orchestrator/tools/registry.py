@@ -32,6 +32,12 @@ def registered_names() -> set[str]:
     return set(_REGISTRY)
 
 
+def families() -> dict[str, str]:
+    """tool name -> family name, for every tool that declared one (see
+    Tool.family). Tools without a family are simply absent."""
+    return {t.name: t.family for t in _REGISTRY.values() if t.family}
+
+
 def parallel_safe(name: str) -> bool:
     """Whether `name` may run concurrently with other tool calls (see
     Tool.parallel_safe). An unknown tool is reported safe — execute() will

@@ -238,3 +238,106 @@ def test_step_label_includes_the_operation():
 def test_step_label_falls_back_to_tool_name():
     assert consolidate._step_label({"tool_name": "run_shell", "args_preview": "command=ls"}) == "run_shell"
     assert consolidate._step_label({"tool_name": "read_file"}) == "read_file"
+
+
+# ---------------- lesson signatures (2026-08-29 incident) ----------------
+
+_WAIT_FOR_ERR = (
+    "error: invalid arguments for 'browser_wait_for' — unknown parameter(s): seconds. "
+    "Do NOT guess parameter names. This tool's exact parameters are: time, text, textGone. "
+    "If unsure, call get_tool_schema(['browser_wait_for']) to see the full schema, then call it correctly."
+)
+_SELECT_ERR = (
+    "error: invalid arguments for 'browser_select_option' — unknown parameter(s): value; "
+    "missing required parameter(s): values. Do NOT guess parameter names. This tool's exact "
+    "parameters are: element, target (required), values (required). If unsure, call "
+    "get_tool_schema(['browser_select_option']) to see the full schema, then call it correctly."
+)
+
+
+def test_lesson_is_keyed_on_the_mistake_not_the_argument_values(monkeypatch):
+    """Real incident: browser_wait_for was called wrongly with seconds=6,
+    timeout=12000 and timeout_seconds=4 across runs, and the store ended up
+    with three rows at support 1, none of them naming the right parameter.
+    The same wrong parameter with different VALUES must be ONE lesson, and
+    that lesson must say what the right parameters are."""
+    recorded = []
+    import orchestrator.memory.store as store
+
+    monkeypatch.setattr(store, "record_lesson", lambda t, l: recorded.append((t, l)))
+    attempts: dict = {}
+    core._note_attempt(attempts, "browser_wait_for", {"seconds": 6}, "error", _WAIT_FOR_ERR)
+    core._note_attempt(attempts, "browser_wait_for", {"seconds": 12}, "error", _WAIT_FOR_ERR)
+    core._note_attempt(attempts, "browser_wait_for", {"time": 3}, "ok", "waited")
+    core._flush_lessons(attempts)
+
+    assert len(recorded) == 1, recorded
+    lesson = recorded[0][1]
+    assert "seconds" in lesson and "time" in lesson and "textGone" in lesson
+    assert "12" not in lesson and "=6" not in lesson  # no values baked in
+    assert not lesson.startswith("Calling ")  # corrective form, not a raw dump
+
+
+def test_lesson_text_is_identical_across_runs_with_different_values():
+    a = core._lesson_text("browser_select_option", _SELECT_ERR,
+                          core._signature_preview({"target": "f1e22", "values": ["PhD"]}))
+    b = core._lesson_text("browser_select_option", _SELECT_ERR,
+                          core._signature_preview({"target": "e9", "values": ["Ohio"]}))
+    # Different refs and values, identical lesson → the store's upsert on
+    # (tool_name, lesson) reinforces ONE row instead of adding another.
+    assert a == b
+    assert "has no parameter(s) value" in a and "requires values" in a
+    assert "target (required), values (required)" in a
+    for leaked in ("f1e22", "PhD", "e9", "Ohio"):
+        assert leaked not in a
+
+
+def test_signature_keeps_enum_like_values_but_elides_ids_refs_and_free_text():
+    sig = core._signature_preview({
+        "action": "generic_call", "operation": "SendCommand",
+        "memory_id": 658, "target": "f189e224",
+        "text": "PhD candidate in Clinical Chemistry", "region": "ap-south-1",
+    })
+    assert "action=generic_call" in sig and "operation=SendCommand" in sig
+    for leaked in ("658", "f189e224", "PhD candidate", "ap-south-1"):
+        assert leaked not in sig
+
+
+def test_non_parameter_usage_error_still_yields_a_lesson_without_values():
+    err = ("error: invalid arguments for 'run_shell' — the arguments you sent were not valid "
+           "JSON, so nothing was run. You sent: {bad json. Send this call again with well-formed JSON arguments.")
+    text = core._lesson_text("run_shell", err, core._signature_preview({"command": "ls -la /tmp"}))
+    assert text.startswith("run_shell fails with:")
+    assert "ls -la" not in text and "{bad json" not in text
+
+
+import os as _os
+import pytest as _pytest
+
+
+@_pytest.mark.skipif(not _os.environ.get("DATABASE_URL"), reason="DATABASE_URL not set")
+def test_corrective_lesson_outranks_a_newer_raw_dump_at_equal_support():
+    """Legacy mechanical lessons were verbatim error dumps. At equal support the
+    newest row used to win, so the model was shown the failing call and never
+    the fix. The corrective form must rank first regardless of recency."""
+    import psycopg
+    from orchestrator.memory import store
+
+    tool = "zz_lesson_order_probe"
+    dump = ("Calling zz_lesson_order_probe with (x=1) fails: error: unknown parameter(s): x "
+            "— the call that worked used (y=1).")
+    fix = "zz_lesson_order_probe has no parameter(s) x; its exact parameters are: y. A call shaped (y=…) worked."
+    conn = psycopg.connect(_os.environ["DATABASE_URL"])
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM lessons WHERE tool_name = %s", (tool,))
+            cur.execute("INSERT INTO lessons (tool_name, lesson, last_seen_at) VALUES (%s, %s, now() - interval '1 hour')", (tool, fix))
+            cur.execute("INSERT INTO lessons (tool_name, lesson, last_seen_at) VALUES (%s, %s, now())", (tool, dump))
+        conn.commit()
+        rows = [r["lesson"] for r in store.lessons_for_tools([tool])]
+        assert rows and rows[0] == fix, rows
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM lessons WHERE tool_name = %s", (tool,))
+        conn.commit()
+        conn.close()

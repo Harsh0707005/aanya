@@ -160,3 +160,68 @@ def test_build_tool_list_sends_full_schema_only_for_selected(monkeypatch):
     # every tool is still visible either way — the choice space never shrinks
     assert set(sent) == {t["name"] for t in CATALOGUE}
     assert "Reconcile ledger" in sent["ledger_sync"]["description"]
+
+
+# ---------------- families (Tool.family) ----------------
+#
+# Real incident: with 76 tools registered, a browser task got full schemas for
+# its 3 most-used browser tools and EMPTY parameter lists for the 5 others it
+# needed, then guessed those parameters wrong 15 times in one run. Tools
+# mounted from one MCP server are used together, so they unlock together.
+
+FAMILY_CATALOGUE = CATALOGUE + [
+    tool("loom_thread", "Thread the loom with the chosen yarn."),
+    tool("loom_weave", "Weave rows of cloth."),
+    tool("loom_cut", "Cut the finished cloth free."),
+]
+LOOM = {"loom_thread": "loom", "loom_weave": "loom", "loom_cut": "loom"}
+LOOM_TOOLS = set(LOOM)
+
+
+def test_selecting_one_family_member_unlocks_the_whole_family():
+    # Only loom_weave matches the query by name; the others come in as family.
+    picked = tool_selection.select_full_schema_tools("weave a few rows", FAMILY_CATALOGUE, families=LOOM)
+    assert "loom_weave" in picked
+    assert LOOM_TOOLS <= picked
+
+
+def test_family_expansion_is_not_charged_to_the_budget():
+    picked = tool_selection.select_full_schema_tools(
+        "weave a few rows", FAMILY_CATALOGUE, families=LOOM, budget=1
+    )
+    assert LOOM_TOOLS <= picked
+
+
+def test_an_always_member_also_unlocks_its_family():
+    """A member unlocked earlier in the run (get_tool_schema, or a call made)
+    brings its siblings with it — the run is clearly using that family."""
+    picked = tool_selection.select_full_schema_tools(
+        "sing me a lullaby", FAMILY_CATALOGUE, always={"loom_cut"}, families=LOOM
+    )
+    assert LOOM_TOOLS <= picked
+
+
+def test_no_family_touched_means_no_family_unlocked():
+    picked = tool_selection.select_full_schema_tools(
+        "what is the tide at the harbour", FAMILY_CATALOGUE, families=LOOM
+    )
+    assert "tide_tables" in picked
+    assert not (LOOM_TOOLS & picked)
+
+
+def test_without_families_behaviour_is_unchanged():
+    with_ = tool_selection.select_full_schema_tools("weave a few rows", FAMILY_CATALOGUE)
+    assert "loom_weave" in with_ and "loom_cut" not in with_
+
+
+def test_build_tool_list_honours_registered_families(monkeypatch):
+    from orchestrator import core
+
+    monkeypatch.setattr(core, "all_schemas", lambda: FAMILY_CATALOGUE)
+    monkeypatch.setattr(core, "tool_families", lambda: LOOM)
+    monkeypatch.setattr(core, "_LIGHTWEIGHT_DISCLOSURE_THRESHOLD", 2)
+
+    sent = {s["name"]: s for s in core._build_tool_list(set(), set(), "weave a few rows")}
+    for name in LOOM_TOOLS:
+        assert sent[name]["parameters"]["properties"], f"{name} must carry its schema"
+    assert not sent["kiln_monitor"]["parameters"]["properties"]

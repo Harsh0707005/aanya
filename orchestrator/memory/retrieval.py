@@ -213,12 +213,16 @@ def learned_workflows(min_support: int = 3, limit: int = 5) -> str:
     return "\n".join(lines)
 
 
-def tool_lessons(tool_names, limit: int = 8) -> str:
+def tool_lessons(tool_names, limit: int = 24) -> str:
     """Compact block of 'how to call this tool correctly' notes for the tools
     available this run, learned from calls that previously failed on a usage
     error. Empty when nothing has been learned — silent until there's something
     real to say."""
     rows = store.lessons_for_tools(tool_names)
+    # store already ranks by support, then corrective-before-raw-dump; keep
+    # that order and just cap. 8 was too few once 70+ tools each carried
+    # lessons: the browser tools' corrective notes never made the cut while
+    # the newest raw failure dumps did.
     return "\n".join(f"- {r['lesson']}" for r in rows[:limit])
 
 

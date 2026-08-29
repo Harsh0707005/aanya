@@ -23,6 +23,18 @@ class Tool:
     # auto-discovered and can be machine-generated at runtime, so the core
     # cannot know their names in advance.
     parallel_safe: bool = True
+    # Optional group name for tools that are DESIGNED TO BE USED TOGETHER —
+    # e.g. every tool mounted from one MCP server (a browser session: navigate,
+    # snapshot, click, type, select, upload...). Tool disclosure treats a family
+    # as one unit: once any member earns a full parameter schema this turn, the
+    # whole family gets one. Real incident: with 76 tools registered, only the
+    # 3 most-used browser tools shipped their schemas; the other 5 the task
+    # needed (select_option, wait_for, file_upload, type, evaluate) were sent
+    # with EMPTY parameter lists, and every one of the 15 guessed-parameter
+    # errors in that run was on exactly those tools. Declared per tool, like
+    # parallel_safe, because tools are auto-discovered/machine-generated and
+    # the core cannot know their names.
+    family: str | None = None
 
     def schema(self) -> dict:
         """Canonical, provider-agnostic shape. Each adapter converts this to

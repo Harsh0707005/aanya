@@ -898,9 +898,17 @@ def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
                 "SELECT tool_name, lesson, support_count FROM ("
                 "  SELECT tool_name, lesson, support_count,"
                 "         row_number() OVER (PARTITION BY tool_name"
-                "                            ORDER BY support_count DESC, last_seen_at DESC) AS rn"
+                "                            ORDER BY support_count DESC,"
+                # A lesson that states the fix beats one that only quotes the
+                # failure. Older mechanical lessons were verbatim error dumps
+                # ('Calling X with (...) fails: ...'); at equal support those
+                # used to win purely by being newer, so the model was shown
+                # three examples of the wrong call and never the right name.
+                "                                     (lesson LIKE 'Calling %% fails:%%') ASC,"
+                "                                     last_seen_at DESC) AS rn"
                 "  FROM lessons WHERE tool_name = ANY(%s)"
-                ") ranked WHERE rn <= %s ORDER BY tool_name, support_count DESC",
+                ") ranked WHERE rn <= %s "
+                "ORDER BY support_count DESC, (lesson LIKE 'Calling %% fails:%%') ASC, tool_name",
                 (names, limit_per_tool),
             )
             return [{"tool_name": r[0], "lesson": r[1], "support_count": r[2]} for r in cur.fetchall()]

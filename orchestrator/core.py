@@ -1,5 +1,6 @@
 import contextvars
 import json
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ from . import tool_selection
 from .system_prompt import load_system_prompt
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute, load_tools
+from .tools.registry import families as tool_families
 from .tools.registry import parallel_safe as tool_parallel_safe
 from .turn_limit_inspector import (
     DEFAULT_EXTENSION_TURNS,
@@ -165,6 +167,62 @@ def _is_usage_error(result: str) -> bool:
     return lowered.startswith("error:") and any(m in lowered for m in _USAGE_ERROR_MARKERS)
 
 
+_LESSON_UNKNOWN = re.compile(r"unknown parameter\(s\):\s*([^;.]+)")
+_LESSON_MISSING = re.compile(r"missing required parameter\(s\):\s*([^;.]+)")
+_LESSON_VALID = re.compile(r"exact parameters are:\s*(.+?)(?:\.\s+If unsure|\.?\s*$)", re.S)
+_IDENTIFIER_VALUE = re.compile(r"^[A-Za-z][A-Za-z_.-]{0,31}$")  # letters only: no ids, refs, numbers
+
+
+def _signature_preview(arguments: dict) -> str:
+    """The SHAPE of a call, not its content: parameter names, keeping a value
+    only when it is a short identifier-like token (an action name, a service
+    name, an enum choice) — the part of a call that IS the lesson. Free text,
+    numbers, ids, URLs and paths are elided, because embedding them made the
+    same mistake produce a different lesson row every time (three separate
+    rows for browser_wait_for's one wrong parameter, each at support 1, none
+    of them saying the right name) — which defeated both the dedup and the
+    reinforcement the lessons table exists for."""
+    parts = []
+    for key in sorted((arguments or {}).keys()):
+        value = arguments[key]
+        if isinstance(value, str) and _IDENTIFIER_VALUE.match(value):
+            parts.append(f"{key}={value}")
+        else:
+            parts.append(f"{key}=…")
+    return ", ".join(parts)
+
+
+def _lesson_text(tool_name: str, error: str, success_signature: str) -> str:
+    """Compose a corrective lesson from a usage error and the call that worked.
+
+    Keyed on the error's SIGNATURE (which parameter names were wrong / missing
+    and what the real ones are), never on argument values, so repeating the
+    same mistake reinforces one row instead of creating another — and so the
+    stored text says what to DO, not just what failed. Falls back to the raw
+    error (minus argument values) when the error is not a parameter mistake
+    the registry can name."""
+    err = (error or "").strip()
+    unknown = _LESSON_UNKNOWN.search(err)
+    missing = _LESSON_MISSING.search(err)
+    valid = _LESSON_VALID.search(err)
+    clauses = []
+    if unknown:
+        clauses.append(f"has no parameter(s) {unknown.group(1).strip()}")
+    if missing:
+        clauses.append(f"requires {missing.group(1).strip()}")
+    if clauses:
+        text = f"{tool_name} " + " and ".join(clauses)
+        if valid:
+            text += f"; its exact parameters are: {valid.group(1).strip()}"
+        text += "."
+    else:
+        head = err.split(". ", 1)[0][:200]
+        text = f"{tool_name} fails with: {head}."
+    if success_signature:
+        text += f" A call shaped ({success_signature}) worked."
+    return text
+
+
 def _note_attempt(attempts: dict, tool_name: str, arguments: dict, status: str, result: str) -> None:
     """Track, per tool, the usage errors seen and the first call that worked.
 
@@ -175,10 +233,10 @@ def _note_attempt(attempts: dict, tool_name: str, arguments: dict, status: str, 
     if status == "error" and _is_usage_error(result):
         entry["failures"].append({
             "args": _preview(arguments, max_len=200),
-            "error": result[:200],
+            "error": result[:400],
         })
     elif status == "ok" and entry["success"] is None:
-        entry["success"] = _preview(arguments, max_len=200)
+        entry["success"] = _signature_preview(arguments)
 
 
 def _flush_lessons(attempts: dict) -> None:
@@ -210,16 +268,13 @@ def _flush_lessons(attempts: dict) -> None:
         for tool_name, entry in attempts.items():
             if not entry["failures"] or not entry["success"]:
                 continue
-            seen_errors: set[str] = set()
+            seen: set[str] = set()
             for failure in entry["failures"]:
-                if failure["error"] in seen_errors:
+                lesson = _lesson_text(tool_name, failure["error"], entry["success"])
+                if lesson in seen:
                     continue
-                seen_errors.add(failure["error"])
-                _store.record_lesson(
-                    tool_name,
-                    f"Calling {tool_name} with ({failure['args']}) fails: {failure['error']} "
-                    f"— the call that worked used ({entry['success']}).",
-                )
+                seen.add(lesson)
+                _store.record_lesson(tool_name, lesson)
     except Exception as exc:  # learning must never break the run
         print(f"[memory] warning: failed to record tool lessons: {exc}", file=sys.stderr)
 
@@ -341,7 +396,7 @@ def _build_tool_list(
     # well each tool's own name/description matches the request. Anything
     # already unlocked via get_tool_schema during this run stays unlocked.
     unlocked = unlocked | tool_selection.select_full_schema_tools(
-        query, content, always=set(unlocked)
+        query, content, always=set(unlocked), families=tool_families()
     )
 
     result = list(meta)
@@ -524,6 +579,30 @@ def run(
         conv_store.reset_current_id(conv_token)
 
 
+# Past this fraction of the turn budget, the model is told to wrap up at a
+# unit boundary rather than start another unit it cannot finish. Real
+# incident: a 22-application task was killed at the cap FOUR times, each time
+# mid-form, having no idea a cap existed; every restart then re-derived state.
+_BUDGET_WARN_FRACTION = 0.8
+
+
+def _budget_note(turn: int, budget: int) -> str:
+    """One line the model sees every turn: how much of its tool-call budget
+    is used. The budget is a hard fact of the run, so hiding it just means
+    the model finds out by being killed. Near the cap the line also says what
+    to do about it — finish the current unit, leave state where the next run
+    can pick it up, stop cleanly — which is only ever relevant then."""
+    note = f"\n\nTool-call budget for this run: {turn} of {budget} turns used."
+    if budget > 0 and turn >= _BUDGET_WARN_FRACTION * budget:
+        note += (
+            " You are near the cap. If the work has several independent units, "
+            "finish ONLY the current one, record exactly where things stand "
+            "somewhere durable (the tracking file / task_progress), and stop with "
+            "a clear handoff — do not start another unit you cannot finish."
+        )
+    return note
+
+
 def _run_loop(
     provider, provider_name, messages, system, query, source,
     voice, on_tool_start, on_tool_result, cancel_event, excluded,
@@ -580,6 +659,7 @@ def _run_loop(
                 "remember while working — don't re-tread failed approaches):\n"
                 + pad
             )
+        turn_system += _budget_note(turn, budget)
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=turn_system)
         last_model = response.model
@@ -658,6 +738,14 @@ def _run_loop(
             if call.name == "get_tool_schema":
                 unlocked_tools.update(call.arguments.get("tool_names") or [])
             else:
+                # A tool that is in play this run keeps its full schema for
+                # the rest of the run, whether the call worked or not. The
+                # case that matters is the failure: a call rejected for a
+                # guessed parameter name is answered with the real parameter
+                # list, but if the schema stays stripped on the next turn the
+                # model is back to guessing from a bare description. Costs
+                # one schema per distinct tool actually used — tiny.
+                unlocked_tools.add(call.name)
                 actions_taken.append(f"{call.name}({_preview(call.arguments)})")
                 _status_word = (
                     "error" if result.startswith("error:")

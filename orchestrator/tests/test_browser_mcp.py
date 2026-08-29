@@ -217,3 +217,43 @@ def test_the_old_extension_tool_is_gone():
     back into the registry from a stale file."""
     assert "browse_chrome" not in registry.registered_names()
     assert sys.modules.get("orchestrator.tools.browse_chrome") is None
+
+
+# ---------------------------------------------------------------- family + hints
+
+def test_every_browser_tool_declares_the_browser_family():
+    """They are used together, so tool disclosure must unlock them together —
+    see Tool.family. Includes the hand-written browser_connect."""
+    from orchestrator.tools import registry
+    browser_mcp.mount()
+    fams = registry.families()
+    for name in registry.registered_names():
+        if name.startswith("browser_"):
+            assert fams.get(name) == "browser", name
+
+
+def test_description_hints_name_the_real_parameters():
+    """The hint rides in the description, which the model sees even when the
+    parameter schema is stripped — so it must state the tool's REAL parameter
+    names. The old browser_wait_for hint said 'or seconds'; the parameter is
+    `time`, and `seconds`/`timeout`/`timeout_seconds` were all guessed live."""
+    data = json.loads(browser_mcp.CACHE_PATH.read_text())
+    props = {t["name"]: set(t["inputSchema"].get("properties", {})) for t in data["tools"]}
+    expected = {
+        "browser_wait_for": ["time", "text", "textGone"],
+        "browser_select_option": ["values"],
+        "browser_type": ["text"],
+        "browser_find": ["text", "regex"],
+        "browser_evaluate": ["function"],
+        "browser_file_upload": ["paths"],
+    }
+    for name, params in expected.items():
+        hint = browser_mcp._DESCRIPTION_HINTS[name]
+        for p in params:
+            assert p in props[name], (name, p)
+            assert f"`{p}`" in hint, (name, p)
+    # ...and the names the model guessed live are genuinely not parameters.
+    for name, wrong in [("browser_wait_for", "seconds"), ("browser_select_option", "value"),
+                        ("browser_find", "query"), ("browser_evaluate", "expression"),
+                        ("browser_type", "value"), ("browser_file_upload", "target")]:
+        assert wrong not in props[name], (name, wrong)

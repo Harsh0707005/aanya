@@ -65,6 +65,7 @@ _DEFAULT_APP = "Google Chrome"
 _DEFAULT_PROFILE = Path.home() / ".aanya" / "chrome-profile"
 _MAX_RESULT_CHARS = 30_000
 _OUTPUT_DIR = Path.home() / ".aanya" / "browser"
+_FAMILY = "browser"  # Tool.family for every tool mounted here
 
 # Playwright's own descriptions are terse. A little steering on the calls that
 # matter most keeps the model from reverting to selector-guessing.
@@ -75,10 +76,42 @@ _DESCRIPTION_HINTS = {
         "takes in the other browser_* tools. Never guess CSS selectors. On a huge "
         "page, pass `depth` or use browser_find instead of re-snapshotting."
     ),
-    "browser_click": " `target` is a ref from browser_snapshot (e.g. 'e12'), not a CSS guess.",
+    "browser_click": (
+        " `target` is a ref from browser_snapshot (e.g. 'e12'), not a CSS guess. If a "
+        "click TIMES OUT, the element is covered by an overlay/mask or has moved — do "
+        "not retry the same click: browser_snapshot again, or click it with "
+        "browser_evaluate (`document.querySelector(...).click()`)."
+    ),
     "browser_type": (
-        " `target` is a ref from browser_snapshot. For several fields at once use "
+        " Parameters: `target` (a ref from browser_snapshot) and `text` (the text to "
+        "type — the parameter is `text`, not `value`). For several fields at once use "
         "browser_fill_form (one call instead of one per field)."
+    ),
+    "browser_select_option": (
+        " Parameters: `target` (a ref from browser_snapshot) and `values` — a LIST of "
+        "option values/labels, e.g. values=['PhD'] (the parameter is `values`, not "
+        "`value`)."
+    ),
+    "browser_find": (
+        " Parameters: `text` (the string to look for) or `regex` — the parameter is "
+        "`text`, not `query`/`find`. Returns refs you can act on."
+    ),
+    "browser_evaluate": (
+        " Parameter: `function` — a JavaScript function source like `() => {...}` "
+        "(not `expression`/`script`). Optional `target` to run it against one element."
+    ),
+    "browser_file_upload": (
+        " Its ONLY parameter is `paths` (a list of absolute file paths). Two "
+        "preconditions or it fails: (1) a file chooser must be OPEN — click the "
+        "page's upload/attach control first, THEN call this; (2) the files must live "
+        "under ~/.aanya/browser/ (e.g. copy them into ~/.aanya/browser/uploads/ with "
+        "run_shell first) — paths elsewhere are denied."
+    ),
+    "browser_navigate": (
+        " After it returns, call browser_snapshot to see the page. If a control you "
+        "expect (Apply, Submit, Sign in) is missing from that first snapshot, the page "
+        "is probably still rendering it — browser_wait_for(text=...) then snapshot "
+        "again before concluding it doesn't exist."
     ),
     "browser_fill_form": (
         " Preferred way to fill any form: one call for all fields. Each field needs "
@@ -87,8 +120,10 @@ _DESCRIPTION_HINTS = {
         "before submitting."
     ),
     "browser_wait_for": (
-        " Use this (text appearing/disappearing, or seconds) instead of the shell "
-        "`wait_for` tool for anything happening inside the page."
+        " Parameters: `text` (wait until it appears), `textGone` (until it disappears), "
+        "or `time` (a number of SECONDS — the parameter is `time`, not `seconds`/"
+        "`timeout`). Use this instead of the shell `wait_for` tool for anything "
+        "happening inside the page."
     ),
 }
 
@@ -314,6 +349,10 @@ def mount() -> list[str]:
             # All of these act on ONE shared browser/page; concurrent calls
             # would race each other on the same tab.
             parallel_safe=False,
+            # One family: these are used together, so once any of them earns
+            # a full parameter schema in a turn, all of them get one — see
+            # Tool.family for the incident this prevents.
+            family=_FAMILY,
         ))
         names.append(name)
     register(Tool(
@@ -336,6 +375,7 @@ def mount() -> list[str]:
         },
         handler=_connect,
         parallel_safe=False,
+        family=_FAMILY,
     ))
     names.append("browser_connect")
     return names

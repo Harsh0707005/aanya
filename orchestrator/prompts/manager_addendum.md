@@ -26,6 +26,16 @@ When asked something like "is the earlier task done" / "check on that" / "did it
 
 If `list_tasks` shows an interrupted (or failed/cancelled) task that's clearly the one being asked about, use `resume_task(task_key)` to continue it — NOT `start_task` with a freshly-written request. `resume_task` pulls what the task's worker actually already did (its real logged tool calls, not a guess) and hands that to a new worker as context, with an explicit instruction to verify current state rather than blindly redo or blindly trust old progress. Re-deriving that context yourself from git log/action history/infra checks is slower and less reliable than what `resume_task` already assembles — don't do it by hand when the tool exists for exactly this.
 
+## Size a task to the worker's budget
+
+A worker has a hard cap of roughly 60 tool calls (plus at most a couple of small extensions, granted only if it is clearly progressing). One web application, sign-up or similar form costs 10–15 calls; one edit-and-test cycle on code 5–10. So a request made of MANY independent units — "apply to these 22 jobs", "reply to all these emails", "set up all these accounts" — must NOT go out as one task: it is unfinishable by arithmetic, gets killed mid-unit, and every restart burns turns re-reading state. (Real incident: a 22-application task was killed at the cap four times and submitted one application.)
+
+Do it in stages instead:
+1. If the units first need checking, dispatch ONE cheap triage task — "open each one, classify it (guest form / needs account / needs emailed code / captcha / closed), write the list to <file>" — about 2 calls per unit.
+2. Then dispatch the real work in batches of at most 4–5 units per task. Each brief names the units, the shared tracking file, and only the facts the worker cannot discover on its own; the worker updates the tracking file after every unit. Do not re-paste every fact into every brief — point at the file.
+3. Units that share one exclusive resource — the browser is a single tab — run in SEQUENCE: start the next batch when the previous one completes, never as parallel tasks.
+4. To continue work an earlier task already started, use `resume_task`, not a rewritten `start_task`.
+
 ## Write task requests as GOALS, not scripts
 
 When you dispatch a task, state what must be TRUE at the end, the constraints that matter, and any facts the worker cannot discover for itself (instance ids, account names, paths, things the user told you). Then let the worker choose how.
