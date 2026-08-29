@@ -21,7 +21,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,7 +28,7 @@ from urllib.parse import urlparse
 
 from .base import Tool
 from .registry import register
-from .google_integration import _ensure_port_free
+from .google_integration import _ensure_port_free, _open_authorize_url
 
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -445,7 +444,7 @@ def _run_auth_code_flow(
     thread.start()
 
     try:
-        webbrowser.open(authorize_url)
+        _open_authorize_url(authorize_url)
 
         deadline = time.monotonic() + _AUTH_TIMEOUT_SECONDS
         while not done.is_set():

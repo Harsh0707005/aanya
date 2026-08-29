@@ -415,6 +415,93 @@ def _ensure_port_free(port: int) -> None:
         time.sleep(0.1)
 
 
+def _named_browser_argv(url: str, browser: str) -> list[str]:
+    """Build the macOS `open -a <AppName> <url>` argv for a named browser."""
+    return ["open", "-a", browser.strip(), url]
+
+
+def _mac_app_exists(app_name: str) -> bool:
+    """True if Launch Services can resolve `app_name` on this Mac.
+
+    Cheap path check in the usual Applications folders first; falls back to
+    `open -Ra` (same name resolution as `open -a`, exit 0 only when found).
+    Never opens a browser window — `-R` reveals in Finder only when given a
+    file, and we pass none.
+    """
+    if sys.platform != "darwin":
+        return False
+    name = (app_name or "").strip()
+    if not name:
+        return False
+    for root in (
+        Path("/Applications"),
+        Path.home() / "Applications",
+        Path("/System/Applications"),
+    ):
+        if (root / f"{name}.app").is_dir():
+            return True
+    try:
+        r = subprocess.run(
+            ["open", "-Ra", name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return r.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def _open_authorize_url(url: str, browser: str | None = None) -> str:
+    """Open the OAuth authorize URL in a browser.
+
+    When `browser` is a non-empty macOS app name and that app is installed,
+    uses `open -a "<AppName>" <url>`. Otherwise (missing app, non-macOS, or
+    launch failure) logs a warning and falls back to the system default via
+    webbrowser.open. Returns ``"named"`` or ``"default"`` for which path ran.
+    """
+    name = (browser or "").strip()
+    if name:
+        if sys.platform != "darwin":
+            print(
+                f"[google oauth] warning: browser={name!r} ignored "
+                "(open -a is macOS-only); using system default browser",
+                file=sys.stderr,
+            )
+        elif not _mac_app_exists(name):
+            print(
+                f"[google oauth] warning: browser app {name!r} not found; "
+                "falling back to system default browser",
+                file=sys.stderr,
+            )
+        else:
+            try:
+                r = subprocess.run(
+                    _named_browser_argv(url, name),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if r.returncode == 0:
+                    return "named"
+                err = (r.stderr or "").strip() or f"exit {r.returncode}"
+                print(
+                    f"[google oauth] warning: open -a {name!r} failed ({err}); "
+                    "falling back to system default browser",
+                    file=sys.stderr,
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+                print(
+                    f"[google oauth] warning: could not open {name!r}: {exc}; "
+                    "falling back to system default browser",
+                    file=sys.stderr,
+                )
+    webbrowser.open(url)
+    return "default"
+
+
 class _AuthCallbackHandler(http.server.BaseHTTPRequestHandler):
     """Captures ?code= / ?error= from the OAuth redirect."""
 
@@ -506,7 +593,11 @@ def _serve_until_done(
         server.handle_request()
 
 
-def _run_auth_code_flow(creds: dict[str, str]) -> dict[str, Any]:
+def _run_auth_code_flow(
+    creds: dict[str, str],
+    *,
+    browser: str | None = None,
+) -> dict[str, Any]:
     """Open the browser, capture the auth code, exchange it for tokens."""
     host, port, path = _parse_redirect_uri(creds["redirect_uri"])
     bind_host = "127.0.0.1" if host in ("localhost", "127.0.0.1") else host
@@ -541,7 +632,7 @@ def _run_auth_code_flow(creds: dict[str, str]) -> dict[str, Any]:
     thread.start()
 
     try:
-        webbrowser.open(authorize_url)
+        _open_authorize_url(authorize_url, browser=browser)
 
         if not done.wait(timeout=_AUTH_TIMEOUT_SECONDS):
             raise RuntimeError(
@@ -571,8 +662,13 @@ def _run_auth_code_flow(creds: dict[str, str]) -> dict[str, Any]:
             pass
 
 
-def _login(account_name: str, creds: dict[str, str]) -> dict[str, Any]:
-    payload = _run_auth_code_flow(creds)
+def _login(
+    account_name: str,
+    creds: dict[str, str],
+    *,
+    browser: str | None = None,
+) -> dict[str, Any]:
+    payload = _run_auth_code_flow(creds, browser=browser)
     _store_token(account_name, payload)
     return {
         "account": account_name,
@@ -1425,6 +1521,7 @@ def _google_integration(
     date: str | None = None,
     message_id: str | None = None,
     download_dir: str | None = None,
+    browser: str | None = None,
 ) -> str:
     try:
         act = (action or "").strip()
@@ -1452,7 +1549,7 @@ def _google_integration(
         lim = _normalize_limit(limit)
 
         if act == "login":
-            result = _login(name, creds)
+            result = _login(name, creds, browser=browser)
         elif act == "logout":
             result = _logout(name)
         elif act == "get_emails":
@@ -1524,7 +1621,9 @@ register(
                     "type": "string",
                     "description": (
                         "One of: 'list_accounts' (show signed-in accounts and "
-                        "auth status), 'login' (open browser for OAuth sign-in), "
+                        "auth status), 'login' (open browser for OAuth sign-in; "
+                        "optional browser= to pick which macOS browser app opens "
+                        "the sign-in page), "
                         "'logout' (clear cached tokens), 'delink_account' "
                         "(remove a named account's token file and cache; "
                         "requires account_name), 'get_emails' (list messages "
@@ -1549,6 +1648,18 @@ register(
                         "'work'). Case-insensitive. Same OAuth client credentials "
                         "for every account; tokens are stored per name. If "
                         "omitted, uses the first signed-in account, or 'default'."
+                    ),
+                },
+                "browser": {
+                    "type": "string",
+                    "description": (
+                        "Optional. Only for action='login'. macOS application "
+                        "name of the browser that should open the Google sign-in "
+                        "page (e.g. 'Google Chrome', 'Safari', 'Firefox', "
+                        "'Opera', 'Opera GX', 'Microsoft Edge', 'Brave', 'Arc', "
+                        "'Zen Browser'). Uses `open -a`. If omitted, uses the "
+                        "system default browser. If the named app is not "
+                        "installed, warns and falls back to the default."
                     ),
                 },
                 "folder": {

@@ -41,7 +41,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import webbrowser
 from pathlib import Path
 
 from ...tools.google_integration import (
@@ -50,6 +49,7 @@ from ...tools.google_integration import (
     _ensure_port_free,
     _exchange_code,
     _load_credentials,
+    _open_authorize_url,
     _parse_redirect_uri,
     _pkce_pair,
     _request_refresh_token,
@@ -161,7 +161,7 @@ def _run_imap_auth_code_flow(creds: dict) -> dict:
     thread = threading.Thread(target=_serve_until_done, args=(server, done), daemon=True)
     thread.start()
     try:
-        webbrowser.open(authorize_url)
+        _open_authorize_url(authorize_url)
         if not done.wait(timeout=_GOOGLE_AUTH_TIMEOUT):
             raise RuntimeError(
                 f"login timed out after {_GOOGLE_AUTH_TIMEOUT}s waiting for the browser callback. "

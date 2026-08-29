@@ -576,3 +576,93 @@ def test_calendar_write_scope_present():
     assert "list_meetings_by_day" in gi._VALID_ACTIONS
     assert "list_all_meetings" in gi._VALID_ACTIONS
     assert "delink_account" in gi._VALID_ACTIONS
+
+
+# --------------------------------------------------------------------- browser selection (login)
+
+
+def test_named_browser_argv_builds_open_a():
+    argv = gi._named_browser_argv(
+        "https://accounts.google.com/o/oauth2/v2/auth?x=1",
+        "Google Chrome",
+    )
+    assert argv == [
+        "open",
+        "-a",
+        "Google Chrome",
+        "https://accounts.google.com/o/oauth2/v2/auth?x=1",
+    ]
+
+
+def test_named_browser_argv_strips_whitespace():
+    argv = gi._named_browser_argv("https://example.com/auth", "  Safari  ")
+    assert argv == ["open", "-a", "Safari", "https://example.com/auth"]
+
+
+def test_mac_app_exists_for_installed_browsers():
+    """Real filesystem check — no browser window, just .app presence."""
+    assert gi._mac_app_exists("Safari") is True
+    assert gi._mac_app_exists("Google Chrome") is True
+    assert gi._mac_app_exists("BogusBrowserXYZ999") is False
+    assert gi._mac_app_exists("") is False
+    assert gi._mac_app_exists("   ") is False
+
+
+def test_open_authorize_url_named_when_installed():
+    url = "https://accounts.google.com/o/oauth2/v2/auth?test=1"
+    with (
+        patch.object(gi, "_mac_app_exists", return_value=True),
+        patch.object(gi.subprocess, "run") as run_mock,
+        patch.object(gi.webbrowser, "open") as wb_mock,
+    ):
+        run_mock.return_value = MagicMock(returncode=0, stderr="")
+        path = gi._open_authorize_url(url, browser="Opera GX")
+    assert path == "named"
+    run_mock.assert_called_once_with(
+        ["open", "-a", "Opera GX", url],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    wb_mock.assert_not_called()
+
+
+def test_open_authorize_url_falls_back_when_missing():
+    url = "https://accounts.google.com/o/oauth2/v2/auth?test=1"
+    with (
+        patch.object(gi, "_mac_app_exists", return_value=False),
+        patch.object(gi.subprocess, "run") as run_mock,
+        patch.object(gi.webbrowser, "open") as wb_mock,
+    ):
+        path = gi._open_authorize_url(url, browser="NotARealBrowser")
+    assert path == "default"
+    run_mock.assert_not_called()  # never tried open -a for a missing app
+    wb_mock.assert_called_once_with(url)
+
+
+def test_open_authorize_url_default_when_browser_omitted():
+    url = "https://accounts.google.com/o/oauth2/v2/auth?test=1"
+    with (
+        patch.object(gi.subprocess, "run") as run_mock,
+        patch.object(gi.webbrowser, "open") as wb_mock,
+    ):
+        path = gi._open_authorize_url(url, browser=None)
+    assert path == "default"
+    run_mock.assert_not_called()
+    wb_mock.assert_called_once_with(url)
+
+
+def test_login_schema_documents_browser_param():
+    from orchestrator.tools.registry import get_schemas
+
+    schemas = {s["name"]: s for s in get_schemas(["google_integration"])}
+    props = schemas["google_integration"]["parameters"]["properties"]
+    assert "browser" in props
+    assert props["browser"]["type"] == "string"
+    assert "login" in props["browser"]["description"].lower()
+    assert "open -a" in props["browser"]["description"]
+    # browser is optional — not in required
+    assert "browser" not in schemas["google_integration"]["parameters"].get(
+        "required", []
+    )
