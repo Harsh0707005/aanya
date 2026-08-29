@@ -47,6 +47,7 @@ from pathlib import Path
 from ...tools.google_integration import (
     _AuthCallbackHandler,
     _AUTH_TIMEOUT_SECONDS as _GOOGLE_AUTH_TIMEOUT,
+    _ensure_port_free,
     _exchange_code,
     _load_credentials,
     _parse_redirect_uri,
@@ -148,6 +149,8 @@ def _run_imap_auth_code_flow(creds: dict) -> dict:
     _AuthCallbackHandler.expected_state = state
     _AuthCallbackHandler.result = None
     _AuthCallbackHandler.done_event = done
+
+    _ensure_port_free(port)
 
     try:
         server = http.server.HTTPServer((bind_host, port), _AuthCallbackHandler)

@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 
 from .base import Tool
 from .registry import register
+from .google_integration import _ensure_port_free
 
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -425,6 +426,8 @@ def _run_auth_code_flow(
     _AuthCallbackHandler.expected_state = state
     _AuthCallbackHandler.result = None
     _AuthCallbackHandler.done_event = done
+
+    _ensure_port_free(port)
 
     try:
         server = http.server.HTTPServer((bind_host, port), _AuthCallbackHandler)

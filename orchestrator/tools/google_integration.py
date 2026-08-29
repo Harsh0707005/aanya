@@ -29,6 +29,9 @@ import json
 import os
 import re
 import secrets
+import signal
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -313,6 +316,105 @@ def _parse_redirect_uri(redirect_uri: str) -> tuple[str, int, str]:
     return host, port, path
 
 
+def _listening_pids(port: int) -> list[int]:
+    """Return PIDs currently LISTENing on TCP `port` (IPv4 and IPv6)."""
+    try:
+        out = subprocess.run(
+            ["lsof", f"-tiTCP:{port}", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return []
+    pids: list[int] = []
+    for line in (out.stdout or "").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.append(int(line))
+    return sorted(set(pids))
+
+
+def _process_label(pid: int) -> str:
+    """Best-effort short name for logging (comm + args preview)."""
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        name = (out.stdout or "").strip()
+        return name or "unknown"
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return "unknown"
+
+
+def _ensure_port_free(port: int) -> None:
+    """Kill whatever is LISTENing on `port` so the OAuth callback can bind.
+
+    No-op if the port is free. Never kills this process or its parent.
+    Does not restart anything that was killed — just frees the port and returns.
+    """
+    me = os.getpid()
+    parent = os.getppid()
+    protected = {me, parent}
+
+    pids = [p for p in _listening_pids(port) if p not in protected]
+    if not pids:
+        return
+
+    for pid in pids:
+        label = _process_label(pid)
+        try:
+            print(
+                f"[google oauth] port {port} held by pid {pid} ({label}) — SIGTERM",
+                file=sys.stderr,
+            )
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError as exc:
+            print(
+                f"[google oauth] warning: cannot SIGTERM pid {pid} ({label}): {exc}",
+                file=sys.stderr,
+            )
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        remaining = [p for p in _listening_pids(port) if p not in protected]
+        if not remaining:
+            return
+        time.sleep(0.1)
+
+    for pid in [p for p in _listening_pids(port) if p not in protected]:
+        label = _process_label(pid)
+        try:
+            print(
+                f"[google oauth] pid {pid} ({label}) still on port {port} — SIGKILL",
+                file=sys.stderr,
+            )
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            continue
+        except PermissionError as exc:
+            print(
+                f"[google oauth] warning: cannot SIGKILL pid {pid} ({label}): {exc}",
+                file=sys.stderr,
+            )
+
+    # Give the kernel a moment to reclaim the socket after SIGKILL
+    # (Docker Desktop's com.docker.backend can take a beat to drop the bind).
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        remaining = [p for p in _listening_pids(port) if p not in protected]
+        if not remaining:
+            return
+        time.sleep(0.1)
+
+
 class _AuthCallbackHandler(http.server.BaseHTTPRequestHandler):
     """Captures ?code= / ?error= from the OAuth redirect."""
 
@@ -420,6 +522,8 @@ def _run_auth_code_flow(creds: dict[str, str]) -> dict[str, Any]:
     _AuthCallbackHandler.expected_state = state
     _AuthCallbackHandler.result = None
     _AuthCallbackHandler.done_event = done
+
+    _ensure_port_free(port)
 
     try:
         server = http.server.HTTPServer((bind_host, port), _AuthCallbackHandler)
