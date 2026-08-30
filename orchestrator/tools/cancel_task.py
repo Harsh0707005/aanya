@@ -4,7 +4,7 @@ from .registry import register
 
 
 def _cancel_task(task_id: str) -> str:
-    task = runner.registry().get((task_id or "").strip())
+    task = runner.registry().get(str(task_id if task_id is not None else "").strip())
     if task is None:
         return f"error: no task with id '{task_id}'. Call list_tasks to see current tasks."
     if task.is_terminal():

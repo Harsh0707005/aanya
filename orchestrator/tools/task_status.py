@@ -6,10 +6,16 @@ from .registry import register
 
 def _from_store(task_id: str) -> str | None:
     """Fallback when the id isn't in THIS process's live registry — most
-    likely because it belongs to an earlier process (a restart happened).
-    Best-guess by local_id (see find_by_local_id's own caveat); real
-    precision comes from resume_task's numeric task_key instead."""
-    row = tasks_store.find_by_local_id(task_id)
+    likely because it belongs to an earlier process (a restart happened),
+    or the model passed the durable numeric task_key instead of the local
+    't1' id. Try BOTH: an all-digit id is the durable task_key (precise);
+    otherwise best-guess by local_id (see find_by_local_id's own caveat)."""
+    tid = (task_id or "").strip()
+    row = None
+    if tid.isdigit():
+        row = tasks_store.get_task(int(tid))
+    if row is None:
+        row = tasks_store.find_by_local_id(tid)
     if row is None:
         return None
     out = f"{row['local_id']} (task_key={row['id']}, from an earlier session): \"{row['title']}\" — {row['status']}"
@@ -23,7 +29,10 @@ def _from_store(task_id: str) -> str | None:
 
 
 def _task_status(task_id: str) -> str:
-    task_id = (task_id or "").strip()
+    # Coerce first: the schema says string, but the model sometimes passes the
+    # numeric task_key as an int, and "(int or '').strip()" threw
+    # 'int object has no attribute strip', crashing the tool.
+    task_id = str(task_id if task_id is not None else "").strip()
     task = runner.registry().get(task_id)
     if task is None:
         fallback = _from_store(task_id)
