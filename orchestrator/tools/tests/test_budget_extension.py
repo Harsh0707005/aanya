@@ -37,7 +37,7 @@ def _provider(verdict, on_assess=None):
                     model="fake", tool_calls=[], raw={},
                 )
             return Response(content="", model="fake", raw={}, tool_calls=[
-                ToolCall(id="1", name="run_shell", arguments={"command": "echo tick"})
+                ToolCall(id="1", name="run_shell", arguments={"command": f"echo tick {len(messages)}"})
             ])
 
     return P()
@@ -81,7 +81,7 @@ def test_progress_earns_more_turns(monkeypatch, small_budget):
                     model="fake", tool_calls=[], raw={},
                 )
             return Response(content="", model="fake", raw={}, tool_calls=[
-                ToolCall(id="1", name="run_shell", arguments={"command": "echo tick"})
+                ToolCall(id="1", name="run_shell", arguments={"command": f"echo tick {len(messages)}"})
             ])
 
     monkeypatch.setattr(core, "load_provider", lambda: P())
@@ -110,7 +110,7 @@ def test_progress_can_extend_repeatedly(monkeypatch, small_budget):
                     model="fake", tool_calls=[], raw={},
                 )
             return Response(content="", model="fake", raw={}, tool_calls=[
-                ToolCall(id="1", name="run_shell", arguments={"command": "echo tick"})
+                ToolCall(id="1", name="run_shell", arguments={"command": f"echo tick {len(messages)}"})
             ])
 
     monkeypatch.setattr(core, "load_provider", lambda: P())

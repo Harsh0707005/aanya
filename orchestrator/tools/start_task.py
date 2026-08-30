@@ -33,7 +33,7 @@ def _duplicate_of(request: str, title: str):
     return None
 
 
-def _start_task(title: str, request: str) -> str:
+def _start_task(title: str, request: str, replace_running: bool = False) -> str:
     title = (title or "").strip()
     request = (request or "").strip()
     if not request:
@@ -42,14 +42,23 @@ def _start_task(title: str, request: str) -> str:
         title = request[:60]
 
     existing = _duplicate_of(request, title)
+    replaced = ""
     if existing is not None:
-        return (
-            f"refused: this is already running as task {existing.id} "
-            f"(\"{existing.title}\", status {existing.status.value}) — not starting a "
-            "duplicate. Do NOT dispatch this work again. If the user asked about it, "
-            "tell them it's still in progress; if they genuinely want it re-run, cancel "
-            f"{existing.id} first with cancel_task."
-        )
+        if not replace_running:
+            return (
+                f"refused: this is already running as task {existing.id} "
+                f"(\"{existing.title}\", status {existing.status.value}) — not starting a "
+                "duplicate. Do NOT dispatch this work again. If the user asked about it, "
+                "tell them it's still in progress. If the user explicitly asked to retry / "
+                "restart / run it again, call start_task again with replace_running=true, "
+                f"which cancels {existing.id} first."
+            )
+        # The user asked for a fresh run: stop the old one (cooperatively — it
+        # halts at its next step) and go ahead. Without this, an explicit
+        # "try again" was refused as a duplicate for as long as the stale task
+        # sat in the registry, and the only way out was restarting aanya.
+        existing.cancel_event.set()
+        replaced = f" Cancelled the earlier task {existing.id} first, as requested."
 
     from .. import conversations as conv_store
 
@@ -60,9 +69,9 @@ def _start_task(title: str, request: str) -> str:
         conversation_id=conv_store.current_id(),
     )
     return (
-        f"Started background task {task.id}: \"{task.title}\". It is running now in the "
-        "background. Tell the user briefly that you've started it; do NOT report a result "
-        "yet — you'll be notified when it finishes."
+        f"Started background task {task.id}: \"{task.title}\".{replaced} It is running now "
+        "in the background. Tell the user briefly that you've started it; do NOT report a "
+        "result yet — you'll be notified when it finishes."
     )
 
 
@@ -87,6 +96,15 @@ register(
                 "request": {
                     "type": "string",
                     "description": "The full, complete instruction the background worker should carry out — everything it needs to do the task without you.",
+                },
+                "replace_running": {
+                    "type": "boolean",
+                    "description": (
+                        "Set true ONLY when the user explicitly asked to retry / restart / "
+                        "run this again and start_task refused it as a duplicate of a task "
+                        "that is still active: the earlier task is cancelled first, then "
+                        "this one starts. Never set it on your own initiative."
+                    ),
                 },
             },
             "required": ["title", "request"],

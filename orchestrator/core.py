@@ -278,7 +278,7 @@ def _flush_lessons(attempts: dict) -> None:
         print(f"[memory] warning: failed to record tool lessons: {exc}", file=sys.stderr)
 
 
-def _execute_call(call, cancel_event=None) -> str:
+def _execute_call(call, cancel_event=None, excluded=None) -> str:
     """Run one tool call, first rejecting one whose arguments the model
     malformed.
 
@@ -296,6 +296,27 @@ def _execute_call(call, cancel_event=None) -> str:
             f"not valid JSON, so nothing was run. You sent: {call.raw_arguments[:400]}. "
             "Send this call again with well-formed JSON arguments."
         )
+    # Tools excluded from this run (manager-only task controls, for a worker)
+    # were only ever HIDDEN from the tool list; the registry still executed
+    # them if the model named one anyway. A worker did exactly that — fetched
+    # start_task's schema via get_tool_schema, called start_task, and would
+    # have spawned a copy of itself but for the duplicate guard. Refuse here,
+    # where every call passes, and keep get_tool_schema from disclosing them.
+    excluded = excluded or set()
+    if call.name in excluded:
+        return (
+            f"error: tool '{call.name}' is not available in this run — it is reserved "
+            "for the manager loop. You are a background worker: do the work yourself "
+            "with the tools you have; do not dispatch, list, check on or cancel tasks."
+        )
+    if call.name == "get_tool_schema" and excluded:
+        wanted = [n for n in (call.arguments.get("tool_names") or []) if n not in excluded]
+        if not wanted:
+            return (
+                "error: those tools are not available in this run (manager-only). "
+                "Use the tools listed for you."
+            )
+        call.arguments = {**call.arguments, "tool_names": wanted}
     return execute(call.name, call.arguments, cancel_event=cancel_event)
 
 
@@ -328,7 +349,7 @@ def _assess_budget(
     return keep_going, result.report()
 
 
-def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str, int]]:
+def _run_parallel(calls, source, on_tool_start, cancel_event, excluded=None) -> list[tuple[str, int]]:
     """Execute a batch of independent tool calls concurrently.
 
     Returns (result, duration_ms) per call, in the SAME ORDER as `calls` — the
@@ -354,7 +375,7 @@ def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str,
         ui.set_run_label(source)
         started = time.monotonic()
         try:
-            result = _execute_call(call, cancel_event=cancel_event)
+            result = _execute_call(call, cancel_event=cancel_event, excluded=excluded)
         except Exception as exc:  # execute() already traps, but a pool thread must never die
             result = f"error: {exc}"
         return result, int((time.monotonic() - started) * 1000)
@@ -369,6 +390,15 @@ def _run_parallel(calls, source, on_tool_start, cancel_event) -> list[tuple[str,
         for future in as_completed(futures):
             outcomes[futures[future]] = future.result()
     return [o for o in outcomes if o is not None]
+
+
+_WORKER_SOURCE_KINDS = ("task", "schedule", "watcher")
+
+
+def _is_worker_source(source) -> bool:
+    """Whether this run is a background worker (dispatched by the manager, a
+    schedule, or a watcher) rather than the user-facing loop."""
+    return bool(source) and str(source).split(":", 1)[0] in _WORKER_SOURCE_KINDS
 
 
 def _build_tool_list(
@@ -460,7 +490,17 @@ def run(
         # TUI threads pass conversation_id so history is the opened chat, not
         # the global recent window. Voice / REPL / one-shot / workers leave it
         # None and keep the existing recent_turns() behaviour unchanged.
-        if conversation_id:
+        # A background WORKER never replays the conversation. Its brief is
+        # self-contained by contract (see manager_addendum), and the replay is
+        # actively harmful: the manager's last exchanges — "Relaunched — task
+        # t8 is running, I'll report back when it's done" — arrive as the
+        # worker's OWN prior assistant turns, so the worker concludes the work
+        # is already in flight, calls list_tasks, sees itself, and finishes
+        # instantly with "it's already live". That is the exact real failure:
+        # tasks that "start but complete quickly", done nothing.
+        if _is_worker_source(source):
+            f_turns = None
+        elif conversation_id:
             f_turns = pool.submit(history.turns_for_conversation, conversation_id)
         else:
             f_turns = pool.submit(history.recent_turns)
@@ -470,7 +510,7 @@ def run(
         f_projects = pool.submit(_projects.prompt_block)
         f_work = pool.submit(history.recent_work)
         f_saved_workflows = pool.submit(saved_workflows.relevant_workflows, query)
-        turns = f_turns.result()
+        turns = f_turns.result() if f_turns is not None else []
         memory_context = f_memory.result()
         workflows = f_workflows.result()
         lessons = f_lessons.result()
@@ -583,6 +623,29 @@ def run(
 # mid-form, having no idea a cap existed; every restart then re-derived state.
 _BUDGET_WARN_FRACTION = 0.8
 
+# Consecutive IDENTICAL tool calls (same tool, same arguments, same result)
+# are a loop, not work. Warn the model after this many, and end the run after
+# that many more. Real case: a worker ran `terminal(command=true)` 55 times
+# in a row and only the turn cap stopped it — 55 turns for nothing.
+_REPEAT_WARN_AT = 3
+_REPEAT_ABORT_AT = 6
+
+
+class _LoopBreaker:
+    def __init__(self):
+        self.last = None
+        self.count = 0
+
+    def note(self, call, result: str) -> int:
+        """Record one executed call; return how many times in a row this
+        exact call has now produced this exact result."""
+        sig = (call.name, json.dumps(call.arguments, sort_keys=True, default=str), (result or "")[:500])
+        if sig == self.last:
+            self.count += 1
+        else:
+            self.last, self.count = sig, 1
+        return self.count
+
 
 def _budget_note(turn: int, budget: int) -> str:
     """One line the model sees every turn: how much of its tool-call budget
@@ -615,6 +678,8 @@ def _run_loop(
     budget = MAX_TOOL_TURNS
     extensions = 0
     turn = 0
+    breaker = _LoopBreaker()
+    looping = False
     while turn < budget:
         turn += 1
         # Cooperative cancellation (workers only): a task the user cancelled
@@ -717,7 +782,7 @@ def _run_loop(
         if len(calls) > 1 and all(tool_parallel_safe(c.name) for c in calls):
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
-            batch = _run_parallel(calls, source, on_tool_start, cancel_event)
+            batch = _run_parallel(calls, source, on_tool_start, cancel_event, excluded)
 
         for _index, call in enumerate(calls):
             # Stop before executing/speaking the next tool if cancelled mid-turn.
@@ -728,7 +793,7 @@ def _run_loop(
                 if on_tool_start:
                     on_tool_start(call.name)
                 _t0 = time.monotonic()
-                result = _execute_call(call, cancel_event=cancel_event)
+                result = _execute_call(call, cancel_event=cancel_event, excluded=excluded)
                 _duration_ms = int((time.monotonic() - _t0) * 1000)
             else:
                 result, _duration_ms = batch[_index]
@@ -783,6 +848,28 @@ def _run_loop(
             if on_tool_result:
                 on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
+            if call.name != "get_tool_schema" and breaker.note(call, result) >= _REPEAT_ABORT_AT:
+                looping = True
+
+        # Identical call, identical result, over and over: say so once the
+        # pattern is unmistakable, and end the run if it still doesn't change.
+        # (The message goes AFTER this turn's tool results so the assistant →
+        # tool → user ordering every provider expects is preserved.)
+        if looping:
+            budget_report = (
+                f"VERDICT: STUCK\nREASON: the identical tool call {breaker.last[0]}(...) "
+                f"was made {breaker.count} times in a row with the identical result — "
+                "a loop, not progress. Stopped early instead of burning the rest of the budget."
+            )
+            _status(f"stopping: {breaker.last[0]} repeated {breaker.count}× with identical results")
+            break
+        if breaker.count >= _REPEAT_WARN_AT:
+            messages.append(Message(role="user", content=(
+                f"You have now made the exact same call — {breaker.last[0]} with the same "
+                f"arguments — {breaker.count} times in a row and got the identical result "
+                "every time. Repeating it again will not change anything. Either take a "
+                "genuinely different action, or stop and report what is blocking you."
+            )))
 
         # Budget exhausted. Before giving up, ask an independent inspector
         # whether this is a job worth finishing or one going in circles —
