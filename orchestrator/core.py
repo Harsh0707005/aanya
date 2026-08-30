@@ -484,6 +484,7 @@ def run(
     # did. Serially they were the whole pre-flight cost, dominated by
     # relevant_memories' embedding round trip; now the rest hides behind it.
     from . import projects as _projects
+    from . import site_memory as _site_memory
 
     tool_names = [s["name"] for s in (all_schemas() or []) if s["name"] not in excluded]
     with ThreadPoolExecutor(max_workers=5) as pool:
@@ -510,6 +511,7 @@ def run(
         f_projects = pool.submit(_projects.prompt_block)
         f_work = pool.submit(history.recent_work)
         f_saved_workflows = pool.submit(saved_workflows.relevant_workflows, query)
+        f_sitemaps = pool.submit(_site_memory.maps_for_query, query)
         turns = f_turns.result() if f_turns is not None else []
         memory_context = f_memory.result()
         workflows = f_workflows.result()
@@ -517,6 +519,7 @@ def run(
         project_block = f_projects.result()
         work_block = f_work.result()
         saved_workflow_block = f_saved_workflows.result()
+        sitemap_block = f_sitemaps.result()
 
     messages = turns + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice, manager=manager)
@@ -572,6 +575,16 @@ def run(
             "use its path as the `workspace` for cursor_agent/claude_code/run_shell; "
             "never guess a different path):\n"
             + project_block
+        )
+    if sitemap_block:
+        system += (
+            "\n\nWhat you already know about the website(s) this request touches — "
+            "your own map from past visits. Use it to go STRAIGHT to the right page and "
+            "read things the way that worked before, instead of re-crawling the site "
+            "from scratch. When you discover something new and reusable about a site "
+            "(a URL that opens a page, how to reach or read a thing, a selector that "
+            "works), save it with site_note so the map keeps growing:\n"
+            + sitemap_block
         )
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later

@@ -313,6 +313,22 @@ def _make_handler(tool_name: str):
         except mcp_client.MCPServerError as exc:
             return f"error: browser automation unavailable: {exc}"
         text = outcome.text or "(no output)"
+        # Site memory: navigating to a page is aanya arriving somewhere she may
+        # already have a map for. Record the page (builds the sitemap on its
+        # own) and, if she has learned anything about this host before, surface
+        # the whole map right here so she goes straight to what she needs
+        # instead of re-crawling. Best-effort — a store hiccup must not affect
+        # the navigation result.
+        if tool_name == "browser_navigate" and not outcome.is_error:
+            url = arguments.get("url") or ""
+            try:
+                from .. import site_memory
+                site_memory.note_visit(url)
+                site_map = site_memory.render_map(url)
+            except Exception:
+                site_map = ""
+            if site_map:
+                text = f"[site memory] {site_map}\n\n{text}"
         return _truncate(text)
 
     handler.__name__ = f"browser_mcp_{tool_name}"

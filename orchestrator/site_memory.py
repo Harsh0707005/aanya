@@ -1,0 +1,323 @@
+"""aanya's persistent mental map of the websites she uses.
+
+The goal: crawl a site once, and thereafter walk in already knowing the
+layout — which URL opens which page, how to reach a thing, the reliable way
+to read its content, the gotchas. So a repeat visit goes straight to the
+right place instead of re-crawling from scratch every time (the exact
+complaint that motivated this: reading a LinkedIn thread re-navigated,
+re-snapshotted, and re-derived the DOM selectors on every single task).
+
+Design, matching the rest of this project:
+  - Durable Postgres, self-migrating, best-effort (a missing/unreachable DB
+    degrades to empty/no-op, never crashes the main flow — same contract as
+    schedules/store.py, memory/store.py, projects.py).
+  - Keyed by HOST (``www.linkedin.com``), because retrieval must be
+    deterministic: when aanya is about to work a site, she gets EVERY landmark
+    for that host, not a fuzzy cosine match that might miss the one selector
+    she needs. This host-keyed recall is the whole reason this is separate
+    from the semantic ``memories`` store.
+  - Two ways landmarks get in: aanya saves them deliberately via the
+    ``site_note`` tool the moment she learns where something is (a URL that
+    works, a path, a selector, a gotcha), AND every successful
+    ``browser_navigate`` auto-records the page it landed on — so the sitemap
+    of "pages that exist and load" builds itself as she browses.
+  - Reinforced like tool-lessons: re-learning the same landmark bumps its
+    support and recency instead of duplicating it, so the map self-cleans
+    toward what actually gets used.
+
+Nothing here is specific to any one site — LinkedIn is only the motivating
+example; the mechanism is generic over any host.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import urllib.parse
+
+try:
+    import psycopg
+except ImportError:  # pragma: no cover
+    psycopg = None
+
+import os
+
+# Landmark kinds — a small, open vocabulary. Purely descriptive (rendered as a
+# tag in the map); nothing branches on the value, so an unknown kind is fine.
+KINDS = ("page", "path", "selector", "action", "gotcha", "note")
+
+# Cap what we inject so a heavily-used site can't flood the prompt. Ordered by
+# support then recency, so the cap keeps the most-proven landmarks.
+_RECALL_CAP = 24
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS site_landmarks (
+    id SERIAL PRIMARY KEY,
+    host TEXT NOT NULL,
+    note TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'note',
+    source TEXT NOT NULL DEFAULT 'agent',
+    support_count INTEGER NOT NULL DEFAULT 1,
+    last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- A UNIQUE table-constraint can't use an expression, so the case-insensitive
+-- uniqueness lives in a dedicated index; the ON CONFLICT below targets it.
+CREATE UNIQUE INDEX IF NOT EXISTS site_landmarks_uniq_idx
+    ON site_landmarks (host, kind, lower(note));
+CREATE INDEX IF NOT EXISTS site_landmarks_host_idx ON site_landmarks (host);
+"""
+
+# Shared with every other self-migrating module in this project on purpose:
+# schema DDL is rare and fast, so one process-wide mutex + one advisory-lock
+# key for it is simpler than a lock per table set (see memory/store.py for the
+# full deadlock incident this pattern fixes).
+_schema_ready = False
+_schema_lock = threading.Lock()
+_SCHEMA_LOCK_KEY = 727001
+
+
+def _connect():
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        conn = psycopg.connect(dsn, connect_timeout=5)
+    except Exception as exc:
+        print(f"[site_memory] warning: store unavailable: {exc}", file=sys.stderr)
+        return None
+    global _schema_ready
+    if not _schema_ready:
+        with _schema_lock:
+            if not _schema_ready:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+                        cur.execute(_SCHEMA)
+                    conn.commit()
+                    _schema_ready = True
+                except Exception as exc:
+                    print(f"[site_memory] warning: schema init failed: {exc}", file=sys.stderr)
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+    return conn
+
+
+# ---------------------------------------------------------------------------
+# Host normalization
+# ---------------------------------------------------------------------------
+
+
+def host_of(url_or_host: str) -> str:
+    """The canonical host key for a URL or bare host. Lowercased; scheme,
+    path, port and credentials stripped. ``www`` is DELIBERATELY kept — many
+    sites (linkedin.com) only answer on the www host, so collapsing it would
+    map two different real origins together.
+
+    A bare host ('linkedin.com') passes through; a full URL is parsed.
+    """
+    s = (url_or_host or "").strip().lower()
+    if not s:
+        return ""
+    if "://" not in s:
+        # Bare host (maybe with a path): take the first path-less token.
+        s = "https://" + s
+    netloc = urllib.parse.urlparse(s).netloc
+    # strip any user:pass@ and :port
+    netloc = netloc.rsplit("@", 1)[-1].split(":", 1)[0]
+    return netloc
+
+
+def _path_of(url: str) -> str:
+    """Path (+ trailing slash normalized) of a full URL, for auto-recording a
+    visited page as a compact landmark. Query/fragment dropped — they're
+    per-visit noise, not part of the map."""
+    try:
+        p = urllib.parse.urlparse((url or "").strip())
+        path = p.path or "/"
+        if len(path) > 1:
+            path = path.rstrip("/") or "/"
+        return path
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Write
+# ---------------------------------------------------------------------------
+
+
+def add(host: str, note: str, *, kind: str = "note", source: str = "agent") -> bool:
+    """Save (or reinforce) one landmark for a host. Re-adding the same note
+    for the same host+kind bumps its support and recency instead of
+    duplicating — so the map converges on what's real and used. Returns True
+    on a successful write, False if the store was unavailable."""
+    h = host_of(host)
+    n = (note or "").strip()
+    k = (kind or "note").strip().lower() or "note"
+    if not h or not n:
+        return False
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO site_landmarks (host, note, kind, source) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (host, kind, lower(note)) DO UPDATE SET "
+                "support_count = site_landmarks.support_count + 1, last_used_at = now()",
+                (h, n, k, (source or "agent")),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        print(f"[site_memory] warning: add failed: {exc}", file=sys.stderr)
+        return False
+    finally:
+        conn.close()
+
+
+def note_visit(url: str) -> None:
+    """Auto-record that a page was reached. Best-effort and silent: this fires
+    from every browser_navigate, so it must never raise or slow anything.
+    Only the path is kept (a landmark like 'page: /messaging/'), deduped by
+    the same upsert as add()."""
+    h = host_of(url)
+    path = _path_of(url)
+    if not h or not path:
+        return
+    add(h, f"{path}", kind="page", source="visit")
+
+
+# ---------------------------------------------------------------------------
+# Read
+# ---------------------------------------------------------------------------
+
+
+def recall(host: str, *, cap: int = _RECALL_CAP) -> list[dict]:
+    """Every landmark for a host, most-reinforced-then-most-recent first,
+    capped. Empty list when nothing is known or the store is down."""
+    h = host_of(host)
+    if not h:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT kind, note, support_count FROM site_landmarks WHERE host = %s "
+                "ORDER BY support_count DESC, last_used_at DESC LIMIT %s",
+                (h, int(cap)),
+            )
+            return [{"kind": r[0], "note": r[1], "support_count": r[2]} for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def render_map(host: str, *, cap: int = _RECALL_CAP) -> str:
+    """A compact, prompt-ready bullet block of what aanya knows about a host,
+    or '' if nothing. Pages are grouped first (the sitemap), then the richer
+    how-to landmarks."""
+    rows = recall(host, cap=cap)
+    if not rows:
+        return ""
+    h = host_of(host)
+    pages = [r for r in rows if r["kind"] == "page"]
+    other = [r for r in rows if r["kind"] != "page"]
+    lines = [f"Your map of {h} (built from past visits — go straight to what you need, don't re-crawl):"]
+    if pages:
+        listed = ", ".join(sorted({p["note"] for p in pages}))
+        lines.append(f"- pages seen: {listed}")
+    for r in other:
+        lines.append(f"- [{r['kind']}] {r['note']}")
+    return "\n".join(lines)
+
+
+def known_hosts() -> list[str]:
+    """Distinct hosts aanya has any map for. Used to spot a known site named
+    in a request so its map can be surfaced BEFORE the first navigation."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT host FROM site_landmarks")
+            return [r[0] for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def maps_for_query(query: str, *, cap: int = _RECALL_CAP) -> str:
+    """Site maps for any known host referenced in a request, so aanya knows
+    the layout BEFORE she navigates. Matches a host if the host string, or its
+    distinctive brand token (the label before the public suffix — 'linkedin'
+    for www.linkedin.com), appears in the request. Empty when nothing matches
+    or the store is down.
+    """
+    q = (query or "").lower()
+    if not q:
+        return ""
+    blocks = []
+    for h in known_hosts():
+        brand = _brand(h)
+        if h in q or (brand and brand in q):
+            m = render_map(h, cap=cap)
+            if m:
+                blocks.append(m)
+    return "\n\n".join(blocks)
+
+
+def _brand(host: str) -> str:
+    """The distinctive label of a host — the part before the public suffix.
+    'www.linkedin.com' -> 'linkedin', 'jobs.uc.edu' -> 'uc'. Best-effort and
+    deliberately simple (no PSL dependency): drop a leading www, then take the
+    label second-from-last for a normal 2-label suffix... but really just the
+    most distinctive label, which is the one before the final TLD."""
+    parts = [p for p in (host or "").split(".") if p]
+    if len(parts) < 2:
+        return host or ""
+    if parts[0] == "www":
+        parts = parts[1:]
+    if len(parts) < 2:
+        return parts[0]
+    # For a.b.com -> 'b'; for b.com -> 'b'. Take the label before the TLD.
+    return parts[-2]
+
+
+# ---------------------------------------------------------------------------
+# Delete
+# ---------------------------------------------------------------------------
+
+
+def forget(host: str, note: str | None = None) -> int:
+    """Drop one landmark (by exact note, case-insensitive) or, with note=None,
+    the entire map for a host. Returns rows removed."""
+    h = host_of(host)
+    if not h:
+        return 0
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            if note is None:
+                cur.execute("DELETE FROM site_landmarks WHERE host = %s", (h,))
+            else:
+                cur.execute(
+                    "DELETE FROM site_landmarks WHERE host = %s AND lower(note) = lower(%s)",
+                    (h, note.strip()),
+                )
+            removed = cur.rowcount
+        conn.commit()
+        return int(removed or 0)
+    except Exception:
+        return 0
+    finally:
+        conn.close()
