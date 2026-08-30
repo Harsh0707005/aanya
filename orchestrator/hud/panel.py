@@ -60,6 +60,7 @@ import signal
 import sys
 import threading
 import time
+import warnings
 
 import objc
 from AppKit import (
@@ -86,6 +87,19 @@ from AppKit import (
     NSView,
     NSVisualEffectView,
 )
+
+
+def _cgcolor(nscolor):
+    """NSColor -> CGColorRef for a layer's border/background color. PyObjC has
+    no full bridge for CGColorRef, so ``.CGColor()`` emits an ObjCPointerWarning
+    on every call — harmless (the pointer is handed straight to a layer setter
+    and never inspected on the Python side), but it printed three warning lines
+    on every aanya-voice startup. Silence just this conversion; nothing else is
+    affected."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", objc.ObjCPointerWarning)
+        return nscolor.CGColor()
+
 from Foundation import NSData, NSMakeSize, NSMutableAttributedString
 from PyObjCTools import AppHelper
 
@@ -619,10 +633,10 @@ class BrowserProjectionView(NSView):
         self.layer().setMasksToBounds_(True)
         self.layer().setBorderWidth_(1.0)
         self.layer().setBorderColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.14).CGColor()
+            _cgcolor(NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.14))
         )
         self.layer().setBackgroundColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.40).CGColor()
+            _cgcolor(NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.40))
         )
 
         # Image fills the whole 16:9 frame; label overlays the bottom edge.
@@ -639,7 +653,7 @@ class BrowserProjectionView(NSView):
         )
         self._label_bg.setWantsLayer_(True)
         self._label_bg.layer().setBackgroundColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.55).CGColor()
+            _cgcolor(NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.55))
         )
         self.addSubview_(self._label_bg)
 
