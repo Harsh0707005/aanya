@@ -173,6 +173,62 @@ def cdp_alive(timeout: float = 1.5) -> bool:
         return False
 
 
+def _cookie_domain_matches(host: str, cookie_domain: str) -> bool:
+    """Standard cookie-domain rule: a cookie with domain d (leading dot
+    ignored) applies to host h when h == d or h ends with '.' + d. So a
+    '.linkedin.com' cookie applies to www.linkedin.com."""
+    h = (host or "").lower().lstrip(".")
+    d = (cookie_domain or "").lower().lstrip(".")
+    return bool(d) and (h == d or h.endswith("." + d))
+
+
+def session_cookies(host: str, timeout: float = 8.0) -> dict[str, str]:
+    """The live cookies (INCLUDING httpOnly ones like li_at) the automation
+    browser currently holds for `host`, read straight from the running browser
+    over CDP — NOT from the on-disk cookie DB (which is encrypted and version-
+    fragile). This is the enabling piece for replaying a captured API call with
+    the site's real session. Returns {name: value}; empty dict if the browser
+    isn't up or the read fails (best-effort — a caller degrades to the browser
+    UI). Values are secrets: never print them.
+
+    Uses CDP Network.getAllCookies over the browser-level WebSocket. document.
+    cookie is NOT enough — it can't see httpOnly cookies, which is exactly the
+    auth cookie on most sites.
+    """
+    import asyncio
+    import json as _json
+
+    h = (host or "").strip().lower()
+    if not h:
+        return {}
+
+    async def _fetch() -> dict:
+        import websockets
+
+        info = _json.loads(
+            urllib.request.urlopen(f"{cdp_endpoint()}/json/version", timeout=timeout).read()
+        )
+        ws_url = info["webSocketDebuggerUrl"]
+        async with websockets.connect(ws_url, max_size=50 * 1024 * 1024) as ws:
+            await ws.send(_json.dumps({"id": 1, "method": "Network.getAllCookies"}))
+            while True:
+                msg = _json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+                if msg.get("id") == 1:
+                    if "error" in msg:
+                        return {}
+                    out = {}
+                    for c in msg.get("result", {}).get("cookies", []):
+                        if _cookie_domain_matches(h, c.get("domain", "")):
+                            out[c["name"]] = c["value"]
+                    return out
+
+    try:
+        return asyncio.run(asyncio.wait_for(_fetch(), timeout=timeout + 2))
+    except Exception as exc:
+        print(f"[browser] warning: could not read session cookies for {h}: {exc}", file=sys.stderr)
+        return {}
+
+
 def instance_running() -> bool:
     """Is OUR automation instance (identified by its profile dir) alive? The
     user's own copy of the same browser, with its own profile, never matches."""
