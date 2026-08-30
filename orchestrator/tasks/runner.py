@@ -272,9 +272,20 @@ def _run_task(
 
     source = source or f"{source_kind}:{task.id}:{task.title}"
 
+    from .. import busy_marker
+
     # Blocks here (task stays QUEUED) until a slot frees.
     _slots.acquire()
     try:
+        # Tell the auto-reloader real work is in flight for the ENTIRE task —
+        # not just the core.run() call (which sets its own busy marker too, so
+        # this nests harmlessly), but also the tail that marks the task DONE,
+        # persists it, runs the reviewer, and SPEAKS the result. core.run
+        # returning drops its own marker to zero, and a reload that had been
+        # deferred for the whole task then fired in that millisecond gap,
+        # wiping the in-memory task and losing the result before it surfaced.
+        # Holding it here keeps the marker >= 1 until the result is fully out.
+        busy_marker.enter()
         # Opportunistic cleanup of orphaned/idle worker sessions left behind if
         # a previous process exited hard. Best-effort — never load-bearing.
         try:
@@ -414,6 +425,9 @@ def _run_task(
             _persist(task, source)
             _emit_terminal("done", task, source, conversation_id)
     finally:
+        # Released last: the reloader stays deferred through result surfacing
+        # AND the pty teardown below, so nothing is interrupted mid-cleanup.
+        busy_marker.leave()
         # Each background task gets its own PTY session (keyed by task id);
         # tear it down here so a long-running process started mid-task can't
         # outlive the worker. No-op if the task never opened one.

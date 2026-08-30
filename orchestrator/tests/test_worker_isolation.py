@@ -316,3 +316,71 @@ def test_runner_marks_a_worker_that_returns_nothing_as_failed(monkeypatch):
                                  (os.getpid(), "empty-result probe"))
             except Exception:
                 pass
+
+
+# ------------------------------------- the reload-defer marker covers the tail
+
+def test_busy_marker_is_held_through_result_surfacing_not_just_core_run(monkeypatch):
+    """Real incident: an auto-reload had been deferred for the whole 17-minute
+    task ("1 task(s) still running"), then fired the instant the worker's
+    core.run returned — before the result was persisted/announced — because
+    busy_marker was held only for core.run, not the DONE/persist/emit tail.
+    The reloader restarts only when busy_count(pid) <= 0, so the marker must
+    stay >= 1 from task start until the terminal emit that speaks the result.
+    """
+    import os
+    import time as _time
+    from orchestrator import busy_marker
+    from orchestrator.tasks import runner
+    from orchestrator.tasks.registry import TaskStatus
+
+    pid = os.getpid()
+    during_core_run = {}
+    at_terminal_emit = {}
+
+    def fake_core_run(request, voice=True, source=None, cancel_event=None,
+                      thought_source=None, exclude_tools=None,
+                      on_tool_start=None, on_tool_result=None):
+        # Task-level hold only here (this fake stands in for core.run, so it
+        # does NOT add core.run's own marker the way the real one does).
+        during_core_run["busy"] = busy_marker.read(pid)
+        return "the captured API reference"
+
+    real_emit = runner._emit_terminal
+
+    def spy_emit(kind, task, source, conversation_id):
+        # The moment the result is surfaced/spoken. core.run has already
+        # returned here, so its own marker is gone — only the task-level hold
+        # can keep this above zero.
+        at_terminal_emit.setdefault(kind, busy_marker.read(pid))
+        return real_emit(kind, task, source, conversation_id)
+
+    monkeypatch.setattr("orchestrator.core.run", fake_core_run)
+    monkeypatch.setattr(runner, "_emit_terminal", spy_emit)
+    runner.set_event_sink(lambda *a, **k: None)
+    try:
+        assert busy_marker.read(pid) == 0  # idle before dispatch
+        task = runner.dispatch(title="capture probe", request="capture the API", voice=True)
+        deadline = _time.time() + 10
+        while not task.is_terminal() and _time.time() < deadline:
+            _time.sleep(0.02)
+        assert task.status == TaskStatus.DONE
+        assert during_core_run.get("busy", 0) >= 1, "the task-level hold is active during the worker's run"
+        assert at_terminal_emit.get("done", 0) >= 1, \
+            "marker must still be held while the result is being surfaced"
+        # ...and released once the task is fully done (else reload never fires).
+        deadline = _time.time() + 3
+        while busy_marker.read(pid) != 0 and _time.time() < deadline:
+            _time.sleep(0.02)
+        assert busy_marker.read(pid) == 0
+    finally:
+        runner.set_event_sink(runner._default_sink)
+        dsn = os.environ.get("DATABASE_URL")
+        if dsn:
+            try:
+                import psycopg
+                with psycopg.connect(dsn) as conn:
+                    conn.execute("DELETE FROM tasks WHERE pid = %s AND title = %s",
+                                 (os.getpid(), "capture probe"))
+            except Exception:
+                pass
