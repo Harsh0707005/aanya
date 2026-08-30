@@ -228,3 +228,91 @@ def test_start_task_schema_exposes_replace_running():
     s = next(t for t in registry.all_schemas() if t["name"] == "start_task")
     assert "replace_running" in s["parameters"]["properties"]
     assert "replace_running" not in s["parameters"]["required"]
+
+
+# ------------------------------------- an empty reply is not a final answer
+
+class _EmptyThen:
+    """Returns `empties` empty replies (no text, no tool calls), then an answer."""
+
+    def __init__(self, empties, finish_reason="stop"):
+        self.empties, self.n = empties, 0
+        self.seen_messages = []
+        self.finish_reason = finish_reason
+
+    def complete(self, messages, tools=None, system=None):
+        self.seen_messages.append(list(messages))
+        self.n += 1
+        if self.n <= self.empties:
+            return Response(content="", model="fake", tool_calls=[],
+                            raw={"choices": [{"finish_reason": self.finish_reason}]})
+        return Response(content="real final report", model="fake", tool_calls=[])
+
+
+def test_one_empty_reply_is_nudged_not_accepted(hermetic_loop):
+    provider = _EmptyThen(empties=1)
+    out = core._run_loop(provider, "Fake", [Message(role="user", content="go")], "system", "go",
+                         "task:t1:x", False, None, None, None, set(), set(), [], [], "scratch:t", {})
+    assert out == "real final report"
+    nudge = provider.seen_messages[1][-1]
+    assert nudge.role == "user" and "empty" in nudge.content and "not a final answer" in nudge.content
+
+
+def test_two_empty_replies_in_a_row_fail_the_run_with_the_reason(hermetic_loop):
+    """The real case: 45 tool calls, then silence — and the task showed DONE
+    with a 0-character result. It must fail, say why, and name the provider's
+    finish reason when it has one."""
+    provider = _EmptyThen(empties=2, finish_reason="length")
+    with pytest.raises(RuntimeError) as ei:
+        core._run_loop(provider, "Fake", [Message(role="user", content="go")], "system", "go",
+                       "task:t1:x", False, None, None, None, set(), set(), [], [], "scratch:t", {})
+    msg = str(ei.value)
+    assert msg.startswith("stopped: the model returned an empty reply")
+    assert "2 times in a row" in msg and "finish_reason=length" in msg
+    assert "ran out of tool calls" not in msg
+    assert len(provider.seen_messages) == 2  # stopped right there, not at the cap
+
+
+def test_finish_reason_is_best_effort():
+    class R:  # OpenAI-shaped
+        raw = {"choices": [{"finish_reason": "length"}]}
+    class S:  # Claude-shaped
+        raw = {"stop_reason": "max_tokens"}
+    class N:
+        raw = None
+    assert core._finish_reason(R()) == "length"
+    assert core._finish_reason(S()) == "max_tokens"
+    assert core._finish_reason(N()) == ""
+
+
+def test_runner_marks_a_worker_that_returns_nothing_as_failed(monkeypatch):
+    import os, time
+    from orchestrator.tasks import runner
+    from orchestrator.tasks.registry import TaskStatus
+
+    def fake_core_run(request, voice=True, source=None, cancel_event=None,
+                      thought_source=None, exclude_tools=None,
+                      on_tool_start=None, on_tool_result=None, conversation_id=None):
+        return "   "
+
+    monkeypatch.setattr("orchestrator.core.run", fake_core_run)
+    runner.set_event_sink(lambda *a, **k: None)
+    try:
+        task = runner.dispatch(title="empty-result probe", request="produce nothing", voice=True)
+        deadline = time.time() + 10
+        while not task.is_terminal() and time.time() < deadline:
+            time.sleep(0.02)
+        assert task.is_terminal()
+        assert task.status == TaskStatus.FAILED
+        assert "without producing any result" in (task.error or "")
+    finally:
+        runner.set_event_sink(runner._default_sink)
+        dsn = os.environ.get("DATABASE_URL")
+        if dsn:
+            try:
+                import psycopg
+                with psycopg.connect(dsn) as conn:
+                    conn.execute("DELETE FROM tasks WHERE pid = %s AND title = %s",
+                                 (os.getpid(), "empty-result probe"))
+            except Exception:
+                pass

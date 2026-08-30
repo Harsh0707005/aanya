@@ -630,6 +630,30 @@ _BUDGET_WARN_FRACTION = 0.8
 _REPEAT_WARN_AT = 3
 _REPEAT_ABORT_AT = 6
 
+# A reply with no text AND no tool calls is not an answer — but the loop used
+# to treat it as the final one, so the task was marked DONE with an empty
+# result. Real case: a worker did 45 tool calls over 13 minutes of genuine
+# reverse-engineering, the model then returned an empty message, and the task
+# ended "done" with nothing to show. Nudge once; the second time in a row,
+# fail LOUDLY with the reason instead of pretending the work is complete.
+_EMPTY_REPLY_LIMIT = 2
+
+
+def _finish_reason(response) -> str:
+    """Best-effort provider stop reason from the raw response, for the
+    status line / failure report. Handles the OpenAI-shaped adapters
+    (choices[0].finish_reason) and Claude (stop_reason); '' if unknown."""
+    raw = getattr(response, "raw", None) or {}
+    try:
+        choices = raw.get("choices") or []
+        if choices and isinstance(choices[0], dict) and choices[0].get("finish_reason"):
+            return str(choices[0]["finish_reason"])
+        if raw.get("stop_reason"):
+            return str(raw["stop_reason"])
+    except Exception:
+        pass
+    return ""
+
 
 class _LoopBreaker:
     def __init__(self):
@@ -680,6 +704,8 @@ def _run_loop(
     turn = 0
     breaker = _LoopBreaker()
     looping = False
+    empty_replies = 0
+    failure_head = ""  # set when the run stops early for a reason other than the cap
     while turn < budget:
         turn += 1
         # Cooperative cancellation (workers only): a task the user cancelled
@@ -726,6 +752,29 @@ def _run_loop(
         _status(f"thinking ({provider_name})...")
         response = provider.complete(messages, tools=tools, system=turn_system)
         last_model = response.model
+
+        if not response.tool_calls and not (response.content or "").strip():
+            empty_replies += 1
+            reason = _finish_reason(response)
+            detail = f", finish_reason={reason}" if reason else ""
+            _status(f"empty reply from the model — no text, no tool calls{detail} "
+                    f"({empty_replies}/{_EMPTY_REPLY_LIMIT})")
+            if empty_replies >= _EMPTY_REPLY_LIMIT:
+                failure_head = "stopped: the model returned an empty reply"
+                budget_report = (
+                    "VERDICT: STUCK\nREASON: the model returned an empty message (no text, "
+                    f"no tool calls) {empty_replies} times in a row{detail}. That is not a "
+                    "final answer, so the run was failed rather than marked done with "
+                    "nothing. Retry the task; if it recurs, the provider/model is the problem."
+                )
+                break
+            messages.append(Message(role="user", content=(
+                "Your last reply was empty — no text and no tool calls. That is not a "
+                "final answer. Either continue the work with tool calls, or write your "
+                "final report now (what you did, what you found, what remains)."
+            )))
+            continue
+        empty_replies = 0
 
         # Re-check the instant the response arrives, BEFORE doing anything with
         # it — this is the key discard point. The provider call above can't be
@@ -856,6 +905,7 @@ def _run_loop(
         # (The message goes AFTER this turn's tool results so the assistant →
         # tool → user ordering every provider expects is preserved.)
         if looping:
+            failure_head = "stopped: identical tool call repeated"
             budget_report = (
                 f"VERDICT: STUCK\nREASON: the identical tool call {breaker.last[0]}(...) "
                 f"was made {breaker.count} times in a row with the identical result — "
@@ -913,7 +963,7 @@ def _run_loop(
     # blocked it, because "exceeded 30 tool-call turns" told the user nothing —
     # in one real case it was reported for a task that had already installed
     # almost everything it was asked to.
-    failure = f"ran out of tool calls after {budget} turns"
+    failure = failure_head or f"ran out of tool calls after {budget} turns"
     if budget_report:
         failure += f"\n\n{budget_report}"
     try:

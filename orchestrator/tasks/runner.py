@@ -363,6 +363,18 @@ def _run_task(
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _persist(task, source)
             _emit_terminal("cancelled", task, source, conversation_id)
+        elif not (result or "").strip():
+            # Defence in depth behind core's own empty-reply handling: a worker
+            # that ends with NOTHING has not finished — surfacing that as
+            # "done" (with an empty result the user never sees) hid a real
+            # 13-minute run whose model went silent at the end.
+            _registry.update(
+                task.id, status=TaskStatus.FAILED,
+                error="the worker ended without producing any result (empty reply from the model)",
+                finished_at=time.time(),
+            )
+            _persist(task, source)
+            _emit_terminal("failed", task, source, conversation_id)
         elif not (used_tools & CODE_TOOLS):
             # Not a code task (no tool-build / code change) — skip review; it's
             # only worth the cost on generated/changed code.
