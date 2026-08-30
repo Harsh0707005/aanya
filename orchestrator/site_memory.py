@@ -44,7 +44,7 @@ import os
 
 # Landmark kinds — a small, open vocabulary. Purely descriptive (rendered as a
 # tag in the map); nothing branches on the value, so an unknown kind is fine.
-KINDS = ("page", "path", "selector", "action", "gotcha", "note")
+KINDS = ("page", "path", "selector", "action", "api", "gotcha", "note")
 
 # Cap what we inject so a heavily-used site can't flood the prompt. Ordered by
 # support then recency, so the cap keeps the most-proven landmarks.
