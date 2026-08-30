@@ -343,7 +343,7 @@ def test_busy_marker_is_held_through_result_surfacing_not_just_core_run(monkeypa
                       on_tool_start=None, on_tool_result=None):
         # Task-level hold only here (this fake stands in for core.run, so it
         # does NOT add core.run's own marker the way the real one does).
-        during_core_run["busy"] = busy_marker.read(pid)
+        during_core_run["busy"] = busy_marker._count
         return "the captured API reference"
 
     real_emit = runner._emit_terminal
@@ -352,7 +352,7 @@ def test_busy_marker_is_held_through_result_surfacing_not_just_core_run(monkeypa
         # The moment the result is surfaced/spoken. core.run has already
         # returned here, so its own marker is gone — only the task-level hold
         # can keep this above zero.
-        at_terminal_emit.setdefault(kind, busy_marker.read(pid))
+        at_terminal_emit.setdefault(kind, busy_marker._count)
         return real_emit(kind, task, source, conversation_id)
 
     monkeypatch.setattr("orchestrator.core.run", fake_core_run)
@@ -361,8 +361,12 @@ def test_busy_marker_is_held_through_result_surfacing_not_just_core_run(monkeypa
     try:
         assert busy_marker.read(pid) == 0  # idle before dispatch
         task = runner.dispatch(title="capture probe", request="capture the API", voice=True)
+        # Wait for the spy to record the terminal emit, NOT just for the status:
+        # _run_task sets status=DONE (which flips is_terminal()) BEFORE it calls
+        # _emit_terminal("done"), so a is_terminal()-only wait races ahead and
+        # asserts on at_terminal_emit before the worker thread has emitted.
         deadline = _time.time() + 10
-        while not task.is_terminal() and _time.time() < deadline:
+        while ("done" not in at_terminal_emit) and _time.time() < deadline:
             _time.sleep(0.02)
         assert task.status == TaskStatus.DONE
         assert during_core_run.get("busy", 0) >= 1, "the task-level hold is active during the worker's run"
@@ -370,9 +374,9 @@ def test_busy_marker_is_held_through_result_surfacing_not_just_core_run(monkeypa
             "marker must still be held while the result is being surfaced"
         # ...and released once the task is fully done (else reload never fires).
         deadline = _time.time() + 3
-        while busy_marker.read(pid) != 0 and _time.time() < deadline:
+        while busy_marker._count != 0 and _time.time() < deadline:
             _time.sleep(0.02)
-        assert busy_marker.read(pid) == 0
+        assert busy_marker._count == 0
     finally:
         runner.set_event_sink(runner._default_sink)
         dsn = os.environ.get("DATABASE_URL")
