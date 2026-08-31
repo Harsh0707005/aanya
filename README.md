@@ -14,7 +14,7 @@ You speak to me — or type to me — and I *do* things. I don't just answer: I 
 - Autonomous dev work via coding agents (Cursor, Claude Code) — features, fixes, refactors, tests, commits
 
 **Integrate with your world**
-- **Google** — Gmail, Calendar, Meet (multi-account)
+- **Google** — Gmail, Calendar, Meet (multi-account). Linking works headless on a server: aanya shows an auth URL in chat, you open it on your phone, then paste the failed-redirect URL back.
 - **Outlook / Microsoft 365** (multi-account)
 - **GitHub** — repos, PRs, issues, secrets, deploy keys, webhooks, releases
 - **Notion** — pages, databases, workspaces (multi-account)
@@ -85,7 +85,7 @@ The package ships several entry points: `aanya` (main orchestrator), `aanya-voic
 
 **Configuration.** Credentials are read from environment variables at runtime — never from conversation. Add them to your `.env` yourself; aanya will never ask you to paste a secret into a chat, and secrets never appear in logs. See `.env.example` for the full list. Patterns include:
 
-- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` — Google (Gmail, Calendar, Classroom, Meet)
+- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` — Google (Gmail, Calendar, Classroom, Meet). On a headless host, linking is link-based: open the auth URL on your phone, paste the `localhost:8080/callback?...` redirect URL back into chat.
 - `GITHUB_<ACCOUNT>_TOKEN` — one per GitHub account
 - `OUTLOOK_<ACCOUNT>_TENANT_ID` / `OUTLOOK_<ACCOUNT>_CLIENT_ID` — one set per Outlook account
 - `NOTION_<ACCOUNT>_TOKEN` — one per Notion workspace

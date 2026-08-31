@@ -41,7 +41,7 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .base import Tool
@@ -73,6 +73,8 @@ _VALID_ACTIONS = frozenset(
         "login",
         "logout",
         "delink_account",
+        "start_headless_login",
+        "complete_headless_login",
         "get_emails",
         "get_message",
         "get_email_full",
@@ -136,6 +138,9 @@ def _discover_logged_in_accounts() -> list[str]:
     try:
         if _TOKEN_DIR.is_dir():
             for path in _TOKEN_DIR.glob("*.json"):
+                # pending_*.json are in-flight headless OAuth records, not tokens
+                if path.name.startswith("pending_"):
+                    continue
                 names.add(path.stem.lower())
     except OSError:
         pass
@@ -237,13 +242,17 @@ def _pkce_pair() -> tuple[str, str]:
 
 
 def _build_authorize_url(
-    creds: dict[str, str], *, state: str, code_challenge: str
+    creds: dict[str, str],
+    *,
+    state: str,
+    code_challenge: str,
+    scopes: str = _SCOPES,
 ) -> str:
     params = {
         "client_id": creds["client_id"],
         "response_type": "code",
         "redirect_uri": creds["redirect_uri"],
-        "scope": _SCOPES,
+        "scope": scopes,
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
@@ -502,6 +511,265 @@ def _open_authorize_url(url: str, browser: str | None = None) -> str:
     return "default"
 
 
+def _auto_headless() -> bool:
+    """Whether this host should use link-based (no browser) OAuth.
+
+    Explicit ``AANYA_HEADLESS`` wins. Otherwise macOS is interactive; other
+    platforms are headless unless a display (DISPLAY / WAYLAND_DISPLAY) is set.
+    Same env convention as ``server.headless_excluded_tools``, plus the display
+    check so a Linux desktop with a GUI still opens a browser.
+    """
+    override = os.environ.get("AANYA_HEADLESS", "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    if override in {"0", "false", "no", "off"}:
+        return False
+    if sys.platform == "darwin":
+        return False
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return False
+    return True
+
+
+def _pending_auth_path(token_dir: Path, account_name: str) -> Path:
+    return token_dir / f"pending_{account_name.lower()}.json"
+
+
+def _save_pending_auth(
+    token_dir: Path,
+    account_name: str,
+    *,
+    state: str,
+    code_verifier: str,
+    ttl_seconds: int = 1200,
+) -> dict[str, Any]:
+    now = time.time()
+    record: dict[str, Any] = {
+        "account_name": account_name.lower(),
+        "state": state,
+        "code_verifier": code_verifier,
+        "created_at": now,
+        "expires_at": now + ttl_seconds,
+        "ttl_seconds": ttl_seconds,
+        "single_use": True,
+    }
+    token_dir.mkdir(parents=True, exist_ok=True)
+    path = _pending_auth_path(token_dir, account_name)
+    path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return record
+
+
+def _load_pending_auth(token_dir: Path, account_name: str) -> dict[str, Any] | None:
+    path = _pending_auth_path(token_dir, account_name)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _delete_pending_auth(token_dir: Path, account_name: str) -> None:
+    path = _pending_auth_path(token_dir, account_name)
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _list_pending_auth_accounts(token_dir: Path) -> list[str]:
+    """Account names that have an in-flight headless pending_*.json record."""
+    if not token_dir.is_dir():
+        return []
+    names: list[str] = []
+    try:
+        for path in sorted(token_dir.glob("pending_*.json")):
+            # pending_<account>.json → <account>
+            stem = path.stem  # pending_<account>
+            if stem.startswith("pending_"):
+                names.append(stem[len("pending_") :].lower())
+    except OSError:
+        return []
+    return names
+
+
+def _start_headless_login(
+    creds: dict[str, str],
+    account_name: str,
+    token_dir: Path,
+    *,
+    scopes: str = _SCOPES,
+    ttl_seconds: int = 1200,
+) -> dict[str, Any]:
+    """Begin a link-based OAuth flow — returns an auth URL, opens nothing."""
+    name = account_name.strip().lower()
+    _delete_pending_auth(token_dir, name)
+    state = secrets.token_urlsafe(24)
+    verifier, challenge = _pkce_pair()
+    auth_url = _build_authorize_url(
+        creds, state=state, code_challenge=challenge, scopes=scopes
+    )
+    record = _save_pending_auth(
+        token_dir,
+        name,
+        state=state,
+        code_verifier=verifier,
+        ttl_seconds=ttl_seconds,
+    )
+    return {
+        "status": "awaiting_authorization",
+        "account_name": name,
+        "auth_url": auth_url,
+        "expires_at": record["expires_at"],
+        "instructions": (
+            "Open this link on your phone, sign in to the Google account you want "
+            "to link, and tap Allow. The page will then fail to load "
+            "(http://localhost:8080/callback only exists on aanya's machine — that "
+            "is EXPECTED and fine). Copy the ENTIRE URL from your phone's address "
+            "bar (it starts with http://localhost:8080/callback?code=...) and paste "
+            "it back into chat here. No browser was opened on the server."
+        ),
+    }
+
+
+def _parse_callback_or_code(
+    callback_or_code: str,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return (code, state, error, error_description) from a pasted URL or bare code."""
+    raw = (callback_or_code or "").strip()
+    if not raw:
+        return None, None, None, None
+
+    looks_like_url = (
+        raw.startswith("http://")
+        or raw.startswith("https://")
+        or ("code=" in raw)
+        or ("error=" in raw)
+    )
+    if looks_like_url:
+        # Allow a bare query string ("?code=...&state=...") as well as a full URL.
+        to_parse = raw if "://" in raw else ("http://localhost/callback" + (
+            raw if raw.startswith("?") else ("?" + raw)
+        ))
+        parsed = urlparse(to_parse)
+        qs = urllib.parse.parse_qs(parsed.query)
+        code = (qs.get("code") or [None])[0]
+        state = (qs.get("state") or [None])[0]
+        error = (qs.get("error") or [None])[0]
+        error_description = (qs.get("error_description") or [None])[0]
+        return code, state, error, error_description
+
+    return raw, None, None, None
+
+
+def _complete_headless_login(
+    creds: dict[str, str],
+    account_name: str,
+    token_dir: Path,
+    callback_or_code: str,
+    *,
+    scopes: str = _SCOPES,  # noqa: ARG001 — kept for API symmetry with start
+    exchange: Callable[..., dict[str, Any]],
+    store: Callable[[str, dict[str, Any]], Any],
+    verify_profile: Callable[[str, dict[str, str]], dict[str, Any]],
+    ttl_seconds: int = 1200,  # noqa: ARG001 — expiry is on the pending record
+) -> dict[str, Any]:
+    """Finish a link-based OAuth flow from a pasted redirect URL or bare code."""
+    del scopes, ttl_seconds  # API symmetry only
+    name = account_name.strip().lower()
+    code, pasted_state, error, error_description = _parse_callback_or_code(
+        callback_or_code
+    )
+
+    if error:
+        desc = error_description or error
+        raise RuntimeError(
+            f"Google authorization was denied or failed ({error}): {desc}"
+        )
+
+    pending = _load_pending_auth(token_dir, name)
+    if not pending:
+        raise RuntimeError(
+            f"no pending link for Google account '{name}'. Start a new one with "
+            "action='start_headless_login' (or login with headless=True) and paste "
+            "back the redirect URL when done."
+        )
+
+    expires_at = float(pending.get("expires_at") or 0)
+    if time.time() > expires_at:
+        _delete_pending_auth(token_dir, name)
+        raise RuntimeError(
+            f"the pending link for '{name}' expired. Request a fresh one."
+        )
+
+    expected_state = pending.get("state") or ""
+    if pasted_state is not None and pasted_state != expected_state:
+        raise RuntimeError(
+            f"state mismatch — the pasted URL does not match the pending link for "
+            f"'{name}'. Paste the full URL from the address bar exactly as shown."
+        )
+
+    if not code:
+        raise RuntimeError(
+            "no authorization code found in the pasted URL. Paste the ENTIRE URL "
+            "from the address bar."
+        )
+
+    verifier = pending.get("code_verifier") or ""
+    try:
+        payload = exchange(creds, code=code, code_verifier=verifier)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            "authorization code is invalid or was already used — paste a fresh "
+            f"link ({exc})"
+        ) from exc
+
+    store(name, payload)
+    _delete_pending_auth(token_dir, name)
+
+    email: str | None = None
+    note: str | None = None
+    try:
+        profile_info = verify_profile(name, creds)
+        if isinstance(profile_info, dict):
+            profile = profile_info.get("profile") or {}
+            if isinstance(profile, dict):
+                email = profile.get("email") or None
+    except Exception as exc:  # noqa: BLE001 — linking succeeded; profile is best-effort
+        note = f"linked, but could not fetch profile: {exc}"
+
+    # After store(), the token file (or in-memory merge) holds the refresh token.
+    # For google_integration/classroom, store writes under token_dir via their
+    # own _store_token; we can't read that file generically, so prefer the
+    # exchange payload and treat a missing key as False.
+    has_refresh = bool(payload.get("refresh_token"))
+
+    tokens_hint = f"~/.aanya/{token_dir.name}/"
+    email_part = email if email else "unknown"
+    message = (
+        f"Linked Google account '{name}' ({email_part}). "
+        f"Tokens cached under {tokens_hint}; they will refresh automatically."
+    )
+    if note:
+        message = f"{message} ({note})"
+
+    return {
+        "status": "authenticated",
+        "account_name": name,
+        "email": email,
+        "has_refresh_token": has_refresh,
+        "message": message,
+    }
+
+
 class _AuthCallbackHandler(http.server.BaseHTTPRequestHandler):
     """Captures ?code= / ?error= from the OAuth redirect."""
 
@@ -685,6 +953,7 @@ def _login(
 
 def _logout(account_name: str) -> dict[str, Any]:
     _delete_cached_tokens(account_name)
+    _delete_pending_auth(_TOKEN_DIR, account_name)
     return {
         "account": account_name,
         "status": "logged_out",
@@ -698,6 +967,7 @@ def _delink_account(account_name: str) -> dict[str, Any]:
     had_file = path.is_file()
     had_cache = account_name in _token_cache
     _delete_cached_tokens(account_name)
+    _delete_pending_auth(_TOKEN_DIR, account_name)
     return {
         "account": account_name,
         "status": "delinked",
@@ -734,6 +1004,16 @@ def _get_access_token(
             f"sign-in yet. To fix this, call THIS tool yourself with action='login' and "
             f"account_name='{account_name}' — that opens a browser for the user to sign in "
             "once — then retry the original request. Do not ask the user to run anything."
+        )
+
+    if _auto_headless():
+        raise RuntimeError(
+            f"not_authenticated: Google account '{account_name}' has no valid cached "
+            "sign-in and this machine is headless — call THIS tool yourself with "
+            f"action='start_headless_login' and account_name='{account_name}', show the "
+            "returned auth_url to the user, and when they paste back the redirect URL "
+            "call action='complete_headless_login' with callback=<the pasted URL>. "
+            "Do not open a browser here."
         )
 
     payload = _run_auth_code_flow(creds)
@@ -1522,6 +1802,8 @@ def _google_integration(
     message_id: str | None = None,
     download_dir: str | None = None,
     browser: str | None = None,
+    headless: bool | None = None,
+    callback: str | None = None,
 ) -> str:
     try:
         act = (action or "").strip()
@@ -1545,11 +1827,57 @@ def _google_integration(
         if creds is None:
             return creds_or_err  # error string from _load_credentials
 
+        if act == "start_headless_login":
+            if account_name is None or not str(account_name).strip():
+                return "error: account_name is required for start_headless_login"
+            name = str(account_name).strip().lower()
+            result = _start_headless_login(creds, name, _TOKEN_DIR)
+            return _ok(result)
+
+        if act == "complete_headless_login":
+            if callback is None or not str(callback).strip():
+                return (
+                    "error: callback is required for complete_headless_login "
+                    "(paste the full redirect URL from the address bar)"
+                )
+            if account_name is not None and str(account_name).strip():
+                name = str(account_name).strip().lower()
+            else:
+                pending = _list_pending_auth_accounts(_TOKEN_DIR)
+                if not pending:
+                    return (
+                        "error: no pending link found — start one with "
+                        "start_headless_login first"
+                    )
+                if len(pending) > 1:
+                    return (
+                        "error: multiple pending Google links "
+                        f"({', '.join(pending)}); pass account_name to pick one"
+                    )
+                name = pending[0]
+            result = _complete_headless_login(
+                creds,
+                name,
+                _TOKEN_DIR,
+                str(callback),
+                exchange=_exchange_code,
+                store=_store_token,
+                verify_profile=_get_profile,
+            )
+            return _ok(result)
+
         name = _resolve_account_name(account_name)
         lim = _normalize_limit(limit)
 
         if act == "login":
-            result = _login(name, creds, browser=browser)
+            use_headless = (
+                headless is True
+                or (headless is None and _auto_headless())
+            )
+            if use_headless:
+                result = _start_headless_login(creds, name, _TOKEN_DIR)
+            else:
+                result = _login(name, creds, browser=browser)
         elif act == "logout":
             result = _logout(name)
         elif act == "get_emails":
@@ -1612,7 +1940,16 @@ register(
             "label to a real one — never answer from memory. Supports OAuth 2.0 "
             "delegated login, listing signed-in accounts, getting emails, "
             "calendar events, creating meetings with Google Meet links, and "
-            "searching Gmail. Tokens cached under ~/.aanya/google_tokens/."
+            "searching Gmail. Tokens cached under ~/.aanya/google_tokens/. "
+            "HEADLESS LINKING (server/phone): when this machine has no browser "
+            "(auto-detected via AANYA_HEADLESS or non-macOS without DISPLAY) — or "
+            "when asked — use action='start_headless_login' (account_name required) "
+            "to get an auth URL to show the user; the user opens it on their own "
+            "device, and when the localhost:8080 redirect fails to load they paste "
+            "the ENTIRE address-bar URL back into chat. When the user pastes that "
+            "URL (or a bare code), call action='complete_headless_login' with "
+            "callback=<the pasted URL> and the same account_name. Tokens are then "
+            "cached exactly like interactive login."
         ),
         parameters={
             "type": "object",
@@ -1621,9 +1958,15 @@ register(
                     "type": "string",
                     "description": (
                         "One of: 'list_accounts' (show signed-in accounts and "
-                        "auth status), 'login' (open browser for OAuth sign-in; "
-                        "optional browser= to pick which macOS browser app opens "
-                        "the sign-in page), "
+                        "auth status), 'login' (open browser for OAuth sign-in, or "
+                        "start headless link-based login when headless=true / "
+                        "auto-detected; optional browser= to pick which macOS "
+                        "browser app opens the sign-in page), "
+                        "'start_headless_login' (return an auth URL for the user to "
+                        "open on their own device; requires account_name; no "
+                        "browser opened here), 'complete_headless_login' (finish "
+                        "headless linking with callback=<pasted redirect URL or "
+                        "code>), "
                         "'logout' (clear cached tokens), 'delink_account' "
                         "(remove a named account's token file and cache; "
                         "requires account_name), 'get_emails' (list messages "
@@ -1660,6 +2003,24 @@ register(
                         "'Zen Browser'). Uses `open -a`. If omitted, uses the "
                         "system default browser. If the named app is not "
                         "installed, warns and falls back to the default."
+                    ),
+                },
+                "headless": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional. For action='login'. true → always use headless "
+                        "link-based login (no browser, no port 8080); false → "
+                        "always open a browser; omitted → auto-detect (headless "
+                        "on servers without a display, interactive on a Mac)."
+                    ),
+                },
+                "callback": {
+                    "type": "string",
+                    "description": (
+                        "Required for action='complete_headless_login'. The FULL "
+                        "redirect URL the user pasted back "
+                        "(http://localhost:8080/callback?code=...&state=...) or "
+                        "just the raw code."
                     ),
                 },
                 "folder": {

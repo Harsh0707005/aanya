@@ -28,7 +28,15 @@ from urllib.parse import urlparse
 
 from .base import Tool
 from .registry import register
-from .google_integration import _ensure_port_free, _open_authorize_url
+from .google_integration import (
+    _auto_headless,
+    _complete_headless_login,
+    _delete_pending_auth,
+    _ensure_port_free,
+    _list_pending_auth_accounts,
+    _open_authorize_url,
+    _start_headless_login,
+)
 
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -58,6 +66,8 @@ _VALID_ACTIONS = frozenset(
         "login",
         "logout",
         "delink_account",
+        "start_headless_login",
+        "complete_headless_login",
         "get_profile",
         "list_courses",
         "get_course",
@@ -129,6 +139,8 @@ def _discover_logged_in_accounts() -> list[str]:
     try:
         if _TOKEN_DIR.is_dir():
             for path in _TOKEN_DIR.glob("*.json"):
+                if path.name.startswith("pending_"):
+                    continue
                 names.add(path.stem.lower())
     except OSError:
         pass
@@ -502,6 +514,7 @@ def _login(
 
 def _logout(account_name: str) -> dict[str, Any]:
     _delete_cached_tokens(account_name)
+    _delete_pending_auth(_TOKEN_DIR, account_name)
     return {
         "account": account_name,
         "status": "logged_out",
@@ -514,6 +527,7 @@ def _delink_account(account_name: str) -> dict[str, Any]:
     had_file = path.is_file()
     had_cache = account_name in _token_cache
     _delete_cached_tokens(account_name)
+    _delete_pending_auth(_TOKEN_DIR, account_name)
     return {
         "account": account_name,
         "status": "delinked",
@@ -552,6 +566,16 @@ def _get_access_token(
             f"action='login' and account_name='{account_name}' — that opens a "
             "browser for the user to sign in once — then retry the original "
             "request. Do not ask the user to run anything."
+        )
+
+    if _auto_headless():
+        raise RuntimeError(
+            f"not_authenticated: Google Classroom account '{account_name}' has no "
+            "valid cached sign-in and this machine is headless — call THIS tool "
+            f"yourself with action='start_headless_login' and account_name="
+            f"'{account_name}', show the returned auth_url to the user, and when "
+            "they paste back the redirect URL call action='complete_headless_login' "
+            "with callback=<the pasted URL>. Do not open a browser here."
         )
 
     payload = _run_auth_code_flow(creds, cancel_event=cancel_event)
@@ -1950,6 +1974,8 @@ def _google_classroom(
     material_id: str | None = None,
     name_contains: str | None = None,
     cancel_event: threading.Event | None = None,
+    headless: bool | None = None,
+    callback: str | None = None,
 ) -> str:
     try:
         act = (action or "").strip()
@@ -1973,11 +1999,62 @@ def _google_classroom(
         if creds is None:
             return creds_or_err  # not_authenticated string from _load_credentials
 
+        if act == "start_headless_login":
+            if account_name is None or not str(account_name).strip():
+                return "error: account_name is required for start_headless_login"
+            name_key = str(account_name).strip().lower()
+            result = _start_headless_login(
+                creds, name_key, _TOKEN_DIR, scopes=_SCOPES
+            )
+            return _ok(result)
+
+        if act == "complete_headless_login":
+            if callback is None or not str(callback).strip():
+                return (
+                    "error: callback is required for complete_headless_login "
+                    "(paste the full redirect URL from the address bar)"
+                )
+            if account_name is not None and str(account_name).strip():
+                name_key = str(account_name).strip().lower()
+            else:
+                pending = _list_pending_auth_accounts(_TOKEN_DIR)
+                if not pending:
+                    return (
+                        "error: no pending link found — start one with "
+                        "start_headless_login first"
+                    )
+                if len(pending) > 1:
+                    return (
+                        "error: multiple pending Classroom links "
+                        f"({', '.join(pending)}); pass account_name to pick one"
+                    )
+                name_key = pending[0]
+            result = _complete_headless_login(
+                creds,
+                name_key,
+                _TOKEN_DIR,
+                str(callback),
+                scopes=_SCOPES,
+                exchange=_exchange_code,
+                store=_store_token,
+                verify_profile=_get_profile,
+            )
+            return _ok(result)
+
         name_key = _resolve_account_name(account_name)
         lim = _normalize_limit(limit)
 
         if act == "login":
-            result = _login(name_key, creds, cancel_event=cancel_event)
+            use_headless = (
+                headless is True
+                or (headless is None and _auto_headless())
+            )
+            if use_headless:
+                result = _start_headless_login(
+                    creds, name_key, _TOKEN_DIR, scopes=_SCOPES
+                )
+            else:
+                result = _login(name_key, creds, cancel_event=cancel_event)
         elif act == "logout":
             result = _logout(name_key)
         elif act == "get_profile":
@@ -2247,7 +2324,17 @@ register(
             "listing/creating announcements and coursework, and attaching a local file "
             "to the calling student's own submission as a draft (never turns it in). "
             "Call action='list_accounts' first whenever the user asks which Classroom "
-            "accounts are linked."
+            "accounts are linked. "
+            "HEADLESS LINKING (server/phone): when this machine has no browser "
+            "(auto-detected via AANYA_HEADLESS or non-macOS without DISPLAY) — or "
+            "when asked — use action='start_headless_login' (account_name required) "
+            "to get an auth URL to show the user; the user opens it on their own "
+            "device, and when the localhost:8080 redirect fails to load they paste "
+            "the ENTIRE address-bar URL back into chat. When the user pastes that "
+            "URL (or a bare code), call action='complete_headless_login' with "
+            "callback=<the pasted URL> and the same account_name. Tokens are then "
+            "cached under ~/.aanya/google_classroom_tokens/ exactly like interactive "
+            "login."
         ),
         parameters={
             "type": "object",
@@ -2256,6 +2343,7 @@ register(
                     "type": "string",
                     "description": (
                         "One of: list_accounts, login, logout, delink_account, "
+                        "start_headless_login, complete_headless_login, "
                         "get_profile, list_courses, get_course, create_course, "
                         "update_course, delete_course, archive_course, "
                         "list_coursework, get_coursework, create_coursework, "
@@ -2270,7 +2358,9 @@ register(
                         "create_topic, delete_topic. Use list_due_coursework for "
                         "'what's due'. Use list_submissions (then not_submitted) "
                         "for who hasn't turned work in. delink_account requires "
-                        "account_name."
+                        "account_name. start_headless_login requires account_name "
+                        "and returns an auth URL; complete_headless_login requires "
+                        "callback=<pasted redirect URL>."
                     ),
                 },
                 "account_name": {
@@ -2281,6 +2371,24 @@ register(
                         "account; Classroom tokens are stored per name under "
                         "~/.aanya/google_classroom_tokens/. If omitted, uses the "
                         "first signed-in account, or 'default'."
+                    ),
+                },
+                "headless": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional. For action='login'. true → always use headless "
+                        "link-based login (no browser, no port 8080); false → "
+                        "always open a browser; omitted → auto-detect (headless "
+                        "on servers without a display, interactive on a Mac)."
+                    ),
+                },
+                "callback": {
+                    "type": "string",
+                    "description": (
+                        "Required for action='complete_headless_login'. The FULL "
+                        "redirect URL the user pasted back "
+                        "(http://localhost:8080/callback?code=...&state=...) or "
+                        "just the raw code."
                     ),
                 },
                 "course_id": {
