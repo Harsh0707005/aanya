@@ -28,11 +28,82 @@ var AanyaMarkdown = (function () {
   }
 
   function renderInline(escaped) {
-    return escaped
+    // Operate on already-escaped text only. Never re-unescape before inserting
+    // tags — href values keep &amp; so the browser attribute-decodes to a real URL.
+    let s = escaped
       .replace(/`([^`]+)`/g, '<code>$1</code>')
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>')
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'); // link text only, never the raw URL
+      .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>');
+
+    // Markdown links [text](url) with balanced parentheses in the URL.
+    // Only http(s)/mailto become anchors; javascript:/data:/etc stay plain text.
+    s = (function linkifyMarkdown(src) {
+      let out = '';
+      let i = 0;
+      while (i < src.length) {
+        const open = src.indexOf('[', i);
+        if (open < 0) { out += src.slice(i); break; }
+        const mid = src.indexOf('](', open);
+        if (mid < 0) { out += src.slice(i); break; }
+        let j = mid + 2;
+        let depth = 1;
+        while (j < src.length && depth > 0) {
+          if (src[j] === '(') depth++;
+          else if (src[j] === ')') depth--;
+          j++;
+        }
+        if (depth !== 0) {
+          out += src.slice(i, open + 1);
+          i = open + 1;
+          continue;
+        }
+        out += src.slice(i, open);
+        const text = src.slice(open + 1, mid);
+        const href = src.slice(mid + 2, j - 1).trim();
+        if (/^(https?:|mailto:)/i.test(href)) {
+          out += '<a href="' + href + '" target="_blank" rel="noopener noreferrer">'
+            + text + '</a>';
+        } else {
+          out += text;
+        }
+        i = j;
+      }
+      return out;
+    })(s);
+
+    // Bare http(s) URLs. Match even when & is already escaped as &amp;.
+    // Skip anything already inside an href="..." from the markdown pass above.
+    // Trim trailing punctuation that is clearly not part of the URL.
+    s = s.replace(
+      /(?<!href=")https?:\/\/[^\s<"']+/gi,
+      (rawUrl) => {
+        let url = rawUrl;
+        let trailing = '';
+        while (url.length) {
+          const last = url[url.length - 1];
+          if ('. ,;:!?'.includes(last)) {
+            trailing = last + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+          if (last === ')') {
+            const opens = (url.match(/\(/g) || []).length;
+            const closes = (url.match(/\)/g) || []).length;
+            if (closes > opens) {
+              trailing = ')' + trailing;
+              url = url.slice(0, -1);
+              continue;
+            }
+          }
+          break;
+        }
+        if (!/^https?:\/\//i.test(url)) return rawUrl;
+        return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">'
+          + url + '</a>' + trailing;
+      }
+    );
+
+    return s;
   }
 
   function splitTableRow(line) {

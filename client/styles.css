@@ -384,6 +384,14 @@ body {
 .bubble p:last-child { margin-bottom: 0; }
 .bubble strong { font-weight: 650; color: #fff; }
 .bubble em { color: var(--text); }
+.bubble a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.bubble a:hover { color: #fff; }
 .bubble code {
   font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   background: rgba(237,181,97,.10); color: var(--accent);
