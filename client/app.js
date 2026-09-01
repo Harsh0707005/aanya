@@ -2743,9 +2743,14 @@ if (typeof document !== 'undefined') {
   let convoListEpoch = 0; // invalidates a stale loadMore landing after a refresh
 
   function renderConvoRow(r, activeId) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.innerHTML = AanyaPwaUI.convoItemHTML(r, activeId || currentConversationId);
+    // convoItemHTML returns a complete <button class="convo-item">…</button>,
+    // so parse it into that button directly. Wrapping it in another button
+    // (the old code) nested a <button> inside a <button> — invalid HTML the
+    // parser splits apart, leaving the outer wrapper without the .convo-item
+    // class, so cards lost width:100% and shrink-wrapped to their title.
+    const tpl = document.createElement('template');
+    tpl.innerHTML = AanyaPwaUI.convoItemHTML(r, activeId || currentConversationId).trim();
+    const btn = tpl.content.firstElementChild;
     btn.addEventListener('click', () => selectConversation(r.id, r.title));
     return btn;
   }
