@@ -483,11 +483,33 @@ const AanyaPwaUI = (function () {
     return s;
   }
 
+  // Turn a raw backend/provider error into a calm, human sentence so a failure
+  // reads like software, not a stack trace. A raw dump (e.g. "Error code: 429 -
+  // [{'error': {'code': 429, ... 'RESOURCE_EXHAUSTED'}}]") never reaches the
+  // user; the caller keeps the raw text on hover (title=) for debugging.
+  function humanizeError(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return 'Something went wrong. Please try again.';
+    if (/\b429\b|rate.?limit|resource_exhausted|\bquota\b|prepayment credits|too many requests|overloaded|insufficient.*(credit|balance)/i.test(s))
+      return 'aanya is temporarily rate-limited or out of model quota — please try again in a little while.';
+    if (/\b401\b|\b403\b|unauthorized|forbidden|invalid api key|authentication|permission denied|api key/i.test(s))
+      return "aanya couldn't authenticate with its language model — the server's API key may need attention.";
+    if (/\b5\d\d\b|internal server error|timed?\s?out|timeout|bad gateway|service unavailable|connection reset|econnreset/i.test(s))
+      return 'aanya hit a temporary server problem — please try again.';
+    if (/failed to fetch|load failed|networkerror|network error|err_/i.test(s))
+      return "Couldn't reach aanya — check your connection and try again.";
+    if (/^error code:\s*\d+/i.test(s) || /\{\s*['"]error['"]\s*:/.test(s) || /traceback|exception:/i.test(s))
+      return 'aanya ran into a problem reaching its language model — please try again.';
+    // Short, already-human messages pass through; long/technical ones don't.
+    return s.length > 200 ? 'Something went wrong — please try again.' : s;
+  }
+
   return {
     relTime,
     convoItemHTML,
     looksLikeImage,
     buildUploadFormData,
+    humanizeError,
     pinDroppedFile,
     humanizeUploadError,
   };
@@ -1926,9 +1948,12 @@ if (typeof document !== 'undefined') {
     // "body.file: Field required" from a failed upload/send).
     if (bubble) {
       const raw = String(message || '').trim() || 'something went wrong';
-      bubble.textContent = /body\.file|field required|value_error|type_error|^body\b/i.test(raw)
+      const friendly = /body\.file|field required|value_error|type_error|^body\b/i.test(raw)
         ? AanyaPwaUI.humanizeUploadError(raw, null)
-        : raw;
+        : AanyaPwaUI.humanizeError(raw);
+      bubble.textContent = friendly;
+      // Keep the real error reachable for debugging without showing it.
+      if (friendly !== raw) bubble.title = raw;
     }
     collapseThoughts(el);
     if (activeThoughtsEl === el) activeThoughtsEl = null;
