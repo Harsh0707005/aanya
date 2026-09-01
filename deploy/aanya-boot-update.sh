@@ -22,22 +22,24 @@ log() { echo "[aanya-boot-update] $*"; }
 
 cd "$REPO" 2>/dev/null || { log "repo $REPO missing; skipping"; exit 0; }
 
-# root running git over a repo it may not own — declare it safe rather than fail.
-git config --global --add safe.directory "$REPO" 2>/dev/null || true
+# root running git over a repo owned by 'ubuntu' trips git's dubious-ownership
+# guard, and --global config needs a HOME the systemd context may not have.
+# Inline `-c safe.directory` sidesteps both, independent of environment.
+GIT="git -c safe.directory=$REPO -c safe.directory=*"
 
-before=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+before=$($GIT rev-parse --short HEAD 2>/dev/null || echo unknown)
 
-if ! timeout 60 git fetch origin --quiet 2>/dev/null; then
+if ! timeout 60 $GIT fetch origin --quiet 2>/dev/null; then
   log "git fetch failed (no network / GitHub down) — starting on baked code $before"
   exit 0
 fi
 
-if ! git reset --hard "origin/$BRANCH" >/dev/null 2>&1; then
+if ! $GIT reset --hard "origin/$BRANCH" >/dev/null 2>&1; then
   log "git reset failed — starting on $before"
   exit 0
 fi
 
-after=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+after=$($GIT rev-parse --short HEAD 2>/dev/null || echo unknown)
 if [ "$before" = "$after" ]; then
   log "already at latest ($after)"
 else

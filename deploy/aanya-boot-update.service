@@ -7,6 +7,7 @@ Before=aanya-server.service
 
 [Service]
 Type=oneshot
+Environment=HOME=/root
 ExecStart=/usr/local/bin/aanya-boot-update.sh
 RemainAfterExit=yes
 StandardOutput=journal
