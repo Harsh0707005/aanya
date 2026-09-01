@@ -29,8 +29,17 @@ GIT="git -c safe.directory=$REPO -c safe.directory=*"
 
 before=$($GIT rev-parse --short HEAD 2>/dev/null || echo unknown)
 
-if ! timeout 60 $GIT fetch origin --quiet 2>/dev/null; then
-  log "git fetch failed (no network / GitHub down) — starting on baked code $before"
+# At boot, network-online.target can fire before DNS/routing to github.com is
+# actually usable, so a single fetch loses the race and the instance would
+# serve stale AMI code. Retry with backoff to wait the network out.
+fetched=0
+for attempt in 1 2 3 4 5 6 7 8; do
+  if timeout 45 $GIT fetch origin --quiet 2>/dev/null; then fetched=1; break; fi
+  log "fetch attempt $attempt failed (network warming up?); retrying in 10s"
+  sleep 10
+done
+if [ "$fetched" != "1" ]; then
+  log "git fetch failed after retries — starting on baked code $before"
   exit 0
 fi
 
