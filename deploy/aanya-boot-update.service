@@ -1,0 +1,18 @@
+[Unit]
+Description=Fast-forward aanya to latest committed code before the server starts
+After=network-online.target aanya-eip-associate.service
+Wants=network-online.target
+# Order this BEFORE aanya-server so the server always boots on fresh code.
+Before=aanya-server.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/aanya-boot-update.sh
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+# Never wedge the boot if a pull hangs; the script has its own timeouts too.
+TimeoutStartSec=420
+
+[Install]
+WantedBy=multi-user.target
