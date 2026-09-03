@@ -16,8 +16,8 @@ under ~/.aanya/google_tokens/<account>.json. Google's consent screen lets the
 user pick which Google identity to sign in as.
 
 Google Cloud OAuth client must allow the redirect URI and enable Gmail API +
-Google Calendar API. Scopes requested: gmail.readonly, calendar (read/write),
-userinfo.email, userinfo.profile (openid).
+Google Calendar API. Scopes requested: gmail.readonly, gmail.send, calendar
+(read/write), userinfo.email, userinfo.profile (openid).
 
 Three login modes for action='login': (1) interactive — default on Macs;
 opens a browser and blocks until the localhost callback arrives.
@@ -35,6 +35,7 @@ import base64
 import hashlib
 import http.server
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -48,6 +49,11 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from datetime import datetime, timedelta, timezone
+from email import encoders
+from email.header import Header
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -68,6 +74,7 @@ _SCOPES = " ".join(
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/userinfo.profile",
         "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
         "https://www.googleapis.com/auth/calendar",
     ]
 )
@@ -90,6 +97,7 @@ _VALID_ACTIONS = frozenset(
         "get_calendar",
         "get_profile",
         "search_emails",
+        "send_email",
         "create_calendar_event",
         "list_meetings_by_day",
         "list_all_meetings",
@@ -1899,6 +1907,95 @@ def _search_emails(
     }
 
 
+def _normalize_addresses(value: Any) -> list[str]:
+    """Accept a single address string or a list; strip and drop empties."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = [value]
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        parts = [str(value)]
+    out: list[str] = []
+    for part in parts:
+        addr = str(part).strip()
+        if addr:
+            out.append(addr)
+    return out
+
+
+def _send_email(
+    account_name: str,
+    creds: dict[str, str],
+    to: list[str],
+    subject: str,
+    body: str,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    attachments: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build an RFC 5322 MIME message and send via Gmail messages.send."""
+    msg = MIMEMultipart()
+    msg["To"] = ", ".join(to)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    if bcc:
+        msg["Bcc"] = ", ".join(bcc)
+    msg["Subject"] = Header(subject, "utf-8")
+    msg.attach(MIMEText(body, "plain", "utf-8"))
+
+    attached_names: list[str] = []
+    for path in attachments or []:
+        p = Path(str(path))
+        if not p.is_file():
+            raise RuntimeError(f"attachment not found: {path}")
+        try:
+            file_bytes = p.read_bytes()
+        except OSError as exc:
+            raise RuntimeError(f"attachment not readable: {path} ({exc})") from exc
+
+        guessed, _ = mimetypes.guess_type(str(p))
+        content_type = guessed or "application/octet-stream"
+        maintype, _, subtype = content_type.partition("/")
+        if not subtype:
+            maintype, subtype = "application", "octet-stream"
+        part = MIMEBase(maintype, subtype)
+        part.set_payload(file_bytes)
+        encoders.encode_base64(part)
+        filename = p.name
+        part.add_header("Content-Disposition", "attachment", filename=filename)
+        msg.attach(part)
+        attached_names.append(filename)
+
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+    data = _google_request(
+        account_name,
+        creds,
+        "POST",
+        f"{_GMAIL_BASE}/users/me/messages/send",
+        json_body={"raw": raw},
+    )
+    if not isinstance(data, dict):
+        raise RuntimeError("unexpected response sending email")
+
+    result: dict[str, Any] = {
+        "account": account_name,
+        "to": to,
+        "subject": subject,
+        "message_id": data.get("id"),
+        "message": "Email sent.",
+    }
+    if cc:
+        result["cc"] = cc
+    if bcc:
+        result["bcc"] = bcc
+    if attached_names:
+        result["attachments"] = attached_names
+        result["attachment_count"] = len(attached_names)
+    return result
+
+
 def _is_authenticated(cached: dict[str, Any] | None) -> bool:
     if not cached:
         return False
@@ -1968,6 +2065,12 @@ def _google_integration(
     headless: bool | None = None,
     open_browser: bool | None = None,
     callback: str | None = None,
+    to: str | list[str] | None = None,
+    subject: str | None = None,
+    body: str | None = None,
+    cc: str | list[str] | None = None,
+    bcc: str | list[str] | None = None,
+    attachments: list[str] | None = None,
 ) -> str:
     try:
         act = (action or "").strip()
@@ -2068,6 +2171,32 @@ def _google_integration(
             if not (query or "").strip():
                 return "error: query is required for search_emails"
             result = _search_emails(name, creds, query or "", lim)
+        elif act == "send_email":
+            to_list = _normalize_addresses(to)
+            if not to_list:
+                return "error: to is required for send_email"
+            if subject is None or not str(subject).strip():
+                return "error: subject is required for send_email"
+            if body is None or not str(body).strip():
+                return "error: body is required for send_email"
+            cc_list = _normalize_addresses(cc)
+            bcc_list = _normalize_addresses(bcc)
+            attach_list: list[str] | None = None
+            if attachments is not None:
+                if isinstance(attachments, str):
+                    attach_list = [attachments]
+                else:
+                    attach_list = [str(p) for p in attachments]
+            result = _send_email(
+                name,
+                creds,
+                to_list,
+                str(subject).strip(),
+                str(body),
+                cc=cc_list or None,
+                bcc=bcc_list or None,
+                attachments=attach_list,
+            )
         elif act == "create_calendar_event":
             if not (title or "").strip():
                 return "error: title is required for create_calendar_event"
@@ -2112,7 +2241,7 @@ register(
             "action='list_accounts' first when the user asks which Google "
             "accounts are linked/available, or before mapping a vague account "
             "label to a real one — never answer from memory. Supports OAuth 2.0 "
-            "delegated login, listing signed-in accounts, getting emails, "
+            "delegated login, listing signed-in accounts, getting/sending emails, "
             "calendar events, creating meetings with Google Meet links, and "
             "searching Gmail. Tokens cached under ~/.aanya/google_tokens/. "
             "HEADLESS LINKING (server/phone): when this machine has no browser "
@@ -2153,7 +2282,9 @@ register(
                         "requires message_id), 'get_calendar' (list "
                         "upcoming calendar events), 'get_profile' (signed-in "
                         "user profile), 'search_emails' (search Gmail across "
-                        "folders; requires query), 'create_calendar_event' "
+                        "folders; requires query), 'send_email' (send an email "
+                        "via Gmail; requires to, subject, body; optional cc, "
+                        "bcc, attachments), 'create_calendar_event' "
                         "(create event with optional attendees and auto Google "
                         "Meet link; requires title, start_time, end_time), "
                         "'list_meetings_by_day' (events for a YYYY-MM-DD date; "
@@ -2292,6 +2423,50 @@ register(
                     "description": (
                         "Absolute directory to save get_message attachments. "
                         "Created if missing. Defaults to /tmp/gmail_attachments."
+                    ),
+                },
+                "to": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": (
+                        "Recipient email address(es) for send_email. A single "
+                        "address string or a list of addresses (required)."
+                    ),
+                },
+                "subject": {
+                    "type": "string",
+                    "description": (
+                        "Email subject for send_email (required)."
+                    ),
+                },
+                "body": {
+                    "type": "string",
+                    "description": (
+                        "Plain-text email body for send_email (required)."
+                    ),
+                },
+                "cc": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional Cc address(es) for send_email. A single "
+                        "address string or a list of addresses."
+                    ),
+                },
+                "bcc": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional Bcc address(es) for send_email. A single "
+                        "address string or a list of addresses."
+                    ),
+                },
+                "attachments": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional list of absolute local file paths to attach "
+                        "for send_email."
                     ),
                 },
             },

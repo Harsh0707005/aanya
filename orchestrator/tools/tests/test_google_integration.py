@@ -389,7 +389,7 @@ def test_default_account_name_when_omitted():
 
 
 def test_invalid_action():
-    result = _google_integration(action="send_email")
+    result = _google_integration(action="not_a_real_action")
     assert result.startswith("error:")
     assert "invalid action" in result
 
@@ -578,6 +578,202 @@ def test_calendar_write_scope_present():
     assert "list_meetings_by_day" in gi._VALID_ACTIONS
     assert "list_all_meetings" in gi._VALID_ACTIONS
     assert "delink_account" in gi._VALID_ACTIONS
+
+
+def test_send_email_scope_and_action_registered():
+    assert "send_email" in gi._VALID_ACTIONS
+    assert "https://www.googleapis.com/auth/gmail.send" in gi._SCOPES
+
+
+def test_send_email_minimal():
+    """Minimal send (no attachments) builds a correct MIME raw payload."""
+    import base64
+    import email
+    from email import policy
+
+    _seed_tokens("work")
+    captured: dict[str, Any] = {}
+
+    def route(method, url, req):
+        if method == "POST" and url.rstrip("/").endswith("/users/me/messages/send"):
+            raw_body = req.data.decode("utf-8") if req.data else "{}"
+            payload = json.loads(raw_body)
+            captured["payload"] = payload
+            mime_bytes = base64.urlsafe_b64decode(payload["raw"])
+            captured["mime_bytes"] = mime_bytes
+            parsed = email.message_from_bytes(mime_bytes, policy=policy.default)
+            assert "alice@example.com" in (parsed["To"] or "")
+            assert "Hello there" in str(parsed["Subject"] or "")
+            # Walk for the plain-text body part.
+            body_text = None
+            if parsed.is_multipart():
+                for part in parsed.walk():
+                    if part.get_content_type() == "text/plain":
+                        body_text = part.get_content()
+                        break
+            else:
+                body_text = parsed.get_content()
+            assert body_text is not None
+            assert "This is the body." in body_text
+            return {
+                "id": "test-msg-1",
+                "threadId": "t1",
+                "labelIds": ["SENT"],
+            }
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="send_email",
+            account_name="work",
+            to="alice@example.com",
+            subject="Hello there",
+            body="This is the body.",
+        )
+
+    assert not result.startswith("error:"), result
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    data = wrapped["data"]
+    assert data["message_id"] == "test-msg-1"
+    assert "alice@example.com" in data["to"]
+    parsed = email.message_from_bytes(captured["mime_bytes"], policy=policy.default)
+    assert "alice@example.com" in (parsed["To"] or "")
+    assert "Hello there" in str(parsed["Subject"] or "")
+
+def test_send_email_with_attachments(tmp_path: Path):
+    """PDF + docx attachments are MIME-encoded with correct filenames/types."""
+    import base64
+    import email
+    from email import policy
+
+    _seed_tokens("work")
+    pdf_path = tmp_path / "cv.pdf"
+    docx_path = tmp_path / "letter.docx"
+    pdf_bytes = b"%PDF-1.4 fake pdf content"
+    docx_bytes = b"PK\x03\x04 fake docx bytes"
+    pdf_path.write_bytes(pdf_bytes)
+    docx_path.write_bytes(docx_bytes)
+
+    captured: dict[str, Any] = {}
+
+    def route(method, url, req):
+        if method == "POST" and url.rstrip("/").endswith("/users/me/messages/send"):
+            raw_body = req.data.decode("utf-8") if req.data else "{}"
+            payload = json.loads(raw_body)
+            mime_bytes = base64.urlsafe_b64decode(payload["raw"])
+            captured["mime_bytes"] = mime_bytes
+            return {
+                "id": "test-msg-2",
+                "threadId": "t2",
+                "labelIds": ["SENT"],
+            }
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="send_email",
+            account_name="work",
+            to=["bob@example.com"],
+            subject="Resume packet",
+            body="Please find attached.",
+            attachments=[str(pdf_path), str(docx_path)],
+        )
+
+    assert not result.startswith("error:"), result
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    assert wrapped["data"]["message_id"] == "test-msg-2"
+
+    parsed = email.message_from_bytes(captured["mime_bytes"], policy=policy.default)
+    attach_parts = [
+        p
+        for p in parsed.walk()
+        if p.get_content_disposition() == "attachment"
+    ]
+    assert len(attach_parts) == 2
+    by_name = {p.get_filename(): p for p in attach_parts}
+    assert set(by_name) == {"cv.pdf", "letter.docx"}
+
+    pdf_part = by_name["cv.pdf"]
+    assert pdf_part.get_content_type() == "application/pdf"
+    assert pdf_part.get_payload(decode=True) == pdf_bytes
+
+    docx_part = by_name["letter.docx"]
+    docx_types = {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/octet-stream",
+    }
+    assert docx_part.get_content_type() in docx_types
+    assert docx_part.get_payload(decode=True) == docx_bytes
+
+
+def test_send_email_missing_attachment():
+    """Nonexistent attachment path fails before any HTTP call."""
+    _seed_tokens("work")
+    missing = "/tmp/aanya_definitely_missing_attachment_xyz.pdf"
+
+    def route(method, url, req):
+        raise AssertionError(f"HTTP should not be called: {method} {url}")
+
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        result = _google_integration(
+            action="send_email",
+            account_name="work",
+            to="alice@example.com",
+            subject="Hi",
+            body="Body",
+            attachments=[missing],
+        )
+
+    assert result.startswith("error:")
+    assert missing in result or "attachment not found" in result
+
+
+def test_send_email_requires_fields():
+    """to / subject / body are required for send_email."""
+    _seed_tokens("work")
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False):
+        missing_to = _google_integration(
+            action="send_email",
+            account_name="work",
+            subject="Hi",
+            body="Body",
+        )
+        empty_to = _google_integration(
+            action="send_email",
+            account_name="work",
+            to="  ",
+            subject="Hi",
+            body="Body",
+        )
+        missing_subject = _google_integration(
+            action="send_email",
+            account_name="work",
+            to="alice@example.com",
+            body="Body",
+        )
+        missing_body = _google_integration(
+            action="send_email",
+            account_name="work",
+            to="alice@example.com",
+            subject="Hi",
+        )
+
+    assert missing_to.startswith("error:")
+    assert "to is required" in missing_to
+    assert empty_to.startswith("error:")
+    assert "to is required" in empty_to
+    assert missing_subject.startswith("error:")
+    assert "subject is required" in missing_subject
+    assert missing_body.startswith("error:")
+    assert "body is required" in missing_body
 
 
 # --------------------------------------------------------------------- browser selection (login)
