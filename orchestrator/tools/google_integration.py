@@ -18,6 +18,15 @@ user pick which Google identity to sign in as.
 Google Cloud OAuth client must allow the redirect URI and enable Gmail API +
 Google Calendar API. Scopes requested: gmail.readonly, calendar (read/write),
 userinfo.email, userinfo.profile (openid).
+
+Three login modes for action='login': (1) interactive — default on Macs;
+opens a browser and blocks until the localhost callback arrives.
+(2) headless paste-back — headless=true, or auto-detected on servers with no
+display; returns an auth URL and waits for complete_headless_login with a
+pasted redirect URL. (3) link login — open_browser=false; the tool opens no
+browser, returns the auth URL immediately, and a background localhost
+callback listener completes the flow (token cached; no paste-back) once that
+URL is opened in any browser on this machine.
 """
 
 from __future__ import annotations
@@ -930,6 +939,160 @@ def _run_auth_code_flow(
             pass
 
 
+def _serve_link_login(
+    creds: dict[str, str],
+    account_name: str,
+    token_dir: Path,
+    server: http.server.HTTPServer,
+    done: threading.Event,
+    *,
+    code_verifier: str,
+    timeout_seconds: int = _AUTH_TIMEOUT_SECONDS,
+) -> None:
+    """Daemon-thread body for link-based login (open_browser=False).
+
+    Serves the localhost callback until Google redirects back to it (or the
+    timeout elapses), then exchanges the code for tokens, caches them for
+    ``account_name`` and closes the server. This runs in the background AFTER
+    the dispatcher has already returned the auth URL, so the manager can open
+    that URL in any browser on this machine and the flow completes by itself —
+    nothing needs to be pasted back.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while not done.is_set():
+            if time.monotonic() >= deadline:
+                print(
+                    f"[google oauth] link login for '{account_name}' timed out after "
+                    f"{timeout_seconds}s — callback listener closed. Start a fresh "
+                    "login if you still want to link it.",
+                    file=sys.stderr,
+                )
+                return
+            try:
+                server.handle_request()
+            except OSError:
+                return
+        result = _AuthCallbackHandler.result or {}
+        if result.get("error"):
+            desc = result.get("error_description") or result["error"]
+            print(
+                f"[google oauth] link login for '{account_name}' failed: {desc}",
+                file=sys.stderr,
+            )
+            return
+        code = result.get("code")
+        if not code:
+            print(
+                f"[google oauth] link login for '{account_name}' failed: "
+                "no authorization code in callback",
+                file=sys.stderr,
+            )
+            return
+        payload = _exchange_code(creds, code=code, code_verifier=code_verifier)
+        _store_token(account_name, payload)
+        _delete_pending_auth(token_dir, account_name)
+        print(
+            f"[google oauth] link login complete: account '{account_name}' linked "
+            "and tokens cached.",
+            file=sys.stderr,
+        )
+    except Exception as exc:  # noqa: BLE001 — background thread must not die loudly
+        print(
+            f"[google oauth] link login for '{account_name}' errored: {exc}",
+            file=sys.stderr,
+        )
+    finally:
+        try:
+            server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _start_link_login(
+    creds: dict[str, str],
+    account_name: str,
+    token_dir: Path,
+    *,
+    scopes: str = _SCOPES,
+    ttl_seconds: int = 1200,
+    wait_seconds: int = _AUTH_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Begin a no-browser link login — return the auth URL immediately.
+
+    Frees the redirect port, binds the localhost callback server and serves it
+    on a background daemon thread (see ``_serve_link_login``), and writes the
+    usual pending_<account>.json record (so ``complete_headless_login`` paste-
+    back still works as a fallback). Opens NOTHING. The caller (orchestrator
+    manager) is expected to open ``auth_url`` in a browser of its choice right
+    after this returns; once the user authorizes, Google's redirect hits the
+    background listener and the flow completes by itself. If no callback
+    arrives within ``wait_seconds`` the listener closes itself.
+    """
+    name = account_name.strip().lower()
+    host, port, path = _parse_redirect_uri(creds["redirect_uri"])
+    bind_host = "127.0.0.1" if host in ("localhost", "127.0.0.1") else host
+
+    _delete_pending_auth(token_dir, name)
+    state = secrets.token_urlsafe(24)
+    verifier, challenge = _pkce_pair()
+    auth_url = _build_authorize_url(
+        creds, state=state, code_challenge=challenge, scopes=scopes
+    )
+    record = _save_pending_auth(
+        token_dir,
+        name,
+        state=state,
+        code_verifier=verifier,
+        ttl_seconds=ttl_seconds,
+    )
+
+    done = threading.Event()
+    _AuthCallbackHandler.expected_path = path
+    _AuthCallbackHandler.expected_state = state
+    _AuthCallbackHandler.result = None
+    _AuthCallbackHandler.done_event = done
+
+    _ensure_port_free(port)
+    try:
+        server = http.server.HTTPServer((bind_host, port), _AuthCallbackHandler)
+    except OSError as exc:
+        _delete_pending_auth(token_dir, name)
+        raise RuntimeError(
+            f"could not start OAuth callback server on {bind_host}:{port}: {exc}. "
+            "Another Google login may already be in progress — wait for it or retry."
+        ) from exc
+    server.timeout = 1.0
+
+    threading.Thread(
+        target=_serve_link_login,
+        args=(creds, name, token_dir, server, done),
+        kwargs={"code_verifier": verifier, "timeout_seconds": wait_seconds},
+        name=f"google-oauth-link-{name}",
+        daemon=True,
+    ).start()
+
+    return {
+        "status": "awaiting_authorization",
+        "mode": "link_auto",
+        "account_name": name,
+        "auth_url": auth_url,
+        "callback": creds["redirect_uri"],
+        "listener": "listening",
+        "expires_at": record["expires_at"],
+        "instructions": (
+            "No browser was opened by the tool. Open the auth_url yourself in "
+            "whichever browser is wanted (e.g. Safari or Chrome) so the user can "
+            "sign in. The OAuth callback listener is already running on this "
+            "machine, so once the user authorizes, the flow completes by itself — "
+            f"the token is cached for '{name}' and the account will show in "
+            "list_accounts. No paste-back is needed. (If the link is opened "
+            "somewhere that cannot reach this machine's localhost, paste the "
+            "redirect URL back into complete_headless_login as a fallback.)"
+        ),
+    }
+
+
 def _login(
     account_name: str,
     creds: dict[str, str],
@@ -1803,6 +1966,7 @@ def _google_integration(
     download_dir: str | None = None,
     browser: str | None = None,
     headless: bool | None = None,
+    open_browser: bool | None = None,
     callback: str | None = None,
 ) -> str:
     try:
@@ -1870,14 +2034,24 @@ def _google_integration(
         lim = _normalize_limit(limit)
 
         if act == "login":
-            use_headless = (
-                headless is True
-                or (headless is None and _auto_headless())
-            )
-            if use_headless:
-                result = _start_headless_login(creds, name, _TOKEN_DIR)
-            else:
+            if open_browser is False:
+                # Link login: return the auth URL now; a background callback
+                # listener (already bound) completes the flow once the manager
+                # opens the URL in a browser on this machine. No browser is
+                # opened here; `browser` and `headless` are ignored.
+                result = _start_link_login(creds, name, _TOKEN_DIR)
+            elif open_browser is True:
+                # Explicitly interactive: always open a browser and wait.
                 result = _login(name, creds, browser=browser)
+            else:
+                use_headless = (
+                    headless is True
+                    or (headless is None and _auto_headless())
+                )
+                if use_headless:
+                    result = _start_headless_login(creds, name, _TOKEN_DIR)
+                else:
+                    result = _login(name, creds, browser=browser)
         elif act == "logout":
             result = _logout(name)
         elif act == "get_emails":
@@ -1961,7 +2135,10 @@ register(
                         "auth status), 'login' (open browser for OAuth sign-in, or "
                         "start headless link-based login when headless=true / "
                         "auto-detected; optional browser= to pick which macOS "
-                        "browser app opens the sign-in page), "
+                        "browser app opens the sign-in page), or — with "
+                        "open_browser=false — return an auth_url for the manager "
+                        "to open itself (flow auto-completes; no browser opened "
+                        "here), "
                         "'start_headless_login' (return an auth URL for the user to "
                         "open on their own device; requires account_name; no "
                         "browser opened here), 'complete_headless_login' (finish "
@@ -1996,13 +2173,15 @@ register(
                 "browser": {
                     "type": "string",
                     "description": (
-                        "Optional. Only for action='login'. macOS application "
-                        "name of the browser that should open the Google sign-in "
-                        "page (e.g. 'Google Chrome', 'Safari', 'Firefox', "
-                        "'Opera', 'Opera GX', 'Microsoft Edge', 'Brave', 'Arc', "
-                        "'Zen Browser'). Uses `open -a`. If omitted, uses the "
-                        "system default browser. If the named app is not "
-                        "installed, warns and falls back to the default."
+                        "Optional. Only for action='login' when a browser is "
+                        "actually opened (open_browser is not false). macOS "
+                        "application name of the browser that should open the "
+                        "Google sign-in page (e.g. 'Google Chrome', 'Safari', "
+                        "'Firefox', 'Opera', 'Opera GX', 'Microsoft Edge', "
+                        "'Brave', 'Arc', 'Zen Browser'). Uses `open -a`. If "
+                        "omitted, uses the system default browser. If the named "
+                        "app is not installed, warns and falls back to the "
+                        "default."
                     ),
                 },
                 "headless": {
@@ -2011,7 +2190,22 @@ register(
                         "Optional. For action='login'. true → always use headless "
                         "link-based login (no browser, no port 8080); false → "
                         "always open a browser; omitted → auto-detect (headless "
-                        "on servers without a display, interactive on a Mac)."
+                        "on servers without a display, interactive on a Mac). "
+                        "Ignored when open_browser is set."
+                    ),
+                },
+                "open_browser": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional. For action='login'. false → do NOT open any browser here (no browser); start a "
+                        "link login and return the full Google authorization URL (data.auth_url) "
+                        "immediately, with a background localhost callback listener already running, so "
+                        "the flow completes by itself once the manager opens that URL in a browser on "
+                        "this machine (Safari/Chrome etc.) — the account then shows in list_accounts. "
+                        "The `browser` and `headless` params are ignored in this mode. true → always "
+                        "open the browser and wait for the callback (interactive). Omitted (default) → "
+                        "current auto behavior: paste-back headless login on servers, interactive "
+                        "browser open on a Mac (see headless)."
                     ),
                 },
                 "callback": {

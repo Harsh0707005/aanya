@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import socket
 import time
 import urllib.parse
 from pathlib import Path
@@ -664,5 +666,215 @@ def test_login_schema_documents_browser_param():
     assert "open -a" in props["browser"]["description"]
     # browser is optional — not in required
     assert "browser" not in schemas["google_integration"]["parameters"].get(
+        "required", []
+    )
+
+
+# ---------------------------------------------------------- link login (open_browser=False)
+
+
+def _free_port() -> int:
+    """Pick a currently-free localhost TCP port."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_login_open_browser_false_returns_url_and_auto_completes():
+    """open_browser=False returns the auth URL (no browser opened) and the flow
+    completes by itself when the callback hits the background listener."""
+    port = _free_port()
+    env = {
+        **_clear_google_env(),
+        **_SHARED_ENV,
+        "GOOGLE_REDIRECT_URI": f"http://localhost:{port}/callback",
+    }
+
+    def route(method, url, req):
+        assert method == "POST"
+        assert "oauth2.googleapis.com/token" in url
+        return {
+            "access_token": "at-link",
+            "refresh_token": "rt-link",
+            "expires_in": 3600,
+            "scope": "openid email",
+        }
+
+    # Keep urlopen mocked until after the background thread exchanges the code
+    # (the handler returns the auth URL before that POST happens).
+    with patch.dict("os.environ", env, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        with patch.object(gi, "_open_authorize_url") as open_spy, patch.object(
+            gi.webbrowser, "open"
+        ) as wb_spy:
+            result = _google_integration(
+                action="login", account_name="linked", open_browser=False
+            )
+
+        assert not result.startswith("error:"), result
+        wrapped = json.loads(result)
+        assert wrapped["success"] is True
+        data = wrapped["data"]
+        assert data["status"] == "awaiting_authorization"
+        assert data["mode"] == "link_auto"
+        assert data["account_name"] == "linked"
+        assert data["listener"] == "listening"
+        assert "accounts.google.com/o/oauth2/v2/auth" in data["auth_url"]
+        assert "state=" in data["auth_url"]
+        # No browser was opened by the tool.
+        open_spy.assert_not_called()
+        wb_spy.assert_not_called()
+
+        # Simulate the manager opening the URL and the user authorizing: Google
+        # redirects the browser to the localhost callback the tool left listening.
+        state = urllib.parse.parse_qs(
+            urllib.parse.urlparse(data["auth_url"]).query
+        )["state"][0]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "GET", f"/callback?code=fake-link-code&state={state}"
+        )
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        conn.close()
+        assert resp.status == 200
+        assert "Login successful" in body
+
+        # Flow completed by itself: token cached, pending record cleared.
+        deadline = time.time() + 8
+        cached = None
+        pending_gone = False
+        while time.time() < deadline:
+            cached = gi._load_cached_tokens("linked")
+            pending_gone = not gi._pending_auth_path(gi._TOKEN_DIR, "linked").is_file()
+            if cached and pending_gone:
+                break
+            time.sleep(0.05)
+        assert cached is not None
+        assert cached["refresh_token"] == "rt-link"
+        assert pending_gone
+
+        listing = json.loads(_google_integration(action="list_accounts"))
+    names = {a["account_name"] for a in listing["data"]["accounts"]}
+    assert "linked" in names
+
+
+def test_login_open_browser_false_does_not_touch_headless_or_browser_params():
+    """open_browser=False wins over headless/browser: no browser, link flow."""
+    port = _free_port()
+    env = {
+        **_clear_google_env(),
+        **_SHARED_ENV,
+        "GOOGLE_REDIRECT_URI": f"http://localhost:{port}/callback",
+    }
+    with patch.dict("os.environ", env, clear=False), patch.object(
+        gi, "_login"
+    ) as interactive_spy, patch.object(
+        gi, "_start_headless_login"
+    ) as headless_spy, patch.object(
+        gi.webbrowser, "open"
+    ) as wb_spy, patch.object(
+        gi, "_auto_headless", return_value=True
+    ):
+        result = _google_integration(
+            action="login",
+            account_name="linked2",
+            open_browser=False,
+            headless=True,
+            browser="Safari",
+        )
+    interactive_spy.assert_not_called()
+    headless_spy.assert_not_called()
+    wb_spy.assert_not_called()
+    wrapped = json.loads(result)
+    assert wrapped["success"] is True
+    assert "accounts.google.com" in wrapped["data"]["auth_url"]
+
+
+def test_login_open_browser_true_forces_interactive():
+    """open_browser=True always opens the browser, even if auto-headless."""
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch.object(
+        gi, "_auto_headless", return_value=True
+    ), patch.object(gi, "_start_headless_login") as headless_spy, patch.object(
+        gi, "_login", return_value={"status": "authenticated"}
+    ) as interactive_spy:
+        result = _google_integration(
+            action="login",
+            account_name="forced",
+            open_browser=True,
+            browser="Safari",
+        )
+    headless_spy.assert_not_called()
+    interactive_spy.assert_called_once()
+    kwargs = interactive_spy.call_args.kwargs
+    assert kwargs.get("browser") == "Safari"
+    assert json.loads(result)["data"]["status"] == "authenticated"
+
+
+def test_login_default_behavior_unchanged():
+    """No open_browser → today's behavior (headless paste-back when auto)."""
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch.object(
+        gi, "_auto_headless", return_value=True
+    ), patch.object(
+        gi, "_start_headless_login", return_value={"status": "awaiting_authorization"}
+    ) as headless_spy, patch.object(
+        gi, "_login"
+    ) as interactive_spy:
+        result = _google_integration(action="login", account_name="authed")
+    interactive_spy.assert_not_called()
+    assert headless_spy.call_count == 1
+    assert not result.startswith("error:"), result
+    # and with auto-headless False it must go interactive
+    with patch.dict("os.environ", {**_clear_google_env(), **_SHARED_ENV}, clear=False), patch.object(
+        gi, "_auto_headless", return_value=False
+    ), patch.object(gi, "_start_headless_login") as headless_spy2, patch.object(
+        gi, "_login", return_value={"status": "authenticated"}
+    ) as interactive_spy2:
+        result2 = _google_integration(action="login", account_name="authed2")
+    headless_spy2.assert_not_called()
+    interactive_spy2.assert_called_once()
+    assert json.loads(result2)["data"]["status"] == "authenticated"
+
+
+def test_link_listener_self_cleans_on_timeout():
+    """A link login nobody completes closes its listener after wait_seconds."""
+    port = _free_port()
+    env = {
+        **_clear_google_env(),
+        **_SHARED_ENV,
+        "GOOGLE_REDIRECT_URI": f"http://localhost:{port}/callback",
+    }
+
+    def route(method, url, req):
+        raise AssertionError("no HTTP expected")
+
+    with patch.dict("os.environ", env, clear=False), patch(
+        "urllib.request.urlopen", _mock_urlopen(route)
+    ):
+        creds = gi._load_credentials()
+        assert isinstance(creds, dict)
+        out = gi._start_link_login(
+            creds, "never", gi._TOKEN_DIR, wait_seconds=1
+        )
+    assert out["status"] == "awaiting_authorization"
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        if gi._listening_pids(port) == []:
+            break
+        time.sleep(0.1)
+    assert gi._listening_pids(port) == [], "listener should have self-closed"
+
+
+def test_link_login_schema_documents_open_browser_param():
+    from orchestrator.tools.registry import get_schemas
+
+    schemas = {s["name"]: s for s in get_schemas(["google_integration"])}
+    props = schemas["google_integration"]["parameters"]["properties"]
+    assert "open_browser" in props
+    assert props["open_browser"]["type"] == "boolean"
+    assert "login" in props["open_browser"]["description"].lower()
+    assert "no browser" in props["open_browser"]["description"].lower()
+    assert "open_browser" not in schemas["google_integration"]["parameters"].get(
         "required", []
     )
