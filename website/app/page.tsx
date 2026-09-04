@@ -179,8 +179,8 @@ export default function HomePage() {
                 <li>
                   <time>09:12</time>
                   <span>
-                    A recruiter wrote back about your sister&apos;s application.
-                    Forwarded it to her and put the interview on her calendar.
+                    A recruiter wrote back about the role you applied for.
+                    Forwarded the thread and put the interview on your calendar.
                   </span>
                 </li>
                 <li>
@@ -654,9 +654,9 @@ export default function HomePage() {
                 <div className="day-what">
                   <h3>The part you don&apos;t see</h3>
                   <p>
-                    The nightly jobs run. A watcher notices a job posting your
-                    sister would want and the application goes in before anyone
-                    else is awake. A customer&apos;s order changes status and they
+                    The nightly jobs run. A watcher notices a job posting you
+                    would want and the application goes in before anyone else
+                    is awake. A customer&apos;s order changes status and they
                     get a message about it. You&apos;ll hear about all of it in
                     the morning, in a few calm lines.
                   </p>
@@ -688,12 +688,12 @@ export default function HomePage() {
             <ul className="memory-examples">
               <li className="reveal">
                 <p className="mem-then">
-                  In spring you mention your sister is looking for biomedical
-                  roles.
+                  In spring you mention you&apos;re quietly thinking about a
+                  new role.
                 </p>
                 <p className="mem-now">
                   Months later a good posting appears. Aanya applies with what
-                  she already knows, then tells you both.
+                  she already knows, then tells you.
                 </p>
               </li>
               <li className="reveal">
@@ -952,8 +952,8 @@ export default function HomePage() {
               </li>
               <li className="reveal">
                 <span className="job-name">A job hunt, start to finish.</span>{" "}
-                Finding biomedical roles for a sister, applying, tracking
-                replies, booking interviews.
+                Finding roles worth your time, applying, tracking replies,
+                booking interviews.
               </li>
               <li className="reveal">
                 <span className="job-name">Cloud infrastructure.</span> Keeping
@@ -982,8 +982,8 @@ export default function HomePage() {
             </h2>
             <p className="closing-sub">
               She can touch everything, so she can do most of it. She remembers
-              everything, so she does it right. She&apos;s Harsh&apos;s own
-              assistant, and the best way to get a sense of her is to watch her.
+              everything, so she does it right. She&apos;s your own assistant,
+              and the best way to get a sense of her is to watch her.
             </p>
             <div className="cta-row">
               <a
@@ -1018,8 +1018,8 @@ export default function HomePage() {
           <div className="footer-brand">
             <span className="brand-name">aanya</span>
             <p>
-              Harsh&apos;s personal assistant. She has her own account, and her
-              own voice.
+              Your personal assistant. She has her own account, and her own
+              voice.
             </p>
           </div>
           <ul className="footer-links">

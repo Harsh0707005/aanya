@@ -1,6 +1,6 @@
 # aanya — launch site
 
-A single-page Next.js (App Router) site for **aanya**, Harsh's personal AI assistant and orchestrator.
+A single-page Next.js (App Router) site for **aanya**, a personal AI assistant and orchestrator.
 Fully statically exported — no server runtime needed at deploy time. No trackers, no cookies, no third-party requests.
 
 ## Layout
