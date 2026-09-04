@@ -11,28 +11,6 @@ export default function HomePage() {
       <header className="site-header">
         <div className="wrap nav-row">
           <a className="brand" href="#top" aria-label="aanya, home">
-            <svg
-              className="brand-mark"
-              viewBox="0 0 32 32"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <circle
-                cx="16"
-                cy="16"
-                r="15"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-              />
-              <circle cx="16" cy="16" r="4.5" fill="currentColor" />
-              <path
-                d="M16 3.5v6M16 22.5v6M3.5 16h6M22.5 16h6"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </svg>
             <span className="brand-name">aanya</span>
           </a>
 
