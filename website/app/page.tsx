@@ -1,3 +1,6 @@
+import siteMetrics from "../data/metrics.json";
+import StatValue from "../components/StatValue";
+
 export default function HomePage() {
   return (
     <>
@@ -197,7 +200,7 @@ export default function HomePage() {
                 <li>
                   <time>02:00</time>
                   <span>
-                    Nightly job ran. The fix Cursor finished is deployed. Commits
+                    Nightly job ran. The overnight fix is deployed. Commits
                     are clean.
                   </span>
                 </li>
@@ -541,7 +544,7 @@ export default function HomePage() {
                 <p className="cap-sub">She delegates, then checks the work.</p>
                 <ul>
                   <li>
-                    Hands repo work to Cursor and Claude Code and follows it
+                    Hands repo work to the right tools and follows it
                     through.
                   </li>
                   <li>Runs the dev tasks around it: tests, builds, deploys.</li>
@@ -715,6 +718,67 @@ export default function HomePage() {
           </div>
         </section>
 
+        {/* ============ THE RECORD ============ */}
+        <section id="record" className="section record">
+          <div className="wrap">
+            <div className="section-head reveal">
+              <p className="eyebrow">The record</p>
+              <h2>Receipts, not promises.</h2>
+              <p>
+                Every number here is real, counted from aanya&apos;s own
+                record of the work she&apos;s done. Not a projection. Not a
+                demo.
+              </p>
+            </div>
+
+            <ul className="stats-grid">
+              <li className="stat reveal">
+                <p className="stat-value">
+                  <StatValue value={siteMetrics.actions_done} />
+                </p>
+                <h3 className="stat-label">Things done</h3>
+                <p className="stat-sub">
+                  Actions carried out across mail, calendars, files, servers
+                  and the open web — completed, not advised.
+                </p>
+              </li>
+              <li className="stat reveal">
+                <p className="stat-value">
+                  <StatValue value={siteMetrics.things_remembered} />
+                </p>
+                <h3 className="stat-label">Things remembered</h3>
+                <p className="stat-sub">
+                  People, projects, preferences and history, kept across
+                  restarts and new machines.
+                </p>
+              </li>
+              <li className="stat reveal">
+                <p className="stat-value">
+                  <StatValue value={siteMetrics.jobs_completed} />
+                </p>
+                <h3 className="stat-label">
+                  Jobs finished with nobody watching
+                </h3>
+                <p className="stat-sub">
+                  Started and completed on her own, mostly overnight.
+                </p>
+              </li>
+              <li className="stat reveal">
+                <p className="stat-value">
+                  <StatValue value={siteMetrics.requests_acted} />
+                </p>
+                <h3 className="stat-label">Requests that ended in action</h3>
+                <p className="stat-sub">
+                  Asked to do something; she did it, not just answered about
+                  it.
+                </p>
+              </li>
+            </ul>
+
+            <p className="stats-footnote reveal">From aanya&apos;s own records.</p>
+          </div>
+        </section>
+
         {/* ============ SURFACES & SERVICES ============ */}
         <section id="surfaces" className="section section-alt">
           <div className="wrap">
@@ -856,8 +920,8 @@ export default function HomePage() {
                 <li>Telegram</li>
                 <li>AWS</li>
                 <li>GitHub</li>
-                <li>Cursor</li>
-                <li>Claude Code</li>
+                <li>Your codebase</li>
+                <li>Your workflow</li>
                 <li>Your terminal</li>
                 <li>Your files</li>
                 <li>Your browser</li>
