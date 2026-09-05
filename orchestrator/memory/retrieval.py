@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from . import store
+from .context_budget import assemble as _assemble_context
 from .embeddings import embed
 
 _TOP_K = 6
@@ -330,10 +331,11 @@ def tool_lessons(tool_names, limit: int = 24) -> str:
     return "\n".join(f"- {r['lesson']}" for r in rows[:limit])
 
 
-def relevant_memories(query: str) -> str:
-    """Formatted block for the system prompt: relevant entity summaries (a cheap
-    'what is this thing'), the specific memories, and any relevant past episodes
-    (stories). Empty string when there's nothing — always safe to append."""
+def relevant_memories(query: str, max_tokens: int | None = None) -> str:
+    """Formatted, token-budgeted block for the system prompt: relevant entity
+    summaries (a cheap 'what is this thing'), the highest-scoring current
+    memories, and any relevant past episodes (stories). Empty string when
+    there's nothing — always safe to append."""
     # Embed and resolve entities ONCE, then hand both to the two consumers.
     # These used to embed the same string independently — two identical network
     # round trips per query, measured at 310-350ms of pure waste.
@@ -344,24 +346,6 @@ def relevant_memories(query: str) -> str:
     if not hits and not episodes:
         return ""
 
-    lines: list[str] = []
-
-    # Lead with entity summaries for entities the query touches — the rolling
-    # "what is X" paragraph, so the model gets the gestalt cheaply.
     summaries = store.entity_summaries([e["id"] for e in seed]) if seed else []
-    for e in summaries:
-        lines.append(f"- [{e['type']}] {e['name']}: {e['summary']}")
-
-    for m in hits:
-        conf = m.get("confidence") or 0.7
-        tag = m["type"] if conf >= 0.85 else f"{m['type']}, unconfirmed"
-        lines.append(f"- ({tag}) {m['content']}")
-
-    if episodes:
-        lines.append("")
-        lines.append("Relevant past episodes (things we did together):")
-        for ep in episodes:
-            outcome = f" Outcome: {ep['outcome']}" if ep.get("outcome") else ""
-            lines.append(f"- {ep['title']}: {ep['narrative']}{outcome}")
-
-    return "\n".join(lines)
+    kwargs = {} if max_tokens is None else {"max_tokens": max_tokens}
+    return _assemble_context(summaries, hits, episodes, **kwargs)
