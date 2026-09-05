@@ -734,3 +734,49 @@ def test_ensure_ax_enabled_is_one_time(monkeypatch):
     dc._ensure_ax_enabled(4242, object())  # cached — no more sets
     assert first >= 1 and len(calls) == first
     dc._ax_enabled_pids.discard(4242)
+
+
+# ---- OCR-precise text clicking -------------------------------------------
+
+_FAKE_BOXES = [
+    {"text": "Start", "x": 1130, "y": 1080, "w": 100, "h": 30, "cx": 1180, "cy": 1095, "conf": 0.98},
+    {"text": "Audio", "x": 690, "y": 850, "w": 60, "h": 20, "cx": 720, "cy": 860, "conf": 0.97},
+    {"text": "Audio", "x": 690, "y": 500, "w": 60, "h": 20, "cx": 720, "cy": 510, "conf": 0.9},
+]
+
+
+def test_find_text_and_click_text(monkeypatch):
+    import orchestrator.tools.desktop_control as dc
+    monkeypatch.setattr(dc._ocr, "ocr_screen", lambda region=None: (list(_FAKE_BOXES), None))
+    monkeypatch.setattr(dc, "_input_guards", lambda: None)
+    clicked = []
+    monkeypatch.setattr(dc, "_click_points", lambda x, y, b="left", n=1: clicked.append((x, y, b, n)))
+
+    import json
+    r = json.loads(dc._act_find_text(text="start"))
+    assert r["count"] == 1 and r["matches"][0]["center"] == [1180, 1095]
+
+    # precise click at the OCR box centre (not an LLM guess)
+    out = dc._act_click_text(text="Start")
+    assert "1180, 1095" in out and clicked == [(1180, 1095, "left", 1)]
+
+    # occurrence picks the Nth of duplicate labels
+    clicked.clear()
+    dc._act_click_text(text="Audio", occurrence=1)
+    assert clicked == [(720, 510, "left", 1)]
+
+    # dry run never clicks
+    clicked.clear()
+    assert "dry run" in dc._act_click_text(text="Start", dry_run=True) and clicked == []
+
+    # no match -> helpful error, no click
+    clicked.clear()
+    assert dc._act_click_text(text="Nope").startswith("error:") and clicked == []
+
+
+def test_ocr_degrades_when_unavailable(monkeypatch):
+    from orchestrator import ocr
+    monkeypatch.setattr(ocr, "_OCR_AVAILABLE", False, raising=False)
+    monkeypatch.setattr(ocr, "_OCR_ERROR", "no framework", raising=False)
+    boxes, err = ocr.ocr_screen()
+    assert boxes == [] and err and "unavailable" in err

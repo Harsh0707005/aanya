@@ -31,6 +31,7 @@ import re
 import subprocess
 import time
 
+from .. import ocr as _ocr
 from ..vision import analyze, capture_screen, on_screen_context
 from .base import Tool
 from .registry import register
@@ -1362,6 +1363,66 @@ def _act_click_where_vision_says(description=None, dry_run=False, **_) -> str:
     return _json_dump(result)
 
 
+def _ocr_matches(text: str):
+    """OCR the screen and return boxes whose recognized text contains `text`
+    (case-insensitive), in reading order. Returns (matches, all_boxes, error)."""
+    boxes, err = _ocr.ocr_screen()
+    if err:
+        return [], [], err
+    q = (text or "").strip().lower()
+    if not q:
+        return [], boxes, "error: 'text' is required."
+    matches = [b for b in boxes if q in b["text"].lower()]
+    return matches, boxes, None
+
+
+def _act_find_text(text=None, **_) -> str:
+    """Locate on-screen TEXT precisely via on-device OCR (works even when the app
+    exposes nothing to accessibility — Zoom, games, custom UIs). Read-only."""
+    matches, boxes, err = _ocr_matches(text)
+    if err:
+        return err
+    if not matches:
+        nearby = ", ".join(sorted({b["text"][:24] for b in boxes})[:20])
+        return (f"error: no on-screen text matching {text!r}. Text currently visible includes: "
+                f"{nearby or '(none)'}.")
+    out = [{"text": b["text"], "center": [b["cx"], b["cy"]], "box": [b["x"], b["y"], b["w"], b["h"]],
+            "conf": round(b["conf"], 2)} for b in matches[:12]]
+    return _json_dump({"query": text, "count": len(matches), "matches": out})
+
+
+def _act_click_text(text=None, occurrence=0, button="left", clicks=1, dry_run=False, **_) -> str:
+    """Click a piece of on-screen TEXT precisely by clicking the exact centre of
+    its OCR bounding box — no LLM coordinate guessing. This is the reliable way
+    to hit a text-labelled control (a button, a menu entry) in an app that AX
+    doesn't expose. `occurrence` picks the Nth match (0-based, reading order)
+    when the same text appears more than once."""
+    err = _input_guards()
+    if err:
+        return err
+    matches, boxes, oerr = _ocr_matches(text)
+    if oerr:
+        return oerr
+    if not matches:
+        nearby = ", ".join(sorted({b["text"][:24] for b in boxes})[:20])
+        return (f"error: no on-screen text matching {text!r} to click. Visible text includes: "
+                f"{nearby or '(none)'}. Try find_text to see what's readable, or look_at_screen.")
+    idx = max(0, int(occurrence or 0))
+    if idx >= len(matches):
+        return f"error: only {len(matches)} match(es) for {text!r}; occurrence {idx} is out of range."
+    b = matches[idx]
+    button = (button or "left").strip().lower()
+    if button not in ("left", "right"):
+        return f"error: button must be 'left' or 'right', got {button!r}."
+    n = max(1, int(clicks or 1))
+    where = f"'{b['text'][:40]}' at ({b['cx']}, {b['cy']})"
+    if dry_run:
+        extra = f" ({len(matches)} matches; clicking #{idx})" if len(matches) > 1 else ""
+        return f"dry run: would {button}-click {where}{extra}; nothing was done."
+    _click_points(b["cx"], b["cy"], button, n)
+    return f"ok: {button}-clicked {where} (OCR-precise)"
+
+
 _ACTIONS = {
     "permission_status": _act_permission_status,
     "list_apps": _act_list_apps,
@@ -1382,6 +1443,8 @@ _ACTIONS = {
     "look_at_screen": _act_look_at_screen,
     "look_at_region": _act_look_at_region,
     "click_where_vision_says": _act_click_where_vision_says,
+    "find_text": _act_find_text,
+    "click_text": _act_click_text,
 }
 
 ACTION_NAMES = list(_ACTIONS)
@@ -1408,8 +1471,12 @@ register(
             "show exactly what an app exposes (roles, titles, positions), click_element / "
             "type_into_element act on those elements precisely, key_combo posts shortcuts "
             "('cmd+s', 'cmd+shift+p', 'return'), activate_app / launch_app bring an app forward. "
-            "When an app exposes nothing useful, look_at_screen / look_at_region answer questions "
-            "from a screenshot, and click_where_vision_says clicks a target described in words. "
+            "When an app exposes nothing useful to AX (Zoom's meeting UI, games, custom dialogs), "
+            "look_at_screen / look_at_region answer questions from a screenshot; and to CLICK a "
+            "text-labelled control there, use click_text (on-device OCR finds the label's EXACT box "
+            "and clicks its centre — precise), falling back to click_where_vision_says (an LLM "
+            "coordinate guess — approximate, can miss) only for a control with no readable text. "
+            "find_text locates on-screen text without clicking. "
             "Raw click_at / move_mouse / type_text / scroll take global screen points (origin top-left "
             "of the main display; scroll: positive delta_y = up, negative = down). "
             "Start with permission_status if unsure: input and AX actions need macOS Accessibility "
@@ -1449,7 +1516,8 @@ register(
                         "type_into_element (locator or element_id) text | key_combo keys [app_name, confirm] "
                         "(press_keyboard_shortcut is an alias) | move_mouse x y | click_at x y [button, clicks] | "
                         "type_text text | scroll delta_y [x, y, clicks] | look_at_screen [question] | "
-                        "look_at_region [question, region] | click_where_vision_says description."
+                        "look_at_region [question, region] | click_where_vision_says description | "
+                        "find_text text | click_text text [occurrence, button, clicks]."
                     ),
                 },
                 "app_name": {"type": "string", "description": "App display name (e.g. 'Finder', 'Safari', 'Slack'); case-insensitive. Defaults to the frontmost app for AX actions."},
@@ -1459,9 +1527,10 @@ register(
                 "title": {"type": "string", "description": "Case-insensitive substring of the element's title (also matched against its value)."},
                 "element_id": {"type": "string", "description": "Dotted child-index path from read_ui_tree/find_element, e.g. '0.3.1'. Resolves against the app's focused window."},
                 "index": {"type": "integer", "description": "Which match to use when several elements fit the filters (0-based, default 0)."},
-                "max_depth": {"type": "integer", "description": "read_ui_tree: how deep to descend (default 8)."},
-                "max_items": {"type": "integer", "description": "read_ui_tree: maximum elements to return (default 200)."},
-                "text": {"type": "string", "description": "type_text / type_into_element: the text to type. Newlines and tabs are sent as Return/Tab keys."},
+                "max_depth": {"type": "integer", "description": "read_ui_tree: how deep to descend (default 16; use 22+ for deeply-nested Electron/web apps)."},
+                "max_items": {"type": "integer", "description": "read_ui_tree: maximum elements to return (default 400)."},
+                "text": {"type": "string", "description": "type_text / type_into_element: the text to type (newlines/tabs sent as Return/Tab). find_text / click_text: the on-screen text to locate/click (case-insensitive substring)."},
+                "occurrence": {"type": "integer", "description": "click_text: which match to click when the same text appears more than once (0-based, reading order; default 0)."},
                 "keys": {"type": "string", "description": "key_combo: e.g. 'cmd+s', 'cmd+shift+p', 'ctrl+c', 'option+command+escape', 'return', 'cmd+space'. Modifiers: cmd/command, shift, opt/option/alt, ctrl/control."},
                 "confirm": {"type": "boolean", "description": "key_combo: set true to allow a dangerous shortcut (force quit, log out, lock screen) the user explicitly asked for."},
                 "x": {"type": "number", "description": "Global screen x in points (origin top-left of the main display)."},
