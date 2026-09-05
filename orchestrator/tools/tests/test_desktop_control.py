@@ -780,3 +780,48 @@ def test_ocr_degrades_when_unavailable(monkeypatch):
     monkeypatch.setattr(ocr, "_OCR_ERROR", "no framework", raising=False)
     boxes, err = ocr.ocr_screen()
     assert boxes == [] and err and "unavailable" in err
+
+
+# ---- activate fallback + element-ids pinned to the tree they came from --------
+
+def test_activate_falls_back_to_applescript(monkeypatch):
+    import orchestrator.tools.desktop_control as dc
+    app = {"name": "zoom.us", "pid": 7, "bundle_id": "us.zoom.xos"}
+    monkeypatch.setattr(dc, "_require_frameworks", lambda: None)
+    monkeypatch.setattr(dc, "_resolve_app", lambda n: app)
+    monkeypatch.setattr(dc, "_activate_pid", lambda pid: False)  # AppKit refuses (Zoom)
+    calls = []
+    monkeypatch.setattr(dc, "_activate_via_applescript", lambda n, b=None: calls.append((n, b)) or True)
+    import json
+    out = json.loads(dc._activate_or_launch("zoom.us", dry_run=False))
+    assert out["ok"] is True and out["action"] == "activated" and calls == [("zoom.us", "us.zoom.xos")]
+    # both refuse -> honest error, no crash
+    monkeypatch.setattr(dc, "_activate_via_applescript", lambda n, b=None: False)
+    assert dc._activate_or_launch("zoom.us", dry_run=False).startswith("error:")
+
+
+def test_element_id_resolves_against_the_tree_it_came_from(monkeypatch):
+    import orchestrator.tools.desktop_control as dc
+    app = {"name": "zoom.us", "pid": 9, "bundle_id": "x"}
+    read_window, click_window = object(), object()   # focus moved between read and click
+    sentinel = object()                                # the real element from the read
+    monkeypatch.setattr(dc, "_require_frameworks", lambda: None)
+    monkeypatch.setattr(dc, "_require_trusted", lambda: None)
+    monkeypatch.setattr(dc, "_resolve_app", lambda n=None: app)
+    monkeypatch.setattr(dc, "_app_element", lambda pid: object())
+    monkeypatch.setattr(dc, "_ensure_ax_enabled", lambda pid, el: None)
+    windows = iter([read_window, click_window])
+    monkeypatch.setattr(dc, "_root_window", lambda el: next(windows))
+    node = {"id": "0.7", "role": "AXButton", "title": "Participants"}
+    monkeypatch.setattr(dc, "_walk_tree", lambda root, d, i: ([node], {"0.7": sentinel}))
+    monkeypatch.setattr(dc, "_ax_attr", lambda el, name, default=None: "AXButton" if el is sentinel else default)
+    monkeypatch.setattr(dc, "_element_info", lambda el, nid: dict(node) if el is sentinel else None)
+    # the OLD path (re-walk from the focused window) must NOT be used when the cache has it
+    monkeypatch.setattr(dc, "_resolve_element_id", lambda root, eid: "error: should not re-walk")
+    dc._last_tree.pop(9, None)
+    dc._act_read_ui_tree(app_name="zoom.us")          # populates the cache from read_window
+    got = dc._locate_element(app_name="zoom.us", element_id="0.7")
+    assert not isinstance(got, str), got
+    el, info, _ = got
+    assert el is sentinel and info["title"] == "Participants"
+    dc._last_tree.pop(9, None)

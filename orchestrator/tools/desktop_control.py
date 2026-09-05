@@ -510,6 +510,24 @@ def _activate_pid(pid: int) -> bool:
         return False
 
 
+def _activate_via_applescript(name: str | None, bundle_id: str | None = None) -> bool:
+    """`tell application ... to activate` — the fallback when NSRunningApplication
+    won't activate an app. Tries the display name, then the bundle id."""
+    targets = []
+    if name:
+        targets.append(f'tell application "{name}" to activate')
+    if bundle_id:
+        targets.append(f'tell application id "{bundle_id}" to activate')
+    for script in targets:
+        try:
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=8)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _launch_app(name: str) -> bool:
     try:
         if NSWorkspace.sharedWorkspace().launchApplication_(name):
@@ -830,6 +848,36 @@ def _walk_tree(root, max_depth: int, max_items: int) -> tuple[list[dict], dict]:
     return nodes, elements
 
 
+# The element map from the most recent tree read, per app. An element id is a
+# child-index PATH, and the old resolver re-walked that path from whatever
+# window was focused at CLICK time. Zoom opens new windows/panels mid-task, so
+# the focused window changed between read_ui_tree and click_element and the
+# path resolved against the wrong window ("node 0.7 has only 5 children" — three
+# wasted turns in a real run). Now ids resolve against the very elements the read
+# returned (live AXUIElement refs), then the SAME window the tree was read from,
+# and only lastly the current focused window.
+_last_tree: dict[int, dict] = {}
+
+
+def _remember_tree(pid: int, root, elements: dict) -> None:
+    _last_tree[int(pid)] = {"window": root, "elements": dict(elements)}
+
+
+def _resolve_from_cache(pid: int, element_id: str):
+    """The element for `element_id` from the last read of this app, if it is
+    still alive; else None."""
+    cached = _last_tree.get(int(pid))
+    if not cached:
+        return None
+    eid = element_id.strip()
+    el = cached["elements"].get(eid)
+    if el is not None and _ax_attr(el, kAXRoleAttribute):
+        return el  # still a live element
+    # path against the window the tree was read from (not the focused one)
+    r = _resolve_element_id(cached["window"], element_id)
+    return None if isinstance(r, str) else r
+
+
 def _resolve_element_id(root, element_id: str):
     """Walk the child-index path from the root window. Returns element or error string."""
     path = _parse_element_id(element_id)
@@ -886,9 +934,11 @@ def _locate_element(
     _ensure_ax_enabled(app["pid"], app_el)  # Electron/Chromium: build the content tree
     root = _root_window(app_el)
     if element_id:
-        el = _resolve_element_id(root, element_id)
-        if isinstance(el, str):
-            return el
+        el = _resolve_from_cache(app["pid"], element_id)
+        if el is None:
+            el = _resolve_element_id(root, element_id)
+            if isinstance(el, str):
+                return el
         info = _element_info(el, element_id.strip())
         if info is None:
             return f"error: element {element_id!r} has no accessibility role (it may have disappeared)."
@@ -896,6 +946,7 @@ def _locate_element(
     if not (role or title or description):
         return "error: give at least one of role / title / description, or an element_id from read_ui_tree."
     nodes, elements = _walk_tree(root, _FIND_DEPTH, _FIND_ITEMS)
+    _remember_tree(app["pid"], root, elements)
     matches = [n for n in nodes if _matches(n, role, title, description)]
     role_relaxed = False
     if not matches and role and (title or description):
@@ -1047,6 +1098,12 @@ def _activate_or_launch(app_name: str | None, dry_run: bool, launch_if_missing: 
             return f"dry run: would activate {app['name']} (pid {app['pid']}); nothing was done."
         ok = _activate_pid(app["pid"])
         if not ok:
+            # AppKit's activate refuses for some apps (Zoom: "running but could not
+            # be activated", three wasted turns in a real run) while AppleScript's
+            # `activate` works and also raises the app's window. Try that before
+            # giving up; it's what the model ended up doing by hand anyway.
+            ok = _activate_via_applescript(app.get("name"), app.get("bundle_id"))
+        if not ok:
             return f"error: {app['name']} is running (pid {app['pid']}) but could not be activated."
         return _json_dump({"ok": True, "action": "activated", **app})
     if "ambiguous" in app:
@@ -1083,7 +1140,8 @@ def _act_read_ui_tree(app_name: str | None = None, max_depth: int | None = None,
     app_el = _app_element(app["pid"])
     _ensure_ax_enabled(app["pid"], app_el)  # Electron/Chromium: build the content tree
     root = _root_window(app_el)
-    nodes, _ = _walk_tree(root, max(0, depth), max(1, items))
+    nodes, elements = _walk_tree(root, max(0, depth), max(1, items))
+    _remember_tree(app["pid"], root, elements)
     if not nodes:
         return f"error: {app['name']} exposes no accessibility elements (no focused window, or the app doesn't support AX). Try look_at_screen."
     truncated = len(nodes) >= items
