@@ -536,7 +536,7 @@ if (typeof document !== 'undefined') {
   // Config: token + optional remote base URL, both local to this device.
   // ---------------------------------------------------------------------
 
-  const SHELL_VERSION = '27';
+  const SHELL_VERSION = '28';
 
   const LS = {
     token: 'aanya_token',
@@ -3504,7 +3504,7 @@ if (typeof document !== 'undefined') {
     });
 
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register(`/sw.js?v=${SHELL_VERSION}`).then((reg) => {
+      navigator.serviceWorker.register(`/pwa/sw.js?v=${SHELL_VERSION}`).then((reg) => {
         reg.addEventListener('updatefound', () => {
           const worker = reg.installing;
           if (!worker) return;

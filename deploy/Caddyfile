@@ -1,23 +1,66 @@
-# Terminates TLS (auto Let's Encrypt) and proxies to aanya on loopback.
-# The app itself binds 127.0.0.1 only, so this is the sole public entry point.
+# Terminates TLS (auto Let's Encrypt) and routes for the re-hosted layout:
+#   /      -> public launch site (Next static export: /opt/aanya/website/out)
+#   /pwa/  -> the Aanya PWA chat client (vanilla static: /opt/aanya/client),
+#             self-asset URLs made /pwa-aware; API calls stay root-absolute
+#   API    -> aanya FastAPI backend on loopback 8080 at ROOT paths (/ask,
+#             /ask/stream, /ws, /conversations, ...) as the PWA expects.
+# The app binds 127.0.0.1 only; Caddy is the sole public entry point.
 aanya.example.com {
 	encode zstd gzip
 
-	# Pass the real client IP through so the app's per-IP rate limiting and
-	# brute-force lockout apply per caller, not to the proxy as a whole.
-	reverse_proxy 127.0.0.1:8080 {
-		header_up X-Forwarded-For {remote_host}
-	}
-
-	# The agent loop can legitimately take minutes on a heavy request.
-
+	# Global security headers for every response.
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
-		Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
-		Pragma "no-cache"
-		Expires "0"
+	}
+
+	# route preserves written order (handle_path would otherwise sort before
+	# the bare-/pwa handler and swallow it with an empty 200).
+	route {
+		# Backend API / realtime (root-absolute, same-origin for the PWA).
+		@api path /health /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws
+		handle @api {
+			reverse_proxy 127.0.0.1:8080 {
+				header_up X-Forwarded-For {remote_host}
+			}
+			header {
+				Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+				Pragma "no-cache"
+				Expires "0"
+			}
+		}
+
+		# The Aanya PWA under /pwa. Bare /pwa is internally rewritten to
+		# index.html (no HTTP redirect); /pwa/* is served with the prefix
+		# stripped. Manifest scope/start_url use /pwa/ to match.
+		@pwa_bare path /pwa
+		handle @pwa_bare {
+			root * /opt/aanya/client
+			rewrite * /index.html
+			file_server
+			header {
+				Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+				Pragma "no-cache"
+				Expires "0"
+			}
+		}
+
+		handle_path /pwa/* {
+			root * /opt/aanya/client
+			file_server
+			header {
+				Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+				Pragma "no-cache"
+				Expires "0"
+			}
+		}
+
+		# Public launch site at the root.
+		handle {
+			root * /opt/aanya/website/out
+			file_server
+		}
 	}
 }
