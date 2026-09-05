@@ -1,0 +1,1422 @@
+"""Drive the Mac desktop: read the Accessibility tree, click, type, press keys,
+scroll, launch/activate apps, and fall back to screen + vision when the AX
+tree can't see something.
+
+Accessibility-first hybrid. The primary path is the macOS AX tree of the
+frontmost (or a named) app — it is exact, fast and needs no model call. The
+screen+vision path (`look_at_screen`, `look_at_region`, `click_where_vision_says`)
+REUSES orchestrator/vision.py (capture_screen / analyze / on_screen_context)
+rather than duplicating the capture pipeline.
+
+Coordinates: CGEvent locations and AX positions/sizes are BOTH global logical
+points with the origin at the top-left of the main display, so an AX element's
+center can be clicked directly. Only the vision path has to convert — it asks
+the model for NORMALIZED (0..1) coordinates and multiplies by the main
+display's bounds in points, which is scale-agnostic (Retina or not).
+
+Every platform call goes through a thin module-level seam (`_is_trusted`,
+`_post_mouse`, `_ax_attr`, ...) so tests can monkeypatch them and stay
+hermetic — no real input is ever posted from the test suite.
+
+macOS-only, like the rest of aanya's screen/voice code. Where the PyObjC
+frameworks are missing (Linux server), the module still imports and registers;
+every action then returns a clear "unavailable" error.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import re
+import subprocess
+import time
+
+from ..vision import analyze, capture_screen, on_screen_context
+from .base import Tool
+from .registry import register
+from .screen_capture import _SELECT_INTENT
+
+# --------------------------------------------------------------------------
+# Framework imports. Every name below is defined either from the framework or
+# as None, so the pure helpers can reference them regardless.
+# --------------------------------------------------------------------------
+
+_AX_NAMES = [
+    "AXIsProcessTrusted", "AXIsProcessTrustedWithOptions",
+    "AXUIElementCreateApplication", "AXUIElementCopyAttributeValue",
+    "AXUIElementCopyAttributeNames", "AXUIElementPerformAction",
+    "AXUIElementSetAttributeValue", "kAXTrustedCheckOptionPrompt",
+    "kAXRoleAttribute", "kAXRoleDescriptionAttribute", "kAXTitleAttribute",
+    "kAXValueAttribute", "kAXDescriptionAttribute", "kAXChildrenAttribute",
+    "kAXPositionAttribute", "kAXSizeAttribute", "kAXEnabledAttribute",
+    "kAXWindowAttribute", "kAXFocusedWindowAttribute", "kAXWindowsAttribute",
+    "kAXMenuBarAttribute", "kAXParentAttribute", "kAXSubroleAttribute",
+    "kAXPressAction", "kAXRaiseAction", "kAXErrorSuccess", "kAXErrorAPIDisabled",
+    "kAXErrorCannotComplete", "kAXErrorFailure", "kAXErrorIllegalArgument",
+    "kAXErrorAttributeUnsupported", "kAXErrorActionUnsupported",
+    "kAXFocusedAttribute", "kAXIdentifierAttribute", "kAXSelectedAttribute",
+    "kAXMainWindowAttribute", "kAXCloseButtonAttribute",
+    "kAXMinimizeButtonAttribute", "kAXZoomButtonAttribute", "kAXConfirmAction",
+    "kAXShowMenuAction", "kAXIncrementAction", "kAXDecrementAction",
+]
+_QUARTZ_NAMES = [
+    "CGEventCreateMouseEvent", "CGEventPost", "CGEventCreateKeyboardEvent",
+    "CGEventKeyboardSetUnicodeString", "CGEventCreateScrollWheelEvent",
+    "CGEventSetFlags", "CGEventGetFlags", "CGEventSetLocation", "CGEventGetLocation",
+    "CGEventCreate", "kCGHIDEventTap", "kCGEventMouseMoved", "kCGEventLeftMouseDown",
+    "kCGEventLeftMouseUp", "kCGEventRightMouseDown", "kCGEventRightMouseUp",
+    "kCGEventScrollWheel", "kCGMouseButtonLeft", "kCGMouseButtonRight",
+    "kCGScrollWheelEventDeltaAxis1", "kCGEventSourceStateHIDSystemState",
+    "kCGEventFlagMaskCommand", "kCGEventFlagMaskShift", "kCGEventFlagMaskAlternate",
+    "kCGEventFlagMaskControl", "kCGEventFlagMaskNonCoalesced", "CGDisplayBounds",
+    "CGMainDisplayID", "CGPreflightScreenCaptureAccess", "CGWindowListCopyWindowInfo",
+    "kCGWindowListOptionOnScreenOnly", "kCGWindowListExcludeDesktopElements",
+    "kCGWindowOwnerName", "kCGWindowName", "kCGWindowBounds", "kCGWindowLayer",
+]
+_APPKIT_NAMES = [
+    "NSWorkspace", "NSRunningApplication", "NSApplicationActivationPolicyRegular",
+    "NSApplicationActivateIgnoringOtherApps",
+]
+# Bound in this PyObjC version but not guaranteed everywhere — each is imported
+# individually and left None when absent, with a working fallback below.
+_OPTIONAL_NAMES = [
+    ("ApplicationServices", "kAXScrollToVisibleAction"),
+    ("ApplicationServices", "AXUIElementCopyActionNames"),
+    ("ApplicationServices", "AXValueGetValue"),
+    ("ApplicationServices", "kAXValueCGPointType"),
+    ("ApplicationServices", "kAXValueCGSizeType"),
+    ("Quartz", "CGEventSourceCreate"),
+    ("Quartz", "CGSessionCopyCurrentDictionary"),
+    ("Quartz", "kCGNullWindowID"),
+    ("Quartz", "kCGScrollEventUnitLine"),
+    ("Quartz", "CGEventSetIntegerValueField"),
+    ("Quartz", "kCGMouseEventClickState"),
+]
+
+try:
+    import ApplicationServices as _AS
+    import Quartz as _QZ
+    import AppKit as _AK
+
+    for _n in _AX_NAMES:
+        globals()[_n] = getattr(_AS, _n)
+    for _n in _QUARTZ_NAMES:
+        globals()[_n] = getattr(_QZ, _n)
+    for _n in _APPKIT_NAMES:
+        globals()[_n] = getattr(_AK, _n)
+    for _mod, _n in _OPTIONAL_NAMES:
+        globals()[_n] = getattr({"ApplicationServices": _AS, "Quartz": _QZ}[_mod], _n, None)
+    _FRAMEWORKS_AVAILABLE = True
+    _FRAMEWORKS_ERROR = None
+except Exception as _exc:  # pragma: no cover - non-macOS or missing pyobjc frameworks
+    for _n in _AX_NAMES + _QUARTZ_NAMES + _APPKIT_NAMES:
+        globals()[_n] = None
+    for _mod, _n in _OPTIONAL_NAMES:
+        globals()[_n] = None
+    _FRAMEWORKS_AVAILABLE = False
+    _FRAMEWORKS_ERROR = str(_exc)
+
+# Public, stable values used when the framework constant is unbound (or the
+# frameworks are missing entirely, so the pure key-parsing still works).
+if globals().get("kAXScrollToVisibleAction") is None:
+    kAXScrollToVisibleAction = "AXScrollToVisible"
+if globals().get("kCGNullWindowID") is None:
+    kCGNullWindowID = 0
+if globals().get("kCGScrollEventUnitLine") is None:
+    kCGScrollEventUnitLine = 1
+_FLAG_COMMAND = kCGEventFlagMaskCommand if kCGEventFlagMaskCommand is not None else 0x100000
+_FLAG_SHIFT = kCGEventFlagMaskShift if kCGEventFlagMaskShift is not None else 0x20000
+_FLAG_ALTERNATE = kCGEventFlagMaskAlternate if kCGEventFlagMaskAlternate is not None else 0x80000
+_FLAG_CONTROL = kCGEventFlagMaskControl if kCGEventFlagMaskControl is not None else 0x40000
+
+_UNAVAILABLE = (
+    "error: desktop_control unavailable on this machine: {err} (requires macOS with "
+    "pyobjc-framework-Quartz and pyobjc-framework-ApplicationServices installed — "
+    "`pip install -e .[desktop]`)"
+)
+_PERMISSION_GUIDANCE = (
+    "aanya needs Accessibility permission: open System Settings > Privacy & Security > "
+    "Accessibility and enable the app that runs aanya (e.g. Terminal / the Python host — "
+    "likely 'Python' or your terminal app), then try again. Changes apply immediately."
+)
+_SECURE_INPUT_ERROR = (
+    "error: secure input is active (the human is typing a password or sudo prompt) — "
+    "aanya must not type here; ask the user to type it themselves."
+)
+_LOCKED_ERROR = "error: the screen is locked — can't operate the Mac until it's unlocked."
+_SECURE_FIELD_ERROR = (
+    "error: that element is a password field (AXSecureTextField) — aanya never types into "
+    "password fields; ask the user to enter it themselves."
+)
+
+# --------------------------------------------------------------------------
+# Keycodes — the standard HIToolbox virtual keycodes (kVK_*). Stable public
+# constants; the kVK_ names aren't importable from Quartz in this PyObjC.
+# --------------------------------------------------------------------------
+
+VIRTUAL_KEYCODES: dict[str, int] = {
+    "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06,
+    "x": 0x07, "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E,
+    "r": 0x0F, "y": 0x10, "t": 0x11, "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15,
+    "6": 0x16, "5": 0x17, "=": 0x18, "9": 0x19, "7": 0x1A, "-": 0x1B, "8": 0x1C,
+    "0": 0x1D, "]": 0x1E, "o": 0x1F, "u": 0x20, "[": 0x21, "i": 0x22, "p": 0x23,
+    "return": 0x24, "l": 0x25, "j": 0x26, "'": 0x27, "k": 0x28, ";": 0x29,
+    "\\": 0x2A, ",": 0x2B, "/": 0x2C, "n": 0x2D, "m": 0x2E, ".": 0x2F, "tab": 0x30,
+    "space": 0x31, "`": 0x32, "delete": 0x33, "escape": 0x35, "command": 0x37,
+    "shift": 0x38, "capslock": 0x39, "option": 0x3A, "control": 0x3B,
+    "rightshift": 0x3C, "rightoption": 0x3D, "rightcontrol": 0x3E, "f17": 0x40,
+    "volumeup": 0x48, "volumedown": 0x49, "mute": 0x4A, "f18": 0x4F, "f19": 0x50,
+    "f20": 0x5A, "f5": 0x60, "f6": 0x61, "f7": 0x62, "f3": 0x63, "f8": 0x64,
+    "f9": 0x65, "f11": 0x67, "f13": 0x69, "f16": 0x6A, "f14": 0x6B, "f10": 0x6D,
+    "f12": 0x6F, "f15": 0x71, "help": 0x72, "home": 0x73, "pageup": 0x74,
+    "forwarddelete": 0x75, "f4": 0x76, "end": 0x77, "f2": 0x78, "pagedown": 0x79,
+    "f1": 0x7A, "left": 0x7B, "right": 0x7C, "down": 0x7D, "up": 0x7E,
+}
+
+# Spoken/typed aliases -> canonical VIRTUAL_KEYCODES name.
+_KEY_ALIASES: dict[str, str] = {
+    "enter": "return", "ret": "return", "spacebar": "space", "esc": "escape",
+    "backspace": "delete", "del": "forwarddelete", "forward-delete": "forwarddelete",
+    "forward_delete": "forwarddelete", "fwddelete": "forwarddelete",
+    "page-up": "pageup", "page_up": "pageup", "pgup": "pageup",
+    "page-down": "pagedown", "page_down": "pagedown", "pgdn": "pagedown",
+    "arrowup": "up", "uparrow": "up", "arrow-up": "up", "arrowdown": "down",
+    "downarrow": "down", "arrow-down": "down", "arrowleft": "left", "leftarrow": "left",
+    "arrow-left": "left", "arrowright": "right", "rightarrow": "right",
+    "arrow-right": "right", "caps-lock": "capslock", "caps_lock": "capslock",
+    "cmd": "command", "meta": "command", "super": "command", "opt": "option",
+    "alt": "option", "ctrl": "control", "minus": "-", "equals": "=",
+    "equal": "=", "comma": ",", "period": ".", "dot": ".", "slash": "/",
+    "backslash": "\\", "semicolon": ";", "quote": "'", "apostrophe": "'",
+    "backtick": "`", "grave": "`", "lbracket": "[", "rbracket": "]",
+    "volume-up": "volumeup", "volume_up": "volumeup", "volume-down": "volumedown",
+    "volume_down": "volumedown", "power": "power",
+}
+
+# Modifier words -> event flag.
+_MODIFIERS: dict[str, int] = {
+    "cmd": _FLAG_COMMAND, "command": _FLAG_COMMAND, "meta": _FLAG_COMMAND,
+    "super": _FLAG_COMMAND, "win": _FLAG_COMMAND,
+    "shift": _FLAG_SHIFT,
+    "opt": _FLAG_ALTERNATE, "option": _FLAG_ALTERNATE, "alt": _FLAG_ALTERNATE,
+    "ctrl": _FLAG_CONTROL, "control": _FLAG_CONTROL,
+}
+_MODIFIER_CANON: dict[int, str] = {
+    _FLAG_COMMAND: "cmd", _FLAG_SHIFT: "shift", _FLAG_ALTERNATE: "opt", _FLAG_CONTROL: "ctrl",
+}
+
+# Combos that quit/force-quit/lock/power the machine. Refused without confirm=true.
+_DANGEROUS_COMBOS: dict[tuple[frozenset[str], str], str] = {
+    (frozenset({"cmd", "opt"}), "escape"): "force-quit dialog (cmd+opt+esc)",
+    (frozenset({"cmd", "shift", "opt"}), "q"): "immediate log out (cmd+shift+opt+q)",
+    (frozenset({"cmd", "ctrl"}), "q"): "lock screen (ctrl+cmd+q)",
+}
+
+_ROLE_TRUNCATE = 100
+_TREE_DEPTH_DEFAULT = 8
+_TREE_ITEMS_DEFAULT = 200
+_FIND_DEPTH = 12
+_FIND_ITEMS = 3000
+_CLICK_SETTLE_S = 0.02
+_LAUNCH_WAIT_S = 6.0
+
+_VISION_CLICK_PROMPT = (
+    "You are locating a UI target on a screenshot of the user's Mac screen so it can be "
+    "clicked. Target: {description}\n\n"
+    "Reply with ONLY a JSON object, nothing else. If you can clearly see the target, reply "
+    '{{"x": <fraction>, "y": <fraction>, "note": "<what the click will land on>"}} where x and '
+    "y are the CENTER of the target as NORMALIZED fractions between 0 and 1 of the image's "
+    "width and height (0,0 is the TOP-LEFT corner, 1,1 the bottom-right). Do NOT reply in "
+    "pixels. If the target is not visible or ambiguous, reply "
+    '{{"error": "<why you cannot locate it>"}}.'
+)
+
+
+# --------------------------------------------------------------------------
+# Pure helpers
+# --------------------------------------------------------------------------
+
+
+def _json_dump(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _truncate(value, limit: int = _ROLE_TRUNCATE):
+    if value is None:
+        return None
+    s = value if isinstance(value, str) else str(value)
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _normalize_key_name(name: str) -> str:
+    n = (name or "").strip().lower()
+    n = _KEY_ALIASES.get(n, n)
+    # "F1".."F20" and plain single characters are already canonical.
+    return n
+
+
+def _parse_keys(combo: str):
+    """Parse 'cmd+shift+p' -> (keycode, flags, canonical_combo, modifiers:set, key:str).
+
+    Returns an 'error: ...' string when a key/modifier is unknown. The key
+    part is looked up in VIRTUAL_KEYCODES (case-insensitive) after alias
+    normalization; a modifier given alone ('cmd') is pressed as a key itself.
+    """
+    raw = (combo or "").strip()
+    if not raw:
+        return "error: keys is required (e.g. 'cmd+s', 'cmd+shift+p', 'return')."
+    # 'cmd++' means cmd + the plus key; keep the literal '+' as a key token.
+    raw = raw.replace("++", "+plus").replace(" ", "")
+    parts = [p for p in raw.split("+") if p != ""]
+    if not parts:
+        parts = ["plus"] if "+" in combo else []
+    if not parts:
+        return f"error: could not parse keys {combo!r}."
+    flags = 0
+    mods: set[str] = set()
+    key_name: str | None = None
+    for i, part in enumerate(parts):
+        low = part.lower()
+        is_last = i == len(parts) - 1
+        if low in _MODIFIERS and not (is_last and key_name is None and len(parts) == 1):
+            flags |= _MODIFIERS[low]
+            mods.add(_MODIFIER_CANON[_MODIFIERS[low]])
+            continue
+        if key_name is not None:
+            return f"error: keys {combo!r} names more than one non-modifier key ({key_name!r} and {part!r})."
+        if low in ("plus", "+"):
+            # '+' is shift + the '=' key.
+            key_name = "="
+            flags |= _FLAG_SHIFT
+            mods.add("shift")
+            continue
+        key_name = _normalize_key_name(part)
+    if key_name is None:
+        # e.g. "cmd+shift" — press the LAST modifier as the key, keep others as flags.
+        last = parts[-1].lower()
+        canon = _normalize_key_name(last)
+        flags &= ~_MODIFIERS[last]
+        mods.discard(_MODIFIER_CANON[_MODIFIERS[last]])
+        key_name = canon
+    if key_name == "power":
+        return "error: the power key cannot be posted as a keyboard event."
+    if key_name not in VIRTUAL_KEYCODES:
+        if len(key_name) == 1 and key_name.isprintable():
+            return (
+                f"error: no virtual keycode for {key_name!r}; use type_text for arbitrary "
+                "characters, or a shortcut built from a-z, 0-9 and punctuation."
+            )
+        return (
+            f"error: unknown key {key_name!r} in {combo!r}. Known: modifiers cmd/shift/opt/ctrl, "
+            "return, tab, space, escape, delete, forward-delete, home, end, page-up, page-down, "
+            "up/down/left/right, f1-f20, and single characters a-z 0-9 . , / ; ' [ ] \\ - = `."
+        )
+    canonical = "+".join(sorted(mods, key=["cmd", "ctrl", "opt", "shift"].index) + [key_name])
+    return VIRTUAL_KEYCODES[key_name], flags, canonical, mods, key_name
+
+
+def _is_dangerous_combo(mods: set[str], key: str) -> str | None:
+    if key == "power" or "power" in mods:
+        return "power key"
+    return _DANGEROUS_COMBOS.get((frozenset(mods), key))
+
+
+def _key_produces_character(mods: set[str], key: str) -> bool:
+    """A modifier-less printable key would type a character (into a password field
+    if secure input is on); shortcuts like cmd+c do not."""
+    if mods - {"shift"}:
+        return False
+    return len(key) == 1 or key in ("space", "return", "tab")
+
+
+def _extract_json(text: str) -> dict | None:
+    """First {...} block in `text` that parses as a JSON object, else None."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    candidates = []
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if m:
+        candidates.append(m.group(0))
+        # Also try the tightest first-object match, for prose containing 2 braces.
+        m2 = re.search(r"\{[^{}]*\}", raw, re.DOTALL)
+        if m2:
+            candidates.append(m2.group(0))
+    candidates.append(raw)
+    for cand in candidates:
+        try:
+            data = json.loads(cand)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _fraction_to_points(fx: float, fy: float, bounds: tuple[float, float, float, float]) -> tuple[float, float]:
+    """Map normalized (0..1) screenshot fractions to global points on the main
+    display (bounds = x, y, width, height in points). Scale-agnostic."""
+    bx, by, bw, bh = bounds
+    fx = min(max(float(fx), 0.0), 1.0)
+    fy = min(max(float(fy), 0.0), 1.0)
+    return round(bx + fx * bw, 1), round(by + fy * bh, 1)
+
+
+def _parse_element_id(element_id: str) -> list[int] | str:
+    s = (element_id or "").strip()
+    if not s:
+        return "error: element_id is required."
+    try:
+        parts = [int(p) for p in s.split(".")]
+    except ValueError:
+        return f"error: invalid element_id {element_id!r} — expected a dotted index path like '0.3.1' from read_ui_tree/find_element."
+    if not parts or parts[0] != 0 or any(p < 0 for p in parts):
+        return f"error: invalid element_id {element_id!r} — ids start at the window root '0' (e.g. '0.3.1')."
+    return parts
+
+
+def _norm_role(role) -> str:
+    r = (role or "").strip().lower()
+    return r[2:] if r.startswith("ax") else r
+
+
+def _unpack_ax_value(value):
+    """AXValue (CGPoint/CGSize) -> (a, b) floats, or None."""
+    if value is None:
+        return None
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return float(value[0]), float(value[1])
+    if AXValueGetValue is not None:
+        for typ in (kAXValueCGPointType, kAXValueCGSizeType):
+            if typ is None:
+                continue
+            try:
+                ok, unpacked = AXValueGetValue(value, typ, None)
+            except Exception:
+                continue
+            if ok and unpacked is not None:
+                if hasattr(unpacked, "x"):
+                    return float(unpacked.x), float(unpacked.y)
+                if hasattr(unpacked, "width"):
+                    return float(unpacked.width), float(unpacked.height)
+    for attrs in (("x", "y"), ("width", "height")):
+        if all(hasattr(value, a) for a in attrs):
+            return float(getattr(value, attrs[0])), float(getattr(value, attrs[1]))
+    m = re.search(r"(?:x|w)[:=]\s*(-?[\d.]+)\s+(?:y|h)[:=]\s*(-?[\d.]+)", repr(value))
+    if m:
+        return float(m.group(1)), float(m.group(2))
+    return None
+
+
+# --------------------------------------------------------------------------
+# Platform seams (monkeypatched in tests)
+# --------------------------------------------------------------------------
+
+
+def _is_trusted() -> bool:
+    try:
+        return bool(AXIsProcessTrusted())
+    except Exception:
+        return False
+
+
+_SECURE_INPUT_LIBS = (
+    "/System/Library/Frameworks/Carbon.framework/Frameworks/HIToolbox.framework/HIToolbox",
+    "/System/Library/Frameworks/Carbon.framework/Carbon",
+    "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices",
+)
+
+
+def _secure_input_active() -> bool:
+    """IsSecureEventInputEnabled() isn't exposed by PyObjC — load it via ctypes.
+    On this macOS the symbol lives in HIToolbox (Carbon); the other paths are
+    fallbacks. Any failure means 'unknown', reported as False."""
+    for path in _SECURE_INPUT_LIBS:
+        try:
+            lib = ctypes.cdll.LoadLibrary(path)
+            fn = lib.IsSecureEventInputEnabled
+            fn.restype = ctypes.c_bool
+            return bool(fn())
+        except Exception:
+            continue
+    return False
+
+
+def _session_locked() -> bool:
+    try:
+        if CGSessionCopyCurrentDictionary is None:
+            return False
+        info = CGSessionCopyCurrentDictionary()
+        if not info:
+            return False
+        return bool(info.get("CGSSessionScreenIsLocked", False))
+    except Exception:
+        return False
+
+
+def _screen_recording_ok() -> bool:
+    try:
+        return bool(CGPreflightScreenCaptureAccess())
+    except Exception:
+        return False
+
+
+def _app_info(app) -> dict:
+    return {
+        "name": app.localizedName(),
+        "pid": int(app.processIdentifier()),
+        "bundle_id": app.bundleIdentifier(),
+    }
+
+
+def _frontmost_app() -> dict | None:
+    try:
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        return _app_info(app) if app is not None else None
+    except Exception:
+        return None
+
+
+def _running_apps() -> list[dict]:
+    try:
+        apps = NSWorkspace.sharedWorkspace().runningApplications()
+    except Exception:
+        return []
+    out = []
+    for a in apps:
+        try:
+            if a.activationPolicy() != NSApplicationActivationPolicyRegular:
+                continue
+            out.append(_app_info(a))
+        except Exception:
+            continue
+    return sorted(out, key=lambda d: (d["name"] or "").lower())
+
+
+def _activate_pid(pid: int) -> bool:
+    try:
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
+        if app is None:
+            return False
+        return bool(app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps))
+    except Exception:
+        return False
+
+
+def _launch_app(name: str) -> bool:
+    try:
+        if NSWorkspace.sharedWorkspace().launchApplication_(name):
+            return True
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["open", "-a", name], capture_output=True, text=True, timeout=20)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _app_element(pid: int):
+    return AXUIElementCreateApplication(int(pid))
+
+
+def _ax_attr(el, name, default=None):
+    try:
+        err, value = AXUIElementCopyAttributeValue(el, name, None)
+    except Exception:
+        return default
+    if err != kAXErrorSuccess or value is None:
+        return default
+    return value
+
+
+def _ax_actions(el) -> list[str]:
+    if AXUIElementCopyActionNames is None:
+        return []
+    try:
+        err, names = AXUIElementCopyActionNames(el, None)
+    except Exception:
+        return []
+    if err != kAXErrorSuccess or not names:
+        return []
+    return [str(n) for n in names]
+
+
+def _ax_perform(el, action) -> int:
+    try:
+        return int(AXUIElementPerformAction(el, action))
+    except Exception:
+        return int(kAXErrorFailure) if kAXErrorFailure is not None else -25200
+
+
+def _ax_set(el, attr, value) -> int:
+    try:
+        return int(AXUIElementSetAttributeValue(el, attr, value))
+    except Exception:
+        return int(kAXErrorFailure) if kAXErrorFailure is not None else -25200
+
+
+def _main_display_bounds() -> tuple[float, float, float, float]:
+    r = CGDisplayBounds(CGMainDisplayID())
+    return float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)
+
+
+def _event_source():
+    try:
+        if CGEventSourceCreate is not None:
+            return CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
+    except Exception:
+        pass
+    return None
+
+
+def _post_mouse(x: float, y: float, kind, button, click_state: int = 1) -> None:
+    ev = CGEventCreateMouseEvent(None, kind, (float(x), float(y)), button)
+    if click_state > 1 and CGEventSetIntegerValueField is not None and kCGMouseEventClickState is not None:
+        CGEventSetIntegerValueField(ev, kCGMouseEventClickState, int(click_state))
+    CGEventPost(kCGHIDEventTap, ev)
+
+
+def _post_key_down(keycode: int, flags: int = 0, source=None) -> None:
+    ev = CGEventCreateKeyboardEvent(source, int(keycode), True)
+    if flags:
+        CGEventSetFlags(ev, int(flags))
+    CGEventPost(kCGHIDEventTap, ev)
+
+
+def _post_key_up(keycode: int, flags: int = 0, source=None) -> None:
+    ev = CGEventCreateKeyboardEvent(source, int(keycode), False)
+    if flags:
+        CGEventSetFlags(ev, int(flags))
+    CGEventPost(kCGHIDEventTap, ev)
+
+
+def _post_unicode(text: str, source=None) -> None:
+    """Type a short run of characters via the unicode-string keyboard event
+    (keycode 0) — how text input works regardless of keyboard layout."""
+    down = CGEventCreateKeyboardEvent(source, 0, True)
+    CGEventKeyboardSetUnicodeString(down, len(text), text)
+    CGEventPost(kCGHIDEventTap, down)
+    up = CGEventCreateKeyboardEvent(source, 0, False)
+    CGEventKeyboardSetUnicodeString(up, len(text), text)
+    CGEventPost(kCGHIDEventTap, up)
+
+
+def _type_via_events(text: str) -> int:
+    """Type `text`; newlines/tabs go as their real keycodes. Returns chars typed."""
+    src = _event_source()
+    count = 0
+    for ch in text:
+        if ch in ("\n", "\r"):
+            _post_key_down(VIRTUAL_KEYCODES["return"], 0, src)
+            _post_key_up(VIRTUAL_KEYCODES["return"], 0, src)
+        elif ch == "\t":
+            _post_key_down(VIRTUAL_KEYCODES["tab"], 0, src)
+            _post_key_up(VIRTUAL_KEYCODES["tab"], 0, src)
+        else:
+            _post_unicode(ch, src)
+        count += 1
+        time.sleep(0.004)
+    return count
+
+
+def _post_scroll(delta_y: int, x: float | None = None, y: float | None = None) -> None:
+    if x is not None and y is not None:
+        _post_mouse(x, y, kCGEventMouseMoved, kCGMouseButtonLeft)
+    ev = CGEventCreateScrollWheelEvent(None, kCGScrollEventUnitLine, 1, int(delta_y))
+    if x is not None and y is not None:
+        CGEventSetLocation(ev, (float(x), float(y)))
+    CGEventPost(kCGHIDEventTap, ev)
+
+
+def _click_points(x: float, y: float, button: str = "left", clicks: int = 1) -> None:
+    down, up, btn = (
+        (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGMouseButtonRight)
+        if button == "right"
+        else (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGMouseButtonLeft)
+    )
+    _post_mouse(x, y, kCGEventMouseMoved, btn)
+    time.sleep(_CLICK_SETTLE_S)
+    for i in range(1, max(1, int(clicks)) + 1):
+        _post_mouse(x, y, down, btn, click_state=i)
+        time.sleep(_CLICK_SETTLE_S)
+        _post_mouse(x, y, up, btn, click_state=i)
+        time.sleep(_CLICK_SETTLE_S)
+
+
+# --------------------------------------------------------------------------
+# Guards
+# --------------------------------------------------------------------------
+
+
+def _require_frameworks() -> str | None:
+    if not _FRAMEWORKS_AVAILABLE:
+        return _UNAVAILABLE.format(err=_FRAMEWORKS_ERROR)
+    return None
+
+
+def _require_trusted() -> str | None:
+    if _is_trusted():
+        return None
+    return "error: Accessibility permission not granted. " + _PERMISSION_GUIDANCE
+
+
+def _screen_lock_guard() -> str | None:
+    return _LOCKED_ERROR if _session_locked() else None
+
+
+def _input_guards() -> str | None:
+    """Everything that must hold before ANY input event is posted."""
+    return _require_frameworks() or _require_trusted() or _screen_lock_guard()
+
+
+# --------------------------------------------------------------------------
+# AX tree helpers
+# --------------------------------------------------------------------------
+
+
+def _ax_frame(el) -> tuple[float, float, float, float] | None:
+    pos = _unpack_ax_value(_ax_attr(el, kAXPositionAttribute))
+    size = _unpack_ax_value(_ax_attr(el, kAXSizeAttribute))
+    if pos is None or size is None:
+        return None
+    return pos[0], pos[1], size[0], size[1]
+
+
+def _ax_point(el) -> tuple[float, float] | None:
+    """Center of the element in global points, or None if it has no frame."""
+    frame = _ax_frame(el)
+    if frame is None:
+        return None
+    x, y, w, h = frame
+    return round(x + w / 2.0, 1), round(y + h / 2.0, 1)
+
+
+def _ax_children(el) -> list:
+    kids = _ax_attr(el, kAXChildrenAttribute)
+    if not kids:
+        return []
+    try:
+        return list(kids)
+    except TypeError:
+        return []
+
+
+def _element_info(el, node_id: str) -> dict | None:
+    role = _ax_attr(el, kAXRoleAttribute)
+    if not role:
+        return None
+    info: dict = {"id": node_id, "role": str(role)}
+    sub = _ax_attr(el, kAXSubroleAttribute)
+    if sub:
+        info["subrole"] = str(sub)
+    title = _ax_attr(el, kAXTitleAttribute)
+    if title:
+        info["title"] = _truncate(title)
+    desc = _ax_attr(el, kAXDescriptionAttribute)
+    if desc:
+        info["description"] = _truncate(desc)
+    value = _ax_attr(el, kAXValueAttribute)
+    if value is not None and str(value) != "":
+        if isinstance(value, (int, float, bool)) or (isinstance(value, str)):
+            info["value"] = _truncate(value)
+        else:
+            unpacked = _unpack_ax_value(value)
+            info["value"] = list(unpacked) if unpacked else _truncate(value)
+    enabled = _ax_attr(el, kAXEnabledAttribute)
+    if enabled is not None:
+        info["enabled"] = bool(enabled)
+    frame = _ax_frame(el)
+    if frame is not None:
+        info["position"] = [frame[0], frame[1]]
+        info["size"] = [frame[2], frame[3]]
+    return info
+
+
+def _resolve_app(app_name: str | None) -> dict | str:
+    """Running-app dict for `app_name` (case-insensitive exact, then substring),
+    or the frontmost app when None. Error string when not found."""
+    if not app_name:
+        app = _frontmost_app()
+        return app if app else "error: could not determine the frontmost app."
+    want = app_name.strip().lower()
+    apps = _running_apps()
+    for a in apps:
+        if (a.get("name") or "").lower() == want or (a.get("bundle_id") or "").lower() == want:
+            return a
+    partial = [a for a in apps if want in (a.get("name") or "").lower()]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        names = ", ".join(a["name"] for a in partial)
+        return f"error: app name {app_name!r} is ambiguous — matches: {names}. Be more specific."
+    running = ", ".join(a["name"] for a in apps) or "(none)"
+    return f"error: no running app named {app_name!r}. Running apps: {running}. Use launch_app to start it."
+
+
+def _root_window(app_el):
+    """Focused window of the app, else its first window, else the app element itself."""
+    win = _ax_attr(app_el, kAXFocusedWindowAttribute)
+    if win is None:
+        wins = _ax_attr(app_el, kAXWindowsAttribute)
+        if wins:
+            try:
+                win = list(wins)[0]
+            except (TypeError, IndexError):
+                win = None
+    return win if win is not None else app_el
+
+
+def _walk_tree(root, max_depth: int, max_items: int) -> tuple[list[dict], dict]:
+    """Pre-order walk. Returns (nodes, id -> element). Root has id '0'."""
+    nodes: list[dict] = []
+    elements: dict = {}
+
+    def visit(el, node_id: str, depth: int) -> None:
+        if len(nodes) >= max_items:
+            return
+        info = _element_info(el, node_id)
+        if info is None:
+            return  # skip roleless elements (and their subtrees)
+        nodes.append(info)
+        elements[node_id] = el
+        if depth >= max_depth:
+            return
+        for i, child in enumerate(_ax_children(el)):
+            if len(nodes) >= max_items:
+                return
+            visit(child, f"{node_id}.{i}", depth + 1)
+
+    visit(root, "0", 0)
+    return nodes, elements
+
+
+def _resolve_element_id(root, element_id: str):
+    """Walk the child-index path from the root window. Returns element or error string."""
+    path = _parse_element_id(element_id)
+    if isinstance(path, str):
+        return path
+    el = root
+    for depth, idx in enumerate(path[1:], start=1):
+        kids = _ax_children(el)
+        if idx >= len(kids):
+            prefix = ".".join(str(p) for p in path[: depth + 1])
+            return (
+                f"error: element_id {element_id!r} does not resolve — node {prefix} has only "
+                f"{len(kids)} children (the UI may have changed; re-run read_ui_tree)."
+            )
+        el = kids[idx]
+    return el
+
+
+def _matches(info: dict, role: str | None, title: str | None, description: str | None) -> bool:
+    if role and _norm_role(info.get("role")) != _norm_role(role) and _norm_role(info.get("subrole")) != _norm_role(role):
+        return False
+    if title:
+        hay = f"{info.get('title') or ''}\n{info.get('value') or ''}".lower()
+        if title.lower() not in hay:
+            return False
+    if description:
+        hay = f"{info.get('description') or ''}\n{info.get('title') or ''}".lower()
+        if description.lower() not in hay:
+            return False
+    return True
+
+
+def _role_summary(nodes: list[dict], limit: int = 8) -> str:
+    counts: dict[str, int] = {}
+    for n in nodes:
+        counts[n["role"]] = counts.get(n["role"], 0) + 1
+    top = sorted(counts.items(), key=lambda kv: -kv[1])[:limit]
+    return ", ".join(f"{r}×{c}" for r, c in top) or "(no elements)"
+
+
+def _locate_element(
+    app_name: str | None = None,
+    role: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    index: int = 0,
+    element_id: str | None = None,
+):
+    """Shared locator. Returns (element, info_dict, app_dict) or an error string."""
+    app = _resolve_app(app_name)
+    if isinstance(app, str):
+        return app
+    app_el = _app_element(app["pid"])
+    root = _root_window(app_el)
+    if element_id:
+        el = _resolve_element_id(root, element_id)
+        if isinstance(el, str):
+            return el
+        info = _element_info(el, element_id.strip())
+        if info is None:
+            return f"error: element {element_id!r} has no accessibility role (it may have disappeared)."
+        return el, info, app
+    if not (role or title or description):
+        return "error: give at least one of role / title / description, or an element_id from read_ui_tree."
+    nodes, elements = _walk_tree(root, _FIND_DEPTH, _FIND_ITEMS)
+    matches = [n for n in nodes if _matches(n, role, title, description)]
+    idx = int(index or 0)
+    if not matches or idx >= len(matches):
+        wanted = ", ".join(f"{k}={v!r}" for k, v in (("role", role), ("title", title), ("description", description)) if v)
+        extra = f" (only {len(matches)} match(es) for index {idx})" if matches else ""
+        return (
+            f"error: element not found in {app['name']} for {wanted}{extra}. Roles present: "
+            f"{_role_summary(nodes)}. Try read_ui_tree to see the real titles/roles, or "
+            "look_at_screen / click_where_vision_says if the app exposes no accessibility info."
+        )
+    info = matches[idx]
+    return elements[info["id"]], info, app
+
+
+# --------------------------------------------------------------------------
+# Actions
+# --------------------------------------------------------------------------
+
+
+def _act_permission_status(**_) -> str:
+    fw = _require_frameworks()
+    if fw:
+        return fw
+    trusted = _is_trusted()
+    report = {
+        "ax_trusted": trusted,
+        "screen_recording": _screen_recording_ok(),
+        "secure_input_active": _secure_input_active(),
+        "session_locked": _session_locked(),
+        "frontmost_app": _frontmost_app(),
+    }
+    out = _json_dump(report)
+    if not trusted:
+        out += "\n" + _PERMISSION_GUIDANCE
+    return out
+
+
+def _act_list_apps(**_) -> str:
+    fw = _require_frameworks()
+    if fw:
+        return fw
+    return _json_dump(_running_apps())
+
+
+def _act_get_frontmost_app(**_) -> str:
+    fw = _require_frameworks()
+    if fw:
+        return fw
+    app = _frontmost_app()
+    return _json_dump(app) if app else "error: could not determine the frontmost app."
+
+
+def _windows_via_cg(app_name: str | None) -> list[dict]:
+    raw = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID
+    )
+    want = (app_name or "").strip().lower()
+    out = []
+    for w in raw or []:
+        owner = w.get(kCGWindowOwnerName)
+        if not owner:
+            continue
+        if want and want not in str(owner).lower():
+            continue
+        b = w.get(kCGWindowBounds) or {}
+        out.append(
+            {
+                "app": str(owner),
+                "title": w.get(kCGWindowName),
+                "bounds": [float(b.get("X", 0)), float(b.get("Y", 0)), float(b.get("Width", 0)), float(b.get("Height", 0))],
+                "layer": int(w.get(kCGWindowLayer, 0)),
+            }
+        )
+    return out
+
+
+def _act_list_windows(app_name: str | None = None, **_) -> str:
+    fw = _require_frameworks()
+    if fw:
+        return fw
+    if _is_trusted():
+        apps = []
+        if app_name:
+            app = _resolve_app(app_name)
+            if isinstance(app, str):
+                return app
+            apps = [app]
+        else:
+            apps = _running_apps()
+        out = []
+        for app in apps:
+            app_el = _app_element(app["pid"])
+            wins = _ax_attr(app_el, kAXWindowsAttribute) or []
+            focused = _ax_attr(app_el, kAXFocusedWindowAttribute)
+            try:
+                wins = list(wins)
+            except TypeError:
+                wins = []
+            for i, w in enumerate(wins):
+                frame = _ax_frame(w)
+                entry = {"app": app["name"], "pid": app["pid"], "index": i, "title": _truncate(_ax_attr(w, kAXTitleAttribute))}
+                if frame:
+                    entry["position"] = [frame[0], frame[1]]
+                    entry["size"] = [frame[2], frame[3]]
+                if focused is not None and w == focused:
+                    entry["focused"] = True
+                out.append(entry)
+        return _json_dump(out)
+    wins = _windows_via_cg(app_name)
+    note = (
+        "note: Accessibility permission not granted, so this list comes from the window server; "
+        "window titles may be unavailable without Screen Recording permission. "
+    )
+    return note + _json_dump(wins)
+
+
+def _wait_for_app(name: str, timeout: float = _LAUNCH_WAIT_S) -> dict | None:
+    deadline = time.monotonic() + timeout
+    while True:
+        app = _resolve_app(name)
+        if isinstance(app, dict):
+            return app
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
+
+
+def _activate_or_launch(app_name: str | None, dry_run: bool, launch_if_missing: bool = True) -> str:
+    fw = _require_frameworks()
+    if fw:
+        return fw
+    if not app_name:
+        return "error: app_name is required."
+    app = _resolve_app(app_name)
+    if isinstance(app, dict):
+        if dry_run:
+            return f"dry run: would activate {app['name']} (pid {app['pid']}); nothing was done."
+        ok = _activate_pid(app["pid"])
+        if not ok:
+            return f"error: {app['name']} is running (pid {app['pid']}) but could not be activated."
+        return _json_dump({"ok": True, "action": "activated", **app})
+    if "ambiguous" in app:
+        return app
+    if not launch_if_missing:
+        return app
+    if dry_run:
+        return f"dry run: would launch {app_name!r} (not currently running); nothing was done."
+    if not _launch_app(app_name):
+        return f"error: could not launch {app_name!r} — no such application found. Check the exact app name (as shown in /Applications)."
+    launched = _wait_for_app(app_name)
+    if launched is None:
+        return _json_dump({"ok": True, "action": "launch requested", "app": app_name, "note": "launch was accepted but the app hadn't appeared yet after a few seconds"})
+    return _json_dump({"ok": True, "action": "launched", **launched})
+
+
+def _act_activate_app(app_name: str | None = None, dry_run: bool = False, **_) -> str:
+    return _activate_or_launch(app_name, dry_run)
+
+
+def _act_launch_app(app_name: str | None = None, dry_run: bool = False, **_) -> str:
+    return _activate_or_launch(app_name, dry_run)
+
+
+def _act_read_ui_tree(app_name: str | None = None, max_depth: int | None = None, max_items: int | None = None, **_) -> str:
+    err = _require_frameworks() or _require_trusted()
+    if err:
+        return err
+    app = _resolve_app(app_name)
+    if isinstance(app, str):
+        return app
+    depth = int(max_depth) if max_depth is not None else _TREE_DEPTH_DEFAULT
+    items = int(max_items) if max_items is not None else _TREE_ITEMS_DEFAULT
+    root = _root_window(_app_element(app["pid"]))
+    nodes, _ = _walk_tree(root, max(0, depth), max(1, items))
+    if not nodes:
+        return f"error: {app['name']} exposes no accessibility elements (no focused window, or the app doesn't support AX). Try look_at_screen."
+    truncated = len(nodes) >= items
+    payload = {"app": app["name"], "pid": app["pid"], "count": len(nodes), "truncated": truncated, "elements": nodes}
+    return _json_dump(payload)
+
+
+def _act_find_element(app_name=None, role=None, title=None, description=None, index=0, element_id=None, **_) -> str:
+    err = _require_frameworks() or _require_trusted()
+    if err:
+        return err
+    found = _locate_element(app_name, role, title, description, index, element_id)
+    if isinstance(found, str):
+        return found
+    el, info, app = found
+    info = dict(info)
+    info["app"] = app["name"]
+    actions = _ax_actions(el)
+    if actions:
+        info["actions"] = actions
+    return _json_dump(info)
+
+
+def _partially_offscreen(frame, bounds) -> bool:
+    if frame is None:
+        return False
+    x, y, w, h = frame
+    bx, by, bw, bh = bounds
+    return x < bx or y < by or x + w > bx + bw or y + h > by + bh
+
+
+def _act_click_element(app_name=None, role=None, title=None, description=None, index=0, element_id=None, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    found = _locate_element(app_name, role, title, description, index, element_id)
+    if isinstance(found, str):
+        return found
+    el, info, app = found
+    label = f"{info['role']} {info.get('title') or info.get('description') or ''!s}".strip()
+    center = _ax_point(el)
+    if dry_run:
+        where = f" at {center}" if center else ""
+        return f"dry run: would click element {info['id']} ({label}) in {app['name']}{where}; nothing was done."
+    actions = _ax_actions(el)
+    result = {"ok": True, "clicked": label, "id": info["id"], "app": app["name"], "coords": center}
+    if kAXPressAction in actions or not actions:
+        code = _ax_perform(el, kAXPressAction)
+        if code == kAXErrorSuccess:
+            result["method"] = "ax_press"
+            return _json_dump(result)
+    if center is None:
+        return f"error: element {info['id']} ({label}) has no on-screen position and does not support AXPress — can't click it."
+    try:
+        bounds = _main_display_bounds()
+        if _partially_offscreen(_ax_frame(el), bounds):
+            _ax_perform(el, kAXScrollToVisibleAction)
+            time.sleep(0.1)
+            center = _ax_point(el) or center
+            result["coords"] = center
+    except Exception:
+        pass
+    _click_points(center[0], center[1], "left", 1)
+    result["method"] = "cg_click"
+    return _json_dump(result)
+
+
+def _act_type_into_element(app_name=None, role=None, title=None, description=None, index=0, element_id=None, text=None, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    if text is None or text == "":
+        return "error: text is required."
+    found = _locate_element(app_name, role, title, description, index, element_id)
+    if isinstance(found, str):
+        return found
+    el, info, app = found
+    if _norm_role(info.get("role")) == "securetextfield" or _norm_role(info.get("subrole")) == "securetextfield":
+        return _SECURE_FIELD_ERROR
+    label = f"{info['role']} {info.get('title') or info.get('description') or ''}".strip()
+    if dry_run:
+        return f"dry run: would click element {info['id']} ({label}) in {app['name']} to focus it, then type {len(text)} character(s); nothing was done."
+    center = _ax_point(el)
+    if center is not None:
+        _click_points(center[0], center[1], "left", 1)
+    else:
+        _ax_set(el, kAXFocusedAttribute, True)
+    time.sleep(0.05)
+    # Checked AFTER focusing — focusing the field is what turns secure input on.
+    if _secure_input_active():
+        return _SECURE_INPUT_ERROR
+    typed = _type_via_events(text)
+    time.sleep(0.05)
+    result = {"ok": True, "typed_chars": typed, "into": label, "id": info["id"], "app": app["name"]}
+    after = _ax_attr(el, kAXValueAttribute)
+    if isinstance(after, str):
+        result["verified"] = text in after
+        result["value_now"] = _truncate(after)
+    return _json_dump(result)
+
+
+def _act_key_combo(keys=None, app_name=None, confirm=False, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    parsed = _parse_keys(keys or "")
+    if isinstance(parsed, str):
+        return parsed
+    keycode, flags, canonical, mods, key = parsed
+    danger = _is_dangerous_combo(mods, key)
+    if danger and not confirm:
+        return (
+            f"refused: {canonical} triggers {danger}. Re-run with confirm=true only if the user "
+            "explicitly asked for exactly this."
+        )
+    if _secure_input_active() and _key_produces_character(mods, key):
+        return _SECURE_INPUT_ERROR
+    if app_name:
+        app = _resolve_app(app_name)
+        if isinstance(app, str):
+            return app
+        if not dry_run:
+            _activate_pid(app["pid"])
+            time.sleep(0.15)
+    if dry_run:
+        target = f" in {app_name}" if app_name else ""
+        return f"dry run: would post key combo {canonical} (keycode 0x{keycode:02X}, flags 0x{flags:X}){target}; nothing was done."
+    src = _event_source()
+    _post_key_down(keycode, flags, src)
+    time.sleep(0.02)
+    _post_key_up(keycode, flags, src)
+    return _json_dump({"ok": True, "keys": canonical, "keycode": keycode, "flags": flags})
+
+
+def _coerce_xy(x, y) -> tuple[float, float] | str:
+    if x is None or y is None:
+        return "error: x and y (global screen points) are required."
+    try:
+        return float(x), float(y)
+    except (TypeError, ValueError):
+        return f"error: x/y must be numbers, got {x!r}, {y!r}."
+
+
+def _act_move_mouse(x=None, y=None, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    pt = _coerce_xy(x, y)
+    if isinstance(pt, str):
+        return pt
+    if dry_run:
+        return f"dry run: would move the mouse to ({pt[0]}, {pt[1]}); nothing was done."
+    _post_mouse(pt[0], pt[1], kCGEventMouseMoved, kCGMouseButtonLeft)
+    note = ""
+    try:
+        bx, by, bw, bh = _main_display_bounds()
+        if not (bx <= pt[0] <= bx + bw and by <= pt[1] <= by + bh):
+            note = " (outside the main display — fine if a second display extends there)"
+    except Exception:
+        pass
+    return f"ok: mouse moved to ({pt[0]}, {pt[1]}){note}"
+
+
+def _act_click_at(x=None, y=None, button="left", clicks=1, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    pt = _coerce_xy(x, y)
+    if isinstance(pt, str):
+        return pt
+    button = (button or "left").strip().lower()
+    if button not in ("left", "right"):
+        return f"error: button must be 'left' or 'right', got {button!r}."
+    n = max(1, int(clicks or 1))
+    if dry_run:
+        return f"dry run: would {button}-click {n}x at ({pt[0]}, {pt[1]}); nothing was done."
+    _click_points(pt[0], pt[1], button, n)
+    return f"ok: {button}-clicked {n}x at ({pt[0]}, {pt[1]})"
+
+
+def _act_type_text(text=None, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    if text is None or text == "":
+        return "error: text is required."
+    if _secure_input_active():
+        return _SECURE_INPUT_ERROR
+    if dry_run:
+        return f"dry run: would type {len(text)} character(s) into the focused field; nothing was done."
+    typed = _type_via_events(text)
+    return f"ok: typed {typed} character(s)"
+
+
+def _act_scroll(delta_y=None, x=None, y=None, clicks=1, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    if delta_y is None:
+        return "error: delta_y is required (positive scrolls the content UP / toward the top, negative scrolls DOWN)."
+    try:
+        d = int(delta_y)
+    except (TypeError, ValueError):
+        return f"error: delta_y must be an integer, got {delta_y!r}."
+    n = max(1, int(clicks or 1))
+    at = None
+    if x is not None or y is not None:
+        pt = _coerce_xy(x, y)
+        if isinstance(pt, str):
+            return pt
+        at = pt
+    direction = "up" if d > 0 else "down"
+    where = f" at ({at[0]}, {at[1]})" if at else " at the current mouse position"
+    if dry_run:
+        return f"dry run: would scroll {direction} by {abs(d)} line(s) {n}x{where}; nothing was done."
+    for _ in range(n):
+        _post_scroll(d, at[0] if at else None, at[1] if at else None)
+        time.sleep(0.03)
+    return f"ok: scrolled {direction} by {abs(d)} line(s) {n}x{where}"
+
+
+def _act_look_at_screen(question=None, **_) -> str:
+    # Needs Screen Recording, not Accessibility — capture_screen reports that itself.
+    from ..vision import capture_and_analyze
+
+    return capture_and_analyze(question=question or "", region="full")
+
+
+def _act_look_at_region(question=None, region="full", **_) -> str:
+    region = (region or "full").strip().lower()
+    if region != "full":
+        q = (question or "").lower()
+        if not any(kw in q for kw in _SELECT_INTENT):
+            region = "full"
+    image_b64, err = capture_screen(region)
+    if err:
+        return err
+    return analyze(image_b64, question or "", on_screen_context())
+
+
+def _act_click_where_vision_says(description=None, dry_run=False, **_) -> str:
+    err = _input_guards()
+    if err:
+        return err
+    if not description:
+        return "error: description is required (e.g. \"the blue 'Sign in' button near the top right\")."
+    before = _frontmost_app()
+    image_b64, cap_err = capture_screen("full")
+    if cap_err:
+        return cap_err
+    prompt = _VISION_CLICK_PROMPT.format(description=description)
+    answer = analyze(image_b64, prompt, on_screen_context())
+    if (answer or "").startswith("error:"):
+        return answer
+    data = _extract_json(answer)
+    if data is None:
+        return f"error: vision did not return coordinates for {description!r}; it said: {_truncate(answer, 300)}"
+    if "error" in data and ("x" not in data or "y" not in data):
+        return f"error: vision could not locate {description!r}: {data.get('error')}. Nothing was clicked."
+    try:
+        fx, fy = float(data["x"]), float(data["y"])
+    except (KeyError, TypeError, ValueError):
+        return f"error: vision returned unusable coordinates for {description!r}: {_truncate(answer, 300)}. Nothing was clicked."
+    if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+        return f"error: vision returned non-normalized coordinates ({fx}, {fy}) — expected 0..1 fractions. Nothing was clicked."
+    bounds = _main_display_bounds()
+    px, py = _fraction_to_points(fx, fy, bounds)
+    note = data.get("note") or ""
+    if dry_run:
+        return f"dry run: would click at ({px}, {py}) for {description!r} (vision: {note or 'located'}); nothing was done."
+    _click_points(px, py, "left", 1)
+    time.sleep(0.15)
+    result = {"ok": True, "clicked_at": [px, py], "normalized": [fx, fy], "target": description, "vision_note": note}
+    after = _frontmost_app()
+    if before and after and before.get("pid") != after.get("pid"):
+        result["frontmost_changed_to"] = after.get("name")
+    return _json_dump(result)
+
+
+_ACTIONS = {
+    "permission_status": _act_permission_status,
+    "list_apps": _act_list_apps,
+    "list_windows": _act_list_windows,
+    "get_frontmost_app": _act_get_frontmost_app,
+    "activate_app": _act_activate_app,
+    "launch_app": _act_launch_app,
+    "read_ui_tree": _act_read_ui_tree,
+    "find_element": _act_find_element,
+    "click_element": _act_click_element,
+    "type_into_element": _act_type_into_element,
+    "key_combo": _act_key_combo,
+    "press_keyboard_shortcut": _act_key_combo,
+    "move_mouse": _act_move_mouse,
+    "click_at": _act_click_at,
+    "type_text": _act_type_text,
+    "scroll": _act_scroll,
+    "look_at_screen": _act_look_at_screen,
+    "look_at_region": _act_look_at_region,
+    "click_where_vision_says": _act_click_where_vision_says,
+}
+
+ACTION_NAMES = list(_ACTIONS)
+
+
+def _desktop_control(action: str, **kwargs) -> str:
+    handler = _ACTIONS.get((action or "").strip().lower())
+    if handler is None:
+        return f"error: unknown action {action!r}. Valid actions: {', '.join(ACTION_NAMES)}."
+    try:
+        out = handler(**kwargs)
+    except Exception as exc:
+        return f"error: {action} failed: {exc}"
+    return out if isinstance(out, str) else _json_dump(out)
+
+
+register(
+    Tool(
+        name="desktop_control",
+        description=(
+            "Operate the Mac's own desktop like a person at the keyboard: see and act on any native "
+            "app (not just the browser) via the macOS Accessibility (AX) tree, with mouse/keyboard "
+            "events and screen+vision as fallbacks. Accessibility-first: read_ui_tree / find_element "
+            "show exactly what an app exposes (roles, titles, positions), click_element / "
+            "type_into_element act on those elements precisely, key_combo posts shortcuts "
+            "('cmd+s', 'cmd+shift+p', 'return'), activate_app / launch_app bring an app forward. "
+            "When an app exposes nothing useful, look_at_screen / look_at_region answer questions "
+            "from a screenshot, and click_where_vision_says clicks a target described in words. "
+            "Raw click_at / move_mouse / type_text / scroll take global screen points (origin top-left "
+            "of the main display; scroll: positive delta_y = up, negative = down). "
+            "Start with permission_status if unsure: input and AX actions need macOS Accessibility "
+            "permission for the process running aanya, and the tool returns setup guidance when it's "
+            "missing. Every mutating action accepts dry_run=true to describe what WOULD happen "
+            "without doing it. Safety: never types while secure input is active (password/sudo "
+            "prompts) or into AXSecureTextField, refuses force-quit/logout/lock shortcuts unless "
+            "confirm=true, and does nothing while the screen is locked. Element ids ('0.3.1') are "
+            "child-index paths returned by read_ui_tree/find_element and are only valid until the "
+            "UI changes. Use this for native Mac apps (Finder, Mail, Slack, Xcode, System Settings, "
+            "menus, dialogs); keep using the browser_* tools for web pages. "
+            "EFFICIENCY — do, then verify ONCE: each look_at_screen is an expensive screenshot + "
+            "vision call, so don't re-screenshot to check after every step. Act on a plan, then use "
+            "look_at_screen a SINGLE time at the end to confirm the final outcome — not once per "
+            "action. If find_element fails for a control, don't keep probing the AX tree; go to "
+            "look_at_screen / click_where_vision_says directly, and save that quirk with app_note so "
+            "you skip the failed probe next time. Anything you learn about driving an app (a quirk, "
+            "the working approach) — save it with app_note; a known app's notes are shown to you "
+            "automatically before you start."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ACTION_NAMES,
+                    "description": (
+                        "permission_status | list_apps | list_windows [app_name] | get_frontmost_app | "
+                        "activate_app app_name | launch_app app_name | read_ui_tree [app_name, max_depth, max_items] | "
+                        "find_element role/title/description [app_name, index] | click_element (locator or element_id) | "
+                        "type_into_element (locator or element_id) text | key_combo keys [app_name, confirm] "
+                        "(press_keyboard_shortcut is an alias) | move_mouse x y | click_at x y [button, clicks] | "
+                        "type_text text | scroll delta_y [x, y, clicks] | look_at_screen [question] | "
+                        "look_at_region [question, region] | click_where_vision_says description."
+                    ),
+                },
+                "app_name": {"type": "string", "description": "App display name (e.g. 'Finder', 'Safari', 'Slack'); case-insensitive. Defaults to the frontmost app for AX actions."},
+                "question": {"type": "string", "description": "For look_at_screen / look_at_region: what to ask the vision model about the screenshot."},
+                "description": {"type": "string", "description": "find_element/click_element/type_into_element: case-insensitive substring of the element's AX description. click_where_vision_says: natural-language description of the on-screen target to click."},
+                "role": {"type": "string", "description": "AX role filter, e.g. 'AXButton', 'button', 'AXTextField', 'AXMenuItem' (the AX prefix is optional)."},
+                "title": {"type": "string", "description": "Case-insensitive substring of the element's title (also matched against its value)."},
+                "element_id": {"type": "string", "description": "Dotted child-index path from read_ui_tree/find_element, e.g. '0.3.1'. Resolves against the app's focused window."},
+                "index": {"type": "integer", "description": "Which match to use when several elements fit the filters (0-based, default 0)."},
+                "max_depth": {"type": "integer", "description": "read_ui_tree: how deep to descend (default 8)."},
+                "max_items": {"type": "integer", "description": "read_ui_tree: maximum elements to return (default 200)."},
+                "text": {"type": "string", "description": "type_text / type_into_element: the text to type. Newlines and tabs are sent as Return/Tab keys."},
+                "keys": {"type": "string", "description": "key_combo: e.g. 'cmd+s', 'cmd+shift+p', 'ctrl+c', 'option+command+escape', 'return', 'cmd+space'. Modifiers: cmd/command, shift, opt/option/alt, ctrl/control."},
+                "confirm": {"type": "boolean", "description": "key_combo: set true to allow a dangerous shortcut (force quit, log out, lock screen) the user explicitly asked for."},
+                "x": {"type": "number", "description": "Global screen x in points (origin top-left of the main display)."},
+                "y": {"type": "number", "description": "Global screen y in points."},
+                "button": {"type": "string", "enum": ["left", "right"], "description": "click_at: mouse button (default left)."},
+                "clicks": {"type": "integer", "description": "click_at: number of clicks (2 = double-click). scroll: how many times to repeat the scroll."},
+                "delta_y": {"type": "integer", "description": "scroll: lines to scroll; positive scrolls UP (toward the top of the content), negative scrolls DOWN."},
+                "region": {"type": "string", "enum": ["full", "region"], "description": "look_at_region: 'full' (default) or 'region' — the latter pops the native drag-to-select crosshair and is used ONLY when the question shows the user explicitly asked to select a part."},
+                "dry_run": {"type": "boolean", "description": "If true, describe exactly what would happen and perform no side effects (no clicks, keys, launches or activation)."},
+            },
+            "required": ["action"],
+        },
+        handler=_desktop_control,
+        # Not concurrency-safe: drives exclusive resources (screen, mouse, keyboard, focus).
+        parallel_safe=False,
+    )
+)

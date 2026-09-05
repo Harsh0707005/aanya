@@ -483,6 +483,7 @@ def run(
     # them together is safe and returns exactly what running them in sequence
     # did. Serially they were the whole pre-flight cost, dominated by
     # relevant_memories' embedding round trip; now the rest hides behind it.
+    from . import app_memory as _app_memory
     from . import projects as _projects
     from . import site_memory as _site_memory
 
@@ -512,6 +513,7 @@ def run(
         f_work = pool.submit(history.recent_work)
         f_saved_workflows = pool.submit(saved_workflows.relevant_workflows, query)
         f_sitemaps = pool.submit(_site_memory.maps_for_query, query)
+        f_appmaps = pool.submit(_app_memory.maps_for_query, query)
         turns = f_turns.result() if f_turns is not None else []
         memory_context = f_memory.result()
         workflows = f_workflows.result()
@@ -520,6 +522,7 @@ def run(
         work_block = f_work.result()
         saved_workflow_block = f_saved_workflows.result()
         sitemap_block = f_sitemaps.result()
+        appmap_block = f_appmaps.result()
 
     messages = turns + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice, manager=manager)
@@ -585,6 +588,16 @@ def run(
             "(a URL that opens a page, how to reach or read a thing, a selector that "
             "works), save it with site_note so the map keeps growing:\n"
             + sitemap_block
+        )
+    if appmap_block:
+        system += (
+            "\n\nWhat you already know about CONTROLLING the app(s) this request touches "
+            "(from driving them before, via desktop_control). Use it to go straight to what "
+            "works — if a note says a control isn't in the accessibility tree, don't waste "
+            "calls on find_element, go to vision (look_at_screen / click_where_vision_says) "
+            "directly; if a note gives the working approach for an action, follow it. When "
+            "you learn something new and reusable about an app, save it with app_note:\n"
+            + appmap_block
         )
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
@@ -831,6 +844,11 @@ def _run_loop(
             # waiting on. See workflows/capture.py.
             if exchange_id is not None and _looks_like_a_big_task(action_records):
                 workflow_capture.trigger_background_capture(exchange_id)
+                # Reflect on how the task went and remember what would make it
+                # faster/better next time (feeds app_memory + feedback memories).
+                # Same detached, zero-latency background pattern as capture.
+                from .reflect import trigger_background_reflection
+                trigger_background_reflection(exchange_id)
             return response.content
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))

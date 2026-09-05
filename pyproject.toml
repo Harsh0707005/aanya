@@ -36,6 +36,11 @@ training = ["torch>=2.0", "datasets>=2.0", "scipy>=1.10", "soundfile>=0.12", "on
 # Linux), so it is NOT a base dependency — the server deploys without it and
 # voice mode falls back to terminal-only wherever it's absent.
 hud = ["pyobjc-framework-Cocoa>=10.0"]
+# Native macOS desktop control (Accessibility tree + CGEvent input) for the
+# desktop_control tool. macOS-only for the same reason as `hud` — the server
+# deploys to Linux, where these frameworks won't install, and the tool then
+# reports itself unavailable instead of breaking the load.
+desktop = ["pyobjc-framework-Quartz>=12.0", "pyobjc-framework-ApplicationServices>=12.0"]
 
 [project.scripts]
 aanya = "orchestrator.cli:main"
