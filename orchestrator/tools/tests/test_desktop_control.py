@@ -703,3 +703,34 @@ def test_unpack_ax_value_variants():
 def test_secure_input_probe_never_raises(monkeypatch):
     monkeypatch.setattr(dc, "_SECURE_INPUT_LIBS", ("/nonexistent/lib",))
     assert dc._secure_input_active() is False
+
+
+# ---- AX reliability: role-relaxed fallback + a11y-enable caching -------------
+
+def test_find_element_relaxes_wrong_role(monkeypatch):
+    import orchestrator.tools.desktop_control as dc
+    app = {"name": "TestApp", "pid": 1, "bundle_id": "x"}
+    monkeypatch.setattr(dc, "_resolve_app", lambda n=None: app)
+    monkeypatch.setattr(dc, "_app_element", lambda pid: object())
+    monkeypatch.setattr(dc, "_ensure_ax_enabled", lambda pid, el: None)
+    monkeypatch.setattr(dc, "_root_window", lambda el: object())
+    # a control whose real role is AXStaticText, not the AXButton the caller guessed
+    node = {"id": "0.2", "role": "AXStaticText", "title": "New meeting"}
+    monkeypatch.setattr(dc, "_walk_tree", lambda root, d, i: ([node], {"0.2": object()}))
+    got = dc._locate_element(role="AXButton", title="New meeting")
+    assert not isinstance(got, str), got  # found via relaxed match, not an error
+    _el, info, _app = got
+    assert info["role"] == "AXStaticText" and "note" in info
+
+
+def test_ensure_ax_enabled_is_one_time(monkeypatch):
+    import orchestrator.tools.desktop_control as dc
+    dc._ax_enabled_pids.discard(4242)
+    calls = []
+    monkeypatch.setattr(dc, "_ax_set", lambda el, attr, val: calls.append(attr) or dc.kAXErrorSuccess)
+    monkeypatch.setattr(dc.time, "sleep", lambda s: None)
+    dc._ensure_ax_enabled(4242, object())
+    first = len(calls)
+    dc._ensure_ax_enabled(4242, object())  # cached — no more sets
+    assert first >= 1 and len(calls) == first
+    dc._ax_enabled_pids.discard(4242)

@@ -213,10 +213,16 @@ _DANGEROUS_COMBOS: dict[tuple[frozenset[str], str], str] = {
 }
 
 _ROLE_TRUNCATE = 100
-_TREE_DEPTH_DEFAULT = 8
-_TREE_ITEMS_DEFAULT = 200
-_FIND_DEPTH = 12
-_FIND_ITEMS = 3000
+# Electron/Chromium apps (Slack, VS Code/Cursor, Zoom, Discord, Teams) nest
+# their window content DEEP — measured: Slack shows 3 buttons at depth 8 but 11
+# at depth 16, because the real UI sits below depth 8. Native apps are shallow
+# and unaffected, so a deeper default only helps. find_element only returns the
+# ONE match (not the whole tree), so its depth can be generous cheaply; read_ui_
+# tree returns everything, so its item cap is what bounds output size.
+_TREE_DEPTH_DEFAULT = 16
+_TREE_ITEMS_DEFAULT = 400
+_FIND_DEPTH = 20
+_FIND_ITEMS = 4000
 _CLICK_SETTLE_S = 0.02
 _LAUNCH_WAIT_S = 6.0
 
@@ -518,6 +524,38 @@ def _launch_app(name: str) -> bool:
 
 def _app_element(pid: int):
     return AXUIElementCreateApplication(int(pid))
+
+
+# Apps whose accessibility tree we've already asked to build this process.
+_ax_enabled_pids: set[int] = set()
+
+
+def _ensure_ax_enabled(pid: int, app_el) -> None:
+    """Turn on an app's accessibility tree if it hasn't been already.
+
+    Electron/Chromium apps (Slack, VS Code / Cursor, Zoom, Discord, Teams,
+    Notion) build NO accessibility tree for their window CONTENT until an
+    assistive technology asks for it — until then only the menu bar is exposed
+    and the window looks empty to AX, so every interaction wrongly falls back to
+    vision. The documented trigger is setting AXManualAccessibility=true on the
+    application element (this is exactly what VoiceOver does). Best-effort and
+    ONE-TIME per app per process (with a brief settle only on that first enable
+    so Chromium can build the tree); native apps ignore the attribute, so this
+    only ever helps. AXEnhancedUserInterface is tried too but is unsupported on
+    many app elements — its failure is expected and harmless.
+    """
+    if pid in _ax_enabled_pids:
+        return
+    _ax_enabled_pids.add(pid)
+    enabled = False
+    for attr in ("AXManualAccessibility", "AXEnhancedUserInterface"):
+        try:
+            if _ax_set(app_el, attr, True) == kAXErrorSuccess:
+                enabled = True
+        except Exception:
+            pass
+    if enabled:
+        time.sleep(0.4)  # give Chromium a moment to build the content tree
 
 
 def _ax_attr(el, name, default=None):
@@ -844,6 +882,7 @@ def _locate_element(
     if isinstance(app, str):
         return app
     app_el = _app_element(app["pid"])
+    _ensure_ax_enabled(app["pid"], app_el)  # Electron/Chromium: build the content tree
     root = _root_window(app_el)
     if element_id:
         el = _resolve_element_id(root, element_id)
@@ -857,16 +896,28 @@ def _locate_element(
         return "error: give at least one of role / title / description, or an element_id from read_ui_tree."
     nodes, elements = _walk_tree(root, _FIND_DEPTH, _FIND_ITEMS)
     matches = [n for n in nodes if _matches(n, role, title, description)]
+    role_relaxed = False
+    if not matches and role and (title or description):
+        # The role guess is often wrong for a web-rendered control (a "button"
+        # that's really an AXStaticText/AXGroup/AXLink). When we still have text
+        # to match on, don't fail to vision — retry ignoring the role hint.
+        relaxed = [n for n in nodes if _matches(n, None, title, description)]
+        if relaxed:
+            matches, role_relaxed = relaxed, True
     idx = int(index or 0)
     if not matches or idx >= len(matches):
         wanted = ", ".join(f"{k}={v!r}" for k, v in (("role", role), ("title", title), ("description", description)) if v)
         extra = f" (only {len(matches)} match(es) for index {idx})" if matches else ""
         return (
             f"error: element not found in {app['name']} for {wanted}{extra}. Roles present: "
-            f"{_role_summary(nodes)}. Try read_ui_tree to see the real titles/roles, or "
-            "look_at_screen / click_where_vision_says if the app exposes no accessibility info."
+            f"{_role_summary(nodes)}. Try read_ui_tree with a larger max_depth (e.g. 22) to see the "
+            "real titles/roles — content in Electron/web apps is nested deep — or "
+            "look_at_screen / click_where_vision_says if the app truly exposes no accessibility info."
         )
     info = matches[idx]
+    if role_relaxed:
+        info = dict(info)
+        info["note"] = f"matched on text; its role is {info.get('role')!r}, not the {role!r} you asked for"
     return elements[info["id"]], info, app
 
 
@@ -1028,7 +1079,9 @@ def _act_read_ui_tree(app_name: str | None = None, max_depth: int | None = None,
         return app
     depth = int(max_depth) if max_depth is not None else _TREE_DEPTH_DEFAULT
     items = int(max_items) if max_items is not None else _TREE_ITEMS_DEFAULT
-    root = _root_window(_app_element(app["pid"]))
+    app_el = _app_element(app["pid"])
+    _ensure_ax_enabled(app["pid"], app_el)  # Electron/Chromium: build the content tree
+    root = _root_window(app_el)
     nodes, _ = _walk_tree(root, max(0, depth), max(1, items))
     if not nodes:
         return f"error: {app['name']} exposes no accessibility elements (no focused window, or the app doesn't support AX). Try look_at_screen."
@@ -1368,12 +1421,18 @@ register(
             "child-index paths returned by read_ui_tree/find_element and are only valid until the "
             "UI changes. Use this for native Mac apps (Finder, Mail, Slack, Xcode, System Settings, "
             "menus, dialogs); keep using the browser_* tools for web pages. "
-            "EFFICIENCY — do, then verify ONCE: each look_at_screen is an expensive screenshot + "
-            "vision call, so don't re-screenshot to check after every step. Act on a plan, then use "
-            "look_at_screen a SINGLE time at the end to confirm the final outcome — not once per "
-            "action. If find_element fails for a control, don't keep probing the AX tree; go to "
-            "look_at_screen / click_where_vision_says directly, and save that quirk with app_note so "
-            "you skip the failed probe next time. Anything you learn about driving an app (a quirk, "
+            "ACCESSIBILITY-FIRST — the AX path (read_ui_tree / find_element -> click_element / "
+            "type_into_element) is EXACT and deterministic: it gives you real element frames, so it "
+            "clicks precisely. Vision (look_at_screen / click_where_vision_says) is a screenshot + a "
+            "vision-model guess — slower AND less precise (it can click off-target), so use it ONLY "
+            "when AX genuinely exposes nothing for the control, not as your first move. Electron/web "
+            "apps (Slack, VS Code, Zoom, Discord, Teams, Notion) nest their content DEEP — if "
+            "find_element or read_ui_tree comes back thin, retry read_ui_tree with a larger max_depth "
+            "(e.g. 22) before falling back to vision; the tool already turns on the app's a11y tree "
+            "for you. EFFICIENCY — do, then verify ONCE: each look_at_screen is an expensive "
+            "screenshot + vision call, so don't re-screenshot to check after every step. Act on a "
+            "plan, then use look_at_screen a SINGLE time at the end to confirm the final outcome — "
+            "not once per action. Anything you learn about driving an app (a quirk, "
             "the working approach) — save it with app_note; a known app's notes are shown to you "
             "automatically before you start."
         ),
