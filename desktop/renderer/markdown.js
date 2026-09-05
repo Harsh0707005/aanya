@@ -1,0 +1,248 @@
+/**
+ * Port of client/app.js AanyaMarkdown.renderMarkdownLite + renderInline.
+ * Differences vs PWA: mermaid → plain code block; links opened via shell;
+ * code blocks get a Copy button (added by app.js after insert).
+ */
+(function (root) {
+  'use strict';
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  function renderInline(escaped) {
+    let s = escaped
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>');
+
+    s = (function linkifyMarkdown(src) {
+      let out = '';
+      let i = 0;
+      while (i < src.length) {
+        const open = src.indexOf('[', i);
+        if (open < 0) { out += src.slice(i); break; }
+        const mid = src.indexOf('](', open);
+        if (mid < 0) { out += src.slice(i); break; }
+        let j = mid + 2;
+        let depth = 1;
+        while (j < src.length && depth > 0) {
+          if (src[j] === '(') depth++;
+          else if (src[j] === ')') depth--;
+          j++;
+        }
+        if (depth !== 0) {
+          out += src.slice(i, open + 1);
+          i = open + 1;
+          continue;
+        }
+        out += src.slice(i, open);
+        const text = src.slice(open + 1, mid);
+        const href = src.slice(mid + 2, j - 1).trim();
+        if (/^(https?:|mailto:)/i.test(href)) {
+          out += '<a href="' + href + '" target="_blank" rel="noopener noreferrer">'
+            + text + '</a>';
+        } else {
+          out += text;
+        }
+        i = j;
+      }
+      return out;
+    })(s);
+
+    s = s.replace(
+      /(?<!href=")https?:\/\/[^\s<"']+/gi,
+      (rawUrl) => {
+        let url = rawUrl;
+        let trailing = '';
+        while (url.length) {
+          const last = url[url.length - 1];
+          if ('. ,;:!?'.includes(last)) {
+            trailing = last + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+          if (last === ')') {
+            const opens = (url.match(/\(/g) || []).length;
+            const closes = (url.match(/\)/g) || []).length;
+            if (closes > opens) {
+              trailing = ')' + trailing;
+              url = url.slice(0, -1);
+              continue;
+            }
+          }
+          break;
+        }
+        if (!/^https?:\/\//i.test(url)) return rawUrl;
+        return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">'
+          + url + '</a>' + trailing;
+      }
+    );
+
+    return s;
+  }
+
+  function splitTableRow(line) {
+    let s = String(line).trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    return s.split('|').map((c) => c.trim());
+  }
+
+  function isTableSepRow(line) {
+    const cells = splitTableRow(line);
+    if (!cells.length) return false;
+    return cells.every((c) => /^:?-{3,}:?$/.test(c.replace(/\s/g, '')));
+  }
+
+  function looksLikeTableRow(line) {
+    const t = String(line).trim();
+    return t.includes('|') && !/^```/.test(t) && !/^#{1,3}\s/.test(t);
+  }
+
+  function parseAlign(cell) {
+    const t = String(cell).replace(/\s/g, '');
+    const left = t.startsWith(':');
+    const right = t.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  }
+
+  function alignClass(align) {
+    if (align === 'center') return ' md-align-center';
+    if (align === 'right') return ' md-align-right';
+    return ' md-align-left';
+  }
+
+  function renderTable(headers, aligns, rows) {
+    const colCount = Math.max(
+      headers.length,
+      aligns.length,
+      ...rows.map((r) => r.length),
+      1,
+    );
+    const pad = (arr) => {
+      const out = arr.slice();
+      while (out.length < colCount) out.push('');
+      return out;
+    };
+    const H = pad(headers);
+    const A = pad(aligns);
+    let html = '<div class="md-table-wrap"><table><thead><tr>';
+    for (let c = 0; c < colCount; c++) {
+      html += `<th class="${alignClass(A[c]).trim()}">${renderInline(H[c])}</th>`;
+    }
+    html += '</tr></thead><tbody>';
+    rows.forEach((row) => {
+      const R = pad(row);
+      html += '<tr>';
+      for (let c = 0; c < colCount; c++) {
+        html += `<td class="${alignClass(A[c]).trim()}">${renderInline(R[c])}</td>`;
+      }
+      html += '</tr>';
+    });
+    html += '</tbody></table></div>';
+    return html;
+  }
+
+  function renderMarkdownLite(text) {
+    const escaped = escapeHtml(text || '');
+    const lines = escaped.split('\n');
+    let html = '';
+    let i = 0;
+    let listBuf = null;
+
+    function flushList() {
+      if (!listBuf) return;
+      const tag = listBuf.tag;
+      html += `<${tag}>` + listBuf.items.map((it) => `<li>${renderInline(it)}</li>`).join('') + `</${tag}>`;
+      listBuf = null;
+    }
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      if (/^```/.test(line)) {
+        // Mermaid → plain code block (no CDN under CSP)
+        const buf = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i])) { buf.push(lines[i]); i++; }
+        i++;
+        flushList();
+        const body = buf.join('\n');
+        html += `<div class="md-code-wrap"><button type="button" class="md-copy" aria-label="Copy">Copy</button><pre><code>${body}</code></pre></div>`;
+        continue;
+      }
+
+      if (looksLikeTableRow(line) && i + 1 < lines.length && isTableSepRow(lines[i + 1])) {
+        flushList();
+        const headers = splitTableRow(line);
+        const aligns = splitTableRow(lines[i + 1]).map(parseAlign);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && looksLikeTableRow(lines[i]) && !isTableSepRow(lines[i]) && lines[i].trim() !== '') {
+          rows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        html += renderTable(headers, aligns, rows);
+        continue;
+      }
+
+      const heading = line.match(/^(#{1,3})\s+(.*)$/);
+      if (heading) {
+        flushList();
+        const level = Math.min(heading[1].length, 3);
+        html += `<h${level}>${renderInline(heading[2])}</h${level}>`;
+        i++;
+        continue;
+      }
+
+      const bullet = line.match(/^[-*]\s+(.*)$/);
+      if (bullet) {
+        if (!listBuf || listBuf.tag !== 'ul') { flushList(); listBuf = { tag: 'ul', items: [] }; }
+        listBuf.items.push(bullet[1]);
+        i++;
+        continue;
+      }
+
+      const numbered = line.match(/^\d+[.)]\s+(.*)$/);
+      if (numbered) {
+        if (!listBuf || listBuf.tag !== 'ol') { flushList(); listBuf = { tag: 'ol', items: [] }; }
+        listBuf.items.push(numbered[1]);
+        i++;
+        continue;
+      }
+
+      flushList();
+      if (line.trim() === '') {
+        i++;
+        continue;
+      }
+      html += `<p>${renderInline(line)}</p>`;
+      i++;
+    }
+    flushList();
+    return html || '<p></p>';
+  }
+
+  function stripAttachedFileBlocks(text) {
+    let s = String(text || '');
+    const re = /^\[Attached File: [^\]]+\]\n(`{3,})\n[\s\S]*?\n\1(?:\n+|$)/;
+    while (true) {
+      const m = s.match(re);
+      if (!m) break;
+      s = s.slice(m[0].length);
+    }
+    return s.trim();
+  }
+
+  root.AanyaMarkdown = {
+    escapeHtml,
+    renderInline,
+    renderMarkdownLite,
+    stripAttachedFileBlocks,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

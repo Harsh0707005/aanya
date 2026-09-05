@@ -1,0 +1,32 @@
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+function invoke(channel, payload) {
+  return ipcRenderer.invoke(channel, payload);
+}
+
+function on(channel, handler) {
+  const wrapped = (_event, data) => handler(data);
+  ipcRenderer.on(channel, wrapped);
+  return () => ipcRenderer.removeListener(channel, wrapped);
+}
+
+contextBridge.exposeInMainWorld('aanya', {
+  apiRequest: (payload) => invoke('api:request', payload),
+  streamStart: (payload) => invoke('stream:start', payload),
+  streamAbort: (payload) => invoke('stream:abort', payload),
+  onStreamEvent: (handler) => on('stream:event', handler),
+  wsReconnect: () => invoke('ws:reconnect', {}),
+  onWsState: (handler) => on('ws:state', handler),
+  onWsEvent: (handler) => on('ws:event', handler),
+  settingsGet: () => invoke('settings:get', {}),
+  settingsSet: (patch) => invoke('settings:set', patch),
+  onSettingsChanged: (handler) => on('settings:changed', handler),
+  serverHealth: () => invoke('server:health', {}),
+  onServerHealth: (handler) => on('server:health', handler),
+  filesFetch: (payload) => invoke('files:fetch', payload),
+  openExternal: (url) => invoke('shell:openExternal', { url }),
+  onThemeEffective: (handler) => on('theme:effective', handler),
+  onMenuAction: (handler) => on('menu:action', handler),
+});

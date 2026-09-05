@@ -1,0 +1,17 @@
+{
+  "name": "aanya-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "aanya desktop app (Electron)",
+  "main": "main.js",
+  "scripts": {
+    "dev": "electron .",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "ws": "8.21.3"
+  },
+  "devDependencies": {
+    "electron": "37.10.3"
+  }
+}

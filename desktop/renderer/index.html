@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>aanya</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <div class="sidebar-header">
+        <span class="wordmark">aanya</span>
+        <button type="button" id="btn-new-chat" title="New chat (⌘N)"></button>
+      </div>
+      <div class="sidebar-search">
+        <span class="search-icon" id="search-icon"></span>
+        <input type="search" id="convo-filter" placeholder="Filter conversations" autocomplete="off" />
+      </div>
+      <div class="list-banner" id="list-banner">
+        <span id="list-banner-text">Couldn't load conversations.</span>
+        <button type="button" id="list-banner-retry">Retry</button>
+      </div>
+      <div class="convo-list" id="convo-list"></div>
+      <div class="sidebar-footer">
+        <button type="button" id="btn-settings" title="Settings (⌘,)"></button>
+        <button type="button" id="btn-theme" title="Theme"></button>
+        <span class="status-dot" id="status-dot" title="Connecting…"></span>
+      </div>
+    </aside>
+
+    <main id="chat">
+      <div class="chat-header">
+        <button type="button" class="sidebar-toggle" id="btn-sidebar-toggle" title="Show sidebar"></button>
+        <div class="chat-title" id="chat-title">aanya</div>
+        <span class="processing-label" id="processing-label">aanya is working…</span>
+        <button type="button" class="header-btn" id="btn-activity" title="Activity (⇧⌘A)">
+          <span id="activity-badge" class="badge" hidden>0</span>
+        </button>
+      </div>
+      <div class="banner" id="top-banner">
+        <span id="top-banner-text"></span>
+        <button type="button" id="top-banner-action">Retry</button>
+      </div>
+      <div id="messages">
+        <div class="messages-inner" id="messages-inner"></div>
+      </div>
+      <button type="button" class="new-msgs-pill" id="new-msgs-pill">↓ New messages</button>
+      <div class="composer-wrap">
+        <div class="composer" id="composer">
+          <textarea id="composer-input" rows="1" placeholder="Message aanya…" autocomplete="off"></textarea>
+          <button type="button" class="send-btn" id="btn-send" title="Send" disabled></button>
+          <button type="button" class="stop-btn" id="btn-stop" title="Stop watching"></button>
+        </div>
+      </div>
+    </main>
+
+    <aside id="activity">
+      <div class="activity-header">
+        <div class="activity-tabs">
+          <button type="button" class="active" data-tab="live" id="tab-live">Live</button>
+          <button type="button" data-tab="tasks" id="tab-tasks">Tasks</button>
+        </div>
+        <button type="button" class="clear-btn" id="btn-clear-live">Clear</button>
+      </div>
+      <div class="activity-body" id="activity-live"></div>
+      <div class="activity-body" id="activity-tasks" hidden></div>
+    </aside>
+  </div>
+
+  <div class="ctx-menu" id="ctx-menu" role="menu">
+    <button type="button" data-action="rename">Rename</button>
+    <button type="button" data-action="delete" class="danger">Delete</button>
+  </div>
+
+  <div class="modal-backdrop" id="settings-modal">
+    <div class="modal" role="dialog" aria-labelledby="settings-title">
+      <h2 id="settings-title">Settings</h2>
+      <p class="modal-sub">Connection and appearance</p>
+      <label for="set-url">Server URL</label>
+      <input type="url" id="set-url" spellcheck="false" />
+      <label for="set-token">API token</label>
+      <div class="row">
+        <input type="password" id="set-token" placeholder="Leave blank to keep" style="flex:1" autocomplete="off" />
+        <button type="button" id="set-token-show" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px">Show</button>
+      </div>
+      <p class="hint" id="set-token-hint"></p>
+      <label>Theme</label>
+      <div class="seg" id="set-theme">
+        <button type="button" data-theme="dark">Dark</button>
+        <button type="button" data-theme="light">Light</button>
+        <button type="button" data-theme="system">System</button>
+      </div>
+      <label for="set-font">Chat font size</label>
+      <div class="row">
+        <button type="button" id="font-dec" style="padding:4px 10px;border:1px solid var(--line);border-radius:6px">−</button>
+        <span id="set-font-val">15</span>
+        <button type="button" id="font-inc" style="padding:4px 10px;border:1px solid var(--line);border-radius:6px">+</button>
+      </div>
+      <div class="health-line" id="set-health">Server: —</div>
+      <div class="actions">
+        <button type="button" id="set-test">Test connection</button>
+        <button type="button" id="set-cancel">Cancel</button>
+        <button type="button" class="primary" id="set-save">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="confirm-modal">
+    <div class="modal" role="dialog">
+      <h2 id="confirm-title">Confirm</h2>
+      <p class="modal-sub" id="confirm-body"></p>
+      <div class="actions">
+        <button type="button" id="confirm-cancel">Cancel</button>
+        <button type="button" class="danger-btn" id="confirm-ok">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="prompt-modal">
+    <div class="modal" role="dialog">
+      <h2 id="prompt-title">Rename</h2>
+      <label for="prompt-input">Title</label>
+      <input type="text" id="prompt-input" maxlength="120" />
+      <div class="actions">
+        <button type="button" id="prompt-cancel">Cancel</button>
+        <button type="button" class="primary" id="prompt-ok">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts"></div>
+
+  <script src="icons.js"></script>
+  <script src="markdown.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

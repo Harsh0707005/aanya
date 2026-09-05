@@ -1,0 +1,1653 @@
+/* aanya desktop renderer — state, views, IPC routing */
+(function () {
+  'use strict';
+
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+  const escapeHtml = (s) => AanyaMarkdown.escapeHtml(s);
+
+  const state = {
+    settings: null,
+    effectiveTheme: 'dark',
+    conversations: [],
+    total: 0,
+    hasMore: false,
+    offset: 0,
+    filter: '',
+    currentId: null,
+    messages: [], // hydrated exchange pairs for current convo
+    processing: false,
+    loadingList: false,
+    loadingMessages: false,
+    serverOk: null,
+    serverInfo: null,
+    wsState: 'connecting',
+    streams: new Map(), // requestId -> { conversationId, messageEl, answered, startedAt, steps }
+    liveLines: [],
+    tasks: new Map(), // id -> summary
+    activityUnread: 0,
+    activityTab: 'live',
+    ctxConvoId: null,
+    lockCountdown: null,
+  };
+
+  const PAGE = 30;
+  const SUGGESTIONS = [
+    'What can you help me with?',
+    'Summarize my recent work',
+    'How many files are on my Desktop?',
+  ];
+
+  // ── API helpers ──────────────────────────────────────────────
+  async function api(method, path, { query, body } = {}) {
+    try {
+      const res = await window.aanya.apiRequest({ method, path, query, body });
+      return res.data;
+    } catch (err) {
+      const e = normalizeIpcError(err);
+      throw e;
+    }
+  }
+
+  function normalizeIpcError(err) {
+    // Prefer structured fields; fall back to the AANYA_API_ERROR: JSON prefix
+    // main.js embeds (Electron often strips custom Error props on invoke).
+    let kind = err.kind;
+    let status = err.status;
+    let message = err.message || 'Request failed';
+    let raw = err.raw || err.message;
+    const m = typeof message === 'string' && message.match(/^AANYA_API_ERROR:(.+)$/s);
+    if (m) {
+      try {
+        const p = JSON.parse(m[1]);
+        kind = p.kind || kind;
+        status = p.status !== undefined ? p.status : status;
+        message = p.message || message;
+        raw = p.raw || raw;
+      } catch { /* keep message */ }
+    }
+    if (!kind) {
+      kind = /token was rejected/i.test(message) ? 'auth'
+        : /Can't reach|unreachable|fetch failed/i.test(message) ? 'unreachable'
+        : /locked/i.test(message) ? 'locked'
+        : 'http';
+    }
+    return { kind, status, message, raw };
+  }
+
+  // ── Bootstrap ────────────────────────────────────────────────
+  async function init() {
+    wireIcons();
+    wireDom();
+    wireIpc();
+    wireKeys();
+
+    state.settings = await window.aanya.settingsGet();
+    applySettings(state.settings);
+
+    const health = await window.aanya.serverHealth();
+    handleHealth(health);
+
+    await loadConversations(true);
+    if (state.settings.lastConversationId) {
+      const found = state.conversations.find((c) => c.id === state.settings.lastConversationId);
+      if (found) await openConversation(found.id);
+      else showEmptyChat();
+    } else {
+      showEmptyChat();
+    }
+  }
+
+  function wireIcons() {
+    $('#btn-new-chat').innerHTML = Icons.plus();
+    $('#btn-settings').innerHTML = Icons.gear();
+    $('#btn-theme').innerHTML = Icons.theme();
+    $('#btn-activity').insertAdjacentHTML('afterbegin', Icons.activity());
+    $('#btn-sidebar-toggle').innerHTML = Icons.sidebar();
+    $('#btn-send').innerHTML = Icons.send();
+    $('#btn-stop').innerHTML = Icons.stop();
+    $('#search-icon').innerHTML = Icons.search();
+  }
+
+  function applySettings(s) {
+    state.settings = s;
+    document.documentElement.style.setProperty('--font-chat', (s.fontSize || 15) + 'px');
+    document.getElementById('app').classList.toggle('sidebar-collapsed', !s.sidebarOpen);
+    document.getElementById('app').classList.toggle('activity-collapsed', !s.activityOpen);
+    applyTheme(s.theme);
+  }
+
+  function applyTheme(theme) {
+    const effective = theme === 'system' ? state.effectiveTheme : (theme || 'dark');
+    document.documentElement.setAttribute('data-theme', effective === 'light' ? 'light' : 'dark');
+  }
+
+  // ── DOM wiring ───────────────────────────────────────────────
+  function wireDom() {
+    $('#btn-new-chat').addEventListener('click', () => newChat());
+    $('#btn-settings').addEventListener('click', () => openSettings());
+    $('#btn-theme').addEventListener('click', cycleTheme);
+    $('#btn-activity').addEventListener('click', () => toggleActivity());
+    $('#btn-sidebar-toggle').addEventListener('click', () => toggleSidebar(true));
+    $('#btn-send').addEventListener('click', () => sendMessage());
+    $('#btn-stop').addEventListener('click', () => abortCurrentStream());
+    $('#list-banner-retry').addEventListener('click', () => loadConversations(true));
+    $('#top-banner-action').addEventListener('click', onBannerAction);
+    $('#btn-clear-live').addEventListener('click', clearLive);
+    $('#new-msgs-pill').addEventListener('click', () => {
+      const box = $('#messages');
+      box.scrollTop = box.scrollHeight;
+      $('#new-msgs-pill').classList.remove('show');
+    });
+
+    $('#tab-live').addEventListener('click', () => setActivityTab('live'));
+    $('#tab-tasks').addEventListener('click', () => setActivityTab('tasks'));
+
+    const input = $('#composer-input');
+    input.addEventListener('input', () => {
+      autosize(input);
+      updateSendEnabled();
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    $('#convo-filter').addEventListener('input', (e) => {
+      state.filter = e.target.value.trim().toLowerCase();
+      renderConvoList();
+    });
+
+    $('#convo-list').addEventListener('scroll', () => {
+      const el = $('#convo-list');
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) {
+        if (state.hasMore && !state.loadingList) loadConversations(false);
+      }
+    });
+
+    $('#messages').addEventListener('scroll', () => {
+      if (nearBottom()) $('#new-msgs-pill').classList.remove('show');
+    });
+
+    $('#messages-inner').addEventListener('click', onMessagesClick);
+    document.addEventListener('click', (e) => {
+      if (!$('#ctx-menu').contains(e.target)) closeCtxMenu();
+    });
+
+    // Settings modal
+    $('#set-cancel').addEventListener('click', closeSettings);
+    $('#set-save').addEventListener('click', saveSettings);
+    $('#set-test').addEventListener('click', async () => {
+      const h = await window.aanya.serverHealth();
+      handleHealth(h);
+      updateSettingsHealth(h);
+    });
+    $('#set-token-show').addEventListener('click', () => {
+      const inp = $('#set-token');
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+      $('#set-token-show').textContent = inp.type === 'password' ? 'Show' : 'Hide';
+    });
+    $$('#set-theme button').forEach((b) => {
+      b.addEventListener('click', () => {
+        $$('#set-theme button').forEach((x) => x.classList.remove('active'));
+        b.classList.add('active');
+      });
+    });
+    $('#font-dec').addEventListener('click', () => bumpFont(-1));
+    $('#font-inc').addEventListener('click', () => bumpFont(1));
+    $('#settings-modal').addEventListener('click', (e) => {
+      if (e.target === $('#settings-modal')) closeSettings();
+    });
+
+    $('#confirm-cancel').addEventListener('click', () => closeConfirm(false));
+    $('#confirm-ok').addEventListener('click', () => closeConfirm(true));
+    $('#prompt-cancel').addEventListener('click', () => closePrompt(null));
+    $('#prompt-ok').addEventListener('click', () => closePrompt($('#prompt-input').value));
+    $('#prompt-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') closePrompt($('#prompt-input').value);
+      if (e.key === 'Escape') closePrompt(null);
+    });
+
+    $('#chat-title').addEventListener('dblclick', () => {
+      if (state.currentId) renameConversation(state.currentId);
+    });
+
+    // Ctx menu actions
+    $('#ctx-menu').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const id = state.ctxConvoId;
+      closeCtxMenu();
+      if (!id) return;
+      if (btn.dataset.action === 'rename') renameConversation(id);
+      if (btn.dataset.action === 'delete') deleteConversation(id);
+    });
+  }
+
+  function wireIpc() {
+    window.aanya.onStreamEvent((payload) => handleStreamEvent(payload));
+    window.aanya.onWsState((s) => {
+      state.wsState = s.state;
+      updateStatusDot();
+      if (s.state === 'auth-failed') showBanner('auth', 'The API token was rejected. Open Settings to fix it.', 'Settings');
+      if (s.state === 'locked') showBanner('locked', 'Too many failed attempts — the server locked this address for 15 minutes.', 'OK');
+    });
+    window.aanya.onWsEvent((ev) => handleWsEvent(ev));
+    window.aanya.onServerHealth((h) => handleHealth(h));
+    window.aanya.onThemeEffective((p) => {
+      state.effectiveTheme = p.effective;
+      if (state.settings && state.settings.theme === 'system') applyTheme('system');
+    });
+    window.aanya.onMenuAction((action) => handleMenu(action));
+    window.aanya.onSettingsChanged((s) => applySettings(s));
+  }
+
+  function wireKeys() {
+    document.addEventListener('keydown', (e) => {
+      const meta = e.metaKey || e.ctrlKey;
+      if (e.key === 'Escape') {
+        if ($('#settings-modal').classList.contains('open')) { closeSettings(); return; }
+        if ($('#confirm-modal').classList.contains('open')) { closeConfirm(false); return; }
+        if ($('#prompt-modal').classList.contains('open')) { closePrompt(null); return; }
+        closeCtxMenu();
+      }
+      if (!meta) return;
+      // Accelerator mirrors — native menu also fires; these help when focus is in inputs
+      if (e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        $('#convo-filter').focus();
+      }
+    });
+  }
+
+  function handleMenu(action) {
+    switch (action) {
+      case 'new-chat': newChat(); break;
+      case 'settings': openSettings(); break;
+      case 'toggle-sidebar': toggleSidebar(); break;
+      case 'toggle-activity': toggleActivity(); break;
+      case 'focus-search': $('#convo-filter').focus(); break;
+      case 'focus-composer': $('#composer-input').focus(); break;
+      case 'rename-current': if (state.currentId) renameConversation(state.currentId); break;
+      case 'delete-current': if (state.currentId) deleteConversation(state.currentId); break;
+    }
+  }
+
+  // ── Conversations list ───────────────────────────────────────
+  async function loadConversations(reset) {
+    state.loadingList = true;
+    if (reset) {
+      state.offset = 0;
+      state.conversations = [];
+      renderConvoListSkeleton();
+    }
+    try {
+      const data = await api('GET', '/conversations', {
+        query: { limit: PAGE, offset: state.offset },
+      });
+      const rows = (data.conversations || []).filter((c) => c.kind === 'conversation' || !c.kind);
+      if (reset) state.conversations = rows;
+      else state.conversations = state.conversations.concat(rows);
+      state.total = data.total || state.conversations.length;
+      state.hasMore = !!data.has_more;
+      state.offset = state.conversations.length;
+      hideListBanner();
+      renderConvoList();
+    } catch (err) {
+      if (reset) {
+        showListBanner(err.message || 'Failed to load');
+        renderConvoList();
+      }
+      if (err.kind === 'auth') showBanner('auth', err.message, 'Settings');
+      if (err.kind === 'unreachable') showBanner('offline', unreachableMsg(), 'Retry');
+    } finally {
+      state.loadingList = false;
+    }
+  }
+
+  function renderConvoListSkeleton() {
+    const list = $('#convo-list');
+    list.innerHTML = '';
+    for (let i = 0; i < 8; i++) {
+      const d = document.createElement('div');
+      d.className = 'skeleton-row';
+      list.appendChild(d);
+    }
+  }
+
+  function renderConvoList() {
+    const list = $('#convo-list');
+    list.innerHTML = '';
+    let rows = state.conversations;
+    if (state.filter) {
+      rows = rows.filter((c) => (c.title || '').toLowerCase().includes(state.filter));
+    }
+    if (!rows.length) {
+      const empty = document.createElement('div');
+      empty.className = 'convo-empty';
+      empty.textContent = state.filter
+        ? 'No conversations match.'
+        : 'No conversations yet';
+      list.appendChild(empty);
+      return;
+    }
+    for (const c of rows) {
+      list.appendChild(convoRow(c));
+    }
+    if (state.hasMore && !state.filter) {
+      const s = document.createElement('div');
+      s.className = 'convo-sentinel';
+      s.textContent = 'Loading more…';
+      list.appendChild(s);
+    }
+  }
+
+  function convoRow(c) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'convo-item' + (c.id === state.currentId ? ' active' : '');
+    btn.dataset.id = c.id;
+    btn.innerHTML =
+      `<span class="ci-title">${escapeHtml(c.title || 'New conversation')}</span>` +
+      `<span class="ci-time">${relTime(c.updated_at)}</span>` +
+      `<span class="ci-more" title="More">${Icons.more()}</span>`;
+    btn.addEventListener('click', (e) => {
+      if (e.target.closest('.ci-more')) return;
+      openConversation(c.id);
+    });
+    const more = btn.querySelector('.ci-more');
+    more.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCtxMenu(e.clientX, e.clientY, c.id, more);
+    });
+    btn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      openCtxMenu(e.clientX, e.clientY, c.id, more);
+    });
+    return btn;
+  }
+
+  function relTime(iso) {
+    if (!iso) return '';
+    const t = new Date(iso).getTime();
+    if (!Number.isFinite(t)) return '';
+    const sec = Math.max(0, (Date.now() - t) / 1000);
+    if (sec < 60) return 'now';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h';
+    if (sec < 86400 * 7) return Math.floor(sec / 86400) + 'd';
+    return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  // ── Open / new / rename / delete ─────────────────────────────
+  async function newChat() {
+    state.currentId = null;
+    state.messages = [];
+    state.processing = false;
+    window.aanya.settingsSet({ lastConversationId: null });
+    renderConvoList();
+    showEmptyChat(true);
+    $('#composer-input').focus();
+  }
+
+  function showEmptyChat(fresh) {
+    $('#chat-title').textContent = 'aanya';
+    $('#processing-label').classList.remove('show');
+    const inner = $('#messages-inner');
+    inner.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerHTML =
+      `<div class="brand">aanya</div>` +
+      `<div class="hint">${fresh || !state.conversations.length ? 'Ask aanya anything.' : 'Say something to start this conversation.'}</div>`;
+    if (!state.conversations.length || fresh) {
+      const chips = document.createElement('div');
+      chips.className = 'suggestion-chips';
+      for (const s of SUGGESTIONS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = s;
+        b.addEventListener('click', () => {
+          $('#composer-input').value = s;
+          autosize($('#composer-input'));
+          updateSendEnabled();
+          sendMessage();
+        });
+        chips.appendChild(b);
+      }
+      empty.appendChild(chips);
+    }
+    inner.appendChild(empty);
+    updateSendEnabled();
+  }
+
+  async function openConversation(id) {
+    if (!id) return;
+    state.currentId = id;
+    window.aanya.settingsSet({ lastConversationId: id });
+    renderConvoList();
+    const c = state.conversations.find((x) => x.id === id);
+    $('#chat-title').textContent = (c && c.title) || 'Conversation';
+    await loadMessages(id);
+  }
+
+  async function loadMessages(id) {
+    state.loadingMessages = true;
+    const inner = $('#messages-inner');
+    inner.innerHTML = '';
+    for (let i = 0; i < 3; i++) {
+      const sk = document.createElement('div');
+      sk.className = 'skeleton-row';
+      sk.style.height = '48px';
+      sk.style.marginBottom = '16px';
+      sk.style.maxWidth = i % 2 ? '60%' : '80%';
+      sk.style.marginLeft = i % 2 ? 'auto' : '0';
+      inner.appendChild(sk);
+    }
+    try {
+      const data = await api('GET', `/conversations/${id}/messages`);
+      state.messages = data.messages || [];
+      state.processing = !!data.processing;
+      $('#processing-label').classList.toggle('show', state.processing);
+      renderMessages();
+      // Subscribe to any non-terminal tasks
+      for (const m of state.messages) {
+        for (const t of m.tasks || []) {
+          if (t.status && !isTerminal(t.status)) {
+            state.tasks.set(normalizeTaskId(t.task_id || t.id), {
+              id: normalizeTaskId(t.task_id || t.id),
+              title: t.title,
+              status: t.status,
+              result: t.result,
+              error: t.error,
+              conversation_id: id,
+            });
+          }
+        }
+      }
+      renderTasks();
+    } catch (err) {
+      inner.innerHTML = `<div class="error-bubble">${escapeHtml(err.message)} <span class="retry" data-retry-load="${id}">Retry</span></div>`;
+    } finally {
+      state.loadingMessages = false;
+      updateSendEnabled();
+      scrollToBottom(true);
+    }
+  }
+
+  function renderMessages() {
+    const inner = $('#messages-inner');
+    inner.innerHTML = '';
+    if (!state.messages.length) {
+      showEmptyChat(false);
+      return;
+    }
+    for (const m of state.messages) {
+      inner.appendChild(hydrateExchange(m));
+    }
+  }
+
+  function hydrateExchange(m) {
+    const wrap = document.createElement('div');
+    wrap.className = 'exchange';
+    wrap.dataset.exchangeId = m.id || '';
+
+    // User bubble
+    if (m.query) {
+      const user = document.createElement('div');
+      user.className = 'msg msg-user';
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = AanyaMarkdown.stripAttachedFileBlocks(m.query);
+      user.appendChild(bubble);
+      if (m.user_attachments && m.user_attachments.length) {
+        user.appendChild(attachChips(m.user_attachments));
+      }
+      wrap.appendChild(user);
+    }
+
+    // Assistant
+    const asst = document.createElement('div');
+    asst.className = 'msg msg-assistant';
+    asst._thoughts = { live: false, steps: 0, startedAt: null };
+    asst._tasks = new Map();
+
+    const thoughtsData = (m.activity && m.activity.length)
+      ? m.activity
+      : (m.steps || []);
+    if (thoughtsData.length) {
+      const panel = buildThoughtsPanel(thoughtsData, m.steps);
+      asst.appendChild(panel);
+      asst._thoughtsEl = panel;
+      asst._thoughts.steps = thoughtsData.length;
+    }
+
+    const answerText = m.outcome || m.response || '';
+    if (answerText) {
+      const ans = document.createElement('div');
+      ans.className = 'answer';
+      ans.innerHTML = AanyaMarkdown.renderMarkdownLite(answerText);
+      wireAnswerLinks(ans);
+      asst.appendChild(ans);
+    }
+
+    if (m.tasks && m.tasks.length) {
+      const chips = document.createElement('div');
+      chips.className = 'task-chips';
+      for (const t of m.tasks) {
+        chips.appendChild(taskChipEl(t));
+        asst._tasks.set(normalizeTaskId(t.task_id || t.id), t);
+      }
+      asst.appendChild(chips);
+      asst._chipsEl = chips;
+    }
+
+    if (m.attachments && m.attachments.length) {
+      asst.appendChild(attachChips(m.attachments));
+    }
+
+    wrap.appendChild(asst);
+    return wrap;
+  }
+
+  function buildThoughtsPanel(activityOrSteps, steps) {
+    const panel = document.createElement('div');
+    panel.className = 'thoughts';
+    const n = activityOrSteps.length;
+    const summary = document.createElement('button');
+    summary.type = 'button';
+    summary.className = 'thoughts-summary';
+    summary.innerHTML =
+      `<span class="label">${n} step${n === 1 ? '' : 's'}</span>` +
+      `<span class="chev">${Icons.chevron()}</span>`;
+    summary.addEventListener('click', () => panel.classList.toggle('open'));
+    const body = document.createElement('div');
+    body.className = 'thoughts-body';
+
+    const stepOutputs = {};
+    if (steps) {
+      for (const s of steps) {
+        if (s.kind === 'tool' && s.name && s.output) stepOutputs[s.name] = s.output;
+      }
+    }
+
+    for (const item of activityOrSteps) {
+      if (typeof item === 'string' || (item && item.text)) {
+        const text = typeof item === 'string' ? item : item.text;
+        const tid = item && item.task_id;
+        const step = parseActivityStep(text, tid);
+        if (step.name && stepOutputs[step.name]) step.output = stepOutputs[step.name];
+        body.appendChild(renderThoughtStep(step));
+      } else if (item && item.kind) {
+        body.appendChild(renderThoughtStep({
+          kind: item.kind === 'tool-fail' ? 'tool-fail' : (item.kind || 'info'),
+          name: item.name || '',
+          args: item.args || '',
+          icon: item.icon || '·',
+          output: item.output,
+          status: item.status,
+          raw: item.name || item.args || '',
+        }));
+      }
+    }
+
+    panel.appendChild(summary);
+    panel.appendChild(body);
+    panel._body = body;
+    panel._summary = summary;
+    return panel;
+  }
+
+  function attachChips(list) {
+    const row = document.createElement('div');
+    row.className = 'attach-chips';
+    for (const a of list) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'attach-chip';
+      chip.textContent = `${a.filename || 'file'}${a.size ? ' · ' + formatSize(a.size) : ''}`;
+      chip.addEventListener('click', () => fetchFile(a.id));
+      row.appendChild(chip);
+    }
+    return row;
+  }
+
+  function formatSize(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  async function fetchFile(fileId) {
+    try {
+      const res = await window.aanya.filesFetch({ fileId });
+      if (res.tooLarge) {
+        toast('File too large — use Save dialog');
+        return;
+      }
+      if (res.contentType && res.contentType.startsWith('image/')) {
+        // simple lightbox via new window denied — show in toast note
+        toast(`Image: ${res.filename} (${formatSize(res.size)})`);
+        // Could open data URL via openExternal — skip for security; download via save already handled for large
+      } else {
+        toast(`Fetched ${res.filename}`);
+      }
+    } catch (err) {
+      toast(err.message || 'Fetch failed');
+    }
+  }
+
+  // ── Send / stream ────────────────────────────────────────────
+  function updateSendEnabled() {
+    const text = $('#composer-input').value.trim();
+    const streamingHere = [...state.streams.values()].some(
+      (s) => s.conversationId === state.currentId && !s.answered
+    );
+    const busy = streamingHere || (state.processing && state.currentId);
+    $('#btn-send').disabled = !text || !!busy;
+    $('#composer').classList.toggle('streaming', !!streamingHere && !!state.currentId);
+  }
+
+  async function sendMessage() {
+    const text = $('#composer-input').value.trim();
+    if (!text) return;
+    const streamingHere = [...state.streams.values()].some(
+      (s) => s.conversationId === state.currentId && !s.answered
+    );
+    if (streamingHere) return;
+
+    let conversationId = state.currentId;
+    try {
+      if (!conversationId) {
+        const title = text.slice(0, 40) + (text.length > 40 ? '…' : '');
+        const created = await api('POST', '/conversations', { body: { title } });
+        conversationId = created.id;
+        state.conversations.unshift({
+          id: created.id,
+          title: created.title || title,
+          updated_at: new Date().toISOString(),
+          kind: 'conversation',
+        });
+        state.currentId = conversationId;
+        window.aanya.settingsSet({ lastConversationId: conversationId });
+        renderConvoList();
+        $('#chat-title').textContent = created.title || title;
+        $('#messages-inner').innerHTML = '';
+      }
+    } catch (err) {
+      showInlineError(err.message, text);
+      if (err.kind === 'unreachable') showBanner('offline', unreachableMsg(), 'Retry');
+      if (err.kind === 'auth') showBanner('auth', err.message, 'Settings');
+      return;
+    }
+
+    // Clear empty state / append user bubble
+    const empty = $('#messages-inner .empty-state');
+    if (empty) empty.remove();
+
+    const user = document.createElement('div');
+    user.className = 'msg msg-user';
+    user.innerHTML = `<div class="bubble"></div>`;
+    user.querySelector('.bubble').textContent = text;
+    $('#messages-inner').appendChild(user);
+
+    const asst = document.createElement('div');
+    asst.className = 'msg msg-assistant';
+    asst._thoughts = { live: true, steps: 0, startedAt: Date.now() };
+    asst._tasks = new Map();
+    const panel = document.createElement('div');
+    panel.className = 'thoughts open';
+    panel.innerHTML =
+      `<button type="button" class="thoughts-summary">` +
+      `<span class="spin"></span><span class="label">Working… <span class="typing-dots"><span></span><span></span><span></span></span></span>` +
+      `<span class="chev">${Icons.chevron()}</span></button>` +
+      `<div class="thoughts-body"></div>`;
+    panel.querySelector('.thoughts-summary').addEventListener('click', () => panel.classList.toggle('open'));
+    panel._body = panel.querySelector('.thoughts-body');
+    panel._summary = panel.querySelector('.thoughts-summary');
+    asst.appendChild(panel);
+    asst._thoughtsEl = panel;
+    const ans = document.createElement('div');
+    ans.className = 'answer';
+    asst.appendChild(ans);
+    asst._answerEl = ans;
+    $('#messages-inner').appendChild(asst);
+    scrollToBottom(true);
+
+    $('#composer-input').value = '';
+    autosize($('#composer-input'));
+
+    const requestId = 'r' + Date.now() + Math.random().toString(36).slice(2, 8);
+    state.streams.set(requestId, {
+      conversationId,
+      messageEl: asst,
+      answered: false,
+      startedAt: Date.now(),
+    });
+    state.processing = true;
+    $('#processing-label').classList.add('show');
+    updateSendEnabled();
+
+    // Bump convo to top
+    const idx = state.conversations.findIndex((c) => c.id === conversationId);
+    if (idx > 0) {
+      const [row] = state.conversations.splice(idx, 1);
+      row.updated_at = new Date().toISOString();
+      state.conversations.unshift(row);
+      renderConvoList();
+    }
+
+    try {
+      await window.aanya.streamStart({ requestId, conversationId, text });
+    } catch (err) {
+      state.streams.delete(requestId);
+      asst._answerEl.innerHTML = `<div class="error-bubble">${escapeHtml(err.message || 'Stream failed')} <span class="retry" data-retry-text="${escapeHtml(text)}">Retry</span></div>`;
+      finishThoughts(asst, true);
+      state.processing = false;
+      $('#processing-label').classList.remove('show');
+      updateSendEnabled();
+    }
+  }
+
+  function handleStreamEvent({ requestId, conversationId, event }) {
+    const stream = state.streams.get(requestId);
+    if (!stream || !event) return;
+    const asst = stream.messageEl;
+    const onScreen = conversationId === state.currentId;
+
+    if (event.type === 'activity') {
+      const text = event.text || '';
+      // Thoughts panel always (even off-screen we keep DOM if messageEl exists)
+      if (asst && asst._thoughtsEl) {
+        appendThoughtStep(asst, text, event.task_id);
+      }
+      // Live tab: skip if WS open (dedupe)
+      if (state.wsState !== 'open') {
+        addLiveLine(text, event.task_id);
+      }
+      if (onScreen) maybeScroll();
+      return;
+    }
+
+    if (event.type === 'task') {
+      upsertTask(event);
+      if (asst) updateTaskChip(asst, event);
+      if (onScreen) maybeScroll();
+      return;
+    }
+
+    if (event.type === 'answer') {
+      stream.answered = true;
+      const answer = event.answer || '';
+      if (asst && asst._answerEl) {
+        asst._answerEl.innerHTML = AanyaMarkdown.renderMarkdownLite(answer);
+        wireAnswerLinks(asst._answerEl);
+      }
+      const stillRunning = [...(asst && asst._tasks ? asst._tasks.values() : [])]
+        .some((t) => t.status && !isTerminal(t.status));
+      finishThoughts(asst, !stillRunning);
+      if (onScreen) {
+        state.processing = stillRunning;
+        $('#processing-label').classList.toggle('show', stillRunning);
+        maybeScroll();
+      }
+      updateSendEnabled();
+      return;
+    }
+
+    if (event.type === 'error') {
+      if (!stream.answered && asst && asst._answerEl) {
+        const msg = event.error || 'Error';
+        asst._answerEl.innerHTML =
+          `<div class="error-bubble" title="${escapeHtml(msg)}">${escapeHtml(humanizeClient(msg))} <span class="retry">Retry</span></div>`;
+      }
+      finishThoughts(asst, true);
+      if (event.status === 401) showBanner('auth', 'The API token was rejected. Open Settings to fix it.', 'Settings');
+      return;
+    }
+
+    if (event.type === 'done' || event.type === 'closed') {
+      if (event.type === 'closed' && event.reason === 'network' && stream.answered) {
+        addLiveLine(`(stream closed: ${event.message || event.reason})`);
+      } else if (event.type === 'closed' && !stream.answered && event.reason !== 'abort') {
+        if (asst && asst._answerEl && !asst._answerEl.textContent) {
+          asst._answerEl.innerHTML =
+            `<div class="error-bubble">${escapeHtml(event.message || 'Connection closed')} <span class="retry">Retry</span></div>`;
+        }
+        finishThoughts(asst, true);
+      }
+      const stillRunning = [...(asst && asst._tasks ? asst._tasks.values() : [])]
+        .some((t) => t.status && !isTerminal(t.status));
+      if (!stillRunning) {
+        state.streams.delete(requestId);
+        if (conversationId === state.currentId) {
+          state.processing = false;
+          $('#processing-label').classList.remove('show');
+        }
+      }
+      updateSendEnabled();
+    }
+  }
+
+  function abortCurrentStream() {
+    for (const [id, s] of state.streams) {
+      if (s.conversationId === state.currentId) {
+        window.aanya.streamAbort({ requestId: id });
+        toast('Stopped watching this stream');
+      }
+    }
+  }
+
+  function finishThoughts(asst, collapse) {
+    if (!asst || !asst._thoughtsEl) return;
+    const panel = asst._thoughtsEl;
+    const n = asst._thoughts.steps || 0;
+    const elapsed = asst._thoughts.startedAt
+      ? Math.max(1, Math.round((Date.now() - asst._thoughts.startedAt) / 1000))
+      : null;
+    const label = elapsed
+      ? `Worked for ${elapsed}s · ${n} step${n === 1 ? '' : 's'}`
+      : `${n} step${n === 1 ? '' : 's'}`;
+    panel._summary.innerHTML =
+      `<span class="label">${escapeHtml(label)}</span><span class="chev">${Icons.chevron()}</span>`;
+    asst._thoughts.live = false;
+    if (collapse) panel.classList.remove('open');
+  }
+
+  function appendThoughtStep(asst, text, taskId) {
+    if (!asst._thoughtsEl) return;
+    const step = parseActivityStep(text, taskId);
+    asst._thoughtsEl._body.appendChild(renderThoughtStep(step));
+    asst._thoughts.steps = (asst._thoughts.steps || 0) + 1;
+    asst._thoughts.live = true;
+  }
+
+  // ── Activity parse/render (ported) ───────────────────────────
+  function stripAnsi(s) {
+    return String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
+  }
+
+  function parseActivityStep(text, taskId) {
+    const raw = stripAnsi(text).replace(/\s+$/, '');
+    const cleaned = raw
+      .replace(/^\s*[→➜]\s*/, '')
+      .replace(/^\s*┃\s*t\d+\s+[^\s]*\s+/, '')
+      .replace(/^\s*┃\s*t\d+\s+/, '')
+      .replace(/^\s*↳\s*/, '')
+      .trim();
+
+    let kind = 'info';
+    let name = '';
+    let args = '';
+    let icon = '·';
+
+    const toolUse = cleaned.match(/^using tool:\s*([a-zA-Z0-9_]+)\s*(?:\((.*)\))?/i);
+    if (toolUse) {
+      kind = 'tool';
+      name = toolUse[1];
+      args = toolUse[2] || '';
+      icon = '⚙';
+    } else if (/^tool\s+\S+\s+failed/i.test(cleaned) || /✗\s*tool/i.test(cleaned)) {
+      kind = 'tool-fail';
+      const m = cleaned.match(/tool\s+([a-zA-Z0-9_]+)/i);
+      name = m ? m[1] : '';
+      args = cleaned;
+      icon = '✗';
+    } else if (/^tool\s+\S+\s+done/i.test(cleaned)) {
+      kind = 'tool-done';
+      const m = cleaned.match(/tool\s+([a-zA-Z0-9_]+)/i);
+      name = m ? m[1] : '';
+      icon = '✓';
+    } else if (/thinking/i.test(cleaned)) {
+      kind = 'thinking';
+      args = cleaned;
+      icon = '…';
+    } else if (/↳/.test(raw) || /^\s{2,}/.test(raw)) {
+      kind = 'sub';
+      args = cleaned || raw.trim();
+      icon = '↳';
+    } else if (/▶|started|»\s*\[|reviewing/i.test(cleaned)) {
+      kind = 'task';
+      args = cleaned;
+      icon = '▶';
+    } else if (/✓|done\b/i.test(cleaned) && /task|t\d+/i.test(raw)) {
+      kind = 'task';
+      args = cleaned;
+      icon = '✓';
+    } else if (/✗|error|failed|refused/i.test(cleaned)) {
+      kind = 'error';
+      args = cleaned;
+      icon = '✗';
+    } else {
+      args = cleaned || raw.trim();
+      icon = '·';
+    }
+
+    const inferredTask = taskId || (raw.match(/┃\s*(t\d+)/) || raw.match(/\[(t\d+)\]/) || [])[1] || null;
+    return { kind, name, args, icon, raw, taskId: inferredTask };
+  }
+
+  function renderThoughtStep(step) {
+    const isTool = step.kind === 'tool' || step.kind === 'tool-done' || step.kind === 'tool-fail';
+    const row = document.createElement(isTool ? 'details' : 'div');
+    row.className = `thought-step kind-${step.kind}`;
+    if (step.taskId) row.dataset.taskId = step.taskId;
+
+    const nameHtml = step.name
+      ? `<span class="ts-name">${escapeHtml(step.name.replace(/_/g, ' '))}</span>`
+      : '';
+    const argsHtml = step.args
+      ? `<span class="ts-args">${escapeHtml(String(step.args).slice(0, 200))}</span>`
+      : '';
+
+    if (isTool) {
+      row.innerHTML =
+        `<summary><span class="ts-icon">${escapeHtml(step.icon)}</span>` +
+        `<span>${nameHtml}${argsHtml ? ' ' + argsHtml : ''}</span></summary>` +
+        (step.output
+          ? `<div class="ts-output">${escapeHtml(String(step.output).slice(0, 4000))}</div>`
+          : `<div class="ts-output" style="display:none"></div>`);
+    } else {
+      row.innerHTML =
+        `<span class="ts-icon">${escapeHtml(step.icon)}</span>` +
+        `<span>${nameHtml}${argsHtml || escapeHtml(step.raw || '')}</span>`;
+    }
+    return row;
+  }
+
+  // ── Live / Tasks panel ──────────────────────────────────────
+  function classifyLine(text) {
+    const t = text.toLowerCase();
+    if (t.includes('✗') || t.includes('error') || t.includes('failed') || t.includes('refused')) return 'error';
+    if (t.includes('⚠') || t.includes('still working') || t.includes('slow')) return 'warn';
+    if (t.includes('✓') || / done\b/.test(t) || t.startsWith('✓')) return 'success';
+    return 'info';
+  }
+
+  function addLiveLine(text, taskId) {
+    const clean = stripAnsi(text);
+    state.liveLines.push({ text: clean, taskId });
+    if (state.liveLines.length > 500) state.liveLines.shift();
+
+    const box = $('#activity-live');
+    if (box.querySelector('.activity-empty')) box.innerHTML = '';
+    const line = document.createElement('div');
+    const level = classifyLine(clean);
+    const isSub = /^\s*(↳|\s{2,}↳)/.test(clean) || clean.trim().startsWith('↳');
+    line.className = 'log-line' + (level !== 'info' ? ` lvl-${level}` : '') + (isSub ? ' lvl-sub' : '');
+    if (taskId) {
+      line.innerHTML = `<span class="task-id-pill">${escapeHtml(normalizeTaskId(taskId))}</span>`;
+      line.appendChild(document.createTextNode(clean));
+    } else {
+      line.textContent = clean;
+    }
+    box.appendChild(line);
+    while (box.children.length > 500) box.removeChild(box.firstChild);
+
+    if (state.settings && state.settings.activityOpen && state.activityTab === 'live') {
+      box.scrollTop = box.scrollHeight;
+    } else {
+      state.activityUnread += 1;
+      updateActivityBadge();
+    }
+  }
+
+  function clearLive() {
+    state.liveLines = [];
+    $('#activity-live').innerHTML = '<div class="activity-empty">No activity yet.</div>';
+  }
+
+  function setActivityTab(tab) {
+    state.activityTab = tab;
+    $('#tab-live').classList.toggle('active', tab === 'live');
+    $('#tab-tasks').classList.toggle('active', tab === 'tasks');
+    $('#activity-live').hidden = tab !== 'live';
+    $('#activity-tasks').hidden = tab !== 'tasks';
+    $('#btn-clear-live').style.visibility = tab === 'live' ? 'visible' : 'hidden';
+    if (tab === 'live') {
+      state.activityUnread = 0;
+      updateActivityBadge();
+    }
+    if (tab === 'tasks') refreshTasks();
+  }
+
+  function updateActivityBadge() {
+    const b = $('#activity-badge');
+    if (state.activityUnread > 0 && !(state.settings && state.settings.activityOpen)) {
+      b.hidden = false;
+      b.textContent = state.activityUnread > 99 ? '99+' : String(state.activityUnread);
+    } else {
+      b.hidden = true;
+    }
+  }
+
+  async function refreshTasks() {
+    try {
+      const data = await api('GET', '/tasks');
+      for (const t of data.tasks || []) {
+        state.tasks.set(normalizeTaskId(t.id), t);
+      }
+    } catch {
+      /* ignore */
+    }
+    renderTasks();
+  }
+
+  function renderTasks() {
+    const box = $('#activity-tasks');
+    box.innerHTML = '';
+    const list = [...state.tasks.values()].sort((a, b) => {
+      const ae = a.elapsed_seconds || 0;
+      const be = b.elapsed_seconds || 0;
+      return be - ae;
+    });
+    if (!list.length) {
+      box.innerHTML = '<div class="activity-empty">No tasks right now.</div>';
+      return;
+    }
+    for (const t of list) {
+      box.appendChild(taskCardEl(t));
+    }
+  }
+
+  function taskCardEl(t) {
+    const id = normalizeTaskId(t.id || t.task_id);
+    const card = document.createElement('div');
+    card.className = 'task-card';
+    card.dataset.taskId = id;
+    const status = (t.status || '').toLowerCase();
+    card.innerHTML =
+      `<button type="button" class="task-card-head">` +
+      `<span class="tc-title">${escapeHtml(t.title || id)}</span>` +
+      `<span class="status-pill ${escapeHtml(status)}">${escapeHtml(status || '?')}</span>` +
+      `</button>` +
+      `<div class="task-card-body">` +
+      (t.current_step ? `<div class="tc-step">${escapeHtml(t.current_step)}</div>` : '') +
+      `<div class="tc-log"></div>` +
+      (!isTerminal(status)
+        ? `<button type="button" class="cancel-btn">Cancel</button>`
+        : '') +
+      `</div>`;
+    card.querySelector('.task-card-head').addEventListener('click', () => {
+      card.classList.toggle('open');
+    });
+    const log = card.querySelector('.tc-log');
+    const acts = t.recent_activity || [];
+    for (const a of acts.slice(-20)) {
+      const d = document.createElement('div');
+      d.className = 'log-line';
+      d.textContent = typeof a === 'string' ? a : (a.message || '');
+      log.appendChild(d);
+    }
+    const cancel = card.querySelector('.cancel-btn');
+    if (cancel) {
+      cancel.addEventListener('click', async () => {
+        const ok = await confirmDialog(
+          'Cancel task?',
+          `Cancel “${t.title || id}”?`,
+          'Cancel task'
+        );
+        if (!ok) return;
+        try {
+          await api('POST', `/tasks/${id}/cancel`);
+          toast('Cancel requested');
+        } catch (err) {
+          toast(err.message || 'Cancel failed');
+        }
+      });
+    }
+    return card;
+  }
+
+  function taskChipEl(t) {
+    const id = normalizeTaskId(t.task_id || t.id);
+    const status = (t.status || 'running').toLowerCase();
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `task-chip ${status}`;
+    chip.dataset.taskId = id;
+    chip.innerHTML =
+      `<span class="dot"></span>${escapeHtml(id)} · ${escapeHtml(t.title || '')} · ${escapeHtml(status)}`;
+    chip.addEventListener('click', () => {
+      toggleActivity(true);
+      setActivityTab('tasks');
+      const card = $(`#activity-tasks .task-card[data-task-id="${id}"]`);
+      if (card) {
+        card.classList.add('open');
+        card.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    return chip;
+  }
+
+  function updateTaskChip(asst, event) {
+    const id = normalizeTaskId(event.task_id || event.id);
+    if (!id) return;
+    asst._tasks.set(id, {
+      id,
+      title: event.title,
+      status: event.status,
+      result: event.result,
+      error: event.error,
+    });
+    let chips = asst._chipsEl;
+    if (!chips) {
+      chips = document.createElement('div');
+      chips.className = 'task-chips';
+      asst.appendChild(chips);
+      asst._chipsEl = chips;
+    }
+    let chip = chips.querySelector(`[data-task-id="${id}"]`);
+    if (!chip) {
+      chip = taskChipEl({ id, title: event.title, status: event.status });
+      chips.appendChild(chip);
+    } else {
+      chip.className = `task-chip ${(event.status || '').toLowerCase()}`;
+      chip.innerHTML =
+        `<span class="dot"></span>${escapeHtml(id)} · ${escapeHtml(event.title || '')} · ${escapeHtml((event.status || '').toLowerCase())}`;
+    }
+    // If task done and we have a result, prefer it as the answer
+    if (isTerminal(event.status) && event.result && asst._answerEl) {
+      const allDone = [...asst._tasks.values()].every((t) => isTerminal(t.status));
+      if (allDone) {
+        asst._answerEl.innerHTML = AanyaMarkdown.renderMarkdownLite(event.result);
+        wireAnswerLinks(asst._answerEl);
+        finishThoughts(asst, true);
+      }
+    }
+  }
+
+  function upsertTask(event) {
+    const id = normalizeTaskId(event.task_id || event.id);
+    if (!id) return;
+    const prev = state.tasks.get(id) || {};
+    state.tasks.set(id, {
+      ...prev,
+      id,
+      title: event.title || prev.title,
+      status: event.status || prev.status,
+      result: event.result !== undefined ? event.result : prev.result,
+      error: event.error !== undefined ? event.error : prev.error,
+      conversation_id: event.conversation_id || prev.conversation_id,
+      current_step: event.current_step || prev.current_step,
+      recent_activity: prev.recent_activity || [],
+    });
+    if (state.activityTab === 'tasks') renderTasks();
+
+    // Mark processing on matching conversation in sidebar
+    if (event.conversation_id && !isTerminal(event.status)) {
+      /* visual handled via processing label when open */
+    }
+  }
+
+  function handleWsEvent(ev) {
+    if (!ev || !ev.type) return;
+    if (ev.type === 'snapshot') {
+      state.tasks.clear();
+      for (const t of ev.tasks || []) {
+        state.tasks.set(normalizeTaskId(t.id), t);
+      }
+      for (const line of ev.activity_backfill || []) {
+        addLiveLine(line.message || line.text || String(line), line.task_id);
+      }
+      renderTasks();
+      return;
+    }
+    if (ev.type === 'activity') {
+      addLiveLine(ev.text || '', ev.task_id);
+      // Mirror into on-screen message thoughts if matching
+      const asst = findAssistantForTask(ev.task_id);
+      if (asst) appendThoughtStep(asst, ev.text || '', ev.task_id);
+      return;
+    }
+    if (ev.type === 'task_log') {
+      addLiveLine(ev.message || '', ev.task_id);
+      const t = state.tasks.get(normalizeTaskId(ev.task_id));
+      if (t) {
+        t.recent_activity = t.recent_activity || [];
+        t.recent_activity.push({ message: ev.message });
+      }
+      return;
+    }
+    if (ev.type === 'task') {
+      upsertTask(ev);
+      // Update chips in current thread
+      if (ev.conversation_id === state.currentId) {
+        $$('.msg-assistant').forEach((asst) => {
+          if (asst._tasks && asst._tasks.has(normalizeTaskId(ev.task_id))) {
+            updateTaskChip(asst, ev);
+          } else if (ev.conversation_id === state.currentId) {
+            // new task for this convo — attach to latest assistant msg
+            const last = $$('.msg-assistant').pop();
+            if (last) updateTaskChip(last, ev);
+          }
+        });
+        if (isTerminal(ev.status) && ev.result) {
+          // Prefer outcome on the latest assistant bubble that owns this task
+          const asst = findAssistantForTask(ev.task_id) || $$('.msg-assistant').pop();
+          if (asst && asst._answerEl) {
+            const allDone = [...(asst._tasks || new Map()).values()].every((t) => isTerminal(t.status));
+            if (allDone || !asst._tasks || asst._tasks.size <= 1) {
+              asst._answerEl.innerHTML = AanyaMarkdown.renderMarkdownLite(ev.result);
+              wireAnswerLinks(asst._answerEl);
+            }
+          }
+          state.processing = [...state.tasks.values()].some(
+            (t) => t.conversation_id === state.currentId && !isTerminal(t.status)
+          );
+          $('#processing-label').classList.toggle('show', state.processing);
+          updateSendEnabled();
+        }
+      }
+    }
+  }
+
+  function findAssistantForTask(taskId) {
+    const id = normalizeTaskId(taskId);
+    if (!id) return null;
+    return $$('.msg-assistant').find((el) => el._tasks && el._tasks.has(id)) || null;
+  }
+
+  // ── Rename / delete ──────────────────────────────────────────
+  async function renameConversation(id) {
+    const c = state.conversations.find((x) => x.id === id);
+    const current = (c && c.title) || '';
+    // Prefer inline in list if row visible
+    const row = $(`.convo-item[data-id="${id}"]`);
+    if (row && !row.querySelector('.ci-rename')) {
+      const titleEl = row.querySelector('.ci-title');
+      const input = document.createElement('input');
+      input.className = 'ci-rename';
+      input.value = current;
+      titleEl.replaceWith(input);
+      input.focus();
+      input.select();
+      const commit = async () => {
+        const next = input.value.trim();
+        if (!next || next === current) {
+          renderConvoList();
+          return;
+        }
+        try {
+          await api('PATCH', `/conversations/${id}`, { body: { title: next } });
+          if (c) c.title = next;
+          if (state.currentId === id) $('#chat-title').textContent = next;
+          renderConvoList();
+          toast('Renamed');
+        } catch (err) {
+          toast(err.message || 'Rename failed');
+          renderConvoList();
+        }
+      };
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); commit(); }
+        if (e.key === 'Escape') { e.preventDefault(); renderConvoList(); }
+      });
+      input.addEventListener('blur', () => commit());
+      return;
+    }
+    const next = await promptDialog('Rename conversation', current);
+    if (next === null) return;
+    const title = next.trim();
+    if (!title) return;
+    try {
+      await api('PATCH', `/conversations/${id}`, { body: { title } });
+      if (c) c.title = title;
+      if (state.currentId === id) $('#chat-title').textContent = title;
+      renderConvoList();
+      toast('Renamed');
+    } catch (err) {
+      toast(err.message || 'Rename failed');
+    }
+  }
+
+  async function deleteConversation(id) {
+    const c = state.conversations.find((x) => x.id === id);
+    const title = (c && c.title) || 'this conversation';
+    const ok = await confirmDialog(
+      'Delete conversation?',
+      `Delete “${title}”? The messages stay in aanya's memory log but this thread disappears from the list.`,
+      'Delete'
+    );
+    if (!ok) return;
+    try {
+      await api('DELETE', `/conversations/${id}`);
+      const idx = state.conversations.findIndex((x) => x.id === id);
+      state.conversations = state.conversations.filter((x) => x.id !== id);
+      if (state.currentId === id) {
+        const next = state.conversations[Math.min(idx, state.conversations.length - 1)];
+        if (next) await openConversation(next.id);
+        else await newChat();
+      } else {
+        renderConvoList();
+      }
+      toast('Conversation deleted');
+    } catch (err) {
+      toast(err.message || 'Delete failed');
+    }
+  }
+
+  // ── Settings / theme / banners ───────────────────────────────
+  function openSettings() {
+    const s = state.settings;
+    $('#set-url').value = s.serverUrl || '';
+    $('#set-token').value = '';
+    $('#set-token').type = 'password';
+    $('#set-token-show').textContent = 'Show';
+    $('#set-token-hint').textContent = s.tokenSet
+      ? `currently set · …${s.tokenHint || ''}`
+      : 'not set';
+    $$('#set-theme button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.theme === s.theme);
+    });
+    $('#set-font-val').textContent = String(s.fontSize || 15);
+    updateSettingsHealth(state.serverInfo || { ok: state.serverOk });
+    $('#settings-modal').classList.add('open');
+  }
+
+  function closeSettings() {
+    $('#settings-modal').classList.remove('open');
+  }
+
+  function bumpFont(delta) {
+    let n = Number($('#set-font-val').textContent) + delta;
+    n = Math.max(13, Math.min(18, n));
+    $('#set-font-val').textContent = String(n);
+    document.documentElement.style.setProperty('--font-chat', n + 'px');
+  }
+
+  async function saveSettings() {
+    const patch = {
+      serverUrl: $('#set-url').value.trim(),
+      theme: ($('#set-theme button.active') || {}).dataset.theme || 'dark',
+      fontSize: Number($('#set-font-val').textContent),
+    };
+    const token = $('#set-token').value;
+    if (token.trim()) patch.token = token.trim();
+    try {
+      const s = await window.aanya.settingsSet(patch);
+      applySettings(s);
+      closeSettings();
+      toast('Settings saved');
+      hideBanner();
+    } catch (err) {
+      toast(err.message || 'Save failed');
+    }
+  }
+
+  function updateSettingsHealth(h) {
+    if (!h) {
+      $('#set-health').textContent = 'Server: —';
+      return;
+    }
+    if (h.ok) {
+      const commit = h.commit || h.git_commit || '?';
+      const started = h.started_at || '';
+      $('#set-health').textContent = `Server: build ${commit}${started ? ' · started ' + started : ''}`;
+    } else {
+      $('#set-health').textContent = `Server: unreachable — ${h.message || ''}`;
+    }
+  }
+
+  async function cycleTheme() {
+    const order = ['dark', 'light', 'system'];
+    const cur = state.settings.theme || 'dark';
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    const s = await window.aanya.settingsSet({ theme: next });
+    applySettings(s);
+    toast(`Theme: ${next}`);
+  }
+
+  function toggleSidebar(forceOpen) {
+    const open = forceOpen === true ? true : !state.settings.sidebarOpen;
+    window.aanya.settingsSet({ sidebarOpen: open }).then(applySettings);
+  }
+
+  function toggleActivity(forceOpen) {
+    const open = forceOpen === true ? true : !state.settings.activityOpen;
+    window.aanya.settingsSet({ activityOpen: open }).then((s) => {
+      applySettings(s);
+      if (open) {
+        state.activityUnread = 0;
+        updateActivityBadge();
+        if (state.activityTab === 'tasks') refreshTasks();
+      }
+    });
+  }
+
+  function handleHealth(h) {
+    state.serverInfo = h;
+    state.serverOk = !!(h && h.ok);
+    updateStatusDot();
+    if (h && h.ok) {
+      if ($('#top-banner').dataset.kind === 'offline') hideBanner();
+    } else {
+      showBanner('offline', unreachableMsg(), 'Retry');
+    }
+  }
+
+  function updateStatusDot() {
+    const dot = $('#status-dot');
+    dot.classList.remove('ok', 'bad', 'auth');
+    if (state.wsState === 'auth-failed') {
+      dot.classList.add('auth');
+      dot.title = 'Auth failed';
+    } else if (state.serverOk === false || state.wsState === 'closed') {
+      dot.classList.add('bad');
+      dot.title = 'Server unreachable';
+    } else if (state.serverOk && (state.wsState === 'open' || state.wsState === 'connecting')) {
+      dot.classList.add('ok');
+      const commit = (state.serverInfo && (state.serverInfo.commit || state.serverInfo.git_commit)) || '';
+      dot.title = commit ? `Connected · build ${commit}` : 'Connected';
+    } else {
+      dot.title = state.wsState || '…';
+    }
+  }
+
+  function unreachableMsg() {
+    const url = (state.settings && state.settings.serverUrl) || 'http://127.0.0.1:8010';
+    return `Can't reach aanya at ${url} — is the server running with .env loaded?`;
+  }
+
+  function showBanner(kind, text, actionLabel) {
+    const b = $('#top-banner');
+    b.dataset.kind = kind;
+    b.classList.add('show');
+    b.classList.toggle('auth', kind === 'auth');
+    $('#top-banner-text').textContent = text;
+    $('#top-banner-action').textContent = actionLabel || 'Retry';
+  }
+
+  function hideBanner() {
+    $('#top-banner').classList.remove('show');
+    delete $('#top-banner').dataset.kind;
+  }
+
+  function onBannerAction() {
+    const kind = $('#top-banner').dataset.kind;
+    if (kind === 'auth') {
+      openSettings();
+      return;
+    }
+    if (kind === 'offline' || kind === 'locked') {
+      window.aanya.wsReconnect();
+      window.aanya.serverHealth().then(handleHealth);
+      return;
+    }
+    hideBanner();
+  }
+
+  function showListBanner(text) {
+    $('#list-banner').classList.add('show');
+    $('#list-banner-text').textContent = text;
+  }
+  function hideListBanner() {
+    $('#list-banner').classList.remove('show');
+  }
+
+  function showInlineError(msg, retryText) {
+    const inner = $('#messages-inner');
+    const div = document.createElement('div');
+    div.className = 'error-bubble';
+    div.innerHTML = `${escapeHtml(msg)} <span class="retry">Retry</span>`;
+    div.querySelector('.retry').addEventListener('click', () => {
+      if (retryText) {
+        $('#composer-input').value = retryText;
+        autosize($('#composer-input'));
+        sendMessage();
+      }
+    });
+    inner.appendChild(div);
+  }
+
+  // ── Dialogs / toast / utils ──────────────────────────────────
+  let confirmResolver = null;
+  function confirmDialog(title, body, okLabel) {
+    return new Promise((resolve) => {
+      confirmResolver = resolve;
+      $('#confirm-title').textContent = title;
+      $('#confirm-body').textContent = body;
+      $('#confirm-ok').textContent = okLabel || 'OK';
+      $('#confirm-modal').classList.add('open');
+    });
+  }
+  function closeConfirm(ok) {
+    $('#confirm-modal').classList.remove('open');
+    if (confirmResolver) confirmResolver(ok);
+    confirmResolver = null;
+  }
+
+  let promptResolver = null;
+  function promptDialog(title, initial) {
+    return new Promise((resolve) => {
+      promptResolver = resolve;
+      $('#prompt-title').textContent = title;
+      $('#prompt-input').value = initial || '';
+      $('#prompt-modal').classList.add('open');
+      $('#prompt-input').focus();
+      $('#prompt-input').select();
+    });
+  }
+  function closePrompt(val) {
+    $('#prompt-modal').classList.remove('open');
+    if (promptResolver) promptResolver(val);
+    promptResolver = null;
+  }
+
+  function toast(msg) {
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = msg;
+    $('#toasts').appendChild(el);
+    setTimeout(() => el.remove(), 3500);
+  }
+
+  function openCtxMenu(x, y, convoId, moreBtn) {
+    state.ctxConvoId = convoId;
+    const menu = $('#ctx-menu');
+    menu.classList.add('open');
+    if (moreBtn) moreBtn.classList.add('open');
+    const pad = 8;
+    menu.style.left = Math.min(x, window.innerWidth - 180) + 'px';
+    menu.style.top = Math.min(y, window.innerHeight - 100) + 'px';
+    menu._moreBtn = moreBtn;
+  }
+  function closeCtxMenu() {
+    $('#ctx-menu').classList.remove('open');
+    if ($('#ctx-menu')._moreBtn) {
+      $('#ctx-menu')._moreBtn.classList.remove('open');
+      $('#ctx-menu')._moreBtn = null;
+    }
+    state.ctxConvoId = null;
+  }
+
+  function onMessagesClick(e) {
+    const a = e.target.closest('a[href]');
+    if (a) {
+      e.preventDefault();
+      window.aanya.openExternal(a.getAttribute('href'));
+      return;
+    }
+    const copy = e.target.closest('.md-copy');
+    if (copy) {
+      const code = copy.parentElement.querySelector('code');
+      if (code) {
+        navigator.clipboard.writeText(code.textContent || '').then(() => {
+          copy.textContent = 'Copied';
+          setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
+        });
+      }
+      return;
+    }
+    const retry = e.target.closest('.retry');
+    if (retry) {
+      if (retry.dataset.retryLoad) {
+        loadMessages(retry.dataset.retryLoad);
+      } else if (retry.dataset.retryText) {
+        $('#composer-input').value = retry.dataset.retryText;
+        sendMessage();
+      }
+    }
+  }
+
+  function wireAnswerLinks(el) {
+    // clicks handled via delegated onMessagesClick
+  }
+
+  function autosize(ta) {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, parseFloat(getComputedStyle(ta).lineHeight) * 8) + 'px';
+  }
+
+  function nearBottom() {
+    const box = $('#messages');
+    return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  }
+
+  function scrollToBottom(force) {
+    const box = $('#messages');
+    if (force || nearBottom()) {
+      box.scrollTop = box.scrollHeight;
+      $('#new-msgs-pill').classList.remove('show');
+    } else {
+      $('#new-msgs-pill').classList.add('show');
+    }
+  }
+
+  function maybeScroll() {
+    scrollToBottom(false);
+  }
+
+  function normalizeTaskId(id) {
+    if (!id) return '';
+    const s = String(id);
+    const m = s.match(/t\d+/i);
+    return m ? m[0].toLowerCase() : s;
+  }
+
+  function isTerminal(status) {
+    const s = String(status || '').toLowerCase();
+    return ['done', 'failed', 'cancelled', 'canceled', 'error', 'interrupted'].includes(s);
+  }
+
+  function humanizeClient(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return 'Something went wrong. Please try again.';
+    if (/\b429\b|rate.?limit/i.test(s))
+      return 'aanya is temporarily rate-limited — please try again in a little while.';
+    if (/\b401\b|\b403\b|unauthorized/i.test(s))
+      return 'The API token was rejected. Open Settings to fix it.';
+    return s.length > 200 ? 'Something went wrong — please try again.' : s;
+  }
+
+  // Init live empty state
+  $('#activity-live').innerHTML = '<div class="activity-empty">No activity yet.</div>';
+  $('#activity-tasks').innerHTML = '<div class="activity-empty">No tasks right now.</div>';
+
+  init().catch((err) => {
+    console.error(err);
+    showBanner('offline', unreachableMsg(), 'Retry');
+  });
+})();
