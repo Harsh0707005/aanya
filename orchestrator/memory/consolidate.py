@@ -3,7 +3,12 @@
 Beyond extracting atomic facts, each pass: attaches facts to entities (creating
 entities/aliases/relations), dedups against existing memories (skip near-
 duplicates, supersede contradicted ones), records provenance + confidence, and
-rewrites each touched entity's rolling summary.
+rewrites each touched entity's rolling summary. It also runs light maintenance
+every pass: dedupes near-identical episodic narratives (skip a repeat rather
+than pile up the same story retold), merges near-duplicate mined lessons and
+procedures (free text and legacy-formatted step lists can drift apart without
+being byte-identical), and moves old, rarely-used memories into the archive
+tier (still searchable on demand, excluded from the default per-turn context).
 
 Not run inline — see trigger_background_consolidation().
 Runnable directly: `python -m orchestrator.memory.consolidate`.
@@ -28,6 +33,12 @@ _MEMORY_TYPES = {"user", "project", "feedback", "reference"}
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _DEDUP_SIMILARITY = 0.90  # >= this vs an existing memory -> treat as duplicate
+_EPISODE_DEDUP_SIMILARITY = 0.92  # >= this vs an existing episode's narrative -> skip as a repeat
+
+# Cold-storage tier: memories older than this with barely-any access get
+# archived (still searchable on demand, excluded from default context).
+_ARCHIVE_OLDER_THAN_DAYS = 90
+_ARCHIVE_MAX_ACCESS_COUNT = 0
 
 _EXTRACTION_SYSTEM_PROMPT = """\
 You review recent question/answer exchanges between a user and their personal assistant and extract durable, worth-remembering knowledge — the way a sharp human assistant builds up a picture of someone and their world, connecting things over time rather than keeping a flat list.
@@ -370,8 +381,15 @@ def _consolidate() -> None:
         if ea and eb:
             store.add_relation(ea, eb, str(rel.get("kind") or "related_to").strip())
 
-    # episodes — narrative arcs worth remembering as stories
+    # episodes — narrative arcs worth remembering as stories. Deduped against
+    # existing episodes (and against ones already inserted THIS run) so the
+    # same work-arc extracted slightly differently across separate
+    # consolidation passes doesn't pile up as near-identical stories forever —
+    # a previously known, accepted gap ("no dedup of near-identical episodes
+    # across runs").
+    existing_episodes = store.all_episodes()  # includes embeddings
     episodes_saved = 0
+    episodes_skipped_dup = 0
     for ep in parsed.get("episodes", []):
         if not isinstance(ep, dict):
             continue
@@ -380,14 +398,23 @@ def _consolidate() -> None:
         if not title or not narrative:
             continue
         outcome = (ep.get("outcome") or "").strip()
+        emb = embed(f"{title}. {narrative} {outcome}")
+        if emb is not None and any(
+            e.get("embedding") and _cosine(emb, e["embedding"]) >= _EPISODE_DEDUP_SIMILARITY
+            for e in existing_episodes
+        ):
+            episodes_skipped_dup += 1
+            continue
         ent_ids = []
         for name in ep.get("entities") or []:
             eid = store.get_or_create_entity(str(name).strip())
             if eid is not None:
                 ent_ids.append(eid)
-        emb = embed(f"{title}. {narrative} {outcome}")
-        if store.insert_episode(title, narrative, outcome, emb, ent_ids, None, None) is not None:
+        new_id = store.insert_episode(title, narrative, outcome, emb, ent_ids, None, None)
+        if new_id is not None:
             episodes_saved += 1
+            if emb is not None:
+                existing_episodes.append({"id": new_id, "embedding": emb})
 
     # lessons — durable "how to actually do this" knowledge mined from the
     # tool calls, so a pathway found once isn't rediscovered every time.
@@ -413,12 +440,22 @@ def _consolidate() -> None:
     # procedural learning — mine recurring tool-workflows from the action log
     mine_procedures()
 
+    # Maintenance: keep mined/free-text knowledge tidy, and move the truly
+    # stale into cold storage — cheap, no LLM call, safe to run every pass.
+    lessons_merged = store.dedupe_lessons()
+    procedures_merged = store.dedupe_procedures()
+    archived = store.archive_stale_memories(
+        older_than_days=_ARCHIVE_OLDER_THAN_DAYS, max_access_count=_ARCHIVE_MAX_ACCESS_COUNT
+    )
+
     store.advance_consolidation_marker(max_id)
     print(
         f"[memory] consolidated {len(exchanges)} exchange(s): {saved} memor"
         f"{'y' if saved == 1 else 'ies'}, {len(touched_entities)} entit"
-        f"{'y' if len(touched_entities) == 1 else 'ies'} touched, {episodes_saved} episode(s), "
-        f"{lessons_saved} lesson(s)",
+        f"{'y' if len(touched_entities) == 1 else 'ies'} touched, {episodes_saved} episode(s) "
+        f"({episodes_skipped_dup} dup skipped), {lessons_saved} lesson(s); maintenance: "
+        f"{lessons_merged} lesson(s)/{procedures_merged} procedure(s) deduped, {archived} memor"
+        f"{'y' if archived == 1 else 'ies'} archived",
         file=sys.stderr,
     )
 

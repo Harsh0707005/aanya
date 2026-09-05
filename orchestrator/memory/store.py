@@ -1,4 +1,6 @@
 import contextlib
+import difflib
+import json
 import os
 import sys
 import threading
@@ -512,6 +514,39 @@ def delete_memory(memory_id: int) -> bool:
     finally:
         conn.close()
 
+
+def archive_stale_memories(older_than_days: int = 90, max_access_count: int = 0) -> int:
+    """Move old, rarely-used memories into the archive tier: excluded from
+    default retrieval/context (`all_memories()`, `keyword_search()`,
+    `entity_neighborhood()` all default to hiding them) but never deleted —
+    still fully searchable on demand via `include_archived=True`. Never
+    touches an already-superseded row (already hidden by that mechanism) or
+    anything genuinely used recently. One bulk UPDATE, run periodically from
+    consolidation. Returns how many rows were archived."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memories SET archived = true "
+                "WHERE archived = false AND superseded_by IS NULL "
+                "AND created_at < now() - (%s || ' days')::interval "
+                "AND access_count <= %s "
+                "AND (last_accessed_at IS NULL "
+                "     OR last_accessed_at < now() - (%s || ' days')::interval)",
+                (older_than_days, max_access_count, older_than_days),
+            )
+            n = cur.rowcount
+        conn.commit()
+        return n
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to archive stale memories: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
+
 def touch_memories(memory_ids: list[int]) -> None:
     """Record that these memories were just retrieved (usage-based ranking)."""
     if not memory_ids:
@@ -965,6 +1000,70 @@ def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
     finally:
         conn.close()
 
+
+def dedupe_lessons(similarity: float = 0.85) -> int:
+    """Merge near-duplicate lessons for the same tool.
+
+    Lessons are free text extracted independently across many consolidation
+    runs, so the same correction can be recorded with slightly different
+    phrasing each time (unlike procedures, which are keyed by an exact,
+    machine-generated string) — the existing UNIQUE(tool_name, lesson)
+    constraint only catches byte-identical repeats. Pure string similarity
+    (difflib), no embeddings/network call: lesson text is short and
+    mechanical, so this is cheap enough to run every consolidation pass.
+
+    Within each tool, rows are considered oldest-canonical-first (highest
+    support, then lowest id); each later lesson that's near-identical to an
+    already-kept one is merged into it (support summed) and deleted. Returns
+    how many rows were merged away."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, tool_name, lesson, support_count FROM lessons "
+                "ORDER BY tool_name, support_count DESC, id"
+            )
+            rows = cur.fetchall()
+        by_tool: dict[str, list[dict]] = {}
+        for id_, tool, lesson, support in rows:
+            by_tool.setdefault(tool, []).append({"id": id_, "lesson": lesson, "support": support})
+
+        to_delete: list[int] = []
+        to_bump: dict[int, int] = {}
+        for _tool, items in by_tool.items():
+            kept: list[dict] = []
+            for item in items:
+                match = next(
+                    (k for k in kept
+                     if difflib.SequenceMatcher(None, k["lesson"], item["lesson"]).ratio() >= similarity),
+                    None,
+                )
+                if match is None:
+                    kept.append(item)
+                else:
+                    to_delete.append(item["id"])
+                    to_bump[match["id"]] = to_bump.get(match["id"], 0) + item["support"]
+
+        if not to_delete:
+            return 0
+        with conn.cursor() as cur:
+            for keep_id, extra in to_bump.items():
+                cur.execute(
+                    "UPDATE lessons SET support_count = support_count + %s WHERE id = %s",
+                    (extra, keep_id),
+                )
+            cur.execute("DELETE FROM lessons WHERE id = ANY(%s)", (to_delete,))
+        conn.commit()
+        return len(to_delete)
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to dedupe lessons: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
+
 def tool_usage_weights(half_life_days: float = 14.0, lookback_days: int = 120) -> dict:
     """How much each tool has been used lately, as {tool_name: weight}.
 
@@ -1302,6 +1401,62 @@ def record_procedure(steps_json: str) -> None:
         pass
     finally:
         conn.close()
+
+
+def dedupe_procedures() -> int:
+    """Merge procedure rows whose step lists are the same sequence but ended
+    up as different literal JSON strings (e.g. inconsistent key/whitespace
+    formatting from an older writer). `record_procedure` upserts on exact
+    string equality (UNIQUE(steps)), so this only catches rows that decode to
+    an identical list of steps without being byte-identical — cheap
+    insurance, not expected to find much on a table written by one consistent
+    `json.dumps` call site. Returns how many rows were merged away."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, steps, support_count, last_seen_at FROM procedures ORDER BY id")
+            rows = cur.fetchall()
+        canonical: dict[str, dict] = {}
+        to_delete: list[int] = []
+        to_update: dict[int, tuple[int, object]] = {}
+        for id_, steps, support, last_seen in rows:
+            try:
+                parsed = json.loads(steps)
+            except (TypeError, ValueError):
+                continue
+            key = json.dumps(parsed)
+            existing = canonical.get(key)
+            if existing is None:
+                canonical[key] = {"id": id_, "last_seen": last_seen}
+                continue
+            to_delete.append(id_)
+            prev_support, prev_seen = to_update.get(existing["id"], (0, existing["last_seen"]))
+            if prev_seen and last_seen:
+                newest = max(prev_seen, last_seen)
+            else:
+                newest = prev_seen or last_seen
+            to_update[existing["id"]] = (prev_support + support, newest)
+
+        if not to_delete:
+            return 0
+        with conn.cursor() as cur:
+            for keep_id, (extra_support, newest_seen) in to_update.items():
+                cur.execute(
+                    "UPDATE procedures SET support_count = support_count + %s, "
+                    "last_seen_at = GREATEST(last_seen_at, %s) WHERE id = %s",
+                    (extra_support, newest_seen, keep_id),
+                )
+            cur.execute("DELETE FROM procedures WHERE id = ANY(%s)", (to_delete,))
+        conn.commit()
+        return len(to_delete)
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to dedupe procedures: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
 
 def reset_procedures() -> int:
     """Drop every mined procedure and rewind the mining marker so the action

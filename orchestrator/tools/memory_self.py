@@ -34,15 +34,16 @@ def _remember(content: str, type: str = "user", entities=None) -> str:
     return f"Saved to memory (#{mem_id}){tail}."
 
 
-def _search_memory(query: str) -> str:
+def _search_memory(query: str, include_archived: bool = False) -> str:
     query = (query or "").strip()
     if not query:
         return "error: provide something to search for"
-    hits = retrieval.retrieve(query, top_k=10)
+    hits = retrieval.retrieve(query, top_k=10, include_archived=bool(include_archived))
     if not hits:
         return "No matching memories."
     lines = [
-        f"#{m['id']} ({m['type']}, confidence {float(m.get('confidence') or 0.7):.1f}): {m['content']}"
+        f"#{m['id']} ({m['type']}, confidence {float(m.get('confidence') or 0.7):.1f}"
+        f"{', archived' if m.get('archived') else ''}): {m['content']}"
         for m in hits
     ]
     return "\n".join(lines)
@@ -105,11 +106,19 @@ register(Tool(
         "Search your own long-term memory and get matching facts back WITH their #ids. Use it to "
         "check what you already know about something, or to find the id of a memory you need to "
         "update or forget. Returns the most relevant memories (hybrid semantic + keyword + entity "
-        "search), each with its id, type, and confidence."
+        "search, reranked by recency/usage/confidence), each with its id, type, and confidence. "
+        "Old, rarely-used memories are moved to a cold-storage tier and excluded by default — pass "
+        "include_archived=true if the user is explicitly asking about something from long ago."
     ),
     parameters={
         "type": "object",
-        "properties": {"query": {"type": "string", "description": "What to look for in memory."}},
+        "properties": {
+            "query": {"type": "string", "description": "What to look for in memory."},
+            "include_archived": {
+                "type": "boolean",
+                "description": "Also search old, rarely-used memories that have been archived. Default false.",
+            },
+        },
         "required": ["query"],
     },
     handler=_search_memory,
