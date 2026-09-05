@@ -1,23 +1,40 @@
 """Hybrid, entity-aware memory retrieval.
 
-Replaces pure cosine-only recall with a fusion of complementary signals, so a
-vague query ("how's the food thing going") or one with an exact token
-("zqfwplonk_config") both surface the right memories — something neither
-semantic nor keyword search does well alone:
+Two-stage pipeline, the shape real search systems use once a single scoring
+formula stops being enough to trust: (1) cheap candidate generation from
+several independent signals, fused by reciprocal-rank fusion (RRF) so no one
+signal's raw scale dominates just because it happens to be numerically bigger;
+then (2) a feature-weighted rerank of that candidate pool using signals that
+only make sense to compare *within* a shortlist (semantic similarity, keyword
+match, entity overlap, recency, usage, confidence, type). Everything stays
+pure Python/numpy over the ~2-3k rows this project actually has — no pgvector,
+no new infrastructure — so it's fast enough to run on every turn.
 
   1. Entity resolution — if the query names/aliases an entity, pull EVERYTHING
      attached to it plus everything one hop away in the graph (the "connect the
      dots" path), regardless of raw similarity to the vague phrasing.
   2. Semantic — cosine similarity of the query embedding vs. every current
-     memory (in Python, numpy — same as before).
+     memory (in Python, numpy).
   3. Keyword — Postgres full-text over memory content (catches exact tokens).
-  4. Recency & confidence — newer, higher-confidence, and previously-useful
-     memories get a boost.
+  4. Recency — exponential decay on last_accessed_at (falling back to
+     created_at for a memory that's never been retrieved), so a fact touched
+     last week outranks one from months ago even at equal semantic score.
+  5. Usage — log(1+access_count), so memories that have actually proven useful
+     before get a nudge over ones that merely exist.
+  6. Confidence & type priors — user-stated facts and corrections/confirmed-
+     approaches ("feedback"-type memories, this project's closest analog to a
+     durable lesson) outweigh weaker inferences; a caller executing a tool can
+     pass context="tool" to lean further into that.
 
-Scores from each signal are min-max normalized and combined with weights, then
-the top-K are returned. Everything degrades gracefully: no embeddings key, no
+Superseded and archived memories are excluded by default (a caller can pass
+include_superseded/include_archived to search history or the cold-storage
+tier on demand) and, when explicitly included, are strongly penalized rather
+than ranked normally. Everything degrades gracefully: no embeddings key, no
 DB, or no entities each just drops that signal.
 """
+
+import math
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -25,19 +42,53 @@ from . import store
 from .embeddings import embed
 
 _TOP_K = 6
-_MIN_SCORE = 0.18  # combined-score floor to include a memory at all
 
-# Signal weights (do not need to sum to 1 — they're relative).
+# The gate that decides whether a memory has genuine relevance at all — NOT
+# the pool-relative min-max normalization used for ranking below (min-max over
+# a large, always-populated pool always stretches whatever the top item is to
+# 1.0, so it can never by itself tell "genuinely related" apart from "merely
+# the least-unrelated thing in ~2,700 rows" — measured directly: a totally
+# unrelated query like "what is the boiling point of water" surfaced eight
+# confident-looking WhatsApp/project memories at combined scores >2.0 before
+# this gate existed). A memory only counts as relevant if it clears an
+# ABSOLUTE raw-cosine floor, or matched full-text search, or came in via the
+# entity graph — reusing this project's own originally-calibrated semantic
+# floor (0.3, from the pre-hybrid design) rather than inventing a new number.
+# Measured on real data: an unrelated query's best raw cosine tops out
+# ~0.12-0.20, while genuinely relevant queries cluster 0.32-0.74+.
+_MIN_RAW_COSINE = 0.30
+
+# Stage-1 candidate generation: how many items each ranked list contributes,
+# and how many candidates survive RRF fusion into the stage-2 rerank pool.
+_CANDIDATE_POOL = 150
+_RRF_K = 60  # standard RRF damping constant
+
+# Stage-2 rerank weights (do not need to sum to 1 — they're relative).
 _W_SEMANTIC = 1.0
 _W_KEYWORD = 0.7
 _W_ENTITY = 1.1   # a graph hit is a strong signal of relevance
-_W_RECENCY = 0.25
+_W_RECENCY = 0.4
+_W_ACCESS = 0.3
 _W_CONFIDENCE = 0.35
+
+_RECENCY_HALF_LIFE_DAYS = 21.0  # within the 14-30 day range asked for
+_ACCESS_LOG_CAP = 50  # soft normalization cap for log1p(access_count)
+
+_SUPERSEDED_PENALTY = -5.0  # dominates the score when explicitly included
+_ARCHIVED_PENALTY = -3.0
+
+# Type priors: which memory TYPES matter more by default, and how that shifts
+# when the caller is about to act (context="tool"/"tool_execution") — a
+# "feedback" memory (a correction, or an approach confirmed correct) is this
+# project's closest analog to a durable lesson, so it leans harder there.
+_TYPE_PRIORS = {"user": 1.0, "project": 1.0, "feedback": 1.15, "reference": 0.85}
+_TYPE_PRIORS_TOOL_CONTEXT = {"user": 0.9, "project": 1.0, "feedback": 1.35, "reference": 1.0}
 
 
 def _cosine_scores(query_embedding, memories: dict) -> dict:
-    """memory_id -> cosine similarity in [0,1]-ish, for memories that have a
-    usable embedding."""
+    """memory_id -> raw cosine similarity, for memories that have a usable
+    embedding. Not normalized — used both as a stable ranking key for stage-1
+    candidate generation and as an input to stage-2 normalization."""
     q = np.asarray(query_embedding, dtype=np.float32)
     qn = np.linalg.norm(q)
     if qn == 0:
@@ -45,7 +96,10 @@ def _cosine_scores(query_embedding, memories: dict) -> dict:
     out = {}
     for m in memories.values():
         emb = m.get("embedding")
-        if not emb:
+        if not emb or len(emb) != q.shape[0]:
+            # A dimension mismatch means this row was embedded by a different
+            # model (e.g. an embeddings-model migration) — skip rather than
+            # crash the whole retrieval call over one incomparable vector.
             continue
         v = np.asarray(emb, dtype=np.float32)
         vn = np.linalg.norm(v)
@@ -65,27 +119,38 @@ def _normalize(scores: dict) -> dict:
     return {k: (v - lo) / (hi - lo) for k, v in scores.items()}
 
 
-def _recency_scores(memories: dict) -> dict:
-    """More-recent memories score higher; unknown timestamps score neutral."""
-    out = {}
-    times = []
-    for m in memories.values():
-        ts = m.get("created_at")
-        if ts is not None:
-            times.append(ts.timestamp())
-    if not times:
-        return {}
-    lo, hi = min(times), max(times)
-    span = hi - lo
-    for m in memories.values():
-        ts = m.get("created_at")
-        if ts is None:
-            out[m["id"]] = 0.5
-        elif span < 1e-9:
-            out[m["id"]] = 1.0
-        else:
-            out[m["id"]] = (ts.timestamp() - lo) / span
-    return out
+def _rrf_fuse(ranked_lists: list[list[int]], k: int = _RRF_K) -> dict[int, float]:
+    """Reciprocal-rank fusion: each list contributes 1/(k + rank) per member
+    it ranks, summed across lists. A memory that shows up near the top of
+    several independent signals rises even if no single signal's raw score
+    would have put it first — and no signal's scale (a cosine in [-1,1] vs. a
+    ts_rank that can be arbitrarily small) gets to dominate just by being
+    numerically bigger, which a raw weighted sum over raw scores is prone to."""
+    scores: dict[int, float] = {}
+    for lst in ranked_lists:
+        for rank, mid in enumerate(lst):
+            scores[mid] = scores.get(mid, 0.0) + 1.0 / (k + rank + 1)
+    return scores
+
+
+def _recency_score(m: dict, half_life_days: float = _RECENCY_HALF_LIFE_DAYS) -> float:
+    """Exponential decay on last_accessed_at (or created_at if it's never been
+    retrieved) — a memory touched last week scores far higher than one from
+    months ago, unlike a flat min-max normalization over created_at alone."""
+    ts = m.get("last_accessed_at") or m.get("created_at")
+    if ts is None:
+        return 0.5
+    age_days = (datetime.now(timezone.utc) - ts).total_seconds() / 86400.0
+    age_days = max(0.0, age_days)
+    return 0.5 ** (age_days / half_life_days)
+
+
+def _access_score(m: dict, cap: int = _ACCESS_LOG_CAP) -> float:
+    """log(1+access_count), soft-normalized against a fixed reference (never
+    the pool's own max — that would make a single lightly-used candidate look
+    maximally "proven" whenever nothing in the pool has real usage yet)."""
+    count = m.get("access_count") or 0
+    return min(1.0, math.log1p(max(0, count)) / math.log1p(cap))
 
 
 def retrieve(
@@ -93,67 +158,106 @@ def retrieve(
     top_k: int = _TOP_K,
     q_emb: list | None = None,
     seed_entities: list[dict] | None = None,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+    context: str | None = None,
 ) -> list[dict]:
     """Return the most relevant current memories for `query` as dicts (with a
-    'score'), fusing all signals. Empty if the store is unavailable/empty.
+    'score' and 'entity_ids'), fusing all signals. Empty if the store is
+    unavailable/empty.
 
     `q_emb` and `seed_entities` let a caller that has ALREADY computed them
     hand them in. Embedding is a network round trip (~350ms), so recomputing it
     for the same string is pure latency on the critical path.
+
+    `include_superseded`/`include_archived` opt into history / the cold-
+    storage tier for an explicit on-demand search — those rows are still
+    strongly penalized in ranking even when included, so they only surface
+    ahead of an active memory if nothing else is remotely relevant.
+
+    `context` (e.g. "tool"/"tool_execution") shifts the type priors toward
+    corrections/confirmed-approaches ("feedback"-type memories) when the
+    caller is about to act rather than just converse.
     """
-    all_mem = store.all_memories()
+    all_mem = store.all_memories(include_superseded=include_superseded, include_archived=include_archived)
     if not all_mem:
         return []
     by_id = {m["id"]: m for m in all_mem}
 
-    # --- signal 1: entity graph ---
+    # --- signal: entity graph (seeds stage-1 AND is force-included later) ---
     entity_hits: set[int] = set()
     if seed_entities is None:
         seed_entities = store.resolve_entities(query)
     matched_entity_ids = [e["id"] for e in seed_entities]
     if matched_entity_ids:
-        _all_ids, graph_mems = store.entity_neighborhood(matched_entity_ids)
+        _all_ids, graph_mems = store.entity_neighborhood(matched_entity_ids, include_archived=include_archived)
         for m in graph_mems:
-            by_id.setdefault(m["id"], m)  # ensure it's scorable even if edge-case-filtered
+            by_id.setdefault(m["id"], m)
             entity_hits.add(m["id"])
 
-    # --- signal 2: semantic ---
+    # --- signal: semantic (raw cosine over EVERY current memory) ---
     if q_emb is None:
         q_emb = embed(query)
-    semantic = _normalize(_cosine_scores(q_emb, by_id)) if q_emb is not None else {}
+    cosine = _cosine_scores(q_emb, by_id) if q_emb is not None else {}
+    semantic_ranked = [mid for mid, _ in sorted(cosine.items(), key=lambda kv: kv[1], reverse=True)]
 
-    # --- signal 3: keyword ---
-    kw_rows = store.keyword_search(query)
+    # --- signal: keyword (already rank-ordered by Postgres) ---
+    kw_rows = store.keyword_search(
+        query, limit=_CANDIDATE_POOL,
+        include_superseded=include_superseded, include_archived=include_archived,
+    )
     for m in kw_rows:
         by_id.setdefault(m["id"], m)
-    keyword = _normalize({m["id"]: m.get("text_rank", 0.0) for m in kw_rows})
+    keyword_ranked = [m["id"] for m in kw_rows]
+    text_rank_map = {m["id"]: m.get("text_rank", 0.0) for m in kw_rows}
 
-    # --- signals 4/5: recency & confidence ---
-    recency = _recency_scores(by_id)
-    confidence = {m["id"]: float(m.get("confidence") or 0.7) for m in by_id.values()}
+    # --- stage 1: RRF-fuse the three ranked lists into a candidate pool ---
+    rrf_scores = _rrf_fuse([semantic_ranked[:_CANDIDATE_POOL], keyword_ranked, list(entity_hits)])
+    if not rrf_scores and not entity_hits:
+        return []
+    candidate_ids = {mid for mid, _ in sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True)[:_CANDIDATE_POOL]}
+    candidate_ids |= entity_hits  # entity hits always survive into the rerank pool
 
-    # --- fuse ---
+    # --- stage 2: feature-weighted rerank, normalized within the pool ---
+    semantic_n = _normalize({mid: cosine.get(mid, 0.0) for mid in candidate_ids})
+    keyword_n = _normalize({mid: text_rank_map.get(mid, 0.0) for mid in candidate_ids})
+    priors = _TYPE_PRIORS_TOOL_CONTEXT if context in ("tool", "tool_execution") else _TYPE_PRIORS
+
     scored: dict[int, float] = {}
-    for mid, m in by_id.items():
-        s = (
-            _W_SEMANTIC * semantic.get(mid, 0.0)
-            + _W_KEYWORD * keyword.get(mid, 0.0)
-            + _W_ENTITY * (1.0 if mid in entity_hits else 0.0)
-            + _W_RECENCY * recency.get(mid, 0.0)
-            + _W_CONFIDENCE * confidence.get(mid, 0.0)
+    for mid in candidate_ids:
+        m = by_id[mid]
+        is_entity_hit = mid in entity_hits
+        is_keyword_hit = mid in text_rank_map
+        is_semantic_hit = cosine.get(mid, 0.0) >= _MIN_RAW_COSINE
+        if not (is_entity_hit or is_keyword_hit or is_semantic_hit):
+            # In the candidate pool via RRF noise only (e.g. it happened to be
+            # in the raw top-150 by cosine even though that cosine is nowhere
+            # near genuinely related) — no real relevance signal, drop it.
+            continue
+        relevance = (
+            _W_SEMANTIC * semantic_n.get(mid, 0.0)
+            + _W_KEYWORD * keyword_n.get(mid, 0.0)
+            + _W_ENTITY * (1.0 if is_entity_hit else 0.0)
         )
+        boost = (
+            _W_RECENCY * _recency_score(m)
+            + _W_ACCESS * _access_score(m)
+            + _W_CONFIDENCE * float(m.get("confidence") or 0.7)
+        )
+        s = (relevance + boost) * priors.get(m.get("type"), 1.0)
+        if m.get("superseded_by") is not None:
+            s += _SUPERSEDED_PENALTY
+        if m.get("archived"):
+            s += _ARCHIVED_PENALTY
         scored[mid] = s
 
     ranked = sorted(scored.items(), key=lambda kv: kv[1], reverse=True)
-    # Entity-graph hits are always worth including even below the generic floor;
-    # otherwise apply the floor so unrelated queries surface nothing.
-    picked = [
-        (mid, sc) for mid, sc in ranked
-        if sc >= _MIN_SCORE or mid in entity_hits
-    ][:top_k]
+    picked = ranked[:top_k]
 
-    store.touch_memories([mid for mid, _ in picked])
-    return [{**by_id[mid], "score": sc} for mid, sc in picked]
+    picked_ids = [mid for mid, _ in picked]
+    store.touch_memories(picked_ids)
+    entity_map = store.entities_for_memories(picked_ids)
+    return [{**by_id[mid], "score": sc, "entity_ids": entity_map.get(mid, [])} for mid, sc in picked]
 
 
 def relevant_episodes(

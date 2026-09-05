@@ -58,6 +58,11 @@ ALTER TABLE memories ADD COLUMN IF NOT EXISTS superseded_by INTEGER;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_until TIMESTAMPTZ;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS access_count INTEGER NOT NULL DEFAULT 0;
+-- archived: the "cold storage" tier for old, rarely-touched memories — still
+-- fully searchable on demand (include_archived=True), but excluded from the
+-- default per-turn context so a fact nobody has needed in months doesn't
+-- keep spending prompt budget forever. Set by consolidate.archive_stale_memories().
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT false;
 -- Full-text index for the keyword half of hybrid retrieval (built-in, no dep).
 CREATE INDEX IF NOT EXISTS memories_fts_idx ON memories USING gin (to_tsvector('english', content));
 
@@ -386,27 +391,36 @@ def get_exchange(exchange_id: int) -> dict | None:
         conn.close()
 
 
-_MEMORY_COLS = "id, type, content, embedding, confidence, superseded_by, valid_until, created_at"
+_MEMORY_COLS_LIST = [
+    "id", "type", "content", "embedding", "confidence", "superseded_by",
+    "valid_until", "created_at", "last_accessed_at", "access_count", "archived",
+]
+_MEMORY_COLS = ", ".join(_MEMORY_COLS_LIST)
 
 
 def _row_to_memory(r) -> dict:
-    return {
-        "id": r[0], "type": r[1], "content": r[2], "embedding": r[3],
-        "confidence": r[4], "superseded_by": r[5], "valid_until": r[6], "created_at": r[7],
-    }
+    return dict(zip(_MEMORY_COLS_LIST, r))
 
 
-def all_memories(include_superseded: bool = False) -> list[dict]:
-    """Every current memory. By default excludes superseded/expired ones so
-    retrieval only sees what's currently true; pass include_superseded to see
-    the full history."""
+def _memory_where(include_superseded: bool, include_archived: bool) -> str:
+    clauses = []
+    if not include_superseded:
+        clauses.append("superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now())")
+    if not include_archived:
+        clauses.append("archived = false")
+    return (" WHERE " + " AND ".join(clauses)) if clauses else ""
+
+
+def all_memories(include_superseded: bool = False, include_archived: bool = False) -> list[dict]:
+    """Every current memory. By default excludes superseded/expired/archived
+    ones so retrieval only sees what's currently true and actively relevant;
+    pass include_superseded/include_archived to see the full history or to
+    search on demand into the cold-storage tier."""
     conn = _connect()
     if conn is None:
         return []
     try:
-        where = "" if include_superseded else (
-            " WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now())"
-        )
+        where = _memory_where(include_superseded, include_archived)
         with conn.cursor() as cur:
             cur.execute(f"SELECT {_MEMORY_COLS} FROM memories{where}")
             rows = cur.fetchall()
@@ -498,7 +512,6 @@ def delete_memory(memory_id: int) -> bool:
     finally:
         conn.close()
 
-
 def touch_memories(memory_ids: list[int]) -> None:
     """Record that these memories were just retrieved (usage-based ranking)."""
     if not memory_ids:
@@ -520,21 +533,27 @@ def touch_memories(memory_ids: list[int]) -> None:
         conn.close()
 
 
-def keyword_search(query_text: str, limit: int = 20) -> list[dict]:
+def keyword_search(
+    query_text: str,
+    limit: int = 20,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+) -> list[dict]:
     """Postgres full-text (BM25-ish) search over current memory content — the
     keyword half of hybrid retrieval, catching exact tokens semantic search
-    misses. Returns memories with a 'text_rank' score."""
+    misses. Returns memories with a 'text_rank' score, ordered by rank desc."""
     conn = _connect()
     if conn is None or not query_text.strip():
         return []
     try:
+        where = _memory_where(include_superseded, include_archived)
+        joiner = " AND " if where else " WHERE "
         with conn.cursor() as cur:
             cur.execute(
                 f"SELECT {_MEMORY_COLS}, "
                 "ts_rank(to_tsvector('english', content), plainto_tsquery('english', %s)) AS rank "
-                "FROM memories "
-                "WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now()) "
-                "AND to_tsvector('english', content) @@ plainto_tsquery('english', %s) "
+                f"FROM memories{where}{joiner}"
+                "to_tsvector('english', content) @@ plainto_tsquery('english', %s) "
                 "ORDER BY rank DESC LIMIT %s",
                 (query_text, query_text, limit),
             )
@@ -542,7 +561,7 @@ def keyword_search(query_text: str, limit: int = 20) -> list[dict]:
         out = []
         for r in rows:
             m = _row_to_memory(r)
-            m["text_rank"] = float(r[8])
+            m["text_rank"] = float(r[-1])  # ts_rank is always the last selected column
             out.append(m)
         return out
     except Exception as exc:
@@ -688,7 +707,9 @@ def resolve_entities(text: str) -> list[dict]:
         conn.close()
 
 
-def entity_neighborhood(entity_ids: list[int]) -> tuple[list[int], list[dict]]:
+def entity_neighborhood(
+    entity_ids: list[int], include_archived: bool = False
+) -> tuple[list[int], list[dict]]:
     """Given seed entity ids, return (all_entity_ids_incl_one_hop, current
     memories attached to any of them). This is the graph traversal behind
     'the food thing' surfacing everything one hop away."""
@@ -706,11 +727,12 @@ def entity_neighborhood(entity_ids: list[int]) -> tuple[list[int], list[dict]]:
             )
             hops = [r[0] for r in cur.fetchall()]
             all_ids = list(dict.fromkeys(list(entity_ids) + hops))
+            archived_clause = "" if include_archived else "AND m.archived = false "
             cur.execute(
                 f"SELECT DISTINCT {', '.join('m.' + c for c in _MEMORY_COLS.split(', '))} "
                 "FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
                 "WHERE me.entity_id = ANY(%s) AND m.superseded_by IS NULL "
-                "AND (m.valid_until IS NULL OR m.valid_until > now())",
+                "AND (m.valid_until IS NULL OR m.valid_until > now()) " + archived_clause,
                 (all_ids,),
             )
             mems = [_row_to_memory(r) for r in cur.fetchall()]
@@ -718,6 +740,32 @@ def entity_neighborhood(entity_ids: list[int]) -> tuple[list[int], list[dict]]:
     except Exception as exc:
         print(f"[orchestrator] warning: entity_neighborhood failed: {exc}", file=sys.stderr)
         return list(entity_ids), []
+    finally:
+        conn.close()
+
+
+def entities_for_memories(memory_ids: list[int]) -> dict[int, list[int]]:
+    """{memory_id: [entity_id, ...]} for the given memories — used by context
+    assembly to dedupe/cap contributions per entity."""
+    ids = [i for i in (memory_ids or []) if i is not None]
+    if not ids:
+        return {}
+    conn = _connect()
+    if conn is None:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT memory_id, entity_id FROM memory_entities WHERE memory_id = ANY(%s)",
+                (ids,),
+            )
+            rows = cur.fetchall()
+        out: dict[int, list[int]] = {}
+        for mid, eid in rows:
+            out.setdefault(mid, []).append(eid)
+        return out
+    except Exception:
+        return {}
     finally:
         conn.close()
 
@@ -916,7 +964,6 @@ def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
         return []
     finally:
         conn.close()
-
 
 def tool_usage_weights(half_life_days: float = 14.0, lookback_days: int = 120) -> dict:
     """How much each tool has been used lately, as {tool_name: weight}.
@@ -1255,7 +1302,6 @@ def record_procedure(steps_json: str) -> None:
         pass
     finally:
         conn.close()
-
 
 def reset_procedures() -> int:
     """Drop every mined procedure and rewind the mining marker so the action
