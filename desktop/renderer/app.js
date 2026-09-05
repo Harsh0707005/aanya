@@ -161,6 +161,7 @@
     });
 
     $('#convo-list').addEventListener('scroll', () => {
+      closeCtxMenu();
       const el = $('#convo-list');
       if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) {
         if (state.hasMore && !state.loadingList) loadConversations(false);
@@ -318,6 +319,7 @@
   }
 
   function renderConvoList() {
+    closeCtxMenu();
     const list = $('#convo-list');
     list.innerHTML = '';
     let rows = state.conversations;
@@ -351,8 +353,10 @@
     btn.dataset.id = c.id;
     btn.innerHTML =
       `<span class="ci-title">${escapeHtml(c.title || 'New conversation')}</span>` +
-      `<span class="ci-time">${relTime(c.updated_at)}</span>` +
-      `<span class="ci-more" title="More">${Icons.more()}</span>`;
+      `<span class="ci-meta">` +
+        `<span class="ci-time">${relTime(c.updated_at)}</span>` +
+        `<span class="ci-more" title="More">${Icons.more()}</span>` +
+      `</span>`;
     btn.addEventListener('click', (e) => {
       if (e.target.closest('.ci-more')) return;
       openConversation(c.id);

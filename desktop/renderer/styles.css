@@ -197,11 +197,12 @@ button {
   gap: 8px;
   width: 100%;
   text-align: left;
-  padding: 8px 14px 8px 10px;
+  padding: 8px 10px;
   border-radius: 6px;
   margin-bottom: 2px;
   cursor: pointer;
   border-left: 2px solid transparent;
+  overflow: hidden;
 }
 .convo-item:hover { background: var(--hover); }
 .convo-item.active {
@@ -224,21 +225,33 @@ button {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
-  .convo-item .ci-more {
-  display: grid;
-  opacity: 0;
-  width: 24px;
-  height: 24px;
+  .convo-item {
+  height: 36px;
+  padding: 8px 10px;
+}
+.convo-item .ci-meta {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: 8px;
+}
+.convo-item .ci-more {
+  display: none;
+  width: 22px;
+  height: 22px;
   border-radius: 6px;
   place-items: center;
   color: var(--text-dim);
   flex-shrink: 0;
-  transition: opacity .12s ease;
+}
+/* hover / open: swap timestamp text for the ⋯ button in the SAME slot */
+.convo-item:hover .ci-time,
+.convo-item:has(.ci-more.open) .ci-time {
+  display: none;
 }
 .convo-item:hover .ci-more,
-.convo-item .ci-more.open,
-.convo-item .ci-more:focus-visible {
-  opacity: 1;
+.convo-item .ci-more.open {
+  display: grid;
 }
 .convo-item .ci-more:hover { background: var(--line); color: var(--text); }
 .convo-item input.ci-rename {
