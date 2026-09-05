@@ -76,6 +76,10 @@ class CreateConversationRequest(BaseModel):
     title: str | None = None
 
 
+class RenameConversationRequest(BaseModel):
+    title: str
+
+
 @router.get("/conversations")
 def list_conversations(limit: int = 30, offset: int = 0) -> dict:
     """Real conversation threads only (not the voice 'day' groups — those
@@ -107,6 +111,56 @@ def create_conversation(payload: CreateConversationRequest) -> dict:
             detail="conversation store unavailable (is DATABASE_URL reachable?)",
         )
     return {"id": cid, "title": title}
+
+
+@router.patch("/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: str, payload: RenameConversationRequest
+) -> dict:
+    title = (payload.title or "").strip()
+    if not title or len(title) > 120:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="title must be 1–120 characters",
+        )
+    if conversations.get_conversation(conversation_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="conversation not found",
+        )
+    if not conversations.set_conversation_title(
+        conversation_id, title, source="user"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="conversation store unavailable (is DATABASE_URL reachable?)",
+        )
+    return {
+        "id": conversation_id,
+        "title": title,
+        "title_source": "user",
+    }
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str) -> dict:
+    result = conversations.delete_conversation(conversation_id)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="conversation store unavailable (is DATABASE_URL reachable?)",
+        )
+    deleted, detached = result
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="conversation not found",
+        )
+    return {
+        "deleted": True,
+        "id": conversation_id,
+        "detached_exchanges": detached,
+    }
 
 
 @router.get("/conversations/{conversation_id}/messages")

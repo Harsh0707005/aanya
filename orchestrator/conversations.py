@@ -186,6 +186,77 @@ def set_conversation_title(
         conn.close()
 
 
+def get_conversation(conversation_id: str) -> dict | None:
+    """Return one conversation row, or None when not found / DB unavailable."""
+    if not conversation_id:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, title_source, source, created_at, updated_at "
+                "FROM conversations WHERE id = %s",
+                (conversation_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {
+                "id": row[0],
+                "title": row[1],
+                "title_source": row[2],
+                "source": row[3],
+                "created_at": row[4],
+                "updated_at": row[5],
+            }
+    except Exception as exc:
+        print(f"[conversations] warning: failed to read conversation: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def delete_conversation(conversation_id: str) -> tuple[bool, int] | None:
+    """Delete the thread row and DETACH its exchanges (conversation_id = NULL).
+
+    Preserves the raw exchange log. One transaction.
+    Returns None when the store is unavailable, (False, 0) when no such
+    conversation, (True, n_detached) on success.
+    """
+    if not conversation_id:
+        return (False, 0)
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE exchanges SET conversation_id = NULL WHERE conversation_id = %s",
+                (conversation_id,),
+            )
+            n_detached = cur.rowcount
+            cur.execute(
+                "DELETE FROM conversations WHERE id = %s",
+                (conversation_id,),
+            )
+            deleted = cur.rowcount > 0
+        conn.commit()
+        if not deleted:
+            return (False, 0)
+        return (True, int(n_detached))
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[conversations] warning: failed to delete conversation: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
 def touch_conversation(conversation_id: str) -> None:
     """Bump updated_at — called when a new exchange lands in the thread."""
     if not conversation_id:

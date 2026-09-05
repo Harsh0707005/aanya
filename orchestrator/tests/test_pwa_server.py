@@ -63,6 +63,24 @@ def client(monkeypatch):
     yield TestClient(srv.app), srv
 
 
+@pytest.fixture
+def api_client(monkeypatch):
+    """Same as ``client`` but skips the Next export build.
+
+    Enough for conversation API tests (auth + router). The server already
+    falls back to ``client/`` when ``web/out`` is missing; the Next build
+    requirement on the shared ``client`` fixture is only needed for static
+    shell assertions.
+    """
+    monkeypatch.setenv("AANYA_API_TOKEN", TOKEN)
+    import orchestrator.server as srv
+
+    importlib.reload(srv)
+    srv._auth_failures.clear()
+    srv._locked_until.clear()
+    yield TestClient(srv.app), srv
+
+
 def _ip(n: int) -> dict:
     return {"X-Forwarded-For": f"10.0.2.{n}"}
 
@@ -525,6 +543,122 @@ def test_create_conversation_reports_db_outage(client, monkeypatch):
     monkeypatch.setattr(conversations, "create_conversation", lambda title, source: None)
     r = c.post("/conversations", json={"title": "x"}, headers={**GOOD, **_ip(5)})
     assert r.status_code == 503
+
+
+def test_rename_conversation_success(api_client, monkeypatch):
+    c, _srv = api_client
+    monkeypatch.setattr(
+        conversations,
+        "get_conversation",
+        lambda cid: {"id": cid, "title": "old", "title_source": "seed"},
+    )
+    seen = {}
+
+    def fake_set(cid, title, source="user"):
+        seen["cid"] = cid
+        seen["title"] = title
+        seen["source"] = source
+        return True
+
+    monkeypatch.setattr(conversations, "set_conversation_title", fake_set)
+    r = c.patch(
+        "/conversations/abc",
+        json={"title": "  Renamed Thread  "},
+        headers={**GOOD, **_ip(11)},
+    )
+    assert r.status_code == 200
+    assert r.json() == {
+        "id": "abc",
+        "title": "Renamed Thread",
+        "title_source": "user",
+    }
+    assert seen == {"cid": "abc", "title": "Renamed Thread", "source": "user"}
+
+
+def test_rename_conversation_rejects_blank_title(api_client, monkeypatch):
+    c, _srv = api_client
+    monkeypatch.setattr(
+        conversations,
+        "get_conversation",
+        lambda cid: {"id": cid, "title": "old"},
+    )
+    r = c.patch(
+        "/conversations/abc",
+        json={"title": "   "},
+        headers={**GOOD, **_ip(12)},
+    )
+    assert r.status_code == 400
+
+
+def test_rename_conversation_not_found(api_client, monkeypatch):
+    c, _srv = api_client
+    monkeypatch.setattr(conversations, "get_conversation", lambda cid: None)
+    r = c.patch(
+        "/conversations/missing",
+        json={"title": "Nope"},
+        headers={**GOOD, **_ip(13)},
+    )
+    assert r.status_code == 404
+
+
+def test_rename_conversation_reports_db_outage(api_client, monkeypatch):
+    c, _srv = api_client
+    monkeypatch.setattr(
+        conversations,
+        "get_conversation",
+        lambda cid: {"id": cid, "title": "old"},
+    )
+    monkeypatch.setattr(
+        conversations, "set_conversation_title", lambda *a, **k: False
+    )
+    r = c.patch(
+        "/conversations/abc",
+        json={"title": "Nope"},
+        headers={**GOOD, **_ip(14)},
+    )
+    assert r.status_code == 503
+
+
+def test_rename_conversation_requires_auth(api_client):
+    c, _srv = api_client
+    r = c.patch("/conversations/abc", json={"title": "x"}, headers=_ip(15))
+    assert r.status_code == 401
+
+
+def test_delete_conversation_success(api_client, monkeypatch):
+    c, _srv = api_client
+    monkeypatch.setattr(
+        conversations, "delete_conversation", lambda cid: (True, 3)
+    )
+    r = c.delete("/conversations/abc", headers={**GOOD, **_ip(16)})
+    assert r.status_code == 200
+    assert r.json() == {
+        "deleted": True,
+        "id": "abc",
+        "detached_exchanges": 3,
+    }
+
+
+def test_delete_conversation_not_found(api_client, monkeypatch):
+    c, _srv = api_client
+    monkeypatch.setattr(
+        conversations, "delete_conversation", lambda cid: (False, 0)
+    )
+    r = c.delete("/conversations/missing", headers={**GOOD, **_ip(17)})
+    assert r.status_code == 404
+
+
+def test_delete_conversation_reports_db_outage(api_client, monkeypatch):
+    c, _srv = api_client
+    monkeypatch.setattr(conversations, "delete_conversation", lambda cid: None)
+    r = c.delete("/conversations/abc", headers={**GOOD, **_ip(18)})
+    assert r.status_code == 503
+
+
+def test_delete_conversation_requires_auth(api_client):
+    c, _srv = api_client
+    r = c.delete("/conversations/abc", headers=_ip(19))
+    assert r.status_code == 401
 
 
 def test_get_conversation_messages(client, monkeypatch):

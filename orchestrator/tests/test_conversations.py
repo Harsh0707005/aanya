@@ -258,6 +258,61 @@ def test_set_conversation_title(clean_conv):
     assert match["title"] == "AI title"
 
 
+@requires_db
+def test_get_conversation(clean_conv):
+    track_cid, _ = clean_conv
+    cid = track_cid(conv.create_conversation("lookup-me", source="tui"))
+    row = conv.get_conversation(cid)
+    assert row is not None
+    assert row["id"] == cid
+    assert row["title"] == "lookup-me"
+    assert row["title_source"] == "seed"
+    assert row["source"] == "tui"
+    assert row["created_at"] is not None
+    assert row["updated_at"] is not None
+    assert conv.get_conversation(uuid.uuid4().hex) is None
+
+
+@requires_db
+def test_delete_conversation_detaches_exchanges(clean_conv):
+    track_cid, track_ex = clean_conv
+    cid = track_cid(conv.create_conversation("delete-me", source="tui"))
+    eids = []
+    for i in range(2):
+        eid = track_ex(
+            log_exchange(
+                "TestProvider",
+                "test",
+                f"q{i}",
+                f"a{i}",
+                source="tui",
+                conversation_id=cid,
+            )
+        )
+        assert eid is not None
+        eids.append(eid)
+
+    result = conv.delete_conversation(cid)
+    assert result == (True, 2)
+    assert conv.get_conversation(cid) is None
+    assert conv.conversation_exchanges(cid) == []
+
+    import psycopg
+
+    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, conversation_id FROM exchanges WHERE id = ANY(%s) ORDER BY id",
+                (eids,),
+            )
+            rows = cur.fetchall()
+    assert len(rows) == 2
+    assert {r[0] for r in rows} == set(eids)
+    assert all(r[1] is None for r in rows)
+
+    assert conv.delete_conversation(uuid.uuid4().hex) == (False, 0)
+
+
 def test_title_from_query_truncates():
     assert conv.title_from_query("hello world") == "hello world"
     long = "x" * 100
@@ -465,6 +520,8 @@ def test_store_degrades_without_database(monkeypatch):
         is None
     )
     assert conv.set_conversation_title("x", "y") is False
+    assert conv.get_conversation("x") is None
+    assert conv.delete_conversation("x") is None
     assert history.turns_for_conversation("missing") == []
     # Trigger is a silent no-op with no DB.
     conv.maybe_generate_title("x")
