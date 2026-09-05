@@ -319,6 +319,24 @@ def _list_accounts() -> dict:
 # ---------------------------------------------------------------------------
 
 
+# A describe_* over hundreds of resources (every "Deep Learning*" AMI, every
+# security group) can return megabytes. Cap lists so one call can't dump that
+# into the model's context — keep valid JSON and say what was cut. core.run
+# also hard-caps every tool result; this keeps the aws output USEFUL under it.
+_MAX_LIST_ITEMS = 40
+
+
+def _bound(obj, depth: int = 0):
+    if isinstance(obj, list) and len(obj) > _MAX_LIST_ITEMS:
+        return obj[:_MAX_LIST_ITEMS] + [{
+            "_truncated": f"showing {_MAX_LIST_ITEMS} of {len(obj)} items — add Filters / "
+                          "a specific id / pagination to narrow the request"
+        }]
+    if isinstance(obj, dict) and depth < 4:
+        return {k: _bound(v, depth + 1) for k, v in obj.items()}
+    return obj
+
+
 def _envelope(
     ok: bool,
     action: str,
@@ -334,7 +352,7 @@ def _envelope(
     if region is not None:
         body["region"] = region
     if data is not None:
-        body["data"] = to_plain(data)
+        body["data"] = _bound(to_plain(data))
     if error is not None:
         body["error"] = error
     return json.dumps(body, indent=2, default=str)
@@ -1526,7 +1544,7 @@ def _need_region(action: str, resolved_region: str | None) -> tuple[str | None, 
 
 
 def _aws_integration(
-    action: str,
+    action: str | None = None,
     account_name: str | None = None,
     profile_name: str | None = None,
     region: str | None = None,
@@ -1577,6 +1595,14 @@ def _aws_integration(
     commands: Any = None,
     timeout_seconds: Any = None,
 ) -> str:
+    # The model recurrently omits `action` when passing many other params (a
+    # real, repeated failure: two wasted round trips per task). When the call
+    # is unambiguously a raw API call — service + operation given — infer it
+    # instead of rejecting.
+    if not action and service and operation:
+        action = "generic_call"
+    if not action:
+        return "error: 'action' is required (e.g. list_accounts, ec2_list_instances, generic_call, ...)."
     act = (action or "").strip()
     if act not in _VALID_ACTIONS:
         return _envelope(False, act, error="invalid action. Must be one of: " + ", ".join(sorted(_VALID_ACTIONS)))
@@ -1869,7 +1895,7 @@ register(
                     "description": "Optional unit for cloudwatch_get_metric_statistics.",
                 },
             },
-            "required": ["action"],
+            "required": [],
         },
         handler=_aws_integration,
     )

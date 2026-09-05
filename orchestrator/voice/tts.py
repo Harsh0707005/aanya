@@ -11,6 +11,11 @@ from openai import OpenAI
 
 _MODEL = "gpt-4o-mini-tts"
 _DEFAULT_VOICE = "sage"
+# OpenAI TTS rejects input over 2000 tokens (real failure: a background task's
+# full research report — 2817 tokens — hit the API and 400'd, so the result was
+# never spoken at all). Cap what reaches TTS to a safe length, cut at a sentence
+# boundary; the HUD/terminal still shows the full text. ~3500 chars ≈ 900 tokens.
+_TTS_MAX_CHARS = 3500
 _SPEED = 1.25  # OpenAI TTS playback speed (0.25–4.0; 1.0 is normal)
 _SAMPLE_RATE = 24000  # fixed rate for OpenAI TTS's "pcm" response_format
 
@@ -94,6 +99,10 @@ def speak(text: str, instructions: str | None = None) -> bool:
     # pronounces the syntax ("star star aanya server star star") or
     # stumbles over it.
     text = markdown_lite.to_plain_text(text).strip()
+    if len(text) > _TTS_MAX_CHARS:
+        cut = text[:_TTS_MAX_CHARS]
+        end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "), cut.rfind(".\n"))
+        text = (cut[: end + 1] if end > _TTS_MAX_CHARS // 2 else cut).rstrip()
     if not text:
         _in_flight.clear()
         return True

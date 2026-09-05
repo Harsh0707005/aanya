@@ -141,6 +141,28 @@ def _preview(arguments: dict, max_len: int | None = 60) -> str:
 # material consolidation mines; it never enters a prompt verbatim.
 _STORED_ARG_CHARS = 600
 _STORED_RESULT_CHARS = 800
+
+# Hard ceiling on what ONE tool result may feed back into the model's context.
+# Real incident: a worker's describe_images over every "Deep Learning*" AMI (and
+# a couple of unfiltered describe_* calls) returned megabytes of JSON, nothing
+# bounded it, and the run died at 1,179,141 tokens against a 1,048,576 limit —
+# "maximum context length exceeded" — after doing no real work. Per-tool caps
+# (run_shell's 20k) can't protect against a tool that forgot one; this can.
+_TOOL_RESULT_MAX_CHARS = 24_000
+
+
+def _cap_tool_result(result: str) -> str:
+    """Bound a tool result before it enters the conversation, telling the model
+    what was cut and how to ask for less rather than re-running it as-is."""
+    if len(result) <= _TOOL_RESULT_MAX_CHARS:
+        return result
+    omitted = len(result) - _TOOL_RESULT_MAX_CHARS
+    return (
+        result[:_TOOL_RESULT_MAX_CHARS]
+        + f"\n\n[... tool result truncated: {omitted:,} more chars omitted of "
+        f"{len(result):,} total — it was too large to fit in context. Narrow the request "
+        "(filters, a specific item, pagination, `head`) instead of re-running it unchanged.]"
+    )
 # Real JSON of a call's arguments, kept separate from the string preview above
 # — see the "full_args" comment where it's built. Capped well past the preview
 # (a real multi-line PowerShell/curl command routinely exceeds 600 chars) but
@@ -927,7 +949,7 @@ def _run_loop(
                 _status(f"tool {call.name} done")
             if on_tool_result:
                 on_tool_result(call.name, result)
-            messages.append(Message(role="tool", content=result, tool_call_id=call.id))
+            messages.append(Message(role="tool", content=_cap_tool_result(result), tool_call_id=call.id))
             if call.name != "get_tool_schema" and breaker.note(call, result) >= _REPEAT_ABORT_AT:
                 looping = True
 
