@@ -21,7 +21,7 @@ _ALL_ACTIONS = [
     "permission_status", "list_apps", "list_windows", "get_frontmost_app", "activate_app",
     "launch_app", "read_ui_tree", "find_element", "click_element", "type_into_element",
     "key_combo", "move_mouse", "click_at", "type_text", "scroll", "look_at_screen",
-    "look_at_region", "click_where_vision_says",
+    "look_at_window", "look_at_region", "click_where_vision_says",
 ]
 _INPUT_ACTIONS = [
     ("click_element", {"title": "OK"}),
@@ -77,8 +77,13 @@ def rec(monkeypatch):
     monkeypatch.setattr(dc, "_post_key_up", lambda kc, flags=0, source=None: r.keys.append(("up", kc, flags)))
     monkeypatch.setattr(dc, "_post_unicode", lambda text, source=None: r.unicode.append(text))
     monkeypatch.setattr(dc, "_post_scroll", lambda d, x=None, y=None: r.scroll.append((d, x, y)))
+    monkeypatch.setattr(dc, "_post_mouse_to_pid", lambda pid, x, y, kind, button, click_state=1: r.mouse.append(("to_pid", pid, x, y, kind, button, click_state)))
+    monkeypatch.setattr(dc, "_post_key_down_to_pid", lambda pid, kc, flags=0, source=None: r.keys.append(("to_pid", "down", pid, kc, flags)))
+    monkeypatch.setattr(dc, "_post_key_up_to_pid", lambda pid, kc, flags=0, source=None: r.keys.append(("to_pid", "up", pid, kc, flags)))
+    monkeypatch.setattr(dc, "_post_unicode_to_pid", lambda pid, text, source=None: r.unicode.append(("to_pid", pid, text)))
     monkeypatch.setattr(dc, "_launch_app", lambda name: (r.launched.append(name), True)[1])
     monkeypatch.setattr(dc, "_activate_pid", lambda pid: (r.activated.append(pid), True)[1])
+    monkeypatch.setattr(dc, "_activate_via_applescript", lambda n, b=None: (r.activated.append(("as", n)), True)[1])
     monkeypatch.setattr(dc, "_event_source", lambda: None)
     monkeypatch.setattr(dc.time, "sleep", lambda s: None)
     return r
@@ -124,7 +129,7 @@ def tree(monkeypatch, rec):
     monkeypatch.setattr(dc, "_ax_perform", lambda el, action: (el.performed.append(action), dc.kAXErrorSuccess if action in el.actions else dc.kAXErrorActionUnsupported)[1])
     monkeypatch.setattr(dc, "_ax_set", lambda el, attr, value: (el.sets.append((attr, value)), dc.kAXErrorSuccess)[1])
     monkeypatch.setattr(dc, "_app_element", lambda pid: ("app-element", pid))
-    monkeypatch.setattr(dc, "_root_window", lambda app_el: window)
+    monkeypatch.setattr(dc, "_root_window", lambda app_el, window_title=None, app=None: window)
     return {"window": window, "ok": ok, "name": name, "secret": secret, "cancel": cancel, "group": group}
 
 
@@ -141,7 +146,8 @@ def test_registered_with_all_actions_and_not_parallel_safe():
         assert action in enum, action
     assert "press_keyboard_shortcut" in enum  # alias of key_combo
     assert params["required"] == ["action"]
-    for p in ("app_name", "text", "keys", "x", "y", "dry_run", "element_id", "confirm", "delta_y"):
+    for p in ("app_name", "text", "keys", "x", "y", "dry_run", "element_id", "confirm", "delta_y",
+              "silent", "activate", "window_title", "window_id"):
         assert p in params["properties"], p
 
 
@@ -534,11 +540,140 @@ def test_list_windows_via_ax_when_trusted(tree, rec, monkeypatch):
 def test_list_windows_falls_back_to_window_server_when_untrusted(monkeypatch):
     monkeypatch.setattr(dc, "_FRAMEWORKS_AVAILABLE", True)
     monkeypatch.setattr(dc, "_is_trusted", lambda: False)
-    monkeypatch.setattr(dc, "_windows_via_cg", lambda app_name: [{"app": "Finder", "title": None, "bounds": [0.0, 0.0, 1.0, 1.0], "layer": 0}])
+    monkeypatch.setattr(
+        dc,
+        "_windows_via_cg",
+        lambda app_name: [{"app": "Finder", "title": None, "bounds": [0.0, 0.0, 1.0, 1.0], "layer": 0, "id": 99, "pid": 7}],
+    )
     out = dc._desktop_control("list_windows")
     assert out.startswith("note: Accessibility permission not granted")
     assert "Screen Recording" in out
     assert '"app":"Finder"' in out
+    assert '"id":99' in out and '"pid":7' in out
+
+
+def test_find_cg_window_resolution_and_ambiguity(monkeypatch):
+    wins = [
+        {"app": "WhatsApp", "title": "Alice", "bounds": [0, 0, 100, 100], "layer": 0, "id": 11, "pid": 50},
+        {"app": "WhatsApp", "title": "Bob", "bounds": [10, 10, 100, 100], "layer": 0, "id": 22, "pid": 50},
+        {"app": "Slack", "title": "general", "bounds": [20, 20, 100, 100], "layer": 0, "id": 33, "pid": 60},
+    ]
+    monkeypatch.setattr(dc, "_windows_via_cg", lambda app_name: [
+        w for w in wins if not app_name or app_name.lower() in w["app"].lower()
+    ] if app_name else list(wins))
+    got = dc._find_cg_window(window_id=22)
+    assert got["id"] == 22 and got["title"] == "Bob"
+    got = dc._find_cg_window(app_name="WhatsApp", window_title="ali")
+    assert got["id"] == 11
+    err = dc._find_cg_window(app_name="WhatsApp")
+    assert err.startswith("error: multiple windows match")
+    assert "id 11" in err and "id 22" in err
+    err = dc._find_cg_window(window_id=999, app_name="Slack")
+    assert "window_id=999" in err and "id 33" in err
+
+
+def test_look_at_window_returns_analyze_answer_without_activating(monkeypatch, rec):
+    fake_win = {"app": "WhatsApp", "title": "Alice", "bounds": [0, 0, 200, 200], "layer": 0, "id": 55, "pid": 50}
+    monkeypatch.setattr(dc, "_find_cg_window", lambda **k: fake_win)
+    monkeypatch.setattr(dc, "_screen_recording_ok", lambda: True)
+    monkeypatch.setattr(dc, "_capture_window_screenshot", lambda wid, path: None)
+
+    def fake_sips(args, capture_output=True, timeout=20):
+        path = args[-1]
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(_PNG_B64))
+        class R:
+            returncode = 0
+        return R()
+
+    monkeypatch.setattr(dc.subprocess, "run", fake_sips)
+    monkeypatch.setattr(dc, "analyze", lambda img, q, ctx=None: f"ANSWER:{q}:{ctx}")
+    out = dc._desktop_control("look_at_window", question="who is this?", app_name="WhatsApp")
+    assert out.startswith("ANSWER:who is this?:Captured window 'Alice'")
+    assert "window id 55" in out
+    assert rec.activated == []
+    assert rec.total == 0
+
+
+def test_look_at_window_needs_screen_recording(monkeypatch, rec):
+    monkeypatch.setattr(dc, "_screen_recording_ok", lambda: False)
+    out = dc._desktop_control("look_at_window", question="hi", window_id=1)
+    assert out.startswith("error: look_at_window needs Screen Recording permission")
+    assert rec.total == 0
+
+
+@needs_frameworks
+def test_click_element_silent_uses_ax_press(tree, rec):
+    out = dc._desktop_control("click_element", title="OK", silent=True)
+    assert '"method":"ax_press_silent"' in out
+    assert tree["ok"].performed == [dc.kAXPressAction]
+    assert rec.mouse == []
+    assert rec.activated == []
+
+
+@needs_frameworks
+def test_click_element_silent_cg_to_pid_when_no_ax_press(tree, rec, monkeypatch):
+    clicked = []
+    monkeypatch.setattr(
+        dc,
+        "_click_points_to_pid",
+        lambda pid, x, y, button="left", clicks=1: clicked.append((pid, x, y, button, clicks)),
+    )
+    out = dc._desktop_control("click_element", title="Cancel", silent=True)
+    assert '"method":"cg_click_to_pid"' in out
+    assert clicked == [(42, 240.0, 215.0, "left", 1)]
+    assert rec.mouse == []
+    assert rec.activated == []
+
+
+@needs_frameworks
+def test_click_element_silent_unsupported_without_activate(tree, rec, monkeypatch):
+    ghost = _FakeEl("AXButton", title="GhostBtn", pos=(0, 0), size=(10, 10), actions=[])
+    ghost.attrs[dc.kAXPositionAttribute] = None
+    ghost.attrs[dc.kAXSizeAttribute] = None
+    tree["window"].attrs[dc.kAXChildrenAttribute] = [ghost]
+    out = dc._desktop_control("click_element", title="GhostBtn", silent=True)
+    assert out.startswith("unsupported: silent interaction")
+    assert "activate=true" in out
+    assert rec.activated == []
+    assert rec.mouse == []
+
+
+@needs_frameworks
+def test_click_element_silent_activate_fallback(tree, rec, monkeypatch):
+    ghost = _FakeEl("AXButton", title="GhostBtn", pos=(0, 0), size=(10, 10), actions=[])
+    ghost.attrs[dc.kAXPositionAttribute] = None
+    ghost.attrs[dc.kAXSizeAttribute] = None
+    tree["window"].attrs[dc.kAXChildrenAttribute] = [ghost]
+    monkeypatch.setattr(
+        dc,
+        "_click_element_nonsilent",
+        lambda el, info, app, dry_run=False: dc._json_dump(
+            {"ok": True, "clicked": "GhostBtn", "id": info["id"], "app": app["name"], "method": "cg_click"}
+        ),
+    )
+    out = dc._desktop_control("click_element", title="GhostBtn", silent=True, activate=True)
+    assert '"method":"activated_fallback"' in out
+    assert 42 in rec.activated
+
+
+@needs_frameworks
+def test_type_into_element_silent_ax_set_value(tree, rec, monkeypatch):
+    tree["name"].attrs[dc.kAXValueAttribute] = "hi"
+    out = dc._desktop_control("type_into_element", title="Name", text="hi", silent=True)
+    assert '"method":"ax_set_value"' in out
+    assert tree["name"].sets
+    assert rec.unicode == []
+    assert rec.keys == []
+    assert rec.activated == []
+
+
+@needs_frameworks
+def test_type_into_element_silent_unsupported_when_set_fails(tree, rec, monkeypatch):
+    monkeypatch.setattr(dc, "_ax_set", lambda el, attr, value: dc.kAXErrorAttributeUnsupported)
+    out = dc._desktop_control("type_into_element", title="Name", text="hi", silent=True)
+    assert out.startswith("unsupported: silent typing")
+    assert rec.activated == []
 
 
 # ------------------------------------------------------------- apps
@@ -713,7 +848,7 @@ def test_find_element_relaxes_wrong_role(monkeypatch):
     monkeypatch.setattr(dc, "_resolve_app", lambda n=None: app)
     monkeypatch.setattr(dc, "_app_element", lambda pid: object())
     monkeypatch.setattr(dc, "_ensure_ax_enabled", lambda pid, el: None)
-    monkeypatch.setattr(dc, "_root_window", lambda el: object())
+    monkeypatch.setattr(dc, "_root_window", lambda el, window_title=None, app=None: object())
     # a control whose real role is AXStaticText, not the AXButton the caller guessed
     node = {"id": "0.2", "role": "AXStaticText", "title": "New meeting"}
     monkeypatch.setattr(dc, "_walk_tree", lambda root, d, i: ([node], {"0.2": object()}))
@@ -811,7 +946,7 @@ def test_element_id_resolves_against_the_tree_it_came_from(monkeypatch):
     monkeypatch.setattr(dc, "_app_element", lambda pid: object())
     monkeypatch.setattr(dc, "_ensure_ax_enabled", lambda pid, el: None)
     windows = iter([read_window, click_window])
-    monkeypatch.setattr(dc, "_root_window", lambda el: next(windows))
+    monkeypatch.setattr(dc, "_root_window", lambda el, window_title=None, app=None: next(windows))
     node = {"id": "0.7", "role": "AXButton", "title": "Participants"}
     monkeypatch.setattr(dc, "_walk_tree", lambda root, d, i: ([node], {"0.7": sentinel}))
     monkeypatch.setattr(dc, "_ax_attr", lambda el, name, default=None: "AXButton" if el is sentinel else default)

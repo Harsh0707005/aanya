@@ -25,14 +25,17 @@ every action then returns a clear "unavailable" error.
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
+import os
 import re
 import subprocess
+import tempfile
 import time
 
 from .. import ocr as _ocr
-from ..vision import analyze, capture_screen, on_screen_context
+from ..vision import _MAX_EDGE_PX, analyze, capture_screen, on_screen_context
 from .base import Tool
 from .registry import register
 from .screen_capture import _SELECT_INTENT
@@ -73,6 +76,7 @@ _QUARTZ_NAMES = [
     "CGMainDisplayID", "CGPreflightScreenCaptureAccess", "CGWindowListCopyWindowInfo",
     "kCGWindowListOptionOnScreenOnly", "kCGWindowListExcludeDesktopElements",
     "kCGWindowOwnerName", "kCGWindowName", "kCGWindowBounds", "kCGWindowLayer",
+    "CGEventPostToPid", "kCGWindowNumber", "kCGWindowOwnerPID",
 ]
 _APPKIT_NAMES = [
     "NSWorkspace", "NSRunningApplication", "NSApplicationActivationPolicyRegular",
@@ -634,6 +638,14 @@ def _post_mouse(x: float, y: float, kind, button, click_state: int = 1) -> None:
     CGEventPost(kCGHIDEventTap, ev)
 
 
+def _post_mouse_to_pid(pid: int, x: float, y: float, kind, button, click_state: int = 1) -> None:
+    """Same as _post_mouse but targets a specific process (no focus steal via HID tap)."""
+    ev = CGEventCreateMouseEvent(None, kind, (float(x), float(y)), button)
+    if click_state > 1 and CGEventSetIntegerValueField is not None and kCGMouseEventClickState is not None:
+        CGEventSetIntegerValueField(ev, kCGMouseEventClickState, int(click_state))
+    CGEventPostToPid(int(pid), ev)
+
+
 def _post_key_down(keycode: int, flags: int = 0, source=None) -> None:
     ev = CGEventCreateKeyboardEvent(source, int(keycode), True)
     if flags:
@@ -648,6 +660,20 @@ def _post_key_up(keycode: int, flags: int = 0, source=None) -> None:
     CGEventPost(kCGHIDEventTap, ev)
 
 
+def _post_key_down_to_pid(pid: int, keycode: int, flags: int = 0, source=None) -> None:
+    ev = CGEventCreateKeyboardEvent(source, int(keycode), True)
+    if flags:
+        CGEventSetFlags(ev, int(flags))
+    CGEventPostToPid(int(pid), ev)
+
+
+def _post_key_up_to_pid(pid: int, keycode: int, flags: int = 0, source=None) -> None:
+    ev = CGEventCreateKeyboardEvent(source, int(keycode), False)
+    if flags:
+        CGEventSetFlags(ev, int(flags))
+    CGEventPostToPid(int(pid), ev)
+
+
 def _post_unicode(text: str, source=None) -> None:
     """Type a short run of characters via the unicode-string keyboard event
     (keycode 0) — how text input works regardless of keyboard layout."""
@@ -657,6 +683,15 @@ def _post_unicode(text: str, source=None) -> None:
     up = CGEventCreateKeyboardEvent(source, 0, False)
     CGEventKeyboardSetUnicodeString(up, len(text), text)
     CGEventPost(kCGHIDEventTap, up)
+
+
+def _post_unicode_to_pid(pid: int, text: str, source=None) -> None:
+    down = CGEventCreateKeyboardEvent(source, 0, True)
+    CGEventKeyboardSetUnicodeString(down, len(text), text)
+    CGEventPostToPid(int(pid), down)
+    up = CGEventCreateKeyboardEvent(source, 0, False)
+    CGEventKeyboardSetUnicodeString(up, len(text), text)
+    CGEventPostToPid(int(pid), up)
 
 
 def _type_via_events(text: str) -> int:
@@ -672,6 +707,24 @@ def _type_via_events(text: str) -> int:
             _post_key_up(VIRTUAL_KEYCODES["tab"], 0, src)
         else:
             _post_unicode(ch, src)
+        count += 1
+        time.sleep(0.004)
+    return count
+
+
+def _type_via_events_to_pid(pid: int, text: str) -> int:
+    """Like _type_via_events but posts each keystroke to `pid` (background apps)."""
+    src = _event_source()
+    count = 0
+    for ch in text:
+        if ch in ("\n", "\r"):
+            _post_key_down_to_pid(pid, VIRTUAL_KEYCODES["return"], 0, src)
+            _post_key_up_to_pid(pid, VIRTUAL_KEYCODES["return"], 0, src)
+        elif ch == "\t":
+            _post_key_down_to_pid(pid, VIRTUAL_KEYCODES["tab"], 0, src)
+            _post_key_up_to_pid(pid, VIRTUAL_KEYCODES["tab"], 0, src)
+        else:
+            _post_unicode_to_pid(pid, ch, src)
         count += 1
         time.sleep(0.004)
     return count
@@ -699,6 +752,47 @@ def _click_points(x: float, y: float, button: str = "left", clicks: int = 1) -> 
         time.sleep(_CLICK_SETTLE_S)
         _post_mouse(x, y, up, btn, click_state=i)
         time.sleep(_CLICK_SETTLE_S)
+
+
+def _click_points_to_pid(pid: int, x: float, y: float, button: str = "left", clicks: int = 1) -> None:
+    """Mirror of _click_points posting each event to `pid` instead of the HID tap."""
+    down, up, btn = (
+        (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGMouseButtonRight)
+        if button == "right"
+        else (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGMouseButtonLeft)
+    )
+    _post_mouse_to_pid(pid, x, y, kCGEventMouseMoved, btn)
+    time.sleep(_CLICK_SETTLE_S)
+    for i in range(1, max(1, int(clicks)) + 1):
+        _post_mouse_to_pid(pid, x, y, down, btn, click_state=i)
+        time.sleep(_CLICK_SETTLE_S)
+        _post_mouse_to_pid(pid, x, y, up, btn, click_state=i)
+        time.sleep(_CLICK_SETTLE_S)
+
+
+def _capture_window_screenshot(window_id: int, path: str) -> str | None:
+    """Capture one CG window (by window number) to `path`. None on success, error string on failure.
+    Never activates the window. Uses screencapture -l<id> -o -x (no shadow, no shutter)."""
+    try:
+        proc = subprocess.run(
+            ["screencapture", f"-l{int(window_id)}", "-o", "-x", path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return "error: window capture timed out."
+    except Exception as exc:
+        return f"error: window capture failed: {exc}"
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        stderr = (proc.stderr or "").strip().lower()
+        if "could not create image" in stderr or "not authorized" in stderr:
+            return (
+                "error: look_at_window needs Screen Recording permission — open System Settings > "
+                "Privacy & Security > Screen Recording and enable the app that runs aanya, then try again."
+            )
+        return "error: window capture produced no image."
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -811,17 +905,63 @@ def _resolve_app(app_name: str | None) -> dict | str:
     return f"error: no running app named {app_name!r}. Running apps: {running}. Use launch_app to start it."
 
 
-def _root_window(app_el):
-    """Focused window of the app, else its first window, else the app element itself."""
-    win = _ax_attr(app_el, kAXFocusedWindowAttribute)
-    if win is None:
-        wins = _ax_attr(app_el, kAXWindowsAttribute)
-        if wins:
+def _select_ax_window(app_el, app=None, window_title=None, for_action_desc=""):
+    """Pick which AX window of `app_el` to use. Never activates the app.
+
+    With no window_title: focused window else first window else the app element
+    itself (existing behavior). With window_title: case-insensitive substring
+    match on kAXTitleAttribute — exactly one match required.
+    """
+    wins_raw = _ax_attr(app_el, kAXWindowsAttribute) or []
+    try:
+        wins = list(wins_raw)
+    except TypeError:
+        wins = []
+    if not window_title:
+        win = _ax_attr(app_el, kAXFocusedWindowAttribute)
+        if win is None and wins:
             try:
-                win = list(wins)[0]
+                win = wins[0]
             except (TypeError, IndexError):
                 win = None
-    return win if win is not None else app_el
+        return win if win is not None else app_el
+
+    want = str(window_title).strip().lower()
+    matches: list[tuple] = []
+    titles: list[str] = []
+    for w in wins:
+        title = _ax_attr(w, kAXTitleAttribute)
+        title_s = "" if title is None else str(title)
+        titles.append(title_s or "(untitled)")
+        if want in title_s.lower():
+            matches.append((w, title_s))
+    app_label = (app or {}).get("name") if isinstance(app, dict) else (app or "app")
+    action_bit = f" for {for_action_desc}" if for_action_desc else ""
+    if len(matches) == 1:
+        return matches[0][0]
+    if len(matches) > 1:
+        listed = ", ".join(repr(t or "(untitled)") for _, t in matches)
+        return (
+            f"error: window_title {window_title!r} is ambiguous in {app_label}{action_bit} — "
+            f"matches: {listed}. Pass a more specific window_title."
+        )
+    if not titles:
+        return f"error: {app_label} has no windows{action_bit}."
+    return (
+        f"error: no window of {app_label} matches window_title {window_title!r}{action_bit}. "
+        f"Window titles: {', '.join(repr(t) for t in titles)}."
+    )
+
+
+def _root_window(app_el, window_title=None, app=None):
+    """Focused window of the app, else its first window, else the app element itself.
+
+    AX reads never activate a background app — picking the focused window here
+    is only a selection among windows the app already exposes; it does not
+    bring the app forward. Pass window_title to target a specific window by
+    case-insensitive title substring instead.
+    """
+    return _select_ax_window(app_el, app=app, window_title=window_title)
 
 
 def _walk_tree(root, max_depth: int, max_items: int) -> tuple[list[dict], dict]:
@@ -925,6 +1065,7 @@ def _locate_element(
     description: str | None = None,
     index: int = 0,
     element_id: str | None = None,
+    window_title: str | None = None,
 ):
     """Shared locator. Returns (element, info_dict, app_dict) or an error string."""
     app = _resolve_app(app_name)
@@ -932,7 +1073,9 @@ def _locate_element(
         return app
     app_el = _app_element(app["pid"])
     _ensure_ax_enabled(app["pid"], app_el)  # Electron/Chromium: build the content tree
-    root = _root_window(app_el)
+    root = _root_window(app_el, window_title=window_title, app=app)
+    if isinstance(root, str):
+        return root
     if element_id:
         el = _resolve_from_cache(app["pid"], element_id)
         if el is None:
@@ -1030,9 +1173,94 @@ def _windows_via_cg(app_name: str | None) -> list[dict]:
                 "title": w.get(kCGWindowName),
                 "bounds": [float(b.get("X", 0)), float(b.get("Y", 0)), float(b.get("Width", 0)), float(b.get("Height", 0))],
                 "layer": int(w.get(kCGWindowLayer, 0)),
+                "id": int(w.get(kCGWindowNumber, 0) or 0),
+                "pid": int(w.get(kCGWindowOwnerPID, 0) or 0),
             }
         )
     return out
+
+
+def _find_cg_window(app_name=None, window_id=None, window_title=None, pid=None) -> dict | str:
+    """Resolve ONE on-screen CG window. Returns a dict with id/pid/app/title/bounds/layer,
+    or an error string. Never activates anything."""
+    all_wins = _windows_via_cg(None)
+    candidates = list(all_wins)
+    if app_name:
+        want = str(app_name).strip().lower()
+        candidates = [w for w in candidates if want in (w.get("app") or "").lower()]
+    if pid is not None:
+        try:
+            want_pid = int(pid)
+        except (TypeError, ValueError):
+            return f"error: pid must be an integer, got {pid!r}."
+        candidates = [w for w in candidates if w.get("pid") == want_pid]
+
+    if window_id is not None:
+        try:
+            wid = int(window_id)
+        except (TypeError, ValueError):
+            return f"error: window_id must be an integer, got {window_id!r}."
+        for w in all_wins:
+            if w.get("id") == wid:
+                return w
+        listing = candidates if (app_name or pid is not None) else all_wins
+        if listing:
+            ids = ", ".join(f"id {w.get('id')} ({w.get('app')!r}: {w.get('title')!r})" for w in listing[:20])
+            return f"error: no on-screen window with window_id={wid}. Candidates: {ids}."
+        return f"error: no on-screen window with window_id={wid}, and no windows match the given filters."
+
+    if window_title:
+        want_t = str(window_title).strip().lower()
+        candidates = [w for w in candidates if want_t in str(w.get("title") or "").lower()]
+
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        listed = ", ".join(
+            f"id {w.get('id')} {w.get('title')!r}" for w in candidates[:12]
+        )
+        return (
+            f"error: multiple windows match — matches: {listed} — pass window_id or a more "
+            "specific window_title."
+        )
+    # none
+    if all_wins:
+        sample = ", ".join(
+            f"{w.get('app')!r} id {w.get('id')} {w.get('title')!r}" for w in all_wins[:12]
+        )
+        filters = []
+        if app_name:
+            filters.append(f"app_name={app_name!r}")
+        if pid is not None:
+            filters.append(f"pid={pid}")
+        if window_title:
+            filters.append(f"window_title={window_title!r}")
+        filt = (" (" + ", ".join(filters) + ")") if filters else ""
+        return f"error: no on-screen window matched{filt}. Running/windowed: {sample}."
+    return "error: no on-screen windows found."
+
+
+def _match_cg_id_for_ax_window(entry: dict, cg_wins: list[dict]) -> int | None:
+    """Best-effort CG window number for an AX list_windows entry of the same app."""
+    if not cg_wins:
+        return None
+    title = entry.get("title")
+    if title:
+        for cg in cg_wins:
+            if (cg.get("title") or "") == title:
+                return int(cg["id"])
+    pos, size = entry.get("position"), entry.get("size")
+    if pos and size and len(pos) >= 2 and len(size) >= 2:
+        cx = float(pos[0]) + float(size[0]) / 2.0
+        cy = float(pos[1]) + float(size[1]) / 2.0
+        for cg in cg_wins:
+            b = cg.get("bounds") or [0, 0, 0, 0]
+            x, y, w, h = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+            if x <= cx <= x + w and y <= cy <= y + h:
+                return int(cg["id"])
+    if len(cg_wins) == 1:
+        return int(cg_wins[0]["id"])
+    return None
 
 
 def _act_list_windows(app_name: str | None = None, **_) -> str:
@@ -1057,6 +1285,9 @@ def _act_list_windows(app_name: str | None = None, **_) -> str:
                 wins = list(wins)
             except TypeError:
                 wins = []
+            cg_wins = _windows_via_cg(app["name"])
+            # Prefer same-pid CG windows when the owner name is ambiguous.
+            cg_for_app = [w for w in cg_wins if w.get("pid") == app["pid"]] or cg_wins
             for i, w in enumerate(wins):
                 frame = _ax_frame(w)
                 entry = {"app": app["name"], "pid": app["pid"], "index": i, "title": _truncate(_ax_attr(w, kAXTitleAttribute))}
@@ -1065,6 +1296,9 @@ def _act_list_windows(app_name: str | None = None, **_) -> str:
                     entry["size"] = [frame[2], frame[3]]
                 if focused is not None and w == focused:
                     entry["focused"] = True
+                cg_id = _match_cg_id_for_ax_window(entry, cg_for_app)
+                if cg_id is not None:
+                    entry["cg_window_id"] = cg_id
                 out.append(entry)
         return _json_dump(out)
     wins = _windows_via_cg(app_name)
@@ -1128,7 +1362,13 @@ def _act_launch_app(app_name: str | None = None, dry_run: bool = False, **_) -> 
     return _activate_or_launch(app_name, dry_run)
 
 
-def _act_read_ui_tree(app_name: str | None = None, max_depth: int | None = None, max_items: int | None = None, **_) -> str:
+def _act_read_ui_tree(
+    app_name: str | None = None,
+    max_depth: int | None = None,
+    max_items: int | None = None,
+    window_title: str | None = None,
+    **_,
+) -> str:
     err = _require_frameworks() or _require_trusted()
     if err:
         return err
@@ -1139,21 +1379,36 @@ def _act_read_ui_tree(app_name: str | None = None, max_depth: int | None = None,
     items = int(max_items) if max_items is not None else _TREE_ITEMS_DEFAULT
     app_el = _app_element(app["pid"])
     _ensure_ax_enabled(app["pid"], app_el)  # Electron/Chromium: build the content tree
-    root = _root_window(app_el)
+    root = _root_window(app_el, window_title=window_title, app=app)
+    if isinstance(root, str):
+        return root
     nodes, elements = _walk_tree(root, max(0, depth), max(1, items))
     _remember_tree(app["pid"], root, elements)
     if not nodes:
         return f"error: {app['name']} exposes no accessibility elements (no focused window, or the app doesn't support AX). Try look_at_screen."
     truncated = len(nodes) >= items
     payload = {"app": app["name"], "pid": app["pid"], "count": len(nodes), "truncated": truncated, "elements": nodes}
+    if window_title:
+        payload["window_title"] = window_title
     return _json_dump(payload)
 
 
-def _act_find_element(app_name=None, role=None, title=None, description=None, index=0, element_id=None, **_) -> str:
+def _act_find_element(
+    app_name=None,
+    role=None,
+    title=None,
+    description=None,
+    index=0,
+    element_id=None,
+    window_title=None,
+    **_,
+) -> str:
     err = _require_frameworks() or _require_trusted()
     if err:
         return err
-    found = _locate_element(app_name, role, title, description, index, element_id)
+    found = _locate_element(
+        app_name, role, title, description, index, element_id, window_title=window_title
+    )
     if isinstance(found, str):
         return found
     el, info, app = found
@@ -1173,14 +1428,33 @@ def _partially_offscreen(frame, bounds) -> bool:
     return x < bx or y < by or x + w > bx + bw or y + h > by + bh
 
 
-def _act_click_element(app_name=None, role=None, title=None, description=None, index=0, element_id=None, dry_run=False, **_) -> str:
-    err = _input_guards()
-    if err:
-        return err
-    found = _locate_element(app_name, role, title, description, index, element_id)
-    if isinstance(found, str):
-        return found
-    el, info, app = found
+_SILENT_UNSUPPORTED_CLICK = (
+    "unsupported: silent interaction not supported by this app/control — element {id} ({label}) "
+    "has no AXPress action and no on-screen position. Pass activate=true to allow briefly "
+    "bringing the app forward, or operate on the frontmost app."
+)
+_SILENT_UNSUPPORTED_TYPE = (
+    "unsupported: silent typing not supported by this app/control — the field has no settable "
+    "AX value and this app ignores synthetic keystrokes while it isn't the active app. Pass "
+    "activate=true to allow briefly focusing the app, or ask the user to type it."
+)
+
+
+def _focus_stolen_note(before_pid, after_app, target_pid) -> dict:
+    """Extras for a silent result when the target app became frontmost."""
+    after_pid = (after_app or {}).get("pid")
+    out = {"frontmost_unchanged": after_pid == before_pid}
+    if after_pid == target_pid and before_pid != target_pid:
+        out["focus_stolen"] = True
+        out["note"] = (
+            "the target app became frontmost after this silent action; aanya did not try to "
+            "re-hide it"
+        )
+    return out
+
+
+def _click_element_nonsilent(el, info, app, dry_run: bool = False) -> str:
+    """Existing foreground click path (AXPress, else CG click at center)."""
     label = f"{info['role']} {info.get('title') or info.get('description') or ''!s}".strip()
     center = _ax_point(el)
     if dry_run:
@@ -1209,18 +1483,119 @@ def _act_click_element(app_name=None, role=None, title=None, description=None, i
     return _json_dump(result)
 
 
-def _act_type_into_element(app_name=None, role=None, title=None, description=None, index=0, element_id=None, text=None, dry_run=False, **_) -> str:
-    err = _input_guards()
+def _click_element_silent(el, info, app, dry_run: bool = False, activate: bool = False) -> str:
+    label = f"{info['role']} {info.get('title') or info.get('description') or ''!s}".strip()
+    actions = _ax_actions(el)
+    center = _ax_point(el)
+    has_press = kAXPressAction in actions
+    front_before = _frontmost_app()
+    before_pid = (front_before or {}).get("pid")
+
+    if dry_run:
+        if has_press:
+            method = "ax_press_silent"
+        elif center is not None:
+            method = "cg_click_to_pid"
+        elif activate:
+            method = "activated_fallback"
+        else:
+            return _SILENT_UNSUPPORTED_CLICK.format(id=info["id"], label=label)
+        return (
+            f"dry run: would silently click element {info['id']} ({label}) in {app['name']} "
+            f"via {method}; nothing was done."
+        )
+
+    if has_press:
+        code = _ax_perform(el, kAXPressAction)
+        if code == kAXErrorSuccess:
+            result = {
+                "ok": True,
+                "clicked": label,
+                "id": info["id"],
+                "app": app["name"],
+                "method": "ax_press_silent",
+            }
+            result.update(_focus_stolen_note(before_pid, _frontmost_app(), app["pid"]))
+            return _json_dump(result)
+
+    if center is not None:
+        _click_points_to_pid(app["pid"], center[0], center[1], "left", 1)
+        time.sleep(_CLICK_SETTLE_S)
+        result = {
+            "ok": True,
+            "clicked": label,
+            "id": info["id"],
+            "app": app["name"],
+            "method": "cg_click_to_pid",
+            "coords": [center[0], center[1]],
+            "note": (
+                "click posted to the app's process; some apps ignore synthetic clicks or "
+                "activate when not frontmost"
+            ),
+        }
+        stolen = _focus_stolen_note(before_pid, _frontmost_app(), app["pid"])
+        result.update(stolen)
+        if stolen.get("focus_stolen"):
+            result["note"] = (
+                "click posted to the app's process; the target app became frontmost "
+                "(aanya did not try to re-hide it)"
+            )
+        return _json_dump(result)
+
+    if activate:
+        ok = _activate_pid(app["pid"])
+        if not ok:
+            ok = _activate_via_applescript(app.get("name"), app.get("bundle_id"))
+        if not ok:
+            return f"error: {app['name']} is running (pid {app['pid']}) but could not be activated."
+        time.sleep(0.15)
+        out = _click_element_nonsilent(el, info, app, dry_run=False)
+        if out.startswith("error:"):
+            return out
+        try:
+            data = json.loads(out)
+        except Exception:
+            return out
+        data["method"] = "activated_fallback"
+        data["note"] = "briefly activated the target app because silent click was not possible"
+        return _json_dump(data)
+
+    return _SILENT_UNSUPPORTED_CLICK.format(id=info["id"], label=label)
+
+
+def _act_click_element(
+    app_name=None,
+    role=None,
+    title=None,
+    description=None,
+    index=0,
+    element_id=None,
+    dry_run=False,
+    silent=False,
+    activate=False,
+    window_title=None,
+    **_,
+) -> str:
+    silent = bool(silent)
+    activate = bool(activate)
+    if silent:
+        err = _require_frameworks() or _require_trusted() or _screen_lock_guard()
+    else:
+        err = _input_guards()
     if err:
         return err
-    if text is None or text == "":
-        return "error: text is required."
-    found = _locate_element(app_name, role, title, description, index, element_id)
+    found = _locate_element(
+        app_name, role, title, description, index, element_id, window_title=window_title
+    )
     if isinstance(found, str):
         return found
     el, info, app = found
-    if _norm_role(info.get("role")) == "securetextfield" or _norm_role(info.get("subrole")) == "securetextfield":
-        return _SECURE_FIELD_ERROR
+    if silent:
+        return _click_element_silent(el, info, app, dry_run=bool(dry_run), activate=activate)
+    return _click_element_nonsilent(el, info, app, dry_run=bool(dry_run))
+
+
+def _type_into_element_nonsilent(el, info, app, text: str, dry_run: bool = False) -> str:
     label = f"{info['role']} {info.get('title') or info.get('description') or ''}".strip()
     if dry_run:
         return f"dry run: would click element {info['id']} ({label}) in {app['name']} to focus it, then type {len(text)} character(s); nothing was done."
@@ -1241,6 +1616,136 @@ def _act_type_into_element(app_name=None, role=None, title=None, description=Non
         result["verified"] = text in after
         result["value_now"] = _truncate(after)
     return _json_dump(result)
+
+
+def _ax_set_retryable(code: int) -> bool:
+    retryable = {
+        c
+        for c in (
+            kAXErrorAttributeUnsupported,
+            kAXErrorCannotComplete,
+            kAXErrorFailure,
+            kAXErrorActionUnsupported,
+            kAXErrorIllegalArgument,
+        )
+        if c is not None
+    }
+    return code in retryable
+
+
+def _type_into_element_silent(el, info, app, text: str, dry_run: bool = False, activate: bool = False) -> str:
+    label = f"{info['role']} {info.get('title') or info.get('description') or ''}".strip()
+    front_before = _frontmost_app()
+    before_pid = (front_before or {}).get("pid")
+
+    if dry_run:
+        return (
+            f"dry run: would silently type {len(text)} character(s) into element {info['id']} "
+            f"({label}) in {app['name']} via ax_set_value (preferred) or keys_to_pid; nothing was done."
+        )
+
+    # Attempt 1 — AX value set (works on background windows).
+    code = _ax_set(el, kAXValueAttribute, text)
+    if code == kAXErrorSuccess:
+        after = _ax_attr(el, kAXValueAttribute)
+        if not isinstance(after, str) or text in after:
+            result = {
+                "ok": True,
+                "typed_chars": len(text),
+                "into": label,
+                "id": info["id"],
+                "app": app["name"],
+                "method": "ax_set_value",
+                "frontmost_unchanged": True,
+            }
+            if isinstance(after, str):
+                result["verified"] = True
+                result["value_now"] = _truncate(after)
+            return _json_dump(result)
+        # set claimed success but value doesn't contain text — fall through
+
+    # Attempt 2 — synthetic keystrokes to the pid (only on unsupported-style AX errors,
+    # or when set "succeeded" but verification failed).
+    if code == kAXErrorSuccess or _ax_set_retryable(code):
+        _type_via_events_to_pid(app["pid"], text)
+        time.sleep(0.05)
+        after = _ax_attr(el, kAXValueAttribute)
+        if isinstance(after, str) and text in after:
+            result = {
+                "ok": True,
+                "typed_chars": len(text),
+                "into": label,
+                "id": info["id"],
+                "app": app["name"],
+                "method": "keys_to_pid",
+                "verified": True,
+                "value_now": _truncate(after),
+                "note": (
+                    "keystrokes posted to the app's process; some apps ignore synthetic keys "
+                    "while inactive"
+                ),
+            }
+            result.update(_focus_stolen_note(before_pid, _frontmost_app(), app["pid"]))
+            return _json_dump(result)
+
+    if activate:
+        ok = _activate_pid(app["pid"])
+        if not ok:
+            ok = _activate_via_applescript(app.get("name"), app.get("bundle_id"))
+        if not ok:
+            return f"error: {app['name']} is running (pid {app['pid']}) but could not be activated."
+        time.sleep(0.15)
+        out = _type_into_element_nonsilent(el, info, app, text, dry_run=False)
+        if out.startswith("error:") or out == _SECURE_INPUT_ERROR:
+            return out
+        try:
+            data = json.loads(out)
+        except Exception:
+            return out
+        data["method"] = "activated_fallback"
+        data["note"] = "briefly activated the target app because silent typing was not possible"
+        return _json_dump(data)
+
+    return _SILENT_UNSUPPORTED_TYPE
+
+
+def _act_type_into_element(
+    app_name=None,
+    role=None,
+    title=None,
+    description=None,
+    index=0,
+    element_id=None,
+    text=None,
+    dry_run=False,
+    silent=False,
+    activate=False,
+    window_title=None,
+    **_,
+) -> str:
+    silent = bool(silent)
+    activate = bool(activate)
+    if silent:
+        err = _require_frameworks() or _require_trusted() or _screen_lock_guard()
+    else:
+        err = _input_guards()
+    if err:
+        return err
+    if text is None or text == "":
+        return "error: text is required."
+    found = _locate_element(
+        app_name, role, title, description, index, element_id, window_title=window_title
+    )
+    if isinstance(found, str):
+        return found
+    el, info, app = found
+    if _norm_role(info.get("role")) == "securetextfield" or _norm_role(info.get("subrole")) == "securetextfield":
+        return _SECURE_FIELD_ERROR
+    if silent:
+        return _type_into_element_silent(
+            el, info, app, text, dry_run=bool(dry_run), activate=activate
+        )
+    return _type_into_element_nonsilent(el, info, app, text, dry_run=bool(dry_run))
 
 
 def _act_key_combo(keys=None, app_name=None, confirm=False, dry_run=False, **_) -> str:
@@ -1368,6 +1873,51 @@ def _act_look_at_screen(question=None, **_) -> str:
     from ..vision import capture_and_analyze
 
     return capture_and_analyze(question=question or "", region="full")
+
+
+def _act_look_at_window(
+    question=None,
+    app_name=None,
+    window_id=None,
+    window_title=None,
+    **_,
+) -> str:
+    """Screenshot ONE CG window in the background (no activation) and ask vision about it."""
+    fw = _require_frameworks()
+    if fw:
+        return fw
+    if not _screen_recording_ok():
+        return (
+            "error: look_at_window needs Screen Recording permission — open System Settings > "
+            "Privacy & Security > Screen Recording and enable the app that runs aanya, then try again."
+        )
+    win = _find_cg_window(app_name=app_name, window_id=window_id, window_title=window_title)
+    if isinstance(win, str):
+        return win
+
+    fd, path = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    try:
+        err = _capture_window_screenshot(int(win["id"]), path)
+        if err:
+            return err
+        subprocess.run(
+            ["sips", "-Z", str(_MAX_EDGE_PX), path], capture_output=True, timeout=20
+        )
+        with open(path, "rb") as f:
+            image_b64 = base64.b64encode(f.read()).decode("ascii")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    context = (
+        f"Captured window {win.get('title')!r} of app {win.get('app')!r} "
+        f"(window id {win.get('id')}), captured in the background — content may be "
+        "occluded by other windows"
+    )
+    return analyze(image_b64, question or "", context)
 
 
 def _act_look_at_region(question=None, region="full", **_) -> str:
@@ -1499,6 +2049,7 @@ _ACTIONS = {
     "type_text": _act_type_text,
     "scroll": _act_scroll,
     "look_at_screen": _act_look_at_screen,
+    "look_at_window": _act_look_at_window,
     "look_at_region": _act_look_at_region,
     "click_where_vision_says": _act_click_where_vision_says,
     "find_text": _act_find_text,
@@ -1535,11 +2086,22 @@ register(
             "and clicks its centre — precise), falling back to click_where_vision_says (an LLM "
             "coordinate guess — approximate, can miss) only for a control with no readable text. "
             "find_text locates on-screen text without clicking. "
+            "BACKGROUND / SILENT WINDOW OPS — list_windows now includes cg_window_id (and id/pid on "
+            "the CG fallback). You can READ a background app's AX tree (read_ui_tree / find_element "
+            "with optional window_title), CAPTURE one window without activating it "
+            "(look_at_window with window_id / window_title / app_name + question), and OPERATE on it "
+            "(click_element / type_into_element with silent=true and optional window_title) WITHOUT "
+            "disturbing the user's foreground app or activating the target. Silent mode never brings "
+            "apps forward: it prefers AXPress / AX value-set, falls back to pid-targeted CG events, "
+            "and returns 'unsupported: ...' (with activate=true as an explicit opt-in) when a control "
+            "genuinely needs focus. Pass activate=true ONLY when the user accepts briefly focusing "
+            "the target app — never done implicitly. "
             "Raw click_at / move_mouse / type_text / scroll take global screen points (origin top-left "
             "of the main display; scroll: positive delta_y = up, negative = down). "
             "Start with permission_status if unsure: input and AX actions need macOS Accessibility "
             "permission for the process running aanya, and the tool returns setup guidance when it's "
-            "missing. Every mutating action accepts dry_run=true to describe what WOULD happen "
+            "missing. look_at_window additionally needs Screen Recording. Every mutating action "
+            "accepts dry_run=true to describe what WOULD happen "
             "without doing it. Safety: never types while secure input is active (password/sudo "
             "prompts) or into AXSecureTextField, refuses force-quit/logout/lock shortcuts unless "
             "confirm=true, and does nothing while the screen is locked. Element ids ('0.3.1') are "
@@ -1572,18 +2134,22 @@ register(
                     "type": "string",
                     "enum": ACTION_NAMES,
                     "description": (
-                        "permission_status | list_apps | list_windows [app_name] | get_frontmost_app | "
-                        "activate_app app_name | launch_app app_name | read_ui_tree [app_name, max_depth, max_items] | "
-                        "find_element role/title/description [app_name, index] | click_element (locator or element_id) | "
-                        "type_into_element (locator or element_id) text | key_combo keys [app_name, confirm] "
+                        "permission_status | list_apps | list_windows [app_name] (returns cg_window_id) | "
+                        "get_frontmost_app | activate_app app_name | launch_app app_name | "
+                        "read_ui_tree [app_name, max_depth, max_items, window_title] | "
+                        "find_element role/title/description [app_name, index, window_title] | "
+                        "click_element (locator or element_id) [silent, activate, window_title] | "
+                        "type_into_element (locator or element_id) text [silent, activate, window_title] | "
+                        "key_combo keys [app_name, confirm] "
                         "(press_keyboard_shortcut is an alias) | move_mouse x y | click_at x y [button, clicks] | "
                         "type_text text | scroll delta_y [x, y, clicks] | look_at_screen [question] | "
+                        "look_at_window [question, app_name, window_id, window_title] | "
                         "look_at_region [question, region] | click_where_vision_says description | "
                         "find_text text | click_text text [occurrence, button, clicks]."
                     ),
                 },
                 "app_name": {"type": "string", "description": "App display name (e.g. 'Finder', 'Safari', 'Slack'); case-insensitive. Defaults to the frontmost app for AX actions."},
-                "question": {"type": "string", "description": "For look_at_screen / look_at_region: what to ask the vision model about the screenshot."},
+                "question": {"type": "string", "description": "For look_at_screen / look_at_region / look_at_window: what to ask the vision model about the screenshot."},
                 "description": {"type": "string", "description": "find_element/click_element/type_into_element: case-insensitive substring of the element's AX description. click_where_vision_says: natural-language description of the on-screen target to click."},
                 "role": {"type": "string", "description": "AX role filter, e.g. 'AXButton', 'button', 'AXTextField', 'AXMenuItem' (the AX prefix is optional)."},
                 "title": {"type": "string", "description": "Case-insensitive substring of the element's title (also matched against its value)."},
@@ -1602,6 +2168,37 @@ register(
                 "delta_y": {"type": "integer", "description": "scroll: lines to scroll; positive scrolls UP (toward the top of the content), negative scrolls DOWN."},
                 "region": {"type": "string", "enum": ["full", "region"], "description": "look_at_region: 'full' (default) or 'region' — the latter pops the native drag-to-select crosshair and is used ONLY when the question shows the user explicitly asked to select a part."},
                 "dry_run": {"type": "boolean", "description": "If true, describe exactly what would happen and perform no side effects (no clicks, keys, launches or activation)."},
+                "silent": {
+                    "type": "boolean",
+                    "description": (
+                        "click_element / type_into_element only (default false). When true, operate "
+                        "on a background app WITHOUT activating it or stealing focus — prefers "
+                        "AXPress / AX value-set, else pid-targeted CG events. Never brings the app "
+                        "forward unless activate=true is also passed."
+                    ),
+                },
+                "activate": {
+                    "type": "boolean",
+                    "description": (
+                        "click_element / type_into_element with silent=true only (default false). "
+                        "Explicit opt-in: if silent interaction is unsupported, briefly activate the "
+                        "target app and fall back to the normal click/type path. Never done implicitly."
+                    ),
+                },
+                "window_title": {
+                    "type": "string",
+                    "description": (
+                        "Case-insensitive substring choosing WHICH window of the app to read/act on "
+                        "(read_ui_tree, find_element, click_element, type_into_element, look_at_window)."
+                    ),
+                },
+                "window_id": {
+                    "type": "integer",
+                    "description": (
+                        "CG window number from list_windows (cg_window_id / id). Used by look_at_window "
+                        "to capture one specific window without activating it."
+                    ),
+                },
             },
             "required": ["action"],
         },
