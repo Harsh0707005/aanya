@@ -28,6 +28,9 @@ dependencies = [
     "pypdf>=5.0",
     "Pillow>=10.0",  # image ops for CAPTCHA solving (orchestrator/captcha/imageops.py) and other tools
     "opencv-python-headless>=4.9",  # motion-tracking CV for CAPTCHA solving (orchestrator/captcha/imageops.py)
+    "beautifulsoup4>=4.12",  # HTML parsing for image_harvester static extraction
+    "lxml>=5.0",  # BeautifulSoup backend for image_harvester
+    "tinycss2>=1.2",  # CSS url() parsing for image_harvester linked/inline stylesheets
 ]
 
 [project.optional-dependencies]
@@ -56,6 +59,7 @@ aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:mai
 aanya-tui = "orchestrator.tui:main"
 aanya-transcribe = "orchestrator.tools.audio_transcribe:main"
 aanya-watchers = "orchestrator.watchers.daemon:main"
+aanya-harvest = "orchestrator.image_harvest.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
