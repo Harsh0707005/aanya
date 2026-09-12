@@ -81,7 +81,30 @@ def host_concurrency() -> int:
     return _env_int("IMAGE_HARVEST_HOST_CONCURRENCY", 1)
 
 
+def max_rate_delay() -> float:
+    """Cap on a single TokenBucket sleep (seconds). Default 60s."""
+    return max(1.0, _env_float("IMAGE_HARVEST_MAX_RATE_DELAY_SECONDS", 60.0))
+
+
+def min_host_rps() -> float:
+    """Floor for per-host rate — guards absurd Crawl-delay / zero rates."""
+    return max(0.02, _env_float("IMAGE_HARVEST_MIN_HOST_RPS", 0.05))
+
+
 # ── token bucket (per host) ──────────────────────────────────────────
+
+
+class RateLimitDeferred(Exception):
+    """Wait would exceed ``max_rate_delay`` — caller should skip this URL/host."""
+
+    def __init__(self, delay: float, max_delay: float, *, host: str = ""):
+        self.delay = delay
+        self.max_delay = max_delay
+        self.host = host
+        msg = f"rate-limit wait {delay:.1f}s exceeds cap {max_delay:.1f}s"
+        if host:
+            msg = f"{host}: {msg}"
+        super().__init__(msg)
 
 
 class TokenBucket:
@@ -94,40 +117,63 @@ class TokenBucket:
         *,
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
+        max_delay: float | None = None,
     ):
-        self.rate = max(rate, 0.01)
+        floor = min_host_rps()
+        self.rate = max(float(rate), floor)
         self.burst = max(burst, 1.0)
         self._tokens = self.burst
         self._updated = 0.0
         self._lock = threading.Lock()
         self._clock = clock or time.monotonic
         self._sleep = sleeper or time.sleep
+        self._max_delay = max_delay  # None → read env at acquire time
         self._updated = self._clock()
 
     def set_rate(self, rate: float) -> None:
+        floor = min_host_rps()
         with self._lock:
-            self.rate = max(rate, 0.01)
+            self.rate = max(float(rate), floor)
 
-    def acquire(self, n: float = 1.0) -> float:
-        """Block until ``n`` tokens are available. Returns seconds waited."""
+    def acquire(self, n: float = 1.0, *, max_delay: float | None = None) -> float:
+        """Block until ``n`` tokens are available. Returns seconds waited.
+
+        Never sleeps longer than ``max_delay`` (default
+        ``IMAGE_HARVEST_MAX_RATE_DELAY_SECONDS``). If the computed wait exceeds
+        the cap, raises ``RateLimitDeferred`` instead of pinning the thread.
+        """
+        cap = max_delay if max_delay is not None else (
+            self._max_delay if self._max_delay is not None else max_rate_delay()
+        )
+        cap = max(1.0, float(cap))
         waited = 0.0
         while True:
             with self._lock:
                 now = self._clock()
-                elapsed = now - self._updated
+                elapsed = max(0.0, now - self._updated)
                 self._updated = now
-                self._tokens = min(self.burst, self._tokens + elapsed * self.rate)
+                # Guard absurd/zero rates (also re-clamped on set_rate).
+                rate = max(self.rate, min_host_rps())
+                self.rate = rate
+                self._tokens = min(self.burst, self._tokens + elapsed * rate)
                 if self._tokens >= n:
                     self._tokens -= n
                     return waited
                 need = n - self._tokens
-                delay = need / self.rate
+                delay = need / rate
+                if delay > cap:
+                    raise RateLimitDeferred(delay, cap)
             self._sleep(delay)
             waited += delay
 
 
 class HostGate:
-    """Per-host token buckets + optional crawl-delay floor."""
+    """Per-host token buckets + optional crawl-delay floor.
+
+    Acquisition order is deliberate: rate-limit FIRST (may sleep / defer)
+    without holding pool slots, then take the global + per-host semaphores.
+    A thread that errors or defers never leaks either semaphore.
+    """
 
     def __init__(
         self,
@@ -136,7 +182,8 @@ class HostGate:
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
     ):
-        self._default_rps = default_rps if default_rps is not None else host_rps()
+        raw = default_rps if default_rps is not None else host_rps()
+        self._default_rps = max(float(raw), min_host_rps())
         self._buckets: dict[str, TokenBucket] = {}
         self._lock = threading.Lock()
         self._clock = clock
@@ -160,7 +207,10 @@ class HostGate:
     def set_crawl_delay(self, host: str, delay_ms: int | None) -> None:
         if delay_ms is None or delay_ms <= 0:
             return
-        # Crawl-delay is a floor — never go faster than the site asked.
+        # Cap pathological Crawl-delay so one robots line can't pin fetches
+        # for minutes/hours. Floor rate via TokenBucket.set_rate as well.
+        max_ms = int(max_rate_delay() * 1000)
+        delay_ms = min(int(delay_ms), max(1000, max_ms))
         rate = 1000.0 / delay_ms
         self._bucket(host).set_rate(min(self._default_rps, rate))
 
@@ -173,18 +223,27 @@ class HostGate:
             return sem
 
     def acquire(self, host: str) -> None:
-        self._global_sem.acquire()
-        self.host_slot(host).acquire()
+        # Rate-limit without holding pool slots — a long/capped sleep (or a
+        # RateLimitDeferred) must not pin global concurrency for other hosts.
         try:
             self._bucket(host).acquire()
-        except Exception:
-            self.host_slot(host).release()
-            self._global_sem.release()
-            raise
+        except RateLimitDeferred as exc:
+            exc.host = host
+            raise RateLimitDeferred(exc.delay, exc.max_delay, host=host) from None
+        self._global_sem.acquire()
+        host_held = False
+        try:
+            self.host_slot(host).acquire()
+            host_held = True
+        finally:
+            if not host_held:
+                self._global_sem.release()
 
     def release(self, host: str) -> None:
-        self.host_slot(host).release()
-        self._global_sem.release()
+        try:
+            self.host_slot(host).release()
+        finally:
+            self._global_sem.release()
 
 
 # ── robots ───────────────────────────────────────────────────────────
@@ -215,9 +274,14 @@ def _parse_crawl_delay(robots_txt: str, ua: str) -> Optional[int]:
             current_applies = agent == "*" or agent in ua.lower()
         elif key == "crawl-delay" and current_applies:
             try:
-                delay = float(val)
+                parsed = float(val)
             except ValueError:
-                pass
+                continue
+            # Reject absurd values (typos / non-second units) — a multi-hour
+            # Crawl-delay would pin the rate limiter forever without a cap.
+            if parsed < 0 or parsed > 300:
+                continue
+            delay = parsed
     if delay is None:
         return None
     return int(delay * 1000)
@@ -388,6 +452,39 @@ def _backoff(attempt: int) -> float:
     return max(0.1, base + jitter)
 
 
+class _StreamCapExceeded(Exception):
+    """Body grew past the configured byte cap while streaming."""
+
+
+def _read_stream_capped(
+    resp: requests.Response,
+    cap: int,
+    read_timeout_s: float,
+) -> bytes:
+    """Read a streamed response with a byte cap and a wall-clock safety net.
+
+    ``requests`` already applies ``timeout`` per socket read on ``iter_content``,
+    so a stalled peer aborts within ``read_timeout_s``. The wall-clock deadline
+    is an extra belt against a trickle that never fully stalls but never finishes.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    # Allow a few read-timeout intervals of total transfer time, floor 30s.
+    deadline = time.monotonic() + max(30.0, float(read_timeout_s) * 3.0)
+    for chunk in resp.iter_content(chunk_size=64 * 1024):
+        if time.monotonic() > deadline:
+            raise requests.exceptions.ReadTimeout(
+                f"download exceeded wall-clock budget after {total} bytes"
+            )
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > cap:
+            raise _StreamCapExceeded()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class Fetcher:
     def __init__(
         self,
@@ -433,21 +530,34 @@ class Fetcher:
         attempts = 0
         last_err = ""
         retry_after: Optional[float] = None
+        # (connect, read) — read timeout applies per socket read, including
+        # each iter_content chunk. A stalled body aborts within read_timeout.
+        timeouts = (connect_timeout(), read_timeout())
         while attempts < max_retries():
             attempts += 1
-            self.gate.acquire(host)
+            try:
+                self.gate.acquire(host)
+            except RateLimitDeferred as exc:
+                return FetchResult(
+                    ok=False,
+                    status_code=0,
+                    url=url,
+                    error=f"rate-limited: {exc}",
+                    attempts=attempts,
+                )
+            held = True
+            resp = None
             try:
                 resp = self.session.get(
                     url,
                     headers=headers,
-                    timeout=(connect_timeout(), read_timeout()),
+                    timeout=timeouts,
                     allow_redirects=True,
                     stream=True,
                 )
                 # Early Content-Length reject.
                 cl = resp.headers.get("Content-Length")
                 if cl and cl.isdigit() and int(cl) > cap:
-                    resp.close()
                     return FetchResult(
                         ok=False,
                         status_code=resp.status_code,
@@ -459,23 +569,36 @@ class Fetcher:
                 code = resp.status_code
                 if code in (429, 503):
                     retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-                    resp.close()
                     last_err = f"HTTP {code}"
                     wait = retry_after if retry_after is not None else _backoff(attempts - 1)
+                    wait = min(float(wait), max_rate_delay())
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    resp = None
+                    self.gate.release(host)
+                    held = False
                     self._sleep(wait)
                     continue
                 if code == 408:
-                    resp.close()
                     last_err = "HTTP 408"
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    resp = None
+                    self.gate.release(host)
+                    held = False
                     self._sleep(_backoff(attempts - 1))
                     continue
                 if 400 <= code < 500:
-                    # Never retry other 4xx.
+                    # Never retry other 4xx. Bound the error-body read.
                     body = b""
                     try:
-                        body = resp.content[: min(cap, 65536)]
-                    finally:
-                        resp.close()
+                        body = _read_stream_capped(resp, min(cap, 65536), timeouts[1])
+                    except (requests.RequestException, _StreamCapExceeded):
+                        body = b""
                     return FetchResult(
                         ok=False,
                         status_code=code,
@@ -486,25 +609,20 @@ class Fetcher:
                         attempts=attempts,
                     )
                 if code >= 500:
-                    resp.close()
                     last_err = f"HTTP {code}"
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    resp = None
+                    self.gate.release(host)
+                    held = False
                     self._sleep(_backoff(attempts - 1))
                     continue
 
-                # Stream with cap.
-                chunks: list[bytes] = []
-                total = 0
-                truncated = False
-                for chunk in resp.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > cap:
-                        truncated = True
-                        break
-                    chunks.append(chunk)
-                resp.close()
-                if truncated:
+                try:
+                    data = _read_stream_capped(resp, cap, timeouts[1])
+                except _StreamCapExceeded:
                     return FetchResult(
                         ok=False,
                         status_code=code,
@@ -512,7 +630,6 @@ class Fetcher:
                         error=f"stream exceeded cap {cap}",
                         attempts=attempts,
                     )
-                data = b"".join(chunks)
                 return FetchResult(
                     ok=True,
                     status_code=code,
@@ -523,9 +640,18 @@ class Fetcher:
                 )
             except requests.RequestException as exc:
                 last_err = str(exc)
-                self._sleep(_backoff(attempts - 1))
+                if held:
+                    self.gate.release(host)
+                    held = False
+                self._sleep(min(_backoff(attempts - 1), max_rate_delay()))
             finally:
-                self.gate.release(host)
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                if held:
+                    self.gate.release(host)
 
         return FetchResult(
             ok=False,
