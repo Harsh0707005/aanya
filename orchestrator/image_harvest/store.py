@@ -224,6 +224,109 @@ _SCHEMA_LOCK_KEY = 727001
 _schema_failures: list[str] = []
 
 
+def _json_default(obj: Any) -> Any:
+    """``json.dumps`` default= hook — never raise for numerically representable values."""
+    item = getattr(obj, "item", None)
+    if callable(item):
+        try:
+            return item()
+        except Exception:
+            pass
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.decode("utf-8", "replace")
+    try:
+        if hasattr(obj, "__int__") and not isinstance(obj, (bool, str)):
+            # Prefer int for integral floats / numpy integers.
+            as_float = float(obj)
+            if as_float == int(as_float) and abs(as_float) < 2**53:
+                return int(as_float)
+            return as_float
+    except Exception:
+        pass
+    return str(obj)
+
+
+def _jsonable(obj: Any) -> Any:
+    """Recursively convert numpy scalars / containers to plain JSON types.
+
+    OpenCV returns ``np.int32`` box coords and ``np.float32`` ratios; psycopg's
+    Jsonb dumper cannot serialise those. Always run payloads through this
+    before wrapping in Jsonb.
+    """
+    if obj is None or isinstance(obj, (str, bool)):
+        return obj
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return int(obj)
+    if isinstance(obj, float):
+        return float(obj)
+    item = getattr(obj, "item", None)
+    if callable(item) and not isinstance(obj, (list, tuple, dict)):
+        try:
+            return _jsonable(item())
+        except Exception:
+            pass
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.decode("utf-8", "replace")
+    # Numpy arrays, sets, etc.
+    tolist = getattr(obj, "tolist", None)
+    if callable(tolist):
+        try:
+            return _jsonable(tolist())
+        except Exception:
+            pass
+    try:
+        as_float = float(obj)
+        if as_float == int(as_float) and abs(as_float) < 2**53:
+            return int(as_float)
+        return as_float
+    except Exception:
+        return str(obj)
+
+
+def _dumps_jsonable(obj: Any) -> str:
+    return json.dumps(_jsonable(obj), default=_json_default)
+
+
+def _as_jsonb(obj: Any):
+    """Wrap a value for a JSONB column after sanitising numpy scalars."""
+    if obj is None or Jsonb is None:
+        return None
+    return Jsonb(_jsonable(obj), dumps=_dumps_jsonable)
+
+
+def _is_connection_error(exc: Exception) -> bool:
+    """True only for genuine DB connectivity failures — not bad row params."""
+    if psycopg is not None:
+        # OperationalError / InterfaceError = connection; DataError etc. = row.
+        for name in ("OperationalError", "InterfaceError"):
+            cls = getattr(psycopg, name, None)
+            if cls is not None and isinstance(exc, cls):
+                return True
+    msg = str(exc).lower()
+    if "json" in msg and "serializ" in msg:
+        return False
+    if "not json serializable" in msg or "is not json serializable" in msg:
+        return False
+    # Connection-ish phrases.
+    needles = (
+        "could not connect",
+        "connection refused",
+        "connection reset",
+        "server closed the connection",
+        "timeout expired",
+        "could not translate host",
+        "connection timed out",
+        "ssl connection",
+        "database system is starting",
+        "too many connections",
+    )
+    return any(n in msg for n in needles)
+
+
 def _note_failure(exc: Exception) -> None:
     global _last_failure
     summary = (str(exc).strip().splitlines() or [str(exc)])[0]
@@ -231,6 +334,23 @@ def _note_failure(exc: Exception) -> None:
         return
     _last_failure = summary
     print(f"[image_harvest.store] warning: store unavailable: {summary}", file=sys.stderr)
+
+
+def _note_row_error(exc: Exception, *, context: str = "") -> None:
+    """Log a per-row/query failure without flipping global store availability."""
+    summary = (str(exc).strip().splitlines() or [str(exc)])[0]
+    suffix = f" {context}" if context else ""
+    print(
+        f"[image_harvest.store] warning: row error{suffix}: {summary}",
+        file=sys.stderr,
+    )
+
+
+def _note_store_exc(exc: Exception, *, context: str = "") -> None:
+    if _is_connection_error(exc):
+        _note_failure(exc)
+    else:
+        _note_row_error(exc, context=context)
 
 
 def _note_success() -> None:
@@ -532,14 +652,14 @@ def create_run(
                     list(seeds),
                     scope,
                     include_pattern,
-                    Jsonb(config or {}),
+                    _as_jsonb(config or {}),
                 ),
             )
             rid = cur.fetchone()[0]
         conn.commit()
         return int(rid)
     except Exception as exc:
-        _note_failure(exc)
+        _note_store_exc(exc, context="create_run")
         return None
     finally:
         conn.close()
@@ -556,17 +676,17 @@ def update_run_stats(run_id: int, stats: dict, *, status: str | None = None) -> 
                     "UPDATE runs SET stats=%s, status=%s, last_heartbeat=now(), "
                     "finished_at=CASE WHEN %s IN ('completed','failed','cancelled') "
                     "THEN now() ELSE finished_at END WHERE id=%s",
-                    (Jsonb(stats), status, status, run_id),
+                    (_as_jsonb(stats), status, status, run_id),
                 )
             else:
                 cur.execute(
                     "UPDATE runs SET stats=%s, last_heartbeat=now() WHERE id=%s",
-                    (Jsonb(stats), run_id),
+                    (_as_jsonb(stats), run_id),
                 )
         conn.commit()
         return True
     except Exception as exc:
-        _note_failure(exc)
+        _note_store_exc(exc, context=f"update_run_stats #{run_id}")
         return False
     finally:
         conn.close()
@@ -1111,13 +1231,13 @@ def update_image_analysis(
                 """,
                 (
                     focus,
-                    focus_score,
-                    focus_hit,
-                    face_count,
-                    Jsonb(face_boxes) if face_boxes is not None and Jsonb is not None else None,
-                    largest_face_ratio,
-                    is_human,
-                    people_score,
+                    float(focus_score) if focus_score is not None else None,
+                    bool(focus_hit) if focus_hit is not None else None,
+                    int(face_count) if face_count is not None else None,
+                    _as_jsonb(face_boxes) if face_boxes is not None else None,
+                    float(largest_face_ratio) if largest_face_ratio is not None else None,
+                    bool(is_human) if is_human is not None else None,
+                    float(people_score) if people_score is not None else None,
                     detector,
                     visual_error,
                     sha256.lower(),
@@ -1126,7 +1246,9 @@ def update_image_analysis(
         conn.commit()
         return True
     except Exception as exc:
-        _note_failure(exc)
+        # Param/serialisation errors must NOT flip the store to "unavailable"
+        # — leave analyzed_at NULL so the next only_unanalyzed backfill retries.
+        _note_store_exc(exc, context=f"update_image_analysis {sha256[:12]}")
         return False
     finally:
         conn.close()
@@ -1342,7 +1464,7 @@ def upsert_occurrence(
                     attribution,
                     creator,
                     credit,
-                    Jsonb(summary_json) if summary_json is not None and Jsonb is not None else None,
+                    _as_jsonb(summary_json) if summary_json is not None else None,
                 ),
             )
             oid = cur.fetchone()[0]
@@ -1351,7 +1473,7 @@ def upsert_occurrence(
         conn.commit()
         return int(oid)
     except Exception as exc:
-        _note_failure(exc)
+        _note_store_exc(exc, context="upsert_occurrence")
         return None
     finally:
         conn.close()
@@ -1418,7 +1540,7 @@ def update_occurrence_summary(
                     list(person_roles) if person_roles else None,
                     context,
                     names_source,
-                    Jsonb(summary_json) if summary_json is not None and Jsonb is not None else None,
+                    _as_jsonb(summary_json) if summary_json is not None else None,
                     occurrence_id,
                 ),
             )
@@ -1428,7 +1550,7 @@ def update_occurrence_summary(
         conn.commit()
         return True
     except Exception as exc:
-        _note_failure(exc)
+        _note_store_exc(exc, context=f"update_occurrence_summary #{occurrence_id}")
         return False
     finally:
         conn.close()

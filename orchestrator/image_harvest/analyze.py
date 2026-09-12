@@ -43,6 +43,7 @@ def analyze_images(
     human = 0
     missing = 0
     errors = 0
+    store_failed = 0
     for row in rows:
         key = row.get("s3_key") or ""
         sha = row.get("sha256") or ""
@@ -52,7 +53,7 @@ def analyze_images(
             data = None
         if not data:
             missing += 1
-            store.update_image_analysis(
+            wrote = store.update_image_analysis(
                 sha,
                 focus=focus_name or focus.current_focus(),
                 focus_score=0.0,
@@ -65,17 +66,25 @@ def analyze_images(
                 detector="missing_bytes",
                 visual_error="object bytes not found in storage",
             )
+            if not wrote:
+                store_failed += 1
+                errors += 1
             continue
         meta = store.occurrence_text_for_image(sha)
         try:
             result = focus.analyze_image(data, focus=focus_name, meta=meta)
-            store.update_image_analysis(sha, **result.as_store_kwargs())
+            wrote = store.update_image_analysis(sha, **result.as_store_kwargs())
+            if not wrote:
+                # UPDATE failed — analyzed_at stays NULL for the next backfill.
+                store_failed += 1
+                errors += 1
+                continue
             ok += 1
             if result.is_human or result.focus_hit:
                 human += 1
         except Exception as exc:
             errors += 1
-            store.update_image_analysis(
+            wrote = store.update_image_analysis(
                 sha,
                 focus=focus_name or focus.current_focus(),
                 focus_score=0.0,
@@ -88,6 +97,8 @@ def analyze_images(
                 detector="error",
                 visual_error=str(exc)[:200],
             )
+            if not wrote:
+                store_failed += 1
 
     parts = [
         f"Analyzed {ok}/{len(rows)} image(s)",
@@ -98,6 +109,10 @@ def analyze_images(
         parts.append(f"missing bytes={missing}")
     if errors:
         parts.append(f"errors={errors}")
+    if store_failed:
+        parts.append(
+            f"store_failed={store_failed} (left unanalyzed for next only_unanalyzed run)"
+        )
     if run_id is not None:
         parts.append(f"run=#{run_id}")
     return "; ".join(parts) + "."

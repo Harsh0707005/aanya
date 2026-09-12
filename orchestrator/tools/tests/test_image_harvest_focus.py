@@ -434,3 +434,134 @@ def test_discovery_rest_fallback_when_action_query_fails():
     )
     assert any(h.title == "Restored Name" for h in result.hits)
     assert not result.errors
+
+
+# ── numpy / jsonable store defence ───────────────────────────────────
+
+
+def test_jsonable_converts_numpy_like_scalars():
+    class FakeInt32:
+        def __init__(self, v):
+            self._v = v
+
+        def item(self):
+            return self._v
+
+        def __int__(self):
+            return int(self._v)
+
+        def __float__(self):
+            return float(self._v)
+
+    payload = {
+        "face_boxes": [
+            {
+                "x": FakeInt32(10),
+                "y": FakeInt32(20),
+                "w": FakeInt32(30),
+                "h": FakeInt32(40),
+            }
+        ],
+        "score": FakeInt32(1),
+    }
+    out = harvest_store._jsonable(payload)
+    assert out == {
+        "face_boxes": [{"x": 10, "y": 20, "w": 30, "h": 40}],
+        "score": 1,
+    }
+    assert type(out["face_boxes"][0]["x"]) is int
+    import json
+
+    json.dumps(out)  # must not raise
+
+
+def test_jsonable_real_numpy_if_available():
+    np = pytest.importorskip("numpy")
+    payload = {
+        "boxes": [{"x": np.int32(5), "y": np.int32(6), "w": np.int32(7), "h": np.int32(8)}],
+        "ratio": np.float32(0.25),
+    }
+    out = harvest_store._jsonable(payload)
+    assert out["boxes"][0] == {"x": 5, "y": 6, "w": 7, "h": 8}
+    assert type(out["boxes"][0]["x"]) is int
+    assert isinstance(out["ratio"], float)
+    import json
+
+    json.dumps(out)
+
+
+def test_face_box_as_dict_native_ints_from_numpy_like():
+    class FakeInt32(int):
+        def item(self):
+            return int(self)
+
+    box = focus.FaceBox(x=FakeInt32(1), y=FakeInt32(2), w=FakeInt32(3), h=FakeInt32(4))
+    d = box.as_dict()
+    assert d == {"x": 1, "y": 2, "w": 3, "h": 4}
+    assert all(type(v) is int for v in d.values())
+
+
+def test_row_serialisation_error_does_not_flip_store_unavailable():
+    harvest_store._last_failure = "prior-connection-issue"
+    # Clear via success first so we start clean for the assertion.
+    harvest_store._note_success()
+    assert harvest_store._last_failure is None
+    harvest_store._note_store_exc(
+        TypeError("Object of type int32 is not JSON serializable"),
+        context="update_image_analysis deadbeef",
+    )
+    assert harvest_store._last_failure is None
+
+
+def test_analyze_batch_continues_when_one_store_update_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "local")
+    monkeypatch.setenv("IMAGE_HARVEST_LOCAL_DIR", str(tmp_path))
+
+    from orchestrator.image_harvest import hashing, sink
+
+    storage = sink.LocalStorage(tmp_path)
+    rows = []
+    for i, color in enumerate([(10, 20, 30), (40, 50, 60)]):
+        data = _png(80, 80, color)
+        ident = hashing.identify(data)
+        key = sink.s3_key_for(ident.sha256, ident.ext)
+        storage.put(key, data, content_type=ident.mime)
+        rows.append(
+            {
+                "sha256": ident.sha256,
+                "s3_key": key,
+                "mime": ident.mime,
+                "bytes": ident.bytes_len,
+                "width": ident.width,
+                "height": ident.height,
+                "s3_bucket": "local",
+                "analyzed_at": None,
+            }
+        )
+
+    monkeypatch.setattr(harvest_store, "list_unanalyzed_images", lambda **kw: rows)
+    monkeypatch.setattr(harvest_store, "occurrence_text_for_image", lambda sha: {})
+    calls: list[str] = []
+
+    def _upd(sha, **kw):
+        calls.append(sha)
+        # First row fails (simulates numpy jsonb poison); second succeeds.
+        return len(calls) > 1
+
+    monkeypatch.setattr(harvest_store, "update_image_analysis", _upd)
+    focus.set_detector(
+        lambda data: focus.DetectionResult(
+            face_count=0, face_boxes=[], largest_face_ratio=0.0, detector="stub"
+        )
+    )
+    try:
+        out = analyze.analyze_images(limit=10, storage=storage, focus_name="human")
+    finally:
+        focus.set_detector(None)
+
+    assert len(calls) == 2
+    assert "Analyzed 1/2" in out
+    assert "store_failed=1" in out
+    assert "left unanalyzed" in out
+    # Global availability must stay clean (no connection flip from row failure).
+    assert harvest_store._last_failure is None

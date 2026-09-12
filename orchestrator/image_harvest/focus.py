@@ -46,7 +46,13 @@ class FaceBox:
     h: int
 
     def as_dict(self) -> dict:
-        return {"x": self.x, "y": self.y, "w": self.w, "h": self.h}
+        # Native ints only — OpenCV returns numpy scalars that break JSONB.
+        return {
+            "x": int(self.x),
+            "y": int(self.y),
+            "w": int(self.w),
+            "h": int(self.h),
+        }
 
 
 @dataclass
@@ -73,12 +79,25 @@ class FocusResult:
     text_boost: float = 0.0
 
     def as_store_kwargs(self) -> dict[str, Any]:
+        boxes = []
+        for b in self.face_boxes:
+            if isinstance(b, dict):
+                boxes.append(
+                    {
+                        "x": int(b.get("x", 0)),
+                        "y": int(b.get("y", 0)),
+                        "w": int(b.get("w", 0)),
+                        "h": int(b.get("h", 0)),
+                    }
+                )
+            else:
+                boxes.append(b)  # already FaceBox.as_dict() native ints
         return {
             "focus": self.focus,
             "focus_score": float(self.focus_score),
             "focus_hit": bool(self.focus_hit),
             "face_count": int(self.face_count),
-            "face_boxes": self.face_boxes,
+            "face_boxes": boxes,
             "largest_face_ratio": float(self.largest_face_ratio),
             "is_human": bool(self.is_human),
             "people_score": float(self.people_score),
@@ -159,13 +178,14 @@ def detect_faces_haar(data: bytes) -> DetectionResult:
                 gray, scaleFactor=1.1, minNeighbors=min_n, minSize=min_size
             )
             for (x, y, w, h) in found:
-                if scale != 1.0:
-                    x, y, w, h = (
-                        int(x / scale),
-                        int(y / scale),
-                        int(w / scale),
-                        int(h / scale),
-                    )
+                # Always cast through float division so numpy int32/float32
+                # from detectMultiScale never land in FaceBox / JSONB.
+                x, y, w, h = (
+                    int(x / scale),
+                    int(y / scale),
+                    int(w / scale),
+                    int(h / scale),
+                )
                 key = (x // 4, y // 4, w // 4, h // 4)
                 if key in seen:
                     continue
