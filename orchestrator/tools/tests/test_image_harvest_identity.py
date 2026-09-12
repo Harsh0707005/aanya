@@ -40,6 +40,27 @@ def test_heuristic_keeps_dr_kalam_and_records_honorific():
     assert any(r.lower().startswith("dr") for r in out.person_roles)
 
 
+def test_heuristic_rejects_wikimedia_foundation_org_name():
+    out = names.extract_names_heuristic(
+        {
+            "page_title": "File:Example.jpg - Wikimedia Commons",
+            "nearby_text": (
+                "This file is from the Wikimedia Foundation and is available "
+                "under Creative Commons licensing on Wikipedia."
+            ),
+            "alt": "Wikimedia Foundation logo placeholder",
+        }
+    )
+    joined = " ".join(out.person_names).casefold()
+    assert "wikimedia foundation" not in joined
+    assert "creative commons" not in joined
+    # Real human names in the same pass must still survive.
+    out2 = names.extract_names_heuristic(
+        {"alt": "A. R. Rahman performing live", "page_title": "A. R. Rahman"}
+    )
+    assert any("Rahman" in n for n in out2.person_names)
+
+
 def test_heuristic_filename_mary_kom():
     out = names.extract_names_heuristic({"filename": "Mary_Kom_2012.jpg"})
     assert any("Mary Kom" in n for n in out.person_names)

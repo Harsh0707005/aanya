@@ -187,6 +187,24 @@ _STOP: frozenset[str] = frozenset(
         "view",
         "download",
         "share",
+        "foundation",
+        "creative",
+        "organization",
+        "organisation",
+        "website",
+        "homepage",
+        "inc",
+        "ltd",
+        "llc",
+        "corp",
+        "corporation",
+        "company",
+        "ministry",
+        "department",
+        "university",
+        "college",
+        "museum",
+        "library",
         "january",
         "february",
         "march",
@@ -240,6 +258,41 @@ _STOP: frozenset[str] = frozenset(
         "null",
         "none",
     }
+)
+
+# Multi-token org / site names that look capitalized like people but aren't.
+_ORG_PHRASES: frozenset[str] = frozenset(
+    {
+        "wikimedia foundation",
+        "creative commons",
+        "wikipedia foundation",
+        "wikimedia commons",
+        "wikimedia project",
+        "free software foundation",
+        "open street map",
+        "openstreetmap",
+        "united nations",
+        "world health organization",
+        "world health organisation",
+        "european union",
+        "white house",
+        "supreme court",
+        "high court",
+        "house of commons",
+        "house of lords",
+        "house of representatives",
+        "lok sabha",
+        "rajya sabha",
+    }
+)
+
+_ORG_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"https?://|www\.|"
+    r"\b(?:foundation|commons|wikipedia|wikimedia|creativecommons)\b|"
+    r"\b(?:official\s+website|home\s*page)\b"
+    r")",
+    re.IGNORECASE,
 )
 
 _HONORIFIC_RE = re.compile(
@@ -325,7 +378,54 @@ def _looks_like_name(candidate: str) -> bool:
     role_lower = {r.casefold() for r in _ROLE_PREFIXES}
     if all(p.casefold() in role_lower or _is_stop_token(p) for p in meaningful):
         return False
+    # Organisation / website phrases (Wikimedia Foundation, Creative Commons, …).
+    if _case_key(candidate) in _ORG_PHRASES:
+        return False
+    # Majority stop/org tokens → not a person ("Wikimedia Foundation").
+    org_tokens = {
+        "foundation",
+        "commons",
+        "wikipedia",
+        "wikimedia",
+        "creative",
+        "organization",
+        "organisation",
+        "website",
+        "inc",
+        "ltd",
+        "llc",
+        "corp",
+        "corporation",
+        "company",
+        "ministry",
+        "department",
+        "university",
+        "college",
+        "museum",
+        "library",
+    }
+    org_hits = sum(1 for p in meaningful if p.casefold() in org_tokens or _is_stop_token(p))
+    if org_hits >= 2 and org_hits >= len(meaningful) - 0:
+        # e.g. Wikimedia + Foundation (both org/stop)
+        if any(p.casefold() in org_tokens for p in meaningful):
+            return False
     return True
+
+
+def _reject_org_context(name: str, surrounding: str) -> bool:
+    """True when ``name`` appears inside a URL/org phrase in surrounding text."""
+    if not name or not surrounding:
+        return False
+    lower = surrounding.casefold()
+    nkey = _case_key(name)
+    if nkey in _ORG_PHRASES:
+        return True
+    # Name embedded next to org/site vocabulary or inside a URL.
+    idx = lower.find(nkey)
+    if idx < 0:
+        return False
+    window = surrounding[max(0, idx - 40) : idx + len(name) + 40]
+    return bool(_ORG_CONTEXT_RE.search(window))
 
 
 def split_honorific_and_role(phrase: str) -> tuple[str, list[str]]:
@@ -507,7 +607,7 @@ def extract_names_heuristic(signals: dict[str, Any]) -> NameExtraction:
             if not name:
                 name, r2 = split_honorific_and_role(raw)
                 r = r or r2
-            if name and _looks_like_name(name):
+            if name and _looks_like_name(name) and not _reject_org_context(name, text):
                 names.append(name)
                 roles.extend(r)
 

@@ -220,11 +220,40 @@ def test_discovery_expand_seeds_stubbed_http():
                     "pages": {
                         "1": {
                             "title": "Mary Kom",
-                            "images": [{"title": "File:Mary Kom 2012.jpg"}],
+                            "images": [
+                                {"title": "File:Mary Kom 2012.jpg"},
+                                {"title": "File:A_R_Rahman.ogg"},
+                                {"title": "File:A_R_Rahman_signature.svg"},
+                                {"title": "File:Commons-logo.svg"},
+                            ],
                         }
                     }
                 }
             }
+        if "imageinfo" in (params.get("prop") or "") and params.get("titles"):
+            titles = str(params["titles"]).split("|")
+            pages = {}
+            for i, t in enumerate(titles):
+                pages[str(i)] = {
+                    "title": t,
+                    "imageinfo": [
+                        {
+                            "url": (
+                                "https://upload.wikimedia.org/wikipedia/commons/a/a1/"
+                                + t.replace("File:", "").replace(" ", "_")
+                            ),
+                            "thumburl": (
+                                "https://upload.wikimedia.org/wikipedia/commons/thumb/"
+                                "a/a1/"
+                                + t.replace("File:", "").replace(" ", "_")
+                                + "/1280px-x.jpg"
+                            ),
+                            "mime": "image/jpeg",
+                            "extmetadata": {},
+                        }
+                    ],
+                }
+            return {"query": {"pages": pages}}
         if params.get("generator") == "categorymembers":
             return {
                 "query": {
@@ -236,10 +265,33 @@ def test_discovery_expand_seeds_stubbed_http():
                                 "https://commons.wikimedia.org/wiki/"
                                 "File:Portrait_of_someone.jpg"
                             ),
+                            "imageinfo": [
+                                {
+                                    "url": (
+                                        "https://upload.wikimedia.org/wikipedia/"
+                                        "commons/p/p1/Portrait_of_someone.jpg"
+                                    ),
+                                    "thumburl": (
+                                        "https://upload.wikimedia.org/wikipedia/"
+                                        "commons/thumb/p/p1/Portrait_of_someone.jpg"
+                                        "/1280px-Portrait_of_someone.jpg"
+                                    ),
+                                    "mime": "image/jpeg",
+                                    "extmetadata": {},
+                                }
+                            ],
                         },
                         "11": {
                             "title": "Category:Indian boxers",
                             "ns": 14,
+                        },
+                        "12": {
+                            "title": "File:Someone_speaking.ogg",
+                            "ns": 6,
+                            "canonicalurl": (
+                                "https://commons.wikimedia.org/wiki/"
+                                "File:Someone_speaking.ogg"
+                            ),
                         },
                     }
                 }
@@ -255,13 +307,38 @@ def test_discovery_expand_seeds_stubbed_http():
     )
     assert result.hits
     urls = {h.url for h in result.hits}
-    assert any("Mary_Kom" in u or "Mary%20Kom" in u or "Mary_Kom" in u for u in urls) or any(
+    titles = {h.title for h in result.hits}
+    assert any("Mary_Kom" in u or "Mary%20Kom" in u or "wiki/Mary" in u for u in urls) or any(
         "wiki/Mary" in u for u in urls
     )
     assert any(h.source == "wikipedia" for h in result.hits)
     assert any(h.source == "commons" for h in result.hits)
     assert any(h.seed == "Mary Kom" for h in result.hits)
+    # Junk media / logos must never be enqueued.
+    assert not any(".ogg" in u.lower() for u in urls)
+    assert not any(t.endswith(".ogg") or "signature" in t.lower() or "logo" in t.lower() for t in titles)
+    assert not any("Commons-logo" in t or "signature" in t.lower() for t in titles)
+    # Real image files still present (via upload.wikimedia.org or File: page).
+    assert any(
+        "Mary_Kom_2012" in u or "Mary Kom 2012" in (h.title or "")
+        for h in result.hits
+        for u in (h.url,)
+    ) or any("2012" in (h.title or "") for h in result.hits)
     assert calls  # HTTP layer exercised
+
+
+def test_discovery_rejects_non_image_file_titles():
+    assert discovery.is_plausible_image_file("File:A_R_Rahman.ogg") is False
+    assert discovery.is_plausible_image_file("File:A_R_Rahman_signature.svg") is False
+    assert discovery.is_plausible_image_file("File:Commons-logo.svg") is False
+    assert discovery.is_plausible_image_file("File:Someone.mp4") is False
+    assert discovery.is_plausible_image_file("File:Mary_Kom_2012.jpg") is True
+    assert discovery.is_plausible_image_file(
+        "https://upload.wikimedia.org/wikipedia/commons/a/a1/Foo.jpg"
+    ) is True
+    assert discovery.is_plausible_image_file(
+        "https://upload.wikimedia.org/wikipedia/commons/a/a1/Foo.ogg"
+    ) is False
 
 
 def test_discovery_tool_action_unknown_still_lists_new():

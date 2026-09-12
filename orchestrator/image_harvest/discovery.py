@@ -10,14 +10,15 @@ or anything behind a login.
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 import requests
 
-from . import fetch, runner, store
+from . import fetch, filters, runner, store
 from .extract import normalize_url
 
 # Wikipedia REST search — more permissive fallback when action=query search 403s.
@@ -62,7 +63,125 @@ DEFAULT_CATEGORIES: tuple[str, ...] = (
 _WIKI_API = "https://en.wikipedia.org/w/api.php"
 _COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 
+# Only enqueue real image files — skip audio/video/pdf/svg chrome.
+_IMAGE_FILE_EXTS = frozenset(
+    {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".gif"}
+)
+_NON_IMAGE_FILE_EXTS = frozenset(
+    {
+        ".ogg",
+        ".oga",
+        ".ogv",
+        ".mp3",
+        ".mp4",
+        ".webm",
+        ".wav",
+        ".flac",
+        ".pdf",
+        ".djvu",
+        ".svg",
+        ".svgz",
+        ".stl",
+        ".mid",
+        ".midi",
+        ".xcf",
+        ".opus",
+    }
+)
+_JUNK_FILE_NAME_RE = re.compile(
+    r"(?:"
+    r"\blogo\b|commons[-_]?logo|wikimedia[-_]?logo|wikipedia[-_]?logo|"
+    r"\bsignature\b|[-_]sign(?:ature)?\b|"
+    r"\bfavicon\b|wordmark|brandmark|"
+    r"icon[-_]?(?:set)?\b|spacer|placeholder|pixel\.gif"
+    r")",
+    re.IGNORECASE,
+)
+
 HttpGet = Callable[[str, dict], dict]
+
+
+def _file_title_ext(title: str) -> str:
+    """Extension of a Commons ``File:…`` title or URL path, lowercased."""
+    raw = (title or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        path = unquote(urlparse(raw).path or "")
+        name = path.rsplit("/", 1)[-1]
+    else:
+        name = raw
+        if name.lower().startswith("file:"):
+            name = name.split(":", 1)[1]
+        name = unquote(name.replace(" ", "_"))
+    if "." not in name:
+        return ""
+    return "." + name.rsplit(".", 1)[-1].lower()
+
+
+def is_plausible_image_file(title_or_url: str) -> bool:
+    """True when a Commons File: title / URL looks like a real photograph/image.
+
+    Rejects audio/video/pdf/svg and logo/signature-ish names at enqueue time
+    so junk never enters the frontier. Also applies the furniture filename
+    filter when available.
+    """
+    raw = (title_or_url or "").strip()
+    if not raw:
+        return False
+    ext = _file_title_ext(raw)
+    if ext in _NON_IMAGE_FILE_EXTS:
+        return False
+    if ext and ext not in _IMAGE_FILE_EXTS:
+        return False
+    # Name without scheme for pattern checks.
+    name = raw
+    if "://" in raw:
+        name = unquote(urlparse(raw).path or "")
+    if name.lower().startswith("file:"):
+        name = name.split(":", 1)[1]
+    name = name.replace("_", " ")
+    if _JUNK_FILE_NAME_RE.search(name):
+        return False
+    # Reuse furniture helpers (logo/sprite/icon tokens) when they apply.
+    try:
+        from .extract import ImageCandidate
+
+        cand = ImageCandidate(
+            image_url=raw if "://" in raw else f"https://commons.wikimedia.org/wiki/File:{name}",
+            source_kind="img",
+            alt="",
+            title=name,
+        )
+        drop = filters.drop_reason_metadata(cand)
+        if drop is not None and drop.reason in (
+            "furniture_filename",
+            "furniture_text",
+            "excluded_kind",
+        ):
+            return False
+    except Exception:
+        pass
+    # Bare File: titles with no extension — only accept if imageinfo later
+    # supplies a real image URL; treat as not-yet-known here.
+    if not ext:
+        return False
+    return True
+
+
+def direct_upload_url(imageinfo: dict | None, *, thumb_width: int = 1280) -> str:
+    """Prefer a concrete upload.wikimedia.org URL from Commons imageinfo."""
+    if not imageinfo:
+        return ""
+    thumb = (imageinfo.get("thumburl") or "").strip()
+    url = (imageinfo.get("url") or "").strip()
+    for candidate in (thumb, url):
+        if not candidate:
+            continue
+        host = (urlparse(candidate).hostname or "").lower()
+        if "upload.wikimedia.org" in host and is_plausible_image_file(candidate):
+            return candidate
+    return ""
 
 
 @dataclass
@@ -323,33 +442,41 @@ def _license_fields_from_page(page: dict) -> dict[str, str]:
     infos = page.get("imageinfo") or []
     if not infos:
         return {}
-    meta = infos[0].get("extmetadata") or {}
+    info0 = infos[0]
+    meta = info0.get("extmetadata") or {}
     license_name = _extmetadata_value(meta, "LicenseShortName") or _extmetadata_value(
         meta, "License"
     )
     artist = _extmetadata_value(meta, "Artist")
     credit = _extmetadata_value(meta, "Credit")
     # Strip trivial HTML from Artist/Credit (Commons often wraps in <a>).
-    import re
+    import re as _re
 
     def _strip_html(s: str) -> str:
-        return re.sub(r"<[^>]+>", "", s).strip()
+        return _re.sub(r"<[^>]+>", "", s).strip()
 
     artist = _strip_html(artist)[:500]
     credit = _strip_html(credit)[:500]
     attribution = ""
     if _extmetadata_value(meta, "AttributionRequired").lower() in ("true", "1", "yes"):
         attribution = credit or artist or license_name
-    return {
+    out = {
         "license": license_name[:200] if license_name else "",
         "creator": artist,
         "credit": credit,
         "attribution": attribution[:500] if attribution else "",
     }
+    # Keep raw imageinfo so callers can pick upload.wikimedia.org URLs.
+    out["_imageinfo"] = info0  # type: ignore[assignment]
+    return out
 
 
 def _commons_file_info(session: _RateLimitedSession, titles: list[str]) -> dict[str, dict]:
-    """Map File:title → license fields via prop=imageinfo&iiprop=extmetadata."""
+    """Map File:title → license fields (+ imageinfo) via prop=imageinfo."""
+    if not titles:
+        return {}
+    # Drop non-image File: titles before the API round-trip.
+    titles = [t for t in titles if is_plausible_image_file(t)]
     if not titles:
         return {}
     data = session.get_json(
@@ -358,7 +485,8 @@ def _commons_file_info(session: _RateLimitedSession, titles: list[str]) -> dict[
             "action": "query",
             "titles": "|".join(titles[:10]),
             "prop": "imageinfo",
-            "iiprop": "url|extmetadata",
+            "iiprop": "url|size|mime|extmetadata",
+            "iiurlwidth": 1280,
             "format": "json",
         },
     )
@@ -489,10 +617,17 @@ def expand_seeds(
             except Exception as exc:
                 result.errors.append(f"commons meta {name!r}: {exc}")
             for _page, ftitle in files[:8]:
+                if not is_plausible_image_file(ftitle):
+                    continue
                 meta = lic_map.get(ftitle) or {}
+                info = meta.get("_imageinfo") if isinstance(meta, dict) else None
+                direct = direct_upload_url(info if isinstance(info, dict) else None)
+                # Prefer the concrete upload URL so the crawler ingests the
+                # image bytes; File: page URL is kept only as provenance title.
+                enqueue_url = direct or _commons_file_url(ftitle)
                 if not _add(
                     DiscoveryHit(
-                        url=_commons_file_url(ftitle),
+                        url=enqueue_url,
                         seed=name,
                         source="commons",
                         kind="file",
@@ -532,8 +667,17 @@ def expand_seeds(
                 if depth < max_depth:
                     pending_cats.append((_norm_category(title), depth + 1, root))
                 continue
-            url = canonical or _commons_file_url(title)
+            if title.lower().startswith("file:") and not is_plausible_image_file(title):
+                continue
             meta = _license_fields_from_page(page)
+            info = meta.get("_imageinfo") if isinstance(meta, dict) else None
+            direct = direct_upload_url(info if isinstance(info, dict) else None)
+            url = direct or canonical or _commons_file_url(title)
+            # Drop non-image direct/canonical URLs that slipped through.
+            if title.lower().startswith("file:") and not is_plausible_image_file(
+                direct or title
+            ):
+                continue
             if not _add(
                 DiscoveryHit(
                     url=url,
