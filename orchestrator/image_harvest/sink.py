@@ -34,6 +34,10 @@ class Storage(ABC):
     def exists(self, key: str) -> bool: ...
 
     @abstractmethod
+    def get(self, key: str) -> Optional[bytes]:
+        """Return object bytes or None if missing."""
+
+    @abstractmethod
     def put(
         self,
         key: str,
@@ -68,6 +72,15 @@ class LocalStorage(Storage):
 
     def exists(self, key: str) -> bool:
         return self._path(key).is_file()
+
+    def get(self, key: str) -> Optional[bytes]:
+        path = self._path(key)
+        if not path.is_file():
+            return None
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
 
     def put(
         self,
@@ -147,6 +160,23 @@ class S3Storage(Storage):
             msg = str(exc).lower()
             if "404" in msg or "not found" in msg or "nosuchkey" in msg:
                 return False
+            raise
+
+    def get(self, key: str) -> Optional[bytes]:
+        client = self._get_client()
+        try:
+            resp = client.get_object(Bucket=self.bucket, Key=key)
+            body = resp.get("Body")
+            if body is None:
+                return None
+            return body.read()
+        except Exception as exc:
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+            if code in ("404", "NoSuchKey", "NotFound"):
+                return None
+            msg = str(exc).lower()
+            if "404" in msg or "not found" in msg or "nosuchkey" in msg:
+                return None
             raise
 
     def put(

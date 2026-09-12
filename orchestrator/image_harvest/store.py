@@ -198,6 +198,47 @@ def _note_success() -> None:
         print("[image_harvest.store] store is reachable again.", file=sys.stderr)
 
 
+# Additive focus/human analysis columns — nullable so a live crawler keeps
+# working across the migration. CREATE TABLE IF NOT EXISTS will NOT add these
+# to an existing table, so this runs every schema-ensure.
+def _migrate_focus_columns(cur) -> None:
+    """Idempotent ADD COLUMN / CREATE INDEX for focus analysis + discovery."""
+    for stmt in (
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS analyzed_at TIMESTAMPTZ",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus TEXT",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus_score REAL",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus_hit BOOLEAN",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS face_count INTEGER",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS face_boxes JSONB",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS largest_face_ratio REAL",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS is_human BOOLEAN DEFAULT false",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS people_score REAL",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS detector TEXT",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS visual_error TEXT",
+        "CREATE INDEX IF NOT EXISTS images_is_human_idx ON image_harvest.images (is_human) WHERE is_human IS TRUE",
+        "CREATE INDEX IF NOT EXISTS images_focus_hit_idx ON image_harvest.images (focus, focus_hit) WHERE focus_hit IS TRUE",
+        "CREATE INDEX IF NOT EXISTS images_people_score_idx ON image_harvest.images (people_score DESC NULLS LAST)",
+        "CREATE INDEX IF NOT EXISTS images_unanalyzed_idx ON image_harvest.images (analyzed_at NULLS FIRST)",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed TEXT",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS discovery_source TEXT",
+        "CREATE INDEX IF NOT EXISTS urls_discovery_idx ON image_harvest.urls (discovery_source) WHERE discovery_source IS NOT NULL",
+    ):
+        cur.execute(stmt)
+
+
+# Kept for tests / docs that grep the migration surface.
+_FOCUS_COLUMNS_SQL = "\n".join(
+    [
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS analyzed_at TIMESTAMPTZ;",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS is_human BOOLEAN DEFAULT false;",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS people_score REAL;",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed TEXT;",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS discovery_source TEXT;",
+        "CREATE INDEX IF NOT EXISTS images_is_human_idx ON image_harvest.images (is_human);",
+    ]
+)
+
+
 def _migrate_occ_upsert_idx(cur) -> None:
     """Replace a pre-md5 ``occ_upsert_idx`` if the live DB still has one.
 
@@ -238,6 +279,7 @@ def _ensure_schema(conn) -> None:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
             _migrate_occ_upsert_idx(cur)
+            _migrate_focus_columns(cur)
         conn.commit()
         _schema_ready = True
 
@@ -434,6 +476,8 @@ def enqueue_urls(
     urls: list[tuple[str, int]],  # (url, depth)
     *,
     referer_page_id: int | None = None,
+    seed: str | None = None,
+    discovery_source: str | None = None,
 ) -> int:
     """Insert pending frontier rows. Returns count newly inserted."""
     conn = _connect()
@@ -447,9 +491,9 @@ def enqueue_urls(
 
                 host = (urlparse(url).hostname or "").lower()
                 cur.execute(
-                    "INSERT INTO urls (run_id, url, host, depth, referer_page_id) "
-                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (run_id, url) DO NOTHING",
-                    (run_id, url, host, depth, referer_page_id),
+                    "INSERT INTO urls (run_id, url, host, depth, referer_page_id, seed, discovery_source) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (run_id, url) DO NOTHING",
+                    (run_id, url, host, depth, referer_page_id, seed, discovery_source),
                 )
                 inserted += cur.rowcount
         conn.commit()
@@ -799,6 +843,144 @@ def upsert_image(
         conn.close()
 
 
+def update_image_analysis(
+    sha256: str,
+    *,
+    focus: str | None = None,
+    focus_score: float | None = None,
+    focus_hit: bool | None = None,
+    face_count: int | None = None,
+    face_boxes: list | dict | None = None,
+    largest_face_ratio: float | None = None,
+    is_human: bool | None = None,
+    people_score: float | None = None,
+    detector: str | None = None,
+    visual_error: str | None = None,
+) -> bool:
+    """Short-transaction UPDATE of focus/human analysis fields on one image."""
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE images SET
+                    analyzed_at = now(),
+                    focus = %s,
+                    focus_score = %s,
+                    focus_hit = %s,
+                    face_count = %s,
+                    face_boxes = %s,
+                    largest_face_ratio = %s,
+                    is_human = COALESCE(%s, false),
+                    people_score = %s,
+                    detector = %s,
+                    visual_error = %s
+                WHERE sha256 = %s
+                """,
+                (
+                    focus,
+                    focus_score,
+                    focus_hit,
+                    face_count,
+                    Jsonb(face_boxes) if face_boxes is not None and Jsonb is not None else None,
+                    largest_face_ratio,
+                    is_human,
+                    people_score,
+                    detector,
+                    visual_error,
+                    sha256.lower(),
+                ),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        _note_failure(exc)
+        return False
+    finally:
+        conn.close()
+
+
+def list_unanalyzed_images(
+    *,
+    run_id: int | None = None,
+    limit: int = 50,
+    only_unanalyzed: bool = True,
+) -> list[dict]:
+    """Rows needing (or eligible for) focus backfill. Short read; caller analyzes."""
+    conn = _connect()
+    if conn is None:
+        return []
+    clauses = ["TRUE"]
+    args: list[Any] = []
+    if only_unanalyzed:
+        clauses.append("i.analyzed_at IS NULL")
+    if run_id is not None:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM occurrences o WHERE o.image_sha256=i.sha256 AND o.run_id=%s)"
+        )
+        args.append(run_id)
+    where = " AND ".join(clauses)
+    args.append(limit)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT i.sha256, i.mime, i.bytes, i.width, i.height, i.s3_bucket, i.s3_key,
+                       i.analyzed_at
+                FROM images i
+                WHERE {where}
+                ORDER BY i.first_seen_at ASC
+                LIMIT %s
+                """,
+                args,
+            )
+            keys = (
+                "sha256",
+                "mime",
+                "bytes",
+                "width",
+                "height",
+                "s3_bucket",
+                "s3_key",
+                "analyzed_at",
+            )
+            return [dict(zip(keys, r)) for r in cur.fetchall()]
+    except Exception as exc:
+        _note_failure(exc)
+        return []
+    finally:
+        conn.close()
+
+
+def occurrence_text_for_image(sha256: str) -> dict:
+    """Best-effort text metadata from the newest occurrence of an image."""
+    conn = _connect()
+    if conn is None:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT alt, title, figcaption, caption, nearby_text, filename
+                FROM occurrences WHERE image_sha256=%s
+                ORDER BY captured_at DESC LIMIT 1
+                """,
+                (sha256.lower(),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {}
+            keys = ("alt", "title", "figcaption", "caption", "nearby_text", "filename")
+            return {k: (v or "") for k, v in zip(keys, row)}
+    except Exception as exc:
+        _note_failure(exc)
+        return {}
+    finally:
+        conn.close()
+
+
 def upsert_occurrence(
     *,
     image_sha256: str,
@@ -977,6 +1159,11 @@ def list_images(
     source_kind: str | None = None,
     min_width: int | None = None,
     min_bytes: int | None = None,
+    is_human: bool | None = None,
+    focus: str | None = None,
+    min_people_score: float | None = None,
+    min_face_count: int | None = None,
+    has_faces: bool | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[dict]:
@@ -1003,6 +1190,23 @@ def list_images(
     if min_bytes is not None:
         clauses.append("i.bytes >= %s")
         args.append(min_bytes)
+    if is_human is True:
+        clauses.append("i.is_human IS TRUE")
+    elif is_human is False:
+        clauses.append("(i.is_human IS NOT TRUE)")
+    if focus:
+        clauses.append("i.focus=%s")
+        args.append(focus)
+    if min_people_score is not None:
+        clauses.append("COALESCE(i.people_score, 0) >= %s")
+        args.append(min_people_score)
+    if min_face_count is not None:
+        clauses.append("COALESCE(i.face_count, 0) >= %s")
+        args.append(min_face_count)
+    if has_faces is True:
+        clauses.append("COALESCE(i.face_count, 0) > 0")
+    elif has_faces is False:
+        clauses.append("COALESCE(i.face_count, 0) = 0")
     where = " AND ".join(clauses)
     args.extend([limit, offset])
     try:
@@ -1011,7 +1215,8 @@ def list_images(
                 f"""
                 SELECT DISTINCT i.sha256, i.mime, i.bytes, i.width, i.height,
                        LEFT(COALESCE(o.alt,''), 80) AS alt_snippet,
-                       p.url AS first_page
+                       p.url AS first_page,
+                       i.is_human, i.people_score, i.face_count, i.focus, i.focus_hit
                 FROM images i
                 JOIN occurrences o ON o.image_sha256=i.sha256
                 JOIN pages p ON p.id=o.page_id
@@ -1021,7 +1226,20 @@ def list_images(
                 """,
                 args,
             )
-            keys = ("sha256", "mime", "bytes", "width", "height", "alt_snippet", "first_page")
+            keys = (
+                "sha256",
+                "mime",
+                "bytes",
+                "width",
+                "height",
+                "alt_snippet",
+                "first_page",
+                "is_human",
+                "people_score",
+                "face_count",
+                "focus",
+                "focus_hit",
+            )
             return [dict(zip(keys, r)) for r in cur.fetchall()]
     except Exception as exc:
         _note_failure(exc)
@@ -1037,6 +1255,11 @@ def search_metadata(
     source_kind: str | None = None,
     has_alt: bool | None = None,
     min_dimension: int | None = None,
+    is_human: bool | None = None,
+    focus: str | None = None,
+    min_people_score: float | None = None,
+    min_face_count: int | None = None,
+    has_faces: bool | None = None,
     limit: int = 30,
 ) -> list[dict]:
     conn = _connect()
@@ -1062,6 +1285,23 @@ def search_metadata(
     if min_dimension is not None:
         clauses.append("GREATEST(COALESCE(i.width,0), COALESCE(i.height,0)) >= %s")
         args.append(min_dimension)
+    if is_human is True:
+        clauses.append("i.is_human IS TRUE")
+    elif is_human is False:
+        clauses.append("(i.is_human IS NOT TRUE)")
+    if focus:
+        clauses.append("i.focus=%s")
+        args.append(focus)
+    if min_people_score is not None:
+        clauses.append("COALESCE(i.people_score, 0) >= %s")
+        args.append(min_people_score)
+    if min_face_count is not None:
+        clauses.append("COALESCE(i.face_count, 0) >= %s")
+        args.append(min_face_count)
+    if has_faces is True:
+        clauses.append("COALESCE(i.face_count, 0) > 0")
+    elif has_faces is False:
+        clauses.append("COALESCE(i.face_count, 0) = 0")
     where = " AND ".join(clauses)
     args.append(limit)
     try:
@@ -1069,7 +1309,8 @@ def search_metadata(
             cur.execute(
                 f"""
                 SELECT o.id, o.image_sha256, o.source_kind, o.alt, o.title, o.figcaption,
-                       o.nearby_text, p.url AS page_url, i.width, i.height
+                       o.nearby_text, p.url AS page_url, i.width, i.height,
+                       i.is_human, i.people_score, i.face_count
                 FROM occurrences o
                 JOIN pages p ON p.id=o.page_id
                 JOIN images i ON i.sha256=o.image_sha256
@@ -1089,6 +1330,9 @@ def search_metadata(
                 "page_url",
                 "width",
                 "height",
+                "is_human",
+                "people_score",
+                "face_count",
             )
             return [dict(zip(keys, r)) for r in cur.fetchall()]
     except Exception as exc:
@@ -1148,12 +1392,66 @@ def stats(run_id: int | None = None, host: str | None = None) -> dict:
                 args,
             )
             by_kind = {r[0]: int(r[1]) for r in cur.fetchall()}
+            # Focus / human breakdown (columns may be null on legacy rows).
+            cur.execute(
+                f"""
+                SELECT
+                    COUNT(DISTINCT i.sha256) FILTER (WHERE i.is_human IS TRUE),
+                    COUNT(DISTINCT i.sha256) FILTER (WHERE COALESCE(i.face_count,0) > 0),
+                    COUNT(DISTINCT i.sha256) FILTER (WHERE i.analyzed_at IS NOT NULL),
+                    COUNT(DISTINCT i.sha256) FILTER (WHERE i.analyzed_at IS NULL)
+                FROM occurrences o
+                JOIN images i ON i.sha256=o.image_sha256
+                JOIN pages p ON p.id=o.page_id
+                WHERE {w}
+                """,
+                args,
+            )
+            n_human, n_faces, n_analyzed, n_unanalyzed = cur.fetchone()
+            cur.execute(
+                f"""
+                SELECT
+                    CASE
+                        WHEN i.people_score IS NULL THEN 'unknown'
+                        WHEN i.people_score < 0.25 THEN '0-0.25'
+                        WHEN i.people_score < 0.5 THEN '0.25-0.5'
+                        WHEN i.people_score < 0.75 THEN '0.5-0.75'
+                        ELSE '0.75-1'
+                    END AS bucket,
+                    COUNT(DISTINCT i.sha256)
+                FROM occurrences o
+                JOIN images i ON i.sha256=o.image_sha256
+                JOIN pages p ON p.id=o.page_id
+                WHERE {w}
+                GROUP BY 1 ORDER BY 1
+                """,
+                args,
+            )
+            people_buckets = {r[0]: int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                f"""
+                SELECT p.host, COUNT(DISTINCT i.sha256)
+                FROM occurrences o
+                JOIN images i ON i.sha256=o.image_sha256
+                JOIN pages p ON p.id=o.page_id
+                WHERE {w}
+                GROUP BY p.host ORDER BY 2 DESC LIMIT 15
+                """,
+                args,
+            )
+            top_hosts = {r[0]: int(r[1]) for r in cur.fetchall()}
         return {
             "images": int(n_img or 0),
             "occurrences": int(n_occ or 0),
             "bytes": int(total_bytes or 0),
             "by_mime": by_mime,
             "by_source_kind": by_kind,
+            "human_images": int(n_human or 0),
+            "images_with_faces": int(n_faces or 0),
+            "analyzed": int(n_analyzed or 0),
+            "unanalyzed": int(n_unanalyzed or 0),
+            "people_score_buckets": people_buckets,
+            "top_hosts": top_hosts,
             "dedupe_ratio": (
                 round(1 - (n_img / n_occ), 3) if n_occ and n_img is not None else 0.0
             ),
