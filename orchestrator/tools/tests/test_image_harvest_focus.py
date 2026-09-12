@@ -328,3 +328,109 @@ def test_analyze_backfill_with_local_storage(tmp_path, monkeypatch):
         assert updated and updated[0][1].get("is_human") is True
     finally:
         focus.set_detector(None)
+
+
+# ── discovery UA + per-seed resilience ───────────────────────────────
+
+
+def test_discovery_session_overwrites_requests_default_ua():
+    """Wikimedia 403s python-requests UA; setdefault would leave it in place."""
+    import requests as req
+
+    raw = req.Session()
+    assert "python-requests" in raw.headers.get("User-Agent", "")
+    sess = discovery._RateLimitedSession(
+        rps=100.0, session=raw, sleeper=lambda _s: None, max_attempts=1
+    )
+    ua = sess._session.headers["User-Agent"]
+    assert "aanya-image-harvester" in ua
+    assert "python-requests" not in ua
+    assert sess._session.headers.get("Accept") == "application/json"
+    # Contact URL present (default or IMAGE_HARVEST_UA_CONTACT).
+    assert "http" in ua.lower()
+
+
+def test_discovery_get_json_sends_ua_on_each_request():
+    captured: list[dict] = []
+
+    class _Resp:
+        status_code = 200
+        reason = "OK"
+        url = "https://en.wikipedia.org/w/api.php"
+        headers: dict = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"query": {"search": []}}
+
+    class _FakeSession:
+        headers = {"User-Agent": "python-requests/x"}
+
+        def get(self, url, params=None, timeout=None, headers=None):
+            captured.append(dict(headers or {}))
+            return _Resp()
+
+    sess = discovery._RateLimitedSession(
+        rps=100.0,
+        session=_FakeSession(),  # type: ignore[arg-type]
+        sleeper=lambda _s: None,
+        max_attempts=1,
+    )
+    sess.get_json("https://en.wikipedia.org/w/api.php", {"action": "query"})
+    assert captured
+    assert "aanya-image-harvester" in captured[0].get("User-Agent", "")
+    assert captured[0].get("Accept") == "application/json"
+
+
+def test_discovery_one_seed_403_does_not_abort_others():
+    """A 403 on one name must not prevent other seeds from being expanded."""
+    import requests as req
+
+    def fake_get(url: str, params: dict) -> dict:
+        q = params.get("srsearch") or params.get("q") or ""
+        if "FailSeed" in str(q):
+            raise req.HTTPError(
+                "403 Client Error: Forbidden for url: "
+                "https://en.wikipedia.org/w/api.php?..."
+            )
+        if params.get("list") == "search":
+            return {"query": {"search": [{"title": "Good Person"}]}}
+        if params.get("prop") == "images":
+            return {"query": {"pages": {}}}
+        return {"query": {}, "pages": []}
+
+    result = discovery.expand_seeds(
+        names=["FailSeed Person", "Good Person"],
+        categories=[],
+        max_pages=20,
+        max_depth=0,
+        use_defaults=False,
+        http_get=fake_get,
+    )
+    assert any("FailSeed" in e for e in result.errors)
+    assert any(h.seed == "Good Person" for h in result.hits)
+    assert not any(h.seed == "FailSeed Person" for h in result.hits)
+
+
+def test_discovery_rest_fallback_when_action_query_fails():
+    """When list=search 403s, REST title search should still resolve names."""
+    import requests as req
+
+    def fake_get(url: str, params: dict) -> dict:
+        if "api.php" in url and params.get("list") == "search":
+            raise req.HTTPError("403 Client Error: Forbidden")
+        if "rest.php" in url and "search" in url:
+            return {"pages": [{"title": "Restored Name", "key": "Restored_Name"}]}
+        return {"query": {}, "pages": []}
+
+    result = discovery.expand_seeds(
+        names=["Someone"],
+        categories=[],
+        max_pages=10,
+        use_defaults=False,
+        http_get=fake_get,
+    )
+    assert any(h.title == "Restored Name" for h in result.hits)
+    assert not result.errors

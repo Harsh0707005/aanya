@@ -20,6 +20,10 @@ import requests
 from . import fetch, runner, store
 from .extract import normalize_url
 
+# Wikipedia REST search — more permissive fallback when action=query search 403s.
+_WIKI_REST_TITLE = "https://en.wikipedia.org/w/rest.php/v1/search/title"
+_WIKI_REST_PAGE = "https://en.wikipedia.org/w/rest.php/v1/search/page"
+
 # Built-in default seeds — heavy on Indian people/categories + global portraits.
 DEFAULT_NAMES: tuple[str, ...] = (
     "A. R. Rahman",
@@ -103,24 +107,89 @@ def discovery_rps() -> float:
 
 
 class _RateLimitedSession:
-    """Simple 1-req/s (configurable) session for Wikimedia APIs."""
+    """Polite Wikimedia API client: same UA as the crawler, ~1 req/s, retries.
 
-    def __init__(self, rps: float | None = None, session: requests.Session | None = None):
+    ``requests.Session`` ships with ``User-Agent: python-requests/...``, which
+    Wikimedia rejects with 403. Always *assign* our crawler UA (never
+    ``setdefault``) and send ``Accept: application/json``.
+    """
+
+    def __init__(
+        self,
+        rps: float | None = None,
+        session: requests.Session | None = None,
+        *,
+        sleeper: Callable[[float], None] | None = None,
+        max_attempts: int | None = None,
+    ):
         self.rps = rps if rps is not None else discovery_rps()
         self._session = session or requests.Session()
-        self._session.headers.setdefault("User-Agent", fetch.user_agent())
+        self._sleep = sleeper or time.sleep
+        self._max_attempts = (
+            max_attempts if max_attempts is not None else max(1, fetch.max_retries())
+        )
+        # Overwrite the library default UA — setdefault would leave python-requests.
+        self._session.headers["User-Agent"] = fetch.user_agent()
+        self._session.headers["Accept"] = "application/json"
+        self._session.headers.setdefault("Accept-Encoding", "gzip, deflate")
         self._last = 0.0
 
-    def get_json(self, url: str, params: dict) -> dict:
+    def _pace(self) -> None:
         gap = 1.0 / self.rps if self.rps > 0 else 0.0
         now = time.monotonic()
         wait = self._last + gap - now
         if wait > 0:
-            time.sleep(wait)
-        resp = self._session.get(url, params=params, timeout=(10, 30))
-        self._last = time.monotonic()
-        resp.raise_for_status()
-        return resp.json()
+            self._sleep(wait)
+
+    def get_json(self, url: str, params: dict) -> dict:
+        """GET JSON with pacing + bounded retry on 403/429/5xx (Retry-After aware)."""
+        last_exc: Exception | None = None
+        for attempt in range(self._max_attempts):
+            self._pace()
+            try:
+                resp = self._session.get(
+                    url,
+                    params=params,
+                    timeout=(fetch.connect_timeout(), fetch.read_timeout()),
+                    headers={
+                        "User-Agent": fetch.user_agent(),
+                        "Accept": "application/json",
+                    },
+                )
+            except requests.RequestException as exc:
+                self._last = time.monotonic()
+                last_exc = exc
+                self._sleep(fetch._backoff(attempt))
+                continue
+            self._last = time.monotonic()
+            code = resp.status_code
+            if code in (403, 429) or code >= 500:
+                retry_after = fetch._parse_retry_after(resp.headers.get("Retry-After"))
+                wait = (
+                    retry_after
+                    if retry_after is not None
+                    else fetch._backoff(attempt)
+                )
+                last_exc = requests.HTTPError(
+                    f"{code} Client Error: {resp.reason} for url: {resp.url}",
+                    response=resp,
+                )
+                self._sleep(wait)
+                continue
+            try:
+                resp.raise_for_status()
+            except requests.HTTPError:
+                # Non-retryable 4xx (other than 403, already handled).
+                raise
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise requests.HTTPError(
+                    f"invalid JSON from {resp.url}: {exc}", response=resp
+                ) from exc
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"discovery GET failed after {self._max_attempts} attempts: {url}")
 
 
 def _norm_category(name: str) -> str:
@@ -132,19 +201,72 @@ def _norm_category(name: str) -> str:
     return n.replace("_", " ")
 
 
+def _titles_from_wiki_search_payload(data: dict) -> list[str]:
+    return [
+        r["title"]
+        for r in (data.get("query") or {}).get("search") or []
+        if r.get("title")
+    ]
+
+
+def _titles_from_rest_search(data: dict) -> list[str]:
+    """Wikipedia REST ``/search/title`` or ``/search/page`` → title list."""
+    out: list[str] = []
+    for p in data.get("pages") or []:
+        title = (p.get("title") or "").strip()
+        if not title:
+            key = (p.get("key") or "").strip()
+            title = key.replace("_", " ") if key else ""
+        if title:
+            out.append(title)
+    return out
+
+
 def _wiki_search(session: _RateLimitedSession, query: str, limit: int = 5) -> list[str]:
-    data = session.get_json(
-        _WIKI_API,
-        {
-            "action": "query",
-            "list": "search",
-            "srsearch": query,
-            "srlimit": limit,
-            "srnamespace": 0,
-            "format": "json",
-        },
-    )
-    return [r["title"] for r in (data.get("query") or {}).get("search") or [] if r.get("title")]
+    """Resolve a person/topic name to Wikipedia article titles.
+
+    Tries MediaWiki ``list=search``, then REST title/page search. Raises only
+    when every path errors — empty results return ``[]`` (caller may enqueue a
+    direct article URL guess). Per-seed callers catch so one failure never
+    aborts the whole discovery run.
+    """
+    last_exc: Exception | None = None
+    saw_success = False
+
+    try:
+        data = session.get_json(
+            _WIKI_API,
+            {
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": limit,
+                "srnamespace": 0,
+                "format": "json",
+            },
+        )
+        saw_success = True
+        titles = _titles_from_wiki_search_payload(data)
+        if titles:
+            return titles
+    except Exception as exc:
+        last_exc = exc
+
+    for rest_url in (_WIKI_REST_TITLE, _WIKI_REST_PAGE):
+        try:
+            data = session.get_json(rest_url, {"q": query, "limit": limit})
+            saw_success = True
+            titles = _titles_from_rest_search(data)
+            if titles:
+                return titles
+        except Exception as exc:
+            last_exc = exc
+
+    if saw_success:
+        return []
+    if last_exc is not None:
+        raise last_exc
+    return []
 
 
 def _wiki_page_images(
