@@ -1,0 +1,518 @@
+"""Frontier worker loop: claim URL → fetch → extract → download → store → occurrence.
+
+Resumable via Postgres leases. Politeness enforced by ``fetch.HostGate``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+from . import extract, fetch, hashing, report, sink, store, summary
+from .extract import ImageCandidate, in_scope, normalize_url
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def max_pages() -> int:
+    return _env_int("IMAGE_HARVEST_MAX_PAGES", 200)
+
+
+def max_depth() -> int:
+    return _env_int("IMAGE_HARVEST_MAX_DEPTH", 2)
+
+
+def max_pages_per_host() -> int:
+    return _env_int("IMAGE_HARVEST_MAX_PAGES_PER_HOST", 500)
+
+
+def max_total_bytes() -> int:
+    return _env_int("IMAGE_HARVEST_MAX_TOTAL_BYTES", 0)  # 0 = unlimited
+
+
+class HarvestRunner:
+    def __init__(
+        self,
+        *,
+        storage: sink.Storage | None = None,
+        fetcher: fetch.Fetcher | None = None,
+        cancel_check=None,
+    ):
+        self.storage = storage  # resolved lazily so unset-bucket errors are actionable
+        self.fetcher = fetcher or fetch.Fetcher()
+        self.cancel_check = cancel_check or (lambda: False)
+        self._host_page_counts: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self.stats: dict[str, Any] = {
+            "pages_ok": 0,
+            "pages_error": 0,
+            "pages_disallowed": 0,
+            "pages_skipped": 0,
+            "candidates": 0,
+            "images_stored": 0,
+            "images_deduped": 0,
+            "bytes_in": 0,
+            "errors": [],
+        }
+
+    def _get_storage(self) -> sink.Storage:
+        if self.storage is not None:
+            return self.storage
+        try:
+            self.storage = sink.resolve_backend()
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        return self.storage
+
+    def _bucket_label(self) -> str:
+        st = self._get_storage()
+        if isinstance(st, sink.S3Storage):
+            return st.bucket
+        return "local"
+
+    def start_run(
+        self,
+        seeds: list[str],
+        *,
+        scope: str = "page",
+        label: str | None = None,
+        include_pattern: str | None = None,
+        max_pages_override: int | None = None,
+        max_depth_override: int | None = None,
+        follow_sitemap: bool = False,
+        force: bool = False,
+        render: bool = False,
+    ) -> tuple[Optional[int], str]:
+        """Create a run + seed the frontier. Returns (run_id, error_or_empty)."""
+        if render:
+            # Phase 1: flag is recognised but browser render is deferred.
+            return None, (
+                "error: render=true is not yet available in Phase 1 "
+                "(browser render escalation is Phase 2). Re-run without render, "
+                "or wait for Phase 2."
+            )
+        try:
+            self._get_storage()
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "IMAGE_HARVEST_S3_BUCKET" in msg:
+                return None, "error: IMAGE_HARVEST_S3_BUCKET is not set"
+            return None, f"error: {msg}"
+
+        normalised = []
+        for s in seeds:
+            n = normalize_url(s) or (s.strip() if s else "")
+            if n and n.startswith("http"):
+                normalised.append(n)
+        if not normalised:
+            return None, "error: no valid http(s) seed URLs"
+
+        config = {
+            "max_pages": max_pages_override or max_pages(),
+            "max_depth": max_depth_override if max_depth_override is not None else max_depth(),
+            "follow_sitemap": follow_sitemap,
+            "force": force,
+            "scope": scope,
+            "ua": fetch.user_agent(),
+        }
+        run_id = store.create_run(
+            seeds=normalised,
+            scope=scope,
+            label=label,
+            include_pattern=include_pattern,
+            config=config,
+        )
+        if run_id is None:
+            return None, "error: database unavailable (DATABASE_URL / Postgres)"
+
+        store.enqueue_urls(run_id, [(u, 0) for u in normalised])
+        if follow_sitemap and scope != "page":
+            self._seed_sitemaps(run_id, normalised[0])
+        return run_id, ""
+
+    def _seed_sitemaps(self, run_id: int, seed: str) -> None:
+        # Best-effort: fetch /sitemap.xml and enqueue <loc> URLs in scope.
+        host = urlparse(seed).hostname or ""
+        sm_url = f"{urlparse(seed).scheme}://{host}/sitemap.xml"
+        result = self.fetcher.fetch(sm_url, check_robots=True)
+        if not result.ok:
+            return
+        import re
+
+        locs = re.findall(r"<loc>\s*([^<]+)\s*</loc>", result.content.decode("utf-8", "ignore"))
+        run = store.get_run(run_id) or {}
+        scope = run.get("scope") or "host"
+        include = run.get("include_pattern")
+        batch = []
+        for loc in locs[:500]:
+            n = normalize_url(loc.strip())
+            if n and in_scope(n, seed=seed, scope=scope, include_pattern=include):
+                batch.append((n, 1))
+        if batch:
+            store.enqueue_urls(run_id, batch)
+
+    def run_until_done(self, run_id: int) -> dict:
+        store.sweep_expired_leases(run_id)
+        run = store.get_run(run_id)
+        if not run:
+            self.stats["errors"].append("run not found")
+            return self.stats
+        if run["status"] == "cancelled":
+            return self.stats
+
+        config = run.get("config") or {}
+        page_cap = int(config.get("max_pages") or max_pages())
+        depth_cap = int(config.get("max_depth") if config.get("max_depth") is not None else max_depth())
+        force = bool(config.get("force"))
+        scope = run.get("scope") or "page"
+        include = run.get("include_pattern")
+        seeds = list(run.get("seeds") or [])
+        seed0 = seeds[0] if seeds else ""
+
+        workers = max(1, min(fetch.http_concurrency(), fetch.host_concurrency() * 4))
+        # Per-host concurrency is already 1 inside the gate; global pool just
+        # overlaps different hosts.
+        processed = 0
+        idle_rounds = 0
+        while processed < page_cap:
+            if self.cancel_check():
+                store.set_run_status(run_id, "cancelled")
+                self.stats["status"] = "cancelled"
+                break
+            run_row = store.get_run(run_id)
+            if run_row and run_row.get("status") == "cancelled":
+                self.stats["status"] = "cancelled"
+                break
+
+            total_cap = max_total_bytes()
+            if total_cap and self.stats["bytes_in"] >= total_cap:
+                self.stats["errors"].append(f"max_total_bytes {total_cap} reached")
+                break
+
+            claimed = []
+            for _ in range(workers):
+                row = store.claim_url(run_id, max_attempts=fetch.max_retries())
+                if row:
+                    claimed.append(row)
+            if not claimed:
+                idle_rounds += 1
+                counts = store.frontier_counts(run_id)
+                pending = counts.get("pending", 0) + counts.get("error", 0)
+                fetching = counts.get("fetching", 0)
+                if pending == 0 and fetching == 0:
+                    break
+                if idle_rounds > 3:
+                    store.sweep_expired_leases(run_id)
+                    idle_rounds = 0
+                time.sleep(0.2)
+                continue
+            idle_rounds = 0
+
+            def _one(row):
+                return self._process_url(
+                    run_id,
+                    row,
+                    scope=scope,
+                    include_pattern=include,
+                    seed=seed0,
+                    depth_cap=depth_cap,
+                    force=force,
+                    page_cap=page_cap,
+                )
+
+            if len(claimed) == 1:
+                _one(claimed[0])
+                processed += 1
+            else:
+                with ThreadPoolExecutor(max_workers=len(claimed)) as pool:
+                    futs = [pool.submit(_one, r) for r in claimed]
+                    for f in as_completed(futs):
+                        try:
+                            f.result()
+                        except Exception as exc:
+                            self.stats["errors"].append(str(exc))
+                        processed += 1
+            store.heartbeat(run_id)
+
+        # Optional text-only summary pass (never sends pixels).
+        try:
+            sp = summary.run_summary_pass(run_id)
+            self.stats["summary_pass"] = sp
+        except Exception as exc:
+            self.stats["summary_pass"] = {"skipped": str(exc)}
+
+        status = self.stats.get("status") or "completed"
+        store.update_run_stats(run_id, self.stats, status=status)
+        path = report.write_report(run_id, {**self.stats, "status": status}, label=run.get("label"))
+        self.stats["report_path"] = str(path)
+        self.stats["status"] = status
+        return self.stats
+
+    def _process_url(
+        self,
+        run_id: int,
+        row: dict,
+        *,
+        scope: str,
+        include_pattern: str | None,
+        seed: str,
+        depth_cap: int,
+        force: bool,
+        page_cap: int,
+    ) -> None:
+        url = row["url"]
+        depth = int(row["depth"])
+        host = row["host"]
+        url_id = row["id"]
+
+        with self._lock:
+            n_host = self._host_page_counts.get(host, 0)
+            if n_host >= max_pages_per_host():
+                store.finish_url(url_id, status="skipped", error="max_pages_per_host")
+                self.stats["pages_skipped"] += 1
+                return
+            # Also respect global page cap for ok pages.
+            if self.stats["pages_ok"] >= page_cap:
+                store.finish_url(url_id, status="skipped", error="max_pages")
+                self.stats["pages_skipped"] += 1
+                return
+
+        result = self.fetcher.fetch(url)
+        if not result.ok and result.error.startswith("disallowed"):
+            store.finish_url(url_id, status="disallowed", error=result.error)
+            with self._lock:
+                self.stats["pages_disallowed"] += 1
+            return
+        if not result.ok:
+            store.finish_url(
+                url_id,
+                status="error",
+                http_status=result.status_code or None,
+                error=result.error,
+                retry_after_seconds=result.retry_after,
+            )
+            with self._lock:
+                self.stats["pages_error"] += 1
+                self.stats["errors"].append(f"{url}: {result.error}")
+            return
+
+        final_url = normalize_url(result.url) or result.url
+        html = result.content
+        html_sha = hashlib.sha256(html).hexdigest()
+        page_id = store.upsert_page(
+            final_url,
+            last_status=result.status_code,
+            html_sha256=html_sha,
+            render_mode="http",
+        )
+        if page_id is None:
+            store.finish_url(url_id, status="error", error="db upsert_page failed")
+            return
+
+        # Unchanged HTML short-circuit.
+        if not force:
+            # upsert_page already wrote the new hash; check via a prior visit.
+            # Simpler Phase-1 approach: skip only when a visit for this run
+            # already exists with the same html_sha (re-claim after crash).
+            pass
+
+        # Linked CSS (up to 5).
+        linked: list[tuple[str, str]] = []
+        for href in extract.stylesheet_hrefs(html.decode("utf-8", "ignore"), final_url, limit=5):
+            css_r = self.fetcher.fetch(href, referer=final_url, accept="text/css,*/*;q=0.1")
+            if css_r.ok:
+                linked.append((css_r.url, css_r.content.decode("utf-8", "ignore")))
+
+        extraction = extract.extract_images(
+            html.decode("utf-8", "ignore"), final_url, linked_css=linked
+        )
+        store.upsert_page(final_url, title=extraction.page_title, last_status=result.status_code)
+        store.upsert_visit(
+            run_id,
+            page_id,
+            render_mode="http",
+            http_status=result.status_code,
+            html_sha256=html_sha,
+            bytes_read=len(html),
+            candidates_found=len(extraction.candidates),
+        )
+
+        with self._lock:
+            self.stats["pages_ok"] += 1
+            self.stats["bytes_in"] += len(html)
+            self.stats["candidates"] += len(extraction.candidates)
+            self._host_page_counts[host] = self._host_page_counts.get(host, 0) + 1
+
+        # Enqueue outlinks when crawling.
+        if scope != "page" and depth < depth_cap:
+            batch = []
+            for link in extraction.links:
+                if in_scope(link, seed=seed, scope=scope, include_pattern=include_pattern):
+                    batch.append((link, depth + 1))
+            if batch:
+                store.enqueue_urls(run_id, batch, referer_page_id=page_id)
+
+        # Download + store each candidate.
+        for cand in extraction.candidates:
+            self._ingest_candidate(run_id, page_id, final_url, cand)
+
+        store.finish_url(url_id, status="fetched", http_status=result.status_code)
+
+    def _ingest_candidate(
+        self,
+        run_id: int,
+        page_id: int,
+        page_url: str,
+        cand: ImageCandidate,
+    ) -> None:
+        data: Optional[bytes] = cand.data_bytes
+        final_image_url = cand.image_url
+        http_status = None
+        err = None
+
+        if data is None:
+            # Skip non-http sentinel URLs (inline-svg already has data_bytes).
+            if cand.image_url.startswith("inline-svg:"):
+                return
+            page_host = (urlparse(page_url).hostname or "").lower()
+            img_host = (urlparse(cand.image_url).hostname or "").lower()
+            # robots checked for the image URL too (Fetcher does this).
+            img_r = self.fetcher.fetch_image(cand.image_url, referer=page_url)
+            if not img_r.ok:
+                err = img_r.error
+                http_status = img_r.status_code or None
+                # Still record a failed occurrence? Skip if we have no bytes
+                # and no sha — can't attach to images table without bytes.
+                return
+            data = img_r.content
+            final_image_url = img_r.url
+            http_status = img_r.status_code
+            if not hashing.is_plausible_image(data, img_r.content_type):
+                return
+
+        try:
+            storage = self._get_storage()
+        except RuntimeError:
+            return
+
+        ident = hashing.identify(data)
+        # DB lookup short-circuit: if we already know this sha256, skip PUT.
+        already = store.image_exists(ident.sha256)
+        key = sink.s3_key_for(ident.sha256, ident.ext)
+        uploaded = False
+        if already or storage.exists(key):
+            uploaded = False
+        else:
+            _, key, uploaded = sink.store_bytes(
+                data, storage, identity=ident, origin_url=final_image_url
+            )
+
+        store.upsert_image(
+            sha256=ident.sha256,
+            mime=ident.mime,
+            bytes_len=ident.bytes_len,
+            width=ident.width,
+            height=ident.height,
+            dhash=ident.dhash,  # stored; Phase 1 never merges on dHash
+            s3_bucket=self._bucket_label(),
+            s3_key=key,
+        )
+
+        from pathlib import PurePosixPath
+
+        filename = ""
+        try:
+            filename = PurePosixPath(urlparse(final_image_url).path).name
+        except Exception:
+            pass
+
+        store.upsert_occurrence(
+            image_sha256=ident.sha256,
+            page_id=page_id,
+            run_id=run_id,
+            source_kind=cand.source_kind,
+            image_url=cand.image_url,
+            position=cand.position,
+            final_image_url=final_image_url,
+            filename=filename or None,
+            srcset_descriptor=cand.srcset_descriptor or None,
+            alt=cand.alt or None,
+            title=cand.title or None,
+            aria_label=cand.aria_label or None,
+            figcaption=cand.figcaption or None,
+            caption=cand.caption or None,
+            nearby_text=cand.nearby_text or None,
+            width_attr=cand.width_attr,
+            height_attr=cand.height_attr,
+            http_status=http_status,
+            error=err,
+        )
+
+        with self._lock:
+            self.stats["bytes_in"] += len(data)
+            if uploaded:
+                self.stats["images_stored"] += 1
+            else:
+                self.stats["images_deduped"] += 1
+
+
+def harvest(
+    seeds: list[str],
+    *,
+    scope: str = "page",
+    label: str | None = None,
+    include_pattern: str | None = None,
+    max_pages_override: int | None = None,
+    max_depth_override: int | None = None,
+    follow_sitemap: bool = False,
+    force: bool = False,
+    render: bool = False,
+    storage: sink.Storage | None = None,
+    fetcher: fetch.Fetcher | None = None,
+) -> str:
+    """Create + run a harvest; return the prose summary string."""
+    runner = HarvestRunner(storage=storage, fetcher=fetcher)
+    run_id, err = runner.start_run(
+        seeds,
+        scope=scope,
+        label=label,
+        include_pattern=include_pattern,
+        max_pages_override=max_pages_override,
+        max_depth_override=max_depth_override,
+        follow_sitemap=follow_sitemap,
+        force=force,
+        render=render,
+    )
+    if err:
+        return err
+    assert run_id is not None
+    stats = runner.run_until_done(run_id)
+    return report.short_summary(stats, run_id, stats.get("report_path"))
+
+
+def resume(run_id: int, *, storage: sink.Storage | None = None) -> str:
+    store.sweep_expired_leases(run_id)
+    store.set_run_status(run_id, "running")
+    runner = HarvestRunner(storage=storage)
+    # Storage must already have been usable when the run started; still resolve.
+    try:
+        runner._get_storage()
+    except RuntimeError as exc:
+        if "IMAGE_HARVEST_S3_BUCKET" in str(exc):
+            return "error: IMAGE_HARVEST_S3_BUCKET is not set"
+        return f"error: {exc}"
+    stats = runner.run_until_done(run_id)
+    return report.short_summary(stats, run_id, stats.get("report_path"))
