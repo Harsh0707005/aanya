@@ -9,7 +9,7 @@ import hashlib
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -63,8 +63,40 @@ def max_total_bytes() -> int:
 
 
 def progress_enabled() -> bool:
-    raw = (os.environ.get("IMAGE_HARVEST_PROGRESS_LOG") or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    """Periodic ``[harvest]`` progress lines. Default ON; set 0/false/off to silence."""
+    raw = (os.environ.get("IMAGE_HARVEST_PROGRESS_LOG") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def fetch_deadline_seconds() -> float:
+    """Per-URL wall-clock budget inside ``run_until_done``. Default 180s."""
+    raw = os.environ.get("IMAGE_HARVEST_FETCH_DEADLINE_SECONDS")
+    if raw is None or raw.strip() == "":
+        return 180.0
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return 180.0
+
+
+def stall_warn_seconds() -> float:
+    raw = os.environ.get("IMAGE_HARVEST_STALL_WARN_SECONDS")
+    if raw is None or raw.strip() == "":
+        return 60.0
+    try:
+        return max(15.0, float(raw))
+    except ValueError:
+        return 60.0
+
+
+def _log_harvest(line: str) -> None:
+    try:
+        import sys
+
+        sys.stdout.write(line if line.endswith("\n") else line + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
 
 
 def select_outlinks(
@@ -295,7 +327,14 @@ class HarvestRunner:
             store.enqueue_urls(run_id, batch)
 
     def run_until_done(self, run_id: int) -> dict:
-        store.sweep_expired_leases(run_id)
+        reclaimed = store.reclaim_stale_leases(
+            run_id, max_attempts=fetch.max_retries()
+        )
+        if reclaimed:
+            _log_harvest(
+                f"[harvest] run={run_id} reclaimed {reclaimed} stale "
+                f"fetching lease(s) back to pending"
+            )
         run = store.get_run(run_id)
         if not run:
             self.stats["errors"].append("run not found")
@@ -322,7 +361,41 @@ class HarvestRunner:
         idle_rounds = 0
         last_progress_t = 0.0
         last_progress_pages = 0
+        last_completion_t = time.monotonic()
         show_progress = progress_enabled()
+        deadline_s = fetch_deadline_seconds()
+        stall_s = stall_warn_seconds()
+        last_stall_warn_t = 0.0
+        last_reclaim_t = time.monotonic()
+
+        def _emit_progress(*, force_line: bool = False) -> None:
+            nonlocal last_progress_t, last_progress_pages
+            if not show_progress and not force_line:
+                return
+            now = time.monotonic()
+            pages_ok = int(self.stats.get("pages_ok") or 0)
+            if (
+                force_line
+                or (pages_ok - last_progress_pages >= 25)
+                or (now - last_progress_t >= 10.0)
+            ):
+                hosts = len(self._fetched_hosts) or int(self.stats.get("distinct_hosts") or 0)
+                counts = store.frontier_counts(run_id) or {}
+                line = (
+                    f"[harvest] run={run_id} pages_ok={pages_ok} "
+                    f"hosts={hosts} candidates={self.stats.get('candidates', 0)} "
+                    f"stored={self.stats.get('images_stored', 0)} "
+                    f"deduped={self.stats.get('images_deduped', 0)} "
+                    f"bytes_in={self.stats.get('bytes_in', 0)} "
+                    f"pending={counts.get('pending', 0)} "
+                    f"fetching={counts.get('fetching', 0)}\n"
+                )
+                _log_harvest(line)
+                last_progress_t = now
+                last_progress_pages = pages_ok
+
+        _emit_progress(force_line=True)
+
         while processed < page_cap:
             if self.cancel_check():
                 store.set_run_status(run_id, "cancelled")
@@ -338,6 +411,27 @@ class HarvestRunner:
                 self.stats["errors"].append(f"max_total_bytes {total_cap} reached")
                 break
 
+            now = time.monotonic()
+            if now - last_reclaim_t >= 30.0:
+                n = store.reclaim_stale_leases(
+                    run_id, max_attempts=fetch.max_retries()
+                )
+                if n:
+                    _log_harvest(
+                        f"[harvest] run={run_id} reclaimed {n} stale "
+                        f"fetching lease(s) back to pending"
+                    )
+                last_reclaim_t = now
+
+            if now - last_completion_t >= stall_s and now - last_stall_warn_t >= stall_s:
+                _log_harvest(
+                    f"[harvest] run={run_id} WARNING: no URL completed for "
+                    f"{int(now - last_completion_t)}s "
+                    f"(pages_ok={self.stats.get('pages_ok', 0)} "
+                    f"stored={self.stats.get('images_stored', 0)})"
+                )
+                last_stall_warn_t = now
+
             claimed = []
             for _ in range(workers):
                 row = store.claim_url(run_id, max_attempts=fetch.max_retries())
@@ -346,13 +440,24 @@ class HarvestRunner:
             if not claimed:
                 idle_rounds += 1
                 counts = store.frontier_counts(run_id)
-                pending = counts.get("pending", 0) + counts.get("error", 0)
+                # Only pending/fetching keep the loop alive. Exhausted ``error``
+                # rows are not claimable (attempts >= max), so counting them as
+                # pending pinned the runner forever after deadline-abandons.
+                pending = counts.get("pending", 0)
                 fetching = counts.get("fetching", 0)
                 if pending == 0 and fetching == 0:
                     break
                 if idle_rounds > 3:
-                    store.sweep_expired_leases(run_id)
+                    n = store.reclaim_stale_leases(
+                        run_id, max_attempts=fetch.max_retries()
+                    )
+                    if n:
+                        _log_harvest(
+                            f"[harvest] run={run_id} reclaimed {n} stale "
+                            f"fetching lease(s) back to pending"
+                        )
                     idle_rounds = 0
+                _emit_progress()
                 time.sleep(0.2)
                 continue
             idle_rounds = 0
@@ -371,40 +476,80 @@ class HarvestRunner:
                 )
 
             if len(claimed) == 1:
-                _one(claimed[0])
-                processed += 1
-            else:
-                with ThreadPoolExecutor(max_workers=len(claimed)) as pool:
-                    futs = [pool.submit(_one, r) for r in claimed]
-                    for f in as_completed(futs):
-                        try:
-                            f.result()
-                        except Exception as exc:
-                            self.stats["errors"].append(str(exc))
-                        processed += 1
-            store.heartbeat(run_id)
-
-            if show_progress:
-                now = time.monotonic()
-                pages_ok = int(self.stats.get("pages_ok") or 0)
-                if (pages_ok - last_progress_pages >= 25) or (now - last_progress_t >= 10.0):
-                    hosts = len(self._fetched_hosts) or int(self.stats.get("distinct_hosts") or 0)
-                    line = (
-                        f"[harvest] run={run_id} pages_ok={pages_ok} "
-                        f"hosts={hosts} candidates={self.stats.get('candidates', 0)} "
-                        f"stored={self.stats.get('images_stored', 0)} "
-                        f"deduped={self.stats.get('images_deduped', 0)} "
-                        f"bytes_in={self.stats.get('bytes_in', 0)}\n"
+                try:
+                    _one(claimed[0])
+                except Exception as exc:
+                    self.stats["errors"].append(str(exc))
+                    store.finish_url(
+                        claimed[0]["id"],
+                        status="error",
+                        error=f"worker exception: {exc}",
                     )
-                    try:
-                        import sys
-
-                        sys.stdout.write(line)
-                        sys.stdout.flush()
-                    except Exception:
-                        pass
-                    last_progress_t = now
-                    last_progress_pages = pages_ok
+                processed += 1
+                last_completion_t = time.monotonic()
+            else:
+                # wait=False on shutdown so an abandoned (deadline) future that
+                # is still winding down its own HTTP timeout cannot pin the
+                # whole batch forever.
+                pool = ThreadPoolExecutor(max_workers=len(claimed))
+                fut_to_row = {pool.submit(_one, r): r for r in claimed}
+                pending_futs = set(fut_to_row)
+                started = {f: time.monotonic() for f in pending_futs}
+                try:
+                    while pending_futs:
+                        done, pending_futs = wait(
+                            pending_futs,
+                            timeout=1.0,
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for f in done:
+                            row = fut_to_row[f]
+                            try:
+                                f.result()
+                            except Exception as exc:
+                                self.stats["errors"].append(str(exc))
+                                store.finish_url(
+                                    row["id"],
+                                    status="error",
+                                    error=f"worker exception: {exc}",
+                                )
+                            processed += 1
+                            last_completion_t = time.monotonic()
+                        now = time.monotonic()
+                        abandoned = []
+                        for f in list(pending_futs):
+                            if now - started[f] >= deadline_s:
+                                abandoned.append(f)
+                        for f in abandoned:
+                            row = fut_to_row[f]
+                            pending_futs.discard(f)
+                            err = (
+                                f"fetch deadline exceeded "
+                                f"({int(deadline_s)}s) — abandoned"
+                            )
+                            store.finish_url(
+                                row["id"],
+                                status="error",
+                                error=err,
+                                exhaust_retries=True,
+                            )
+                            with self._lock:
+                                self.stats["pages_error"] += 1
+                                self.stats["errors"].append(f"{row['url']}: {err}")
+                            _log_harvest(
+                                f"[harvest] run={run_id} abandoned "
+                                f"url_id={row['id']} after {int(deadline_s)}s: "
+                                f"{row['url'][:120]}"
+                            )
+                            processed += 1
+                            last_completion_t = time.monotonic()
+                            # Best-effort cancel (only works if not started).
+                            f.cancel()
+                        _emit_progress()
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=False)
+            store.heartbeat(run_id)
+            _emit_progress()
 
         # Optional text-only summary pass (never sends pixels).
         try:
@@ -474,6 +619,24 @@ class HarvestRunner:
             return
 
         final_url = normalize_url(result.url) or result.url
+        ctype = (result.content_type or "").split(";", 1)[0].strip().lower()
+
+        # Direct image URL (e.g. upload.wikimedia.org thumb from discovery) —
+        # ingest as a single candidate instead of trying to parse binary as HTML.
+        if ctype.startswith("image/") or hashing.is_plausible_image(
+            result.content, result.content_type
+        ):
+            self._ingest_direct_image(
+                run_id,
+                url_id,
+                row,
+                final_url,
+                result,
+                page_cap=page_cap,
+                host=host,
+            )
+            return
+
         html = result.content
         html_sha = hashlib.sha256(html).hexdigest()
         page_id = store.upsert_page(
@@ -568,6 +731,71 @@ class HarvestRunner:
         for cand in kept:
             self._ingest_candidate(run_id, page_id, final_url, cand, page_meta=page_meta)
 
+        store.finish_url(url_id, status="fetched", http_status=result.status_code)
+
+    def _ingest_direct_image(
+        self,
+        run_id: int,
+        url_id: int,
+        row: dict,
+        final_url: str,
+        result: fetch.FetchResult,
+        *,
+        page_cap: int,
+        host: str,
+    ) -> None:
+        """Ingest a frontier URL that resolved to image bytes (no HTML parse)."""
+        page_id = store.upsert_page(
+            final_url,
+            last_status=result.status_code,
+            html_sha256=hashlib.sha256(result.content).hexdigest(),
+            render_mode="http",
+            title=row.get("seed") or "",
+        )
+        if page_id is None:
+            store.finish_url(url_id, status="error", error="db upsert_page failed")
+            return
+        store.upsert_visit(
+            run_id,
+            page_id,
+            render_mode="http",
+            http_status=result.status_code,
+            html_sha256=hashlib.sha256(result.content).hexdigest(),
+            bytes_read=len(result.content),
+            candidates_found=1,
+        )
+        with self._lock:
+            self.stats["pages_ok"] += 1
+            self.stats["bytes_in"] += len(result.content)
+            self.stats["candidates"] += 1
+            self.stats["candidates_kept"] += 1
+            self._host_page_counts[host] = self._host_page_counts.get(host, 0) + 1
+            if host:
+                self._fetched_hosts.add(host)
+
+        from .extract import ImageCandidate
+
+        cand = ImageCandidate(
+            image_url=final_url,
+            source_kind="img",
+            alt=row.get("seed") or "",
+            title=row.get("seed") or "",
+            data_bytes=result.content,
+        )
+        page_meta = {
+            "page_title": row.get("seed") or "",
+            "site_name": "",
+            "page_topic": "",
+            "path_section": "",
+            "seed": row.get("seed") or None,
+            "seed_category": row.get("seed_category") or None,
+            "discovery_source": row.get("discovery_source") or None,
+            "license": row.get("license") or None,
+            "attribution": row.get("attribution") or None,
+            "creator": row.get("creator") or None,
+            "credit": row.get("credit") or None,
+        }
+        self._ingest_candidate(run_id, page_id, final_url, cand, page_meta=page_meta)
         store.finish_url(url_id, status="fetched", http_status=result.status_code)
 
     def _ingest_candidate(
@@ -776,7 +1004,12 @@ def harvest(
 
 
 def resume(run_id: int, *, storage: sink.Storage | None = None) -> str:
-    store.sweep_expired_leases(run_id)
+    n = store.reclaim_stale_leases(run_id, max_attempts=fetch.max_retries())
+    if n:
+        _log_harvest(
+            f"[harvest] run={run_id} reclaimed {n} stale "
+            f"fetching lease(s) back to pending"
+        )
     store.set_run_status(run_id, "running")
     runner = HarvestRunner(storage=storage)
     # Storage must already have been usable when the run started; still resolve.

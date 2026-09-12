@@ -848,24 +848,85 @@ def enqueue_urls(
 
 
 def sweep_expired_leases(run_id: int | None = None) -> int:
-    """Reset fetching rows whose lease expired back to pending."""
+    """Reset fetching rows whose lease expired back to pending (no attempt bump).
+
+    Prefer ``reclaim_stale_leases`` for live runs — it increments attempts and
+    permanently errors rows that have exhausted their retry budget.
+    """
+    return reclaim_stale_leases(run_id, max_attempts=None, bump_attempts=False)
+
+
+def reclaim_stale_leases(
+    run_id: int | None = None,
+    *,
+    max_attempts: int | None = 3,
+    bump_attempts: bool = True,
+) -> int:
+    """Reset expired ``fetching`` leases so a resumed/stalled run can continue.
+
+    Rows whose ``lease_until < now()`` go back to ``pending`` (attempts bumped
+    when ``bump_attempts``) so they can be reclaimed. Once ``attempts`` has
+    reached ``max_attempts``, they are marked ``error`` instead of looping
+    forever. Also pauses runs whose heartbeat went silent.
+    """
     conn = _connect()
     if conn is None:
         return 0
     try:
         with conn.cursor() as cur:
-            if run_id is None:
-                cur.execute(
-                    "UPDATE urls SET status='pending', lease_until=NULL "
-                    "WHERE status='fetching' AND lease_until < now()"
-                )
+            if bump_attempts and max_attempts is not None:
+                n = 0
+                # Exhausted retries → permanent error.
+                if run_id is None:
+                    cur.execute(
+                        "UPDATE urls SET status='error', lease_until=NULL, "
+                        "error=COALESCE(NULLIF(error, ''), 'stale lease — max attempts') "
+                        "WHERE status='fetching' AND lease_until < now() "
+                        "AND attempts >= %s",
+                        (max_attempts,),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE urls SET status='error', lease_until=NULL, "
+                        "error=COALESCE(NULLIF(error, ''), 'stale lease — max attempts') "
+                        "WHERE run_id=%s AND status='fetching' AND lease_until < now() "
+                        "AND attempts >= %s",
+                        (run_id, max_attempts),
+                    )
+                n += int(cur.rowcount or 0)
+                # Still-retryable → pending with attempts bump.
+                if run_id is None:
+                    cur.execute(
+                        "UPDATE urls SET status='pending', lease_until=NULL, "
+                        "attempts=attempts+1, "
+                        "error=COALESCE(NULLIF(error, ''), 'stale lease reclaimed') "
+                        "WHERE status='fetching' AND lease_until < now() "
+                        "AND attempts < %s",
+                        (max_attempts,),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE urls SET status='pending', lease_until=NULL, "
+                        "attempts=attempts+1, "
+                        "error=COALESCE(NULLIF(error, ''), 'stale lease reclaimed') "
+                        "WHERE run_id=%s AND status='fetching' AND lease_until < now() "
+                        "AND attempts < %s",
+                        (run_id, max_attempts),
+                    )
+                n += int(cur.rowcount or 0)
             else:
-                cur.execute(
-                    "UPDATE urls SET status='pending', lease_until=NULL "
-                    "WHERE run_id=%s AND status='fetching' AND lease_until < now()",
-                    (run_id,),
-                )
-            n = cur.rowcount
+                if run_id is None:
+                    cur.execute(
+                        "UPDATE urls SET status='pending', lease_until=NULL "
+                        "WHERE status='fetching' AND lease_until < now()"
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE urls SET status='pending', lease_until=NULL "
+                        "WHERE run_id=%s AND status='fetching' AND lease_until < now()",
+                        (run_id,),
+                    )
+                n = cur.rowcount
             # Stale running runs without a heartbeat → paused.
             cur.execute(
                 "UPDATE runs SET status='paused' WHERE status='running' "
@@ -937,13 +998,20 @@ def finish_url(
     http_status: int | None = None,
     error: str | None = None,
     retry_after_seconds: float | None = None,
+    exhaust_retries: bool = False,
 ) -> None:
     conn = _connect()
     if conn is None:
         return
     try:
         with conn.cursor() as cur:
-            if status == "error" and retry_after_seconds is not None:
+            if exhaust_retries:
+                cur.execute(
+                    "UPDATE urls SET status=%s, http_status=%s, error=%s, lease_until=NULL, "
+                    "attempts=GREATEST(attempts, 999) WHERE id=%s",
+                    (status, http_status, error, url_id),
+                )
+            elif status == "error" and retry_after_seconds is not None:
                 cur.execute(
                     "UPDATE urls SET status=%s, http_status=%s, error=%s, lease_until=NULL, "
                     "next_attempt_at=now() + (%s || ' seconds')::interval WHERE id=%s",

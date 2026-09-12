@@ -17,6 +17,7 @@ import responses
 from PIL import Image
 
 from orchestrator.image_harvest import extract, fetch, hashing, report, sink, summary
+from orchestrator.image_harvest import store as harvest_store
 from orchestrator.image_harvest.extract import (
     extract_images,
     in_scope,
@@ -560,6 +561,85 @@ def test_token_bucket_rate(monkeypatch):
     assert waited >= 0.49
 
 
+def test_token_bucket_never_sleeps_beyond_cap():
+    """A pathological rate must raise RateLimitDeferred, not sleep for hours."""
+    clock = {"t": 0.0}
+    slept: list[float] = []
+
+    def now():
+        return clock["t"]
+
+    def sleep(dt):
+        slept.append(dt)
+        clock["t"] += dt
+
+    bucket = fetch.TokenBucket(
+        rate=0.001,  # clamped up to min_host_rps, still slow
+        burst=1.0,
+        clock=now,
+        sleeper=sleep,
+        max_delay=2.0,
+    )
+    # Exhaust the single burst token.
+    assert bucket.acquire(max_delay=2.0) == 0.0
+    with pytest.raises(fetch.RateLimitDeferred) as ei:
+        bucket.acquire(max_delay=2.0)
+    assert ei.value.delay > 2.0
+    assert ei.value.max_delay == 2.0
+    assert slept == []  # must not sleep at all when deferring
+
+
+def test_host_gate_releases_global_on_rate_defer():
+    """RateLimitDeferred must not leak the global or host semaphore."""
+    clock = {"t": 0.0}
+
+    def now():
+        return clock["t"]
+
+    def sleep(dt):
+        clock["t"] += dt
+
+    gate = fetch.HostGate(default_rps=100.0, clock=now, sleeper=sleep)
+    # Force a tiny rate + tiny cap so the second acquire defers.
+    gate._bucket("ex.test").set_rate(0.05)
+    gate._bucket("ex.test")._max_delay = 1.0
+    gate._bucket("ex.test")._tokens = 0.0  # empty
+    gate._bucket("ex.test")._updated = now()
+
+    with pytest.raises(fetch.RateLimitDeferred):
+        gate.acquire("ex.test")
+    # Global + host slots must still be free (nothing held).
+    assert gate._global_sem.acquire(blocking=False)
+    gate._global_sem.release()
+    assert gate.host_slot("ex.test").acquire(blocking=False)
+    gate.host_slot("ex.test").release()
+
+
+def test_host_gate_releases_on_error_after_partial_acquire(monkeypatch):
+    """If host_slot.acquire fails after global was taken, global is released."""
+    gate = fetch.HostGate(default_rps=100.0, sleeper=lambda s: None)
+    # Pre-fill tokens so rate-limit passes instantly.
+    real_host_slot = gate.host_slot
+
+    def boom(host):
+        sem = real_host_slot(host)
+        # Exhaust the host semaphore so the next acquire blocks… we raise instead.
+        class _Boom:
+            def acquire(self, *a, **k):
+                raise RuntimeError("host slot boom")
+
+            def release(self):
+                pass
+
+        return _Boom()
+
+    monkeypatch.setattr(gate, "host_slot", boom)
+    with pytest.raises(RuntimeError, match="host slot boom"):
+        gate.acquire("ex.test")
+    assert gate._global_sem.acquire(blocking=False)
+    gate._global_sem.release()
+
+
 # ── resumability (in-memory fake frontier) ───────────────────────────
 
 
@@ -770,6 +850,204 @@ def test_occ_upsert_idx_migration_guard_present():
     assert "md5" in body.lower()
     assert "schemaname" in body and "image_harvest" in body
     assert "_migrate_occ_upsert_idx(cur)" in src  # called from _ensure_schema
+
+
+# ── fetch deadline watchdog + stale lease reclaim ────────────────────
+
+
+def test_run_until_done_abandons_hung_future(monkeypatch, tmp_path):
+    """A never-returning fetch must not pin the whole batch forever."""
+    import threading
+
+    from orchestrator.image_harvest import runner as harvest_runner
+    from orchestrator.image_harvest import sink
+
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "local")
+    monkeypatch.setenv("IMAGE_HARVEST_LOCAL_DIR", str(tmp_path))
+    monkeypatch.setenv("IMAGE_HARVEST_FETCH_DEADLINE_SECONDS", "1")
+    monkeypatch.setenv("IMAGE_HARVEST_PROGRESS_LOG", "1")
+    monkeypatch.setenv("IMAGE_HARVEST_HTTP_CONCURRENCY", "4")
+    monkeypatch.setenv("IMAGE_HARVEST_HOST_CONCURRENCY", "2")
+
+    run_id = 42
+    rows = {
+        1: {
+            "id": 1,
+            "url": "https://a.test/slow",
+            "host": "a.test",
+            "depth": 0,
+            "status": "pending",
+            "attempts": 0,
+            "seed": None,
+            "seed_category": None,
+            "discovery_source": None,
+            "license": None,
+            "attribution": None,
+            "creator": None,
+            "credit": None,
+        },
+        2: {
+            "id": 2,
+            "url": "https://b.test/fast",
+            "host": "b.test",
+            "depth": 0,
+            "status": "pending",
+            "attempts": 0,
+            "seed": None,
+            "seed_category": None,
+            "discovery_source": None,
+            "license": None,
+            "attribution": None,
+            "creator": None,
+            "credit": None,
+        },
+    }
+    finished: list[tuple] = []
+    claimed_order: list[int] = []
+
+    def fake_get_run(rid):
+        return {
+            "id": rid,
+            "status": "running",
+            "scope": "page",
+            "seeds": ["https://a.test/slow"],
+            "include_pattern": None,
+            "config": {"max_pages": 10, "max_depth": 0, "force": False},
+            "label": "deadline-test",
+        }
+
+    def fake_claim(rid, max_attempts=3, lease_minutes=5):
+        for row in rows.values():
+            if row["status"] == "pending" and row["attempts"] < max_attempts:
+                row["status"] = "fetching"
+                row["attempts"] += 1
+                claimed_order.append(row["id"])
+                return dict(row)
+        return None
+
+    def fake_finish(url_id, *, status, http_status=None, error=None, retry_after_seconds=None, exhaust_retries=False):
+        finished.append((url_id, status, error))
+        if url_id in rows:
+            rows[url_id]["status"] = status
+            if exhaust_retries:
+                rows[url_id]["attempts"] = 999
+
+    def fake_frontier_counts(rid):
+        from collections import Counter
+
+        return Counter(r["status"] for r in rows.values())
+
+    hang = threading.Event()
+
+    class _FakeFetcher:
+        def fetch(self, url, **kwargs):
+            if "slow" in url:
+                hang.wait(timeout=30)  # stays hung past the 1s deadline
+                return fetch.FetchResult(ok=False, error="should have been abandoned")
+            return fetch.FetchResult(
+                ok=True,
+                status_code=200,
+                url=url,
+                content=b"<html><title>ok</title></html>",
+                content_type="text/html",
+            )
+
+        def fetch_image(self, url, **kwargs):
+            return self.fetch(url, **kwargs)
+
+    monkeypatch.setattr(harvest_store, "get_run", fake_get_run)
+    monkeypatch.setattr(harvest_store, "claim_url", fake_claim)
+    monkeypatch.setattr(harvest_store, "finish_url", fake_finish)
+    monkeypatch.setattr(harvest_store, "frontier_counts", fake_frontier_counts)
+    monkeypatch.setattr(harvest_store, "reclaim_stale_leases", lambda *a, **k: 0)
+    monkeypatch.setattr(harvest_store, "sweep_expired_leases", lambda *a, **k: 0)
+    monkeypatch.setattr(harvest_store, "heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(harvest_store, "update_run_stats", lambda *a, **k: None)
+    monkeypatch.setattr(harvest_store, "upsert_page", lambda *a, **k: 1)
+    monkeypatch.setattr(harvest_store, "upsert_visit", lambda *a, **k: None)
+    monkeypatch.setattr(harvest_store, "enqueue_urls", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.report.write_report",
+        lambda *a, **k: tmp_path / "report.md",
+    )
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.summary.run_summary_pass",
+        lambda *a, **k: {"skipped": "test"},
+    )
+
+    hr = harvest_runner.HarvestRunner(
+        storage=sink.LocalStorage(tmp_path),
+        fetcher=_FakeFetcher(),
+    )
+    # Force workers>=2 so the parallel + deadline path is taken.
+    monkeypatch.setattr(fetch, "http_concurrency", lambda: 4)
+    monkeypatch.setattr(fetch, "host_concurrency", lambda: 2)
+
+    t0 = time.monotonic()
+    stats = hr.run_until_done(run_id)
+    elapsed = time.monotonic() - t0
+    hang.set()  # let the hung thread exit
+
+    assert elapsed < 10.0, f"batch pinned for {elapsed:.1f}s"
+    assert any(
+        uid == 1 and st == "error" and error and "deadline" in error
+        for uid, st, error in finished
+    ), finished
+    assert stats.get("pages_error", 0) >= 1
+
+
+def test_reclaim_stale_leases_sql_shape():
+    """reclaim_stale_leases bumps attempts / errors exhausted rows (SQL contract)."""
+    import inspect
+
+    src = inspect.getsource(harvest_store.reclaim_stale_leases)
+    assert "attempts=attempts+1" in src
+    assert "stale lease" in src
+    assert "max attempts" in src
+    assert "lease_until < now()" in src
+
+
+def test_reclaim_stale_leases_updates_rows(monkeypatch):
+    """Expired fetching rows go pending (attempts++) or error at the cap."""
+    executed: list[tuple] = []
+
+    class _Cur:
+        rowcount = 0
+
+        def execute(self, sql, params=None):
+            executed.append((" ".join(sql.split()), params))
+            sql_l = " ".join(sql.split()).lower()
+            if "status='error'" in sql_l:
+                self.rowcount = 1
+            elif "status='pending'" in sql_l and "attempts" in sql_l:
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(harvest_store, "_connect", lambda: _Conn())
+    n = harvest_store.reclaim_stale_leases(99, max_attempts=3, bump_attempts=True)
+    assert n == 2
+    joined = " | ".join(s for s, _ in executed)
+    assert "attempts=attempts+1" in joined.replace(" ", "") or "attempts = attempts + 1" in joined
+    assert "status='error'" in joined
+    assert "status='pending'" in joined
+    assert any(p and 99 in p for _, p in executed if p)
 
 
 # ── live (skipped by default) ────────────────────────────────────────
