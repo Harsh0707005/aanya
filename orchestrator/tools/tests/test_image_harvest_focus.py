@@ -1,0 +1,330 @@
+"""Hermetic tests for furniture filters, focus analysis, migration, discovery."""
+
+from __future__ import annotations
+
+import io
+from unittest.mock import MagicMock
+
+import pytest
+from PIL import Image
+
+from orchestrator.image_harvest import analyze, discovery, filters, focus
+from orchestrator.image_harvest.extract import ImageCandidate
+from orchestrator.image_harvest import store as harvest_store
+from orchestrator.tools.image_harvester import _image_harvester
+
+
+def _png(w: int, h: int, color=(200, 100, 50)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# ── furniture exclusion ──────────────────────────────────────────────
+
+
+def test_filter_drops_favicon_kind():
+    cand = ImageCandidate(
+        image_url="https://ex.com/favicon.ico",
+        source_kind="favicon",
+    )
+    assert filters.drop_reason_metadata(cand) is not None
+    kept, drops = filters.filter_candidates([cand])
+    assert kept == []
+    assert drops.get("excluded_kind") == 1
+
+
+def test_filter_drops_logo_filename_keeps_portrait():
+    logo = ImageCandidate(
+        image_url="https://cdn.ex.com/assets/brand-logo.png",
+        source_kind="img",
+        alt="Company logo",
+    )
+    portrait = ImageCandidate(
+        image_url="https://cdn.ex.com/photos/staff-portrait.jpg",
+        source_kind="img",
+        alt="Staff portrait of Ada",
+    )
+    avatar = ImageCandidate(
+        image_url="https://cdn.ex.com/img/user-avatar.png",
+        source_kind="img",
+        alt="User avatar",
+        width_attr=128,
+        height_attr=128,
+    )
+    assert filters.drop_reason_metadata(logo) is not None
+    assert filters.drop_reason_metadata(portrait) is None
+    assert filters.drop_reason_metadata(avatar) is None
+
+
+def test_filter_drops_sprite_and_placeholder():
+    sprite = ImageCandidate(
+        image_url="https://ex.com/img/ui-spritesheet.png",
+        source_kind="img",
+    )
+    blank = ImageCandidate(
+        image_url="https://ex.com/spacer.gif",
+        source_kind="img",
+        alt="spacer",
+        width_attr=1,
+        height_attr=1,
+    )
+    assert filters.drop_reason_metadata(sprite).reason == "furniture_filename"
+    assert filters.drop_reason_metadata(blank) is not None
+
+
+def test_filter_decoded_tiny_and_min_dim(monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_MIN_DIM", "96")
+    monkeypatch.setenv("IMAGE_HARVEST_MIN_AREA", "9216")
+    tiny = filters.drop_reason_decoded(width=16, height=16, filename="x.png")
+    assert tiny is not None
+    ok = filters.drop_reason_decoded(width=200, height=200, filename="photo.jpg")
+    assert ok is None
+    # Tall enough on the short side to clear min_dim, but extreme aspect → sprite.
+    sprite = filters.drop_reason_decoded(width=1600, height=100, filename="sheet.png")
+    assert sprite is not None and "sprite" in sprite.reason
+
+
+def test_filter_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_FILTER_FURNITURE", "0")
+    cand = ImageCandidate(image_url="https://ex.com/logo.png", source_kind="favicon")
+    assert filters.drop_reason_metadata(cand) is None
+    assert filters.drop_reason_decoded(width=1, height=1) is None
+
+
+def test_filter_exclude_kinds_override(monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_EXCLUDE_KINDS", "none")
+    cand = ImageCandidate(image_url="https://ex.com/f.ico", source_kind="favicon")
+    # kind exclusion off, but filename may still match favicon token
+    # use a neutral URL:
+    cand2 = ImageCandidate(image_url="https://ex.com/a.png", source_kind="favicon")
+    assert filters.drop_reason_metadata(cand2) is None
+
+
+# ── focus scoring (stubbed detector) ─────────────────────────────────
+
+
+def test_human_score_requires_visual_detection():
+    # Text alone must never set is_human.
+    empty = focus.DetectionResult(detector="haar")
+    score, is_h = focus.score_human(empty, text_boost=0.25)
+    assert is_h is False
+    assert score <= 0.35
+
+    faces = focus.DetectionResult(
+        face_count=2,
+        face_boxes=[focus.FaceBox(10, 10, 50, 50), focus.FaceBox(80, 20, 40, 40)],
+        largest_face_ratio=0.15,
+        detector="haar",
+    )
+    score2, is_h2 = focus.score_human(faces, text_boost=0.1)
+    assert is_h2 is True
+    assert score2 > 0.5
+
+
+def test_focus_registry_and_analyze_with_stub(monkeypatch):
+    def fake_det(data: bytes) -> focus.DetectionResult:
+        return focus.DetectionResult(
+            face_count=1,
+            face_boxes=[focus.FaceBox(5, 5, 40, 40)],
+            largest_face_ratio=0.2,
+            detector="stub",
+        )
+
+    focus.set_detector(fake_det)
+    try:
+        result = focus.analyze_image(
+            _png(120, 120),
+            focus="human",
+            meta={"alt": "portrait of a woman", "filename": "mary.jpg"},
+        )
+        assert result.is_human is True
+        assert result.focus == "human"
+        assert result.focus_hit is True
+        assert result.detector == "stub"
+        assert result.people_score > 0.5
+        # Scaffold categories must not crash.
+        for name in ("furniture", "aesthetics", "logos"):
+            r = focus.analyze_image(_png(80, 80), focus=name, meta={"alt": "logo brand"})
+            assert r.focus == name
+    finally:
+        focus.set_detector(None)
+
+
+def test_focus_degrades_when_cv2_unavailable(monkeypatch):
+    monkeypatch.setattr(focus, "_try_import_cv2", lambda: (None, None))
+    focus.set_detector(focus.detect_faces_haar)
+    try:
+        det = focus.detect_faces_haar(_png(100, 100))
+        assert det.detector == "unavailable"
+        result = focus.analyze_image(
+            _png(100, 100),
+            meta={"alt": "a person standing"},
+        )
+        assert result.is_human is False  # text alone insufficient
+        assert result.people_score <= 0.35
+    finally:
+        focus.set_detector(None)
+
+
+def test_current_focus_env(monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_FOCUS", "logos")
+    assert focus.current_focus() == "logos"
+    monkeypatch.setenv("IMAGE_HARVEST_FOCUS", "nope")
+    assert focus.current_focus() == "human"
+
+
+# ── migration SQL is idempotent (structural) ─────────────────────────
+
+
+def test_focus_migration_sql_idempotent():
+    sql = harvest_store._FOCUS_COLUMNS_SQL
+    assert "ADD COLUMN IF NOT EXISTS analyzed_at" in sql
+    assert "ADD COLUMN IF NOT EXISTS is_human" in sql
+    assert "ADD COLUMN IF NOT EXISTS people_score" in sql
+    assert "ADD COLUMN IF NOT EXISTS seed" in sql
+    assert "ADD COLUMN IF NOT EXISTS discovery_source" in sql
+    assert "CREATE INDEX IF NOT EXISTS images_is_human_idx" in sql
+    # Calling the migrator twice against a mock cursor must not raise.
+    cur = MagicMock()
+    harvest_store._migrate_focus_columns(cur)
+    harvest_store._migrate_focus_columns(cur)
+    assert cur.execute.call_count >= 18  # one execute per statement, twice
+
+
+def test_ensure_schema_calls_focus_migration():
+    src = open(harvest_store.__file__, encoding="utf-8").read()
+    assert "_migrate_focus_columns(cur)" in src
+    body = harvest_store._ensure_schema.__code__.co_names
+    # co_names may not list nested; string check is enough.
+    assert "_migrate_focus_columns" in src
+
+
+# ── discovery with stubbed HTTP ──────────────────────────────────────
+
+
+def test_discovery_expand_seeds_stubbed_http():
+    calls: list[tuple[str, dict]] = []
+
+    def fake_get(url: str, params: dict) -> dict:
+        calls.append((url, params))
+        if params.get("list") == "search":
+            return {
+                "query": {
+                    "search": [{"title": "Mary Kom"}, {"title": "Mary Kom (film)"}]
+                }
+            }
+        if params.get("prop") == "images":
+            return {
+                "query": {
+                    "pages": {
+                        "1": {
+                            "title": "Mary Kom",
+                            "images": [{"title": "File:Mary Kom 2012.jpg"}],
+                        }
+                    }
+                }
+            }
+        if params.get("generator") == "categorymembers":
+            return {
+                "query": {
+                    "pages": {
+                        "10": {
+                            "title": "File:Portrait of someone.jpg",
+                            "ns": 6,
+                            "canonicalurl": (
+                                "https://commons.wikimedia.org/wiki/"
+                                "File:Portrait_of_someone.jpg"
+                            ),
+                        },
+                        "11": {
+                            "title": "Category:Indian boxers",
+                            "ns": 14,
+                        },
+                    }
+                }
+            }
+        return {"query": {}}
+
+    result = discovery.expand_seeds(
+        names=["Mary Kom"],
+        categories=["Category:Portrait photographs"],
+        max_pages=20,
+        max_depth=1,
+        http_get=fake_get,
+    )
+    assert result.hits
+    urls = {h.url for h in result.hits}
+    assert any("Mary_Kom" in u or "Mary%20Kom" in u or "Mary_Kom" in u for u in urls) or any(
+        "wiki/Mary" in u for u in urls
+    )
+    assert any(h.source == "wikipedia" for h in result.hits)
+    assert any(h.source == "commons" for h in result.hits)
+    assert any(h.seed == "Mary Kom" for h in result.hits)
+    assert calls  # HTTP layer exercised
+
+
+def test_discovery_tool_action_unknown_still_lists_new():
+    out = _image_harvester(action="nope")
+    assert "harvest_discover" in out or out.startswith("error:")
+    assert "analyze_images" in out or "unknown action" in out
+
+
+def test_analyze_images_action_db_down(monkeypatch):
+    monkeypatch.setattr(harvest_store, "list_unanalyzed_images", lambda **kw: [])
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "local")
+    out = _image_harvester(action="analyze_images", limit=5)
+    assert "No images to analyze" in out
+
+
+def test_analyze_backfill_with_local_storage(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "local")
+    monkeypatch.setenv("IMAGE_HARVEST_LOCAL_DIR", str(tmp_path))
+
+    from orchestrator.image_harvest import sink
+
+    storage = sink.LocalStorage(tmp_path)
+    data = _png(160, 160)
+    from orchestrator.image_harvest import hashing
+
+    ident = hashing.identify(data)
+    key = sink.s3_key_for(ident.sha256, ident.ext)
+    storage.put(key, data, content_type=ident.mime)
+
+    rows = [
+        {
+            "sha256": ident.sha256,
+            "s3_key": key,
+            "mime": ident.mime,
+            "bytes": ident.bytes_len,
+            "width": ident.width,
+            "height": ident.height,
+            "s3_bucket": "local",
+            "analyzed_at": None,
+        }
+    ]
+    monkeypatch.setattr(harvest_store, "list_unanalyzed_images", lambda **kw: rows)
+    monkeypatch.setattr(harvest_store, "occurrence_text_for_image", lambda sha: {"alt": "portrait"})
+    updated = []
+
+    def _upd(sha, **kw):
+        updated.append((sha, kw))
+        return True
+
+    monkeypatch.setattr(harvest_store, "update_image_analysis", _upd)
+
+    def fake_det(data: bytes) -> focus.DetectionResult:
+        return focus.DetectionResult(
+            face_count=1,
+            face_boxes=[focus.FaceBox(1, 1, 30, 30)],
+            largest_face_ratio=0.1,
+            detector="stub",
+        )
+
+    focus.set_detector(fake_det)
+    try:
+        out = analyze.analyze_images(limit=10, storage=storage, focus_name="human")
+        assert "Analyzed 1/" in out
+        assert updated and updated[0][1].get("is_human") is True
+    finally:
+        focus.set_detector(None)

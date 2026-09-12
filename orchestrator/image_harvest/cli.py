@@ -3,6 +3,8 @@
     python -m orchestrator.image_harvest.cli harvest-urls https://example.com
     python -m orchestrator.image_harvest.cli harvest-site https://example.com --scope host
     python -m orchestrator.image_harvest.cli harvest-open https://a.com https://b.com
+    python -m orchestrator.image_harvest.cli harvest-discover --focus human --names "Mary Kom"
+    python -m orchestrator.image_harvest.cli analyze-images --limit 100
     python -m orchestrator.image_harvest.cli resume-run 17
     python -m orchestrator.image_harvest.cli run-status 17
     python -m orchestrator.image_harvest.cli stats
@@ -48,6 +50,46 @@ def main(argv: list[str] | None = None) -> int:
     p_open.add_argument("--include-pattern", default=None)
     p_open.add_argument("--exclude-pattern", default=None)
     p_open.add_argument("--follow-sitemap", action="store_true")
+
+    p_disc = sub.add_parser(
+        "harvest-discover",
+        help="Name/category-seeded discovery via Wikipedia + Wikimedia Commons",
+    )
+    p_disc.add_argument("--names", default="", help="Comma/newline-separated person/topic names")
+    p_disc.add_argument(
+        "--categories",
+        default="",
+        help="Comma/newline-separated Commons categories (Category:…)",
+    )
+    p_disc.add_argument("--names-file", default=None)
+    p_disc.add_argument("--focus", default="human")
+    p_disc.add_argument("--max-pages", type=int, default=None)
+    p_disc.add_argument("--max-depth", type=int, default=1)
+    p_disc.add_argument("--label", default=None)
+    p_disc.add_argument("--run-id", type=int, default=None)
+    p_disc.add_argument(
+        "--use-defaults",
+        action="store_true",
+        help="Include built-in Indian/global people name+category seeds",
+    )
+    p_disc.add_argument(
+        "--enqueue-only",
+        action="store_true",
+        help="Enqueue into the frontier but do not run yet",
+    )
+
+    p_an = sub.add_parser(
+        "analyze-images",
+        help="Backfill local OpenCV focus analysis over stored images",
+    )
+    p_an.add_argument("--run-id", type=int, default=None)
+    p_an.add_argument("--limit", type=int, default=100)
+    p_an.add_argument("--focus", default=None)
+    p_an.add_argument(
+        "--all",
+        action="store_true",
+        help="Re-analyze even rows that already have analyzed_at set",
+    )
 
     p_resume = sub.add_parser("resume-run", help="Resume a paused/interrupted run")
     p_resume.add_argument("run_id", type=int)
@@ -95,6 +137,28 @@ def main(argv: list[str] | None = None) -> int:
             exclude_pattern=args.exclude_pattern or "",
             follow_sitemap=bool(args.follow_sitemap),
             label=args.label or "",
+        )
+    elif args.cmd == "harvest-discover":
+        out = _image_harvester(
+            action="harvest_discover",
+            names=args.names,
+            categories=args.categories,
+            names_file=args.names_file or "",
+            focus=args.focus or "human",
+            max_pages=args.max_pages,
+            max_depth=args.max_depth,
+            label=args.label or "",
+            run_id=args.run_id,
+            use_defaults=bool(args.use_defaults),
+            background=bool(args.enqueue_only),
+        )
+    elif args.cmd == "analyze-images":
+        out = _image_harvester(
+            action="analyze_images",
+            run_id=args.run_id,
+            limit=args.limit,
+            focus=args.focus or "",
+            only_unanalyzed=not bool(args.all),
         )
     elif args.cmd == "resume-run":
         out = _image_harvester(action="resume_run", run_id=args.run_id)

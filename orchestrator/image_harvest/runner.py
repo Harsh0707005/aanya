@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from . import extract, fetch, hashing, report, sink, store, summary
+from . import extract, fetch, filters, focus, hashing, report, sink, store, summary
 from .extract import ImageCandidate, in_scope, normalize_url
 
 
@@ -154,11 +154,16 @@ class HarvestRunner:
             "pages_disallowed": 0,
             "pages_skipped": 0,
             "candidates": 0,
+            "candidates_kept": 0,
             "images_stored": 0,
             "images_deduped": 0,
             "bytes_in": 0,
             "distinct_hosts": 0,
             "hosts_discovered": 0,
+            "dropped": {},
+            "dropped_total": 0,
+            "analyzed": 0,
+            "human_hits": 0,
             "errors": [],
         }
 
@@ -509,10 +514,15 @@ class HarvestRunner:
             candidates_found=len(extraction.candidates),
         )
 
+        kept, drop_counts = filters.filter_candidates(extraction.candidates)
         with self._lock:
             self.stats["pages_ok"] += 1
             self.stats["bytes_in"] += len(html)
             self.stats["candidates"] += len(extraction.candidates)
+            self.stats["candidates_kept"] += len(kept)
+            for reason, n in drop_counts.items():
+                for _ in range(n):
+                    filters.record_drop(self.stats, reason)
             self._host_page_counts[host] = self._host_page_counts.get(host, 0) + 1
             if host:
                 self._fetched_hosts.add(host)
@@ -539,8 +549,8 @@ class HarvestRunner:
                             self._discovered_hosts.add(h)
                 store.enqueue_urls(run_id, batch, referer_page_id=page_id)
 
-        # Download + store each candidate.
-        for cand in extraction.candidates:
+        # Download + store each kept candidate (furniture already filtered).
+        for cand in kept:
             self._ingest_candidate(run_id, page_id, final_url, cand)
 
         store.finish_url(url_id, status="fetched", http_status=result.status_code)
@@ -583,6 +593,29 @@ class HarvestRunner:
             return
 
         ident = hashing.identify(data)
+
+        from pathlib import PurePosixPath
+
+        filename = ""
+        try:
+            filename = PurePosixPath(urlparse(final_image_url).path).name
+        except Exception:
+            pass
+
+        # Post-decode furniture gate — junk never enters the bucket.
+        decoded_drop = filters.drop_reason_decoded(
+            width=ident.width,
+            height=ident.height,
+            filename=filename,
+            alt=cand.alt or "",
+            title=cand.title or "",
+            source_kind=cand.source_kind,
+        )
+        if decoded_drop is not None:
+            with self._lock:
+                filters.record_drop(self.stats, decoded_drop.reason)
+            return
+
         # DB lookup short-circuit: if we already know this sha256, skip PUT.
         already = store.image_exists(ident.sha256)
         key = sink.s3_key_for(ident.sha256, ident.ext)
@@ -605,13 +638,27 @@ class HarvestRunner:
             s3_key=key,
         )
 
-        from pathlib import PurePosixPath
-
-        filename = ""
+        # Inline local focus analysis (OpenCV when available; never remote vision).
         try:
-            filename = PurePosixPath(urlparse(final_image_url).path).name
-        except Exception:
-            pass
+            analysis = focus.analyze_image(
+                data,
+                meta={
+                    "alt": cand.alt or "",
+                    "title": cand.title or "",
+                    "figcaption": cand.figcaption or "",
+                    "caption": cand.caption or "",
+                    "nearby_text": cand.nearby_text or "",
+                    "filename": filename,
+                },
+            )
+            store.update_image_analysis(ident.sha256, **analysis.as_store_kwargs())
+            with self._lock:
+                self.stats["analyzed"] = int(self.stats.get("analyzed", 0) or 0) + 1
+                if analysis.is_human or analysis.focus_hit:
+                    self.stats["human_hits"] = int(self.stats.get("human_hits", 0) or 0) + 1
+        except Exception as exc:
+            with self._lock:
+                self.stats["errors"].append(f"analyze {ident.sha256[:12]}: {exc}")
 
         store.upsert_occurrence(
             image_sha256=ident.sha256,

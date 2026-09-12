@@ -29,6 +29,8 @@ from .registry import register
 _ACTIONS = (
     "harvest_urls",
     "harvest_site",
+    "harvest_discover",
+    "analyze_images",
     "run_status",
     "list_runs",
     "resume_run",
@@ -52,6 +54,19 @@ def _parse_urls(urls: Any) -> list[str]:
         return out
     text = str(urls).replace(",", "\n")
     return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _parse_bool(val: Any, default: bool | None = None) -> bool | None:
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def _image_harvester(
@@ -84,6 +99,17 @@ def _image_harvester(
     format: str = "jsonl",
     sha256: str = "",
     occurrence_id: int | None = None,
+    # Discovery / focus
+    names: Any = None,
+    categories: Any = None,
+    names_file: str = "",
+    focus: str = "",
+    only_unanalyzed: bool = True,
+    is_human: bool | None = None,
+    min_people_score: float | None = None,
+    min_face_count: int | None = None,
+    has_faces: bool | None = None,
+    use_defaults: bool = False,
 ) -> str:
     act = (action or "").strip().lower()
     if act not in _ACTIONS:
@@ -138,6 +164,32 @@ def _image_harvester(
             follow_sitemap=bool(follow_sitemap),
             force=force,
             render=bool(render or render_seeds),
+        )
+
+    if act == "harvest_discover":
+        from orchestrator.image_harvest import discovery
+
+        return discovery.harvest_discover(
+            names=_parse_urls(names),
+            categories=_parse_urls(categories),
+            names_file=names_file or None,
+            focus=focus or None,
+            max_pages=max_pages,
+            max_depth=max_depth,
+            label=label or None,
+            run_id=int(run_id) if run_id is not None else None,
+            use_defaults=bool(use_defaults),
+            run_now=not bool(background),
+        )
+
+    if act == "analyze_images":
+        from orchestrator.image_harvest import analyze
+
+        return analyze.analyze_images(
+            run_id=int(run_id) if run_id is not None else None,
+            limit=int(limit or 100),
+            focus_name=focus or None,
+            only_unanalyzed=_parse_bool(only_unanalyzed, True) is not False,
         )
 
     if act == "resume_run":
@@ -197,6 +249,11 @@ def _image_harvester(
             source_kind=source_kind or None,
             min_width=min_width,
             min_bytes=min_bytes,
+            is_human=_parse_bool(is_human),
+            focus=focus or None,
+            min_people_score=float(min_people_score) if min_people_score is not None else None,
+            min_face_count=int(min_face_count) if min_face_count is not None else None,
+            has_faces=_parse_bool(has_faces),
             limit=int(limit or 50),
             offset=int(offset or 0),
         )
@@ -205,9 +262,15 @@ def _image_harvester(
         lines = []
         for r in rows:
             sha = (r.get("sha256") or "")[:12]
+            human = " human" if r.get("is_human") else ""
+            faces = r.get("face_count")
+            face_bit = f" faces={faces}" if faces else ""
+            score = r.get("people_score")
+            score_bit = f" people={score:.2f}" if isinstance(score, (int, float)) else ""
             lines.append(
                 f"{sha}… {r.get('width')}x{r.get('height')} "
-                f"{r.get('mime')} {report.format_bytes(int(r.get('bytes') or 0))} "
+                f"{r.get('mime')} {report.format_bytes(int(r.get('bytes') or 0))}"
+                f"{human}{face_bit}{score_bit} "
                 f"alt={((r.get('alt_snippet') or '')[:40])!r} page={r.get('first_page')}"
             )
         return f"{len(rows)} image(s):\n" + "\n".join(lines)
@@ -251,6 +314,11 @@ def _image_harvester(
             source_kind=source_kind or None,
             has_alt=has_alt,
             min_dimension=min_dimension,
+            is_human=_parse_bool(is_human),
+            focus=focus or None,
+            min_people_score=float(min_people_score) if min_people_score is not None else None,
+            min_face_count=int(min_face_count) if min_face_count is not None else None,
+            has_faces=_parse_bool(has_faces),
             limit=int(limit or 30),
         )
         if not rows:
@@ -274,6 +342,12 @@ def _image_harvester(
             f"images={st.get('images')} occurrences={st.get('occurrences')} "
             f"bytes={report.format_bytes(int(st.get('bytes') or 0))} "
             f"dedupe_ratio={st.get('dedupe_ratio')}",
+            f"human={st.get('human_images', 0)} with_faces={st.get('images_with_faces', 0)} "
+            f"analyzed={st.get('analyzed', 0)} unanalyzed={st.get('unanalyzed', 0)}",
+            "people_score buckets: "
+            + ", ".join(f"{k}={v}" for k, v in (st.get("people_score_buckets") or {}).items()),
+            "top hosts: "
+            + ", ".join(f"{k}={v}" for k, v in (st.get("top_hosts") or {}).items()),
             "by mime: " + ", ".join(f"{k}={v}" for k, v in (st.get("by_mime") or {}).items()),
             "by source_kind: "
             + ", ".join(f"{k}={v}" for k, v in (st.get("by_source_kind") or {}).items()),
@@ -335,18 +409,18 @@ register(
         name="image_harvester",
         description=(
             "Harvest images from the web over HTTP. Discovers image URLs from markup "
-            "(img, srcset, picture, lazy data-* attrs, og/twitter image, favicons, CSS "
-            "backgrounds, inline SVG, data-URIs, video posters), downloads bytes, "
-            "dedupes by sha256 (duplicate bytes → new occurrence row, no re-upload), "
-            "stores content-addressed in S3, writes text metadata to the image_harvest "
-            "Postgres schema. Actions: harvest_urls, harvest_site, run_status, list_runs, "
-            "resume_run, cancel_run, list_images, get_image, search_metadata, stats, "
-            "dedupe_report, export_manifest. "
-            "IMPORTANT: no vision model is ever sent the image pixels — an optional "
-            "text-only summary pass may compress alt/caption/nearby text when "
-            "IMAGE_HARVEST_SUMMARY_ENABLED=true. "
+            "(img, srcset, picture, lazy data-* attrs, og/twitter image, CSS backgrounds, "
+            "inline SVG, data-URIs, video posters), downloads bytes, skips web furniture "
+            "(favicons/logos/sprites/tiny/placeholders) at extract+decode, dedupes by "
+            "sha256, stores content-addressed in S3, writes text metadata to the "
+            "image_harvest Postgres schema, and runs local OpenCV focus analysis "
+            "(default focus=human — faces/people; pixels NEVER leave the machine for a "
+            "vision API). Actions: harvest_urls, harvest_site, harvest_discover "
+            "(Wikipedia/Commons name+category seeds), analyze_images (backfill focus), "
+            "run_status, list_runs, resume_run, cancel_run, list_images, get_image, "
+            "search_metadata, stats, dedupe_report, export_manifest. "
             "Be a good web citizen (robots.txt, rate limits, contactable UA). "
-            "Keep provenance (page_url, image_url, captured_at) for attribution."
+            "Only public freely-usable sources — no personal social scrapes."
         ),
         parameters={
             "type": "object",
@@ -365,7 +439,7 @@ register(
                 },
                 "run_id": {
                     "type": "integer",
-                    "description": "Existing run id for status/resume/cancel/list/export.",
+                    "description": "Existing run id for status/resume/cancel/list/export/analyze/discover.",
                 },
                 "scope": {
                     "type": "string",
@@ -403,7 +477,10 @@ register(
                 "label": {"type": "string"},
                 "background": {
                     "type": "boolean",
-                    "description": "Reserved; Phase 1 runs inline.",
+                    "description": (
+                        "For harvest_discover: enqueue only (do not run frontier yet). "
+                        "Otherwise reserved / runs inline."
+                    ),
                 },
                 "page_url": {"type": "string"},
                 "host": {"type": "string"},
@@ -426,6 +503,44 @@ register(
                 },
                 "sha256": {"type": "string"},
                 "occurrence_id": {"type": "integer"},
+                "names": {
+                    "description": (
+                        "For harvest_discover: person/topic names (list or comma/newline string). "
+                        "Expanded via Wikipedia search + Commons."
+                    ),
+                },
+                "categories": {
+                    "description": (
+                        "For harvest_discover: Wikimedia Commons / Wikipedia categories "
+                        "(e.g. 'Category:People of India')."
+                    ),
+                },
+                "names_file": {
+                    "type": "string",
+                    "description": "Optional path to a file of names (one per line) for harvest_discover.",
+                },
+                "focus": {
+                    "type": "string",
+                    "description": (
+                        "Focus category (default human). Also IMAGE_HARVEST_FOCUS. "
+                        "Registered: human, furniture, aesthetics, logos."
+                    ),
+                },
+                "only_unanalyzed": {
+                    "type": "boolean",
+                    "description": "analyze_images: only rows with analyzed_at IS NULL (default true).",
+                },
+                "is_human": {
+                    "type": "boolean",
+                    "description": "Filter list_images / search_metadata to is_human.",
+                },
+                "min_people_score": {"type": "number"},
+                "min_face_count": {"type": "integer"},
+                "has_faces": {"type": "boolean"},
+                "use_defaults": {
+                    "type": "boolean",
+                    "description": "harvest_discover: include built-in Indian/global people seeds.",
+                },
             },
             "required": ["action"],
         },

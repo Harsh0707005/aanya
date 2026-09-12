@@ -1,10 +1,16 @@
 # Image harvester (`orchestrator/image_harvest/`, tool `image_harvester`)
 
 HTTP-first image discovery for aanya. Given one or more page URLs (or a site
-to crawl), it finds every image a page actually references, downloads the
-bytes, deduplicates them by **sha256**, stores the bytes content-addressed
-in S3 (or a local filesystem backend for offline use), and writes rich
-*textual* metadata to a dedicated Postgres schema `image_harvest`.
+to crawl), or **name/category seeds** (Wikipedia + Wikimedia Commons), it
+finds every image a page actually references, **skips web furniture**
+(favicons, logos, sprites, placeholders, tiny pixels) at extract + decode
+time, downloads the bytes, deduplicates them by **sha256**, stores the bytes
+content-addressed in S3 (or a local filesystem backend), writes rich
+*textual* metadata to a dedicated Postgres schema `image_harvest`, and runs
+**local OpenCV focus analysis** (default focus=`human` — faces/people).
+
+Image pixels are **never** sent to an external vision/AI API. The optional
+text-only LLM summary pass over alt/caption/nearby text is unchanged.
 
 ## Two-store split
 
@@ -21,77 +27,79 @@ short-circuits); it only adds another occurrence.
 later near-dup *linking* phase. Phase 1 deliberately never merges or
 dedupes on dHash — sha256 is the only identity.
 
+## Furniture filter
+
+Before download (metadata) and again after decode (real dimensions),
+candidates matching favicon/`apple-touch-icon` kinds, logo/sprite/placeholder
+filename signals, tracking pixels, or below-min dimensions are dropped and
+counted in run stats (`dropped` / `dropped_total`). People-safe tokens
+(avatar, headshot, portrait, staff, …) are preserved. Tunable via
+`IMAGE_HARVEST_FILTER_FURNITURE`, `IMAGE_HARVEST_EXCLUDE_KINDS`,
+`IMAGE_HARVEST_MIN_DIM`, `IMAGE_HARVEST_MIN_AREA`,
+`IMAGE_HARVEST_EXCLUDE_FILENAME_PATTERN`.
+
+## Focus / human analysis
+
+`IMAGE_HARVEST_FOCUS` (default `human`) selects a registered category.
+`human` runs OpenCV Haar cascades locally (frontal/profile/eye/fullbody when
+available) plus a soft text boost from alt/title/caption — text alone never
+sets `is_human=true`. Other categories (`furniture`, `aesthetics`, `logos`)
+are scaffolded (keyword-only) so they can be filled later. Non-focus images
+are still harvested; they just score lower.
+
+New nullable columns on `image_harvest.images`: `analyzed_at`, `focus`,
+`focus_score`, `focus_hit`, `face_count`, `face_boxes`, `largest_face_ratio`,
+`is_human`, `people_score`, `detector`, `visual_error`. Idempotent migration
+runs on every schema ensure.
+
 ## Actions
 
 | action | purpose |
 |---|---|
 | `harvest_urls` | Fetch specific page URL(s), extract + store images |
-| `harvest_site` | Crawl from a seed (`scope`: host / subdomains / path / list) |
+| `harvest_site` | Crawl from a seed (`scope`: host / subdomains / path / list / open) |
+| `harvest_discover` | Expand names/categories via Wikipedia + Commons into the frontier |
+| `analyze_images` | Backfill local focus analysis (`run_id`, `limit`, `focus`, `only_unanalyzed`) |
 | `run_status` / `list_runs` | Progress and history |
 | `resume_run` / `cancel_run` | Lease-based resumability; cooperative cancel |
-| `list_images` / `get_image` | Browse corpus; `get_image` includes a 15-minute presigned URL |
-| `search_metadata` | Postgres full-text over alt/title/caption/nearby/filename (no embeddings) |
-| `stats` / `dedupe_report` | Counts, mime/kind breakdown, exact-dup rate |
+| `list_images` / `get_image` | Browse corpus; filters: `is_human`, `focus`, `min_people_score`, `min_face_count`, `has_faces` |
+| `search_metadata` | Postgres FTS + the same focus filters |
+| `stats` / `dedupe_report` | Counts, human/face breakdown, people_score buckets, top hosts, mime/kind |
 | `export_manifest` | jsonl/csv dump of a run's occurrences |
-
-Returns prose with numbers, e.g.
-`Harvested 42 pages (3 errors), found 611 image references, stored 380 new
-(231 exact duplicates), 74 MB. Run #17 — full report: ~/Documents/ImageHarvester/run-17.md`.
 
 ## Env vars (names only)
 
-See `.env.example` for the full commented list. The important ones:
+See `.env.example` for the full commented list. Important ones:
 
 - `IMAGE_HARVEST_S3_BUCKET` / `IMAGE_HARVEST_S3_PREFIX` / `IMAGE_HARVEST_REGION`
-- `IMAGE_HARVEST_AWS_ACCOUNT` or `IMAGE_HARVEST_AWS_PROFILE` (reuses
-  `aws_integration.resolve_session` — no second credential path)
-- `IMAGE_HARVEST_STORE_BACKEND` = `s3` | `local` | `auto`
-- Politeness: `IMAGE_HARVEST_HOST_RPS`, `IMAGE_HARVEST_*_CONCURRENCY`,
-  `IMAGE_HARVEST_MAX_*`, `IMAGE_HARVEST_UA_CONTACT`
-- Optional text summary: `IMAGE_HARVEST_SUMMARY_ENABLED` (default false),
-  `IMAGE_HARVEST_SUMMARY_MAX_CALLS`
-- Reports: `IMAGE_HARVEST_OUT_DIR` (default `~/Documents/ImageHarvester`)
-- Reuses existing `DATABASE_URL`
+- `IMAGE_HARVEST_AWS_ACCOUNT` or `IMAGE_HARVEST_AWS_PROFILE`
+- `IMAGE_HARVEST_FOCUS=human`, furniture filter knobs, discovery RPS/max pages
+- Politeness: `IMAGE_HARVEST_HOST_RPS`, concurrency, timeouts, `IMAGE_HARVEST_UA_CONTACT`
+- Optional text summary: `IMAGE_HARVEST_SUMMARY_ENABLED` (default false)
+- Reuses existing `DATABASE_URL` (writes **only** the `image_harvest` schema)
 
 ## Politeness
 
-Contactable User-Agent, robots.txt cached 24h per host (404 = allow, 5xx =
-disallow and record `status=disallowed`), Crawl-delay honoured, per-host
-token bucket (default 1 req/s, burst 2), per-host concurrency 1, streamed
-byte caps, exponential backoff + `Retry-After` on 429/503, real page URL
-sent as `Referer`. Never hammers a host.
-
-## No vision model ever sees the pixels
-
-The optional LLM pass compresses **text** signals only (alt, title,
-aria-label, figcaption, nearby text, page title/URL). Image bytes never
-leave the machine for a model. Vision annotation is a later phase and is
-out of scope here.
-
-## Copyright / provenance
-
-Harvesting copies images. Every occurrence keeps `page_url`, `image_url`,
-and `captured_at` so attribution and takedown stay answerable. Use against
-sites you have a right to mirror; robots and rate limits are the minimum
-bar, not a licence.
+Contactable User-Agent, robots.txt cached 24h per host, Crawl-delay
+honoured, per-host token bucket (default 1 req/s), discovery also capped at
+1 req/s against Wikimedia APIs. No personal social-media scrapes — public
+Wikipedia/Commons (and open web pages you seed) only.
 
 ## CLI
 
 ```bash
 .venv/bin/aanya-harvest harvest-urls https://example.com
 .venv/bin/aanya-harvest harvest-site https://example.com --scope host --max-pages 50
+.venv/bin/aanya-harvest harvest-discover --focus human --names "Mary Kom,A. R. Rahman" \
+    --categories "Category:People of India" --max-pages 80 --max-depth 1
+.venv/bin/aanya-harvest analyze-images --limit 200 --focus human
 .venv/bin/aanya-harvest resume-run 17
 .venv/bin/aanya-harvest run-status 17
 .venv/bin/aanya-harvest stats --run-id 17
-# equivalent:
-python -m orchestrator.image_harvest.cli harvest-urls https://example.com
 ```
 
-## Deferred to later phases
+## Deferred
 
-- **Phase 2** — automated browser-render escalation (`render=true` is
-  recognised in Phase 1 but returns an informative "not yet available"
-  string; the shared extraction JS constant is already in `extract.py`).
-- **Phase 3** — near-duplicate *linking* via dHash (`similar` table exists
-  but is unused); S3 lifecycle / prune.
-- **Phase 5** — vision annotations over pixels (explicitly out of scope).
+- **Phase 2** — automated browser-render escalation
+- **Phase 3** — near-duplicate *linking* via dHash
+- Remote vision APIs — explicitly out of scope (local Haar only)

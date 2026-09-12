@@ -29,17 +29,28 @@ def short_summary(stats: dict, run_id: int, report_path: str | None = None) -> s
     pages_ok = int(stats.get("pages_ok", 0))
     pages_err = int(stats.get("pages_error", 0))
     refs = int(stats.get("candidates", 0))
+    kept = int(stats.get("candidates_kept", refs))
     stored = int(stats.get("images_stored", 0))
     deduped = int(stats.get("images_deduped", 0))
     nbytes = int(stats.get("bytes_in", 0))
     disallowed = int(stats.get("pages_disallowed", 0))
+    dropped = int(stats.get("dropped_total", 0))
+    drop_bits = stats.get("dropped") or {}
+    drop_detail = ""
+    if isinstance(drop_bits, dict) and drop_bits:
+        drop_detail = " (" + ", ".join(f"{k}={v}" for k, v in sorted(drop_bits.items())) + ")"
     parts = [
         f"Harvested {pages_ok} pages"
         + (f" ({pages_err} errors)" if pages_err else ""),
     ]
     if disallowed:
         parts[0] += f", {disallowed} disallowed by robots"
-    parts.append(f"found {refs} image references")
+    if dropped:
+        parts.append(
+            f"found {refs} image references (kept {kept}, dropped {dropped}{drop_detail})"
+        )
+    else:
+        parts.append(f"found {refs} image references")
     parts.append(
         f"stored {stored} new"
         + (f" ({deduped} exact duplicates)" if deduped else "")
@@ -69,11 +80,20 @@ def write_report(run_id: int, stats: dict, *, label: str | None = None) -> Path:
         f"- distinct hosts fetched: {stats.get('distinct_hosts', 0)}",
         f"- hosts discovered (enqueued): {stats.get('hosts_discovered', 0)}",
         f"- image references (candidates): {stats.get('candidates', 0)}",
+        f"- candidates kept after furniture filter: {stats.get('candidates_kept', stats.get('candidates', 0))}",
+        f"- dropped (furniture/tiny): {stats.get('dropped_total', 0)}",
         f"- images stored (new): {stats.get('images_stored', 0)}",
         f"- exact duplicates (occurrence only): {stats.get('images_deduped', 0)}",
         f"- bytes downloaded: {format_bytes(int(stats.get('bytes_in', 0)))}",
         "",
     ]
+    dropped = stats.get("dropped") or {}
+    if isinstance(dropped, dict) and dropped:
+        lines.append("## Dropped by reason")
+        lines.append("")
+        for reason, n in sorted(dropped.items()):
+            lines.append(f"- {reason}: {n}")
+        lines.append("")
     errors = stats.get("errors") or []
     if errors:
         lines.append("## Errors")
