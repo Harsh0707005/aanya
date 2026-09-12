@@ -26,6 +26,8 @@ dependencies = [
     "textual>=0.86",
     "python-multipart>=0.0.9",
     "pypdf>=5.0",
+    "Pillow>=10.0",  # image ops for CAPTCHA solving (orchestrator/captcha/imageops.py) and other tools
+    "opencv-python-headless>=4.9",  # motion-tracking CV for CAPTCHA solving (orchestrator/captcha/imageops.py)
 ]
 
 [project.optional-dependencies]
