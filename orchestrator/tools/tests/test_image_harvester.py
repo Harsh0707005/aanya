@@ -718,6 +718,60 @@ def test_report_short_summary(tmp_path, monkeypatch):
     assert "Run #99" in s
 
 
+# ── store: occ_upsert_idx md5 bound (hermetic, source-inspected) ─────
+
+
+def _store_source() -> str:
+    import orchestrator.image_harvest.store as st
+
+    return Path(st.__file__).read_text(encoding="utf-8")
+
+
+def test_occ_upsert_idx_uses_md5_not_bare_image_url():
+    """Unique index must hash image_url — bare TEXT exceeds btree row limit."""
+    src = _store_source()
+    # The CREATE UNIQUE INDEX block for occ_upsert_idx (not other indexes).
+    start = src.index("CREATE UNIQUE INDEX IF NOT EXISTS occ_upsert_idx")
+    end = src.index(";", start)
+    idx_sql = src[start:end]
+    assert "(md5(image_url))" in idx_sql
+    # Bare image_url as an index column (comma/paren-bounded), not inside md5().
+    assert "source_kind, image_url," not in idx_sql
+    assert "source_kind, image_url)" not in idx_sql
+
+
+def test_upsert_occurrence_on_conflict_matches_md5_index():
+    src = _store_source()
+    expected = (
+        "ON CONFLICT (run_id, page_id, source_kind, (md5(image_url)), "
+        "(COALESCE(position, -1)))"
+    )
+    assert expected in src
+    assert (
+        "ON CONFLICT (run_id, page_id, source_kind, image_url, "
+        "(COALESCE(position, -1)))"
+    ) not in src
+
+
+def test_occ_upsert_idx_migration_guard_present():
+    """Deployed DBs keep the old index; migration must detect via pg_indexes."""
+    import orchestrator.image_harvest.store as st
+
+    src = Path(st.__file__).read_text(encoding="utf-8")
+    assert "pg_indexes" in src
+    assert "occ_upsert_idx" in src
+    assert "DROP INDEX IF EXISTS image_harvest.occ_upsert_idx" in src
+    assert "_migrate_occ_upsert_idx" in src
+    # Guard: only drop when definition lacks md5.
+    migrate_src = Path(st.__file__).read_text(encoding="utf-8")
+    fn_start = migrate_src.index("def _migrate_occ_upsert_idx")
+    fn_end = migrate_src.index("\ndef _ensure_schema", fn_start)
+    body = migrate_src[fn_start:fn_end]
+    assert "md5" in body.lower()
+    assert "schemaname" in body and "image_harvest" in body
+    assert "_migrate_occ_upsert_idx(cur)" in src  # called from _ensure_schema
+
+
 # ── live (skipped by default) ────────────────────────────────────────
 
 

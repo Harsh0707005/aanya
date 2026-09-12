@@ -151,8 +151,9 @@ CREATE TABLE IF NOT EXISTS image_harvest.occurrences (
     captured_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Expression unique index stands in for the doc's UNIQUE (... COALESCE(position,-1)).
+-- image_url is hashed (md5) so long URLs stay under the btree ~2704-byte row limit.
 CREATE UNIQUE INDEX IF NOT EXISTS occ_upsert_idx ON image_harvest.occurrences
-    (run_id, page_id, source_kind, image_url, (COALESCE(position, -1)));
+    (run_id, page_id, source_kind, (md5(image_url)), (COALESCE(position, -1)));
 CREATE INDEX IF NOT EXISTS occ_image_idx ON image_harvest.occurrences (image_sha256);
 CREATE INDEX IF NOT EXISTS occ_page_idx  ON image_harvest.occurrences (page_id);
 CREATE INDEX IF NOT EXISTS occ_run_idx   ON image_harvest.occurrences (run_id, captured_at DESC);
@@ -197,6 +198,35 @@ def _note_success() -> None:
         print("[image_harvest.store] store is reachable again.", file=sys.stderr)
 
 
+def _migrate_occ_upsert_idx(cur) -> None:
+    """Replace a pre-md5 ``occ_upsert_idx`` if the live DB still has one.
+
+    ``CREATE ... IF NOT EXISTS`` will not rewrite an existing index, and the
+    old definition indexed raw ``image_url`` — long URLs exceed the btree
+    row-size limit and silently drop occurrences. Idempotent: no-op when the
+    index is absent or already uses ``md5``.
+    """
+    cur.execute(
+        """
+        SELECT indexdef FROM pg_indexes
+        WHERE schemaname = 'image_harvest' AND indexname = 'occ_upsert_idx'
+        """
+    )
+    row = cur.fetchone()
+    if not row:
+        return
+    indexdef = row[0] or ""
+    if "md5" in indexdef.lower():
+        return
+    cur.execute("DROP INDEX IF EXISTS image_harvest.occ_upsert_idx")
+    cur.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS occ_upsert_idx ON image_harvest.occurrences
+            (run_id, page_id, source_kind, (md5(image_url)), (COALESCE(position, -1)))
+        """
+    )
+
+
 def _ensure_schema(conn) -> None:
     global _schema_ready
     if _schema_ready:
@@ -207,6 +237,7 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            _migrate_occ_upsert_idx(cur)
         conn.commit()
         _schema_ready = True
 
@@ -809,7 +840,7 @@ def upsert_occurrence(
                 ) VALUES (
                     %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
                 )
-                ON CONFLICT (run_id, page_id, source_kind, image_url, (COALESCE(position, -1)))
+                ON CONFLICT (run_id, page_id, source_kind, (md5(image_url)), (COALESCE(position, -1)))
                 DO UPDATE SET
                     alt = COALESCE(EXCLUDED.alt, occurrences.alt),
                     title = COALESCE(EXCLUDED.title, occurrences.title),
