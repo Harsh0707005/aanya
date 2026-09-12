@@ -1,0 +1,571 @@
+"""Tests for image_harvester + orchestrator.image_harvest (Phase 1).
+
+Hermetic by default — no network, no AWS, no real DB. Opt-in live tests are
+marked ``@pytest.mark.live`` and skipped unless ``AANYA_LIVE_TESTS=1``.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import time
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+import responses
+from PIL import Image
+
+from orchestrator.image_harvest import extract, fetch, hashing, report, sink, summary
+from orchestrator.image_harvest.extract import (
+    extract_images,
+    in_scope,
+    normalize_url,
+    pick_largest_srcset,
+)
+from orchestrator.tools import registry
+from orchestrator.tools.image_harvester import _image_harvester
+
+FIXTURES = Path(__file__).parent / "fixtures" / "image_harvest"
+
+
+def _html(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def _bytes(name: str) -> bytes:
+    return (FIXTURES / name).read_bytes()
+
+
+# ── registration ─────────────────────────────────────────────────────
+
+
+def test_registered_and_serialized():
+    assert "image_harvester" in registry.registered_names()
+    assert registry.parallel_safe("image_harvester") is False
+
+
+def test_dispatch_errors(monkeypatch):
+    assert _image_harvester(action="nope").startswith("error: unknown action")
+    assert _image_harvester(action="harvest_urls").startswith("error:")
+    assert _image_harvester(action="harvest_site").startswith("error:")
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "s3")
+    monkeypatch.delenv("IMAGE_HARVEST_S3_BUCKET", raising=False)
+    out = _image_harvester(action="harvest_urls", urls="https://example.com/")
+    assert "IMAGE_HARVEST_S3_BUCKET" in out
+    assert out.startswith("error:")
+
+
+def test_db_down_degrades(monkeypatch):
+    import orchestrator.image_harvest.store as st
+
+    monkeypatch.setattr(st, "_connect", lambda: None)
+    out = _image_harvester(action="list_runs")
+    assert "No harvest runs" in out or out.startswith("error:") is False
+    out2 = _image_harvester(action="run_status", run_id=1)
+    assert out2.startswith("error:")
+
+
+# ── extractors ───────────────────────────────────────────────────────
+
+
+def test_extract_img():
+    r = extract_images(_html("img.html"), "https://example.com/page")
+    imgs = [c for c in r.candidates if c.source_kind == "img"]
+    assert len(imgs) == 1
+    c = imgs[0]
+    assert c.image_url == "https://example.com/images/hero.png"
+    assert c.alt == "A red hero"
+    assert c.title == "Hero title"
+    assert c.aria_label == "hero aria"
+    assert "hero figure caption" in c.figcaption.lower()
+    assert c.width_attr == 640 and c.height_attr == 480
+    assert r.page_title == "Img fixture"
+
+
+def test_extract_srcset_picks_largest():
+    url, desc = pick_largest_srcset("/a.jpg 320w, /b.jpg 640w, /c.jpg 1280w")
+    assert url == "/c.jpg" and "1280" in desc
+    r = extract_images(_html("srcset.html"), "https://example.com/")
+    kinds = {(c.source_kind, c.image_url) for c in r.candidates}
+    assert ("img-srcset", "https://example.com/img/large.jpg") in kinds
+
+
+def test_extract_picture_all_sources():
+    r = extract_images(_html("picture.html"), "https://example.com/")
+    pic = [c for c in r.candidates if c.source_kind == "picture-source"]
+    urls = {c.image_url for c in pic}
+    assert "https://example.com/pic/wide.webp" in urls
+    assert "https://example.com/pic/wide2x.webp" in urls
+    assert "https://example.com/pic/mid.webp" in urls
+    assert any(c.source_kind == "img" for c in r.candidates)
+
+
+def test_extract_lazy_attrs():
+    r = extract_images(_html("lazy.html"), "https://example.com/")
+    by_attr = {c.matched_attr: c.image_url for c in r.candidates if c.matched_attr.startswith("data-")}
+    assert by_attr["data-src"] == "https://example.com/lazy/a.jpg"
+    assert by_attr["data-original"] == "https://example.com/lazy/b.jpg"
+    assert by_attr["data-lazy-src"] == "https://example.com/lazy/c.jpg"
+    assert by_attr["data-bg"] == "https://example.com/lazy/bg.jpg"
+    assert any(c.source_kind == "lazy-data-srcset" for c in r.candidates)
+
+
+def test_extract_meta_favicons():
+    r = extract_images(_html("meta.html"), "https://example.com/")
+    kinds = {c.source_kind for c in r.candidates}
+    assert "og-image" in kinds
+    assert "twitter-image" in kinds
+    assert "favicon" in kinds
+    assert "apple-touch-icon" in kinds
+    assert "link-image_src" in kinds
+    og = next(c for c in r.candidates if c.source_kind == "og-image" and "og.jpg" in c.image_url)
+    assert og.alt == "OG alt text"
+    assert og.width_attr == 1200
+
+
+def test_extract_css_and_linked():
+    css = (FIXTURES / "styles.css").read_text()
+    r = extract_images(
+        _html("css_bg.html"),
+        "https://example.com/",
+        linked_css=[("https://example.com/styles.css", css)],
+    )
+    urls = {c.image_url for c in r.candidates}
+    assert "https://example.com/css/hero.png" in urls
+    assert "https://example.com/inline/bg.jpg" in urls
+    assert "https://example.com/from-sheet/logo.png" in urls
+
+
+def test_extract_base_href_and_links():
+    r = extract_images(_html("base_href.html"), "https://example.com/ignored")
+    assert any(c.image_url == "https://cdn.example.com/app/images/a.png" for c in r.candidates)
+    # nofollow dropped; utm stripped; fragment stripped
+    assert all("evil.example.com" not in u for u in r.links)
+    keep = [u for u in r.links if "id=1" in u]
+    assert keep and "utm_source" not in keep[0] and "#" not in keep[0]
+
+
+def test_extract_duplicate_img_keeps_two():
+    r = extract_images(_html("duplicate_img.html"), "https://example.com/")
+    same = [c for c in r.candidates if c.image_url.endswith("/same.png")]
+    assert len(same) == 2
+    assert same[0].position != same[1].position
+
+
+def test_extract_misc_svg_data_uri_video_noscript():
+    r = extract_images(_html("misc.html"), "https://example.com/")
+    kinds = {c.source_kind for c in r.candidates}
+    assert "inline-svg" in kinds
+    assert "data-uri" in kinds
+    assert "video-poster" in kinds
+    # SVG without size skipped
+    svgs = [c for c in r.candidates if c.source_kind == "inline-svg"]
+    assert len(svgs) == 1
+    data = next(c for c in r.candidates if c.source_kind == "data-uri")
+    assert data.data_bytes and len(data.data_bytes) > 0
+    assert any("/noscript.jpg" in c.image_url for c in r.candidates)
+
+
+# ── scope / normalize ────────────────────────────────────────────────
+
+
+def test_normalize_and_scope():
+    assert normalize_url("https://Ex.COM/a?utm_source=x&id=1#z") == "https://ex.com/a?id=1"
+    assert normalize_url("javascript:alert(1)") is None
+    seed = "https://blog.example.com/posts/"
+    assert in_scope("https://blog.example.com/posts/1", seed=seed, scope="host")
+    assert not in_scope("https://other.com/x", seed=seed, scope="host")
+    assert in_scope("https://cdn.example.com/x", seed=seed, scope="subdomains")
+    assert in_scope("https://blog.example.com/posts/a", seed=seed, scope="path")
+    assert not in_scope("https://blog.example.com/elsewhere", seed=seed, scope="path")
+    assert in_scope(
+        "https://blog.example.com/posts/a",
+        seed=seed,
+        scope="list",
+        include_pattern=r"/posts/",
+    )
+    assert not in_scope("https://blog.example.com/x", seed=seed, scope="page")
+
+
+# ── hashing / dHash ──────────────────────────────────────────────────
+
+
+def test_hashing_mime_dims_sha_stability():
+    for name, mime in (
+        ("sample.png", "image/png"),
+        ("sample.jpg", "image/jpeg"),
+        ("sample.webp", "image/webp"),
+        ("sample.gif", "image/gif"),
+        ("sample.svg", "image/svg+xml"),
+    ):
+        data = _bytes(name)
+        # Wrong extension in "filename" must not matter — we sniff bytes.
+        ident = hashing.identify(data)
+        assert ident.mime == mime
+        assert ident.sha256 == hashing.sha256_hex(data)
+        assert ident.bytes_len == len(data)
+        if mime != "image/svg+xml":
+            assert ident.width and ident.height
+            assert ident.dhash is not None
+        else:
+            assert ident.dhash is None
+    corrupt = hashing.identify(_bytes("corrupt.bin"))
+    assert corrupt.dhash is None
+    assert not hashing.is_plausible_image(_bytes("corrupt.bin"))
+
+
+def test_dhash_stable_across_resize_reencode():
+    """Resize + re-encode ⇒ SAME dHash, DIFFERENT sha256 — pins the design."""
+    a = hashing.identify(_bytes("sample.png"))
+    b = hashing.identify(_bytes("sample_resized.jpg"))
+    assert a.sha256 != b.sha256
+    assert a.dhash is not None and b.dhash is not None
+    # Hamming distance should be small for a simple solid-color resize.
+    xor = a.dhash ^ b.dhash
+    dist = bin(xor).count("1")
+    assert dist <= 8
+    # And Phase 1 must NOT merge on that — identities stay distinct.
+    assert a.sha256 != b.sha256
+
+
+# ── S3 sink + local backend ──────────────────────────────────────────
+
+
+def test_s3_key_layout():
+    sha = "3fa9c1" + "ab" * 29
+    key = sink.s3_key_for(sha, "webp", prefix="images/")
+    assert key == f"images/{sha[0:2]}/{sha[2:4]}/{sha}.webp"
+
+
+def test_s3_put_head_short_circuit_no_run_id():
+    client = MagicMock()
+    err = Exception("404 Not Found")
+    err.response = {"Error": {"Code": "404"}}  # type: ignore[attr-defined]
+    # First head → miss; every subsequent head → hit (object now exists).
+    seen = {"n": 0}
+
+    def head(**kwargs):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            raise err
+        return {}
+
+    client.head_object.side_effect = head
+    storage = sink.S3Storage(bucket="test-bucket", client=client, prefix="images/")
+    data = _bytes("sample.png")
+    ident = hashing.identify(data)
+    key = sink.s3_key_for(ident.sha256, ident.ext)
+    assert storage.exists(key) is False
+    storage.put(
+        key,
+        data,
+        content_type=ident.mime,
+        metadata={"sha256": ident.sha256, "run_id": "SHOULD_NOT_APPEAR", "w": "64"},
+    )
+    kwargs = client.put_object.call_args.kwargs
+    assert kwargs["Bucket"] == "test-bucket"
+    assert kwargs["Key"] == key
+    assert kwargs["ContentType"] == "image/png"
+    assert "run_id" not in kwargs["Metadata"]
+    assert kwargs["Metadata"]["sha256"] == ident.sha256
+    assert storage.exists(key) is True
+    ident2, key2, uploaded = sink.store_bytes(data, storage, identity=ident)
+    assert uploaded is False
+    assert key2 == key
+    assert client.put_object.call_count == 1
+
+
+def test_local_storage_backend(tmp_path):
+    storage = sink.LocalStorage(tmp_path)
+    data = _bytes("sample.png")
+    ident, key, uploaded = sink.store_bytes(data, storage)
+    assert uploaded is True
+    assert storage.exists(key)
+    ident2, key2, uploaded2 = sink.store_bytes(data, storage)
+    assert uploaded2 is False and key2 == key
+    assert Path(storage.presign(key)).exists() or storage.presign(key).startswith("file:")
+
+
+def test_resolve_backend_auto_local(monkeypatch, tmp_path):
+    monkeypatch.delenv("IMAGE_HARVEST_S3_BUCKET", raising=False)
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "auto")
+    monkeypatch.setenv("IMAGE_HARVEST_LOCAL_DIR", str(tmp_path))
+    st = sink.resolve_backend()
+    assert isinstance(st, sink.LocalStorage)
+
+
+# ── HTTP / robots / politeness ───────────────────────────────────────
+
+
+@responses.activate
+def test_http_redirect_404_429_retry(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+    # Avoid robots network.
+    gate = fetch.HostGate(default_rps=100.0, sleeper=lambda s: None)
+    robots = fetch.RobotsCache(fetcher=lambda h: (404, ""))
+    f = fetch.Fetcher(gate=gate, robots=robots, sleeper=lambda s: sleeps.append(s))
+
+    responses.add(responses.GET, "https://ex.test/go", status=302, headers={"Location": "https://ex.test/final"})
+    responses.add(responses.GET, "https://ex.test/final", body=b"<html>ok</html>", status=200)
+    r = f.fetch("https://ex.test/go")
+    assert r.ok and r.url.endswith("/final")
+
+    responses.add(responses.GET, "https://ex.test/missing", status=404, body=b"nope")
+    r = f.fetch("https://ex.test/missing")
+    assert not r.ok and r.status_code == 404 and r.attempts == 1
+
+    responses.add(
+        responses.GET,
+        "https://ex.test/rate",
+        status=429,
+        headers={"Retry-After": "1.5"},
+    )
+    responses.add(responses.GET, "https://ex.test/rate", body=b"ok", status=200)
+    sleeps.clear()
+    r = f.fetch("https://ex.test/rate")
+    assert r.ok and r.attempts == 2
+    assert any(abs(s - 1.5) < 0.01 for s in sleeps)
+
+    # 500 then 200
+    responses.add(responses.GET, "https://ex.test/flaky", status=500)
+    responses.add(responses.GET, "https://ex.test/flaky", body=b"ok", status=200)
+    r = f.fetch("https://ex.test/flaky")
+    assert r.ok and r.attempts == 2
+
+
+@responses.activate
+def test_content_length_and_stream_cap(monkeypatch):
+    gate = fetch.HostGate(default_rps=100.0, sleeper=lambda s: None)
+    robots = fetch.RobotsCache(fetcher=lambda h: (404, ""))
+    f = fetch.Fetcher(gate=gate, robots=robots, sleeper=lambda s: None)
+    responses.add(
+        responses.GET,
+        "https://ex.test/big",
+        body=b"x" * 100,
+        status=200,
+        headers={"Content-Length": "999999999"},
+    )
+    r = f.fetch("https://ex.test/big", max_bytes=50)
+    assert not r.ok and "content-length" in r.error
+
+
+def test_robots_fixtures(monkeypatch):
+    # Don't let a live Postgres hosts row short-circuit the fixture fetcher.
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.store.get_host", lambda host: None
+    )
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.store.upsert_host_robots",
+        lambda *a, **k: None,
+    )
+    allow = (FIXTURES / "robots_allow.txt").read_text()
+    deny = (FIXTURES / "robots_disallow_all.txt").read_text()
+    path = (FIXTURES / "robots_path.txt").read_text()
+
+    def make(body_or_status):
+        if isinstance(body_or_status, int):
+            return fetch.RobotsCache(fetcher=lambda h: (body_or_status, ""))
+        return fetch.RobotsCache(fetcher=lambda h: (200, body_or_status))
+
+    d = make(allow).decision("https://ex.test/anything")
+    assert d.allowed and d.crawl_delay_ms == 2000
+
+    d = make(deny).decision("https://ex.test/x")
+    assert not d.allowed
+
+    cache = make(path)
+    assert cache.decision("https://ex.test/ok").allowed
+    assert not cache.decision("https://ex.test/private/secret").allowed
+    assert cache.decision("https://ex.test/ok").crawl_delay_ms == 5000
+
+    d = make(503).decision("https://ex.test/x")
+    assert not d.allowed
+    assert "503" in d.reason
+
+
+def test_token_bucket_rate(monkeypatch):
+    clock = {"t": 0.0}
+
+    def now():
+        return clock["t"]
+
+    def sleep(dt):
+        clock["t"] += dt
+
+    bucket = fetch.TokenBucket(rate=2.0, burst=2.0, clock=now, sleeper=sleep)
+    # Burst of 2 immediate.
+    assert bucket.acquire() == 0.0
+    assert bucket.acquire() == 0.0
+    # Third waits ~0.5s at 2/s.
+    waited = bucket.acquire()
+    assert waited >= 0.49
+
+
+# ── resumability (in-memory fake frontier) ───────────────────────────
+
+
+class _FakeFrontier:
+    def __init__(self, urls):
+        self.rows = {
+            i: {
+                "id": i,
+                "url": u,
+                "host": "ex.test",
+                "depth": 0,
+                "status": "pending",
+                "attempts": 0,
+                "lease_until": 0.0,
+            }
+            for i, u in enumerate(urls, 1)
+        }
+        self.now = 0.0
+
+    def claim(self, max_attempts=3, lease=5.0):
+        for row in self.rows.values():
+            if row["status"] in ("pending", "error") and row["attempts"] < max_attempts:
+                if row["status"] == "fetching" and row["lease_until"] > self.now:
+                    continue
+                row["status"] = "fetching"
+                row["attempts"] += 1
+                row["lease_until"] = self.now + lease
+                return dict(row)
+        return None
+
+    def sweep(self):
+        n = 0
+        for row in self.rows.values():
+            if row["status"] == "fetching" and row["lease_until"] <= self.now:
+                row["status"] = "pending"
+                n += 1
+        return n
+
+    def finish(self, url_id, status="fetched"):
+        self.rows[url_id]["status"] = status
+        self.rows[url_id]["lease_until"] = 0.0
+
+
+def test_frontier_lease_resume():
+    fr = _FakeFrontier(["https://ex.test/a", "https://ex.test/b"])
+    first = fr.claim()
+    assert first and first["attempts"] == 1
+    # "Kill" mid-way — leave lease expired.
+    fr.now = 10.0
+    assert fr.sweep() == 1
+    # Re-claim the same URL; attempts increment.
+    again = fr.claim()
+    assert again["url"] == first["url"] and again["attempts"] == 2
+    fr.finish(again["id"])
+    second = fr.claim()
+    assert second["url"] != first["url"]
+    fr.finish(second["id"])
+    assert fr.claim() is None
+    # Each URL processed exactly once to completion.
+    assert all(r["status"] == "fetched" for r in fr.rows.values())
+
+
+# ── summary pass (mocked LLM) ────────────────────────────────────────
+
+
+def test_summary_prompt_text_only_no_bytes(monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_SUMMARY_ENABLED", "true")
+    signals = {
+        "alt": "a cat",
+        "title": "kitty",
+        "figcaption": "sitting",
+        "nearby_text": "pets",
+        "page_title": "Gallery",
+        "page_url": "https://ex.test/p",
+        "image_url": "https://ex.test/cat.jpg",
+    }
+    prompt = summary.compose_prompt(signals)
+    assert "a cat" in prompt and "Gallery" in prompt
+    assert "base64" not in prompt.lower()
+    assert b"\x89PNG" not in prompt.encode()
+
+    class _Prov:
+        model = "test-model"
+
+        def complete(self, messages, tools=None, system=None):
+            # Assert the provider never received image bytes.
+            blob = " ".join(m.content for m in messages)
+            assert "base64," not in blob.lower()
+            assert "data:image" not in blob.lower()
+            from orchestrator.providers.base import Response
+
+            return Response(content="A short cat description.", model="test-model")
+
+    result = summary.summarize_one(signals, provider=_Prov())
+    assert result and result[0].startswith("A short cat") and result[1] == "test-model"
+
+    monkeypatch.setenv("IMAGE_HARVEST_SUMMARY_ENABLED", "false")
+    assert summary.summarize_one(signals, provider=_Prov()) is None
+
+
+def test_summary_skipped_without_provider(monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_SUMMARY_ENABLED", "true")
+
+    def boom():
+        raise RuntimeError("no key")
+
+    monkeypatch.setattr("orchestrator.config.load_provider", boom)
+    out = summary.run_summary_pass(1, store_mod=MagicMock(occurrences_needing_summary=lambda *a, **k: []))
+    # run_summary_pass catches provider load failure
+    assert "no provider" in out.get("skipped", "") or out["attempted"] == 0
+
+
+# ── dedupe end-to-end with local storage + stubbed store ─────────────
+
+
+def test_dedupe_second_store_no_put(tmp_path):
+    storage = sink.LocalStorage(tmp_path)
+    data = _bytes("sample.png")
+    _, key, up1 = sink.store_bytes(data, storage)
+    assert up1 is True
+    # Spy: wrap put to ensure it's not called again.
+    calls = {"n": 0}
+    orig = storage.put
+
+    def counting_put(*a, **k):
+        calls["n"] += 1
+        return orig(*a, **k)
+
+    storage.put = counting_put  # type: ignore
+    _, key2, up2 = sink.store_bytes(data, storage)
+    assert up2 is False and key2 == key and calls["n"] == 0
+
+
+def test_render_flag_returns_phase2_message(monkeypatch, tmp_path):
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "local")
+    monkeypatch.setenv("IMAGE_HARVEST_LOCAL_DIR", str(tmp_path))
+    out = _image_harvester(action="harvest_urls", urls="https://example.com/", render=True)
+    assert out.startswith("error:") and "Phase 2" in out
+
+
+def test_report_short_summary(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_OUT_DIR", str(tmp_path))
+    stats = {
+        "pages_ok": 2,
+        "pages_error": 1,
+        "candidates": 10,
+        "images_stored": 7,
+        "images_deduped": 3,
+        "bytes_in": 1024 * 1024,
+    }
+    path = report.write_report(99, stats, label="t")
+    assert path.exists()
+    s = report.short_summary(stats, 99, str(path))
+    assert "Harvested 2 pages (1 errors)" in s
+    assert "stored 7 new (3 exact duplicates)" in s
+    assert "Run #99" in s
+
+
+# ── live (skipped by default) ────────────────────────────────────────
+
+
+@pytest.mark.live
+@pytest.mark.skipif(os.environ.get("AANYA_LIVE_TESTS") != "1", reason="live only")
+def test_live_example_com():
+    out = _image_harvester(action="harvest_urls", urls="https://example.com/")
+    assert not out.startswith("error:")
