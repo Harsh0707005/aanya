@@ -61,6 +61,7 @@ def _image_harvester(
     run_id: int | None = None,
     scope: str = "page",
     include_pattern: str = "",
+    exclude_pattern: str = "",
     max_pages: int | None = None,
     max_depth: int | None = None,
     follow_sitemap: bool = False,
@@ -110,20 +111,28 @@ def _image_harvester(
         )
 
     if act == "harvest_site":
+        seed_list = _parse_urls(urls)
         seed = (site or "").strip()
         if not seed:
-            seed_list = _parse_urls(urls)
             seed = seed_list[0] if seed_list else ""
         if not seed:
             return "error: harvest_site requires site (a URL to crawl)"
         sc = (scope or "host").lower()
+        if sc in ("web", "openweb", "any"):
+            sc = "open"
         if sc == "page":
             sc = "host"
+        if sc == "open":
+            # Multi-seed open-web crawl when urls were provided.
+            seeds = seed_list if seed_list else [seed]
+        else:
+            seeds = [seed]
         return runner.harvest(
-            [seed],
+            seeds,
             scope=sc,
             label=label or None,
             include_pattern=include_pattern or None,
+            exclude_pattern=exclude_pattern or None,
             max_pages_override=max_pages,
             max_depth_override=max_depth,
             follow_sitemap=bool(follow_sitemap),
@@ -360,12 +369,24 @@ register(
                 },
                 "scope": {
                     "type": "string",
-                    "enum": ["page", "host", "subdomains", "path", "list"],
-                    "description": "Crawl scope. Default page for harvest_urls; host for harvest_site.",
+                    "enum": ["page", "host", "subdomains", "path", "list", "open"],
+                    "description": (
+                        "Crawl scope. Default page for harvest_urls; host for harvest_site. "
+                        "Use open for cross-host open-web crawling (follows links to other "
+                        "hosts, bounded by per-host / per-page link caps)."
+                    ),
                 },
                 "include_pattern": {
                     "type": "string",
                     "description": "Regex for scope=list.",
+                },
+                "exclude_pattern": {
+                    "type": "string",
+                    "description": (
+                        "Optional regex of URLs to skip when enqueuing outlinks. "
+                        "For scope=open, defaults to IMAGE_HARVEST_OPEN_EXCLUDE_PATTERN "
+                        "(or a built-in asset/auth/cart exclude) when empty."
+                    ),
                 },
                 "max_pages": {"type": "integer"},
                 "max_depth": {"type": "integer"},

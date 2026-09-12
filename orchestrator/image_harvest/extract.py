@@ -668,6 +668,30 @@ def stylesheet_hrefs(html: str, page_url: str, limit: int = 5) -> list[str]:
 
 # ── Crawl scope ──────────────────────────────────────────────────────
 
+# Default exclusions for open-web crawl: keep the frontier page-like and
+# avoid obviously side-effecting / auth / cart / admin paths.
+OPEN_SCOPE_DEFAULT_EXCLUDE = (
+    r"\.(jpe?g|png|gif|webp|avif|bmp|tiff?|svg|ico|css|js|mjs|json|xml|rss|"
+    r"pdf|zip|gz|tgz|tar|rar|7z|mp4|webm|mov|avi|mp3|wav|ogg|woff2?|ttf|otf|"
+    r"eot|exe|dmg|apk|iso|bin|csv|xlsx?|docx?|pptx?)([?#]|$)"
+    r"|/(log-?in|sign-?in|sign-?up|log-?out|sign-?out|register|password|reset|"
+    r"my-?account|cart|checkout|basket|payment|billing|subscribe|unsubscribe|"
+    r"wp-admin|wp-login|admin|edit|delete|remove|share|report|flag|comment|"
+    r"reply)([/?=._-]|$)"
+)
+
+_OPEN_SCOPE_ALIASES = frozenset({"open", "web", "openweb", "any"})
+
+
+def default_open_exclude_pattern() -> str:
+    """Env override, else ``OPEN_SCOPE_DEFAULT_EXCLUDE``."""
+    import os
+
+    raw = os.environ.get("IMAGE_HARVEST_OPEN_EXCLUDE_PATTERN")
+    if raw is not None and raw.strip() != "":
+        return raw
+    return OPEN_SCOPE_DEFAULT_EXCLUDE
+
 
 def _host(url: str) -> str:
     try:
@@ -690,13 +714,25 @@ def in_scope(
     seed: str,
     scope: str = "page",
     include_pattern: str | None = None,
+    exclude_pattern: str | None = None,
 ) -> bool:
-    """Whether ``url`` may be enqueued under the given scope mode."""
+    """Whether ``url`` may be enqueued under the given scope mode.
+
+    Scope ``open`` (aliases: ``web``, ``openweb``, ``any``) ignores the seed
+    host by design — any normalised http(s) URL is in scope unless
+    ``exclude_pattern`` matches. All other modes still anchor to the seed.
+    """
     scope = (scope or "page").lower()
+    if scope in _OPEN_SCOPE_ALIASES:
+        scope = "open"
     n = normalize_url(url)
     if not n:
         return False
+    if exclude_pattern and re.search(exclude_pattern, n):
+        return False
     seed_n = normalize_url(seed) or seed
+    if scope == "open":
+        return True
     if scope == "page":
         return False  # page mode never follows
     if scope == "list":

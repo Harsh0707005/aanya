@@ -39,8 +39,98 @@ def max_pages_per_host() -> int:
     return _env_int("IMAGE_HARVEST_MAX_PAGES_PER_HOST", 500)
 
 
+def per_host_budget(scope: str) -> int:
+    """Per-host page budget; open scope uses a smaller default unless overridden."""
+    scope_n = (scope or "").lower()
+    if scope_n in ("open", "web", "openweb", "any"):
+        if "IMAGE_HARVEST_MAX_PAGES_PER_HOST" not in os.environ or (
+            os.environ.get("IMAGE_HARVEST_MAX_PAGES_PER_HOST", "").strip() == ""
+        ):
+            return _env_int("IMAGE_HARVEST_OPEN_MAX_PAGES_PER_HOST", 25)
+    return max_pages_per_host()
+
+
+def max_links_per_page() -> int:
+    return _env_int("IMAGE_HARVEST_MAX_LINKS_PER_PAGE", 300)
+
+
+def max_links_per_host_per_page() -> int:
+    return _env_int("IMAGE_HARVEST_MAX_LINKS_PER_HOST_PER_PAGE", 5)
+
+
 def max_total_bytes() -> int:
     return _env_int("IMAGE_HARVEST_MAX_TOTAL_BYTES", 0)  # 0 = unlimited
+
+
+def progress_enabled() -> bool:
+    raw = (os.environ.get("IMAGE_HARVEST_PROGRESS_LOG") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def select_outlinks(
+    links,
+    *,
+    referer_url: str,
+    seed: str,
+    scope: str,
+    include_pattern: str | None = None,
+    exclude_pattern: str | None = None,
+    max_links: int = 300,
+    max_per_host: int = 5,
+    depth_cap: int = 2,
+    current_depth: int = 0,
+) -> list[tuple[str, int]]:
+    """Filter, dedupe, and depth-annotate outlinks for enqueue.
+
+    In open scope: cap links per target host and total; a hop to a different
+    host resets depth to 0 (host-diverse depth reset). Same-host links that
+    would exceed ``depth_cap`` are dropped. Non-open scopes keep depth+1
+    behaviour and reject off-scope links via ``in_scope``.
+    """
+    scope_n = (scope or "page").lower()
+    if scope_n in ("web", "openweb", "any"):
+        scope_n = "open"
+    referer_host = (urlparse(referer_url).hostname or "").lower()
+    seen: set[str] = set()
+    per_host: dict[str, int] = {}
+    out: list[tuple[str, int]] = []
+
+    for link in links or ():
+        if not in_scope(
+            link,
+            seed=seed,
+            scope=scope_n,
+            include_pattern=include_pattern,
+            exclude_pattern=exclude_pattern,
+        ):
+            continue
+        n = normalize_url(link)
+        if not n or n in seen:
+            continue
+        seen.add(n)
+        link_host = (urlparse(n).hostname or "").lower()
+
+        if scope_n == "open":
+            if link_host != referer_host:
+                depth = 0
+            else:
+                depth = current_depth + 1
+                if depth > depth_cap:
+                    continue
+            count = per_host.get(link_host, 0)
+            if count >= max_per_host:
+                continue
+            if len(out) >= max_links:
+                break
+            per_host[link_host] = count + 1
+            out.append((n, depth))
+        else:
+            depth = current_depth + 1
+            if depth > depth_cap:
+                continue
+            out.append((n, depth))
+
+    return out
 
 
 class HarvestRunner:
@@ -55,6 +145,8 @@ class HarvestRunner:
         self.fetcher = fetcher or fetch.Fetcher()
         self.cancel_check = cancel_check or (lambda: False)
         self._host_page_counts: dict[str, int] = {}
+        self._fetched_hosts: set[str] = set()
+        self._discovered_hosts: set[str] = set()
         self._lock = threading.Lock()
         self.stats: dict[str, Any] = {
             "pages_ok": 0,
@@ -65,6 +157,8 @@ class HarvestRunner:
             "images_stored": 0,
             "images_deduped": 0,
             "bytes_in": 0,
+            "distinct_hosts": 0,
+            "hosts_discovered": 0,
             "errors": [],
         }
 
@@ -90,6 +184,7 @@ class HarvestRunner:
         scope: str = "page",
         label: str | None = None,
         include_pattern: str | None = None,
+        exclude_pattern: str | None = None,
         max_pages_override: int | None = None,
         max_depth_override: int | None = None,
         follow_sitemap: bool = False,
@@ -120,17 +215,25 @@ class HarvestRunner:
         if not normalised:
             return None, "error: no valid http(s) seed URLs"
 
+        scope_n = (scope or "page").lower()
+        if scope_n in ("web", "openweb", "any"):
+            scope_n = "open"
+        excl = exclude_pattern
+        if scope_n == "open" and not excl:
+            excl = extract.default_open_exclude_pattern()
+
         config = {
             "max_pages": max_pages_override or max_pages(),
             "max_depth": max_depth_override if max_depth_override is not None else max_depth(),
             "follow_sitemap": follow_sitemap,
             "force": force,
-            "scope": scope,
+            "scope": scope_n,
             "ua": fetch.user_agent(),
+            "exclude_pattern": excl,
         }
         run_id = store.create_run(
             seeds=normalised,
-            scope=scope,
+            scope=scope_n,
             label=label,
             include_pattern=include_pattern,
             config=config,
@@ -138,12 +241,22 @@ class HarvestRunner:
         if run_id is None:
             return None, "error: database unavailable (DATABASE_URL / Postgres)"
 
+        for u in normalised:
+            h = (urlparse(u).hostname or "").lower()
+            if h:
+                self._discovered_hosts.add(h)
         store.enqueue_urls(run_id, [(u, 0) for u in normalised])
-        if follow_sitemap and scope != "page":
-            self._seed_sitemaps(run_id, normalised[0])
+        if follow_sitemap and scope_n != "page":
+            self._seed_sitemaps(run_id, normalised[0], exclude_pattern=excl)
         return run_id, ""
 
-    def _seed_sitemaps(self, run_id: int, seed: str) -> None:
+    def _seed_sitemaps(
+        self,
+        run_id: int,
+        seed: str,
+        *,
+        exclude_pattern: str | None = None,
+    ) -> None:
         # Best-effort: fetch /sitemap.xml and enqueue <loc> URLs in scope.
         host = urlparse(seed).hostname or ""
         sm_url = f"{urlparse(seed).scheme}://{host}/sitemap.xml"
@@ -156,11 +269,23 @@ class HarvestRunner:
         run = store.get_run(run_id) or {}
         scope = run.get("scope") or "host"
         include = run.get("include_pattern")
+        excl = exclude_pattern
+        if excl is None:
+            excl = (run.get("config") or {}).get("exclude_pattern")
         batch = []
         for loc in locs[:500]:
             n = normalize_url(loc.strip())
-            if n and in_scope(n, seed=seed, scope=scope, include_pattern=include):
+            if n and in_scope(
+                n,
+                seed=seed,
+                scope=scope,
+                include_pattern=include,
+                exclude_pattern=excl,
+            ):
                 batch.append((n, 1))
+                h = (urlparse(n).hostname or "").lower()
+                if h:
+                    self._discovered_hosts.add(h)
         if batch:
             store.enqueue_urls(run_id, batch)
 
@@ -179,6 +304,9 @@ class HarvestRunner:
         force = bool(config.get("force"))
         scope = run.get("scope") or "page"
         include = run.get("include_pattern")
+        exclude = config.get("exclude_pattern")
+        if (scope or "").lower() in ("open", "web", "openweb", "any") and not exclude:
+            exclude = extract.default_open_exclude_pattern()
         seeds = list(run.get("seeds") or [])
         seed0 = seeds[0] if seeds else ""
 
@@ -187,6 +315,9 @@ class HarvestRunner:
         # overlaps different hosts.
         processed = 0
         idle_rounds = 0
+        last_progress_t = 0.0
+        last_progress_pages = 0
+        show_progress = progress_enabled()
         while processed < page_cap:
             if self.cancel_check():
                 store.set_run_status(run_id, "cancelled")
@@ -227,6 +358,7 @@ class HarvestRunner:
                     row,
                     scope=scope,
                     include_pattern=include,
+                    exclude_pattern=exclude,
                     seed=seed0,
                     depth_cap=depth_cap,
                     force=force,
@@ -247,12 +379,37 @@ class HarvestRunner:
                         processed += 1
             store.heartbeat(run_id)
 
+            if show_progress:
+                now = time.monotonic()
+                pages_ok = int(self.stats.get("pages_ok") or 0)
+                if (pages_ok - last_progress_pages >= 25) or (now - last_progress_t >= 10.0):
+                    hosts = len(self._fetched_hosts) or int(self.stats.get("distinct_hosts") or 0)
+                    line = (
+                        f"[harvest] run={run_id} pages_ok={pages_ok} "
+                        f"hosts={hosts} candidates={self.stats.get('candidates', 0)} "
+                        f"stored={self.stats.get('images_stored', 0)} "
+                        f"deduped={self.stats.get('images_deduped', 0)} "
+                        f"bytes_in={self.stats.get('bytes_in', 0)}\n"
+                    )
+                    try:
+                        import sys
+
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+                    last_progress_t = now
+                    last_progress_pages = pages_ok
+
         # Optional text-only summary pass (never sends pixels).
         try:
             sp = summary.run_summary_pass(run_id)
             self.stats["summary_pass"] = sp
         except Exception as exc:
             self.stats["summary_pass"] = {"skipped": str(exc)}
+
+        self.stats["distinct_hosts"] = len(self._fetched_hosts)
+        self.stats["hosts_discovered"] = len(self._discovered_hosts)
 
         status = self.stats.get("status") or "completed"
         store.update_run_stats(run_id, self.stats, status=status)
@@ -268,6 +425,7 @@ class HarvestRunner:
         *,
         scope: str,
         include_pattern: str | None,
+        exclude_pattern: str | None,
         seed: str,
         depth_cap: int,
         force: bool,
@@ -277,10 +435,11 @@ class HarvestRunner:
         depth = int(row["depth"])
         host = row["host"]
         url_id = row["id"]
+        host_budget = per_host_budget(scope)
 
         with self._lock:
             n_host = self._host_page_counts.get(host, 0)
-            if n_host >= max_pages_per_host():
+            if n_host >= host_budget:
                 store.finish_url(url_id, status="skipped", error="max_pages_per_host")
                 self.stats["pages_skipped"] += 1
                 return
@@ -355,14 +514,29 @@ class HarvestRunner:
             self.stats["bytes_in"] += len(html)
             self.stats["candidates"] += len(extraction.candidates)
             self._host_page_counts[host] = self._host_page_counts.get(host, 0) + 1
+            if host:
+                self._fetched_hosts.add(host)
 
-        # Enqueue outlinks when crawling.
-        if scope != "page" and depth < depth_cap:
-            batch = []
-            for link in extraction.links:
-                if in_scope(link, seed=seed, scope=scope, include_pattern=include_pattern):
-                    batch.append((link, depth + 1))
+        # Enqueue outlinks when crawling (select_outlinks enforces depth_cap).
+        if scope != "page":
+            batch = select_outlinks(
+                extraction.links,
+                referer_url=final_url,
+                seed=seed,
+                scope=scope,
+                include_pattern=include_pattern,
+                exclude_pattern=exclude_pattern,
+                max_links=max_links_per_page(),
+                max_per_host=max_links_per_host_per_page(),
+                depth_cap=depth_cap,
+                current_depth=depth,
+            )
             if batch:
+                with self._lock:
+                    for link_url, _d in batch:
+                        h = (urlparse(link_url).hostname or "").lower()
+                        if h:
+                            self._discovered_hosts.add(h)
                 store.enqueue_urls(run_id, batch, referer_page_id=page_id)
 
         # Download + store each candidate.
@@ -475,6 +649,7 @@ def harvest(
     scope: str = "page",
     label: str | None = None,
     include_pattern: str | None = None,
+    exclude_pattern: str | None = None,
     max_pages_override: int | None = None,
     max_depth_override: int | None = None,
     follow_sitemap: bool = False,
@@ -490,6 +665,7 @@ def harvest(
         scope=scope,
         label=label,
         include_pattern=include_pattern,
+        exclude_pattern=exclude_pattern,
         max_pages_override=max_pages_override,
         max_depth_override=max_depth_override,
         follow_sitemap=follow_sitemap,

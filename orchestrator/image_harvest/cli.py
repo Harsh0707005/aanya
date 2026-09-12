@@ -2,6 +2,7 @@
 
     python -m orchestrator.image_harvest.cli harvest-urls https://example.com
     python -m orchestrator.image_harvest.cli harvest-site https://example.com --scope host
+    python -m orchestrator.image_harvest.cli harvest-open https://a.com https://b.com
     python -m orchestrator.image_harvest.cli resume-run 17
     python -m orchestrator.image_harvest.cli run-status 17
     python -m orchestrator.image_harvest.cli stats
@@ -27,13 +28,26 @@ def main(argv: list[str] | None = None) -> int:
     p_site.add_argument(
         "--scope",
         default="host",
-        choices=["host", "subdomains", "path", "list"],
+        choices=["host", "subdomains", "path", "list", "open", "web"],
     )
     p_site.add_argument("--max-pages", type=int, default=None)
     p_site.add_argument("--max-depth", type=int, default=None)
     p_site.add_argument("--include-pattern", default=None)
+    p_site.add_argument("--exclude-pattern", default=None)
     p_site.add_argument("--follow-sitemap", action="store_true")
     p_site.add_argument("--label", default=None)
+
+    p_open = sub.add_parser(
+        "harvest-open",
+        help="Cross-host open-web crawl from one or more seed URLs",
+    )
+    p_open.add_argument("seeds", nargs="+")
+    p_open.add_argument("--max-pages", type=int, default=None)
+    p_open.add_argument("--max-depth", type=int, default=None)
+    p_open.add_argument("--label", default=None)
+    p_open.add_argument("--include-pattern", default=None)
+    p_open.add_argument("--exclude-pattern", default=None)
+    p_open.add_argument("--follow-sitemap", action="store_true")
 
     p_resume = sub.add_parser("resume-run", help="Resume a paused/interrupted run")
     p_resume.add_argument("run_id", type=int)
@@ -65,6 +79,20 @@ def main(argv: list[str] | None = None) -> int:
             max_pages=args.max_pages,
             max_depth=args.max_depth,
             include_pattern=args.include_pattern or "",
+            exclude_pattern=args.exclude_pattern or "",
+            follow_sitemap=bool(args.follow_sitemap),
+            label=args.label or "",
+        )
+    elif args.cmd == "harvest-open":
+        out = _image_harvester(
+            action="harvest_site",
+            site=args.seeds[0],
+            urls=args.seeds,
+            scope="open",
+            max_pages=args.max_pages,
+            max_depth=args.max_depth,
+            include_pattern=args.include_pattern or "",
+            exclude_pattern=args.exclude_pattern or "",
             follow_sitemap=bool(args.follow_sitemap),
             label=args.label or "",
         )

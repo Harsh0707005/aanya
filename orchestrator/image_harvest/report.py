@@ -66,6 +66,8 @@ def write_report(run_id: int, stats: dict, *, label: str | None = None) -> Path:
         f"- pages error: {stats.get('pages_error', 0)}",
         f"- pages disallowed: {stats.get('pages_disallowed', 0)}",
         f"- pages skipped unchanged: {stats.get('pages_skipped', 0)}",
+        f"- distinct hosts fetched: {stats.get('distinct_hosts', 0)}",
+        f"- hosts discovered (enqueued): {stats.get('hosts_discovered', 0)}",
         f"- image references (candidates): {stats.get('candidates', 0)}",
         f"- images stored (new): {stats.get('images_stored', 0)}",
         f"- exact duplicates (occurrence only): {stats.get('images_deduped', 0)}",
