@@ -1,0 +1,1189 @@
+"""Postgres store for the dedicated ``image_harvest`` schema.
+
+Self-migrating, degrade-gracefully — same pattern as ``tasks/store.py`` /
+``memory/store.py``. Creates ONLY the ``image_harvest`` schema and its
+tables; never touches any existing aanya table.
+
+Connects with ``search_path=image_harvest,public`` so unqualified names in
+the SQL below resolve inside the new schema.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+try:
+    import psycopg
+    from psycopg.types.json import Jsonb
+except ImportError:  # pragma: no cover
+    psycopg = None
+    Jsonb = None  # type: ignore
+
+# §8 SQL from the approved design doc. The occurrences uniqueness key uses
+# an expression unique INDEX rather than a table UNIQUE constraint because
+# Postgres does not allow COALESCE(...) inside a table-level UNIQUE (...).
+# Simpler option vs inventing a generated column — noted here per brief.
+_SCHEMA = """
+CREATE SCHEMA IF NOT EXISTS image_harvest;
+
+CREATE TABLE IF NOT EXISTS image_harvest.runs (
+    id              BIGSERIAL PRIMARY KEY,
+    label           TEXT,
+    status          TEXT NOT NULL DEFAULT 'running',
+    seeds           TEXT[] NOT NULL,
+    scope           TEXT NOT NULL DEFAULT 'page',
+    include_pattern TEXT,
+    config          JSONB NOT NULL DEFAULT '{}',
+    stats           JSONB NOT NULL DEFAULT '{}',
+    started_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at     TIMESTAMPTZ,
+    last_heartbeat  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS runs_status_idx ON image_harvest.runs (status, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS image_harvest.hosts (
+    host             TEXT PRIMARY KEY,
+    robots_txt       TEXT,
+    robots_fetched_at TIMESTAMPTZ,
+    robots_allowed   BOOLEAN,
+    crawl_delay_ms   INTEGER,
+    render_policy    TEXT NOT NULL DEFAULT 'auto',
+    render_static_n  INTEGER,
+    render_rendered_n INTEGER,
+    notes            TEXT,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS image_harvest.pages (
+    id              BIGSERIAL PRIMARY KEY,
+    url             TEXT NOT NULL UNIQUE,
+    host            TEXT NOT NULL,
+    title           TEXT,
+    last_status     INTEGER,
+    last_error      TEXT,
+    last_render_mode TEXT,
+    html_sha256     TEXT,
+    js_heavy        BOOLEAN NOT NULL DEFAULT false,
+    last_crawled_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS pages_host_idx ON image_harvest.pages (host);
+
+CREATE TABLE IF NOT EXISTS image_harvest.urls (
+    id              BIGSERIAL PRIMARY KEY,
+    run_id          BIGINT NOT NULL REFERENCES image_harvest.runs(id) ON DELETE CASCADE,
+    url             TEXT NOT NULL,
+    host            TEXT NOT NULL,
+    depth           INTEGER NOT NULL DEFAULT 0,
+    referer_page_id BIGINT REFERENCES image_harvest.pages(id),
+    status          TEXT NOT NULL DEFAULT 'pending',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    http_status     INTEGER,
+    error           TEXT,
+    discovered_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_attempt_at TIMESTAMPTZ,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    lease_until     TIMESTAMPTZ,
+    UNIQUE (run_id, url)
+);
+CREATE INDEX IF NOT EXISTS urls_claim_idx ON image_harvest.urls (run_id, status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS urls_host_idx  ON image_harvest.urls (run_id, host, status);
+
+CREATE TABLE IF NOT EXISTS image_harvest.visits (
+    id              BIGSERIAL PRIMARY KEY,
+    run_id          BIGINT NOT NULL REFERENCES image_harvest.runs(id) ON DELETE CASCADE,
+    page_id         BIGINT NOT NULL REFERENCES image_harvest.pages(id) ON DELETE CASCADE,
+    render_mode     TEXT NOT NULL DEFAULT 'http',
+    started_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at     TIMESTAMPTZ,
+    http_status     INTEGER,
+    error           TEXT,
+    html_sha256     TEXT,
+    bytes_read      BIGINT,
+    candidates_found INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (run_id, page_id)
+);
+
+CREATE TABLE IF NOT EXISTS image_harvest.images (
+    sha256          CHAR(64) PRIMARY KEY,
+    mime            TEXT NOT NULL,
+    bytes           BIGINT NOT NULL,
+    width           INTEGER,
+    height          INTEGER,
+    dhash           BIGINT,
+    s3_bucket       TEXT NOT NULL,
+    s3_key          TEXT NOT NULL UNIQUE,
+    canonical_sha256 CHAR(64) REFERENCES image_harvest.images(sha256),
+    first_seen_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS images_dhash_idx ON image_harvest.images (dhash) WHERE dhash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS images_seen_idx  ON image_harvest.images (last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS image_harvest.occurrences (
+    id              BIGSERIAL PRIMARY KEY,
+    image_sha256    CHAR(64) NOT NULL REFERENCES image_harvest.images(sha256) ON DELETE CASCADE,
+    page_id         BIGINT NOT NULL REFERENCES image_harvest.pages(id) ON DELETE CASCADE,
+    run_id          BIGINT NOT NULL REFERENCES image_harvest.runs(id) ON DELETE CASCADE,
+    source_kind     TEXT NOT NULL,
+    position        INTEGER,
+    image_url       TEXT NOT NULL,
+    final_image_url TEXT,
+    filename        TEXT,
+    srcset_descriptor TEXT,
+    alt             TEXT,
+    title           TEXT,
+    aria_label      TEXT,
+    figcaption      TEXT,
+    caption         TEXT,
+    nearby_text     TEXT,
+    width_attr      INTEGER,
+    height_attr     INTEGER,
+    is_rendered     BOOLEAN NOT NULL DEFAULT false,
+    http_status     INTEGER,
+    error           TEXT,
+    summary         TEXT,
+    summary_model   TEXT,
+    captured_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Expression unique index stands in for the doc's UNIQUE (... COALESCE(position,-1)).
+CREATE UNIQUE INDEX IF NOT EXISTS occ_upsert_idx ON image_harvest.occurrences
+    (run_id, page_id, source_kind, image_url, (COALESCE(position, -1)));
+CREATE INDEX IF NOT EXISTS occ_image_idx ON image_harvest.occurrences (image_sha256);
+CREATE INDEX IF NOT EXISTS occ_page_idx  ON image_harvest.occurrences (page_id);
+CREATE INDEX IF NOT EXISTS occ_run_idx   ON image_harvest.occurrences (run_id, captured_at DESC);
+CREATE INDEX IF NOT EXISTS occ_kind_idx  ON image_harvest.occurrences (source_kind);
+CREATE INDEX IF NOT EXISTS occ_fts_idx   ON image_harvest.occurrences
+    USING gin (to_tsvector('english',
+        coalesce(alt,'')||' '||coalesce(title,'')||' '||coalesce(figcaption,'')||' '||
+        coalesce(caption,'')||' '||coalesce(nearby_text,'')||' '||coalesce(filename,'')));
+
+-- Phase 3 table created now (additive, unused in Phase 1).
+CREATE TABLE IF NOT EXISTS image_harvest.similar (
+    sha_a           CHAR(64) NOT NULL REFERENCES image_harvest.images(sha256) ON DELETE CASCADE,
+    sha_b           CHAR(64) NOT NULL REFERENCES image_harvest.images(sha256) ON DELETE CASCADE,
+    method          TEXT NOT NULL DEFAULT 'dhash',
+    distance        SMALLINT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (sha_a, sha_b, method),
+    CHECK (sha_a < sha_b)
+);
+CREATE INDEX IF NOT EXISTS similar_dist_idx ON image_harvest.similar (method, distance);
+"""
+
+_last_failure: str | None = None
+_schema_ready = False
+_schema_lock = threading.Lock()
+_SCHEMA_LOCK_KEY = 727001
+
+
+def _note_failure(exc: Exception) -> None:
+    global _last_failure
+    summary = (str(exc).strip().splitlines() or [str(exc)])[0]
+    if summary == _last_failure:
+        return
+    _last_failure = summary
+    print(f"[image_harvest.store] warning: store unavailable: {summary}", file=sys.stderr)
+
+
+def _note_success() -> None:
+    global _last_failure
+    if _last_failure is not None:
+        _last_failure = None
+        print("[image_harvest.store] store is reachable again.", file=sys.stderr)
+
+
+def _ensure_schema(conn) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+            cur.execute(_SCHEMA)
+        conn.commit()
+        _schema_ready = True
+
+
+def _connect():
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        conn = psycopg.connect(
+            dsn,
+            connect_timeout=5,
+            options="-c search_path=image_harvest,public",
+        )
+        _ensure_schema(conn)
+        _note_success()
+        return conn
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ── runs ─────────────────────────────────────────────────────────────
+
+
+def create_run(
+    *,
+    seeds: list[str],
+    scope: str = "page",
+    label: str | None = None,
+    include_pattern: str | None = None,
+    config: dict | None = None,
+) -> Optional[int]:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO runs (label, seeds, scope, include_pattern, config) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (
+                    label,
+                    list(seeds),
+                    scope,
+                    include_pattern,
+                    Jsonb(config or {}),
+                ),
+            )
+            rid = cur.fetchone()[0]
+        conn.commit()
+        return int(rid)
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def update_run_stats(run_id: int, stats: dict, *, status: str | None = None) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            if status:
+                cur.execute(
+                    "UPDATE runs SET stats=%s, status=%s, last_heartbeat=now(), "
+                    "finished_at=CASE WHEN %s IN ('completed','failed','cancelled') "
+                    "THEN now() ELSE finished_at END WHERE id=%s",
+                    (Jsonb(stats), status, status, run_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE runs SET stats=%s, last_heartbeat=now() WHERE id=%s",
+                    (Jsonb(stats), run_id),
+                )
+        conn.commit()
+        return True
+    except Exception as exc:
+        _note_failure(exc)
+        return False
+    finally:
+        conn.close()
+
+
+def heartbeat(run_id: int) -> None:
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE runs SET last_heartbeat=now() WHERE id=%s", (run_id,))
+        conn.commit()
+    except Exception as exc:
+        _note_failure(exc)
+    finally:
+        conn.close()
+
+
+def get_run(run_id: int) -> Optional[dict]:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, label, status, seeds, scope, include_pattern, config, stats, "
+                "started_at, finished_at, last_heartbeat FROM runs WHERE id=%s",
+                (run_id,),
+            )
+            row = cur.fetchone()
+        if not row:
+            return None
+        keys = (
+            "id",
+            "label",
+            "status",
+            "seeds",
+            "scope",
+            "include_pattern",
+            "config",
+            "stats",
+            "started_at",
+            "finished_at",
+            "last_heartbeat",
+        )
+        return dict(zip(keys, row))
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def list_runs(limit: int = 20, status: str | None = None) -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            if status:
+                cur.execute(
+                    "SELECT id, label, status, seeds, scope, stats, started_at, finished_at "
+                    "FROM runs WHERE status=%s ORDER BY started_at DESC LIMIT %s",
+                    (status, limit),
+                )
+            else:
+                cur.execute(
+                    "SELECT id, label, status, seeds, scope, stats, started_at, finished_at "
+                    "FROM runs ORDER BY started_at DESC LIMIT %s",
+                    (limit,),
+                )
+            rows = cur.fetchall()
+        keys = ("id", "label", "status", "seeds", "scope", "stats", "started_at", "finished_at")
+        return [dict(zip(keys, r)) for r in rows]
+    except Exception as exc:
+        _note_failure(exc)
+        return []
+    finally:
+        conn.close()
+
+
+def set_run_status(run_id: int, status: str) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE runs SET status=%s, "
+                "finished_at=CASE WHEN %s IN ('completed','failed','cancelled') "
+                "THEN now() ELSE finished_at END WHERE id=%s",
+                (status, status, run_id),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        _note_failure(exc)
+        return False
+    finally:
+        conn.close()
+
+
+# ── frontier ─────────────────────────────────────────────────────────
+
+
+def enqueue_urls(
+    run_id: int,
+    urls: list[tuple[str, int]],  # (url, depth)
+    *,
+    referer_page_id: int | None = None,
+) -> int:
+    """Insert pending frontier rows. Returns count newly inserted."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    inserted = 0
+    try:
+        with conn.cursor() as cur:
+            for url, depth in urls:
+                from urllib.parse import urlparse
+
+                host = (urlparse(url).hostname or "").lower()
+                cur.execute(
+                    "INSERT INTO urls (run_id, url, host, depth, referer_page_id) "
+                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (run_id, url) DO NOTHING",
+                    (run_id, url, host, depth, referer_page_id),
+                )
+                inserted += cur.rowcount
+        conn.commit()
+        return inserted
+    except Exception as exc:
+        _note_failure(exc)
+        return 0
+    finally:
+        conn.close()
+
+
+def sweep_expired_leases(run_id: int | None = None) -> int:
+    """Reset fetching rows whose lease expired back to pending."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            if run_id is None:
+                cur.execute(
+                    "UPDATE urls SET status='pending', lease_until=NULL "
+                    "WHERE status='fetching' AND lease_until < now()"
+                )
+            else:
+                cur.execute(
+                    "UPDATE urls SET status='pending', lease_until=NULL "
+                    "WHERE run_id=%s AND status='fetching' AND lease_until < now()",
+                    (run_id,),
+                )
+            n = cur.rowcount
+            # Stale running runs without a heartbeat → paused.
+            cur.execute(
+                "UPDATE runs SET status='paused' WHERE status='running' "
+                "AND last_heartbeat < now() - interval '10 min'"
+            )
+        conn.commit()
+        return int(n or 0)
+    except Exception as exc:
+        _note_failure(exc)
+        return 0
+    finally:
+        conn.close()
+
+
+def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> Optional[dict]:
+    """Claim one pending/error URL with FOR UPDATE SKIP LOCKED."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE urls SET status='fetching', attempts=attempts+1,
+                       last_attempt_at=now(),
+                       lease_until=now() + (%s || ' minutes')::interval
+                WHERE id = (
+                    SELECT id FROM urls
+                    WHERE run_id=%s AND status IN ('pending','error')
+                      AND attempts < %s AND next_attempt_at <= now()
+                    ORDER BY depth, id
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING id, url, host, depth, attempts
+                """,
+                (str(lease_minutes), run_id, max_attempts),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "url": row[1],
+            "host": row[2],
+            "depth": row[3],
+            "attempts": row[4],
+        }
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def finish_url(
+    url_id: int,
+    *,
+    status: str,
+    http_status: int | None = None,
+    error: str | None = None,
+    retry_after_seconds: float | None = None,
+) -> None:
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            if status == "error" and retry_after_seconds is not None:
+                cur.execute(
+                    "UPDATE urls SET status=%s, http_status=%s, error=%s, lease_until=NULL, "
+                    "next_attempt_at=now() + (%s || ' seconds')::interval WHERE id=%s",
+                    (status, http_status, error, str(retry_after_seconds), url_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE urls SET status=%s, http_status=%s, error=%s, lease_until=NULL WHERE id=%s",
+                    (status, http_status, error, url_id),
+                )
+        conn.commit()
+    except Exception as exc:
+        _note_failure(exc)
+    finally:
+        conn.close()
+
+
+def frontier_counts(run_id: int) -> dict[str, int]:
+    conn = _connect()
+    if conn is None:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, COUNT(*) FROM urls WHERE run_id=%s GROUP BY status",
+                (run_id,),
+            )
+            return {r[0]: int(r[1]) for r in cur.fetchall()}
+    except Exception as exc:
+        _note_failure(exc)
+        return {}
+    finally:
+        conn.close()
+
+
+# ── hosts / robots ───────────────────────────────────────────────────
+
+
+def get_host(host: str) -> Optional[dict]:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT host, robots_txt, robots_fetched_at, robots_allowed, crawl_delay_ms, "
+                "render_policy FROM hosts WHERE host=%s",
+                (host,),
+            )
+            row = cur.fetchone()
+        if not row:
+            return None
+        keys = (
+            "host",
+            "robots_txt",
+            "robots_fetched_at",
+            "robots_allowed",
+            "crawl_delay_ms",
+            "render_policy",
+        )
+        return dict(zip(keys, row))
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def upsert_host_robots(
+    host: str,
+    *,
+    robots_txt: str | None,
+    robots_allowed: bool | None,
+    crawl_delay_ms: int | None,
+) -> None:
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO hosts (host, robots_txt, robots_fetched_at, robots_allowed, crawl_delay_ms)
+                VALUES (%s, %s, now(), %s, %s)
+                ON CONFLICT (host) DO UPDATE SET
+                    robots_txt=EXCLUDED.robots_txt,
+                    robots_fetched_at=EXCLUDED.robots_fetched_at,
+                    robots_allowed=EXCLUDED.robots_allowed,
+                    crawl_delay_ms=EXCLUDED.crawl_delay_ms,
+                    updated_at=now()
+                """,
+                (host, robots_txt, robots_allowed, crawl_delay_ms),
+            )
+        conn.commit()
+    except Exception as exc:
+        _note_failure(exc)
+    finally:
+        conn.close()
+
+
+# ── pages / visits / images / occurrences ────────────────────────────
+
+
+def upsert_page(
+    url: str,
+    *,
+    title: str | None = None,
+    last_status: int | None = None,
+    last_error: str | None = None,
+    html_sha256: str | None = None,
+    render_mode: str | None = None,
+    js_heavy: bool = False,
+) -> Optional[int]:
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").lower()
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO pages (url, host, title, last_status, last_error, html_sha256,
+                                   last_render_mode, js_heavy, last_crawled_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (url) DO UPDATE SET
+                    title=COALESCE(EXCLUDED.title, pages.title),
+                    last_status=COALESCE(EXCLUDED.last_status, pages.last_status),
+                    last_error=EXCLUDED.last_error,
+                    html_sha256=COALESCE(EXCLUDED.html_sha256, pages.html_sha256),
+                    last_render_mode=COALESCE(EXCLUDED.last_render_mode, pages.last_render_mode),
+                    js_heavy=EXCLUDED.js_heavy,
+                    last_crawled_at=now()
+                RETURNING id
+                """,
+                (url, host, title, last_status, last_error, html_sha256, render_mode, js_heavy),
+            )
+            pid = cur.fetchone()[0]
+        conn.commit()
+        return int(pid)
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def upsert_visit(
+    run_id: int,
+    page_id: int,
+    *,
+    render_mode: str = "http",
+    http_status: int | None = None,
+    error: str | None = None,
+    html_sha256: str | None = None,
+    bytes_read: int | None = None,
+    candidates_found: int = 0,
+) -> Optional[int]:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO visits (run_id, page_id, render_mode, finished_at, http_status,
+                                    error, html_sha256, bytes_read, candidates_found)
+                VALUES (%s, %s, %s, now(), %s, %s, %s, %s, %s)
+                ON CONFLICT (run_id, page_id) DO UPDATE SET
+                    render_mode=EXCLUDED.render_mode,
+                    finished_at=now(),
+                    http_status=EXCLUDED.http_status,
+                    error=EXCLUDED.error,
+                    html_sha256=EXCLUDED.html_sha256,
+                    bytes_read=EXCLUDED.bytes_read,
+                    candidates_found=EXCLUDED.candidates_found
+                RETURNING id
+                """,
+                (
+                    run_id,
+                    page_id,
+                    render_mode,
+                    http_status,
+                    error,
+                    html_sha256,
+                    bytes_read,
+                    candidates_found,
+                ),
+            )
+            vid = cur.fetchone()[0]
+        conn.commit()
+        return int(vid)
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def image_exists(sha256: str) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM images WHERE sha256=%s", (sha256.lower(),))
+            return cur.fetchone() is not None
+    except Exception as exc:
+        _note_failure(exc)
+        return False
+    finally:
+        conn.close()
+
+
+def upsert_image(
+    *,
+    sha256: str,
+    mime: str,
+    bytes_len: int,
+    width: int | None,
+    height: int | None,
+    dhash: int | None,
+    s3_bucket: str,
+    s3_key: str,
+) -> bool:
+    """Insert image row; on conflict just bump last_seen_at. Never writes similar rows."""
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO images (sha256, mime, bytes, width, height, dhash, s3_bucket, s3_key)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (sha256) DO UPDATE SET last_seen_at=now()
+                """,
+                (sha256.lower(), mime, bytes_len, width, height, dhash, s3_bucket, s3_key),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        _note_failure(exc)
+        return False
+    finally:
+        conn.close()
+
+
+def upsert_occurrence(
+    *,
+    image_sha256: str,
+    page_id: int,
+    run_id: int,
+    source_kind: str,
+    image_url: str,
+    position: int | None = None,
+    final_image_url: str | None = None,
+    filename: str | None = None,
+    srcset_descriptor: str | None = None,
+    alt: str | None = None,
+    title: str | None = None,
+    aria_label: str | None = None,
+    figcaption: str | None = None,
+    caption: str | None = None,
+    nearby_text: str | None = None,
+    width_attr: int | None = None,
+    height_attr: int | None = None,
+    is_rendered: bool = False,
+    http_status: int | None = None,
+    error: str | None = None,
+    summary: str | None = None,
+    summary_model: str | None = None,
+) -> Optional[int]:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            # ON CONFLICT targets the expression unique index.
+            cur.execute(
+                """
+                INSERT INTO occurrences (
+                    image_sha256, page_id, run_id, source_kind, position, image_url,
+                    final_image_url, filename, srcset_descriptor, alt, title, aria_label,
+                    figcaption, caption, nearby_text, width_attr, height_attr,
+                    is_rendered, http_status, error, summary, summary_model
+                ) VALUES (
+                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                )
+                ON CONFLICT (run_id, page_id, source_kind, image_url, (COALESCE(position, -1)))
+                DO UPDATE SET
+                    alt = COALESCE(EXCLUDED.alt, occurrences.alt),
+                    title = COALESCE(EXCLUDED.title, occurrences.title),
+                    aria_label = COALESCE(EXCLUDED.aria_label, occurrences.aria_label),
+                    figcaption = COALESCE(EXCLUDED.figcaption, occurrences.figcaption),
+                    caption = COALESCE(EXCLUDED.caption, occurrences.caption),
+                    nearby_text = COALESCE(EXCLUDED.nearby_text, occurrences.nearby_text),
+                    final_image_url = COALESCE(EXCLUDED.final_image_url, occurrences.final_image_url),
+                    summary = COALESCE(EXCLUDED.summary, occurrences.summary),
+                    summary_model = COALESCE(EXCLUDED.summary_model, occurrences.summary_model),
+                    http_status = COALESCE(EXCLUDED.http_status, occurrences.http_status),
+                    error = EXCLUDED.error,
+                    captured_at = now()
+                RETURNING id
+                """,
+                (
+                    image_sha256.lower(),
+                    page_id,
+                    run_id,
+                    source_kind,
+                    position,
+                    image_url,
+                    final_image_url,
+                    filename,
+                    srcset_descriptor,
+                    alt,
+                    title,
+                    aria_label,
+                    figcaption,
+                    caption,
+                    nearby_text,
+                    width_attr,
+                    height_attr,
+                    is_rendered,
+                    http_status,
+                    error,
+                    summary,
+                    summary_model,
+                ),
+            )
+            oid = cur.fetchone()[0]
+        conn.commit()
+        return int(oid)
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def update_occurrence_summary(occurrence_id: int, summary: str, model: str) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE occurrences SET summary=%s, summary_model=%s WHERE id=%s",
+                (summary, model, occurrence_id),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        _note_failure(exc)
+        return False
+    finally:
+        conn.close()
+
+
+def get_image(sha256: str) -> Optional[dict]:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT sha256, mime, bytes, width, height, dhash, s3_bucket, s3_key, "
+                "first_seen_at, last_seen_at FROM images WHERE sha256=%s",
+                (sha256.lower(),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            keys = (
+                "sha256",
+                "mime",
+                "bytes",
+                "width",
+                "height",
+                "dhash",
+                "s3_bucket",
+                "s3_key",
+                "first_seen_at",
+                "last_seen_at",
+            )
+            img = dict(zip(keys, row))
+            cur.execute(
+                "SELECT o.id, o.run_id, o.source_kind, o.position, o.image_url, o.final_image_url, "
+                "o.alt, o.title, o.aria_label, o.figcaption, o.nearby_text, o.summary, "
+                "p.url AS page_url "
+                "FROM occurrences o JOIN pages p ON p.id=o.page_id "
+                "WHERE o.image_sha256=%s ORDER BY o.captured_at DESC",
+                (sha256.lower(),),
+            )
+            ok = (
+                "id",
+                "run_id",
+                "source_kind",
+                "position",
+                "image_url",
+                "final_image_url",
+                "alt",
+                "title",
+                "aria_label",
+                "figcaption",
+                "nearby_text",
+                "summary",
+                "page_url",
+            )
+            img["occurrences"] = [dict(zip(ok, r)) for r in cur.fetchall()]
+        return img
+    except Exception as exc:
+        _note_failure(exc)
+        return None
+    finally:
+        conn.close()
+
+
+def list_images(
+    *,
+    run_id: int | None = None,
+    page_url: str | None = None,
+    host: str | None = None,
+    source_kind: str | None = None,
+    min_width: int | None = None,
+    min_bytes: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    clauses = ["TRUE"]
+    args: list[Any] = []
+    if run_id is not None:
+        clauses.append("o.run_id=%s")
+        args.append(run_id)
+    if page_url:
+        clauses.append("p.url=%s")
+        args.append(page_url)
+    if host:
+        clauses.append("p.host=%s")
+        args.append(host.lower())
+    if source_kind:
+        clauses.append("o.source_kind=%s")
+        args.append(source_kind)
+    if min_width is not None:
+        clauses.append("i.width >= %s")
+        args.append(min_width)
+    if min_bytes is not None:
+        clauses.append("i.bytes >= %s")
+        args.append(min_bytes)
+    where = " AND ".join(clauses)
+    args.extend([limit, offset])
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT DISTINCT i.sha256, i.mime, i.bytes, i.width, i.height,
+                       LEFT(COALESCE(o.alt,''), 80) AS alt_snippet,
+                       p.url AS first_page
+                FROM images i
+                JOIN occurrences o ON o.image_sha256=i.sha256
+                JOIN pages p ON p.id=o.page_id
+                WHERE {where}
+                ORDER BY i.sha256
+                LIMIT %s OFFSET %s
+                """,
+                args,
+            )
+            keys = ("sha256", "mime", "bytes", "width", "height", "alt_snippet", "first_page")
+            return [dict(zip(keys, r)) for r in cur.fetchall()]
+    except Exception as exc:
+        _note_failure(exc)
+        return []
+    finally:
+        conn.close()
+
+
+def search_metadata(
+    query: str,
+    *,
+    host: str | None = None,
+    source_kind: str | None = None,
+    has_alt: bool | None = None,
+    min_dimension: int | None = None,
+    limit: int = 30,
+) -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    clauses = [
+        "to_tsvector('english', coalesce(o.alt,'')||' '||coalesce(o.title,'')||' '||"
+        "coalesce(o.figcaption,'')||' '||coalesce(o.caption,'')||' '||"
+        "coalesce(o.nearby_text,'')||' '||coalesce(o.filename,'')) "
+        "@@ plainto_tsquery('english', %s)"
+    ]
+    args: list[Any] = [query]
+    if host:
+        clauses.append("p.host=%s")
+        args.append(host.lower())
+    if source_kind:
+        clauses.append("o.source_kind=%s")
+        args.append(source_kind)
+    if has_alt is True:
+        clauses.append("o.alt IS NOT NULL AND length(trim(o.alt)) > 0")
+    elif has_alt is False:
+        clauses.append("(o.alt IS NULL OR length(trim(o.alt)) = 0)")
+    if min_dimension is not None:
+        clauses.append("GREATEST(COALESCE(i.width,0), COALESCE(i.height,0)) >= %s")
+        args.append(min_dimension)
+    where = " AND ".join(clauses)
+    args.append(limit)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT o.id, o.image_sha256, o.source_kind, o.alt, o.title, o.figcaption,
+                       o.nearby_text, p.url AS page_url, i.width, i.height
+                FROM occurrences o
+                JOIN pages p ON p.id=o.page_id
+                JOIN images i ON i.sha256=o.image_sha256
+                WHERE {where}
+                LIMIT %s
+                """,
+                args,
+            )
+            keys = (
+                "id",
+                "image_sha256",
+                "source_kind",
+                "alt",
+                "title",
+                "figcaption",
+                "nearby_text",
+                "page_url",
+                "width",
+                "height",
+            )
+            return [dict(zip(keys, r)) for r in cur.fetchall()]
+    except Exception as exc:
+        _note_failure(exc)
+        return []
+    finally:
+        conn.close()
+
+
+def stats(run_id: int | None = None, host: str | None = None) -> dict:
+    conn = _connect()
+    if conn is None:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            args: list[Any] = []
+            where_o = ["TRUE"]
+            if run_id is not None:
+                where_o.append("o.run_id=%s")
+                args.append(run_id)
+            if host:
+                where_o.append("p.host=%s")
+                args.append(host.lower())
+            w = " AND ".join(where_o)
+            cur.execute(
+                f"""
+                SELECT COUNT(DISTINCT i.sha256), COALESCE(SUM(DISTINCT i.bytes),0),
+                       COUNT(o.id)
+                FROM occurrences o
+                JOIN images i ON i.sha256=o.image_sha256
+                JOIN pages p ON p.id=o.page_id
+                WHERE {w}
+                """,
+                args,
+            )
+            n_img, total_bytes, n_occ = cur.fetchone()
+            cur.execute(
+                f"""
+                SELECT i.mime, COUNT(DISTINCT i.sha256)
+                FROM occurrences o
+                JOIN images i ON i.sha256=o.image_sha256
+                JOIN pages p ON p.id=o.page_id
+                WHERE {w}
+                GROUP BY i.mime ORDER BY 2 DESC
+                """,
+                args,
+            )
+            by_mime = {r[0]: int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                f"""
+                SELECT o.source_kind, COUNT(*)
+                FROM occurrences o
+                JOIN pages p ON p.id=o.page_id
+                WHERE {w}
+                GROUP BY o.source_kind ORDER BY 2 DESC
+                """,
+                args,
+            )
+            by_kind = {r[0]: int(r[1]) for r in cur.fetchall()}
+        return {
+            "images": int(n_img or 0),
+            "occurrences": int(n_occ or 0),
+            "bytes": int(total_bytes or 0),
+            "by_mime": by_mime,
+            "by_source_kind": by_kind,
+            "dedupe_ratio": (
+                round(1 - (n_img / n_occ), 3) if n_occ and n_img is not None else 0.0
+            ),
+        }
+    except Exception as exc:
+        _note_failure(exc)
+        return {}
+    finally:
+        conn.close()
+
+
+def export_occurrences(run_id: int) -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT o.id, o.image_sha256, o.source_kind, o.position, o.image_url,
+                       o.final_image_url, o.filename, o.alt, o.title, o.aria_label,
+                       o.figcaption, o.nearby_text, o.summary, o.http_status,
+                       i.mime, i.bytes, i.width, i.height, i.s3_key, p.url AS page_url
+                FROM occurrences o
+                JOIN images i ON i.sha256=o.image_sha256
+                JOIN pages p ON p.id=o.page_id
+                WHERE o.run_id=%s
+                ORDER BY o.id
+                """,
+                (run_id,),
+            )
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+    except Exception as exc:
+        _note_failure(exc)
+        return []
+    finally:
+        conn.close()
+
+
+def occurrences_needing_summary(run_id: int, limit: int = 50) -> list[dict]:
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT o.id, o.alt, o.title, o.aria_label, o.figcaption, o.nearby_text,
+                       p.title AS page_title, p.url AS page_url, o.image_url
+                FROM occurrences o
+                JOIN pages p ON p.id=o.page_id
+                WHERE o.run_id=%s AND (o.summary IS NULL OR o.summary='')
+                ORDER BY o.id LIMIT %s
+                """,
+                (run_id, limit),
+            )
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+    except Exception as exc:
+        _note_failure(exc)
+        return []
+    finally:
+        conn.close()
