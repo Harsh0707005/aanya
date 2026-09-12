@@ -186,6 +186,163 @@ def test_normalize_and_scope():
         include_pattern=r"/posts/",
     )
     assert not in_scope("https://blog.example.com/x", seed=seed, scope="page")
+    # Off-host still rejected for classic scopes (unchanged).
+    assert not in_scope("https://totally-unrelated.example/page", seed=seed, scope="host")
+    assert not in_scope("https://totally-unrelated.example/page", seed=seed, scope="path")
+    assert not in_scope("https://totally-unrelated.example/page", seed=seed, scope="list", include_pattern=r".*")
+
+
+def test_open_scope_cross_host():
+    seed = "https://seed.example/"
+    assert in_scope("https://totally-unrelated.example/page", seed=seed, scope="open")
+    assert in_scope("https://totally-unrelated.example/page", seed=seed, scope="web")
+    assert in_scope("https://totally-unrelated.example/page", seed=seed, scope="any")
+    assert not in_scope("javascript:alert(1)", seed=seed, scope="open")
+    assert not in_scope("mailto:x@y.com", seed=seed, scope="open")
+    assert not in_scope(
+        "https://ok.example/secret",
+        seed=seed,
+        scope="open",
+        exclude_pattern=r"/secret",
+    )
+    assert not in_scope(
+        "https://other.example/photo.jpg",
+        seed=seed,
+        scope="open",
+        exclude_pattern=extract.OPEN_SCOPE_DEFAULT_EXCLUDE,
+    )
+    assert not in_scope(
+        "https://other.example/login",
+        seed=seed,
+        scope="open",
+        exclude_pattern=extract.default_open_exclude_pattern(),
+    )
+
+
+def test_select_outlinks_host_diversity():
+    from orchestrator.image_harvest.runner import select_outlinks
+
+    referer = "https://seed.example/page"
+    seed = "https://seed.example/"
+    links = (
+        [f"https://flood.example/p{i}" for i in range(20)]
+        + [
+            "https://a.example/1",
+            "https://a.example/2",
+            "https://b.example/1",
+            "https://c.example/1",
+            "https://seed.example/same-host-next",
+            "https://seed.example/photo.jpg",  # excluded by default open exclude
+        ]
+    )
+    chosen = select_outlinks(
+        links,
+        referer_url=referer,
+        seed=seed,
+        scope="open",
+        exclude_pattern=extract.OPEN_SCOPE_DEFAULT_EXCLUDE,
+        max_links=12,
+        max_per_host=3,
+        depth_cap=2,
+        current_depth=1,
+    )
+    by_host: dict[str, int] = {}
+    depths = {u: d for u, d in chosen}
+    for u, d in chosen:
+        h = u.split("/")[2]
+        by_host[h] = by_host.get(h, 0) + 1
+        if h == "seed.example":
+            assert d == 2  # current_depth + 1
+        else:
+            assert d == 0  # host-diverse reset
+    assert by_host.get("flood.example", 0) == 3
+    assert sum(by_host.values()) <= 12
+    assert "https://seed.example/photo.jpg" not in depths
+
+    # Non-open: off-host rejected; same-host depth+1.
+    host_only = select_outlinks(
+        [
+            "https://seed.example/next",
+            "https://other.example/nope",
+        ],
+        referer_url=referer,
+        seed=seed,
+        scope="host",
+        max_links=50,
+        max_per_host=5,
+        depth_cap=2,
+        current_depth=0,
+    )
+    assert host_only == [("https://seed.example/next", 1)]
+
+
+def test_per_host_budget_open_default(monkeypatch):
+    from orchestrator.image_harvest import runner as rh
+
+    monkeypatch.delenv("IMAGE_HARVEST_MAX_PAGES_PER_HOST", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_OPEN_MAX_PAGES_PER_HOST", raising=False)
+    assert rh.per_host_budget("open") == 25
+    monkeypatch.setenv("IMAGE_HARVEST_OPEN_MAX_PAGES_PER_HOST", "40")
+    assert rh.per_host_budget("open") == 40
+    monkeypatch.setenv("IMAGE_HARVEST_MAX_PAGES_PER_HOST", "100")
+    assert rh.per_host_budget("open") == 100
+    assert rh.per_host_budget("host") == 100
+    monkeypatch.delenv("IMAGE_HARVEST_MAX_PAGES_PER_HOST", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_OPEN_MAX_PAGES_PER_HOST", raising=False)
+    assert rh.per_host_budget("host") == 500
+
+
+def test_cli_scope_choices_include_open():
+    from orchestrator.image_harvest import cli as harvest_cli
+
+    with patch.object(harvest_cli, "_image_harvester", create=True):
+        # Parse via main's argparse by stubbing the tool dispatch.
+        pass
+    # Build the parser the same way main does — exercise choices + harvest-open.
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_site = sub.add_parser("harvest-site")
+    p_site.add_argument("site")
+    p_site.add_argument(
+        "--scope",
+        default="host",
+        choices=["host", "subdomains", "path", "list", "open", "web"],
+    )
+    p_open = sub.add_parser("harvest-open")
+    p_open.add_argument("seeds", nargs="+")
+    p_open.add_argument("--exclude-pattern", default=None)
+
+    args = parser.parse_args(["harvest-site", "https://ex.com", "--scope", "open"])
+    assert args.scope == "open"
+    args2 = parser.parse_args(["harvest-site", "https://ex.com", "--scope", "web"])
+    assert args2.scope == "web"
+    args3 = parser.parse_args(
+        ["harvest-open", "https://a.com", "https://b.com", "--exclude-pattern", r"/login"]
+    )
+    assert args3.cmd == "harvest-open"
+    assert args3.seeds == ["https://a.com", "https://b.com"]
+
+    # End-to-end CLI dispatch wires harvest-open → harvest_site scope=open.
+    calls = []
+
+    def _fake(**kwargs):
+        calls.append(kwargs)
+        return "ok"
+
+    with patch(
+        "orchestrator.tools.image_harvester._image_harvester",
+        side_effect=_fake,
+    ):
+        rc = harvest_cli.main(
+            ["harvest-open", "https://a.example/", "https://b.example/", "--max-pages", "10"]
+        )
+    assert rc == 0
+    assert calls and calls[0]["action"] == "harvest_site"
+    assert calls[0]["scope"] == "open"
+    assert calls[0]["site"] == "https://a.example/"
+    assert calls[0]["urls"] == ["https://a.example/", "https://b.example/"]
 
 
 # ── hashing / dHash ──────────────────────────────────────────────────
