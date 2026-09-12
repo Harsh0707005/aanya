@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from . import extract, fetch, filters, focus, hashing, report, sink, store, summary
+from . import extract, fetch, filters, focus, hashing, names, report, sink, store, summary
 from .extract import ImageCandidate, in_scope, normalize_url
 
 
@@ -528,6 +528,7 @@ class HarvestRunner:
                 self._fetched_hosts.add(host)
 
         # Enqueue outlinks when crawling (select_outlinks enforces depth_cap).
+        # Link-followed pages do NOT inherit discovery seed (leave seed NULL).
         if scope != "page":
             batch = select_outlinks(
                 extraction.links,
@@ -549,9 +550,23 @@ class HarvestRunner:
                             self._discovered_hosts.add(h)
                 store.enqueue_urls(run_id, batch, referer_page_id=page_id)
 
+        page_meta = {
+            "page_title": extraction.page_title or "",
+            "site_name": extraction.site_name or "",
+            "page_topic": extraction.page_topic or "",
+            "path_section": extraction.path_section or "",
+            "seed": row.get("seed") or None,
+            "seed_category": row.get("seed_category") or None,
+            "discovery_source": row.get("discovery_source") or None,
+            "license": row.get("license") or None,
+            "attribution": row.get("attribution") or None,
+            "creator": row.get("creator") or None,
+            "credit": row.get("credit") or None,
+        }
+
         # Download + store each kept candidate (furniture already filtered).
         for cand in kept:
-            self._ingest_candidate(run_id, page_id, final_url, cand)
+            self._ingest_candidate(run_id, page_id, final_url, cand, page_meta=page_meta)
 
         store.finish_url(url_id, status="fetched", http_status=result.status_code)
 
@@ -561,18 +576,19 @@ class HarvestRunner:
         page_id: int,
         page_url: str,
         cand: ImageCandidate,
+        *,
+        page_meta: dict | None = None,
     ) -> None:
         data: Optional[bytes] = cand.data_bytes
         final_image_url = cand.image_url
         http_status = None
         err = None
+        page_meta = page_meta or {}
 
         if data is None:
             # Skip non-http sentinel URLs (inline-svg already has data_bytes).
             if cand.image_url.startswith("inline-svg:"):
                 return
-            page_host = (urlparse(page_url).hostname or "").lower()
-            img_host = (urlparse(cand.image_url).hostname or "").lower()
             # robots checked for the image URL too (Fetcher does this).
             img_r = self.fetcher.fetch_image(cand.image_url, referer=page_url)
             if not img_r.ok:
@@ -660,6 +676,23 @@ class HarvestRunner:
             with self._lock:
                 self.stats["errors"].append(f"analyze {ident.sha256[:12]}: {exc}")
 
+        section = (cand.section or "").strip() or (page_meta.get("path_section") or "") or None
+        text_signals = {
+            "alt": cand.alt or "",
+            "title": cand.title or "",
+            "aria_label": cand.aria_label or "",
+            "figcaption": cand.figcaption or "",
+            "caption": cand.caption or "",
+            "nearby_text": cand.nearby_text or "",
+            "page_title": page_meta.get("page_title") or "",
+            "page_topic": page_meta.get("page_topic") or "",
+            "filename": filename,
+            "image_url": final_image_url or cand.image_url,
+            "seed": page_meta.get("seed") or "",
+        }
+        # Always run the offline heuristic; optional LLM pass later merges.
+        extracted = names.extract_names_heuristic(text_signals)
+
         store.upsert_occurrence(
             image_sha256=ident.sha256,
             page_id=page_id,
@@ -680,6 +713,22 @@ class HarvestRunner:
             height_attr=cand.height_attr,
             http_status=http_status,
             error=err,
+            person_names=extracted.person_names or None,
+            person_roles=extracted.person_roles or None,
+            context=extracted.context or None,
+            names_source=extracted.names_source or None,
+            page_title=page_meta.get("page_title") or None,
+            site_name=page_meta.get("site_name") or None,
+            section=section,
+            page_topic=page_meta.get("page_topic") or None,
+            seed=page_meta.get("seed") or None,
+            seed_category=page_meta.get("seed_category") or None,
+            discovery_source=page_meta.get("discovery_source") or None,
+            license=page_meta.get("license") or None,
+            attribution=page_meta.get("attribution") or None,
+            creator=page_meta.get("creator") or None,
+            credit=page_meta.get("credit") or None,
+            summary_json=extracted.summary_json or None,
         )
 
         with self._lock:

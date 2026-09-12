@@ -1,0 +1,653 @@
+"""Deterministic, offline person-name / role / context extraction from TEXT.
+
+Never looks at image pixels. Used always at ingest; the optional LLM summary
+pass (``summary.py``) merges/refines these fields when enabled.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Optional
+from urllib.parse import unquote, urlparse
+
+# Leading honorifics / titles split off into person_roles when easy.
+_HONORIFICS: tuple[str, ...] = (
+    "Dr",
+    "Dr.",
+    "Prof",
+    "Prof.",
+    "Professor",
+    "Sir",
+    "Madam",
+    "Madame",
+    "Lord",
+    "Lady",
+    "Shri",
+    "Smt",
+    "Smt.",
+    "Sri",
+    "Swami",
+    "Pandit",
+    "Pt",
+    "Pt.",
+    "Mr",
+    "Mr.",
+    "Mrs",
+    "Mrs.",
+    "Ms",
+    "Ms.",
+    "Miss",
+    "Hon",
+    "Hon.",
+    "Honourable",
+    "Honorable",
+    "Rt",
+    "Rt.",
+    "Rev",
+    "Rev.",
+    "Father",
+    "Sister",
+    "Saint",
+    "St",
+    "St.",
+)
+
+# Role phrases commonly preceding a name ("Prime Minister Narendra Modi").
+_ROLE_PREFIXES: tuple[str, ...] = (
+    "Prime Minister",
+    "President",
+    "Vice President",
+    "Vice-President",
+    "Chief Minister",
+    "Governor",
+    "Mayor",
+    "Minister",
+    "Secretary",
+    "Director",
+    "CEO",
+    "CTO",
+    "CFO",
+    "COO",
+    "Chairman",
+    "Chairwoman",
+    "Chairperson",
+    "Founder",
+    "Co-founder",
+    "Coach",
+    "Captain",
+    "Actor",
+    "Actress",
+    "Singer",
+    "Musician",
+    "Composer",
+    "Director",
+    "Producer",
+    "Writer",
+    "Author",
+    "Poet",
+    "Scientist",
+    "Astronaut",
+    "Cricketer",
+    "Footballer",
+    "Boxer",
+    "Athlete",
+    "Player",
+    "Judge",
+    "Justice",
+    "General",
+    "Colonel",
+    "Admiral",
+    "Ambassador",
+    "King",
+    "Queen",
+    "Prince",
+    "Princess",
+    "Mahatma",
+    "Maharaja",
+    "Maharani",
+)
+
+# Sentence-initial / common words that look capitalized but aren't names.
+_STOP: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "of",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "from",
+        "by",
+        "with",
+        "as",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "its",
+        "his",
+        "her",
+        "their",
+        "our",
+        "your",
+        "my",
+        "he",
+        "she",
+        "they",
+        "we",
+        "you",
+        "i",
+        "who",
+        "whom",
+        "which",
+        "what",
+        "when",
+        "where",
+        "why",
+        "how",
+        "new",
+        "old",
+        "first",
+        "last",
+        "next",
+        "previous",
+        "image",
+        "photo",
+        "photograph",
+        "picture",
+        "portrait",
+        "file",
+        "page",
+        "article",
+        "wikipedia",
+        "commons",
+        "wikimedia",
+        "gallery",
+        "home",
+        "about",
+        "contact",
+        "click",
+        "here",
+        "read",
+        "more",
+        "view",
+        "download",
+        "share",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "india",
+        "indian",
+        "american",
+        "british",
+        "english",
+        "french",
+        "german",
+        "chinese",
+        "japanese",
+        "world",
+        "national",
+        "international",
+        "official",
+        "press",
+        "release",
+        "news",
+        "times",
+        "today",
+        "year",
+        "years",
+        "day",
+        "days",
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "center",
+        "centre",
+        "unknown",
+        "untitled",
+        "default",
+        "null",
+        "none",
+    }
+)
+
+_HONORIFIC_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(h) for h in sorted(_HONORIFICS, key=len, reverse=True)) + r")\s+",
+    re.IGNORECASE,
+)
+_ROLE_PREFIX_RE = re.compile(
+    r"^(?:"
+    + "|".join(re.escape(r) for r in sorted(_ROLE_PREFIXES, key=len, reverse=True))
+    + r")\s+",
+    re.IGNORECASE,
+)
+
+# Multi-token Capitalized sequences, allowing initials (A. P. J. Abdul Kalam).
+_NAME_CANDIDATE_RE = re.compile(
+    r"\b("
+    r"(?:[A-Z][a-z]+|[A-Z]\.)(?:\s+(?:[A-Z][a-z]+|[A-Z]\.|[A-Z]{1,3}))+"
+    r"|"
+    r"[A-Z][a-z]+(?:-[A-Z][a-z]+)+"
+    r")\b"
+)
+
+# Filename patterns: Mary_Kom_2012.jpg, narendra-modi-portrait.png
+_FILENAME_NAME_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9]+(?:[_-][A-Za-z][A-Za-z0-9]+){1,4})"
+)
+
+_TRAILING_PUNCT_RE = re.compile(r"[\s,.;:!?\"'”)\]}]+$")
+_LEADING_PUNCT_RE = re.compile(r"^[\s,.;:!?\"'({\[]+")
+_WS_RE = re.compile(r"\s+")
+
+
+@dataclass
+class NameExtraction:
+    person_names: list[str] = field(default_factory=list)
+    person_roles: list[str] = field(default_factory=list)
+    context: str = ""
+    names_source: str = "heuristic"  # heuristic | llm | merged
+    description: str = ""  # LLM short description when present
+    summary_json: dict[str, Any] = field(default_factory=dict)
+
+    def as_store_kwargs(self) -> dict[str, Any]:
+        return {
+            "person_names": self.person_names or None,
+            "person_roles": self.person_roles or None,
+            "context": self.context or None,
+            "names_source": self.names_source or None,
+            "summary": self.description or None,
+            "summary_json": self.summary_json or None,
+        }
+
+
+def normalize_display_name(raw: str) -> str:
+    """Trim, collapse whitespace, strip trailing punctuation. Keep display casing."""
+    if not raw:
+        return ""
+    s = _WS_RE.sub(" ", str(raw)).strip()
+    s = _LEADING_PUNCT_RE.sub("", s)
+    s = _TRAILING_PUNCT_RE.sub("", s)
+    return s.strip()
+
+
+def _case_key(name: str) -> str:
+    return _WS_RE.sub(" ", (name or "").strip()).casefold()
+
+
+def _is_stop_token(tok: str) -> bool:
+    t = tok.strip(".").casefold()
+    return not t or t in _STOP or t.isdigit()
+
+
+def _looks_like_name(candidate: str) -> bool:
+    parts = candidate.split()
+    if len(parts) < 2:
+        return False
+    meaningful = [p for p in parts if not (len(p) <= 2 and p.endswith("."))]
+    if len(meaningful) < 1:
+        return False
+    stop_hits = sum(1 for p in meaningful if _is_stop_token(p))
+    if stop_hits >= len(meaningful):
+        return False
+    # Reject if every token is a stop / role word.
+    role_lower = {r.casefold() for r in _ROLE_PREFIXES}
+    if all(p.casefold() in role_lower or _is_stop_token(p) for p in meaningful):
+        return False
+    return True
+
+
+def split_honorific_and_role(phrase: str) -> tuple[str, list[str]]:
+    """Pull leading honorifics/roles off a phrase; return (name, roles)."""
+    roles: list[str] = []
+    s = normalize_display_name(phrase)
+    if not s:
+        return "", []
+    # Role prefixes first (multi-word), then honorifics.
+    while True:
+        m = _ROLE_PREFIX_RE.match(s)
+        if not m:
+            break
+        roles.append(normalize_display_name(m.group(0)))
+        s = s[m.end() :].lstrip()
+    while True:
+        m = _HONORIFIC_RE.match(s)
+        if not m:
+            break
+        roles.append(normalize_display_name(m.group(0).rstrip(".")))
+        s = s[m.end() :].lstrip()
+    return normalize_display_name(s), roles
+
+
+def _dedupe_keep_first(items: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        n = normalize_display_name(raw)
+        if not n:
+            continue
+        key = _case_key(n)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(n)
+    return out
+
+
+def _filename_stem_names(filename: str) -> list[str]:
+    if not filename:
+        return []
+    stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+    stem = unquote(stem)
+    m = _FILENAME_NAME_RE.match(stem)
+    if not m:
+        return []
+    chunk = m.group(1)
+    # Drop trailing year / numeric tokens.
+    parts = re.split(r"[_-]+", chunk)
+    kept: list[str] = []
+    for p in parts:
+        if p.isdigit() or (len(p) == 4 and p.isdigit()):
+            break
+        if p.casefold() in _STOP:
+            if kept:
+                break
+            continue
+        # Title-case underscore names: Mary_Kom → Mary Kom
+        if p.isupper() and len(p) > 1:
+            kept.append(p.title())
+        elif p[:1].isupper() or p.islower():
+            kept.append(p[:1].upper() + p[1:] if p.islower() else p)
+        else:
+            kept.append(p)
+    if len(kept) < 2:
+        return []
+    name = " ".join(kept)
+    if _looks_like_name(name):
+        return [name]
+    return []
+
+
+def _collect_text(signals: dict[str, Any]) -> list[tuple[str, str]]:
+    """Ordered (field, text) pairs from the richest person-name sources."""
+    keys = (
+        "alt",
+        "title",
+        "aria_label",
+        "figcaption",
+        "caption",
+        "nearby_text",
+        "page_title",
+        "page_topic",
+        "filename",
+        "image_url",
+    )
+    out: list[tuple[str, str]] = []
+    for k in keys:
+        val = signals.get(k)
+        if not val:
+            continue
+        text = str(val).strip()
+        if not text:
+            continue
+        if k == "image_url":
+            try:
+                path = urlparse(text).path
+                text = path.rsplit("/", 1)[-1] if path else ""
+            except Exception:
+                text = ""
+        if text:
+            out.append((k, text))
+    return out
+
+
+def _context_from_signals(
+    signals: dict[str, Any],
+    names: list[str],
+    roles: list[str],
+) -> str:
+    """Short context string: role + a clipped caption/alt when useful."""
+    bits: list[str] = []
+    if roles:
+        bits.append(", ".join(roles[:3]))
+    for key in ("figcaption", "caption", "alt", "title", "nearby_text", "page_title"):
+        val = normalize_display_name(str(signals.get(key) or ""))
+        if not val or len(val) < 4:
+            continue
+        # Prefer text that mentions a known name or a role word.
+        lower = val.casefold()
+        if names and any(_case_key(n) in lower for n in names):
+            bits.append(val[:160])
+            break
+        if any(r.casefold() in lower for r in _ROLE_PREFIXES):
+            bits.append(val[:160])
+            break
+    if not bits:
+        for key in ("figcaption", "caption", "alt"):
+            val = normalize_display_name(str(signals.get(key) or ""))
+            if val and len(val) >= 8:
+                bits.append(val[:160])
+                break
+    ctx = " — ".join(dict.fromkeys(bits))  # preserve order, dedupe
+    return ctx[:240] if ctx else ""
+
+
+def extract_names_heuristic(signals: dict[str, Any]) -> NameExtraction:
+    """Populate person_names / person_roles / context from local text only."""
+    names: list[str] = []
+    roles: list[str] = []
+
+    for field_name, text in _collect_text(signals):
+        if field_name in ("filename", "image_url"):
+            for fn in _filename_stem_names(text):
+                name, r = split_honorific_and_role(fn)
+                if name and _looks_like_name(name):
+                    names.append(name)
+                    roles.extend(r)
+            continue
+
+        # Full-phrase role+name: "Prime Minister Narendra Modi"
+        for m in _NAME_CANDIDATE_RE.finditer(text):
+            raw = m.group(1)
+            # Include a short left-context window for role/honorific.
+            start = max(0, m.start() - 40)
+            window = text[start : m.end()]
+            # Prefer role-prefixed window when present.
+            prefixed = None
+            for role in sorted(_ROLE_PREFIXES, key=len, reverse=True):
+                idx = window.casefold().rfind(role.casefold())
+                if idx >= 0:
+                    prefixed = window[idx:]
+                    break
+            if prefixed is None:
+                # Honorific immediately before the name (e.g. "Dr. A. P. J. …").
+                before = text[start : m.start()]
+                hm = re.search(
+                    r"(?:"
+                    + "|".join(re.escape(h) for h in sorted(_HONORIFICS, key=len, reverse=True))
+                    + r")\.?\s*$",
+                    before,
+                    re.IGNORECASE,
+                )
+                if hm:
+                    prefixed = before[hm.start() :] + raw
+            phrase = prefixed or raw
+            name, r = split_honorific_and_role(phrase)
+            if not name:
+                name, r2 = split_honorific_and_role(raw)
+                r = r or r2
+            if name and _looks_like_name(name):
+                names.append(name)
+                roles.extend(r)
+
+    person_names = _dedupe_keep_first(names)
+    person_roles = _dedupe_keep_first(roles)
+    context = _context_from_signals(signals, person_names, person_roles)
+    return NameExtraction(
+        person_names=person_names,
+        person_roles=person_roles,
+        context=context,
+        names_source="heuristic",
+        summary_json={
+            "person_names": person_names,
+            "person_roles": person_roles,
+            "context": context,
+            "producer": "heuristic",
+        },
+    )
+
+
+def merge_extractions(
+    heuristic: NameExtraction,
+    llm: Optional[NameExtraction],
+) -> NameExtraction:
+    """LLM refines/merges with heuristic — never wholesale replace when both exist."""
+    if llm is None:
+        return heuristic
+    if not heuristic.person_names and not heuristic.person_roles and not heuristic.context:
+        out = NameExtraction(
+            person_names=list(llm.person_names),
+            person_roles=list(llm.person_roles),
+            context=llm.context or "",
+            names_source="llm",
+            description=llm.description or "",
+            summary_json=dict(llm.summary_json or {}),
+        )
+        out.summary_json.setdefault("producer", "llm")
+        return out
+
+    names = _dedupe_keep_first(list(heuristic.person_names) + list(llm.person_names))
+    roles = _dedupe_keep_first(list(heuristic.person_roles) + list(llm.person_roles))
+    # Prefer LLM context when non-empty; else heuristic.
+    context = (llm.context or "").strip() or heuristic.context
+    description = (llm.description or "").strip() or heuristic.description
+    sj = {
+        "person_names": names,
+        "person_roles": roles,
+        "context": context,
+        "description": description,
+        "producer": "merged",
+        "heuristic": {
+            "person_names": heuristic.person_names,
+            "person_roles": heuristic.person_roles,
+            "context": heuristic.context,
+        },
+        "llm": {
+            "person_names": llm.person_names,
+            "person_roles": llm.person_roles,
+            "context": llm.context,
+            "description": llm.description,
+        },
+    }
+    return NameExtraction(
+        person_names=names,
+        person_roles=roles,
+        context=context,
+        names_source="merged",
+        description=description,
+        summary_json=sj,
+    )
+
+
+def parse_llm_structured(text: str) -> Optional[NameExtraction]:
+    """Parse structured LLM JSON (or JSON-ish) into a NameExtraction."""
+    import json
+
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    # Strip markdown fences if present.
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    data = None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        # First object via raw_decode.
+        try:
+            data, _ = json.JSONDecoder().raw_decode(raw)
+        except Exception:
+            # Fallback: treat entire reply as description only.
+            return NameExtraction(
+                description=raw[:240],
+                names_source="llm",
+                summary_json={"description": raw[:240], "producer": "llm"},
+            )
+    if not isinstance(data, dict):
+        return NameExtraction(
+            description=str(data)[:240],
+            names_source="llm",
+            summary_json={"description": str(data)[:240], "producer": "llm"},
+        )
+
+    def _listify(v) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [normalize_display_name(x) for x in re.split(r"[,;|/]", v) if x.strip()]
+        if isinstance(v, list):
+            return [normalize_display_name(str(x)) for x in v if str(x).strip()]
+        return []
+
+    names = _dedupe_keep_first(_listify(data.get("person_names") or data.get("names")))
+    # Also split honorifics/roles the LLM left attached.
+    cleaned_names: list[str] = []
+    roles = _listify(data.get("person_roles") or data.get("roles"))
+    for n in names:
+        name, r = split_honorific_and_role(n)
+        if name:
+            cleaned_names.append(name)
+        roles.extend(r)
+    names = _dedupe_keep_first(cleaned_names)
+    roles = _dedupe_keep_first(roles)
+    context = normalize_display_name(str(data.get("context") or ""))[:240]
+    description = normalize_display_name(
+        str(data.get("description") or data.get("summary") or "")
+    )[:240]
+    return NameExtraction(
+        person_names=names,
+        person_roles=roles,
+        context=context,
+        names_source="llm",
+        description=description,
+        summary_json={
+            "person_names": names,
+            "person_roles": roles,
+            "context": context,
+            "description": description,
+            "producer": "llm",
+            "raw_keys": sorted(data.keys()),
+        },
+    )

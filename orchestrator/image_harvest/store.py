@@ -226,6 +226,58 @@ def _migrate_focus_columns(cur) -> None:
         cur.execute(stmt)
 
 
+# Person names / context / source identity / seed / provenance on occurrences
+# (+ roll-up on images). Nullable/defaulted so the live crawler and legacy
+# rows keep working. Safe to re-run on a DB with ~thousands of image rows.
+def _migrate_identity_columns(cur) -> None:
+    """Idempotent ADD COLUMN / CREATE INDEX for person/context/provenance."""
+    for stmt in (
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_names TEXT[]",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_roles TEXT[]",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS context TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS names_source TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_title TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS site_name TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS section TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_topic TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed_category TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS discovery_source TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS license TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS attribution TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS creator TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS credit TEXT",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS summary_json JSONB",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS person_names TEXT[]",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS has_named_person BOOLEAN NOT NULL DEFAULT false",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed_category TEXT",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS license TEXT",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS attribution TEXT",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS creator TEXT",
+        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS credit TEXT",
+        "CREATE INDEX IF NOT EXISTS occ_person_names_gin ON image_harvest.occurrences USING gin (person_names)",
+        "CREATE INDEX IF NOT EXISTS images_person_names_gin ON image_harvest.images USING gin (person_names)",
+        "CREATE INDEX IF NOT EXISTS occ_seed_idx ON image_harvest.occurrences (seed)",
+        "CREATE INDEX IF NOT EXISTS occ_seed_category_idx ON image_harvest.occurrences (seed_category)",
+        "CREATE INDEX IF NOT EXISTS occ_discovery_source_idx ON image_harvest.occurrences (discovery_source)",
+        "CREATE INDEX IF NOT EXISTS images_has_named_person_idx ON image_harvest.images (has_named_person)",
+        "CREATE INDEX IF NOT EXISTS urls_seed_category_idx ON image_harvest.urls (seed_category) WHERE seed_category IS NOT NULL",
+    ):
+        cur.execute(stmt)
+    # Recreate FTS index to include person_names + context (expression indexes
+    # aren't altered in place; DROP + CREATE IF NOT EXISTS is idempotent).
+    cur.execute("DROP INDEX IF EXISTS image_harvest.occ_fts_idx")
+    cur.execute(
+        """
+        CREATE INDEX IF NOT EXISTS occ_fts_idx ON image_harvest.occurrences
+        USING gin (to_tsvector('english',
+            coalesce(alt,'')||' '||coalesce(title,'')||' '||coalesce(figcaption,'')||' '||
+            coalesce(caption,'')||' '||coalesce(nearby_text,'')||' '||coalesce(filename,'')||' '||
+            coalesce(context,'')||' '||coalesce(array_to_string(person_names, ' '),'')))
+        """
+    )
+
+
 # Kept for tests / docs that grep the migration surface.
 _FOCUS_COLUMNS_SQL = "\n".join(
     [
@@ -235,6 +287,33 @@ _FOCUS_COLUMNS_SQL = "\n".join(
         "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed TEXT;",
         "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS discovery_source TEXT;",
         "CREATE INDEX IF NOT EXISTS images_is_human_idx ON image_harvest.images (is_human);",
+    ]
+)
+
+_IDENTITY_COLUMNS_SQL = "\n".join(
+    [
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_names TEXT[];",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_roles TEXT[];",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS context TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS names_source TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_title TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS site_name TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS section TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_topic TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed_category TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS discovery_source TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS license TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS attribution TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS creator TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS credit TEXT;",
+        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS summary_json JSONB;",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS person_names TEXT[];",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS has_named_person BOOLEAN NOT NULL DEFAULT false;",
+        "CREATE INDEX IF NOT EXISTS occ_person_names_gin ON image_harvest.occurrences USING gin (person_names);",
+        "CREATE INDEX IF NOT EXISTS images_person_names_gin ON image_harvest.images USING gin (person_names);",
+        "CREATE INDEX IF NOT EXISTS occ_seed_idx ON image_harvest.occurrences (seed);",
+        "CREATE INDEX IF NOT EXISTS images_has_named_person_idx ON image_harvest.images (has_named_person);",
     ]
 )
 
@@ -280,6 +359,7 @@ def _ensure_schema(conn) -> None:
             cur.execute(_SCHEMA)
             _migrate_occ_upsert_idx(cur)
             _migrate_focus_columns(cur)
+            _migrate_identity_columns(cur)
         conn.commit()
         _schema_ready = True
 
@@ -477,7 +557,12 @@ def enqueue_urls(
     *,
     referer_page_id: int | None = None,
     seed: str | None = None,
+    seed_category: str | None = None,
     discovery_source: str | None = None,
+    license: str | None = None,
+    attribution: str | None = None,
+    creator: str | None = None,
+    credit: str | None = None,
 ) -> int:
     """Insert pending frontier rows. Returns count newly inserted."""
     conn = _connect()
@@ -491,9 +576,24 @@ def enqueue_urls(
 
                 host = (urlparse(url).hostname or "").lower()
                 cur.execute(
-                    "INSERT INTO urls (run_id, url, host, depth, referer_page_id, seed, discovery_source) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (run_id, url) DO NOTHING",
-                    (run_id, url, host, depth, referer_page_id, seed, discovery_source),
+                    "INSERT INTO urls (run_id, url, host, depth, referer_page_id, seed, "
+                    "seed_category, discovery_source, license, attribution, creator, credit) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (run_id, url) DO NOTHING",
+                    (
+                        run_id,
+                        url,
+                        host,
+                        depth,
+                        referer_page_id,
+                        seed,
+                        seed_category,
+                        discovery_source,
+                        license,
+                        attribution,
+                        creator,
+                        credit,
+                    ),
                 )
                 inserted += cur.rowcount
         conn.commit()
@@ -558,7 +658,8 @@ def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> 
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                 )
-                RETURNING id, url, host, depth, attempts
+                RETURNING id, url, host, depth, attempts, seed, seed_category,
+                          discovery_source, license, attribution, creator, credit
                 """,
                 (str(lease_minutes), run_id, max_attempts),
             )
@@ -572,6 +673,13 @@ def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> 
             "host": row[2],
             "depth": row[3],
             "attempts": row[4],
+            "seed": row[5],
+            "seed_category": row[6],
+            "discovery_source": row[7],
+            "license": row[8],
+            "attribution": row[9],
+            "creator": row[10],
+            "credit": row[11],
         }
     except Exception as exc:
         _note_failure(exc)
@@ -1005,22 +1113,42 @@ def upsert_occurrence(
     error: str | None = None,
     summary: str | None = None,
     summary_model: str | None = None,
+    person_names: list[str] | None = None,
+    person_roles: list[str] | None = None,
+    context: str | None = None,
+    names_source: str | None = None,
+    page_title: str | None = None,
+    site_name: str | None = None,
+    section: str | None = None,
+    page_topic: str | None = None,
+    seed: str | None = None,
+    seed_category: str | None = None,
+    discovery_source: str | None = None,
+    license: str | None = None,
+    attribution: str | None = None,
+    creator: str | None = None,
+    credit: str | None = None,
+    summary_json: dict | None = None,
 ) -> Optional[int]:
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
-            # ON CONFLICT targets the expression unique index.
             cur.execute(
                 """
                 INSERT INTO occurrences (
                     image_sha256, page_id, run_id, source_kind, position, image_url,
                     final_image_url, filename, srcset_descriptor, alt, title, aria_label,
                     figcaption, caption, nearby_text, width_attr, height_attr,
-                    is_rendered, http_status, error, summary, summary_model
+                    is_rendered, http_status, error, summary, summary_model,
+                    person_names, person_roles, context, names_source,
+                    page_title, site_name, section, page_topic,
+                    seed, seed_category, discovery_source,
+                    license, attribution, creator, credit, summary_json
                 ) VALUES (
-                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
                 )
                 ON CONFLICT (run_id, page_id, source_kind, (md5(image_url)), (COALESCE(position, -1)))
                 DO UPDATE SET
@@ -1033,6 +1161,22 @@ def upsert_occurrence(
                     final_image_url = COALESCE(EXCLUDED.final_image_url, occurrences.final_image_url),
                     summary = COALESCE(EXCLUDED.summary, occurrences.summary),
                     summary_model = COALESCE(EXCLUDED.summary_model, occurrences.summary_model),
+                    person_names = COALESCE(EXCLUDED.person_names, occurrences.person_names),
+                    person_roles = COALESCE(EXCLUDED.person_roles, occurrences.person_roles),
+                    context = COALESCE(EXCLUDED.context, occurrences.context),
+                    names_source = COALESCE(EXCLUDED.names_source, occurrences.names_source),
+                    page_title = COALESCE(EXCLUDED.page_title, occurrences.page_title),
+                    site_name = COALESCE(EXCLUDED.site_name, occurrences.site_name),
+                    section = COALESCE(EXCLUDED.section, occurrences.section),
+                    page_topic = COALESCE(EXCLUDED.page_topic, occurrences.page_topic),
+                    seed = COALESCE(EXCLUDED.seed, occurrences.seed),
+                    seed_category = COALESCE(EXCLUDED.seed_category, occurrences.seed_category),
+                    discovery_source = COALESCE(EXCLUDED.discovery_source, occurrences.discovery_source),
+                    license = COALESCE(EXCLUDED.license, occurrences.license),
+                    attribution = COALESCE(EXCLUDED.attribution, occurrences.attribution),
+                    creator = COALESCE(EXCLUDED.creator, occurrences.creator),
+                    credit = COALESCE(EXCLUDED.credit, occurrences.credit),
+                    summary_json = COALESCE(EXCLUDED.summary_json, occurrences.summary_json),
                     http_status = COALESCE(EXCLUDED.http_status, occurrences.http_status),
                     error = EXCLUDED.error,
                     captured_at = now()
@@ -1061,9 +1205,27 @@ def upsert_occurrence(
                     error,
                     summary,
                     summary_model,
+                    list(person_names) if person_names else None,
+                    list(person_roles) if person_roles else None,
+                    context,
+                    names_source,
+                    page_title,
+                    site_name,
+                    section,
+                    page_topic,
+                    seed,
+                    seed_category,
+                    discovery_source,
+                    license,
+                    attribution,
+                    creator,
+                    credit,
+                    Jsonb(summary_json) if summary_json is not None and Jsonb is not None else None,
                 ),
             )
             oid = cur.fetchone()[0]
+            if person_names:
+                _rollup_image_person_names(cur, image_sha256.lower())
         conn.commit()
         return int(oid)
     except Exception as exc:
@@ -1073,16 +1235,74 @@ def upsert_occurrence(
         conn.close()
 
 
-def update_occurrence_summary(occurrence_id: int, summary: str, model: str) -> bool:
+def _rollup_image_person_names(cur, sha256: str) -> None:
+    """Union occurrence person_names onto the images row; set has_named_person."""
+    cur.execute(
+        """
+        UPDATE images SET
+            person_names = sub.names,
+            has_named_person = (cardinality(sub.names) > 0)
+        FROM (
+            SELECT COALESCE(
+                array_agg(DISTINCT n ORDER BY n),
+                ARRAY[]::text[]
+            ) AS names
+            FROM (
+                SELECT unnest(person_names) AS n
+                FROM occurrences
+                WHERE image_sha256=%s AND person_names IS NOT NULL
+            ) x
+            WHERE n IS NOT NULL AND length(trim(n)) > 0
+        ) sub
+        WHERE images.sha256=%s
+        """,
+        (sha256, sha256),
+    )
+
+
+def update_occurrence_summary(
+    occurrence_id: int,
+    summary: str,
+    model: str,
+    *,
+    person_names: list[str] | None = None,
+    person_roles: list[str] | None = None,
+    context: str | None = None,
+    names_source: str | None = None,
+    summary_json: dict | None = None,
+) -> bool:
     conn = _connect()
     if conn is None:
         return False
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE occurrences SET summary=%s, summary_model=%s WHERE id=%s",
-                (summary, model, occurrence_id),
+                """
+                UPDATE occurrences SET
+                    summary=%s,
+                    summary_model=%s,
+                    person_names=COALESCE(%s, person_names),
+                    person_roles=COALESCE(%s, person_roles),
+                    context=COALESCE(%s, context),
+                    names_source=COALESCE(%s, names_source),
+                    summary_json=COALESCE(%s, summary_json)
+                WHERE id=%s
+                RETURNING image_sha256
+                """,
+                (
+                    summary,
+                    model,
+                    list(person_names) if person_names else None,
+                    list(person_roles) if person_roles else None,
+                    context,
+                    names_source,
+                    Jsonb(summary_json) if summary_json is not None and Jsonb is not None else None,
+                    occurrence_id,
+                ),
             )
+            row = cur.fetchone()
+            if row and person_names:
+                _rollup_image_person_names(cur, row[0])
         conn.commit()
         return True
     except Exception as exc:
@@ -1100,7 +1320,9 @@ def get_image(sha256: str) -> Optional[dict]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT sha256, mime, bytes, width, height, dhash, s3_bucket, s3_key, "
-                "first_seen_at, last_seen_at FROM images WHERE sha256=%s",
+                "first_seen_at, last_seen_at, person_names, has_named_person, "
+                "is_human, people_score, face_count, focus "
+                "FROM images WHERE sha256=%s",
                 (sha256.lower(),),
             )
             row = cur.fetchone()
@@ -1117,11 +1339,21 @@ def get_image(sha256: str) -> Optional[dict]:
                 "s3_key",
                 "first_seen_at",
                 "last_seen_at",
+                "person_names",
+                "has_named_person",
+                "is_human",
+                "people_score",
+                "face_count",
+                "focus",
             )
             img = dict(zip(keys, row))
             cur.execute(
                 "SELECT o.id, o.run_id, o.source_kind, o.position, o.image_url, o.final_image_url, "
                 "o.alt, o.title, o.aria_label, o.figcaption, o.nearby_text, o.summary, "
+                "o.person_names, o.person_roles, o.context, o.names_source, "
+                "o.page_title, o.site_name, o.section, o.page_topic, "
+                "o.seed, o.seed_category, o.discovery_source, "
+                "o.license, o.attribution, o.creator, o.credit, "
                 "p.url AS page_url "
                 "FROM occurrences o JOIN pages p ON p.id=o.page_id "
                 "WHERE o.image_sha256=%s ORDER BY o.captured_at DESC",
@@ -1140,6 +1372,21 @@ def get_image(sha256: str) -> Optional[dict]:
                 "figcaption",
                 "nearby_text",
                 "summary",
+                "person_names",
+                "person_roles",
+                "context",
+                "names_source",
+                "page_title",
+                "site_name",
+                "section",
+                "page_topic",
+                "seed",
+                "seed_category",
+                "discovery_source",
+                "license",
+                "attribution",
+                "creator",
+                "credit",
                 "page_url",
             )
             img["occurrences"] = [dict(zip(ok, r)) for r in cur.fetchall()]
@@ -1164,6 +1411,12 @@ def list_images(
     min_people_score: float | None = None,
     min_face_count: int | None = None,
     has_faces: bool | None = None,
+    person_name: str | None = None,
+    has_named_person: bool | None = None,
+    seed: str | None = None,
+    seed_category: str | None = None,
+    discovery_source: str | None = None,
+    page_topic: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[dict]:
@@ -1207,6 +1460,28 @@ def list_images(
         clauses.append("COALESCE(i.face_count, 0) > 0")
     elif has_faces is False:
         clauses.append("COALESCE(i.face_count, 0) = 0")
+    if person_name:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM unnest(COALESCE(i.person_names, o.person_names, ARRAY[]::text[])) n "
+            "WHERE n ILIKE %s)"
+        )
+        args.append(f"%{person_name}%")
+    if has_named_person is True:
+        clauses.append("i.has_named_person IS TRUE")
+    elif has_named_person is False:
+        clauses.append("(i.has_named_person IS NOT TRUE)")
+    if seed:
+        clauses.append("o.seed ILIKE %s")
+        args.append(seed)
+    if seed_category:
+        clauses.append("o.seed_category ILIKE %s")
+        args.append(seed_category)
+    if discovery_source:
+        clauses.append("o.discovery_source=%s")
+        args.append(discovery_source)
+    if page_topic:
+        clauses.append("o.page_topic ILIKE %s")
+        args.append(f"%{page_topic}%")
     where = " AND ".join(clauses)
     args.extend([limit, offset])
     try:
@@ -1216,7 +1491,9 @@ def list_images(
                 SELECT DISTINCT i.sha256, i.mime, i.bytes, i.width, i.height,
                        LEFT(COALESCE(o.alt,''), 80) AS alt_snippet,
                        p.url AS first_page,
-                       i.is_human, i.people_score, i.face_count, i.focus, i.focus_hit
+                       i.is_human, i.people_score, i.face_count, i.focus, i.focus_hit,
+                       i.person_names, i.has_named_person,
+                       o.context, o.page_title, o.seed, o.license, o.credit
                 FROM images i
                 JOIN occurrences o ON o.image_sha256=i.sha256
                 JOIN pages p ON p.id=o.page_id
@@ -1239,6 +1516,13 @@ def list_images(
                 "face_count",
                 "focus",
                 "focus_hit",
+                "person_names",
+                "has_named_person",
+                "context",
+                "page_title",
+                "seed",
+                "license",
+                "credit",
             )
             return [dict(zip(keys, r)) for r in cur.fetchall()]
     except Exception as exc:
@@ -1249,7 +1533,7 @@ def list_images(
 
 
 def search_metadata(
-    query: str,
+    query: str = "",
     *,
     host: str | None = None,
     source_kind: str | None = None,
@@ -1260,18 +1544,31 @@ def search_metadata(
     min_people_score: float | None = None,
     min_face_count: int | None = None,
     has_faces: bool | None = None,
+    person_name: str | None = None,
+    has_named_person: bool | None = None,
+    seed: str | None = None,
+    seed_category: str | None = None,
+    discovery_source: str | None = None,
+    page_topic: str | None = None,
     limit: int = 30,
 ) -> list[dict]:
     conn = _connect()
     if conn is None:
         return []
-    clauses = [
-        "to_tsvector('english', coalesce(o.alt,'')||' '||coalesce(o.title,'')||' '||"
-        "coalesce(o.figcaption,'')||' '||coalesce(o.caption,'')||' '||"
-        "coalesce(o.nearby_text,'')||' '||coalesce(o.filename,'')) "
-        "@@ plainto_tsquery('english', %s)"
-    ]
-    args: list[Any] = [query]
+    clauses: list[str] = []
+    args: list[Any] = []
+    q = (query or "").strip()
+    if q:
+        clauses.append(
+            "to_tsvector('english', coalesce(o.alt,'')||' '||coalesce(o.title,'')||' '||"
+            "coalesce(o.figcaption,'')||' '||coalesce(o.caption,'')||' '||"
+            "coalesce(o.nearby_text,'')||' '||coalesce(o.filename,'')||' '||"
+            "coalesce(o.context,'')||' '||coalesce(array_to_string(o.person_names, ' '),'')) "
+            "@@ plainto_tsquery('english', %s)"
+        )
+        args.append(q)
+    else:
+        clauses.append("TRUE")
     if host:
         clauses.append("p.host=%s")
         args.append(host.lower())
@@ -1302,6 +1599,34 @@ def search_metadata(
         clauses.append("COALESCE(i.face_count, 0) > 0")
     elif has_faces is False:
         clauses.append("COALESCE(i.face_count, 0) = 0")
+    if person_name:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM unnest(COALESCE(o.person_names, ARRAY[]::text[])) n "
+            "WHERE n ILIKE %s)"
+        )
+        args.append(f"%{person_name}%")
+    if has_named_person is True:
+        clauses.append(
+            "(i.has_named_person IS TRUE OR "
+            "(o.person_names IS NOT NULL AND cardinality(o.person_names) > 0))"
+        )
+    elif has_named_person is False:
+        clauses.append(
+            "(i.has_named_person IS NOT TRUE AND "
+            "(o.person_names IS NULL OR cardinality(o.person_names) = 0))"
+        )
+    if seed:
+        clauses.append("o.seed ILIKE %s")
+        args.append(seed)
+    if seed_category:
+        clauses.append("o.seed_category ILIKE %s")
+        args.append(seed_category)
+    if discovery_source:
+        clauses.append("o.discovery_source=%s")
+        args.append(discovery_source)
+    if page_topic:
+        clauses.append("o.page_topic ILIKE %s")
+        args.append(f"%{page_topic}%")
     where = " AND ".join(clauses)
     args.append(limit)
     try:
@@ -1309,8 +1634,11 @@ def search_metadata(
             cur.execute(
                 f"""
                 SELECT o.id, o.image_sha256, o.source_kind, o.alt, o.title, o.figcaption,
-                       o.nearby_text, p.url AS page_url, i.width, i.height,
-                       i.is_human, i.people_score, i.face_count
+                       o.nearby_text, o.person_names, o.person_roles, o.context,
+                       o.page_title, o.seed, o.seed_category, o.discovery_source,
+                       o.page_topic, o.license, o.credit, o.creator,
+                       p.url AS page_url, i.width, i.height,
+                       i.is_human, i.people_score, i.face_count, i.has_named_person
                 FROM occurrences o
                 JOIN pages p ON p.id=o.page_id
                 JOIN images i ON i.sha256=o.image_sha256
@@ -1327,12 +1655,24 @@ def search_metadata(
                 "title",
                 "figcaption",
                 "nearby_text",
+                "person_names",
+                "person_roles",
+                "context",
+                "page_title",
+                "seed",
+                "seed_category",
+                "discovery_source",
+                "page_topic",
+                "license",
+                "credit",
+                "creator",
                 "page_url",
                 "width",
                 "height",
                 "is_human",
                 "people_score",
                 "face_count",
+                "has_named_person",
             )
             return [dict(zip(keys, r)) for r in cur.fetchall()]
     except Exception as exc:
@@ -1440,6 +1780,40 @@ def stats(run_id: int | None = None, host: str | None = None) -> dict:
                 args,
             )
             top_hosts = {r[0]: int(r[1]) for r in cur.fetchall()}
+            # Named-person stats.
+            cur.execute(
+                f"""
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE o.person_names IS NOT NULL AND cardinality(o.person_names) > 0
+                    ),
+                    COUNT(*)
+                FROM occurrences o
+                JOIN pages p ON p.id=o.page_id
+                WHERE {w}
+                """,
+                args,
+            )
+            n_named_occ, n_occ_all = cur.fetchone()
+            cur.execute(
+                f"""
+                SELECT n, COUNT(*) AS c
+                FROM occurrences o
+                JOIN pages p ON p.id=o.page_id
+                CROSS JOIN LATERAL unnest(o.person_names) AS n
+                WHERE {w} AND o.person_names IS NOT NULL
+                GROUP BY n
+                ORDER BY c DESC, n ASC
+                LIMIT 20
+                """,
+                args,
+            )
+            top_person_names = {r[0]: int(r[1]) for r in cur.fetchall()}
+            named_share = (
+                round(float(n_named_occ or 0) / float(n_occ_all), 3)
+                if n_occ_all
+                else 0.0
+            )
         return {
             "images": int(n_img or 0),
             "occurrences": int(n_occ or 0),
@@ -1452,6 +1826,9 @@ def stats(run_id: int | None = None, host: str | None = None) -> dict:
             "unanalyzed": int(n_unanalyzed or 0),
             "people_score_buckets": people_buckets,
             "top_hosts": top_hosts,
+            "named_person_occurrences": int(n_named_occ or 0),
+            "named_person_share": named_share,
+            "top_person_names": top_person_names,
             "dedupe_ratio": (
                 round(1 - (n_img / n_occ), 3) if n_occ and n_img is not None else 0.0
             ),
@@ -1474,6 +1851,10 @@ def export_occurrences(run_id: int) -> list[dict]:
                 SELECT o.id, o.image_sha256, o.source_kind, o.position, o.image_url,
                        o.final_image_url, o.filename, o.alt, o.title, o.aria_label,
                        o.figcaption, o.nearby_text, o.summary, o.http_status,
+                       o.person_names, o.person_roles, o.context, o.names_source,
+                       o.page_title, o.site_name, o.section, o.page_topic,
+                       o.seed, o.seed_category, o.discovery_source,
+                       o.license, o.attribution, o.creator, o.credit,
                        i.mime, i.bytes, i.width, i.height, i.s3_key, p.url AS page_url
                 FROM occurrences o
                 JOIN images i ON i.sha256=o.image_sha256
@@ -1501,7 +1882,11 @@ def occurrences_needing_summary(run_id: int, limit: int = 50) -> list[dict]:
             cur.execute(
                 """
                 SELECT o.id, o.alt, o.title, o.aria_label, o.figcaption, o.nearby_text,
-                       p.title AS page_title, p.url AS page_url, o.image_url
+                       o.caption, o.filename, o.image_url,
+                       o.person_names, o.person_roles, o.context, o.names_source,
+                       COALESCE(o.page_title, p.title) AS page_title,
+                       o.site_name, o.section, o.page_topic,
+                       p.url AS page_url
                 FROM occurrences o
                 JOIN pages p ON p.id=o.page_id
                 WHERE o.run_id=%s AND (o.summary IS NULL OR o.summary='')

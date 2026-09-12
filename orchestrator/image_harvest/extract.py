@@ -87,6 +87,7 @@ class ImageCandidate:
     figcaption: str = ""
     caption: str = ""
     nearby_text: str = ""
+    section: str = ""  # nearest heading text, when found
     width_attr: Optional[int] = None
     height_attr: Optional[int] = None
     position: Optional[int] = None
@@ -102,6 +103,9 @@ class ExtractionResult:
     links: list[str]  # normalised absolute http(s) page links
     page_title: str
     base_url: str
+    site_name: str = ""
+    page_topic: str = ""
+    path_section: str = ""  # URL path segment fallback for section
 
 
 def _int_attr(val) -> Optional[int]:
@@ -186,6 +190,74 @@ def _nearest_figcaption(el: Tag) -> str:
     if not cap:
         return ""
     return _collapse(cap.get_text(" ", strip=True))
+
+
+def _nearest_heading(el: Tag) -> str:
+    """Nearest preceding h1–h4 text for this element."""
+    try:
+        heading = el.find_previous(["h1", "h2", "h3", "h4"])
+    except Exception:
+        heading = None
+    if heading is None:
+        return ""
+    return _collapse(heading.get_text(" ", strip=True), 200)
+
+
+def _path_section(page_url: str) -> str:
+    """Humanise a meaningful URL path segment (skip empty / wiki / File)."""
+    try:
+        path = urlparse(page_url).path or ""
+    except Exception:
+        return ""
+    parts = [p for p in path.split("/") if p]
+    skip = {"wiki", "w", "commons", "images", "static", "cdn"}
+    for p in reversed(parts):
+        low = p.casefold()
+        if low in skip or low.startswith("file:"):
+            continue
+        if "." in p and len(p.rsplit(".", 1)[-1]) <= 5:
+            # Likely a filename — use the stem.
+            p = p.rsplit(".", 1)[0]
+        text = p.replace("_", " ").replace("-", " ").strip()
+        if len(text) >= 2:
+            return _collapse(text, 120)
+    return ""
+
+
+def _page_identity(soup: BeautifulSoup, page_url: str, page_title: str) -> tuple[str, str, str]:
+    """Return (site_name, page_topic, path_section)."""
+    meta_map: dict[str, str] = {}
+    for meta in soup.find_all("meta"):
+        key = (meta.get("property") or meta.get("name") or "").strip().lower()
+        content = (meta.get("content") or "").strip()
+        if key and content:
+            meta_map[key] = content
+    site = _collapse(
+        meta_map.get("og:site_name")
+        or meta_map.get("application-name")
+        or meta_map.get("twitter:site")
+        or "",
+        200,
+    )
+    if not site and page_title:
+        # "<Article> - Site" / "<Article> | Site" convention.
+        for sep in (" | ", " – ", " — ", " - "):
+            if sep in page_title:
+                right = page_title.rsplit(sep, 1)[-1].strip()
+                if 2 <= len(right) <= 80:
+                    site = right
+                    break
+    topic = _collapse(
+        meta_map.get("og:title")
+        or meta_map.get("twitter:title")
+        or meta_map.get("citation_title")
+        or meta_map.get("dc.title")
+        or meta_map.get("DC.title")
+        or page_title
+        or "",
+        300,
+    )
+    return site, topic, _path_section(page_url)
 
 
 def _nearby_text(el: Tag) -> str:
@@ -359,7 +431,7 @@ def _add_candidate(
         if not resolved:
             return
         image_url = resolved
-    alt = title = aria = fig = nearby = ""
+    alt = title = aria = fig = nearby = section = ""
     w = h = None
     if el is not None:
         alt = (el.get("alt") or "") if el.has_attr("alt") else ""
@@ -367,6 +439,7 @@ def _add_candidate(
         aria = (el.get("aria-label") or "") if el.has_attr("aria-label") else ""
         fig = _nearest_figcaption(el)
         nearby = _nearby_text(el)
+        section = _nearest_heading(el)
         w = _int_attr(el.get("width"))
         h = _int_attr(el.get("height"))
     bag.append(
@@ -379,6 +452,7 @@ def _add_candidate(
             figcaption=fig,
             caption=fig,
             nearby_text=nearby,
+            section=section,
             width_attr=w,
             height_attr=h,
             position=position,
@@ -404,6 +478,7 @@ def extract_images(
     base = _page_base(soup, page_url)
     title_el = soup.find("title")
     page_title = _collapse(title_el.get_text(" ", strip=True) if title_el else "", 300)
+    site_name, page_topic, path_section = _page_identity(soup, page_url, page_title)
     bag: list[ImageCandidate] = []
     pos = 0
 
@@ -628,7 +703,15 @@ def extract_images(
                 )
 
     links = extract_links(soup, base)
-    return ExtractionResult(candidates=bag, links=links, page_title=page_title, base_url=base)
+    return ExtractionResult(
+        candidates=bag,
+        links=links,
+        page_title=page_title,
+        base_url=base,
+        site_name=site_name,
+        page_topic=page_topic,
+        path_section=path_section,
+    )
 
 
 def extract_links(soup_or_html, base: str) -> list[str]:
