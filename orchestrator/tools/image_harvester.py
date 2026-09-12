@@ -110,6 +110,12 @@ def _image_harvester(
     min_face_count: int | None = None,
     has_faces: bool | None = None,
     use_defaults: bool = False,
+    person_name: str = "",
+    has_named_person: bool | None = None,
+    seed: str = "",
+    seed_category: str = "",
+    discovery_source: str = "",
+    page_topic: str = "",
 ) -> str:
     act = (action or "").strip().lower()
     if act not in _ACTIONS:
@@ -254,6 +260,12 @@ def _image_harvester(
             min_people_score=float(min_people_score) if min_people_score is not None else None,
             min_face_count=int(min_face_count) if min_face_count is not None else None,
             has_faces=_parse_bool(has_faces),
+            person_name=person_name or None,
+            has_named_person=_parse_bool(has_named_person),
+            seed=seed or None,
+            seed_category=seed_category or None,
+            discovery_source=discovery_source or None,
+            page_topic=page_topic or None,
             limit=int(limit or 50),
             offset=int(offset or 0),
         )
@@ -267,10 +279,17 @@ def _image_harvester(
             face_bit = f" faces={faces}" if faces else ""
             score = r.get("people_score")
             score_bit = f" people={score:.2f}" if isinstance(score, (int, float)) else ""
+            names = r.get("person_names") or []
+            names_bit = f" names={names[:3]!r}" if names else ""
+            ctx = (r.get("context") or "")[:40]
+            ctx_bit = f" ctx={ctx!r}" if ctx else ""
+            seed_bit = f" seed={r.get('seed')!r}" if r.get("seed") else ""
+            lic = r.get("license") or r.get("credit")
+            lic_bit = f" license={lic!r}" if lic else ""
             lines.append(
                 f"{sha}… {r.get('width')}x{r.get('height')} "
                 f"{r.get('mime')} {report.format_bytes(int(r.get('bytes') or 0))}"
-                f"{human}{face_bit}{score_bit} "
+                f"{human}{face_bit}{score_bit}{names_bit}{ctx_bit}{seed_bit}{lic_bit} "
                 f"alt={((r.get('alt_snippet') or '')[:40])!r} page={r.get('first_page')}"
             )
         return f"{len(rows)} image(s):\n" + "\n".join(lines)
@@ -293,21 +312,36 @@ def _image_harvester(
             f"mime: {img['mime']}  {img.get('width')}x{img.get('height')}  "
             f"{report.format_bytes(int(img.get('bytes') or 0))}",
             f"dhash: {img.get('dhash')}  (stored; Phase 1 does not merge on dHash)",
+            f"person_names: {img.get('person_names') or []}  "
+            f"has_named_person={img.get('has_named_person')}",
             f"s3_key: {img.get('s3_key')}",
             f"open (15 min): {url}",
             f"occurrences ({len(img.get('occurrences') or [])}):",
         ]
         for o in img.get("occurrences") or []:
+            names = o.get("person_names") or []
+            names_bit = f" names={names[:3]!r}" if names else ""
+            ctx = (o.get("context") or "")[:50]
+            ctx_bit = f" ctx={ctx!r}" if ctx else ""
+            seed_bit = f" seed={o.get('seed')!r}" if o.get("seed") else ""
+            lic = o.get("license") or o.get("credit")
+            lic_bit = f" license={lic!r}" if lic else ""
             lines.append(
                 f"  - run={o.get('run_id')} kind={o.get('source_kind')} "
-                f"page={o.get('page_url')} alt={((o.get('alt') or '')[:60])!r}"
+                f"page={o.get('page_url')} title={((o.get('page_title') or '')[:40])!r}"
+                f"{names_bit}{ctx_bit}{seed_bit}{lic_bit} "
+                f"alt={((o.get('alt') or '')[:60])!r}"
             )
         return "\n".join(lines)
 
     if act == "search_metadata":
         q = (query or "").strip()
-        if not q:
-            return "error: search_metadata requires query"
+        # person_name / seed filters work without a free-text query.
+        if not q and not (
+            person_name or seed or seed_category or discovery_source or page_topic
+            or has_named_person is not None
+        ):
+            return "error: search_metadata requires query (or person_name / seed / … filters)"
         rows = store.search_metadata(
             q,
             host=host or None,
@@ -319,15 +353,27 @@ def _image_harvester(
             min_people_score=float(min_people_score) if min_people_score is not None else None,
             min_face_count=int(min_face_count) if min_face_count is not None else None,
             has_faces=_parse_bool(has_faces),
+            person_name=person_name or None,
+            has_named_person=_parse_bool(has_named_person),
+            seed=seed or None,
+            seed_category=seed_category or None,
+            discovery_source=discovery_source or None,
+            page_topic=page_topic or None,
             limit=int(limit or 30),
         )
         if not rows:
-            return f"No metadata matches for {q!r}."
+            return f"No metadata matches for {q or person_name or seed or 'filters'!r}."
         lines = []
         for r in rows:
+            names = r.get("person_names") or []
+            names_bit = f" names={names[:3]!r}" if names else ""
+            ctx = (r.get("context") or "")[:40]
+            ctx_bit = f" ctx={ctx!r}" if ctx else ""
+            seed_bit = f" seed={r.get('seed')!r}" if r.get("seed") else ""
             lines.append(
                 f"{(r.get('image_sha256') or '')[:12]}… kind={r.get('source_kind')} "
-                f"alt={((r.get('alt') or '')[:50])!r} page={r.get('page_url')}"
+                f"alt={((r.get('alt') or '')[:50])!r}{names_bit}{ctx_bit}{seed_bit} "
+                f"page={r.get('page_url')}"
             )
         return f"{len(rows)} match(es):\n" + "\n".join(lines)
 
@@ -344,6 +390,13 @@ def _image_harvester(
             f"dedupe_ratio={st.get('dedupe_ratio')}",
             f"human={st.get('human_images', 0)} with_faces={st.get('images_with_faces', 0)} "
             f"analyzed={st.get('analyzed', 0)} unanalyzed={st.get('unanalyzed', 0)}",
+            f"named_person_occurrences={st.get('named_person_occurrences', 0)} "
+            f"named_person_share={st.get('named_person_share', 0)}",
+            "top person names: "
+            + (
+                ", ".join(f"{k}={v}" for k, v in (st.get("top_person_names") or {}).items())
+                or "(none)"
+            ),
             "people_score buckets: "
             + ", ".join(f"{k}={v}" for k, v in (st.get("people_score_buckets") or {}).items()),
             "top hosts: "
@@ -540,6 +593,33 @@ register(
                 "use_defaults": {
                     "type": "boolean",
                     "description": "harvest_discover: include built-in Indian/global people seeds.",
+                },
+                "person_name": {
+                    "type": "string",
+                    "description": (
+                        "Filter list_images / search_metadata: case-insensitive substring "
+                        "match against occurrences.person_names / images.person_names."
+                    ),
+                },
+                "has_named_person": {
+                    "type": "boolean",
+                    "description": "Filter to images/occurrences that have at least one person_name.",
+                },
+                "seed": {
+                    "type": "string",
+                    "description": "Filter by discovery seed name recorded on the occurrence.",
+                },
+                "seed_category": {
+                    "type": "string",
+                    "description": "Filter by Wikimedia category seed on the occurrence.",
+                },
+                "discovery_source": {
+                    "type": "string",
+                    "description": "Filter by discovery_source (wikipedia | commons).",
+                },
+                "page_topic": {
+                    "type": "string",
+                    "description": "Filter by page_topic / og:title (substring, case-insensitive).",
                 },
             },
             "required": ["action"],

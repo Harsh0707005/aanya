@@ -68,6 +68,11 @@ class DiscoveryHit:
     source: str  # wikipedia | commons
     kind: str = "page"  # page | file | category
     title: str = ""
+    seed_category: str = ""  # category seed that led here (empty for name seeds)
+    license: str = ""
+    attribution: str = ""
+    creator: str = ""
+    credit: str = ""
 
 
 @dataclass
@@ -177,6 +182,70 @@ def _commons_file_url(title: str) -> str:
     return "https://commons.wikimedia.org/wiki/" + quote(
         title.replace(" ", "_"), safe=":_()/"
     )
+
+
+def _extmetadata_value(meta: dict, key: str) -> str:
+    """Commons imageinfo.extmetadata values are ``{value, source, hidden?}``."""
+    if not meta:
+        return ""
+    entry = meta.get(key)
+    if entry is None:
+        return ""
+    if isinstance(entry, dict):
+        return str(entry.get("value") or "").strip()
+    return str(entry).strip()
+
+
+def _license_fields_from_page(page: dict) -> dict[str, str]:
+    """Pull LicenseShortName / Artist / Credit from Commons imageinfo."""
+    infos = page.get("imageinfo") or []
+    if not infos:
+        return {}
+    meta = infos[0].get("extmetadata") or {}
+    license_name = _extmetadata_value(meta, "LicenseShortName") or _extmetadata_value(
+        meta, "License"
+    )
+    artist = _extmetadata_value(meta, "Artist")
+    credit = _extmetadata_value(meta, "Credit")
+    # Strip trivial HTML from Artist/Credit (Commons often wraps in <a>).
+    import re
+
+    def _strip_html(s: str) -> str:
+        return re.sub(r"<[^>]+>", "", s).strip()
+
+    artist = _strip_html(artist)[:500]
+    credit = _strip_html(credit)[:500]
+    attribution = ""
+    if _extmetadata_value(meta, "AttributionRequired").lower() in ("true", "1", "yes"):
+        attribution = credit or artist or license_name
+    return {
+        "license": license_name[:200] if license_name else "",
+        "creator": artist,
+        "credit": credit,
+        "attribution": attribution[:500] if attribution else "",
+    }
+
+
+def _commons_file_info(session: _RateLimitedSession, titles: list[str]) -> dict[str, dict]:
+    """Map File:title → license fields via prop=imageinfo&iiprop=extmetadata."""
+    if not titles:
+        return {}
+    data = session.get_json(
+        _COMMONS_API,
+        {
+            "action": "query",
+            "titles": "|".join(titles[:10]),
+            "prop": "imageinfo",
+            "iiprop": "url|extmetadata",
+            "format": "json",
+        },
+    )
+    out: dict[str, dict] = {}
+    for page in ((data.get("query") or {}).get("pages") or {}).values():
+        title = page.get("title") or ""
+        if title:
+            out[title] = _license_fields_from_page(page)
+    return out
 
 
 def _commons_category_members(
@@ -290,7 +359,15 @@ def expand_seeds(
         try:
             files = _wiki_page_images(session, titles[:2])
             result.pages_fetched += 1
+            file_titles = [ft for _p, ft in files[:8]]
+            lic_map: dict[str, dict] = {}
+            try:
+                lic_map = _commons_file_info(session, file_titles)
+                result.pages_fetched += 1
+            except Exception as exc:
+                result.errors.append(f"commons meta {name!r}: {exc}")
             for _page, ftitle in files[:8]:
+                meta = lic_map.get(ftitle) or {}
                 if not _add(
                     DiscoveryHit(
                         url=_commons_file_url(ftitle),
@@ -298,6 +375,10 @@ def expand_seeds(
                         source="commons",
                         kind="file",
                         title=ftitle,
+                        license=meta.get("license") or "",
+                        attribution=meta.get("attribution") or "",
+                        creator=meta.get("creator") or "",
+                        credit=meta.get("credit") or "",
                     )
                 ):
                     break
@@ -329,9 +410,8 @@ def expand_seeds(
                 if depth < max_depth:
                     pending_cats.append((_norm_category(title), depth + 1, root))
                 continue
-            # Prefer the File: description page (HTML extract works); also
-            # keep the article-style URL when present.
             url = canonical or _commons_file_url(title)
+            meta = _license_fields_from_page(page)
             if not _add(
                 DiscoveryHit(
                     url=url,
@@ -339,6 +419,11 @@ def expand_seeds(
                     source="commons",
                     kind="file" if title.lower().startswith("file:") else "page",
                     title=title,
+                    seed_category=root,
+                    license=meta.get("license") or "",
+                    attribution=meta.get("attribution") or "",
+                    creator=meta.get("creator") or "",
+                    credit=meta.get("credit") or "",
                 )
             ):
                 break
@@ -407,18 +492,32 @@ def harvest_discover(
             return f"error: run #{run_id} not found (or database unavailable)"
         store.set_run_status(int(run_id), "running")
 
-    batch_by_seed: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    batch_by_key: dict[tuple, list[tuple[str, int]]] = {}
     for hit in result.hits:
-        key = (hit.seed or "", hit.source or "discover")
-        batch_by_seed.setdefault(key, []).append((hit.url, 0))
+        key = (
+            hit.seed or "",
+            hit.seed_category or "",
+            hit.source or "discover",
+            hit.license or "",
+            hit.attribution or "",
+            hit.creator or "",
+            hit.credit or "",
+        )
+        batch_by_key.setdefault(key, []).append((hit.url, 0))
 
     enqueued = 0
-    for (seed, source), urls in batch_by_seed.items():
+    for key, urls in batch_by_key.items():
+        seed, seed_category, source, license_, attribution, creator, credit = key
         enqueued += store.enqueue_urls(
             int(run_id),
             urls,
             seed=seed or None,
+            seed_category=seed_category or None,
             discovery_source=source,
+            license=license_ or None,
+            attribution=attribution or None,
+            creator=creator or None,
+            credit=credit or None,
         )
 
     n_names = len([n for n in (names or []) if n])

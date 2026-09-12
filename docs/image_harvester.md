@@ -10,7 +10,33 @@ content-addressed in S3 (or a local filesystem backend), writes rich
 **local OpenCV focus analysis** (default focus=`human` — faces/people).
 
 Image pixels are **never** sent to an external vision/AI API. The optional
-text-only LLM summary pass over alt/caption/nearby text is unchanged.
+text-only LLM summary pass (``IMAGE_HARVEST_SUMMARY_ENABLED``) compresses
+alt/caption/nearby text into a short description **and** structured
+``person_names`` / ``person_roles`` / ``context`` — still never the image
+itself. An offline heuristic always fills those fields even when the LLM
+pass is disabled.
+
+## Person names, context, identity, provenance
+
+Every occurrence stores structured, queryable fields (plus the raw text
+already FTS-indexed):
+
+| Field | Meaning |
+|---|---|
+| `person_names` / `person_roles` | Named people + honorifics/roles from surrounding TEXT |
+| `context` | What they are doing / why they appear |
+| `page_title`, `site_name`, `section`, `page_topic` | Source identity |
+| `seed`, `seed_category`, `discovery_source` | Which discovery seed led here (NULL for link-followed pages) |
+| `license`, `attribution`, `creator`, `credit` | Commons/Wikipedia extmetadata when available |
+| `names_source` | `heuristic` \| `llm` \| `merged` |
+
+`images.person_names` is a roll-up across occurrences; `has_named_person`
+flags images that have at least one name. Search filters:
+`person_name`, `has_named_person`, `seed`, `seed_category`,
+`discovery_source`, `page_topic`. FTS also covers `person_names` + `context`.
+
+Face/people detection stays **local OpenCV only** — no face recognition or
+vision API identifies who is in the photo.
 
 ## Two-store split
 
@@ -62,10 +88,10 @@ runs on every schema ensure.
 | `analyze_images` | Backfill local focus analysis (`run_id`, `limit`, `focus`, `only_unanalyzed`) |
 | `run_status` / `list_runs` | Progress and history |
 | `resume_run` / `cancel_run` | Lease-based resumability; cooperative cancel |
-| `list_images` / `get_image` | Browse corpus; filters: `is_human`, `focus`, `min_people_score`, `min_face_count`, `has_faces` |
-| `search_metadata` | Postgres FTS + the same focus filters |
-| `stats` / `dedupe_report` | Counts, human/face breakdown, people_score buckets, top hosts, mime/kind |
-| `export_manifest` | jsonl/csv dump of a run's occurrences |
+| `list_images` / `get_image` | Browse corpus; filters: `is_human`, `focus`, `min_people_score`, `min_face_count`, `has_faces`, `person_name`, `has_named_person`, `seed`, `seed_category`, `discovery_source`, `page_topic` |
+| `search_metadata` | Postgres FTS (+ names/context) and the same filters; `person_name` / `seed` work without a free-text `query` |
+| `stats` / `dedupe_report` | Counts, human/face breakdown, top person names, named-person share, people_score buckets, top hosts, mime/kind |
+| `export_manifest` | jsonl/csv dump of a run's occurrences (includes names/context/seed/license) |
 
 ## Env vars (names only)
 
@@ -75,7 +101,9 @@ See `.env.example` for the full commented list. Important ones:
 - `IMAGE_HARVEST_AWS_ACCOUNT` or `IMAGE_HARVEST_AWS_PROFILE`
 - `IMAGE_HARVEST_FOCUS=human`, furniture filter knobs, discovery RPS/max pages
 - Politeness: `IMAGE_HARVEST_HOST_RPS`, concurrency, timeouts, `IMAGE_HARVEST_UA_CONTACT`
-- Optional text summary: `IMAGE_HARVEST_SUMMARY_ENABLED` (default false)
+- Optional text summary: `IMAGE_HARVEST_SUMMARY_ENABLED` (default false) —
+  text-only structured JSON (`description`, `person_names`, `person_roles`,
+  `context`) merged with the offline heuristic; never sends pixels
 - Reuses existing `DATABASE_URL` (writes **only** the `image_harvest` schema)
 
 ## Politeness
