@@ -201,12 +201,151 @@ def test_identity_migration_sql_idempotent():
     cur = MagicMock()
     harvest_store._migrate_identity_columns(cur)
     harvest_store._migrate_identity_columns(cur)
-    # Called many statements twice (columns + indexes + FTS drop/create).
+    # Called many statements twice (columns + indexes + FTS drop/create),
+    # each under SAVEPOINT + RELEASE.
     assert cur.execute.call_count >= 40
     joined = " ".join(str(c.args[0]) for c in cur.execute.call_args_list if c.args)
     assert "person_names" in joined
     assert "occ_fts_idx" in joined
-    assert "array_to_string(person_names" in joined or "person_names" in joined
+    assert "arr_to_text" in joined
+
+
+def test_fts_index_ddl_has_no_non_immutable_array_to_string():
+    """CREATE INDEX expressions must not use bare array_to_string (STABLE)."""
+    fts = harvest_store._OCC_FTS_INDEX_SQL
+    assert "CREATE INDEX" in fts
+    assert "to_tsvector('english'" in fts
+    # Bare array_to_string in the index expression is the production failure.
+    assert "array_to_string(" not in fts
+    assert "image_harvest.arr_to_text(person_names)" in fts
+    # Helper itself may wrap array_to_string, but must be marked IMMUTABLE.
+    fn = harvest_store._ARR_TO_TEXT_FN_SQL
+    assert "IMMUTABLE" in fn
+    assert "array_to_string" in fn
+    # Every CREATE INDEX emitted by identity/focus migrations: no bare
+    # array_to_string / one-arg to_tsvector in the index expression.
+    for stmt in (
+        harvest_store._FOCUS_INDEX_STATEMENTS
+        + harvest_store._IDENTITY_INDEX_STATEMENTS
+        + [harvest_store._OCC_FTS_INDEX_SQL]
+    ):
+        assert "array_to_string(" not in stmt
+        assert "to_tsvector(" not in stmt or "to_tsvector('english'" in stmt
+
+
+def test_ddl_loop_continues_past_failing_statement():
+    """A failing CREATE INDEX must not block later/prior ALTERs (savepoints)."""
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self.executed: list[str] = []
+            self._fail_on = "CREATE INDEX IF NOT EXISTS boom_idx"
+
+        def execute(self, sql, params=None):
+            text = sql if isinstance(sql, str) else str(sql)
+            self.executed.append(text)
+            if text.startswith("SAVEPOINT") or text.startswith("RELEASE") or text.startswith(
+                "ROLLBACK TO"
+            ):
+                return
+            if self._fail_on in text:
+                raise RuntimeError(
+                    "functions in index expression must be marked IMMUTABLE"
+                )
+
+    statements = [
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS person_names TEXT[]",
+        "CREATE INDEX IF NOT EXISTS boom_idx ON image_harvest.images (person_names)",
+        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS has_named_person BOOLEAN NOT NULL DEFAULT false",
+    ]
+    cur = FakeCursor()
+    failures = harvest_store._run_ddl_statements(cur, statements, label="test")
+    assert len(failures) == 1
+    assert "boom_idx" in failures[0]
+    assert "IMMUTABLE" in failures[0]
+    # Both ALTERs ran despite the middle index failing.
+    alters = [s for s in cur.executed if s.startswith("ALTER TABLE")]
+    assert len(alters) == 2
+    assert any("person_names" in s for s in alters)
+    assert any("has_named_person" in s for s in alters)
+    assert any(s.startswith("ROLLBACK TO SAVEPOINT") for s in cur.executed)
+
+
+def test_ensure_schema_retries_after_partial_failure(monkeypatch):
+    """Partial DDL failure must leave _schema_ready False so the next connect retries."""
+    harvest_store._schema_ready = False
+    harvest_store._schema_failures = []
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.commits = 0
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            text = sql if isinstance(sql, str) else str(sql)
+            if "pg_advisory_xact_lock" in text:
+                return
+            if "occ_fts_idx" in text and "CREATE INDEX" in text.upper():
+                raise RuntimeError(
+                    "functions in index expression must be marked IMMUTABLE"
+                )
+
+        def fetchone(self):
+            return None
+
+        def commit(self):
+            self.commits += 1
+
+    # Drive ensure via the real migrators but a cursor that fails only on FTS create.
+    # Patch _run_ddl_statements' inner path by using a conn whose cursor fails on FTS.
+    real_run = harvest_store._run_ddl_statements
+
+    def run_with_fail(cur, statements, *, label):
+        # Use a wrapper cursor that fails on the FTS create only.
+        class Wrap:
+            def execute(self, sql, params=None):
+                text = sql if isinstance(sql, str) else str(sql)
+                if text.startswith("SAVEPOINT") or text.startswith("RELEASE") or text.startswith(
+                    "ROLLBACK TO"
+                ):
+                    return
+                if "CREATE INDEX IF NOT EXISTS occ_fts_idx" in " ".join(text.split()):
+                    raise RuntimeError(
+                        "functions in index expression must be marked IMMUTABLE"
+                    )
+                return None
+
+            def fetchone(self):
+                return None
+
+        return real_run(Wrap(), statements, label=label)
+
+    monkeypatch.setattr(harvest_store, "_run_ddl_statements", run_with_fail)
+    # Also stub occ_upsert so it doesn't need a real fetchone path beyond Wrap.
+    monkeypatch.setattr(
+        harvest_store, "_migrate_occ_upsert_idx", lambda cur: []
+    )
+
+    conn = FakeConn()
+    # Bypass bootstrap body by making _SCHEMA_STATEMENTS empty for this test.
+    monkeypatch.setattr(harvest_store, "_SCHEMA_STATEMENTS", [])
+    harvest_store._ensure_schema(conn)
+    assert harvest_store._schema_ready is False
+    assert conn.commits == 1
+    assert any("occ_fts_idx" in f or "IMMUTABLE" in f for f in harvest_store._schema_failures)
+
+    # A second ensure still attempts (not permanently poisoned).
+    harvest_store._ensure_schema(conn)
+    assert harvest_store._schema_ready is False
+    assert conn.commits == 2
 
 
 def test_ensure_schema_calls_identity_migration():

@@ -176,10 +176,52 @@ CREATE TABLE IF NOT EXISTS image_harvest.similar (
 CREATE INDEX IF NOT EXISTS similar_dist_idx ON image_harvest.similar (method, distance);
 """
 
+# Split bootstrap DDL so one bad statement cannot abort the whole batch.
+# Comments and blank lines are dropped; each statement is one execute.
+def _split_sql_statements(blob: str) -> list[str]:
+    parts: list[str] = []
+    for raw in blob.split(";"):
+        lines = []
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("--"):
+                continue
+            lines.append(line)
+        stmt = "\n".join(lines).strip()
+        if stmt:
+            parts.append(stmt)
+    return parts
+
+
+_SCHEMA_STATEMENTS = _split_sql_statements(_SCHEMA)
+
+# IMMUTABLE wrapper: bare array_to_string is STABLE and cannot appear in an
+# index expression ("functions in index expression must be marked IMMUTABLE").
+_ARR_TO_TEXT_FN_SQL = """
+CREATE OR REPLACE FUNCTION image_harvest.arr_to_text(p text[])
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$ SELECT COALESCE(array_to_string(p, ' '), '') $$
+""".strip()
+
+# FTS vector after identity columns exist. Uses arr_to_text (IMMUTABLE) —
+# never bare array_to_string. Explicit regconfig keeps to_tsvector IMMUTABLE.
+_OCC_FTS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS occ_fts_idx ON image_harvest.occurrences
+USING gin (to_tsvector('english',
+    coalesce(alt,'')||' '||coalesce(title,'')||' '||coalesce(figcaption,'')||' '||
+    coalesce(caption,'')||' '||coalesce(nearby_text,'')||' '||coalesce(filename,'')||' '||
+    coalesce(context,'')||' '||image_harvest.arr_to_text(person_names)))
+""".strip()
+
 _last_failure: str | None = None
 _schema_ready = False
 _schema_lock = threading.Lock()
 _SCHEMA_LOCK_KEY = 727001
+# Last schema-ensure failures (statement previews); cleared on a clean run.
+_schema_failures: list[str] = []
 
 
 def _note_failure(exc: Exception) -> None:
@@ -198,169 +240,249 @@ def _note_success() -> None:
         print("[image_harvest.store] store is reachable again.", file=sys.stderr)
 
 
+def _stmt_preview(stmt: str, limit: int = 140) -> str:
+    return " ".join(stmt.split())[:limit]
+
+
+def _run_ddl_statements(cur, statements: list[str], *, label: str) -> list[str]:
+    """Execute each DDL under a savepoint so one failure cannot roll back others.
+
+    Returns human-readable failure lines (empty on full success). ALTERs that
+    already succeeded stay in the open transaction for the final commit.
+    """
+    failures: list[str] = []
+    for stmt in statements:
+        preview = _stmt_preview(stmt)
+        try:
+            cur.execute("SAVEPOINT image_harvest_ddl")
+            cur.execute(stmt)
+            cur.execute("RELEASE SAVEPOINT image_harvest_ddl")
+        except Exception as exc:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT image_harvest_ddl")
+            except Exception:
+                pass
+            summary = (str(exc).strip().splitlines() or [str(exc)])[0]
+            msg = f"{label}: {preview} — {summary}"
+            failures.append(msg)
+            print(
+                f"[image_harvest.store] warning: DDL failed — {msg}",
+                file=sys.stderr,
+            )
+    return failures
+
+
 # Additive focus/human analysis columns — nullable so a live crawler keeps
 # working across the migration. CREATE TABLE IF NOT EXISTS will NOT add these
 # to an existing table, so this runs every schema-ensure.
-def _migrate_focus_columns(cur) -> None:
-    """Idempotent ADD COLUMN / CREATE INDEX for focus analysis + discovery."""
-    for stmt in (
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS analyzed_at TIMESTAMPTZ",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus TEXT",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus_score REAL",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus_hit BOOLEAN",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS face_count INTEGER",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS face_boxes JSONB",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS largest_face_ratio REAL",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS is_human BOOLEAN DEFAULT false",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS people_score REAL",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS detector TEXT",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS visual_error TEXT",
-        "CREATE INDEX IF NOT EXISTS images_is_human_idx ON image_harvest.images (is_human) WHERE is_human IS TRUE",
-        "CREATE INDEX IF NOT EXISTS images_focus_hit_idx ON image_harvest.images (focus, focus_hit) WHERE focus_hit IS TRUE",
-        "CREATE INDEX IF NOT EXISTS images_people_score_idx ON image_harvest.images (people_score DESC NULLS LAST)",
-        "CREATE INDEX IF NOT EXISTS images_unanalyzed_idx ON image_harvest.images (analyzed_at NULLS FIRST)",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed TEXT",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS discovery_source TEXT",
-        "CREATE INDEX IF NOT EXISTS urls_discovery_idx ON image_harvest.urls (discovery_source) WHERE discovery_source IS NOT NULL",
-    ):
-        cur.execute(stmt)
+# Indexes are plain column btree/partial — no non-IMMUTABLE expressions.
+_FOCUS_ALTER_STATEMENTS = [
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS analyzed_at TIMESTAMPTZ",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus TEXT",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus_score REAL",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS focus_hit BOOLEAN",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS face_count INTEGER",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS face_boxes JSONB",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS largest_face_ratio REAL",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS is_human BOOLEAN DEFAULT false",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS people_score REAL",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS detector TEXT",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS visual_error TEXT",
+    "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed TEXT",
+    "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS discovery_source TEXT",
+]
+
+_FOCUS_INDEX_STATEMENTS = [
+    "CREATE INDEX IF NOT EXISTS images_is_human_idx ON image_harvest.images (is_human) WHERE is_human IS TRUE",
+    "CREATE INDEX IF NOT EXISTS images_focus_hit_idx ON image_harvest.images (focus, focus_hit) WHERE focus_hit IS TRUE",
+    "CREATE INDEX IF NOT EXISTS images_people_score_idx ON image_harvest.images (people_score DESC NULLS LAST)",
+    "CREATE INDEX IF NOT EXISTS images_unanalyzed_idx ON image_harvest.images (analyzed_at NULLS FIRST)",
+    "CREATE INDEX IF NOT EXISTS urls_discovery_idx ON image_harvest.urls (discovery_source) WHERE discovery_source IS NOT NULL",
+]
+
+
+def _migrate_focus_columns(cur) -> list[str]:
+    """Idempotent ADD COLUMN / CREATE INDEX for focus analysis + discovery.
+
+    ALTERs always run before indexes. Returns per-statement failure messages.
+    """
+    failures = _run_ddl_statements(cur, _FOCUS_ALTER_STATEMENTS, label="focus.alter")
+    failures.extend(
+        _run_ddl_statements(cur, _FOCUS_INDEX_STATEMENTS, label="focus.index")
+    )
+    return failures
 
 
 # Person names / context / source identity / seed / provenance on occurrences
 # (+ roll-up on images). Nullable/defaulted so the live crawler and legacy
 # rows keep working. Safe to re-run on a DB with ~thousands of image rows.
-def _migrate_identity_columns(cur) -> None:
-    """Idempotent ADD COLUMN / CREATE INDEX for person/context/provenance."""
-    for stmt in (
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_names TEXT[]",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_roles TEXT[]",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS context TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS names_source TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_title TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS site_name TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS section TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_topic TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed_category TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS discovery_source TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS license TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS attribution TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS creator TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS credit TEXT",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS summary_json JSONB",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS person_names TEXT[]",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS has_named_person BOOLEAN NOT NULL DEFAULT false",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed_category TEXT",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS license TEXT",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS attribution TEXT",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS creator TEXT",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS credit TEXT",
-        "CREATE INDEX IF NOT EXISTS occ_person_names_gin ON image_harvest.occurrences USING gin (person_names)",
-        "CREATE INDEX IF NOT EXISTS images_person_names_gin ON image_harvest.images USING gin (person_names)",
-        "CREATE INDEX IF NOT EXISTS occ_seed_idx ON image_harvest.occurrences (seed)",
-        "CREATE INDEX IF NOT EXISTS occ_seed_category_idx ON image_harvest.occurrences (seed_category)",
-        "CREATE INDEX IF NOT EXISTS occ_discovery_source_idx ON image_harvest.occurrences (discovery_source)",
-        "CREATE INDEX IF NOT EXISTS images_has_named_person_idx ON image_harvest.images (has_named_person)",
-        "CREATE INDEX IF NOT EXISTS urls_seed_category_idx ON image_harvest.urls (seed_category) WHERE seed_category IS NOT NULL",
-    ):
-        cur.execute(stmt)
-    # Recreate FTS index to include person_names + context (expression indexes
-    # aren't altered in place; DROP + CREATE IF NOT EXISTS is idempotent).
-    cur.execute("DROP INDEX IF EXISTS image_harvest.occ_fts_idx")
-    cur.execute(
-        """
-        CREATE INDEX IF NOT EXISTS occ_fts_idx ON image_harvest.occurrences
-        USING gin (to_tsvector('english',
-            coalesce(alt,'')||' '||coalesce(title,'')||' '||coalesce(figcaption,'')||' '||
-            coalesce(caption,'')||' '||coalesce(nearby_text,'')||' '||coalesce(filename,'')||' '||
-            coalesce(context,'')||' '||coalesce(array_to_string(person_names, ' '),'')))
-        """
+_IDENTITY_ALTER_STATEMENTS = [
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_names TEXT[]",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_roles TEXT[]",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS context TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS names_source TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_title TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS site_name TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS section TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_topic TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed_category TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS discovery_source TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS license TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS attribution TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS creator TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS credit TEXT",
+    "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS summary_json JSONB",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS person_names TEXT[]",
+    "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS has_named_person BOOLEAN NOT NULL DEFAULT false",
+    "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed_category TEXT",
+    "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS license TEXT",
+    "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS attribution TEXT",
+    "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS creator TEXT",
+    "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS credit TEXT",
+]
+
+_IDENTITY_INDEX_STATEMENTS = [
+    "CREATE INDEX IF NOT EXISTS occ_person_names_gin ON image_harvest.occurrences USING gin (person_names)",
+    "CREATE INDEX IF NOT EXISTS images_person_names_gin ON image_harvest.images USING gin (person_names)",
+    "CREATE INDEX IF NOT EXISTS occ_seed_idx ON image_harvest.occurrences (seed)",
+    "CREATE INDEX IF NOT EXISTS occ_seed_category_idx ON image_harvest.occurrences (seed_category)",
+    "CREATE INDEX IF NOT EXISTS occ_discovery_source_idx ON image_harvest.occurrences (discovery_source)",
+    "CREATE INDEX IF NOT EXISTS images_has_named_person_idx ON image_harvest.images (has_named_person)",
+    "CREATE INDEX IF NOT EXISTS urls_seed_category_idx ON image_harvest.urls (seed_category) WHERE seed_category IS NOT NULL",
+]
+
+
+def _migrate_identity_columns(cur) -> list[str]:
+    """Idempotent ADD COLUMN / CREATE INDEX for person/context/provenance.
+
+    Order is deliberate: ALTERs first (must succeed even if indexes fail),
+    then the IMMUTABLE arr_to_text helper, then plain GIN/btree indexes, then
+    DROP+CREATE of the FTS expression index. Returns failure messages.
+    """
+    failures = _run_ddl_statements(
+        cur, _IDENTITY_ALTER_STATEMENTS, label="identity.alter"
     )
+    failures.extend(
+        _run_ddl_statements(cur, [_ARR_TO_TEXT_FN_SQL], label="identity.fn")
+    )
+    failures.extend(
+        _run_ddl_statements(cur, _IDENTITY_INDEX_STATEMENTS, label="identity.index")
+    )
+    # Recreate FTS to include person_names + context (expression indexes
+    # aren't altered in place; DROP + CREATE IF NOT EXISTS is idempotent).
+    failures.extend(
+        _run_ddl_statements(
+            cur,
+            [
+                "DROP INDEX IF EXISTS image_harvest.occ_fts_idx",
+                _OCC_FTS_INDEX_SQL,
+            ],
+            label="identity.fts",
+        )
+    )
+    return failures
 
 
 # Kept for tests / docs that grep the migration surface.
 _FOCUS_COLUMNS_SQL = "\n".join(
-    [
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS analyzed_at TIMESTAMPTZ;",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS is_human BOOLEAN DEFAULT false;",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS people_score REAL;",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS seed TEXT;",
-        "ALTER TABLE image_harvest.urls ADD COLUMN IF NOT EXISTS discovery_source TEXT;",
-        "CREATE INDEX IF NOT EXISTS images_is_human_idx ON image_harvest.images (is_human);",
-    ]
+    s + ("" if s.rstrip().endswith(";") else ";")
+    for s in (_FOCUS_ALTER_STATEMENTS + _FOCUS_INDEX_STATEMENTS)
 )
 
 _IDENTITY_COLUMNS_SQL = "\n".join(
-    [
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_names TEXT[];",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS person_roles TEXT[];",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS context TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS names_source TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_title TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS site_name TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS section TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS page_topic TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS seed_category TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS discovery_source TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS license TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS attribution TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS creator TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS credit TEXT;",
-        "ALTER TABLE image_harvest.occurrences ADD COLUMN IF NOT EXISTS summary_json JSONB;",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS person_names TEXT[];",
-        "ALTER TABLE image_harvest.images ADD COLUMN IF NOT EXISTS has_named_person BOOLEAN NOT NULL DEFAULT false;",
-        "CREATE INDEX IF NOT EXISTS occ_person_names_gin ON image_harvest.occurrences USING gin (person_names);",
-        "CREATE INDEX IF NOT EXISTS images_person_names_gin ON image_harvest.images USING gin (person_names);",
-        "CREATE INDEX IF NOT EXISTS occ_seed_idx ON image_harvest.occurrences (seed);",
-        "CREATE INDEX IF NOT EXISTS images_has_named_person_idx ON image_harvest.images (has_named_person);",
-    ]
+    s + ("" if s.rstrip().endswith(";") else ";")
+    for s in (
+        _IDENTITY_ALTER_STATEMENTS
+        + [_ARR_TO_TEXT_FN_SQL, _OCC_FTS_INDEX_SQL]
+        + _IDENTITY_INDEX_STATEMENTS
+    )
 )
 
 
-def _migrate_occ_upsert_idx(cur) -> None:
+def _migrate_occ_upsert_idx(cur) -> list[str]:
     """Replace a pre-md5 ``occ_upsert_idx`` if the live DB still has one.
 
     ``CREATE ... IF NOT EXISTS`` will not rewrite an existing index, and the
     old definition indexed raw ``image_url`` — long URLs exceed the btree
     row-size limit and silently drop occurrences. Idempotent: no-op when the
-    index is absent or already uses ``md5``.
+    index is absent or already uses ``md5``. md5()/COALESCE are IMMUTABLE.
     """
-    cur.execute(
-        """
-        SELECT indexdef FROM pg_indexes
-        WHERE schemaname = 'image_harvest' AND indexname = 'occ_upsert_idx'
-        """
-    )
-    row = cur.fetchone()
+    failures: list[str] = []
+    try:
+        cur.execute("SAVEPOINT image_harvest_ddl")
+        cur.execute(
+            """
+            SELECT indexdef FROM pg_indexes
+            WHERE schemaname = 'image_harvest' AND indexname = 'occ_upsert_idx'
+            """
+        )
+        row = cur.fetchone()
+        cur.execute("RELEASE SAVEPOINT image_harvest_ddl")
+    except Exception as exc:
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT image_harvest_ddl")
+        except Exception:
+            pass
+        summary = (str(exc).strip().splitlines() or [str(exc)])[0]
+        msg = f"occ_upsert.select — {summary}"
+        failures.append(msg)
+        print(
+            f"[image_harvest.store] warning: DDL failed — {msg}",
+            file=sys.stderr,
+        )
+        return failures
     if not row:
-        return
+        return failures
     indexdef = row[0] or ""
     if "md5" in indexdef.lower():
-        return
-    cur.execute("DROP INDEX IF EXISTS image_harvest.occ_upsert_idx")
-    cur.execute(
-        """
-        CREATE UNIQUE INDEX IF NOT EXISTS occ_upsert_idx ON image_harvest.occurrences
-            (run_id, page_id, source_kind, (md5(image_url)), (COALESCE(position, -1)))
-        """
+        return failures
+    return _run_ddl_statements(
+        cur,
+        [
+            "DROP INDEX IF EXISTS image_harvest.occ_upsert_idx",
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS occ_upsert_idx ON image_harvest.occurrences
+                (run_id, page_id, source_kind, (md5(image_url)), (COALESCE(position, -1)))
+            """.strip(),
+        ],
+        label="occ_upsert",
     )
 
 
 def _ensure_schema(conn) -> None:
-    global _schema_ready
+    """Apply bootstrap + additive migrations with per-statement isolation.
+
+    Successful ALTERs are always committed even if a later CREATE INDEX fails.
+    On any statement failure ``_schema_ready`` stays False so the next
+    ``_connect()`` retries (a live crawler is never permanently poisoned).
+    Does not raise for individual DDL failures — the connection remains usable.
+    """
+    global _schema_ready, _schema_failures
     if _schema_ready:
         return
     with _schema_lock:
         if _schema_ready:
             return
+        failures: list[str] = []
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
-            cur.execute(_SCHEMA)
-            _migrate_occ_upsert_idx(cur)
-            _migrate_focus_columns(cur)
-            _migrate_identity_columns(cur)
+            failures.extend(
+                _run_ddl_statements(cur, _SCHEMA_STATEMENTS, label="bootstrap")
+            )
+            failures.extend(_migrate_occ_upsert_idx(cur))
+            failures.extend(_migrate_focus_columns(cur))
+            failures.extend(_migrate_identity_columns(cur))
         conn.commit()
+        _schema_failures = list(failures)
+        if failures:
+            print(
+                f"[image_harvest.store] warning: schema ensure incomplete "
+                f"({len(failures)} statement(s) failed); will retry on next connect",
+                file=sys.stderr,
+            )
+            # Leave _schema_ready False so the next _connect() re-runs ensure.
+            return
         _schema_ready = True
 
 
