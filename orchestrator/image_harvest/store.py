@@ -174,6 +174,37 @@ CREATE TABLE IF NOT EXISTS image_harvest.similar (
     CHECK (sha_a < sha_b)
 );
 CREATE INDEX IF NOT EXISTS similar_dist_idx ON image_harvest.similar (method, distance);
+
+-- Name-seed queue for the continuous Indian-name → image discovery loop.
+CREATE TABLE IF NOT EXISTS image_harvest.name_seeds (
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    name_key        TEXT NOT NULL UNIQUE,
+    gender          TEXT,
+    region          TEXT,
+    occupation      TEXT,
+    source          TEXT NOT NULL DEFAULT 'llm',
+    qid             TEXT,
+    status          TEXT NOT NULL DEFAULT 'queued',
+    priority        INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    hits            INTEGER NOT NULL DEFAULT 0,
+    notes           TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS name_seeds_claim_idx
+    ON image_harvest.name_seeds (status, priority DESC, id);
+CREATE INDEX IF NOT EXISTS name_seeds_source_idx ON image_harvest.name_seeds (source);
+CREATE INDEX IF NOT EXISTS name_seeds_qid_idx
+    ON image_harvest.name_seeds (qid) WHERE qid IS NOT NULL;
+
+-- Opaque key/value state for the continuous harvest loop (offsets, cursors).
+CREATE TABLE IF NOT EXISTS image_harvest.loop_state (
+    key             TEXT PRIMARY KEY,
+    value           JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 # Split bootstrap DDL so one bad statement cannot abort the whole batch.
@@ -570,6 +601,55 @@ def _migrate_occ_upsert_idx(cur) -> list[str]:
     )
 
 
+# Name-seed queue + loop_state — additive so a live DB whose bootstrap ran
+# before these tables existed still picks them up on the next ensure.
+_NAME_LOOP_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS image_harvest.name_seeds (
+        id              BIGSERIAL PRIMARY KEY,
+        name            TEXT NOT NULL,
+        name_key        TEXT NOT NULL UNIQUE,
+        gender          TEXT,
+        region          TEXT,
+        occupation      TEXT,
+        source          TEXT NOT NULL DEFAULT 'llm',
+        qid             TEXT,
+        status          TEXT NOT NULL DEFAULT 'queued',
+        priority        INTEGER NOT NULL DEFAULT 0,
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        hits            INTEGER NOT NULL DEFAULT 0,
+        notes           TEXT,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_used_at    TIMESTAMPTZ
+    )
+    """.strip(),
+    """
+    CREATE INDEX IF NOT EXISTS name_seeds_claim_idx
+        ON image_harvest.name_seeds (status, priority DESC, id)
+    """.strip(),
+    """
+    CREATE INDEX IF NOT EXISTS name_seeds_source_idx
+        ON image_harvest.name_seeds (source)
+    """.strip(),
+    """
+    CREATE INDEX IF NOT EXISTS name_seeds_qid_idx
+        ON image_harvest.name_seeds (qid) WHERE qid IS NOT NULL
+    """.strip(),
+    """
+    CREATE TABLE IF NOT EXISTS image_harvest.loop_state (
+        key             TEXT PRIMARY KEY,
+        value           JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """.strip(),
+]
+
+
+def _migrate_name_loop(cur) -> list[str]:
+    """Idempotent CREATE for name_seeds + loop_state (continuous name loop)."""
+    return _run_ddl_statements(cur, _NAME_LOOP_STATEMENTS, label="name_loop")
+
+
 def _ensure_schema(conn) -> None:
     """Apply bootstrap + additive migrations with per-statement isolation.
 
@@ -593,6 +673,7 @@ def _ensure_schema(conn) -> None:
             failures.extend(_migrate_occ_upsert_idx(cur))
             failures.extend(_migrate_focus_columns(cur))
             failures.extend(_migrate_identity_columns(cur))
+            failures.extend(_migrate_name_loop(cur))
         conn.commit()
         _schema_failures = list(failures)
         if failures:
@@ -2211,5 +2292,297 @@ def occurrences_needing_summary(run_id: int, limit: int = 50) -> list[dict]:
     except Exception as exc:
         _note_failure(exc)
         return []
+    finally:
+        conn.close()
+
+
+# ── name_seeds / loop_state (continuous Indian-name discovery loop) ───
+
+
+def _name_key(name: str) -> str:
+    return " ".join((name or "").strip().split()).casefold()
+
+
+def add_name_seeds(rows: list[dict]) -> dict:
+    """Insert name seeds. Returns ``{inserted, dup, skipped}``.
+
+    ``ON CONFLICT (name_key) DO NOTHING`` — duplicates count as ``dup``.
+    Rows lacking a usable name are ``skipped``.
+    """
+    out = {"inserted": 0, "dup": 0, "skipped": 0}
+    if not rows:
+        return out
+    conn = _connect()
+    if conn is None:
+        out["skipped"] = len(rows)
+        return out
+    try:
+        with conn.cursor() as cur:
+            for row in rows:
+                name = " ".join(str(row.get("name") or "").split()).strip()
+                if not name:
+                    out["skipped"] += 1
+                    continue
+                key = _name_key(name)
+                cur.execute(
+                    """
+                    INSERT INTO image_harvest.name_seeds
+                        (name, name_key, gender, region, occupation, source, qid,
+                         status, priority, notes)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (name_key) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        name,
+                        key,
+                        (row.get("gender") or None),
+                        (row.get("region") or None),
+                        (row.get("occupation") or None),
+                        (row.get("source") or "llm"),
+                        (row.get("qid") or None),
+                        (row.get("status") or "queued"),
+                        int(row.get("priority") or 0),
+                        (row.get("notes") or None),
+                    ),
+                )
+                if cur.fetchone():
+                    out["inserted"] += 1
+                else:
+                    out["dup"] += 1
+        conn.commit()
+        return out
+    except Exception as exc:
+        _note_store_exc(exc, context="add_name_seeds")
+        out["skipped"] = max(out["skipped"], len(rows) - out["inserted"] - out["dup"])
+        return out
+    finally:
+        conn.close()
+
+
+def claim_name_seeds(
+    n: int,
+    *,
+    statuses: tuple[str, ...] = ("queued",),
+    mark: str = "claimed",
+) -> list[dict]:
+    """Atomically claim up to ``n`` name seeds (FOR UPDATE SKIP LOCKED)."""
+    n = max(0, int(n))
+    if n <= 0:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    status_list = tuple(s for s in statuses if s) or ("queued",)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE image_harvest.name_seeds AS ns
+                SET status = %s,
+                    attempts = attempts + 1,
+                    last_used_at = now()
+                WHERE ns.id IN (
+                    SELECT id FROM image_harvest.name_seeds
+                    WHERE status = ANY(%s)
+                    ORDER BY priority DESC, id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING id, name, name_key, gender, region, occupation, source,
+                          qid, status, priority, attempts, hits, notes,
+                          created_at, last_used_at
+                """,
+                (mark, list(status_list), n),
+            )
+            cols = [d.name for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        conn.commit()
+        return rows
+    except Exception as exc:
+        _note_store_exc(exc, context="claim_name_seeds")
+        return []
+    finally:
+        conn.close()
+
+
+def finish_name_seed(
+    name_or_id: str | int,
+    *,
+    status: str,
+    hits: int,
+    notes: str | None = None,
+) -> bool:
+    """Mark a claimed/used seed finished (``used`` / ``rejected`` / …)."""
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            if isinstance(name_or_id, int) or (
+                isinstance(name_or_id, str) and name_or_id.isdigit()
+            ):
+                cur.execute(
+                    """
+                    UPDATE image_harvest.name_seeds
+                    SET status = %s, hits = %s, notes = COALESCE(%s, notes),
+                        last_used_at = now()
+                    WHERE id = %s
+                    """,
+                    (status, int(hits), notes, int(name_or_id)),
+                )
+            else:
+                key = _name_key(str(name_or_id))
+                cur.execute(
+                    """
+                    UPDATE image_harvest.name_seeds
+                    SET status = %s, hits = %s, notes = COALESCE(%s, notes),
+                        last_used_at = now()
+                    WHERE name_key = %s
+                    """,
+                    (status, int(hits), notes, key),
+                )
+            ok = (cur.rowcount or 0) > 0
+        conn.commit()
+        return ok
+    except Exception as exc:
+        _note_store_exc(exc, context="finish_name_seed")
+        return False
+    finally:
+        conn.close()
+
+
+def name_seed_stats() -> dict:
+    """Counts by status/source, top regions/occupations, total hits."""
+    empty = {
+        "by_status": {},
+        "by_source": {},
+        "top_regions": [],
+        "top_occupations": [],
+        "total_hits": 0,
+        "total": 0,
+    }
+    conn = _connect()
+    if conn is None:
+        return empty
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, COUNT(*) FROM image_harvest.name_seeds GROUP BY status"
+            )
+            by_status = {r[0]: int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                "SELECT source, COUNT(*) FROM image_harvest.name_seeds GROUP BY source"
+            )
+            by_source = {r[0]: int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                """
+                SELECT region, COUNT(*) AS c FROM image_harvest.name_seeds
+                WHERE region IS NOT NULL AND region <> ''
+                GROUP BY region ORDER BY c DESC LIMIT 10
+                """
+            )
+            top_regions = [{"region": r[0], "count": int(r[1])} for r in cur.fetchall()]
+            cur.execute(
+                """
+                SELECT occupation, COUNT(*) AS c FROM image_harvest.name_seeds
+                WHERE occupation IS NOT NULL AND occupation <> ''
+                GROUP BY occupation ORDER BY c DESC LIMIT 10
+                """
+            )
+            top_occupations = [
+                {"occupation": r[0], "count": int(r[1])} for r in cur.fetchall()
+            ]
+            cur.execute(
+                "SELECT COALESCE(SUM(hits),0), COUNT(*) FROM image_harvest.name_seeds"
+            )
+            row = cur.fetchone() or (0, 0)
+        return {
+            "by_status": by_status,
+            "by_source": by_source,
+            "top_regions": top_regions,
+            "top_occupations": top_occupations,
+            "total_hits": int(row[0] or 0),
+            "total": int(row[1] or 0),
+        }
+    except Exception as exc:
+        _note_store_exc(exc, context="name_seed_stats")
+        return empty
+    finally:
+        conn.close()
+
+
+def loop_state_get(key: str) -> dict:
+    """Return the JSON object stored under ``key`` (empty dict if missing)."""
+    conn = _connect()
+    if conn is None:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT value FROM image_harvest.loop_state WHERE key = %s",
+                (key,),
+            )
+            row = cur.fetchone()
+        if not row or row[0] is None:
+            return {}
+        val = row[0]
+        if isinstance(val, dict):
+            return dict(val)
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        return {}
+    except Exception as exc:
+        _note_store_exc(exc, context="loop_state_get")
+        return {}
+    finally:
+        conn.close()
+
+
+def loop_state_set(key: str, value: dict, *, merge: bool = True) -> bool:
+    """Upsert loop_state. When ``merge``, shallow-merge onto the existing value."""
+    if not key:
+        return False
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            payload = dict(value or {})
+            if merge:
+                cur.execute(
+                    "SELECT value FROM image_harvest.loop_state WHERE key = %s",
+                    (key,),
+                )
+                row = cur.fetchone()
+                existing = row[0] if row else {}
+                if isinstance(existing, str):
+                    try:
+                        existing = json.loads(existing)
+                    except Exception:
+                        existing = {}
+                if not isinstance(existing, dict):
+                    existing = {}
+                merged = dict(existing)
+                merged.update(payload)
+                payload = merged
+            cur.execute(
+                """
+                INSERT INTO image_harvest.loop_state (key, value, updated_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (key) DO UPDATE
+                    SET value = EXCLUDED.value, updated_at = now()
+                """,
+                (key, _as_jsonb(payload)),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        _note_store_exc(exc, context="loop_state_set")
+        return False
     finally:
         conn.close()
