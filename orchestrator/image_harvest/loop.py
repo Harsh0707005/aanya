@@ -1,0 +1,951 @@
+"""Self-expanding, name-seeded image discovery loop.
+
+Continuously: refill Indian name seeds (LLM feedback + Wikidata enum +
+variants) → discover image URLs per name → enqueue into a bounded page-scope
+harvest run → persist loop state → sleep → repeat.
+
+TEXT-ONLY for any model call (delegates to ``namegen``). Image pixels/bytes
+never leave the machine for a vision API. Designed for exactly ONE crawler
+process per source IP — does not spawn parallel harvest runs.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from . import namegen, runner, sources, store
+from .namegen import NameSeed
+from .sources import SourceHit
+
+LOOP_STATE_KEY = "name_loop"
+
+# Round-robin Wikidata occupation QIDs (P106). ``None`` = no occupation filter.
+_OCCUPATION_QIDS: tuple[str | None, ...] = (
+    None,
+    "Q82955",  # politician
+    "Q33999",  # actor
+    "Q177220",  # singer
+    "Q36180",  # writer
+    "Q937857",  # association football player
+    "Q12299841",  # cricketer
+    "Q483501",  # artist
+    "Q37226",  # teacher
+    "Q212238",  # civil servant
+    "Q16533",  # judge
+    "Q1930187",  # journalist
+    "Q43845",  # businessperson
+    "Q901",  # scientist
+    "Q639669",  # musician
+    "Q2526255",  # film director
+)
+
+_QID_RE = re.compile(r"\b(Q\d+)\b")
+
+# Set by signal handlers; checked between cycles.
+_stop_requested = False
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def names_per_cycle_default() -> int:
+    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE", 25), 200))
+
+
+def max_pages_per_cycle_default() -> int:
+    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_MAX_PAGES", 400), 5000))
+
+
+def sleep_seconds_default() -> float:
+    return max(0.0, _env_float("IMAGE_HARVEST_NAME_LOOP_SLEEP", 15.0))
+
+
+def cycles_default() -> int:
+    """0 / unset → run forever."""
+    return max(0, _env_int("IMAGE_HARVEST_NAME_LOOP_CYCLES", 0))
+
+
+def loop_sources_default() -> list[str]:
+    raw = (os.environ.get("IMAGE_HARVEST_NAME_LOOP_SOURCES") or "").strip()
+    if raw:
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    return sources.namesearch_sources()
+
+
+def feedback_default() -> bool:
+    return _env_bool("IMAGE_HARVEST_NAME_LOOP_FEEDBACK", True)
+
+
+def stop_file_default() -> str:
+    return (
+        os.environ.get("IMAGE_HARVEST_NAME_LOOP_STOP_FILE")
+        or "/opt/aanya/harvest_logs/name_loop.stop"
+    ).strip()
+
+
+def wikidata_enum_enabled() -> bool:
+    return _env_bool("IMAGE_HARVEST_WIKIDATA_ENUM_ENABLED", True)
+
+
+def wikidata_enum_per_cycle() -> int:
+    return max(1, min(_env_int("IMAGE_HARVEST_WIKIDATA_ENUM_PER_CYCLE", 60), 500))
+
+
+def _log(msg: str) -> None:
+    try:
+        sys.stderr.write(msg if msg.endswith("\n") else msg + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _extract_qid(seed: NameSeed | dict, explicit: str | None = None) -> str:
+    if explicit:
+        q = str(explicit).strip()
+        if q.startswith("Q"):
+            return q
+    if isinstance(seed, dict):
+        q = str(seed.get("qid") or "").strip()
+        if q.startswith("Q"):
+            return q
+        rationale = str(seed.get("notes") or seed.get("rationale") or "")
+    else:
+        rationale = seed.rationale or ""
+    m = _QID_RE.search(rationale)
+    return m.group(1) if m else ""
+
+
+def _seed_to_row(seed: NameSeed, *, source: str | None = None, qid: str = "") -> dict:
+    q = qid or _extract_qid(seed)
+    return {
+        "name": seed.name,
+        "gender": seed.gender or None,
+        "region": seed.region or None,
+        "occupation": seed.occupation or None,
+        "source": source or seed.source or "llm",
+        "qid": q or None,
+        "notes": (seed.rationale or None),
+        "priority": 0,
+    }
+
+
+def _resume_inflight(
+    state: dict,
+    *,
+    storage=None,
+    fetcher=None,
+) -> dict | None:
+    """If previous cycle left a running/paused run, finish it first.
+
+    Returns a small resume-result dict, or None when nothing to resume.
+    """
+    run_id = state.get("last_run_id")
+    if not run_id:
+        return None
+    try:
+        run_id = int(run_id)
+    except (TypeError, ValueError):
+        return None
+    run = store.get_run(run_id)
+    if not run:
+        return None
+    status = (run.get("status") or "").lower()
+    if status not in ("running", "paused"):
+        return None
+    _log(f"[name-loop] resuming in-flight run #{run_id} (status={status})")
+    try:
+        summary = runner.resume(run_id, storage=storage)
+    except Exception as exc:
+        _log(f"[name-loop] resume of run #{run_id} failed: {exc}")
+        store.set_run_status(run_id, "paused")
+        return {"resumed_run_id": run_id, "error": str(exc), "summary": ""}
+    return {"resumed_run_id": run_id, "summary": summary or "", "error": ""}
+
+
+def _refill_feedback(
+    *,
+    batch_size: int,
+    previous_run_id: int | None,
+    provider,
+    offline_names: bool,
+    feedback: bool,
+) -> dict:
+    """LLM/offline leg: found names from last cycle → next batch of seeds."""
+    found: list[str] = []
+    if feedback and previous_run_id:
+        try:
+            found = store.person_names_for_run(int(previous_run_id), limit=40)
+        except Exception:
+            found = []
+    exclude = store.name_seed_keys()
+    try:
+        seeds = namegen.build_next_batch(
+            batch_size=batch_size,
+            provider=provider,
+            exclude=exclude,
+            found=found if feedback else None,
+            force_offline=bool(offline_names),
+        )
+    except Exception as exc:
+        _log(f"[name-loop] feedback namegen failed: {exc}")
+        seeds = []
+    rows = [_seed_to_row(s) for s in seeds]
+    # Prefer source tag from the seed itself (llm vs offline).
+    result = store.add_name_seeds(rows) if rows else {"inserted": 0, "dup": 0, "skipped": 0}
+    return {
+        "found_sample": found[:10],
+        "generated": len(seeds),
+        "inserted": int(result.get("inserted") or 0),
+        "dup": int(result.get("dup") or 0),
+    }
+
+
+def _refill_wikidata(
+    *,
+    offset: int,
+    occupation_index: int,
+    session,
+) -> dict:
+    """Structured leg: page through real Indian humans via WDQS."""
+    if not wikidata_enum_enabled():
+        return {
+            "inserted": 0,
+            "offset": offset,
+            "occupation_index": occupation_index,
+            "fetched": 0,
+        }
+    limit = wikidata_enum_per_cycle()
+    idx = occupation_index % len(_OCCUPATION_QIDS)
+    occ_qid = _OCCUPATION_QIDS[idx]
+    try:
+        seeds = sources.wikidata_humans(
+            offset=offset,
+            limit=limit,
+            occupation_qid=occ_qid,
+            session=session,
+        )
+    except Exception as exc:
+        _log(f"[name-loop] wikidata_humans failed: {exc}")
+        seeds = []
+    rows = []
+    for s in seeds:
+        qid = _extract_qid(s)
+        rows.append(_seed_to_row(s, source="wikidata", qid=qid))
+    result = store.add_name_seeds(rows) if rows else {"inserted": 0, "dup": 0, "skipped": 0}
+    # Advance offset; when a page comes back empty/short, rotate occupation.
+    if len(seeds) < max(1, limit // 4):
+        next_offset = 0
+        next_idx = (idx + 1) % len(_OCCUPATION_QIDS)
+    else:
+        next_offset = offset + len(seeds)
+        next_idx = idx
+    return {
+        "inserted": int(result.get("inserted") or 0),
+        "dup": int(result.get("dup") or 0),
+        "fetched": len(seeds),
+        "offset": next_offset,
+        "occupation_index": next_idx,
+        "occupation_qid": occ_qid,
+    }
+
+
+def _refill_variants(
+    *,
+    hit_seeds: list[dict],
+    session,
+    cap: int = 30,
+) -> dict:
+    """Cheap variant leg: aliases for names that produced hits (capped)."""
+    inserted = 0
+    tried = 0
+    for seed in hit_seeds:
+        if inserted >= cap:
+            break
+        qid = (seed.get("qid") or "").strip()
+        if not qid.startswith("Q"):
+            continue
+        tried += 1
+        try:
+            aliases = sources.wikidata_aliases(session, qid, limit=6)
+        except Exception:
+            continue
+        rows = []
+        for alias in aliases:
+            if not namegen.is_plausible_person_name(alias):
+                continue
+            rows.append(
+                {
+                    "name": alias,
+                    "source": "variant",
+                    "qid": qid,
+                    "region": seed.get("region"),
+                    "occupation": seed.get("occupation"),
+                    "gender": seed.get("gender"),
+                    "notes": f"variant of {seed.get('name') or qid}",
+                    "priority": -1,  # slightly lower than fresh seeds
+                }
+            )
+        if rows:
+            r = store.add_name_seeds(rows)
+            inserted += int(r.get("inserted") or 0)
+    return {"inserted": inserted, "tried": tried}
+
+
+def _group_hits(hits: list[SourceHit]) -> dict[tuple, list[tuple[str, int]]]:
+    """Group SourceHits like discovery.harvest_discover for enqueue_urls."""
+    batch: dict[tuple, list[tuple[str, int]]] = {}
+    for hit in hits:
+        key = (
+            hit.seed or hit.person_name or "",
+            "",  # seed_category unused for name loop
+            hit.source or "discover",
+            hit.license or "",
+            hit.attribution or "",
+            hit.creator or "",
+            hit.credit or "",
+        )
+        batch.setdefault(key, []).append((hit.url, 0))
+    return batch
+
+
+def run_cycle(
+    *,
+    names_per_cycle: int | None = None,
+    max_pages_per_cycle: int | None = None,
+    sources_list: list[str] | None = None,
+    provider=None,
+    storage=None,
+    fetcher=None,
+    session=None,
+    label: str = "name-loop",
+    offline_names: bool = False,
+    feedback: bool = True,
+    wikidata_offset: int | None = None,
+    cycle_number: int | None = None,
+    skip_resume: bool = False,
+) -> dict:
+    """One discovery cycle. Persists loop_state. Never raises for source errors."""
+    n_names = names_per_cycle if names_per_cycle is not None else names_per_cycle_default()
+    n_names = max(1, int(n_names))
+    page_cap = (
+        max_pages_per_cycle
+        if max_pages_per_cycle is not None
+        else max_pages_per_cycle_default()
+    )
+    page_cap = max(1, int(page_cap))
+    src_list = sources_list if sources_list is not None else loop_sources_default()
+
+    state = store.loop_state_get(LOOP_STATE_KEY) or {}
+    cycle = int(cycle_number if cycle_number is not None else (state.get("cycle") or 0)) + 1
+    prev_run_id = state.get("last_run_id")
+    offset = (
+        int(wikidata_offset)
+        if wikidata_offset is not None
+        else int(state.get("wikidata_offset") or 0)
+    )
+    occ_idx = int(state.get("wikidata_occupation_index") or 0)
+
+    result: dict[str, Any] = {
+        "cycle": cycle,
+        "names_claimed": 0,
+        "urls_enqueued": 0,
+        "hits_by_source": {},
+        "run_id": None,
+        "resumed": None,
+        "refill": {},
+        "errors": [],
+        "images_delta": 0,
+        "human_delta": 0,
+    }
+
+    # Snapshot corpus before the run for deltas.
+    before = store.corpus_window_stats()
+    before_images = int(before.get("images") or 0)
+    before_human = int(before.get("is_human") or 0)
+
+    if not skip_resume:
+        resumed = _resume_inflight(state, storage=storage, fetcher=fetcher)
+        if resumed:
+            result["resumed"] = resumed
+
+    sess = session or sources._default_session()
+
+    # ── REFILL ───────────────────────────────────────────────────────
+    try:
+        fb = _refill_feedback(
+            batch_size=n_names,
+            previous_run_id=int(prev_run_id) if prev_run_id else None,
+            provider=provider,
+            offline_names=offline_names,
+            feedback=feedback,
+        )
+    except Exception as exc:
+        fb = {"error": str(exc), "inserted": 0}
+        result["errors"].append(f"feedback: {exc}")
+    try:
+        wd = _refill_wikidata(offset=offset, occupation_index=occ_idx, session=sess)
+        offset = int(wd.get("offset") or offset)
+        occ_idx = int(wd.get("occupation_index") or occ_idx)
+    except Exception as exc:
+        wd = {"error": str(exc), "inserted": 0, "offset": offset, "occupation_index": occ_idx}
+        result["errors"].append(f"wikidata: {exc}")
+    result["refill"] = {"feedback": fb, "wikidata": wd}
+
+    # ── CLAIM ────────────────────────────────────────────────────────
+    claimed = store.claim_name_seeds(n_names) or []
+    result["names_claimed"] = len(claimed)
+    if not claimed:
+        store.loop_state_set(
+            LOOP_STATE_KEY,
+            {
+                "cycle": cycle,
+                "wikidata_offset": offset,
+                "wikidata_occupation_index": occ_idx,
+                "updated_at": _now_iso(),
+                "last_empty_claim": True,
+                "totals": {
+                    **(state.get("totals") or {}),
+                },
+            },
+        )
+        result["note"] = "no name seeds claimed (queue empty)"
+        return result
+
+    # ── DISCOVER ─────────────────────────────────────────────────────
+    all_hits: list[SourceHit] = []
+    hits_by_source: dict[str, int] = {}
+    per_name_hits: dict[int, int] = {}
+    hit_seeds_for_variants: list[dict] = []
+
+    for seed in claimed:
+        name = (seed.get("name") or "").strip()
+        sid = int(seed.get("id") or 0)
+        qid = (seed.get("qid") or "").strip() or None
+        try:
+            hits = sources.discover_name(
+                name,
+                sources=src_list,
+                session=sess,
+                qid=qid,
+            )
+        except Exception as exc:
+            result["errors"].append(f"discover {name!r}: {exc}")
+            hits = []
+        per_name_hits[sid] = len(hits)
+        if hits:
+            hit_seeds_for_variants.append(seed)
+        for h in hits:
+            all_hits.append(h)
+            hits_by_source[h.source] = hits_by_source.get(h.source, 0) + 1
+
+    result["hits_by_source"] = hits_by_source
+
+    # Variant refill (cheap, capped) — after we know which names hit.
+    try:
+        variants = _refill_variants(hit_seeds=hit_seeds_for_variants, session=sess)
+    except Exception as exc:
+        variants = {"error": str(exc), "inserted": 0}
+        result["errors"].append(f"variants: {exc}")
+    result["refill"]["variants"] = variants
+
+    # ── CREATE RUN + ENQUEUE + RUN ───────────────────────────────────
+    run_id: int | None = None
+    enqueued = 0
+    if all_hits:
+        first_url = all_hits[0].url
+        hr = runner.HarvestRunner(storage=storage, fetcher=fetcher)
+        try:
+            run_id, err = hr.start_run(
+                [first_url],
+                scope="page",
+                label=f"{label}-c{cycle}",
+                max_pages_override=min(page_cap, max(len(all_hits), 1)),
+                max_depth_override=0,
+            )
+        except Exception as exc:
+            err = f"error: start_run raised: {exc}"
+            run_id = None
+        if err or run_id is None:
+            result["errors"].append(err or "start_run failed")
+            for seed in claimed:
+                store.finish_name_seed(
+                    int(seed["id"]),
+                    status="used",
+                    hits=per_name_hits.get(int(seed["id"]), 0),
+                    notes="run_start_failed",
+                )
+        else:
+            result["run_id"] = run_id
+            # Persist run_id BEFORE the long crawl so a kill can resume.
+            store.loop_state_set(
+                LOOP_STATE_KEY,
+                {
+                    "cycle": cycle,
+                    "last_run_id": run_id,
+                    "run_status": "running",
+                    "wikidata_offset": offset,
+                    "wikidata_occupation_index": occ_idx,
+                    "updated_at": _now_iso(),
+                    "started_at": state.get("started_at") or _now_iso(),
+                },
+            )
+            for key, urls in _group_hits(all_hits).items():
+                seed_name, _sc, source, license_, attribution, creator, credit = key
+                try:
+                    enqueued += store.enqueue_urls(
+                        int(run_id),
+                        urls,
+                        seed=seed_name or None,
+                        seed_category=None,
+                        discovery_source=source,
+                        license=license_ or None,
+                        attribution=attribution or None,
+                        creator=creator or None,
+                        credit=credit or None,
+                    )
+                except Exception as exc:
+                    result["errors"].append(f"enqueue: {exc}")
+            result["urls_enqueued"] = enqueued
+            try:
+                hr.run_until_done(int(run_id))
+            except Exception as exc:
+                result["errors"].append(f"run_until_done: {exc}")
+                store.set_run_status(int(run_id), "paused")
+            for seed in claimed:
+                store.finish_name_seed(
+                    int(seed["id"]),
+                    status="used",
+                    hits=per_name_hits.get(int(seed["id"]), 0),
+                )
+    else:
+        for seed in claimed:
+            store.finish_name_seed(
+                int(seed["id"]),
+                status="used",
+                hits=0,
+                notes="no_hits",
+            )
+
+    after = store.corpus_window_stats()
+    result["images_delta"] = int(after.get("images") or 0) - before_images
+    result["human_delta"] = int(after.get("is_human") or 0) - before_human
+
+    totals = dict(state.get("totals") or {})
+    totals["cycles"] = int(totals.get("cycles") or 0) + 1
+    totals["names_claimed"] = int(totals.get("names_claimed") or 0) + result["names_claimed"]
+    totals["urls_enqueued"] = int(totals.get("urls_enqueued") or 0) + enqueued
+    totals["images_delta"] = int(totals.get("images_delta") or 0) + result["images_delta"]
+    totals["human_delta"] = int(totals.get("human_delta") or 0) + result["human_delta"]
+    by_src_tot = dict(totals.get("hits_by_source") or {})
+    for k, v in hits_by_source.items():
+        by_src_tot[k] = int(by_src_tot.get(k) or 0) + int(v)
+    totals["hits_by_source"] = by_src_tot
+
+    store.loop_state_set(
+        LOOP_STATE_KEY,
+        {
+            "cycle": cycle,
+            "last_run_id": run_id or prev_run_id,
+            "run_status": "completed" if run_id else state.get("run_status"),
+            "wikidata_offset": offset,
+            "wikidata_occupation_index": occ_idx,
+            "updated_at": _now_iso(),
+            "started_at": state.get("started_at") or _now_iso(),
+            "first_cycle_at": state.get("first_cycle_at") or _now_iso(),
+            "totals": totals,
+            "last_cycle": {
+                "names_claimed": result["names_claimed"],
+                "urls_enqueued": enqueued,
+                "hits_by_source": hits_by_source,
+                "images_delta": result["images_delta"],
+                "human_delta": result["human_delta"],
+                "run_id": run_id,
+            },
+        },
+    )
+    return result
+
+
+def loop_summary() -> dict:
+    """Current loop_state merged with live corpus counts + rate."""
+    state = store.loop_state_get(LOOP_STATE_KEY) or {}
+    corpus = store.corpus_window_stats()
+    started = state.get("first_cycle_at") or state.get("started_at")
+    lifetime = store.corpus_window_stats(since=started) if started else corpus
+    queue = store.name_seed_stats()
+    return {
+        "loop_state": state,
+        "queue": queue,
+        "corpus": {
+            "images": corpus.get("images"),
+            "is_human": corpus.get("is_human"),
+            "human_named": corpus.get("human_named"),
+            "human_face_named": corpus.get("human_face_named"),
+        },
+        "lifetime_since_loop_start": {
+            "since": started,
+            "images": lifetime.get("images"),
+            "is_human": lifetime.get("is_human"),
+            "human_named": lifetime.get("human_named"),
+            "human_face_named": lifetime.get("human_face_named"),
+            "hours": lifetime.get("hours"),
+            "human_per_hour": lifetime.get("human_per_hour"),
+        },
+        "totals": state.get("totals") or {},
+    }
+
+
+def before_after_report(*, since: str | None = None) -> dict:
+    """BEFORE vs AFTER corpus evidence around the loop's first cycle (or ``since``)."""
+    state = store.loop_state_get(LOOP_STATE_KEY) or {}
+    pivot = (since or "").strip() or state.get("first_cycle_at") or state.get("started_at")
+    if not pivot:
+        pivot = _now_iso()
+    before = store.corpus_window_stats(until=pivot)
+    after = store.corpus_window_stats(since=pivot)
+    return {
+        "pivot": pivot,
+        "before": before,
+        "after": after,
+        "deltas": {
+            "images": int(after.get("images") or 0) - int(before.get("images") or 0),
+            "is_human": int(after.get("is_human") or 0) - int(before.get("is_human") or 0),
+            "human_named": int(after.get("human_named") or 0)
+            - int(before.get("human_named") or 0),
+            "human_face_named": int(after.get("human_face_named") or 0)
+            - int(before.get("human_face_named") or 0),
+            "occurrences": int(after.get("occurrences") or 0)
+            - int(before.get("occurrences") or 0),
+        },
+        "after_by_discovery_source": after.get("by_discovery_source") or {},
+        "after_top_seeds": after.get("top_seeds") or [],
+        "after_top_discovery_sources": after.get("top_discovery_sources") or [],
+        "before_human_per_hour": before.get("human_per_hour"),
+        "after_human_per_hour": after.get("human_per_hour"),
+    }
+
+
+def _format_before_after(report: dict) -> str:
+    b = report.get("before") or {}
+    a = report.get("after") or {}
+    d = report.get("deltas") or {}
+    lines = [
+        f"Before/after report (pivot={report.get('pivot')})",
+        (
+            f"BEFORE: images={b.get('images')} human={b.get('is_human')} "
+            f"named={b.get('human_named')} face+named={b.get('human_face_named')} "
+            f"occ={b.get('occurrences')} pages={b.get('pages')} hosts={b.get('hosts')} "
+            f"human/h={b.get('human_per_hour')}"
+        ),
+        (
+            f"AFTER:  images={a.get('images')} human={a.get('is_human')} "
+            f"named={a.get('human_named')} face+named={a.get('human_face_named')} "
+            f"occ={a.get('occurrences')} pages={a.get('pages')} hosts={a.get('hosts')} "
+            f"human/h={a.get('human_per_hour')}"
+        ),
+        (
+            f"DELTA:  images={d.get('images')} human={d.get('is_human')} "
+            f"named={d.get('human_named')} face+named={d.get('human_face_named')} "
+            f"occ={d.get('occurrences')}"
+        ),
+    ]
+    by_src = report.get("after_by_discovery_source") or {}
+    if by_src:
+        bits = ", ".join(f"{k}={v}" for k, v in list(by_src.items())[:12])
+        lines.append(f"AFTER human images by discovery_source: {bits}")
+    tops = report.get("after_top_seeds") or []
+    if tops:
+        bits = ", ".join(f"{t.get('seed')}={t.get('count')}" for t in tops[:10])
+        lines.append(f"Top seeds (AFTER): {bits}")
+    return "\n".join(lines)
+
+
+def format_loop_status() -> str:
+    """Human-readable status for CLI / tool."""
+    s = loop_summary()
+    state = s.get("loop_state") or {}
+    queue = s.get("queue") or {}
+    corpus = s.get("corpus") or {}
+    life = s.get("lifetime_since_loop_start") or {}
+    totals = s.get("totals") or {}
+    lines = [
+        f"Name-loop status — cycle={state.get('cycle', 0)} "
+        f"last_run={state.get('last_run_id')} "
+        f"updated={state.get('updated_at')}",
+        f"wikidata_offset={state.get('wikidata_offset', 0)} "
+        f"occupation_index={state.get('wikidata_occupation_index', 0)}",
+        (
+            f"queue: total={queue.get('total', 0)} "
+            + ", ".join(f"{k}={v}" for k, v in sorted((queue.get('by_status') or {}).items()))
+        ),
+        (
+            f"corpus: images={corpus.get('images')} human={corpus.get('is_human')} "
+            f"named={corpus.get('human_named')} face+named={corpus.get('human_face_named')}"
+        ),
+        (
+            f"since loop start ({life.get('since')}): "
+            f"human={life.get('is_human')} "
+            f"human/h={life.get('human_per_hour')} "
+            f"hours={life.get('hours')}"
+        ),
+        (
+            f"totals: cycles={totals.get('cycles', 0)} "
+            f"names={totals.get('names_claimed', 0)} "
+            f"urls={totals.get('urls_enqueued', 0)} "
+            f"Δimages={totals.get('images_delta', 0)} "
+            f"Δhuman={totals.get('human_delta', 0)}"
+        ),
+    ]
+    return "\n".join(lines)
+
+
+def run_loop(
+    *,
+    cycles: int | None = None,
+    names_per_cycle: int | None = None,
+    max_pages_per_cycle: int | None = None,
+    sleep_seconds: float | None = None,
+    sources: list[str] | None = None,
+    provider=None,
+    storage=None,
+    fetcher=None,
+    label: str = "name-loop",
+    offline_names: bool = False,
+    feedback: bool = True,
+    stop_file: str | None = None,
+    wikidata_offset: int | None = None,
+) -> str:
+    """Run the continuous name-seeded harvest loop. Returns a short summary."""
+    global _stop_requested
+    _stop_requested = False
+
+    max_cycles = cycles if cycles is not None else cycles_default()
+    sleep_s = sleep_seconds if sleep_seconds is not None else sleep_seconds_default()
+    stop_path = stop_file if stop_file is not None else stop_file_default()
+    src_list = sources if sources is not None else loop_sources_default()
+    do_feedback = feedback if feedback is not None else feedback_default()
+
+    # Ensure started_at / first_cycle_at exist even before cycle 1.
+    existing = store.loop_state_get(LOOP_STATE_KEY) or {}
+    if not existing.get("started_at"):
+        store.loop_state_set(
+            LOOP_STATE_KEY,
+            {"started_at": _now_iso(), "first_cycle_at": existing.get("first_cycle_at")},
+        )
+
+    in_flight_run: list[int | None] = [None]
+
+    def _on_signal(signum, _frame):
+        global _stop_requested
+        _stop_requested = True
+        _log(f"[name-loop] signal {signum} — will pause after current step")
+        rid = in_flight_run[0]
+        if rid:
+            try:
+                store.set_run_status(int(rid), "paused")
+            except Exception:
+                pass
+
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+
+    totals = {
+        "cycles": 0,
+        "names_claimed": 0,
+        "urls_enqueued": 0,
+        "images_delta": 0,
+        "human_delta": 0,
+    }
+    stop_reason = "completed"
+
+    try:
+        # Resume any orphaned run once up front (also done inside run_cycle).
+        state0 = store.loop_state_get(LOOP_STATE_KEY) or {}
+        resumed = _resume_inflight(state0, storage=storage, fetcher=fetcher)
+        if resumed and resumed.get("resumed_run_id"):
+            _log(f"[name-loop] finished resumed run #{resumed['resumed_run_id']}")
+
+        cycle_i = 0
+        while True:
+            if _stop_requested:
+                stop_reason = "signal"
+                break
+            if stop_path and os.path.exists(stop_path):
+                stop_reason = f"stop_file:{stop_path}"
+                _log(f"[name-loop] stop file present ({stop_path}) — exiting")
+                break
+            if max_cycles and cycle_i >= max_cycles:
+                stop_reason = f"cycles={max_cycles}"
+                break
+
+            cycle_i += 1
+            _log(f"[name-loop] starting cycle {cycle_i}"
+                 + (f"/{max_cycles}" if max_cycles else ""))
+            try:
+                # Pass wikidata_offset only on the first cycle if caller set it.
+                wo = wikidata_offset if cycle_i == 1 else None
+                out = run_cycle(
+                    names_per_cycle=names_per_cycle,
+                    max_pages_per_cycle=max_pages_per_cycle,
+                    sources_list=src_list,
+                    provider=provider,
+                    storage=storage,
+                    fetcher=fetcher,
+                    label=label,
+                    offline_names=offline_names,
+                    feedback=do_feedback,
+                    wikidata_offset=wo,
+                    skip_resume=(cycle_i == 1 and resumed is not None),
+                )
+                in_flight_run[0] = out.get("run_id")
+                totals["cycles"] += 1
+                totals["names_claimed"] += int(out.get("names_claimed") or 0)
+                totals["urls_enqueued"] += int(out.get("urls_enqueued") or 0)
+                totals["images_delta"] += int(out.get("images_delta") or 0)
+                totals["human_delta"] += int(out.get("human_delta") or 0)
+                _log(
+                    f"[name-loop] cycle {cycle_i} done: "
+                    f"names={out.get('names_claimed')} urls={out.get('urls_enqueued')} "
+                    f"run={out.get('run_id')} Δhuman={out.get('human_delta')}"
+                )
+            except Exception as exc:
+                _log(f"[name-loop] cycle {cycle_i} error (continuing): {exc}")
+                traceback.print_exc(file=sys.stderr)
+                # One cycle's exception must not kill the loop.
+            finally:
+                in_flight_run[0] = None
+
+            if _stop_requested:
+                stop_reason = "signal"
+                break
+            if stop_path and os.path.exists(stop_path):
+                stop_reason = f"stop_file:{stop_path}"
+                break
+            if max_cycles and cycle_i >= max_cycles:
+                stop_reason = f"cycles={max_cycles}"
+                break
+            if sleep_s > 0:
+                # Interruptible sleep.
+                end = time.monotonic() + sleep_s
+                while time.monotonic() < end:
+                    if _stop_requested or (stop_path and os.path.exists(stop_path)):
+                        break
+                    time.sleep(min(1.0, end - time.monotonic()))
+    finally:
+        try:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        except Exception:
+            pass
+
+    summary = (
+        f"Name-loop stopped ({stop_reason}): "
+        f"{totals['cycles']} cycle(s), "
+        f"{totals['names_claimed']} names claimed, "
+        f"{totals['urls_enqueued']} urls enqueued, "
+        f"Δimages={totals['images_delta']}, Δhuman={totals['human_delta']}."
+    )
+    return summary
+
+
+def write_stop_file(path: str | None = None) -> str:
+    """Create the stop file so a running loop exits cleanly between cycles."""
+    p = path or stop_file_default()
+    try:
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(f"stop requested at {_now_iso()}\n")
+        return (
+            f"Wrote stop file {p}. The name-loop will exit between cycles. "
+            f"To force-stop sooner: kill the process (SIGTERM); the in-flight "
+            f"run stays resumable via name-loop-resume / resume_run."
+        )
+    except OSError as exc:
+        return f"error: could not write stop file {p}: {exc}"
+
+
+def seed_names(
+    *,
+    names: list[str] | None = None,
+    count: int | None = None,
+    offline: bool = False,
+    provider=None,
+    gender: str = "",
+    region: str = "",
+) -> str:
+    """Inject names into the queue without running a cycle."""
+    rows: list[dict] = []
+    if names:
+        for n in names:
+            n = " ".join(str(n).split()).strip()
+            if not n:
+                continue
+            if not namegen.is_plausible_person_name(n) and len(n.split()) < 2:
+                # Still allow explicit operator injection of short names.
+                pass
+            rows.append(
+                {
+                    "name": n,
+                    "source": "manual",
+                    "gender": gender or None,
+                    "region": region or None,
+                    "priority": 10,
+                }
+            )
+    if count and int(count) > 0:
+        seeds = namegen.build_next_batch(
+            batch_size=int(count),
+            provider=provider,
+            exclude=store.name_seed_keys(),
+            force_offline=bool(offline),
+        )
+        for s in seeds:
+            row = _seed_to_row(s)
+            if gender:
+                row["gender"] = gender
+            if region:
+                row["region"] = region
+            rows.append(row)
+    if not rows:
+        return "error: name_seed_add requires names or count"
+    result = store.add_name_seeds(rows)
+    return (
+        f"Added name seeds: inserted={result.get('inserted', 0)} "
+        f"dup={result.get('dup', 0)} skipped={result.get('skipped', 0)} "
+        f"(submitted {len(rows)})."
+    )

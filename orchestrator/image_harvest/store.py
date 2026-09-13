@@ -2586,3 +2586,227 @@ def loop_state_set(key: str, value: dict, *, merge: bool = True) -> bool:
         return False
     finally:
         conn.close()
+
+
+def person_names_for_run(run_id: int, *, limit: int = 40) -> list[str]:
+    """Distinct non-empty person_names from occurrences of ``run_id`` (≤limit)."""
+    if run_id is None:
+        return []
+    limit = max(1, min(int(limit), 200))
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT n
+                FROM image_harvest.occurrences o
+                CROSS JOIN LATERAL unnest(o.person_names) AS n
+                WHERE o.run_id = %s
+                  AND o.person_names IS NOT NULL
+                  AND n IS NOT NULL AND btrim(n) <> ''
+                ORDER BY n
+                LIMIT %s
+                """,
+                (int(run_id), limit),
+            )
+            return [str(r[0]).strip() for r in cur.fetchall() if r and r[0]]
+    except Exception as exc:
+        _note_store_exc(exc, context="person_names_for_run")
+        return []
+    finally:
+        conn.close()
+
+
+def name_seed_keys() -> set[str]:
+    """All ``name_key`` values currently in ``image_harvest.name_seeds``."""
+    conn = _connect()
+    if conn is None:
+        return set()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT name_key FROM image_harvest.name_seeds")
+            return {str(r[0]) for r in cur.fetchall() if r and r[0]}
+    except Exception as exc:
+        _note_store_exc(exc, context="name_seed_keys")
+        return set()
+    finally:
+        conn.close()
+
+
+def corpus_window_stats(
+    *,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict:
+    """Read-only corpus counts in an optional ``first_seen_at`` / ``captured_at`` window.
+
+    Returns totals for images / is_human / human+named / human+face+named,
+    plus occurrence/page/host counts, per-discovery_source human-image
+    breakdown, and top seeds/sources by occurrence count — all from
+    ``image_harvest`` only.
+    """
+    empty = {
+        "images": 0,
+        "is_human": 0,
+        "human_named": 0,
+        "human_face_named": 0,
+        "occurrences": 0,
+        "pages": 0,
+        "hosts": 0,
+        "by_discovery_source": {},
+        "top_seeds": [],
+        "top_discovery_sources": [],
+        "since": since,
+        "until": until,
+        "hours": 0.0,
+        "human_per_hour": 0.0,
+    }
+    conn = _connect()
+    if conn is None:
+        return empty
+    img_clauses = ["TRUE"]
+    occ_clauses = ["TRUE"]
+    args_img: list[Any] = []
+    args_occ: list[Any] = []
+    if since:
+        img_clauses.append("i.first_seen_at >= %s::timestamptz")
+        occ_clauses.append("o.captured_at >= %s::timestamptz")
+        args_img.append(since)
+        args_occ.append(since)
+    if until:
+        img_clauses.append("i.first_seen_at < %s::timestamptz")
+        occ_clauses.append("o.captured_at < %s::timestamptz")
+        args_img.append(until)
+        args_occ.append(until)
+    w_img = " AND ".join(img_clauses)
+    w_occ = " AND ".join(occ_clauses)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE i.is_human IS TRUE),
+                    COUNT(*) FILTER (
+                        WHERE i.is_human IS TRUE AND i.has_named_person IS TRUE
+                    ),
+                    COUNT(*) FILTER (
+                        WHERE i.is_human IS TRUE
+                          AND COALESCE(i.face_count, 0) >= 1
+                          AND i.has_named_person IS TRUE
+                    )
+                FROM image_harvest.images i
+                WHERE {w_img}
+                """,
+                args_img,
+            )
+            n_img, n_human, n_named, n_face_named = cur.fetchone() or (0, 0, 0, 0)
+            cur.execute(
+                f"""
+                SELECT COUNT(*), COUNT(DISTINCT o.page_id), COUNT(DISTINCT p.host)
+                FROM image_harvest.occurrences o
+                JOIN image_harvest.pages p ON p.id = o.page_id
+                WHERE {w_occ}
+                """,
+                args_occ,
+            )
+            n_occ, n_pages, n_hosts = cur.fetchone() or (0, 0, 0)
+            # Human images in window, grouped by occurrence discovery_source.
+            cur.execute(
+                f"""
+                SELECT COALESCE(NULLIF(o.discovery_source, ''), '(none)') AS src,
+                       COUNT(DISTINCT i.sha256)
+                FROM image_harvest.occurrences o
+                JOIN image_harvest.images i ON i.sha256 = o.image_sha256
+                WHERE {w_occ} AND i.is_human IS TRUE
+                GROUP BY 1 ORDER BY 2 DESC
+                """,
+                args_occ,
+            )
+            by_src = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                f"""
+                SELECT COALESCE(NULLIF(o.seed, ''), '(none)') AS seed, COUNT(*)
+                FROM image_harvest.occurrences o
+                WHERE {w_occ}
+                GROUP BY 1 ORDER BY 2 DESC LIMIT 15
+                """,
+                args_occ,
+            )
+            top_seeds = [
+                {"seed": str(r[0]), "count": int(r[1])} for r in cur.fetchall()
+            ]
+            cur.execute(
+                f"""
+                SELECT COALESCE(NULLIF(o.discovery_source, ''), '(none)') AS src,
+                       COUNT(*)
+                FROM image_harvest.occurrences o
+                WHERE {w_occ}
+                GROUP BY 1 ORDER BY 2 DESC LIMIT 15
+                """,
+                args_occ,
+            )
+            top_sources = [
+                {"discovery_source": str(r[0]), "count": int(r[1])}
+                for r in cur.fetchall()
+            ]
+            # Hours spanned by the window (for rate).
+            hours = 0.0
+            if since and until:
+                cur.execute(
+                    "SELECT EXTRACT(EPOCH FROM (%s::timestamptz - %s::timestamptz)) / 3600.0",
+                    (until, since),
+                )
+                hours = float((cur.fetchone() or (0,))[0] or 0)
+            elif since:
+                cur.execute(
+                    "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) / 3600.0",
+                    (since,),
+                )
+                hours = float((cur.fetchone() or (0,))[0] or 0)
+            elif until:
+                cur.execute(
+                    """
+                    SELECT EXTRACT(EPOCH FROM (
+                        %s::timestamptz - COALESCE(MIN(first_seen_at), %s::timestamptz)
+                    )) / 3600.0
+                    FROM image_harvest.images
+                    """,
+                    (until, until),
+                )
+                hours = float((cur.fetchone() or (0,))[0] or 0)
+            else:
+                cur.execute(
+                    """
+                    SELECT EXTRACT(EPOCH FROM (
+                        now() - COALESCE(MIN(first_seen_at), now())
+                    )) / 3600.0
+                    FROM image_harvest.images
+                    """
+                )
+                hours = float((cur.fetchone() or (0,))[0] or 0)
+            hours = max(0.0, hours)
+            human_per_hour = (float(n_human) / hours) if hours > 0 else 0.0
+        return {
+            "images": int(n_img or 0),
+            "is_human": int(n_human or 0),
+            "human_named": int(n_named or 0),
+            "human_face_named": int(n_face_named or 0),
+            "occurrences": int(n_occ or 0),
+            "pages": int(n_pages or 0),
+            "hosts": int(n_hosts or 0),
+            "by_discovery_source": by_src,
+            "top_seeds": top_seeds,
+            "top_discovery_sources": top_sources,
+            "since": since,
+            "until": until,
+            "hours": round(hours, 3),
+            "human_per_hour": round(human_per_hour, 3),
+        }
+    except Exception as exc:
+        _note_store_exc(exc, context="corpus_window_stats")
+        return empty
+    finally:
+        conn.close()

@@ -768,6 +768,59 @@ def archive_org_search(
     return out[:limit]
 
 
+# ── Wikidata aliases / native labels ─────────────────────────────────
+
+
+def wikidata_aliases(
+    session: HttpSession, qid: str, *, limit: int = 12
+) -> list[str]:
+    """Return aliases + non-English labels for a QID (variant name forms).
+
+    Best-effort: empty list on any failure. Never raises.
+    """
+    qid = (qid or "").strip()
+    if not qid.startswith("Q"):
+        return []
+    limit = max(1, min(int(limit), 40))
+    try:
+        data = _session_get_json(
+            session,
+            _WIKIDATA_API,
+            {
+                "action": "wbgetentities",
+                "ids": qid,
+                "props": "labels|aliases",
+                "languages": "en,hi,ta,te,bn,mr,gu,pa,ml,kn,or,as,ur",
+                "format": "json",
+            },
+        )
+    except Exception:
+        return []
+    entity = ((data.get("entities") or {}).get(qid)) or {}
+    out: list[str] = []
+    seen: set[str] = set()
+    for lang, entry in (entity.get("labels") or {}).items():
+        if lang == "en":
+            continue  # primary English label is already the seed name
+        val = (entry.get("value") or "").strip()
+        key = val.casefold()
+        if val and key not in seen:
+            seen.add(key)
+            out.append(val)
+            if len(out) >= limit:
+                return out
+    for _lang, entries in (entity.get("aliases") or {}).items():
+        for entry in entries or []:
+            val = (entry.get("value") or "").strip()
+            key = val.casefold()
+            if val and key not in seen:
+                seen.add(key)
+                out.append(val)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 # ── Wikipedia (reuse discovery) ──────────────────────────────────────
 
 
