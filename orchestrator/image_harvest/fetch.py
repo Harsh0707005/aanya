@@ -74,11 +74,20 @@ def host_rps() -> float:
 
 
 def http_concurrency() -> int:
-    return _env_int("IMAGE_HARVEST_HTTP_CONCURRENCY", 8)
+    # Raised 8 → 24: measured in production at the old default the box sat
+    # at 10% CPU / load 0.11 with thousands of URLs pending — the global
+    # pool was the bottleneck, not politeness (HostGate still enforces
+    # host_concurrency + per-host RPS underneath this).
+    return _env_int("IMAGE_HARVEST_HTTP_CONCURRENCY", 24)
 
 
 def host_concurrency() -> int:
-    return _env_int("IMAGE_HARVEST_HOST_CONCURRENCY", 1)
+    # Raised 1 → 2: with claim_url's host-diverse ordering, two workers on
+    # the same host now overlap instead of one blocking behind the other —
+    # still polite (host_rps still gates request RATE per host; this only
+    # allows a second in-flight connection, e.g. one page fetch overlapping
+    # one image download on the same host).
+    return _env_int("IMAGE_HARVEST_HOST_CONCURRENCY", 2)
 
 
 def max_rate_delay() -> float:

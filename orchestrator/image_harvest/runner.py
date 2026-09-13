@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from . import extract, fetch, filters, focus, hashing, names, report, sink, store, summary
+from . import extract, fetch, filters, focus, hashing, names, render, report, sink, store, summary
 from .extract import ImageCandidate, in_scope, normalize_url
 
 
@@ -197,6 +197,12 @@ class HarvestRunner:
             "analyzed": 0,
             "human_hits": 0,
             "errors": [],
+            "render_attempts": 0,
+            "render_used": 0,
+            "render_errors": 0,
+            "render_candidates": 0,
+            "http_only_pages": 0,
+            "rendered_pages": 0,
         }
 
     def _get_storage(self) -> sink.Storage:
@@ -327,6 +333,7 @@ class HarvestRunner:
             store.enqueue_urls(run_id, batch)
 
     def run_until_done(self, run_id: int) -> dict:
+        render.reset_render_budget()
         reclaimed = store.reclaim_stale_leases(
             run_id, max_attempts=fetch.max_retries()
         )
@@ -354,9 +361,16 @@ class HarvestRunner:
         seeds = list(run.get("seeds") or [])
         seed0 = seeds[0] if seeds else ""
 
-        workers = max(1, min(fetch.http_concurrency(), fetch.host_concurrency() * 4))
-        # Per-host concurrency is already 1 inside the gate; global pool just
-        # overlaps different hosts.
+        # Was capped at host_concurrency()*4, which (at the default
+        # host_concurrency=1) silently limited the whole crawl to ~4-way
+        # concurrency no matter how high http_concurrency was raised —
+        # measured in production as the crawler idling at 10% CPU while
+        # thousands of URLs sat pending. The HostGate already enforces the
+        # real per-host limit (its own semaphore + token bucket); the global
+        # pool here should simply be able to use the full http_concurrency
+        # budget to fan out across DISTINCT hosts (claim_url's host-diverse
+        # ordering is what makes that fanout actually land on many hosts).
+        workers = max(1, fetch.http_concurrency())
         processed = 0
         idle_rounds = 0
         last_progress_t = 0.0
@@ -666,23 +680,79 @@ class HarvestRunner:
         extraction = extract.extract_images(
             html.decode("utf-8", "ignore"), final_url, linked_css=linked
         )
-        store.upsert_page(final_url, title=extraction.page_title, last_status=result.status_code)
+
+        kept, drop_counts = filters.filter_candidates(extraction.candidates)
+        render_mode = "http"
+        total_candidates = len(extraction.candidates)
+
+        # Browser-render escalation: only when the static/HTTP extraction
+        # under-yielded (see render.should_escalate — default: zero kept
+        # candidates). HTTP stays the fast default for every other page.
+        if (
+            render.render_enabled()
+            and render.should_escalate(len(kept))
+            and not render.is_render_skip_host(host)
+        ):
+            with self._lock:
+                self.stats["render_attempts"] += 1
+            rr = render.render_page(final_url)
+            if rr.ok and rr.html:
+                rendered_extraction = extract.extract_images(rr.html, rr.url or final_url)
+                rendered_kept, rendered_drops = filters.filter_candidates(
+                    rendered_extraction.candidates
+                )
+                # Merge in only NEW candidates (dedupe by image_url) — the
+                # static pass may have already found some of the same images.
+                existing_urls = {c.image_url for c in kept}
+                new_candidates = [
+                    c for c in rendered_kept if c.image_url not in existing_urls
+                ]
+                if new_candidates:
+                    kept = kept + new_candidates
+                    total_candidates += len(rendered_extraction.candidates)
+                    if not extraction.page_title and rendered_extraction.page_title:
+                        extraction.page_title = rendered_extraction.page_title
+                    render_mode = "js"
+                    with self._lock:
+                        self.stats["render_used"] += 1
+                        self.stats["render_candidates"] += len(new_candidates)
+                    for reason, n in rendered_drops.items():
+                        for _ in range(n):
+                            with self._lock:
+                                filters.record_drop(self.stats, reason)
+            elif not rr.ok and rr.error:
+                with self._lock:
+                    self.stats["render_errors"] += 1
+
+        # Persist page/visit metadata AFTER the render decision so
+        # render_mode/js_heavy reflect what actually happened on this page —
+        # exposes, per page, which fetch path (http vs js) was used.
+        store.upsert_page(
+            final_url,
+            title=extraction.page_title,
+            last_status=result.status_code,
+            render_mode=render_mode,
+            js_heavy=(render_mode == "js"),
+        )
         store.upsert_visit(
             run_id,
             page_id,
-            render_mode="http",
+            render_mode=render_mode,
             http_status=result.status_code,
             html_sha256=html_sha,
             bytes_read=len(html),
-            candidates_found=len(extraction.candidates),
+            candidates_found=total_candidates,
         )
 
-        kept, drop_counts = filters.filter_candidates(extraction.candidates)
         with self._lock:
             self.stats["pages_ok"] += 1
             self.stats["bytes_in"] += len(html)
-            self.stats["candidates"] += len(extraction.candidates)
+            self.stats["candidates"] += total_candidates
             self.stats["candidates_kept"] += len(kept)
+            if render_mode == "js":
+                self.stats["rendered_pages"] += 1
+            else:
+                self.stats["http_only_pages"] += 1
             for reason, n in drop_counts.items():
                 for _ in range(n):
                     filters.record_drop(self.stats, reason)

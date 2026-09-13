@@ -31,6 +31,7 @@ dependencies = [
     "beautifulsoup4>=4.12",  # HTML parsing for image_harvester static extraction
     "lxml>=5.0",  # BeautifulSoup backend for image_harvester
     "tinycss2>=1.2",  # CSS url() parsing for image_harvester linked/inline stylesheets
+    "playwright>=1.40",  # headless-browser render fallback for image_harvest (orchestrator/image_harvest/render.py)
 ]
 
 [project.optional-dependencies]
