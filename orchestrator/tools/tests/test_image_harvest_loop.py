@@ -1072,3 +1072,37 @@ def test_operator_scripts_exist_and_are_executable():
         text = path.read_text(encoding="utf-8")
         assert "/opt/aanya" in text
         assert ".venv/bin/python" in text
+
+
+# ── INSTITUTION_SEEDS ────────────────────────────────────────────────────
+
+# Confirmed dead via live curl testing on 2026-09-13 (403 blocks this
+# project's UA, or 404 bad path) — must never reappear in the seed list.
+_KNOWN_DEAD_INSTITUTION_HOSTS = (
+    "pib.gov.in",
+    "www.india.gov.in",
+    "india.gov.in",
+    "www.mygov.in",
+    "mygov.in",
+)
+
+
+def test_institution_seeds_contains_no_known_dead_hosts():
+    from urllib.parse import urlparse
+
+    for url in loop.INSTITUTION_SEEDS:
+        host = (urlparse(url).hostname or "").lower()
+        assert host, f"unparseable institution seed URL: {url!r}"
+        assert host not in _KNOWN_DEAD_INSTITUTION_HOSTS, (
+            f"{url!r} uses a host verified dead on 2026-09-13 "
+            "(403/404) — do not re-add without re-verifying live"
+        )
+
+
+def test_institution_seeds_are_well_formed_https_urls():
+    assert len(loop.INSTITUTION_SEEDS) >= 5
+    seen = set()
+    for url in loop.INSTITUTION_SEEDS:
+        assert url.startswith("https://"), url
+        assert url not in seen, f"duplicate institution seed: {url!r}"
+        seen.add(url)

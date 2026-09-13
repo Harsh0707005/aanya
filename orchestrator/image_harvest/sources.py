@@ -93,9 +93,17 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def namesearch_sources() -> list[str]:
+    # "openverse" removed from the default 2026-09-13: live testing found
+    # api.openverse.org unreachable (connection times out entirely, 0 bytes
+    # from two different networks) — leaving it in the default would stall
+    # EVERY name lookup, not just an occasional bonus call. The Wikimedia
+    # Commons trio here remains the primary, reliable path; openverse's own
+    # search function (still fail-fast, single-attempt — see
+    # ``_session_get_json_once``) stays available via explicit override,
+    # e.g. IMAGE_HARVEST_NAMESEARCH_SOURCES=commons_depicts,commons_search,wikipedia,openverse
     raw = (
         os.environ.get("IMAGE_HARVEST_NAMESEARCH_SOURCES")
-        or "commons_depicts,commons_search,wikipedia,openverse"
+        or "commons_depicts,commons_search,wikipedia"
     )
     return [p.strip() for p in raw.split(",") if p.strip()]
 
@@ -129,6 +137,33 @@ def _session_get_json(session: HttpSession, url: str, params: dict | None = None
     if hasattr(session, "get_json"):
         return session.get_json(url, params)
     resp = session.get(url, params=params, timeout=source_timeout())
+    if hasattr(resp, "json"):
+        return resp.json()
+    if isinstance(resp, dict):
+        return resp
+    raise TypeError("session.get must return a response with .json() or a dict")
+
+
+def _session_get_json_once(
+    session: HttpSession,
+    url: str,
+    params: dict | None = None,
+    *,
+    timeout: tuple[float, float] | None = None,
+) -> dict:
+    """Like ``_session_get_json``, but NEVER retries — for optional "bonus"
+    sources (open-image APIs) that must fail fast when unreachable rather
+    than storm-retry against a downed host. Prefers the session's own
+    single-attempt method when it has one (the real, shared
+    ``discovery._RateLimitedSession``); test doubles that only implement
+    ``get_json``/``get`` already make one attempt, so they're used as-is."""
+    params = params or {}
+    once = getattr(session, "get_json_once", None)
+    if callable(once):
+        return once(url, params, timeout=timeout)
+    if hasattr(session, "get_json"):
+        return session.get_json(url, params)
+    resp = session.get(url, params=params, timeout=timeout or fetch.bonus_source_timeout())
     if hasattr(resp, "json"):
         return resp.json()
     if isinstance(resp, dict):
@@ -818,12 +853,17 @@ def openverse_search(
                     _OPENVERSE_API,
                     params=params,
                     headers=headers,
-                    timeout=source_timeout(),
+                    timeout=fetch.bonus_source_timeout(),
                 )
             except TypeError:
                 resp = sess.get(_OPENVERSE_API, params)
         else:
-            data = _session_get_json(sess, _OPENVERSE_API, params)
+            # Openverse is a bonus source, not the primary Wikimedia-based
+            # discovery path — one fast attempt, never a retry storm against
+            # a downed/unreachable host (verified dead 2026-09-13).
+            data = _session_get_json_once(
+                sess, _OPENVERSE_API, params, timeout=fetch.bonus_source_timeout()
+            )
             return _parse_openverse_results(data, name=name)
 
         # Handle Response-like objects.

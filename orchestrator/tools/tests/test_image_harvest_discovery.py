@@ -106,3 +106,133 @@ def test_default_broad_categories_stable_ordering():
     a = discovery.default_broad_categories()
     b = discovery.default_broad_categories()
     assert a == b
+
+
+# ── _RateLimitedSession.get_json_once (single-attempt, no retry storm) ───
+#
+# Added 2026-09-13 alongside open_sources.py's fail-fast fix: optional
+# "bonus" sources (open-image APIs) must never storm-retry against a
+# downed/unreachable host — that's the opposite of ``get_json``, which
+# deliberately DOES retry (politeness/reliability for the primary
+# Wikimedia path). Both share the same session/pacing; only the retry
+# behavior differs.
+
+
+class _CountingRequestExceptionSession:
+    """Every .get() raises — records how many attempts were made."""
+
+    def __init__(self):
+        self.calls = 0
+        self.headers = {}
+
+    def get(self, url, params=None, timeout=None, headers=None):
+        self.calls += 1
+        import requests
+
+        raise requests.ConnectionError("connection refused")
+
+
+class _CountingServerErrorSession:
+    """Every .get() returns a 500 — records how many attempts were made."""
+
+    def __init__(self):
+        self.calls = 0
+        self.headers = {}
+
+    def get(self, url, params=None, timeout=None, headers=None):
+        self.calls += 1
+
+        class _Resp:
+            status_code = 500
+            reason = "Internal Server Error"
+            url = "https://dead.example/x"
+
+            def raise_for_status(self):
+                import requests
+
+                raise requests.HTTPError("500 Server Error", response=self)
+
+        return _Resp()
+
+
+def test_get_json_once_raises_immediately_on_connection_failure_no_retry():
+    raw = _CountingRequestExceptionSession()
+    sess = discovery._RateLimitedSession(
+        rps=100.0, session=raw, sleeper=lambda _s: None, max_attempts=3
+    )
+    import requests
+
+    with pytest.raises(requests.RequestException):
+        sess.get_json_once("https://dead.example/x", {})
+    # A single attempt — NOT the 3 max_attempts a get_json() retry storm
+    # would have made against the same downed host.
+    assert raw.calls == 1
+
+
+def test_get_json_once_raises_immediately_on_5xx_no_retry():
+    raw = _CountingServerErrorSession()
+    sess = discovery._RateLimitedSession(
+        rps=100.0, session=raw, sleeper=lambda _s: None, max_attempts=3
+    )
+    import requests
+
+    with pytest.raises(requests.HTTPError):
+        sess.get_json_once("https://dead.example/x", {})
+    assert raw.calls == 1
+
+
+def test_get_json_once_uses_the_given_timeout_and_returns_json_on_success():
+    captured: dict = {}
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"ok": True}
+
+    class _Sess:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, url, params=None, timeout=None, headers=None):
+            captured["timeout"] = timeout
+            return _Resp()
+
+    sess = discovery._RateLimitedSession(
+        rps=100.0, session=_Sess(), sleeper=lambda _s: None, max_attempts=3
+    )
+    data = sess.get_json_once("https://ok.example/x", {}, timeout=(2.0, 5.0))
+    assert data == {"ok": True}
+    assert captured["timeout"] == (2.0, 5.0)
+
+
+def test_get_json_once_falls_back_to_default_timeout_when_unset():
+    captured: dict = {}
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {}
+
+    class _Sess:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, url, params=None, timeout=None, headers=None):
+            captured["timeout"] = timeout
+            return _Resp()
+
+    sess = discovery._RateLimitedSession(
+        rps=100.0, session=_Sess(), sleeper=lambda _s: None, max_attempts=3
+    )
+    sess.get_json_once("https://ok.example/x", {})
+    from orchestrator.image_harvest import fetch
+
+    assert captured["timeout"] == (fetch.connect_timeout(), fetch.read_timeout())

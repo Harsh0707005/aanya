@@ -451,6 +451,62 @@ def test_openverse_falls_back_to_url_when_thumbnail_missing():
     assert hits[0].url.endswith("only-full.jpg")
 
 
+def test_openverse_removed_from_default_namesearch_sources(monkeypatch):
+    # api.openverse.org confirmed unreachable (connection times out
+    # entirely) via live testing 2026-09-13 — leaving it in the default
+    # would stall EVERY name lookup, not just an occasional bonus call.
+    monkeypatch.delenv("IMAGE_HARVEST_NAMESEARCH_SOURCES", raising=False)
+    assert "openverse" not in sources.namesearch_sources()
+    # Still usable via explicit override.
+    monkeypatch.setenv("IMAGE_HARVEST_NAMESEARCH_SOURCES", "wikipedia,openverse")
+    assert "openverse" in sources.namesearch_sources()
+
+
+def test_openverse_search_uses_short_bonus_timeout_not_source_timeout():
+    from orchestrator.image_harvest import fetch
+
+    captured: dict = {}
+
+    class _TimeoutCapturingSession:
+        def get(self, url, params=None, headers=None, timeout=None):
+            captured["timeout"] = timeout
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.json.return_value = {"results": []}
+            return resp
+
+    sources.openverse_search(_TimeoutCapturingSession(), "Ada", limit=5)
+    assert captured["timeout"] == fetch.bonus_source_timeout()
+    assert captured["timeout"] != sources.source_timeout()
+
+
+def test_session_get_json_once_prefers_get_json_once_when_present():
+    calls: list[tuple] = []
+
+    class _Sess:
+        def get_json_once(self, url, params, *, timeout=None):
+            calls.append(("once", url, params, timeout))
+            return {"ok": True}
+
+        def get_json(self, url, params):
+            calls.append(("retrying", url, params))
+            return {"ok": False}
+
+    data = sources._session_get_json_once(
+        _Sess(), "https://x.example/api", {"q": "a"}, timeout=(1.0, 2.0)
+    )
+    assert data == {"ok": True}
+    assert calls == [("once", "https://x.example/api", {"q": "a"}, (1.0, 2.0))]
+
+
+def test_session_get_json_once_falls_back_to_get_json_for_simple_stubs():
+    sess = FakeSession({"api.example": {"ok": True}})
+    data = sources._session_get_json_once(sess, "https://api.example/x", {"q": "a"})
+    assert data == {"ok": True}
+    assert sess.calls == [("https://api.example/x", {"q": "a"})]
+
+
 def test_direct_upload_url_prefers_thumburl_including_thumb_cdn():
     from orchestrator.image_harvest import discovery
 

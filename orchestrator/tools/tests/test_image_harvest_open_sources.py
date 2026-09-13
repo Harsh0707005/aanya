@@ -106,8 +106,17 @@ def test_europeana_parses_results_with_key(monkeypatch):
 # ── PICRYL ───────────────────────────────────────────────────────────
 
 
-def test_picryl_search_parses_rows(monkeypatch):
+def test_picryl_disabled_by_default(monkeypatch):
+    # Flipped default True -> False 2026-09-13: api.picryl.com was confirmed
+    # dead (connection fails entirely) via live curl testing.
     monkeypatch.delenv("IMAGE_HARVEST_PICRYL_ENABLED", raising=False)
+    sess = FakeSession({"picryl.com/search": {"rows": [{"thumbnail": "x"}]}})
+    assert open_sources.picryl_search(sess, "x", limit=5) == []
+    assert sess.calls == []
+
+
+def test_picryl_search_parses_rows_when_explicitly_enabled(monkeypatch):
+    monkeypatch.setenv("IMAGE_HARVEST_PICRYL_ENABLED", "true")
     sess = FakeSession(
         {
             "picryl.com/search": {
@@ -329,3 +338,56 @@ def test_keep_rejects_blocked_hosts():
     assert not open_sources._keep("")
     assert not open_sources._keep("not-a-url")
     assert open_sources._keep("https://images.metmuseum.org/x.jpg")
+
+
+# ── explicit enablement visibility (task 2b) ──────────────────────────
+
+
+def test_log_enablement_once_reports_active_and_skipped(monkeypatch):
+    monkeypatch.setattr(open_sources, "_enablement_logged", False)
+    monkeypatch.delenv("IMAGE_HARVEST_MET_MUSEUM_ENABLED", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_PICRYL_ENABLED", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_EUROPEANA_API_KEY", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_SMITHSONIAN_API_KEY", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_NYPL_API_KEY", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_FLICKR_API_KEY", raising=False)
+    lines: list[str] = []
+    monkeypatch.setattr(open_sources, "_log", lambda msg: lines.append(msg))
+
+    open_sources.log_enablement_once()
+
+    assert len(lines) == 1
+    line = lines[0]
+    assert "met_museum" in line.split("skipped:")[0]
+    for src in ("picryl", "europeana", "smithsonian", "nypl", "flickr_commons"):
+        assert src in line.split("skipped:")[1]
+    assert "picryl (disabled)" in line
+    assert "europeana (missing API key)" in line
+
+
+def test_log_enablement_once_only_logs_once_per_process(monkeypatch):
+    monkeypatch.setattr(open_sources, "_enablement_logged", False)
+    calls = []
+    monkeypatch.setattr(open_sources, "_log", lambda msg: calls.append(msg))
+    open_sources.log_enablement_once()
+    open_sources.log_enablement_once()
+    assert len(calls) == 1
+
+
+def test_log_enablement_once_reflects_key_when_set(monkeypatch):
+    monkeypatch.setattr(open_sources, "_enablement_logged", False)
+    monkeypatch.setenv("IMAGE_HARVEST_EUROPEANA_API_KEY", "k")
+    lines: list[str] = []
+    monkeypatch.setattr(open_sources, "_log", lambda msg: lines.append(msg))
+    open_sources.log_enablement_once()
+    assert "europeana" in lines[0].split("skipped:")[0]
+
+
+def test_discover_query_triggers_enablement_log_once(monkeypatch):
+    monkeypatch.setattr(open_sources, "_enablement_logged", False)
+    calls = []
+    monkeypatch.setattr(open_sources, "_log", lambda msg: calls.append(msg))
+    monkeypatch.setattr(open_sources, "_SOURCE_FNS", {"met_museum": lambda *a, **k: []})
+    open_sources.discover_query("x", sources=["met_museum"])
+    open_sources.discover_query("y", sources=["met_museum"])
+    assert len(calls) == 1

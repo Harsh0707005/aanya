@@ -504,6 +504,28 @@ class _RateLimitedSession:
             raise last_exc
         raise RuntimeError(f"discovery GET failed after {self._max_attempts} attempts: {url}")
 
+    def get_json_once(
+        self, url: str, params: dict, *, timeout: tuple[float, float] | None = None
+    ) -> dict:
+        """Single-attempt GET JSON — NO retry/backoff, paced like ``get_json``.
+
+        For optional "bonus" sources (open-image APIs that may be dead/
+        unreachable, per ``open_sources.py``) that must never storm-retry
+        against a downed host or stall the crawl waiting out the full
+        Wikimedia-tuned connect/read timeout. Raises on failure — callers
+        wrap this in their own try/except, same as every other source fn.
+        """
+        self._pace()
+        resp = self._session.get(
+            url,
+            params=params,
+            timeout=timeout or (fetch.connect_timeout(), fetch.read_timeout()),
+            headers={"User-Agent": fetch.user_agent(), "Accept": "application/json"},
+        )
+        self._last = time.monotonic()
+        resp.raise_for_status()
+        return resp.json()
+
 
 def _norm_category(name: str) -> str:
     n = (name or "").strip()

@@ -1,4 +1,14 @@
-"""Free/open cultural-institution image search APIs for broad discovery.
+"""Free/open cultural-institution image search APIs — a BONUS discovery leg.
+
+This is a supplementary leg on top of the crawler's PRIMARY volume driver,
+the keyless Wikimedia Commons category-by-place-and-occupation traversal
+(``discovery.expand_seeds`` / the category loop in ``loop.py``) — that path
+is deep, reliable, and needs no key. The open APIs here are extra reach on
+top of it, not a substitute for it: several need a key we don't have, and
+open web-API availability drifts over time (confirmed live 2026-09-13: only
+Met Museum works keyless without issue; PICRYL is now dead/unreachable and
+disabled by default; Europeana/Smithsonian/NYPL/Flickr Commons all need a
+key we don't have and stay skipped until one is set).
 
 Each function is a thin, independently try/except'd wrapper returning
 ``list[sources.SourceHit]`` — the exact same shape ``sources.discover_name``
@@ -9,7 +19,13 @@ makes this a broad discovery leg rather than a narrow name-seeded one.
 No API here requires scraping Google/Bing Images or personal social-media
 accounts. A source that needs a key degrades to an empty result (never an
 exception) when the key is absent — the crawler keeps working with whatever
-sources ARE configured.
+sources ARE configured. Every network call goes through
+``sources._session_get_json_once`` / a bare single-attempt ``.get()`` with
+``fetch.bonus_source_timeout()`` (short connect/read timeout, no retries) —
+an unreachable or unkeyed source fails fast and quietly; it can never stall
+a cycle. ``log_enablement_once()`` prints, once per process, which legs are
+active vs skipped (and why), so it's obvious from the log which sources
+actually contributed.
 
 Env knobs:
 - ``IMAGE_HARVEST_EUROPEANA_API_KEY`` — https://pro.europeana.eu/get-api
@@ -17,17 +33,30 @@ Env knobs:
 - ``IMAGE_HARVEST_NYPL_API_KEY`` — https://www.nypl.org/research/collections/digital-collections/developers
 - ``IMAGE_HARVEST_FLICKR_API_KEY`` — https://www.flickr.com/services/apps/create/
   (Flickr Commons only — public-domain / no-known-restrictions content)
-- Met Museum and PICRYL need no key.
+- Met Museum needs no key and is on by default.
+- ``IMAGE_HARVEST_PICRYL_ENABLED`` — off by default (verified dead
+  2026-09-13); set to ``true`` to retry it.
+- ``IMAGE_HARVEST_BONUS_SOURCE_TIMEOUT_CONNECT`` / ``_READ`` (in ``fetch.py``)
+  — short fail-fast timeouts shared by every source in this module.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
-from . import discovery
-from .sources import SourceHit, _ensure_session, _session_get_json, source_timeout
+from . import discovery, fetch
+from .sources import SourceHit, _ensure_session, _session_get_json_once
+
+
+def _log(msg: str) -> None:
+    try:
+        sys.stderr.write(msg if msg.endswith("\n") else msg + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 _MET_SEARCH = "https://collectionapi.metmuseum.org/public/collection/v1/search"
 _MET_OBJECT = "https://collectionapi.metmuseum.org/public/collection/v1/objects/"
@@ -84,10 +113,11 @@ def met_museum_search(
     limit = _cap(limit, 1, 40)
     sess = _ensure_session(session)
     try:
-        data = _session_get_json(
+        data = _session_get_json_once(
             sess,
             _MET_SEARCH,
             {"q": query, "hasImages": "true"},
+            timeout=fetch.bonus_source_timeout(),
         )
     except Exception:
         return []
@@ -95,7 +125,9 @@ def met_museum_search(
     out: list[SourceHit] = []
     for obj_id in ids:
         try:
-            obj = _session_get_json(sess, f"{_MET_OBJECT}{obj_id}", {})
+            obj = _session_get_json_once(
+                sess, f"{_MET_OBJECT}{obj_id}", {}, timeout=fetch.bonus_source_timeout()
+            )
         except Exception:
             continue
         if not isinstance(obj, dict):
@@ -143,7 +175,7 @@ def europeana_search(
     limit = _cap(limit, 1, 50)
     sess = _ensure_session(session)
     try:
-        data = _session_get_json(
+        data = _session_get_json_once(
             sess,
             _EUROPEANA_SEARCH,
             {
@@ -154,6 +186,7 @@ def europeana_search(
                 "rows": limit,
                 "profile": "rich",
             },
+            timeout=fetch.bonus_source_timeout(),
         )
     except Exception:
         return []
@@ -193,7 +226,14 @@ def europeana_search(
 
 
 def picryl_enabled() -> bool:
-    return _env_bool("IMAGE_HARVEST_PICRYL_ENABLED", True)
+    # Default flipped True -> False 2026-09-13: live curl testing confirmed
+    # api.picryl.com no longer resolves/responds at all (connection failure,
+    # "000") — the API appears to be discontinued, not just flaky. Off by
+    # default so this leg costs zero requests instead of one guaranteed
+    # failure per query; the call itself still fails fast and gracefully
+    # (single attempt, short timeout — see ``_session_get_json_once``) for
+    # anyone who sets IMAGE_HARVEST_PICRYL_ENABLED=true to try it again.
+    return _env_bool("IMAGE_HARVEST_PICRYL_ENABLED", False)
 
 
 def picryl_search(session: HttpSession | None, query: str, limit: int = 20) -> list[SourceHit]:
@@ -205,7 +245,10 @@ def picryl_search(session: HttpSession | None, query: str, limit: int = 20) -> l
     limit = _cap(limit, 1, 50)
     sess = _ensure_session(session)
     try:
-        data = _session_get_json(sess, _PICRYL_SEARCH, {"q": query, "size": limit})
+        data = _session_get_json_once(
+            sess, _PICRYL_SEARCH, {"q": query, "size": limit},
+            timeout=fetch.bonus_source_timeout(),
+        )
     except Exception:
         return []
     rows = []
@@ -266,10 +309,11 @@ def smithsonian_search(
     limit = _cap(limit, 1, 50)
     sess = _ensure_session(session)
     try:
-        data = _session_get_json(
+        data = _session_get_json_once(
             sess,
             _SMITHSONIAN_SEARCH,
             {"api_key": key, "q": query, "rows": limit},
+            timeout=fetch.bonus_source_timeout(),
         )
     except Exception:
         return []
@@ -338,13 +382,19 @@ def nypl_search(session: HttpSession | None, query: str, limit: int = 20) -> lis
                     _NYPL_SEARCH,
                     params={"q": query, "per_page": limit},
                     headers=headers,
-                    timeout=source_timeout(),
+                    timeout=fetch.bonus_source_timeout(),
                 )
                 data = resp.json() if hasattr(resp, "json") else resp
             except TypeError:
-                data = _session_get_json(sess, _NYPL_SEARCH, {"q": query, "per_page": limit})
+                data = _session_get_json_once(
+                    sess, _NYPL_SEARCH, {"q": query, "per_page": limit},
+                    timeout=fetch.bonus_source_timeout(),
+                )
         else:
-            data = _session_get_json(sess, _NYPL_SEARCH, {"q": query, "per_page": limit})
+            data = _session_get_json_once(
+                sess, _NYPL_SEARCH, {"q": query, "per_page": limit},
+                timeout=fetch.bonus_source_timeout(),
+            )
     except Exception:
         return []
     if not isinstance(data, dict):
@@ -406,7 +456,7 @@ def flickr_commons_search(
     limit = _cap(limit, 1, 50)
     sess = _ensure_session(session)
     try:
-        data = _session_get_json(
+        data = _session_get_json_once(
             sess,
             _FLICKR_REST,
             {
@@ -420,6 +470,7 @@ def flickr_commons_search(
                 "nojsoncallback": 1,
                 "extras": "url_m,owner_name,license",
             },
+            timeout=fetch.bonus_source_timeout(),
         )
     except Exception:
         return []
@@ -462,12 +513,64 @@ _SOURCE_FNS: dict[str, Callable[[HttpSession | None, str, int], list[SourceHit]]
     "flickr_commons": flickr_commons_search,
 }
 
+# Each source's own enablement check, so enablement-visibility logging (and
+# anything else) can ask "is this one actually active right now" without
+# duplicating the per-source key/flag logic above.
+_SOURCE_ENABLED_FNS: dict[str, Callable[[], bool]] = {
+    "met_museum": met_museum_enabled,
+    "europeana": europeana_enabled,
+    "picryl": picryl_enabled,
+    "smithsonian": smithsonian_enabled,
+    "nypl": nypl_enabled,
+    "flickr_commons": flickr_commons_enabled,
+}
+
+# Sources gated on a missing API key (vs. e.g. picryl, gated on a plain
+# on/off flag because the API itself is dead) — distinguishes the two
+# skip reasons in the enablement log.
+_KEY_GATED_SOURCES = frozenset({"europeana", "smithsonian", "nypl", "flickr_commons"})
+
+_enablement_logged = False
+
 
 def open_sources_default() -> list[str]:
     raw = (os.environ.get("IMAGE_HARVEST_OPEN_SOURCES") or "").strip()
     if raw:
         return [p.strip() for p in raw.split(",") if p.strip()]
     return list(_SOURCE_FNS.keys())
+
+
+def log_enablement_once(sources_list: list[str] | None = None) -> None:
+    """Log, once per process, which open-source legs are active vs skipped.
+
+    Makes it obvious from the log which sources actually have a chance to
+    contribute on a given run, vs which are sitting there unkeyed/disabled —
+    called automatically from ``discover_query``'s first invocation, but
+    exposed here so a caller (e.g. ``loop.py`` at startup) can also trigger
+    it eagerly/explicitly.
+    """
+    global _enablement_logged
+    if _enablement_logged:
+        return
+    _enablement_logged = True
+    src_list = sources_list if sources_list is not None else open_sources_default()
+    active: list[str] = []
+    skipped: list[str] = []
+    for src in src_list:
+        enabled_fn = _SOURCE_ENABLED_FNS.get(src)
+        if enabled_fn is None:
+            continue
+        if enabled_fn():
+            active.append(src)
+        else:
+            reason = "missing API key" if src in _KEY_GATED_SOURCES else "disabled"
+            skipped.append(f"{src} ({reason})")
+    _log(
+        "[open-sources] active: "
+        + (", ".join(active) if active else "none")
+        + " | skipped: "
+        + (", ".join(skipped) if skipped else "none")
+    )
 
 
 def discover_query(
@@ -489,6 +592,7 @@ def discover_query(
     if not query:
         return []
     src_list = sources if sources is not None else open_sources_default()
+    log_enablement_once(src_list)
     sess = _ensure_session(session)
     hits: list[SourceHit] = []
     seen: set[str] = set()

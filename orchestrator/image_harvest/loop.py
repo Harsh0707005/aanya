@@ -8,6 +8,15 @@ TEXT-ONLY for any model call (delegates to ``namegen``). Image pixels/bytes
 never leave the machine for a vision API. Designed for exactly ONE crawler
 process per source IP — does not spawn parallel harvest runs.
 
+The Wikimedia Commons CATEGORY-by-place-and-occupation traversal (the
+category/place/occupation leg below, and ``discovery.expand_seeds``) is the
+PRIMARY volume driver for general-people images: it's keyless, walks deep
+subcategory trees, and is reliable. The free open-image APIs
+(``open_sources.py``) and the institution seed list below are a bonus leg on
+top of that, not the main source — several of the open APIs need a key we
+don't have, and open-web institution sites vary in whether they're
+crawlable at all (see ``INSTITUTION_SEEDS`` below, verified live 2026-09-13).
+
 Env knobs (name-loop specific; do not change shared runner defaults):
 - ``IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE`` (default 10)
 - ``IMAGE_HARVEST_NAME_HITS_PER_NAME`` (default 25; in sources.py)
@@ -213,11 +222,31 @@ def open_sources_per_category_default() -> int:
 # ── Indian public-institution open-web seeds (item: broad institutional
 # sources; a small curated, robots.txt-respecting seed list rather than a
 # bespoke per-site scraper — reuses the existing scope="open" crawler). ────
+#
+# Verified LIVE with curl (this project's UA, see fetch.user_agent()) on
+# 2026-09-13 — every URL below returned HTTP 200 and is actually crawlable.
+# Ordered so the sources most likely to yield photos of ORDINARY Indian
+# people (news/press photography, university life) come first, ahead of
+# archives/ministries that skew toward documents and officials.
+# Removed (confirmed dead, do not re-add without re-verifying live):
+#   - https://pib.gov.in/AllReleasem.aspx   -> 403 (blocks this UA)
+#   - https://pib.gov.in/PhotoGallery.aspx  -> 403 (blocks this UA)
+#   - https://www.india.gov.in/gallery      -> 404 (bad path)
+#   - https://www.mygov.in/photo-gallery/   -> 404 (bad path)
 INSTITUTION_SEEDS: tuple[str, ...] = (
-    "https://pib.gov.in/AllReleasem.aspx",
-    "https://www.india.gov.in/gallery",
-    "https://www.mygov.in/photo-gallery/",
-    "https://pib.gov.in/PhotoGallery.aspx",
+    "https://www.ddnews.gov.in/",
+    "https://photodivision.gov.in/",
+    "https://www.thehindu.com/",
+    "https://www.iitb.ac.in/",
+    "https://www.du.ac.in/",
+    "https://www.jnu.ac.in/",
+    "https://www.iiit.ac.in/",
+    "https://www.nid.edu/",
+    "https://www.daiict.ac.in/",
+    "https://www.ignca.gov.in/",
+    "https://sahitya-akademi.gov.in/",
+    "https://www.nationalmuseumindia.gov.in/",
+    "https://www.mea.gov.in/",
     "https://www.prsindia.org/",
 )
 
@@ -1194,6 +1223,14 @@ def run_loop(
     """Run the continuous name-seeded harvest loop. Returns a short summary."""
     global _stop_requested
     _stop_requested = False
+
+    # Log once, at startup, which open-source (bonus) legs are actually
+    # active vs skipped — otherwise this wouldn't be visible until whichever
+    # cycle first claims a category seed (institution_every_n_cycles apart).
+    try:
+        open_sources.log_enablement_once()
+    except Exception:
+        pass
 
     # Name-loop process: raise per-host budget so upload.wikimedia.org is not
     # silently capped at the shared 40/500 default. Skip if the operator

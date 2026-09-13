@@ -69,6 +69,23 @@ def max_retries() -> int:
     return _env_int("IMAGE_HARVEST_MAX_RETRIES", 3)
 
 
+def bonus_source_connect_timeout() -> float:
+    """Short connect timeout for optional "bonus" open-image APIs (Met/
+    Europeana/PICRYL/.../Openverse) — deliberately much shorter than the
+    Wikimedia-tuned ``connect_timeout()`` above. These sources are a bonus
+    leg on top of the Wikimedia Commons category traversal (the real volume
+    driver), never worth stalling a cycle for when one is unreachable."""
+    return max(1.0, min(_env_float("IMAGE_HARVEST_BONUS_SOURCE_TIMEOUT_CONNECT", 4.0), 30.0))
+
+
+def bonus_source_read_timeout() -> float:
+    return max(1.0, min(_env_float("IMAGE_HARVEST_BONUS_SOURCE_TIMEOUT_READ", 8.0), 60.0))
+
+
+def bonus_source_timeout() -> tuple[float, float]:
+    return (bonus_source_connect_timeout(), bonus_source_read_timeout())
+
+
 def host_rps() -> float:
     return _env_float("IMAGE_HARVEST_HOST_RPS", 1.0)
 
