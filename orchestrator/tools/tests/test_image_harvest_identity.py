@@ -76,6 +76,73 @@ def test_heuristic_ignores_sentence_initial_stopwords():
         assert n.casefold() not in {"the image", "portrait from"}
 
 
+def test_seed_from_person_precise_source_becomes_person_names():
+    """Commons/Wikidata person seeds must land in person_names offline (no LLM)."""
+    out = names.extract_names_heuristic(
+        {
+            "seed": "Narendra Modi",
+            "seed_is_person": True,
+            "discovery_source": "commons_depicts",
+            "page_topic": "Narendra Modi",
+        }
+    )
+    assert out.person_names[0] == "Narendra Modi"
+    assert out.names_source in ("seed", "seed+heuristic")
+    assert out.summary_json.get("seed") == "Narendra Modi"
+    assert out.summary_json.get("seed_trusted") is True
+    assert out.summary_json.get("discovery_source") == "commons_depicts"
+
+
+def test_seed_from_wikidata_p18_without_flag():
+    out = names.extract_names_heuristic(
+        {
+            "seed": "Mary Kom",
+            "discovery_source": "wikidata_p18",
+        }
+    )
+    assert "Mary Kom" in out.person_names
+    assert out.person_names[0] == "Mary Kom"
+
+
+def test_category_seed_is_not_a_person_name():
+    out = names.extract_names_heuristic(
+        {
+            "seed": "Category:Portrait photographs",
+            "page_topic": "x",
+            "discovery_source": "commons_category",
+        }
+    )
+    assert out.person_names == []
+    assert out.summary_json.get("seed_trusted") is not True
+
+
+def test_seed_leads_when_merged_with_heuristic_hits():
+    out = names.extract_names_heuristic(
+        {
+            "seed": "Narendra Modi",
+            "seed_is_person": True,
+            "discovery_source": "commons_depicts",
+            "alt": "Amit Shah at the podium",
+        }
+    )
+    assert out.person_names[0] == "Narendra Modi"
+    assert any("Amit Shah" in n for n in out.person_names)
+    assert out.names_source == "seed+heuristic"
+
+
+def test_runner_passes_seed_provenance_into_heuristic_signals():
+    """Structural: _ingest_candidate must feed seed/discovery into the heuristic."""
+    import inspect
+
+    from orchestrator.image_harvest import runner
+
+    src = inspect.getsource(runner.HarvestRunner._ingest_candidate)
+    assert "seed_is_person" in src
+    assert "discovery_source" in src
+    assert "seed_person" in src
+    assert "commons_depicts" in src
+
+
 def test_merge_prefers_union_and_marks_merged():
     heur = names.NameExtraction(
         person_names=["Narendra Modi"],

@@ -323,6 +323,18 @@ _FILENAME_NAME_RE = re.compile(
 _TRAILING_PUNCT_RE = re.compile(r"[\s,.;:!?\"'”)\]}]+$")
 _LEADING_PUNCT_RE = re.compile(r"^[\s,.;:!?\"'({\[]+")
 _WS_RE = re.compile(r"\s+")
+_URLISH_RE = re.compile(r"(?:https?://|www\.|\.com\b|\.org\b|\.in\b)", re.IGNORECASE)
+
+# Discovery sources that already identify a specific person (Commons SDC /
+# Wikidata image claims). Seeds from these are trusted once they also pass
+# personal-name validation — categories/file titles still get rejected.
+_PERSON_PRECISE_SOURCES: frozenset[str] = frozenset(
+    {
+        "commons_depicts",
+        "wikidata_p18",
+        "wikidata",
+    }
+)
 
 
 @dataclass
@@ -532,6 +544,73 @@ def _collect_text(signals: dict[str, Any]) -> list[tuple[str, str]]:
     return out
 
 
+def _seed_raw(signals: dict[str, Any]) -> str:
+    """Prefer explicit ``seed_person``, else ``seed``."""
+    raw = signals.get("seed_person")
+    if raw is None or str(raw).strip() == "":
+        raw = signals.get("seed")
+    return normalize_display_name(str(raw or ""))
+
+
+def _seed_is_non_person_shape(seed: str) -> bool:
+    """True for categories, file titles, URLs — never treat as a person."""
+    if not seed:
+        return True
+    key = seed.casefold()
+    if key.startswith("category:") or key.startswith("file:"):
+        return True
+    if key.startswith("category ") or key.startswith("file "):
+        return True
+    if "/" in seed or _URLISH_RE.search(seed):
+        return True
+    return False
+
+
+def _discovery_source_of(signals: dict[str, Any]) -> str:
+    return str(signals.get("discovery_source") or "").strip().casefold()
+
+
+def _seed_explicitly_person(signals: dict[str, Any]) -> bool | None:
+    """Return True/False when the caller set ``seed_is_person``; else None."""
+    if "seed_is_person" not in signals:
+        return None
+    val = signals.get("seed_is_person")
+    if val is None:
+        return None
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+def trusted_seed_person(signals: dict[str, Any]) -> str | None:
+    """Return a seed name worth recording as ``person_names``, or None.
+
+    Person-precise discovery (``commons_depicts`` / ``wikidata_p18`` /
+    ``wikidata``) or an explicit ``seed_is_person`` flag is preferred; other
+    sources fall back to ``is_plausible_person_name``. Categories, file
+    titles, URLs, and non-name chrome never qualify.
+    """
+    seed = _seed_raw(signals)
+    if not seed or _seed_is_non_person_shape(seed):
+        return None
+
+    # Lazy import: namegen imports this module at load time.
+    from .namegen import is_plausible_person_name
+
+    if not is_plausible_person_name(seed):
+        return None
+
+    explicit = _seed_explicitly_person(signals)
+    if explicit is False:
+        return None
+    if explicit is True:
+        return seed
+    if _discovery_source_of(signals) in _PERSON_PRECISE_SOURCES:
+        return seed
+    # Non-precise source: plausibility alone is the trust gate (already passed).
+    return seed
+
+
 def _context_from_signals(
     signals: dict[str, Any],
     names: list[str],
@@ -611,20 +690,35 @@ def extract_names_heuristic(signals: dict[str, Any]) -> NameExtraction:
                 names.append(name)
                 roles.extend(r)
 
-    person_names = _dedupe_keep_first(names)
+    seed_name = trusted_seed_person(signals)
+    heur_names = _dedupe_keep_first(names)
+    if seed_name:
+        person_names = _dedupe_keep_first([seed_name] + heur_names)
+        names_source = "seed+heuristic" if heur_names else "seed"
+    else:
+        person_names = heur_names
+        names_source = "heuristic"
     person_roles = _dedupe_keep_first(roles)
     context = _context_from_signals(signals, person_names, person_roles)
+    summary_json: dict[str, Any] = {
+        "person_names": person_names,
+        "person_roles": person_roles,
+        "context": context,
+        "producer": "heuristic",
+    }
+    if seed_name:
+        summary_json["seed"] = seed_name
+        summary_json["seed_trusted"] = True
+        src = signals.get("discovery_source")
+        if src:
+            summary_json["discovery_source"] = str(src)
+        summary_json["names_source"] = names_source
     return NameExtraction(
         person_names=person_names,
         person_roles=person_roles,
         context=context,
-        names_source="heuristic",
-        summary_json={
-            "person_names": person_names,
-            "person_roles": person_roles,
-            "context": context,
-            "producer": "heuristic",
-        },
+        names_source=names_source,
+        summary_json=summary_json,
     )
 
 

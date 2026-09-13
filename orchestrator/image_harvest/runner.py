@@ -905,7 +905,9 @@ class HarvestRunner:
                 self.stats["errors"].append(f"analyze {ident.sha256[:12]}: {exc}")
 
         section = (cand.section or "").strip() or (page_meta.get("path_section") or "") or None
-        text_signals = {
+        seed = page_meta.get("seed") or ""
+        discovery_source = page_meta.get("discovery_source") or ""
+        text_signals: dict = {
             "alt": cand.alt or "",
             "title": cand.title or "",
             "aria_label": cand.aria_label or "",
@@ -916,8 +918,19 @@ class HarvestRunner:
             "page_topic": page_meta.get("page_topic") or "",
             "filename": filename,
             "image_url": final_image_url or cand.image_url,
-            "seed": page_meta.get("seed") or "",
+            "seed": seed,
+            "discovery_source": discovery_source,
         }
+        # Only set seed_is_person when True (or an explicit page_meta flag).
+        # Omitting False lets the heuristic fall back to name-plausibility for
+        # non-precise sources (e.g. commons_search) that still carry a real name.
+        _precise = {"commons_depicts", "wikidata_p18", "wikidata"}
+        if "seed_is_person" in page_meta and page_meta.get("seed_is_person") is not None:
+            text_signals["seed_is_person"] = bool(page_meta.get("seed_is_person"))
+        elif str(discovery_source).strip().lower() in _precise:
+            text_signals["seed_is_person"] = True
+        if text_signals.get("seed_is_person"):
+            text_signals["seed_person"] = seed
         # Always run the offline heuristic; optional LLM pass later merges.
         extracted = names.extract_names_heuristic(text_signals)
 
