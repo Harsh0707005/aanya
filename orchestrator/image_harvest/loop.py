@@ -7,6 +7,18 @@ harvest run → persist loop state → sleep → repeat.
 TEXT-ONLY for any model call (delegates to ``namegen``). Image pixels/bytes
 never leave the machine for a vision API. Designed for exactly ONE crawler
 process per source IP — does not spawn parallel harvest runs.
+
+Env knobs (name-loop specific; do not change shared runner defaults):
+- ``IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE`` (default 10)
+- ``IMAGE_HARVEST_NAME_HITS_PER_NAME`` (default 25; in sources.py)
+- ``IMAGE_HARVEST_NAME_LOOP_MAX_PAGES`` (absolute ceiling for a cycle's
+  ``max_pages``; effective budget is at least
+  ``names_claimed * hits_per_name * 1.5``, capped by this)
+- ``IMAGE_HARVEST_NAME_LOOP_PER_HOST`` (default 150) — at ``run_loop``
+  startup, sets ``IMAGE_HARVEST_MAX_PAGES_PER_HOST`` for THIS process only,
+  unless the operator already set ``IMAGE_HARVEST_MAX_PAGES_PER_HOST``
+  explicitly. Safe because the name loop is a dedicated process.
+- ``IMAGE_HARVEST_THUMB_WIDTH`` (default 1280) — see sources/discovery.
 """
 
 from __future__ import annotations
@@ -80,11 +92,55 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def names_per_cycle_default() -> int:
-    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE", 25), 200))
+    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE", 10), 200))
 
 
 def max_pages_per_cycle_default() -> int:
+    """Absolute ceiling for one cycle's page budget (env-driven)."""
     return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_MAX_PAGES", 400), 5000))
+
+
+def name_loop_per_host_default() -> int:
+    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_PER_HOST", 150), 5000))
+
+
+def effective_max_pages(
+    *,
+    names_claimed: int,
+    urls_enqueued: int = 0,
+    hits_per_name: int | None = None,
+    ceiling: int | None = None,
+) -> int:
+    """Page budget big enough to consume what this cycle enqueues.
+
+    ``at least names_claimed * hits_per_name * 1.5``, also covering the
+    actual enqueue count, then capped by ``IMAGE_HARVEST_NAME_LOOP_MAX_PAGES``.
+    """
+    hits = (
+        int(hits_per_name)
+        if hits_per_name is not None
+        else sources.hits_per_name_cap()
+    )
+    hits = max(1, hits)
+    claimed = max(0, int(names_claimed))
+    needed = max(1, int(claimed * hits * 1.5), int(urls_enqueued or 0))
+    cap = int(ceiling) if ceiling is not None else max_pages_per_cycle_default()
+    cap = max(1, cap)
+    return min(cap, needed)
+
+
+def apply_name_loop_host_budget() -> bool:
+    """Set ``IMAGE_HARVEST_MAX_PAGES_PER_HOST`` for this process if unset.
+
+    Returns True when this function wrote the env var. Respects an explicit
+    operator setting of ``IMAGE_HARVEST_MAX_PAGES_PER_HOST`` (shared runner
+    knobs stay untouched for other crawl modes).
+    """
+    existing = os.environ.get("IMAGE_HARVEST_MAX_PAGES_PER_HOST")
+    if existing is not None and str(existing).strip() != "":
+        return False
+    os.environ["IMAGE_HARVEST_MAX_PAGES_PER_HOST"] = str(name_loop_per_host_default())
+    return True
 
 
 def sleep_seconds_default() -> float:
@@ -397,6 +453,8 @@ def run_cycle(
         "errors": [],
         "images_delta": 0,
         "human_delta": 0,
+        "pending_leftover": 0,
+        "max_pages_used": 0,
     }
 
     # Snapshot corpus before the run for deltas.
@@ -494,13 +552,23 @@ def run_cycle(
     enqueued = 0
     if all_hits:
         first_url = all_hits[0].url
+        # Budget must cover names × hits (with headroom), not a tiny fixed cap.
+        # Ceiling stays IMAGE_HARVEST_NAME_LOOP_MAX_PAGES (page_cap).
+        pages_override = effective_max_pages(
+            names_claimed=len(claimed),
+            urls_enqueued=len(all_hits),
+            ceiling=page_cap,
+        )
+        # If the caller passed an explicit max_pages_per_cycle smaller than
+        # the derived need, still honour that as the ceiling (already in page_cap).
+        result["max_pages_used"] = pages_override
         hr = runner.HarvestRunner(storage=storage, fetcher=fetcher)
         try:
             run_id, err = hr.start_run(
                 [first_url],
                 scope="page",
                 label=f"{label}-c{cycle}",
-                max_pages_override=min(page_cap, max(len(all_hits), 1)),
+                max_pages_override=pages_override,
                 max_depth_override=0,
             )
         except Exception as exc:
@@ -552,6 +620,26 @@ def run_cycle(
             except Exception as exc:
                 result["errors"].append(f"run_until_done: {exc}")
                 store.set_run_status(int(run_id), "paused")
+            # Honest leftover report: runner marks the run completed when
+            # page_cap / per-host budget stops claiming, leaving unprocessed
+            # rows as pending (same as other modes — we do NOT rewrite
+            # runner frontier behaviour). Log the count so a completed cycle
+            # with hundreds still pending is visible.
+            try:
+                counts = store.frontier_counts(int(run_id)) or {}
+                leftover = int(counts.get("pending") or 0)
+                result["pending_leftover"] = leftover
+                if leftover:
+                    _log(
+                        f"[name-loop] cycle {cycle} run #{run_id}: "
+                        f"{leftover} URL(s) still pending after run "
+                        f"(max_pages={pages_override}, enqueued={enqueued}) "
+                        f"— left pending for resume; raise "
+                        f"IMAGE_HARVEST_NAME_LOOP_MAX_PAGES / "
+                        f"IMAGE_HARVEST_NAME_LOOP_PER_HOST if this is routine"
+                    )
+            except Exception as exc:
+                result["errors"].append(f"frontier_counts: {exc}")
             for seed in claimed:
                 store.finish_name_seed(
                     int(seed["id"]),
@@ -601,6 +689,8 @@ def run_cycle(
                 "images_delta": result["images_delta"],
                 "human_delta": result["human_delta"],
                 "run_id": run_id,
+                "pending_leftover": result.get("pending_leftover") or 0,
+                "max_pages_used": result.get("max_pages_used") or 0,
             },
         },
     )
@@ -759,6 +849,17 @@ def run_loop(
     """Run the continuous name-seeded harvest loop. Returns a short summary."""
     global _stop_requested
     _stop_requested = False
+
+    # Name-loop process: raise per-host budget so upload.wikimedia.org is not
+    # silently capped at the shared 40/500 default. Skip if the operator
+    # already set IMAGE_HARVEST_MAX_PAGES_PER_HOST.
+    if apply_name_loop_host_budget():
+        _log(
+            f"[name-loop] IMAGE_HARVEST_MAX_PAGES_PER_HOST="
+            f"{os.environ.get('IMAGE_HARVEST_MAX_PAGES_PER_HOST')} "
+            f"(from IMAGE_HARVEST_NAME_LOOP_PER_HOST; "
+            f"operator override not set)"
+        )
 
     max_cycles = cycles if cycles is not None else cycles_default()
     sleep_s = sleep_seconds if sleep_seconds is not None else sleep_seconds_default()

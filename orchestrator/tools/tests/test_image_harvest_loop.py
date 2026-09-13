@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -30,6 +31,7 @@ class FakeStore:
         self.enqueued: list[dict] = []
         self.finished_seeds: list[dict] = []
         self.person_names_by_run: dict[int, list[str]] = {}
+        self._frontier_counts: dict[int, dict] = {}
         self.corpus = {
             "images": 10,
             "is_human": 4,
@@ -158,6 +160,10 @@ class FakeStore:
             )
         return len(urls)
 
+    def frontier_counts(self, run_id):
+        # Default: nothing left pending (budget covered the enqueue).
+        return dict(self._frontier_counts.get(int(run_id), {"pending": 0, "fetching": 0}))
+
     def corpus_window_stats(self, *, since=None, until=None):
         self._corpus_calls += 1
         out = dict(self.corpus)
@@ -183,6 +189,7 @@ def _patch_store(monkeypatch, fake: FakeStore):
         "get_run",
         "set_run_status",
         "enqueue_urls",
+        "frontier_counts",
         "corpus_window_stats",
     ):
         monkeypatch.setattr(loop.store, name, getattr(fake, name))
@@ -267,6 +274,10 @@ def test_run_cycle_claims_discovers_enqueues_and_advances_state(monkeypatch):
     assert ran == [out["run_id"]]
     assert started and started[0][1]["scope"] == "page"
     assert started[0][1]["max_depth_override"] == 0
+    # effective_max_pages: 2 names * 25 hits * 1.5 = 75, capped by page_cap=50 → 50
+    assert started[0][1]["max_pages_override"] == 50
+    assert out["max_pages_used"] == 50
+    assert out.get("pending_leftover") == 0
 
     # Enqueued with seed + discovery_source.
     assert len(fake.enqueued) == 2
@@ -561,6 +572,176 @@ def test_schema_guard_covers_loop_and_new_store_helpers():
     assert "base64" not in loop_src.lower()
 
     assert not offenders, "schema guard failed:\n" + "\n".join(offenders)
+
+
+def test_effective_max_pages_covers_enqueue_with_headroom():
+    # 10 names × 25 hits × 1.5 = 375; enqueue 302 → still 375; ceiling 400.
+    assert loop.effective_max_pages(
+        names_claimed=10, urls_enqueued=302, hits_per_name=25, ceiling=400
+    ) == 375
+    # Enqueue larger than derived need.
+    assert loop.effective_max_pages(
+        names_claimed=2, urls_enqueued=200, hits_per_name=25, ceiling=400
+    ) == 200
+    # Ceiling wins when need is huge.
+    assert loop.effective_max_pages(
+        names_claimed=50, urls_enqueued=10, hits_per_name=80, ceiling=400
+    ) == 400
+
+
+def test_run_cycle_max_pages_covers_enqueued_over_per_host(monkeypatch):
+    """Even when enqueue count > a small per-host budget, max_pages covers it."""
+    fake = FakeStore()
+    fake.add_name_seeds(
+        [{"name": f"Person {i}", "source": "manual"} for i in range(4)]
+    )
+    _patch_store(monkeypatch, fake)
+    monkeypatch.setattr(loop, "_refill_feedback", lambda **kw: {"inserted": 0})
+    monkeypatch.setattr(
+        loop,
+        "_refill_wikidata",
+        lambda **kw: {"inserted": 0, "offset": 0, "occupation_index": 0, "fetched": 0},
+    )
+    monkeypatch.setattr(loop, "_refill_variants", lambda **kw: {"inserted": 0})
+    monkeypatch.setattr(loop.sources, "_default_session", lambda *a, **k: MagicMock())
+    monkeypatch.setenv("IMAGE_HARVEST_NAME_HITS_PER_NAME", "25")
+
+    def fake_discover(name, **kw):
+        # 40 URLs per name → 160 total, past a 40-per-host style budget.
+        return [
+            SourceHit(
+                url=f"https://upload.wikimedia.org/wikipedia/commons/{name}/{j}.jpg",
+                source="commons_search",
+                seed=name,
+                person_name=name,
+            )
+            for j in range(40)
+        ]
+
+    monkeypatch.setattr(loop.sources, "discover_name", fake_discover)
+
+    started = []
+
+    class FakeRunner:
+        def __init__(self, **kw):
+            pass
+
+        def start_run(self, seeds, **kw):
+            rid = fake._next_run
+            fake._next_run += 1
+            fake.runs[rid] = {"id": rid, "status": "running"}
+            # Simulate leftovers if budget were too small — we assert budget isn't.
+            fake._frontier_counts[rid] = {"pending": 0, "fetching": 0}
+            started.append(kw)
+            return rid, ""
+
+        def run_until_done(self, run_id):
+            fake.runs[int(run_id)]["status"] = "completed"
+            return {}
+
+    monkeypatch.setattr(loop.runner, "HarvestRunner", FakeRunner)
+
+    out = loop.run_cycle(
+        names_per_cycle=4,
+        max_pages_per_cycle=400,  # ceiling
+        skip_resume=True,
+        feedback=False,
+        label="budget",
+    )
+    assert out["urls_enqueued"] == 160
+    # 4 * 25 * 1.5 = 150, but enqueue is 160 → max(150, 160) = 160
+    assert started[0]["max_pages_override"] == 160
+    assert out["max_pages_used"] == 160
+
+
+def test_run_cycle_logs_pending_leftover(monkeypatch):
+    fake = FakeStore()
+    fake.add_name_seeds([{"name": "Mary Kom", "source": "manual"}])
+    _patch_store(monkeypatch, fake)
+    monkeypatch.setattr(loop, "_refill_feedback", lambda **kw: {"inserted": 0})
+    monkeypatch.setattr(
+        loop,
+        "_refill_wikidata",
+        lambda **kw: {"inserted": 0, "offset": 0, "occupation_index": 0, "fetched": 0},
+    )
+    monkeypatch.setattr(loop, "_refill_variants", lambda **kw: {"inserted": 0})
+    monkeypatch.setattr(loop.sources, "_default_session", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(
+        loop.sources,
+        "discover_name",
+        lambda name, **kw: [
+            SourceHit(
+                url=f"https://upload.wikimedia.org/wikipedia/commons/{i}.jpg",
+                source="commons_search",
+                seed=name,
+                person_name=name,
+            )
+            for i in range(5)
+        ],
+    )
+
+    class FakeRunner:
+        def __init__(self, **kw):
+            pass
+
+        def start_run(self, seeds, **kw):
+            rid = fake._next_run
+            fake._next_run += 1
+            fake.runs[rid] = {"id": rid, "status": "running"}
+            fake._frontier_counts[rid] = {"pending": 284, "fetching": 0}
+            return rid, ""
+
+        def run_until_done(self, run_id):
+            fake.runs[int(run_id)]["status"] = "completed"
+            return {}
+
+    monkeypatch.setattr(loop.runner, "HarvestRunner", FakeRunner)
+    out = loop.run_cycle(
+        names_per_cycle=1, max_pages_per_cycle=30, skip_resume=True, feedback=False
+    )
+    assert out["pending_leftover"] == 284
+
+
+def test_apply_name_loop_host_budget_respects_operator(monkeypatch):
+    monkeypatch.delenv("IMAGE_HARVEST_MAX_PAGES_PER_HOST", raising=False)
+    monkeypatch.setenv("IMAGE_HARVEST_NAME_LOOP_PER_HOST", "150")
+    assert loop.apply_name_loop_host_budget() is True
+    assert os.environ["IMAGE_HARVEST_MAX_PAGES_PER_HOST"] == "150"
+    # Second call / operator already set → do not overwrite.
+    monkeypatch.setenv("IMAGE_HARVEST_MAX_PAGES_PER_HOST", "40")
+    assert loop.apply_name_loop_host_budget() is False
+    assert os.environ["IMAGE_HARVEST_MAX_PAGES_PER_HOST"] == "40"
+
+
+def test_run_loop_sets_per_host_env_when_unset(monkeypatch):
+    monkeypatch.delenv("IMAGE_HARVEST_MAX_PAGES_PER_HOST", raising=False)
+    monkeypatch.setenv("IMAGE_HARVEST_NAME_LOOP_PER_HOST", "175")
+    fake = FakeStore()
+    _patch_store(monkeypatch, fake)
+    monkeypatch.setattr(loop, "_resume_inflight", lambda *a, **k: None)
+    monkeypatch.setattr(
+        loop,
+        "run_cycle",
+        lambda **kw: {
+            "cycle": 1,
+            "names_claimed": 0,
+            "urls_enqueued": 0,
+            "images_delta": 0,
+            "human_delta": 0,
+            "run_id": None,
+        },
+    )
+    loop.run_loop(cycles=1, sleep_seconds=0, stop_file="/tmp/no-such-stop-xyz")
+    assert os.environ["IMAGE_HARVEST_MAX_PAGES_PER_HOST"] == "175"
+
+
+def test_names_and_pages_defaults(monkeypatch):
+    monkeypatch.delenv("IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_NAME_LOOP_MAX_PAGES", raising=False)
+    monkeypatch.delenv("IMAGE_HARVEST_NAME_HITS_PER_NAME", raising=False)
+    assert loop.names_per_cycle_default() == 10
+    assert loop.max_pages_per_cycle_default() == 400
+    assert sources.hits_per_name_cap() == 25
 
 
 def test_operator_scripts_exist_and_are_executable():
