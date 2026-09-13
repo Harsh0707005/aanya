@@ -32,7 +32,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from . import namegen, runner, sources, store
+from . import discovery, namegen, open_sources, runner, sources, store
 from .namegen import NameSeed
 from .sources import SourceHit
 
@@ -92,16 +92,23 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def names_per_cycle_default() -> int:
-    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE", 10), 200))
+    # Raised 10 → 40: at 10/cycle the seed generator itself was the rate
+    # limiter (measured: 66 names claimed in 3h). Discovery/enqueue is now
+    # cheap (batched inserts, host-diverse claiming) so a bigger per-cycle
+    # claim keeps the frontier fed.
+    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE", 40), 500))
 
 
 def max_pages_per_cycle_default() -> int:
     """Absolute ceiling for one cycle's page budget (env-driven)."""
-    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_MAX_PAGES", 400), 5000))
+    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_MAX_PAGES", 4000), 50000))
 
 
 def name_loop_per_host_default() -> int:
-    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_PER_HOST", 150), 5000))
+    # Raised 150 → 2000: measured in production repeatedly hitting this
+    # ceiling (785 "skipped: max_pages_per_host") on the dominant Wikimedia
+    # hosts long before that host's real content was exhausted.
+    return max(1, min(_env_int("IMAGE_HARVEST_NAME_LOOP_PER_HOST", 2000), 50000))
 
 
 def effective_max_pages(
@@ -175,7 +182,58 @@ def wikidata_enum_enabled() -> bool:
 
 
 def wikidata_enum_per_cycle() -> int:
-    return max(1, min(_env_int("IMAGE_HARVEST_WIKIDATA_ENUM_PER_CYCLE", 60), 500))
+    # Raised 60 → 400: measured as the loop's own rate limiter (3h → only
+    # wikidata_offset=540, i.e. ~180/hour against a 500/page SPARQL cap).
+    return max(1, min(_env_int("IMAGE_HARVEST_WIKIDATA_ENUM_PER_CYCLE", 400), 500))
+
+
+def categories_per_cycle_default() -> int:
+    """How many category/place/occupation seeds to claim + expand per cycle."""
+    return max(0, min(_env_int("IMAGE_HARVEST_NAME_LOOP_CATEGORIES_PER_CYCLE", 8), 200))
+
+
+def category_loop_enabled() -> bool:
+    return _env_bool("IMAGE_HARVEST_CATEGORY_LOOP_ENABLED", True)
+
+
+def category_max_depth_default() -> int:
+    return max(0, min(_env_int("IMAGE_HARVEST_CATEGORY_MAX_DEPTH", 2), 3))
+
+
+def category_max_pages_per_seed_default() -> int:
+    return max(1, min(_env_int("IMAGE_HARVEST_CATEGORY_MAX_PAGES_PER_SEED", 60), 2000))
+
+
+def open_sources_per_category_default() -> int:
+    """Hits pulled from the open-institution APIs (Met/Europeana/…) per
+    claimed category/place query, on top of Commons category traversal."""
+    return max(0, min(_env_int("IMAGE_HARVEST_OPEN_SOURCES_PER_CATEGORY", 20), 200))
+
+
+# ── Indian public-institution open-web seeds (item: broad institutional
+# sources; a small curated, robots.txt-respecting seed list rather than a
+# bespoke per-site scraper — reuses the existing scope="open" crawler). ────
+INSTITUTION_SEEDS: tuple[str, ...] = (
+    "https://pib.gov.in/AllReleasem.aspx",
+    "https://www.india.gov.in/gallery",
+    "https://www.mygov.in/photo-gallery/",
+    "https://pib.gov.in/PhotoGallery.aspx",
+    "https://www.prsindia.org/",
+)
+
+
+def institution_loop_enabled() -> bool:
+    return _env_bool("IMAGE_HARVEST_INSTITUTION_LOOP_ENABLED", True)
+
+
+def institution_every_n_cycles() -> int:
+    """Run the institution open-web crawl leg every Nth cycle (it's a
+    heavier, cross-host open-scope crawl — not worth doing every cycle)."""
+    return max(1, min(_env_int("IMAGE_HARVEST_INSTITUTION_EVERY_N_CYCLES", 10), 1000))
+
+
+def institution_max_pages_default() -> int:
+    return max(1, min(_env_int("IMAGE_HARVEST_INSTITUTION_MAX_PAGES", 150), 5000))
 
 
 def _log(msg: str) -> None:
@@ -388,6 +446,106 @@ def _refill_variants(
     return {"inserted": inserted, "tried": tried}
 
 
+# ── category/place/occupation discovery leg (the broad, no-name driver) ──
+
+
+def _ensure_category_seed_pool() -> int:
+    """Seed ``category_seeds`` from the built-in broad pool once (no-op once
+    the queue has ANY rows — an operator may have curated their own)."""
+    if store.category_seed_count() > 0:
+        return 0
+    rows = [
+        {"category": c, "kind": "commons_category", "source": "builtin", "priority": 0}
+        for c in discovery.default_broad_categories()
+    ]
+    if not rows:
+        return 0
+    result = store.add_category_seeds(rows)
+    return int(result.get("inserted") or 0)
+
+
+def _http_get_from_session(session):
+    """Adapt a ``get_json(url, params)``-style session into the ``http_get``
+    callable ``discovery.expand_seeds`` accepts.
+
+    Without this, ``expand_seeds`` falls back to building its OWN real
+    ``_RateLimitedSession`` internally, silently bypassing whatever session
+    the caller wired up (a real shared session in production — doubling
+    concurrent request pressure on Wikimedia — or a test stub, which made an
+    early version of this leg issue genuine network calls from hermetic
+    tests that pass a mocked session). Reusing the caller's session keeps
+    ONE rate limiter per cycle and makes this leg follow the same
+    session-injection convention every other discovery leg already uses.
+    """
+    get_json = getattr(session, "get_json", None)
+    if callable(get_json):
+        return lambda url, params: get_json(url, params)
+    return None
+
+
+def _discover_categories(
+    claimed: list[dict],
+    *,
+    session,
+) -> tuple[list[SourceHit], dict[int, int]]:
+    """Expand claimed category/place/occupation seeds into SourceHits.
+
+    Two legs per seed: (1) Commons category traversal — reuses
+    ``discovery.expand_seeds``, which already walks subcategories up to
+    ``max_depth``; (2) the open-institution APIs (Met/Europeana/PICRYL/
+    Smithsonian/NYPL/Flickr Commons) searched on the SAME bare term, so a
+    "Category:Farmers of India" seed also queries "Farmers of India" across
+    every enabled open source — this is what makes category seeds a genuine
+    NEW discovery family, not just a Commons-only leg.
+    """
+    hits: list[SourceHit] = []
+    per_seed: dict[int, int] = {}
+    for seed in claimed:
+        sid = int(seed.get("id") or 0)
+        category = (seed.get("category") or "").strip()
+        if not category:
+            per_seed[sid] = 0
+            continue
+        n_before = len(hits)
+        try:
+            result = discovery.expand_seeds(
+                categories=[category],
+                max_pages=category_max_pages_per_seed_default(),
+                max_depth=category_max_depth_default(),
+                http_get=_http_get_from_session(session),
+            )
+            for h in result.hits:
+                if discovery.is_blocked_host(h.url):
+                    continue
+                hits.append(
+                    SourceHit(
+                        url=h.url,
+                        source=h.source or "commons_category",
+                        seed=category,
+                        kind=h.kind,
+                        title=h.title,
+                        license=h.license,
+                        attribution=h.attribution,
+                        creator=h.creator,
+                        credit=h.credit,
+                    )
+                )
+        except Exception as exc:
+            _log(f"[name-loop] category expand {category!r}: {exc}")
+
+        query = category.split(":", 1)[-1].replace("_", " ").strip()
+        query_cap = open_sources_per_category_default()
+        if query and query_cap:
+            try:
+                hits.extend(
+                    open_sources.discover_query(query, session=session, cap=query_cap)
+                )
+            except Exception as exc:
+                _log(f"[name-loop] open-sources {query!r}: {exc}")
+        per_seed[sid] = len(hits) - n_before
+    return hits, per_seed
+
+
 def _group_hits(hits: list[SourceHit]) -> dict[tuple, list[tuple[str, int]]]:
     """Group SourceHits like discovery.harvest_discover for enqueue_urls."""
     batch: dict[tuple, list[tuple[str, int]]] = {}
@@ -445,6 +603,7 @@ def run_cycle(
     result: dict[str, Any] = {
         "cycle": cycle,
         "names_claimed": 0,
+        "categories_claimed": 0,
         "urls_enqueued": 0,
         "hits_by_source": {},
         "run_id": None,
@@ -489,11 +648,26 @@ def run_cycle(
         wd = {"error": str(exc), "inserted": 0, "offset": offset, "occupation_index": occ_idx}
         result["errors"].append(f"wikidata: {exc}")
     result["refill"] = {"feedback": fb, "wikidata": wd}
+    try:
+        cat_seeded = _ensure_category_seed_pool()
+        if cat_seeded:
+            result["refill"]["categories_seeded"] = cat_seeded
+    except Exception as exc:
+        result["errors"].append(f"category seed pool: {exc}")
 
     # ── CLAIM ────────────────────────────────────────────────────────
     claimed = store.claim_name_seeds(n_names) or []
     result["names_claimed"] = len(claimed)
-    if not claimed:
+
+    claimed_categories: list[dict] = []
+    if category_loop_enabled():
+        try:
+            claimed_categories = store.claim_category_seeds(categories_per_cycle_default()) or []
+        except Exception as exc:
+            result["errors"].append(f"claim categories: {exc}")
+    result["categories_claimed"] = len(claimed_categories)
+
+    if not claimed and not claimed_categories:
         store.loop_state_set(
             LOOP_STATE_KEY,
             {
@@ -507,7 +681,7 @@ def run_cycle(
                 },
             },
         )
-        result["note"] = "no name seeds claimed (queue empty)"
+        result["note"] = "no name or category seeds claimed (queues empty)"
         return result
 
     # ── DISCOVER ─────────────────────────────────────────────────────
@@ -537,6 +711,18 @@ def run_cycle(
             all_hits.append(h)
             hits_by_source[h.source] = hits_by_source.get(h.source, 0) + 1
 
+    # Category/place/occupation leg — the broad, no-name discovery driver.
+    per_category_hits: dict[int, int] = {}
+    if claimed_categories:
+        try:
+            cat_hits, per_category_hits = _discover_categories(claimed_categories, session=sess)
+        except Exception as exc:
+            result["errors"].append(f"discover categories: {exc}")
+            cat_hits = []
+        for h in cat_hits:
+            all_hits.append(h)
+            hits_by_source[h.source] = hits_by_source.get(h.source, 0) + 1
+
     result["hits_by_source"] = hits_by_source
 
     # Variant refill (cheap, capped) — after we know which names hit.
@@ -555,7 +741,7 @@ def run_cycle(
         # Budget must cover names × hits (with headroom), not a tiny fixed cap.
         # Ceiling stays IMAGE_HARVEST_NAME_LOOP_MAX_PAGES (page_cap).
         pages_override = effective_max_pages(
-            names_claimed=len(claimed),
+            names_claimed=len(claimed) + len(claimed_categories),
             urls_enqueued=len(all_hits),
             ceiling=page_cap,
         )
@@ -581,6 +767,12 @@ def run_cycle(
                     int(seed["id"]),
                     status="used",
                     hits=per_name_hits.get(int(seed["id"]), 0),
+                    notes="run_start_failed",
+                )
+            for seed in claimed_categories:
+                store.finish_category_seed(
+                    int(seed["id"]),
+                    hits=per_category_hits.get(int(seed["id"]), 0),
                     notes="run_start_failed",
                 )
         else:
@@ -646,6 +838,11 @@ def run_cycle(
                     status="used",
                     hits=per_name_hits.get(int(seed["id"]), 0),
                 )
+            for seed in claimed_categories:
+                store.finish_category_seed(
+                    int(seed["id"]),
+                    hits=per_category_hits.get(int(seed["id"]), 0),
+                )
     else:
         for seed in claimed:
             store.finish_name_seed(
@@ -654,6 +851,41 @@ def run_cycle(
                 hits=0,
                 notes="no_hits",
             )
+        for seed in claimed_categories:
+            store.finish_category_seed(int(seed["id"]), hits=0, notes="no_hits")
+
+    # ── Periodic institution open-web leg ────────────────────────────
+    # A small curated set of legitimate Indian public-institution URLs,
+    # crawled cross-host (scope="open", robots.txt still enforced by the
+    # fetch layer) every Nth cycle — reuses the existing open-scope crawler
+    # rather than a bespoke per-site scraper. Heavier than a page-scope
+    # cycle, so it does not run every time.
+    if (
+        institution_loop_enabled()
+        and INSTITUTION_SEEDS
+        and cycle % institution_every_n_cycles() == 0
+    ):
+        try:
+            inst_seeds = [s for s in INSTITUTION_SEEDS if not discovery.is_blocked_host(s)]
+            if inst_seeds:
+                inst_runner = runner.HarvestRunner(storage=storage, fetcher=fetcher)
+                inst_run_id, inst_err = inst_runner.start_run(
+                    inst_seeds,
+                    scope="open",
+                    label=f"{label}-inst-c{cycle}",
+                    max_pages_override=institution_max_pages_default(),
+                )
+                if inst_err:
+                    result["errors"].append(f"institution: {inst_err}")
+                elif inst_run_id is not None:
+                    inst_stats = inst_runner.run_until_done(int(inst_run_id))
+                    result["institution"] = {
+                        "run_id": inst_run_id,
+                        "pages_ok": inst_stats.get("pages_ok"),
+                        "images_stored": inst_stats.get("images_stored"),
+                    }
+        except Exception as exc:
+            result["errors"].append(f"institution leg: {exc}")
 
     after = store.corpus_window_stats()
     result["images_delta"] = int(after.get("images") or 0) - before_images
@@ -662,6 +894,9 @@ def run_cycle(
     totals = dict(state.get("totals") or {})
     totals["cycles"] = int(totals.get("cycles") or 0) + 1
     totals["names_claimed"] = int(totals.get("names_claimed") or 0) + result["names_claimed"]
+    totals["categories_claimed"] = (
+        int(totals.get("categories_claimed") or 0) + result["categories_claimed"]
+    )
     totals["urls_enqueued"] = int(totals.get("urls_enqueued") or 0) + enqueued
     totals["images_delta"] = int(totals.get("images_delta") or 0) + result["images_delta"]
     totals["human_delta"] = int(totals.get("human_delta") or 0) + result["human_delta"]
@@ -684,6 +919,7 @@ def run_cycle(
             "totals": totals,
             "last_cycle": {
                 "names_claimed": result["names_claimed"],
+                "categories_claimed": result["categories_claimed"],
                 "urls_enqueued": enqueued,
                 "hits_by_source": hits_by_source,
                 "images_delta": result["images_delta"],
@@ -704,9 +940,11 @@ def loop_summary() -> dict:
     started = state.get("first_cycle_at") or state.get("started_at")
     lifetime = store.corpus_window_stats(since=started) if started else corpus
     queue = store.name_seed_stats()
+    category_queue = store.category_seed_stats()
     return {
         "loop_state": state,
         "queue": queue,
+        "category_queue": category_queue,
         "corpus": {
             "images": corpus.get("images"),
             "is_human": corpus.get("is_human"),
@@ -895,6 +1133,7 @@ def format_loop_status() -> str:
     s = loop_summary()
     state = s.get("loop_state") or {}
     queue = s.get("queue") or {}
+    cat_queue = s.get("category_queue") or {}
     corpus = s.get("corpus") or {}
     life = s.get("lifetime_since_loop_start") or {}
     totals = s.get("totals") or {}
@@ -905,8 +1144,14 @@ def format_loop_status() -> str:
         f"wikidata_offset={state.get('wikidata_offset', 0)} "
         f"occupation_index={state.get('wikidata_occupation_index', 0)}",
         (
-            f"queue: total={queue.get('total', 0)} "
+            f"name queue: total={queue.get('total', 0)} "
             + ", ".join(f"{k}={v}" for k, v in sorted((queue.get('by_status') or {}).items()))
+        ),
+        (
+            f"category queue: total={cat_queue.get('total', 0)} "
+            + ", ".join(
+                f"{k}={v}" for k, v in sorted((cat_queue.get('by_status') or {}).items())
+            )
         ),
         (
             f"corpus: images={corpus.get('images')} human={corpus.get('is_human')} "
@@ -921,6 +1166,7 @@ def format_loop_status() -> str:
         (
             f"totals: cycles={totals.get('cycles', 0)} "
             f"names={totals.get('names_claimed', 0)} "
+            f"categories={totals.get('categories_claimed', 0)} "
             f"urls={totals.get('urls_enqueued', 0)} "
             f"Δimages={totals.get('images_delta', 0)} "
             f"Δhuman={totals.get('human_delta', 0)}"

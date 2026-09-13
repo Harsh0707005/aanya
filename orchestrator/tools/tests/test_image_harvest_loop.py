@@ -32,6 +32,9 @@ class FakeStore:
         self.finished_seeds: list[dict] = []
         self.person_names_by_run: dict[int, list[str]] = {}
         self._frontier_counts: dict[int, dict] = {}
+        self.category_seeds: list[dict] = []
+        self._next_cat_id = 1
+        self.finished_category_seeds: list[dict] = []
         self.corpus = {
             "images": 10,
             "is_human": 4,
@@ -164,6 +167,71 @@ class FakeStore:
         # Default: nothing left pending (budget covered the enqueue).
         return dict(self._frontier_counts.get(int(run_id), {"pending": 0, "fetching": 0}))
 
+    # ── category_seeds (empty/no-op unless a test seeds self.category_seeds) ──
+
+    def category_seed_count(self):
+        return len(self.category_seeds)
+
+    def add_category_seeds(self, rows):
+        inserted = dup = skipped = 0
+        keys = {c["category_key"] for c in self.category_seeds}
+        for row in rows:
+            category = " ".join(str(row.get("category") or "").split()).strip()
+            if not category:
+                skipped += 1
+                continue
+            key = f"{row.get('kind') or 'commons_category'}::{category.casefold()}"
+            if key in keys:
+                dup += 1
+                continue
+            keys.add(key)
+            self.category_seeds.append(
+                {
+                    "id": self._next_cat_id,
+                    "category": category,
+                    "category_key": key,
+                    "kind": row.get("kind") or "commons_category",
+                    "status": "queued",
+                    "priority": int(row.get("priority") or 0),
+                    "hits": 0,
+                }
+            )
+            self._next_cat_id += 1
+            inserted += 1
+        return {"inserted": inserted, "dup": dup, "skipped": skipped}
+
+    def claim_category_seeds(self, n, **_kw):
+        out = []
+        for seed in self.category_seeds:
+            if seed["status"] != "queued":
+                continue
+            seed["status"] = "claimed"
+            out.append(dict(seed))
+            if len(out) >= n:
+                break
+        return out
+
+    def finish_category_seed(self, seed_id, *, hits, notes=None, requeue=True):
+        sid = int(seed_id)
+        for seed in self.category_seeds:
+            if seed["id"] == sid:
+                seed["status"] = "queued" if requeue else "used"
+                seed["hits"] += hits
+                self.finished_category_seeds.append({"id": sid, "hits": hits})
+                return True
+        return False
+
+    def category_seed_stats(self):
+        by_status: dict[str, int] = {}
+        for c in self.category_seeds:
+            by_status[c["status"]] = by_status.get(c["status"], 0) + 1
+        return {
+            "by_status": by_status,
+            "by_kind": {},
+            "total_hits": sum(c["hits"] for c in self.category_seeds),
+            "total": len(self.category_seeds),
+        }
+
     def corpus_window_stats(self, *, since=None, until=None):
         self._corpus_calls += 1
         out = dict(self.corpus)
@@ -177,6 +245,12 @@ class FakeStore:
 
 
 def _patch_store(monkeypatch, fake: FakeStore):
+    # Category/institution legs are exercised by their own dedicated tests
+    # (which explicitly seed fake.category_seeds / re-enable the flag). Off
+    # by default here so every other run_cycle/run_loop test keeps testing
+    # exactly what it says it tests, unaffected by the new discovery legs.
+    monkeypatch.setenv("IMAGE_HARVEST_CATEGORY_LOOP_ENABLED", "0")
+    monkeypatch.setenv("IMAGE_HARVEST_INSTITUTION_LOOP_ENABLED", "0")
     for name in (
         "add_name_seeds",
         "claim_name_seeds",
@@ -191,6 +265,11 @@ def _patch_store(monkeypatch, fake: FakeStore):
         "enqueue_urls",
         "frontier_counts",
         "corpus_window_stats",
+        "category_seed_count",
+        "add_category_seeds",
+        "claim_category_seeds",
+        "finish_category_seed",
+        "category_seed_stats",
     ):
         monkeypatch.setattr(loop.store, name, getattr(fake, name))
 
@@ -295,6 +374,126 @@ def test_run_cycle_claims_discovers_enqueues_and_advances_state(monkeypatch):
     assert state["wikidata_offset"] == 10
     assert state["wikidata_occupation_index"] == 1
     assert state["totals"]["names_claimed"] == 2
+
+
+def test_run_cycle_category_leg_claims_discovers_and_enqueues(monkeypatch):
+    """The broad category/place/occupation discovery leg — a genuine second
+    driver alongside names, exercised end-to-end through run_cycle with NO
+    name seeds queued at all (categories alone must be able to drive a
+    cycle)."""
+    fake = FakeStore()
+    _patch_store(monkeypatch, fake)
+    # Re-enable just the category leg (the blanket disable in _patch_store
+    # is for the OTHER tests that don't care about it).
+    monkeypatch.setenv("IMAGE_HARVEST_CATEGORY_LOOP_ENABLED", "1")
+    monkeypatch.setenv("IMAGE_HARVEST_OPEN_SOURCES_PER_CATEGORY", "0")  # isolate to Commons leg
+    # Pre-seed a small, deterministic pool (skip the ~190-entry auto-seed).
+    fake.add_category_seeds(
+        [{"category": "Category:Farmers of India", "kind": "commons_category"}]
+    )
+
+    monkeypatch.setattr(loop, "_refill_feedback", lambda **kw: {"inserted": 0})
+    monkeypatch.setattr(
+        loop,
+        "_refill_wikidata",
+        lambda **kw: {"inserted": 0, "offset": 0, "occupation_index": 0, "fetched": 0},
+    )
+    monkeypatch.setattr(loop, "_refill_variants", lambda **kw: {"inserted": 0})
+    monkeypatch.setattr(loop.sources, "discover_name", lambda *a, **k: [])
+    monkeypatch.setattr(loop.sources, "_default_session", lambda *a, **k: MagicMock())
+
+    def fake_expand_seeds(*, categories, max_pages, max_depth, http_get=None):
+        assert categories == ["Category:Farmers of India"]
+        assert callable(http_get)  # routed through the session, not a fresh real one
+        return loop.discovery.DiscoveryResult(
+            hits=[
+                loop.discovery.DiscoveryHit(
+                    url="https://upload.wikimedia.org/wikipedia/commons/farmer1.jpg",
+                    seed="Category:Farmers of India",
+                    source="commons_category",
+                    kind="file",
+                    title="Farmer1.jpg",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(loop.discovery, "expand_seeds", fake_expand_seeds)
+
+    started = []
+    ran = []
+
+    class FakeRunner:
+        def __init__(self, **kw):
+            pass
+
+        def start_run(self, seeds, **kw):
+            rid = fake._next_run
+            fake._next_run += 1
+            fake.runs[rid] = {"id": rid, "status": "running"}
+            started.append((seeds, kw))
+            return rid, ""
+
+        def run_until_done(self, run_id):
+            ran.append(run_id)
+            fake.runs[int(run_id)]["status"] = "completed"
+            return {"pages_ok": 1, "images_stored": 1}
+
+    monkeypatch.setattr(loop.runner, "HarvestRunner", FakeRunner)
+
+    out = loop.run_cycle(
+        names_per_cycle=0,
+        max_pages_per_cycle=50,
+        offline_names=True,
+        feedback=False,
+        skip_resume=True,
+        label="cat-test",
+    )
+
+    assert out["names_claimed"] == 0
+    assert out["categories_claimed"] == 1
+    assert out["urls_enqueued"] == 1
+    assert ran == [out["run_id"]]
+    assert len(fake.enqueued) == 1
+    assert fake.enqueued[0]["seed"] == "Category:Farmers of India"
+    assert fake.enqueued[0]["discovery_source"] == "commons_category"
+    # Category seed rotates back to queued (never terminally "used").
+    assert fake.category_seeds[0]["status"] == "queued"
+    assert fake.finished_category_seeds == [{"id": 1, "hits": 1}]
+
+
+def test_ensure_category_seed_pool_seeds_once(monkeypatch):
+    fake = FakeStore()
+    _patch_store(monkeypatch, fake)
+    assert fake.category_seed_count() == 0
+    inserted = loop._ensure_category_seed_pool()
+    assert inserted > 100  # the broad pool, not just the 10-item narrow default
+    assert fake.category_seed_count() == inserted
+    # Calling again is a no-op — the pool already has rows.
+    again = loop._ensure_category_seed_pool()
+    assert again == 0
+    assert fake.category_seed_count() == inserted
+
+
+def test_http_get_from_session_adapts_get_json():
+    calls = []
+
+    class _Sess:
+        def get_json(self, url, params):
+            calls.append((url, params))
+            return {"ok": True}
+
+    fn = loop._http_get_from_session(_Sess())
+    assert fn is not None
+    result = fn("https://example.com", {"q": "x"})
+    assert result == {"ok": True}
+    assert calls == [("https://example.com", {"q": "x"})]
+
+
+def test_http_get_from_session_none_for_plain_mock_without_get_json():
+    class _NoGetJson:
+        pass
+
+    assert loop._http_get_from_session(_NoGetJson()) is None
 
 
 def test_run_loop_resumes_inflight_run_before_new_work(monkeypatch):
@@ -850,8 +1049,8 @@ def test_names_and_pages_defaults(monkeypatch):
     monkeypatch.delenv("IMAGE_HARVEST_NAME_LOOP_NAMES_PER_CYCLE", raising=False)
     monkeypatch.delenv("IMAGE_HARVEST_NAME_LOOP_MAX_PAGES", raising=False)
     monkeypatch.delenv("IMAGE_HARVEST_NAME_HITS_PER_NAME", raising=False)
-    assert loop.names_per_cycle_default() == 10
-    assert loop.max_pages_per_cycle_default() == 400
+    assert loop.names_per_cycle_default() == 40
+    assert loop.max_pages_per_cycle_default() == 4000
     assert sources.hits_per_name_cap() == 25
 
 
