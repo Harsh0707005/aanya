@@ -109,11 +109,62 @@ def test_wikidata_humans_parses_sparql_bindings():
         }
     )
     seeds = sources.wikidata_humans(offset=0, limit=10, session=sess)
-    names = {s.name for s in seeds}
-    assert "Test Person" in names
-    assert "TP" in names or "टीस्ट पर्सन" in names
-    assert any(s.source == "wikidata" for s in seeds)
-    assert any("Q123" in (s.rationale or "") for s in seeds)
+    assert len(seeds) == 1
+    s = seeds[0]
+    assert s.name == "Test Person"
+    assert s.occupation == "politician"
+    assert s.region == ""  # citizenship is not a region
+    assert s.source == "wikidata"
+    assert "Q123" in (s.rationale or "")
+    assert "TP" in (s.rationale or "") or "टीस्ट पर्सन" in (s.rationale or "")
+    assert "aliases:" in (s.rationale or "")
+
+
+def test_wikidata_humans_one_seed_per_qid_strips_honorific():
+    """Aliases must not become separate queue rows — one NameSeed per QID."""
+    sess = FakeSession(
+        {
+            "query.wikidata.org": {
+                "results": {
+                    "bindings": [
+                        {
+                            "p": {
+                                "value": "http://www.wikidata.org/entity/Q73181"
+                            },
+                            "pLabel": {"value": "Dr. Rajendra Prasad"},
+                            "pAltLabel": {
+                                "value": (
+                                    "Dr. Rajendra Prasad, Babu Rajendra Prasad, "
+                                    "Rajendra Babu, राजेन्द्र प्रसाद"
+                                )
+                            },
+                            "occLabel": {"value": "writer"},
+                            "image": {"value": ""},
+                        },
+                        # Same person, second occupation binding — still one seed.
+                        {
+                            "p": {
+                                "value": "http://www.wikidata.org/entity/Q73181"
+                            },
+                            "pLabel": {"value": "Dr. Rajendra Prasad"},
+                            "pAltLabel": {
+                                "value": "Babu Rajendra Prasad, Rajendra Babu"
+                            },
+                            "occLabel": {"value": "politician"},
+                        },
+                    ]
+                }
+            }
+        }
+    )
+    seeds = sources.wikidata_humans(offset=0, limit=10, session=sess)
+    assert len(seeds) == 1
+    s = seeds[0]
+    assert s.name == "Rajendra Prasad"  # honorific stripped
+    assert "Q73181" in s.rationale
+    assert "Dr. Rajendra Prasad" in s.rationale or "Babu Rajendra Prasad" in s.rationale
+    assert s.region == ""
+    assert "writer" in s.occupation and "politician" in s.occupation
 
 
 def test_wikidata_humans_survives_timeout():
@@ -121,6 +172,105 @@ def test_wikidata_humans_survives_timeout():
     # FakeSession raises Exception instances stored as values.
     sess.routes["query.wikidata.org"] = TimeoutError("slow")
     assert sources.wikidata_humans(session=sess) == []
+
+
+def test_resolve_qid_none_session_uses_default(monkeypatch):
+    """session=None must fall back to _default_session, not AttributeError."""
+    sources._QID_CACHE.clear()
+    stub = FakeSession(
+        {
+            "action=wbsearchentities": {
+                "search": [
+                    {"id": "Q1058", "description": "Indian politician"},
+                ]
+            }
+        }
+    )
+    monkeypatch.setattr(sources, "_default_session", lambda rps=None: stub)
+    assert sources.resolve_qid(None, "Narendra Modi") == "Q1058"
+    assert sources._QID_CACHE.get("narendra modi") == "Q1058"
+
+
+def test_resolve_qid_exception_does_not_poison_cache(monkeypatch):
+    """An internal error must not cache None and block a later success."""
+    sources._QID_CACHE.clear()
+    calls = {"n": 0}
+
+    class FlakyThenOk:
+        def get_json(self, url, params=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("network blip")
+            return {
+                "search": [
+                    {"id": "Q42", "description": "Indian writer"},
+                ]
+            }
+
+    monkeypatch.setattr(sources, "_default_session", lambda rps=None: FlakyThenOk())
+    assert sources.resolve_qid(None, "Some Person") is None
+    assert "some person" not in sources._QID_CACHE  # miss not cached
+    assert sources.resolve_qid(None, "Some Person") == "Q42"
+    assert sources._QID_CACHE.get("some person") == "Q42"
+
+
+def test_discover_name_still_runs_non_qid_sources_when_resolve_raises(monkeypatch):
+    """QID resolution exception must not zero out commons_search/wikipedia/openverse."""
+    monkeypatch.setenv(
+        "IMAGE_HARVEST_NAMESEARCH_SOURCES",
+        "commons_depicts,commons_search,wikipedia,openverse",
+    )
+    monkeypatch.setenv("IMAGE_HARVEST_NAME_HITS_PER_NAME", "10")
+    monkeypatch.setattr(sources, "robots_allows", lambda *a, **k: True)
+    sources._QID_CACHE.clear()
+
+    def boom(session, name):
+        raise RuntimeError("resolve exploded")
+
+    monkeypatch.setattr(sources, "resolve_qid", boom)
+
+    def commons(session, name, limit=40):
+        return [
+            SourceHit(
+                url="https://upload.wikimedia.org/wikipedia/commons/a/aa.jpg",
+                source="commons_search",
+                person_name=name,
+            )
+        ]
+
+    def wiki(session, name, limit=20):
+        return [
+            SourceHit(
+                url="https://en.wikipedia.org/wiki/X",
+                source="wikipedia",
+                person_name=name,
+                kind="page",
+            )
+        ]
+
+    def openverse(session, name, limit=40, page=1, session_token=None):
+        return [
+            SourceHit(
+                url="https://cdn.example.com/x.jpg",
+                source="openverse",
+                person_name=name,
+            )
+        ]
+
+    def depicts(session, qid, name="", limit=50):
+        raise AssertionError("commons_depicts must not run without a QID")
+
+    monkeypatch.setattr(sources, "commons_name_search", commons)
+    monkeypatch.setattr(sources, "wikipedia_name_images", wiki)
+    monkeypatch.setattr(sources, "openverse_search", openverse)
+    monkeypatch.setattr(sources, "commons_depicts", depicts)
+
+    hits = sources.discover_name("Someone", session=FakeSession())
+    srcs = {h.source for h in hits}
+    assert "commons_search" in srcs
+    assert "wikipedia" in srcs
+    assert "openverse" in srcs
+    assert "commons_depicts" not in srcs
 
 
 def test_commons_name_search_and_imageinfo():
