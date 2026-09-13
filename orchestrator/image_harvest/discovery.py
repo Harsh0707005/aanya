@@ -5,6 +5,10 @@ key) into page URLs that are enqueued into the normal harvest frontier.
 Respects the same politeness budget (1 req/s, robots via the fetch layer
 when pages are later crawled). Does NOT scrape personal social profiles
 or anything behind a login.
+
+``IMAGE_HARVEST_THUMB_WIDTH`` (default 1280) controls Commons ``iiurlwidth``
+and ``Special:FilePath?width=`` renditions so the frontier gets rendered
+thumbnails instead of multi-MB originals.
 """
 
 from __future__ import annotations
@@ -169,17 +173,84 @@ def is_plausible_image_file(title_or_url: str) -> bool:
     return True
 
 
-def direct_upload_url(imageinfo: dict | None, *, thumb_width: int = 1280) -> str:
-    """Prefer a concrete upload.wikimedia.org URL from Commons imageinfo."""
+def thumb_width() -> int:
+    """Rendered Commons/Openverse width. ``IMAGE_HARVEST_THUMB_WIDTH`` (default 1280)."""
+    return max(64, min(_env_int("IMAGE_HARVEST_THUMB_WIDTH", 1280), 4096))
+
+
+def _wikimedia_image_host(host: str) -> bool:
+    """True for hosts that serve Commons file bytes (upload or thumb CDN)."""
+    h = (host or "").lower()
+    return h in ("upload.wikimedia.org", "thumb.wikimedia.org") or h.endswith(
+        ".upload.wikimedia.org"
+    )
+
+
+def commons_filepath_url(title_or_filename: str, *, width: int | None = None) -> str:
+    """Build ``Special:FilePath/<name>?width=N`` — Commons renders a thumbnail.
+
+    Prefer this over a raw multi-MB original when imageinfo has no ``thumburl``.
+    """
+    raw = (title_or_filename or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        path = unquote(urlparse(raw).path or "")
+        # Special:FilePath/<name> or …/commons/…/Name.jpg
+        if "Special:FilePath/" in path or "special:filepath/" in path.lower():
+            raw = path.split("FilePath/", 1)[-1].split("filepath/", 1)[-1]
+        else:
+            raw = path.rsplit("/", 1)[-1]
+            # Drop a 1280px- prefix if we landed on a thumb basename.
+            for prefix in (
+                "1280px-",
+                "1024px-",
+                "800px-",
+                "640px-",
+                "320px-",
+            ):
+                if raw.startswith(prefix):
+                    raw = raw[len(prefix) :]
+                    break
+    if raw.lower().startswith("file:"):
+        raw = raw.split(":", 1)[1]
+    raw = raw.replace(" ", "_")
+    if not raw:
+        return ""
+    w = int(width) if width is not None else thumb_width()
+    return (
+        "https://commons.wikimedia.org/wiki/Special:FilePath/"
+        + quote(raw, safe="")
+        + f"?width={w}"
+    )
+
+
+def direct_upload_url(
+    imageinfo: dict | None, *, thumb_width: int | None = None
+) -> str:
+    """Prefer a rendered Commons thumbnail URL from imageinfo.
+
+    Callers should request ``iiurlwidth`` (see ``_commons_file_info``) so
+    ``thumburl`` is populated. Prefers ``thumburl`` (often on
+    ``thumb.wikimedia.org`` or ``…/thumb/…/Npx-…``) over the full ``url``
+    original. Accepts both upload and thumb CDN hosts — an upload-only
+    host check used to drop thumb CDN URLs and enqueue multi-MB originals.
+
+    ``thumb_width`` is accepted for call-site clarity; the rendered size is
+    whatever the API put in ``thumburl`` (driven by ``iiurlwidth``).
+    """
     if not imageinfo:
         return ""
+    # thumb_width is unused here — size lives in thumburl from iiurlwidth.
+    if thumb_width is None:
+        pass
     thumb = (imageinfo.get("thumburl") or "").strip()
     url = (imageinfo.get("url") or "").strip()
     for candidate in (thumb, url):
         if not candidate:
             continue
         host = (urlparse(candidate).hostname or "").lower()
-        if "upload.wikimedia.org" in host and is_plausible_image_file(candidate):
+        if _wikimedia_image_host(host) and is_plausible_image_file(candidate):
             return candidate
     return ""
 
@@ -486,7 +557,7 @@ def _commons_file_info(session: _RateLimitedSession, titles: list[str]) -> dict[
             "titles": "|".join(titles[:10]),
             "prop": "imageinfo",
             "iiprop": "url|size|mime|extmetadata",
-            "iiurlwidth": 1280,
+            "iiurlwidth": thumb_width(),
             "format": "json",
         },
     )
@@ -515,7 +586,7 @@ def _commons_category_members(
             "gcmlimit": min(50, max(1, limit)),
             "prop": "imageinfo|info",
             "iiprop": "url|size|mime|extmetadata",
-            "iiurlwidth": 1280,
+            "iiurlwidth": thumb_width(),
             "inprop": "url",
             "format": "json",
         },
@@ -622,9 +693,12 @@ def expand_seeds(
                 meta = lic_map.get(ftitle) or {}
                 info = meta.get("_imageinfo") if isinstance(meta, dict) else None
                 direct = direct_upload_url(info if isinstance(info, dict) else None)
-                # Prefer the concrete upload URL so the crawler ingests the
-                # image bytes; File: page URL is kept only as provenance title.
-                enqueue_url = direct or _commons_file_url(ftitle)
+                # Prefer a rendered thumb; Special:FilePath?width= beats a File: page.
+                enqueue_url = (
+                    direct
+                    or commons_filepath_url(ftitle)
+                    or _commons_file_url(ftitle)
+                )
                 if not _add(
                     DiscoveryHit(
                         url=enqueue_url,
@@ -672,7 +746,12 @@ def expand_seeds(
             meta = _license_fields_from_page(page)
             info = meta.get("_imageinfo") if isinstance(meta, dict) else None
             direct = direct_upload_url(info if isinstance(info, dict) else None)
-            url = direct or canonical or _commons_file_url(title)
+            url = (
+                direct
+                or (commons_filepath_url(title) if title.lower().startswith("file:") else "")
+                or canonical
+                or _commons_file_url(title)
+            )
             # Drop non-image direct/canonical URLs that slipped through.
             if title.lower().startswith("file:") and not is_plausible_image_file(
                 direct or title

@@ -1,8 +1,17 @@
 """Name → image search sources for the image-harvest seed loop.
 
 Reuses discovery helpers (rate-limited session, image-file filters, Commons
-imageinfo → direct upload URLs). Each network call is independently
+imageinfo → rendered thumbnail URLs). Each network call is independently
 try/except'd so one failing source never aborts the others.
+
+Env knobs (shared with discovery / the name loop where noted):
+- ``IMAGE_HARVEST_THUMB_WIDTH`` (default 1280) — Commons ``iiurlwidth`` /
+  ``Special:FilePath?width=`` / preferred Openverse thumbnail size.
+- ``IMAGE_HARVEST_NAME_HITS_PER_NAME`` (default 25) — cap on URLs kept per name.
+- ``IMAGE_HARVEST_NAMESEARCH_SOURCES`` — comma list of source keys.
+- ``IMAGE_HARVEST_SOURCE_TIMEOUT`` — per-request timeout seconds.
+- ``IMAGE_HARVEST_ARCHIVE_ORG_ENABLED`` — opt-in Archive.org search.
+- ``IMAGE_HARVEST_OPENVERSE_CLIENT_ID`` / ``_CLIENT_SECRET`` — optional auth.
 
 Never scrapes Google/Bing Images or personal social-media profiles.
 """
@@ -92,7 +101,7 @@ def namesearch_sources() -> list[str]:
 
 
 def hits_per_name_cap() -> int:
-    return max(1, _env_int("IMAGE_HARVEST_NAME_HITS_PER_NAME", 80))
+    return max(1, _env_int("IMAGE_HARVEST_NAME_HITS_PER_NAME", 25))
 
 
 def source_timeout() -> float:
@@ -492,13 +501,14 @@ def _commons_titles_from_imageinfo(
     source: str = "commons",
     seed: str = "",
 ) -> list[SourceHit]:
-    """imageinfo → SourceHit list with direct upload URLs."""
+    """imageinfo → SourceHit list with rendered thumbnail URLs (not originals)."""
     if not titles:
         return []
     titles = [t for t in titles if discovery.is_plausible_image_file(t)]
     if not titles:
         return []
     sess = _ensure_session(session)
+    width = discovery.thumb_width()
     out: list[SourceHit] = []
     # Batch in chunks of 10 (MediaWiki titles= limit courtesy).
     for i in range(0, len(titles), 10):
@@ -510,11 +520,22 @@ def _commons_titles_from_imageinfo(
         for title, meta in lic_map.items():
             info = meta.get("_imageinfo") if isinstance(meta, dict) else None
             direct = discovery.direct_upload_url(
-                info if isinstance(info, dict) else None
+                info if isinstance(info, dict) else None,
+                thumb_width=width,
             )
+            # If imageinfo only gave the original (small files where thumburl
+            # equals url, or a missing thumb), prefer Special:FilePath?width=
+            # so the frontier never holds a bare multi-MB original.
+            if direct:
+                host = (urlparse(direct).hostname or "").lower()
+                path = urlparse(direct).path or ""
+                if "thumb.wikimedia.org" not in host and "/thumb/" not in path:
+                    direct = (
+                        discovery.commons_filepath_url(title, width=width) or direct
+                    )
+            else:
+                direct = discovery.commons_filepath_url(title, width=width)
             if not direct:
-                # Fall back to File: page only if we somehow lack upload URL —
-                # prefer skipping rather than enqueueing a non-image page.
                 continue
             out.append(
                 SourceHit(
@@ -532,6 +553,11 @@ def _commons_titles_from_imageinfo(
                 )
             )
     return out
+
+
+def p18_filepath_url(filename_or_url: str, *, width: int | None = None) -> str:
+    """Wikidata P18 → ``Special:FilePath/<name>?width=N`` thumbnail form."""
+    return discovery.commons_filepath_url(filename_or_url, width=width)
 
 
 def wikidata_person_images(
@@ -716,7 +742,10 @@ def _parse_openverse_results(
 ) -> list[SourceHit]:
     out: list[SourceHit] = []
     for item in data.get("results") or []:
-        url = (item.get("url") or "").strip()
+        # Prefer the API's ~1024px thumbnail over the full-resolution original.
+        thumb = (item.get("thumbnail") or "").strip()
+        full = (item.get("url") or "").strip()
+        url = thumb or full
         if not url or not discovery.is_plausible_image_file(url):
             # Openverse URLs are often CDN paths without classic File: titles —
             # accept http(s) image-ish URLs even when extension check is soft.

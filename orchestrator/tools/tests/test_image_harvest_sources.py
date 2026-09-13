@@ -67,12 +67,23 @@ class FakeSession:
 
 
 def _imageinfo_page(title: str, url: str) -> dict:
+    # Distinct thumb CDN URL so tests exercise the thumb-preference path.
+    thumb = url
+    if "upload.wikimedia.org" in url and "/thumb/" not in url:
+        # …/commons/a/ab/Name.jpg → …/thumb/a/ab/Name.jpg/1280px-Name.jpg on thumb CDN
+        path = url.split("upload.wikimedia.org", 1)[-1]
+        name = path.rsplit("/", 1)[-1]
+        thumb = (
+            "https://thumb.wikimedia.org"
+            + path.replace("/wikipedia/commons/", "/wikipedia/commons/thumb/", 1)
+            + f"/1280px-{name}"
+        )
     return {
         "title": title,
         "imageinfo": [
             {
                 "url": url,
-                "thumburl": url,
+                "thumburl": thumb,
                 "mime": "image/jpeg",
                 "size": 10000,
                 "extmetadata": {
@@ -303,7 +314,12 @@ def test_commons_name_search_and_imageinfo():
     hits = sources.commons_name_search(sess, "Mary Kom", limit=10)
     assert hits
     assert all(h.source == "commons_search" for h in hits)
-    assert all("upload.wikimedia.org" in h.url for h in hits)
+    assert all(
+        "thumb.wikimedia.org" in h.url
+        or "/thumb/" in h.url
+        or "Special:FilePath" in h.url
+        for h in hits
+    )
     assert all(h.license for h in hits)
 
 
@@ -377,7 +393,11 @@ def test_wikidata_person_images_p18():
     hits = sources.wikidata_person_images(sess, "Q1")
     assert len(hits) == 1
     assert hits[0].source == "wikidata_p18"
-    assert "upload.wikimedia.org" in hits[0].url
+    assert (
+        "thumb.wikimedia.org" in hits[0].url
+        or "/thumb/" in hits[0].url
+        or "Special:FilePath" in hits[0].url
+    )
 
 
 def test_openverse_search_parser():
@@ -388,7 +408,8 @@ def test_openverse_search_parser():
                 "title": "Portrait",
                 "creator": "Jane Doe",
                 "source": "flickr",
-                "url": "https://cdn.example.com/photos/mary-kom.jpg",
+                "url": "https://cdn.example.com/photos/mary-kom-full.jpg",
+                "thumbnail": "https://cdn.example.com/thumbs/mary-kom-1024.jpg",
                 "license": "by-sa",
                 "license_version": "4.0",
                 "foreign_landing_url": "https://flickr.com/x",
@@ -407,6 +428,89 @@ def test_openverse_search_parser():
     assert hits[0].license == "by-sa 4.0"
     assert hits[0].creator == "Jane Doe"
     assert "flickr.com" in hits[0].attribution
+    # Prefer thumbnail over full-resolution url.
+    assert hits[0].url == "https://cdn.example.com/thumbs/mary-kom-1024.jpg"
+
+
+def test_openverse_falls_back_to_url_when_thumbnail_missing():
+    payload = {
+        "results": [
+            {
+                "id": "abc",
+                "title": "Portrait",
+                "url": "https://cdn.example.com/photos/only-full.jpg",
+                "license": "by",
+                "license_version": "4.0",
+                "foreign_landing_url": "https://flickr.com/x",
+            }
+        ]
+    }
+    sess = FakeSession({sources._OPENVERSE_API: payload})
+    hits = sources.openverse_search(sess, "Ada", limit=5)
+    assert len(hits) == 1
+    assert hits[0].url.endswith("only-full.jpg")
+
+
+def test_direct_upload_url_prefers_thumburl_including_thumb_cdn():
+    from orchestrator.image_harvest import discovery
+
+    thumb = (
+        "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d9/"
+        "Big.jpg/1280px-Big.jpg"
+    )
+    orig = "https://upload.wikimedia.org/wikipedia/commons/d/d9/Big.jpg"
+    assert discovery.direct_upload_url({"url": orig, "thumburl": thumb}) == thumb
+    # Fallback when no thumb.
+    assert discovery.direct_upload_url({"url": orig}) == orig
+    assert discovery.direct_upload_url({}) == ""
+    assert discovery.direct_upload_url(None) == ""
+
+
+def test_direct_upload_url_same_host_thumb_path():
+    from orchestrator.image_harvest import discovery
+
+    thumb = (
+        "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/"
+        "X.jpg/1280px-X.jpg"
+    )
+    orig = "https://upload.wikimedia.org/wikipedia/commons/a/ab/X.jpg"
+    assert discovery.direct_upload_url({"url": orig, "thumburl": thumb}) == thumb
+
+
+def test_p18_filepath_url_builds_special_filepath_width():
+    from orchestrator.image_harvest import discovery
+
+    url = sources.p18_filepath_url("File:Test Human.jpg", width=1280)
+    assert url.startswith(
+        "https://commons.wikimedia.org/wiki/Special:FilePath/"
+    )
+    assert "Test_Human.jpg" in url or "Test%20Human" in url or "Test_Human" in url
+    assert url.endswith("?width=1280") or "?width=1280" in url
+    # Also from a bare filename / existing Special:FilePath.
+    u2 = discovery.commons_filepath_url(
+        "https://commons.wikimedia.org/wiki/Special:FilePath/Foo_Bar.jpg"
+    )
+    assert "Foo_Bar.jpg" in u2
+    assert "width=" in u2
+
+
+def test_commons_titles_fallback_to_filepath_when_no_imageinfo(monkeypatch):
+    """When imageinfo yields nothing useful, enqueue Special:FilePath?width=."""
+
+    def empty_info(session, titles):
+        return {t: {"license": "CC", "_imageinfo": {}} for t in titles}
+
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.discovery._commons_file_info", empty_info
+    )
+    sess = FakeSession()
+    hits = sources._commons_titles_from_imageinfo(
+        sess, ["File:Fallback_Portrait.jpg"], person_name="Ada", source="wikidata_p18"
+    )
+    assert len(hits) == 1
+    assert "Special:FilePath" in hits[0].url
+    assert "width=" in hits[0].url
+    assert hits[0].source == "wikidata_p18"
 
 
 def test_archive_org_search_env_gated(monkeypatch):
