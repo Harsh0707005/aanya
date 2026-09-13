@@ -392,8 +392,11 @@ def test_schema_guard_new_modules_only_touch_image_harvest():
     root = Path(__file__).resolve().parents[2] / "image_harvest"
     offenders: list[str] = []
 
-    for fname in ("namegen.py", "sources.py", "store.py"):
-        text = (root / fname).read_text(encoding="utf-8")
+    for fname in ("namegen.py", "sources.py", "store.py", "loop.py"):
+        path = root / fname
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
         for pat in _FORBIDDEN_SQL:
             for m in pat.finditer(text):
                 offenders.append(f"{fname}: {m.group(0)!r}")
