@@ -41,6 +41,10 @@ _ACTIONS = (
     "stats",
     "dedupe_report",
     "export_manifest",
+    "name_loop",
+    "name_loop_status",
+    "name_loop_report",
+    "name_seed_add",
 )
 
 
@@ -116,6 +120,18 @@ def _image_harvester(
     seed_category: str = "",
     discovery_source: str = "",
     page_topic: str = "",
+    # Name-loop (self-expanding Indian-name discovery)
+    cycles: int | None = None,
+    names_per_cycle: int | None = None,
+    sleep_seconds: float | None = None,
+    sources: Any = None,
+    offline_names: bool = False,
+    feedback: bool = True,
+    stop_file: str = "",
+    wikidata_offset: int | None = None,
+    count: int | None = None,
+    gender: str = "",
+    region: str = "",
 ) -> str:
     act = (action or "").strip().lower()
     if act not in _ACTIONS:
@@ -454,6 +470,69 @@ def _image_harvester(
                         )
         return f"Wrote {len(rows)} occurrence(s) to {path}"
 
+    if act == "name_loop":
+        from orchestrator.image_harvest import loop as name_loop
+
+        src = _parse_urls(sources) if sources else None
+        # sources may be a comma-string of source names (not URLs) — re-split.
+        if isinstance(sources, str) and sources.strip() and not src:
+            src = [p.strip() for p in sources.split(",") if p.strip()]
+        elif isinstance(sources, str) and "," in sources and src:
+            # Prefer comma-split source tokens over URL parse when no http.
+            if not any(s.startswith("http") for s in src):
+                src = [p.strip() for p in sources.split(",") if p.strip()]
+        return name_loop.run_loop(
+            cycles=int(cycles) if cycles is not None else None,
+            names_per_cycle=int(names_per_cycle) if names_per_cycle is not None else None,
+            max_pages_per_cycle=int(max_pages) if max_pages is not None else None,
+            sleep_seconds=float(sleep_seconds) if sleep_seconds is not None else None,
+            sources=src,
+            label=label or "name-loop",
+            offline_names=bool(offline_names),
+            feedback=_parse_bool(feedback, True) is not False,
+            stop_file=stop_file or None,
+            wikidata_offset=int(wikidata_offset) if wikidata_offset is not None else None,
+        )
+
+    if act == "name_loop_status":
+        from orchestrator.image_harvest import loop as name_loop
+
+        return name_loop.format_loop_status()
+
+    if act == "name_loop_report":
+        from orchestrator.image_harvest import loop as name_loop
+
+        report_data = name_loop.before_after_report(since=since or None)
+        return name_loop._format_before_after(report_data)
+
+    if act == "name_seed_add":
+        from orchestrator.image_harvest import loop as name_loop
+
+        name_list = _parse_urls(names) if names else []
+        # Names are people, not URLs — also accept comma-separated without http.
+        if isinstance(names, str) and names.strip() and not name_list:
+            name_list = [p.strip() for p in names.replace("\n", ",").split(",") if p.strip()]
+        elif isinstance(names, str) and names.strip():
+            # Drop anything that looks like an accidental URL parse of a name.
+            if any(n.startswith("http") for n in name_list) and "://" not in names:
+                name_list = [p.strip() for p in names.replace("\n", ",").split(",") if p.strip()]
+            elif not any(n.startswith("http") for n in name_list):
+                pass
+            else:
+                # Mixed — keep non-http tokens from comma split.
+                name_list = [
+                    p.strip()
+                    for p in names.replace("\n", ",").split(",")
+                    if p.strip() and not p.strip().startswith("http")
+                ] or name_list
+        return name_loop.seed_names(
+            names=name_list or None,
+            count=int(count) if count is not None else None,
+            offline=bool(offline_names),
+            gender=gender or "",
+            region=region or "",
+        )
+
     return f"error: unhandled action {act}"
 
 
@@ -468,12 +547,15 @@ register(
             "sha256, stores content-addressed in S3, writes text metadata to the "
             "image_harvest Postgres schema, and runs local OpenCV focus analysis "
             "(default focus=human — faces/people; pixels NEVER leave the machine for a "
-            "vision API). Actions: harvest_urls, harvest_site, harvest_discover "
-            "(Wikipedia/Commons name+category seeds), analyze_images (backfill focus), "
-            "run_status, list_runs, resume_run, cancel_run, list_images, get_image, "
-            "search_metadata, stats, dedupe_report, export_manifest. "
-            "Be a good web citizen (robots.txt, rate limits, contactable UA). "
-            "Only public freely-usable sources — no personal social scrapes."
+            "vision API — the only LLM calls are text-only name generation / metadata "
+            "summaries). Actions: harvest_urls, harvest_site, harvest_discover "
+            "(Wikipedia/Commons name+category seeds), name_loop (self-expanding "
+            "Indian-name seed loop), name_loop_status, name_loop_report, name_seed_add, "
+            "analyze_images (backfill focus), run_status, list_runs, resume_run, "
+            "cancel_run, list_images, get_image, search_metadata, stats, dedupe_report, "
+            "export_manifest. Be a good web citizen (robots.txt, rate limits, "
+            "contactable UA). Only public freely-usable sources — no personal social "
+            "scrapes, no Google/Bing Images."
         ),
         parameters={
             "type": "object",
@@ -548,7 +630,10 @@ register(
                 },
                 "has_alt": {"type": "boolean"},
                 "min_dimension": {"type": "integer"},
-                "since": {"type": "string"},
+                "since": {
+                    "type": "string",
+                    "description": "ISO timestamp for name_loop_report pivot (default: first cycle).",
+                },
                 "format": {
                     "type": "string",
                     "enum": ["jsonl", "csv"],
@@ -558,8 +643,8 @@ register(
                 "occurrence_id": {"type": "integer"},
                 "names": {
                     "description": (
-                        "For harvest_discover: person/topic names (list or comma/newline string). "
-                        "Expanded via Wikipedia search + Commons."
+                        "Person/topic names (list or comma/newline string) for "
+                        "harvest_discover or name_seed_add."
                     ),
                 },
                 "categories": {
@@ -615,11 +700,57 @@ register(
                 },
                 "discovery_source": {
                     "type": "string",
-                    "description": "Filter by discovery_source (wikipedia | commons).",
+                    "description": "Filter by discovery_source (wikipedia | commons | …).",
                 },
                 "page_topic": {
                     "type": "string",
                     "description": "Filter by page_topic / og:title (substring, case-insensitive).",
+                },
+                "cycles": {
+                    "type": "integer",
+                    "description": "name_loop: number of cycles (0/omit = run forever).",
+                },
+                "names_per_cycle": {
+                    "type": "integer",
+                    "description": "name_loop: how many name seeds to claim per cycle.",
+                },
+                "sleep_seconds": {
+                    "type": "number",
+                    "description": "name_loop: pause between cycles (seconds).",
+                },
+                "sources": {
+                    "description": (
+                        "name_loop: comma-separated discovery sources "
+                        "(commons_depicts,commons_search,wikipedia,openverse,…)."
+                    ),
+                },
+                "offline_names": {
+                    "type": "boolean",
+                    "description": "name_loop / name_seed_add: force offline combinatorial names (no LLM).",
+                },
+                "feedback": {
+                    "type": "boolean",
+                    "description": "name_loop: feed newly found person names back into the next batch (default true).",
+                },
+                "stop_file": {
+                    "type": "string",
+                    "description": "name_loop: path of stop file that ends the loop between cycles.",
+                },
+                "wikidata_offset": {
+                    "type": "integer",
+                    "description": "name_loop: starting SPARQL OFFSET for Wikidata human enumeration.",
+                },
+                "count": {
+                    "type": "integer",
+                    "description": "name_seed_add: generate this many new seeds (LLM/offline).",
+                },
+                "gender": {
+                    "type": "string",
+                    "description": "name_seed_add: optional gender hint on injected seeds.",
+                },
+                "region": {
+                    "type": "string",
+                    "description": "name_seed_add: optional region hint on injected seeds.",
                 },
             },
             "required": ["action"],

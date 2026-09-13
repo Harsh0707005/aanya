@@ -8,6 +8,11 @@
     python -m orchestrator.image_harvest.cli resume-run 17
     python -m orchestrator.image_harvest.cli run-status 17
     python -m orchestrator.image_harvest.cli stats
+    python -m orchestrator.image_harvest.cli name-loop --cycles 1
+    python -m orchestrator.image_harvest.cli name-loop-status
+    python -m orchestrator.image_harvest.cli name-loop-report
+    python -m orchestrator.image_harvest.cli name-loop-seed --count 20 --offline
+    python -m orchestrator.image_harvest.cli name-loop-stop
 """
 
 from __future__ import annotations
@@ -101,6 +106,44 @@ def main(argv: list[str] | None = None) -> int:
     p_stats.add_argument("--run-id", type=int, default=None)
     p_stats.add_argument("--host", default=None)
 
+    p_loop = sub.add_parser(
+        "name-loop",
+        help="Self-expanding Indian-name → image discovery loop",
+    )
+    p_loop.add_argument("--cycles", type=int, default=None)
+    p_loop.add_argument("--names-per-cycle", type=int, default=None)
+    p_loop.add_argument("--max-pages", type=int, default=None)
+    p_loop.add_argument("--sleep", type=float, default=None)
+    p_loop.add_argument("--sources", default="", help="Comma-separated discovery sources")
+    p_loop.add_argument("--label", default="name-loop")
+    p_loop.add_argument("--offline-names", action="store_true")
+    p_loop.add_argument("--no-feedback", action="store_true")
+    p_loop.add_argument("--stop-file", default=None)
+    p_loop.add_argument("--wikidata-offset", type=int, default=None)
+
+    sub.add_parser("name-loop-status", help="Loop state + queue + corpus at a glance")
+
+    p_report = sub.add_parser(
+        "name-loop-report",
+        help="Before/after yield report for the name loop",
+    )
+    p_report.add_argument("--since", default="", help="ISO timestamp pivot (default: first cycle)")
+
+    p_seed = sub.add_parser(
+        "name-loop-seed",
+        help="Inject names into the seed queue without running",
+    )
+    p_seed.add_argument("--names", default="", help="Comma-separated names")
+    p_seed.add_argument("--count", type=int, default=None)
+    p_seed.add_argument("--offline", action="store_true")
+    p_seed.add_argument("--gender", default="")
+    p_seed.add_argument("--region", default="")
+
+    sub.add_parser(
+        "name-loop-stop",
+        help="Write the stop file so a running name-loop exits cleanly",
+    )
+
     args = parser.parse_args(argv)
 
     # Dispatch through the tool handler so CLI and agent paths stay identical.
@@ -170,6 +213,37 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             host=args.host or "",
         )
+    elif args.cmd == "name-loop":
+        out = _image_harvester(
+            action="name_loop",
+            cycles=args.cycles,
+            names_per_cycle=args.names_per_cycle,
+            max_pages=args.max_pages,
+            sleep_seconds=args.sleep,
+            sources=args.sources or "",
+            label=args.label or "name-loop",
+            offline_names=bool(args.offline_names),
+            feedback=not bool(args.no_feedback),
+            stop_file=args.stop_file or "",
+            wikidata_offset=args.wikidata_offset,
+        )
+    elif args.cmd == "name-loop-status":
+        out = _image_harvester(action="name_loop_status")
+    elif args.cmd == "name-loop-report":
+        out = _image_harvester(action="name_loop_report", since=args.since or "")
+    elif args.cmd == "name-loop-seed":
+        out = _image_harvester(
+            action="name_seed_add",
+            names=args.names or "",
+            count=args.count,
+            offline_names=bool(args.offline),
+            gender=args.gender or "",
+            region=args.region or "",
+        )
+    elif args.cmd == "name-loop-stop":
+        from orchestrator.image_harvest import loop as name_loop
+
+        out = name_loop.write_stop_file()
     else:
         parser.error(f"unknown command {args.cmd}")
         return 2
