@@ -199,6 +199,29 @@ CREATE INDEX IF NOT EXISTS name_seeds_source_idx ON image_harvest.name_seeds (so
 CREATE INDEX IF NOT EXISTS name_seeds_qid_idx
     ON image_harvest.name_seeds (qid) WHERE qid IS NOT NULL;
 
+-- Category/place/occupation seed queue — the broad, no-name discovery leg.
+-- Mirrors name_seeds so the same claim/rotate machinery applies to Commons
+-- categories, place names, occupation/activity queries, and open-source
+-- (Met/Europeana/PICRYL/...) search terms.
+CREATE TABLE IF NOT EXISTS image_harvest.category_seeds (
+    id              BIGSERIAL PRIMARY KEY,
+    category        TEXT NOT NULL,
+    category_key    TEXT NOT NULL UNIQUE,
+    kind            TEXT NOT NULL DEFAULT 'commons_category',
+    region          TEXT,
+    source          TEXT NOT NULL DEFAULT 'builtin',
+    status          TEXT NOT NULL DEFAULT 'queued',
+    priority        INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    hits            INTEGER NOT NULL DEFAULT 0,
+    notes           TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS category_seeds_claim_idx
+    ON image_harvest.category_seeds (status, priority DESC, id);
+CREATE INDEX IF NOT EXISTS category_seeds_kind_idx ON image_harvest.category_seeds (kind);
+
 -- Opaque key/value state for the continuous harvest loop (offsets, cursors).
 CREATE TABLE IF NOT EXISTS image_harvest.loop_state (
     key             TEXT PRIMARY KEY,
@@ -887,38 +910,56 @@ def enqueue_urls(
     creator: str | None = None,
     credit: str | None = None,
 ) -> int:
-    """Insert pending frontier rows. Returns count newly inserted."""
+    """Insert pending frontier rows in ONE batched statement. Returns count newly inserted.
+
+    Previously looped one INSERT per URL (a full round trip per row) — at
+    thousands of URLs/cycle that dominated wall-clock time for no reason,
+    since every row in one call shares the same seed/license/etc. fields.
+    Now built as a single ``INSERT ... SELECT ... FROM UNNEST(...)`` so N
+    URLs cost one round trip regardless of N.
+    """
+    url_list: list[str] = []
+    depth_list: list[int] = []
+    host_list: list[str] = []
+    from urllib.parse import urlparse
+
+    for url, depth in urls:
+        if not url:
+            continue
+        url_list.append(url)
+        depth_list.append(int(depth or 0))
+        host_list.append((urlparse(url).hostname or "").lower())
+    if not url_list:
+        return 0
     conn = _connect()
     if conn is None:
         return 0
-    inserted = 0
     try:
         with conn.cursor() as cur:
-            for url, depth in urls:
-                from urllib.parse import urlparse
-
-                host = (urlparse(url).hostname or "").lower()
-                cur.execute(
-                    "INSERT INTO urls (run_id, url, host, depth, referer_page_id, seed, "
-                    "seed_category, discovery_source, license, attribution, creator, credit) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                    "ON CONFLICT (run_id, url) DO NOTHING",
-                    (
-                        run_id,
-                        url,
-                        host,
-                        depth,
-                        referer_page_id,
-                        seed,
-                        seed_category,
-                        discovery_source,
-                        license,
-                        attribution,
-                        creator,
-                        credit,
-                    ),
-                )
-                inserted += cur.rowcount
+            cur.execute(
+                """
+                INSERT INTO urls (run_id, url, host, depth, referer_page_id, seed,
+                    seed_category, discovery_source, license, attribution, creator, credit)
+                SELECT %s, u, h, d, %s, %s, %s, %s, %s, %s, %s, %s
+                FROM UNNEST(%s::text[], %s::text[], %s::int[]) AS t(u, h, d)
+                ON CONFLICT (run_id, url) DO NOTHING
+                """,
+                (
+                    run_id,
+                    referer_page_id,
+                    seed,
+                    seed_category,
+                    discovery_source,
+                    license,
+                    attribution,
+                    creator,
+                    credit,
+                    url_list,
+                    host_list,
+                    depth_list,
+                ),
+            )
+            inserted = int(cur.rowcount or 0)
         conn.commit()
         return inserted
     except Exception as exc:
@@ -1023,12 +1064,37 @@ def reclaim_stale_leases(
 
 
 def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> Optional[dict]:
-    """Claim one pending/error URL with FOR UPDATE SKIP LOCKED."""
+    """Claim one pending/error URL with FOR UPDATE SKIP LOCKED.
+
+    HOST-DIVERSE ordering: among claimable rows, prefer a host that has NO
+    currently-``fetching`` row for this run yet (ties broken by depth, id).
+    Plain ``ORDER BY depth, id`` claimed strictly in insertion order, so when
+    the frontier is dominated by a handful of hosts (e.g. thousands of
+    low-id Wikimedia rows), every worker in a batch claimed from the SAME
+    host and then serialized behind that host's
+    ``IMAGE_HARVEST_HOST_CONCURRENCY`` semaphore — measured in production as
+    the crawler effectively working only ~2 hosts at a time even with many
+    worker threads and an idle box.
+
+    Implemented as two statements rather than one JOIN because Postgres
+    rejects ``FOR UPDATE`` combined with ``GROUP BY`` anywhere in the query
+    (confirmed live: "FOR UPDATE is not allowed with GROUP BY clause") —
+    even when the aggregate is in a joined subquery. The active-host read is
+    a plain, unlocked, index-backed query; it only informs a PREFERENCE
+    ordering, so a little staleness between the two statements (another
+    worker claiming concurrently) is harmless — worst case one round claims
+    a host that just became active a moment ago, no different from before.
+    """
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT host FROM urls WHERE run_id=%s AND status='fetching'",
+                (run_id,),
+            )
+            active_hosts = [r[0] for r in cur.fetchall() if r and r[0]]
             cur.execute(
                 """
                 UPDATE urls SET status='fetching', attempts=attempts+1,
@@ -1038,14 +1104,14 @@ def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> 
                     SELECT id FROM urls
                     WHERE run_id=%s AND status IN ('pending','error')
                       AND attempts < %s AND next_attempt_at <= now()
-                    ORDER BY depth, id
+                    ORDER BY (host = ANY(%s)) ASC, depth, id
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                 )
                 RETURNING id, url, host, depth, attempts, seed, seed_category,
                           discovery_source, license, attribution, creator, credit
                 """,
-                (str(lease_minutes), run_id, max_attempts),
+                (str(lease_minutes), run_id, max_attempts, active_hosts),
             )
             row = cur.fetchone()
         conn.commit()
@@ -2448,6 +2514,219 @@ def finish_name_seed(
     except Exception as exc:
         _note_store_exc(exc, context="finish_name_seed")
         return False
+    finally:
+        conn.close()
+
+
+# ── category/place/occupation seed queue (broad, no-name discovery) ───
+
+
+def _category_key(category: str, kind: str = "") -> str:
+    return f"{(kind or '').strip().lower()}::{' '.join((category or '').split()).strip().lower()}"
+
+
+def add_category_seeds(rows: list[dict]) -> dict:
+    """Insert category/place/occupation seeds. Returns ``{inserted, dup, skipped}``.
+
+    Same shape as ``add_name_seeds`` — ``ON CONFLICT (category_key) DO NOTHING``.
+    """
+    out = {"inserted": 0, "dup": 0, "skipped": 0}
+    if not rows:
+        return out
+    conn = _connect()
+    if conn is None:
+        out["skipped"] = len(rows)
+        return out
+    try:
+        with conn.cursor() as cur:
+            for row in rows:
+                category = " ".join(str(row.get("category") or "").split()).strip()
+                if not category:
+                    out["skipped"] += 1
+                    continue
+                kind = (row.get("kind") or "commons_category").strip()
+                key = _category_key(category, kind)
+                cur.execute(
+                    """
+                    INSERT INTO image_harvest.category_seeds
+                        (category, category_key, kind, region, source, status, priority, notes)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (category_key) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        category,
+                        key,
+                        kind,
+                        (row.get("region") or None),
+                        (row.get("source") or "builtin"),
+                        (row.get("status") or "queued"),
+                        int(row.get("priority") or 0),
+                        (row.get("notes") or None),
+                    ),
+                )
+                if cur.fetchone():
+                    out["inserted"] += 1
+                else:
+                    out["dup"] += 1
+        conn.commit()
+        return out
+    except Exception as exc:
+        _note_store_exc(exc, context="add_category_seeds")
+        out["skipped"] = max(out["skipped"], len(rows) - out["inserted"] - out["dup"])
+        return out
+    finally:
+        conn.close()
+
+
+def claim_category_seeds(
+    n: int,
+    *,
+    statuses: tuple[str, ...] = ("queued",),
+    mark: str = "claimed",
+) -> list[dict]:
+    """Atomically claim up to ``n`` category seeds (FOR UPDATE SKIP LOCKED).
+
+    Rotates through the whole pool: a claimed-and-finished seed goes back to
+    ``queued`` (see ``finish_category_seed``) rather than being consumed
+    once, since a Commons category keeps yielding new/updated files over
+    time and there is no LLM-driven refill leg for this queue the way there
+    is for names.
+    """
+    n = max(0, int(n))
+    if n <= 0:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    status_list = tuple(s for s in statuses if s) or ("queued",)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE image_harvest.category_seeds AS cs
+                SET status = %s,
+                    attempts = attempts + 1,
+                    last_used_at = now()
+                WHERE cs.id IN (
+                    SELECT id FROM image_harvest.category_seeds
+                    WHERE status = ANY(%s)
+                    ORDER BY priority DESC, last_used_at NULLS FIRST, id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING id, category, category_key, kind, region, source,
+                          status, priority, attempts, hits, notes,
+                          created_at, last_used_at
+                """,
+                (mark, list(status_list), n),
+            )
+            cols = [d.name for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        conn.commit()
+        return rows
+    except Exception as exc:
+        _note_store_exc(exc, context="claim_category_seeds")
+        return []
+    finally:
+        conn.close()
+
+
+def finish_category_seed(
+    seed_id: int,
+    *,
+    hits: int,
+    notes: str | None = None,
+    requeue: bool = True,
+) -> bool:
+    """Mark a claimed category seed finished; by default rotates back to
+    ``queued`` (rather than a terminal ``used``) so the pool cycles forever."""
+    conn = _connect()
+    if conn is None:
+        return False
+    status = "queued" if requeue else "used"
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE image_harvest.category_seeds
+                SET status = %s, hits = hits + %s, notes = COALESCE(%s, notes)
+                WHERE id = %s
+                """,
+                (status, int(hits), notes, int(seed_id)),
+            )
+            ok = (cur.rowcount or 0) > 0
+        conn.commit()
+        return ok
+    except Exception as exc:
+        _note_store_exc(exc, context="finish_category_seed")
+        return False
+    finally:
+        conn.close()
+
+
+def category_seed_keys() -> set[str]:
+    """All ``category_key`` values currently in ``image_harvest.category_seeds``."""
+    conn = _connect()
+    if conn is None:
+        return set()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT category_key FROM image_harvest.category_seeds")
+            return {str(r[0]) for r in cur.fetchall() if r and r[0]}
+    except Exception as exc:
+        _note_store_exc(exc, context="category_seed_keys")
+        return set()
+    finally:
+        conn.close()
+
+
+def category_seed_stats() -> dict:
+    """Counts by status/kind for the category_seeds queue (mirrors name_seed_stats)."""
+    empty = {"by_status": {}, "by_kind": {}, "total_hits": 0, "total": 0}
+    conn = _connect()
+    if conn is None:
+        return empty
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, COUNT(*) FROM image_harvest.category_seeds GROUP BY status"
+            )
+            by_status = {r[0]: int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                "SELECT kind, COUNT(*) FROM image_harvest.category_seeds GROUP BY kind"
+            )
+            by_kind = {r[0]: int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                "SELECT COALESCE(SUM(hits),0), COUNT(*) FROM image_harvest.category_seeds"
+            )
+            row = cur.fetchone() or (0, 0)
+        return {
+            "by_status": by_status,
+            "by_kind": by_kind,
+            "total_hits": int(row[0] or 0),
+            "total": int(row[1] or 0),
+        }
+    except Exception as exc:
+        _note_store_exc(exc, context="category_seed_stats")
+        return empty
+    finally:
+        conn.close()
+
+
+def category_seed_count() -> int:
+    """Total rows in ``category_seeds`` (used to decide whether to seed it)."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM image_harvest.category_seeds")
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+    except Exception as exc:
+        _note_store_exc(exc, context="category_seed_count")
+        return 0
     finally:
         conn.close()
 
