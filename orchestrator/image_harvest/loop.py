@@ -270,12 +270,15 @@ def _refill_wikidata(
         qid = _extract_qid(s)
         rows.append(_seed_to_row(s, source="wikidata", qid=qid))
     result = store.add_name_seeds(rows) if rows else {"inserted": 0, "dup": 0, "skipped": 0}
-    # Advance offset; when a page comes back empty/short, rotate occupation.
-    if len(seeds) < max(1, limit // 4):
+    # Advance by the SPARQL page size (``limit``), not unique QIDs — bindings
+    # can fan out across occupations, so len(seeds) is often << limit after
+    # one-seed-per-QID collapse. A near-empty unique page still means the
+    # SPARQL window is exhausted → rotate occupation.
+    if len(seeds) < max(1, limit // 10):
         next_offset = 0
         next_idx = (idx + 1) % len(_OCCUPATION_QIDS)
     else:
-        next_offset = offset + len(seeds)
+        next_offset = offset + limit
         next_idx = idx
     return {
         "inserted": int(result.get("inserted") or 0),
