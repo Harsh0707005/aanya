@@ -390,12 +390,41 @@ def _note_failure(exc: Exception) -> None:
     print(f"[image_harvest.store] warning: store unavailable: {summary}", file=sys.stderr)
 
 
+_row_error_counts: dict[tuple[str, str], int] = {}
+_row_error_lock = threading.Lock()
+
+
+def _row_error_repeat_count(key: tuple[str, str]) -> int:
+    """Bump and return the running count for a distinct (exc type, message).
+
+    Keyed on the exception's TYPE + summary TEXT, not ``context`` — context
+    usually carries a per-row identifier (a sha256 prefix, an occurrence id),
+    which would make every row look like a "new" error type and defeat the
+    dedup entirely.
+    """
+    with _row_error_lock:
+        n = _row_error_counts.get(key, 0) + 1
+        _row_error_counts[key] = n
+        return n
+
+
 def _note_row_error(exc: Exception, *, context: str = "") -> None:
-    """Log a per-row/query failure without flipping global store availability."""
+    """Log a per-row/query failure without flipping global store availability.
+
+    Printed in full for the first few occurrences of a distinct error, then
+    only at doubling intervals thereafter (4, 8, 16, ...) — a tight loop
+    hitting the same row error can't flood the log, but a failure that keeps
+    happening still resurfaces periodically instead of going silent, and the
+    running count makes it clear this is one recurring issue, not noise.
+    """
     summary = (str(exc).strip().splitlines() or [str(exc)])[0]
+    n = _row_error_repeat_count((type(exc).__name__, summary))
+    if n > 3 and (n & (n - 1)) != 0:
+        return
     suffix = f" {context}" if context else ""
+    repeat_note = f" (seen {n}x this run)" if n > 1 else ""
     print(
-        f"[image_harvest.store] warning: row error{suffix}: {summary}",
+        f"[image_harvest.store] warning: row error{suffix}: {summary}{repeat_note}",
         file=sys.stderr,
     )
 
@@ -1359,6 +1388,47 @@ def upsert_visit(
         conn.close()
 
 
+# ── dhash <-> bigint round-trip ──────────────────────────────────────
+#
+# ``images.dhash`` is a signed 64-bit ``bigint`` column, but
+# ``hashing.compute_dhash`` produces an UNSIGNED 64-bit value (any of the 2**64
+# possible bit patterns). Any hash with the high bit set (>= 2**63) exceeds
+# postgres's signed bigint range and previously made the whole image INSERT
+# fail with "bigint out of range" — which then failed the occurrence's
+# foreign key and silently dropped the image. Fixed with a bijective
+# unsigned<->signed mapping applied at the store boundary (every write and
+# every read), so the column type/index are unchanged and every one of the
+# 2**64 possible hash values round-trips losslessly.
+_UINT64_MASK = (1 << 64) - 1
+_INT64_SIGN_BIT = 1 << 63
+_UINT64_MODULUS = 1 << 64
+
+
+def dhash_to_signed(value: int | None) -> int | None:
+    """Map an unsigned 64-bit dhash onto the signed 64-bit range a bigint column stores.
+
+    Values >= 2**63 wrap to negative, exactly like a two's-complement
+    reinterpretation of the same 64 bits. Masks to 64 bits first so any
+    caller-side over/under-flow can't produce an out-of-range bigint either.
+    """
+    if value is None:
+        return None
+    v = int(value) & _UINT64_MASK
+    if v >= _INT64_SIGN_BIT:
+        v -= _UINT64_MODULUS
+    return v
+
+
+def dhash_from_signed(value: int | None) -> int | None:
+    """Inverse of ``dhash_to_signed`` — recovers the original unsigned 64-bit dhash."""
+    if value is None:
+        return None
+    v = int(value)
+    if v < 0:
+        v += _UINT64_MODULUS
+    return v
+
+
 def image_exists(sha256: str) -> bool:
     conn = _connect()
     if conn is None:
@@ -1385,11 +1455,21 @@ def upsert_image(
     s3_bucket: str,
     s3_key: str,
 ) -> bool:
-    """Insert image row; on conflict just bump last_seen_at. Never writes similar rows."""
+    """Insert image row; on conflict just bump last_seen_at. Never writes similar rows.
+
+    ``dhash`` is an unsigned 64-bit value; converted to the signed range the
+    bigint column stores via ``dhash_to_signed`` so a hash with the high bit
+    set can never overflow the column (see the comment above that helper).
+    A row-level failure (bad param, overflow, etc.) is reported per-row via
+    ``_note_store_exc`` — it must never flip the whole store to "unavailable"
+    the way ``_note_failure`` does, or a single bad image silently masks the
+    fact that its dependent occurrence write will also fail (FK violation).
+    """
     conn = _connect()
     if conn is None:
         return False
     try:
+        signed_dhash = dhash_to_signed(int(dhash) if dhash is not None else None)
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -1397,12 +1477,12 @@ def upsert_image(
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (sha256) DO UPDATE SET last_seen_at=now()
                 """,
-                (sha256.lower(), mime, bytes_len, width, height, dhash, s3_bucket, s3_key),
+                (sha256.lower(), mime, bytes_len, width, height, signed_dhash, s3_bucket, s3_key),
             )
         conn.commit()
         return True
     except Exception as exc:
-        _note_failure(exc)
+        _note_store_exc(exc, context=f"upsert_image {sha256[:12]}")
         return False
     finally:
         conn.close()
@@ -1806,6 +1886,7 @@ def get_image(sha256: str) -> Optional[dict]:
                 "focus",
             )
             img = dict(zip(keys, row))
+            img["dhash"] = dhash_from_signed(img["dhash"])
             cur.execute(
                 "SELECT o.id, o.run_id, o.source_kind, o.position, o.image_url, o.final_image_url, "
                 "o.alt, o.title, o.aria_label, o.figcaption, o.nearby_text, o.summary, "

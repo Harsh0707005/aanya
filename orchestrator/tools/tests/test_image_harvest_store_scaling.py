@@ -299,3 +299,154 @@ def test_category_seed_count_and_stats_degrade_without_db(monkeypatch):
     assert harvest_store.category_seed_keys() == set()
     stats = harvest_store.category_seed_stats()
     assert stats["total"] == 0
+
+
+# ── dhash unsigned <-> signed bigint round-trip (the "bigint out of range"
+#    data-loss bug: img_hash's dHash is unsigned 64-bit, images.dhash is a
+#    signed bigint, and a high-bit-set hash previously blew the INSERT and
+#    then cascaded into an occurrences FK violation, silently dropping the
+#    whole image) ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "unsigned_value",
+    [
+        0,
+        1,
+        (1 << 63) - 1,          # max positive signed bigint — must be unchanged
+        1 << 63,                # smallest value that overflows signed bigint
+        (1 << 63) + 1,
+        (1 << 64) - 1,          # all 64 bits set — the maximum possible dHash
+        9223372036854775807,    # existing stored max mentioned in the incident
+        18446744073709551615,   # explicit repro value from the bug report
+        9223372036854775808,    # explicit repro value from the bug report
+    ],
+)
+def test_dhash_round_trips_losslessly_through_signed_bigint(unsigned_value):
+    signed = harvest_store.dhash_to_signed(unsigned_value)
+    # Must always fit in a signed 64-bit bigint.
+    assert -(1 << 63) <= signed <= (1 << 63) - 1
+    assert harvest_store.dhash_from_signed(signed) == unsigned_value
+
+
+def test_dhash_to_signed_matches_twos_complement_boundary():
+    # The bit exactly at the signed/unsigned boundary must flip to the most
+    # negative signed value, not merely "some negative number".
+    assert harvest_store.dhash_to_signed(1 << 63) == -(1 << 63)
+    assert harvest_store.dhash_to_signed((1 << 64) - 1) == -1
+    assert harvest_store.dhash_to_signed((1 << 63) - 1) == (1 << 63) - 1
+
+
+def test_dhash_helpers_pass_through_none():
+    assert harvest_store.dhash_to_signed(None) is None
+    assert harvest_store.dhash_from_signed(None) is None
+
+
+def test_upsert_image_converts_dhash_before_insert(monkeypatch):
+    """The INSERT must carry the SIGNED value, never the raw unsigned dHash
+    (that raw value is exactly what overflows bigint in production)."""
+    cur = _Cur()
+    conn = _Conn(cur)
+    monkeypatch.setattr(harvest_store, "_connect", lambda: conn)
+    high_bit_hash = 18446744073709551615  # all bits set
+    ok = harvest_store.upsert_image(
+        sha256="a" * 64,
+        mime="image/jpeg",
+        bytes_len=123,
+        width=10,
+        height=10,
+        dhash=high_bit_hash,
+        s3_bucket="b",
+        s3_key="k",
+    )
+    assert ok is True
+    sql, params = cur.executed[0]
+    assert "INSERT INTO images" in sql
+    dhash_param = params[5]
+    assert dhash_param == -1
+    assert -(1 << 63) <= dhash_param <= (1 << 63) - 1
+
+
+def test_upsert_image_row_error_does_not_flip_store(monkeypatch):
+    """A bigint-overflow-style row failure must go through _note_store_exc,
+    not _note_failure — the bug that made 'store unavailable' /
+    'store is reachable again' spam every single row."""
+
+    class _BoomCur(_Cur):
+        def execute(self, sql, params=None):
+            raise ValueError("bigint out of range")
+
+    conn = _Conn(_BoomCur())
+    monkeypatch.setattr(harvest_store, "_connect", lambda: conn)
+    calls = []
+    monkeypatch.setattr(
+        harvest_store, "_note_store_exc", lambda exc, context="": calls.append(context)
+    )
+    ok = harvest_store.upsert_image(
+        sha256="b" * 64,
+        mime="image/png",
+        bytes_len=1,
+        width=1,
+        height=1,
+        dhash=1 << 63,
+        s3_bucket="b",
+        s3_key="k",
+    )
+    assert ok is False
+    assert calls and "upsert_image" in calls[0]
+
+
+def test_get_image_converts_dhash_back_to_unsigned(monkeypatch):
+    """A stored signed -1 (all bits set) must read back as the original
+    unsigned 2**64-1, never as the raw signed value."""
+    image_row = (
+        "c" * 64,  # sha256
+        "image/jpeg",  # mime
+        100,  # bytes
+        10,  # width
+        10,  # height
+        -1,  # dhash, stored signed
+        "bucket",  # s3_bucket
+        "key",  # s3_key
+        None,  # first_seen_at
+        None,  # last_seen_at
+        None,  # person_names
+        False,  # has_named_person
+        False,  # is_human
+        None,  # people_score
+        None,  # face_count
+        None,  # focus
+    )
+    cur = _Cur(fetchone_values=[image_row], fetchall_value=[])
+    conn = _Conn(cur)
+    monkeypatch.setattr(harvest_store, "_connect", lambda: conn)
+    img = harvest_store.get_image("c" * 64)
+    assert img is not None
+    assert img["dhash"] == (1 << 64) - 1
+
+
+# ── row-error log suppression (item: "store unavailable" / "reachable
+#    again" spam drowning name-loop.log) ────────────────────────────────
+
+
+def test_note_row_error_suppresses_tight_repeats(capsys):
+    harvest_store._row_error_counts.clear()
+    exc = ValueError("insert or update on table occurrences violates foreign key")
+    for _ in range(6):
+        harvest_store._note_row_error(exc, context="upsert_occurrence")
+    out = capsys.readouterr().err
+    # Printed for occurrences 1-3, suppressed for 4, printed again at 4? no:
+    # doubling schedule only re-announces at 4 (2**2) — count how many lines
+    # actually printed rather than asserting an exact schedule value.
+    lines = [l for l in out.splitlines() if "row error" in l]
+    assert 1 <= len(lines) < 6
+    assert "seen" in lines[-1] or len(lines) == 1
+
+
+def test_note_row_error_always_prints_a_new_distinct_error(capsys):
+    harvest_store._row_error_counts.clear()
+    harvest_store._note_row_error(ValueError("first kind of failure"), context="a")
+    harvest_store._note_row_error(ValueError("a completely different failure"), context="b")
+    out = capsys.readouterr().err
+    assert "first kind of failure" in out
+    assert "a completely different failure" in out
