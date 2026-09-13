@@ -1093,10 +1093,22 @@ def reclaim_stale_leases(
 
 
 def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> Optional[dict]:
-    """Claim one pending/error URL with FOR UPDATE SKIP LOCKED.
+    """Claim one pending/error URL with FOR UPDATE SKIP LOCKED — GLOBALLY,
+    across every run, not just ``run_id``.
+
+    ``urls.run_id`` is PROVENANCE (which run first discovered/enqueued a
+    URL), never a claim scope. A run that ends (page-cap reached, cycle
+    moves on, crawler restarts) must not strand its still-pending backlog —
+    the frontier is one shared, long-lived pool, and whichever run is
+    currently active drains it. ``run_id`` is accepted here (and passed
+    straight through to ``_process_url`` by the caller) purely so results
+    get attributed to the run doing the CURRENT work — it plays no part in
+    deciding which rows are claimable. See the incident this fixed: 8,942
+    already-discovered URLs sat permanently unreachable under old/finished
+    run_ids while the "current" run's own frontier was empty.
 
     HOST-DIVERSE ordering: among claimable rows, prefer a host that has NO
-    currently-``fetching`` row for this run yet (ties broken by depth, id).
+    currently-``fetching`` row ANYWHERE yet (ties broken by depth, id).
     Plain ``ORDER BY depth, id`` claimed strictly in insertion order, so when
     the frontier is dominated by a handful of hosts (e.g. thousands of
     low-id Wikimedia rows), every worker in a batch claimed from the SAME
@@ -1119,10 +1131,7 @@ def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> 
         return None
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT DISTINCT host FROM urls WHERE run_id=%s AND status='fetching'",
-                (run_id,),
-            )
+            cur.execute("SELECT DISTINCT host FROM urls WHERE status='fetching'")
             active_hosts = [r[0] for r in cur.fetchall() if r and r[0]]
             cur.execute(
                 """
@@ -1131,7 +1140,7 @@ def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> 
                        lease_until=now() + (%s || ' minutes')::interval
                 WHERE id = (
                     SELECT id FROM urls
-                    WHERE run_id=%s AND status IN ('pending','error')
+                    WHERE status IN ('pending','error')
                       AND attempts < %s AND next_attempt_at <= now()
                     ORDER BY (host = ANY(%s)) ASC, depth, id
                     LIMIT 1
@@ -1140,7 +1149,7 @@ def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> 
                 RETURNING id, url, host, depth, attempts, seed, seed_category,
                           discovery_source, license, attribution, creator, credit
                 """,
-                (str(lease_minutes), run_id, max_attempts, active_hosts),
+                (str(lease_minutes), max_attempts, active_hosts),
             )
             row = cur.fetchone()
         conn.commit()
@@ -1163,6 +1172,75 @@ def claim_url(run_id: int, *, max_attempts: int = 3, lease_minutes: int = 5) -> 
     except Exception as exc:
         _note_failure(exc)
         return None
+    finally:
+        conn.close()
+
+
+def adopt_orphaned_urls(target_run_id: int, *, source_run_id: int | None = None) -> int:
+    """Reassign provenance (``urls.run_id``) of still-claimable rows onto
+    ``target_run_id`` — an OPTIONAL admin/reporting helper, NOT required for
+    the crawler itself. ``claim_url``/``frontier_counts`` already treat every
+    ``pending``/``error`` row as claimable and countable regardless of which
+    run originally discovered it, so orphaned rows are picked up automatically
+    with no reassignment needed. Use this only if you want a run's own
+    per-run stats/reporting to reflect rows adopted from elsewhere.
+
+    Exists because a hand-written ``UPDATE urls SET run_id=...`` hits
+    ``duplicate key value violates unique constraint "urls_run_id_url_key"``
+    the moment the same URL text already exists under the target run — this
+    handles that case by construction: rows that would collide are dropped
+    as redundant duplicates (never errors) BEFORE the reassignment, so the
+    UPDATE that follows is always conflict-free.
+
+    ``source_run_id=None`` (default) adopts from EVERY other run; pass a
+    specific run id to adopt only that run's leftovers. Returns the number
+    of rows actually reassigned.
+    """
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            if source_run_id is None:
+                cur.execute(
+                    """
+                    DELETE FROM urls o
+                    WHERE o.run_id <> %s AND o.status IN ('pending', 'error')
+                      AND EXISTS (
+                          SELECT 1 FROM urls t
+                          WHERE t.run_id = %s AND t.url = o.url
+                      )
+                    """,
+                    (target_run_id, target_run_id),
+                )
+                cur.execute(
+                    "UPDATE urls SET run_id = %s "
+                    "WHERE run_id <> %s AND status IN ('pending', 'error')",
+                    (target_run_id, target_run_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    DELETE FROM urls o
+                    WHERE o.run_id = %s AND o.status IN ('pending', 'error')
+                      AND EXISTS (
+                          SELECT 1 FROM urls t
+                          WHERE t.run_id = %s AND t.url = o.url
+                      )
+                    """,
+                    (source_run_id, target_run_id),
+                )
+                cur.execute(
+                    "UPDATE urls SET run_id = %s "
+                    "WHERE run_id = %s AND status IN ('pending', 'error')",
+                    (target_run_id, source_run_id),
+                )
+            n = int(cur.rowcount or 0)
+        conn.commit()
+        return n
+    except Exception as exc:
+        _note_failure(exc)
+        return 0
     finally:
         conn.close()
 
@@ -1205,16 +1283,24 @@ def finish_url(
         conn.close()
 
 
-def frontier_counts(run_id: int) -> dict[str, int]:
+def frontier_counts(run_id: int | None = None) -> dict[str, int]:
+    """Status -> count. ``run_id=None`` (default) counts GLOBALLY across every
+    run — the frontier is a single shared pool (see ``claim_url``), so that is
+    what actually decides whether the crawler has work left. Pass an explicit
+    ``run_id`` for per-run reporting (status tools, cycle leftover logging).
+    """
     conn = _connect()
     if conn is None:
         return {}
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT status, COUNT(*) FROM urls WHERE run_id=%s GROUP BY status",
-                (run_id,),
-            )
+            if run_id is None:
+                cur.execute("SELECT status, COUNT(*) FROM urls GROUP BY status")
+            else:
+                cur.execute(
+                    "SELECT status, COUNT(*) FROM urls WHERE run_id=%s GROUP BY status",
+                    (run_id,),
+                )
             return {r[0]: int(r[1]) for r in cur.fetchall()}
     except Exception as exc:
         _note_failure(exc)

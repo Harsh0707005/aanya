@@ -88,6 +88,20 @@ runs on every schema ensure.
 | `analyze_images` | Backfill local focus analysis (`run_id`, `limit`, `focus`, `only_unanalyzed`) |
 | `run_status` / `list_runs` | Progress and history |
 | `resume_run` / `cancel_run` | Lease-based resumability; cooperative cancel |
+
+**The URL frontier is a single shared pool, not one per run.** `urls.run_id`
+is provenance (which run first discovered/enqueued a URL) — `claim_url` and
+the crawl loop's liveness checks (`frontier_counts`, `reclaim_stale_leases`)
+operate globally across every run, so a run that ends (page-cap reached, a
+new name-loop cycle starts, a restart) never strands its still-pending
+backlog under an old/finished `run_id`. Fixed 2026-09-13 after a live
+incident: the frontier held 8,942 already-discovered, permanently
+unreachable pending URLs under older run_ids while the "current" run's own
+(run-scoped) frontier read as empty and the crawler sat idle. See
+`orchestrator/image_harvest/store.py`'s `claim_url` docstring for the full
+story. `store.adopt_orphaned_urls(target_run_id)` is an optional admin
+helper (not used by the crawler itself) for reassigning provenance — e.g.
+for per-run reporting — without hitting `urls_run_id_url_key`.
 | `list_images` / `get_image` | Browse corpus; filters: `is_human`, `focus`, `min_people_score`, `min_face_count`, `has_faces`, `person_name`, `has_named_person`, `seed`, `seed_category`, `discovery_source`, `page_topic` |
 | `search_metadata` | Postgres FTS (+ names/context) and the same filters; `person_name` / `seed` work without a free-text `query` |
 | `stats` / `dedupe_report` | Counts, human/face breakdown, top person names, named-person share, people_score buckets, top hosts, mime/kind |

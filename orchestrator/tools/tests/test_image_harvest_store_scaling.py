@@ -175,6 +175,11 @@ def test_claim_url_sql_orders_by_host_active_count():
 
 
 def test_claim_url_issues_two_statements_active_hosts_then_claim():
+    """The frontier is GLOBAL (see claim_url's docstring — a run ending must
+    never strand its own pending backlog), so neither statement filters by
+    run_id any more: the active-hosts read takes no params, and the claim
+    UPDATE's params no longer include the passed-in run_id (77) at all —
+    only lease_minutes/max_attempts/active_hosts."""
     cur = _Cur(fetchone_values=[None], fetchall_value=[("a.test",), ("b.test",)])
     conn = _Conn(cur)
 
@@ -192,12 +197,15 @@ def test_claim_url_issues_two_statements_active_hosts_then_claim():
     assert len(cur.executed) == 2
     active_sql, active_params = cur.executed[0]
     assert "status='fetching'" in active_sql
-    assert active_params == (77,)
+    assert "run_id" not in active_sql
+    assert active_params is None
     claim_sql, claim_params = cur.executed[1]
     assert "FOR UPDATE SKIP LOCKED" in claim_sql
+    assert "run_id" not in claim_sql
     # The active-hosts list read from step 1 is passed into step 2's ANY(%s).
     assert claim_params[-1] == ["a.test", "b.test"]
-    assert 77 in claim_params
+    assert 77 not in claim_params
+    assert claim_params == ("5", 3, ["a.test", "b.test"])
 
 
 # ── batched enqueue_urls (item #8) ──────────────────────────────────────
@@ -238,6 +246,105 @@ def test_enqueue_urls_skips_blank_urls(monkeypatch):
     sql, params = cur.executed[0]
     url_array = params[-3]
     assert url_array == ["https://example.org/a.jpg"]
+
+
+# ── global frontier: frontier_counts(None) + adopt_orphaned_urls ────────
+#
+# The frozen-crawler incident: claim_url/frontier_counts were scoped to a
+# single run_id, so a run whose own frontier looked empty never saw (or
+# counted) thousands of already-discovered, still-pending URLs left behind
+# by OLDER/finished runs. The frontier is now one shared pool — run_id is
+# provenance only. See orchestrator/image_harvest/store.py's claim_url and
+# frontier_counts docstrings.
+
+
+def test_frontier_counts_default_is_global_no_params():
+    """``frontier_counts(None)`` (the default) must count across every run —
+    no ``run_id`` filter, no params — while an explicit run_id still scopes
+    the query exactly as before (used by per-run reporting)."""
+    cur = _Cur(fetchall_value=[("pending", 3), ("fetching", 1)])
+    conn = _Conn(cur)
+    import orchestrator.image_harvest.store as st
+
+    orig = st._connect
+    st._connect = lambda: conn
+    try:
+        counts = st.frontier_counts()
+    finally:
+        st._connect = orig
+    sql, params = cur.executed[0]
+    assert "WHERE" not in sql
+    assert params is None
+    assert counts == {"pending": 3, "fetching": 1}
+
+    cur2 = _Cur(fetchall_value=[("pending", 1)])
+    conn2 = _Conn(cur2)
+    st._connect = lambda: conn2
+    try:
+        st.frontier_counts(18)
+    finally:
+        st._connect = orig
+    sql2, params2 = cur2.executed[0]
+    assert "WHERE run_id=%s" in sql2
+    assert params2 == (18,)
+
+
+def test_adopt_orphaned_urls_deletes_conflicts_then_updates_without_raising():
+    """The exact hand-written ``UPDATE urls SET run_id=...`` the incident's
+    manual fix attempted fails with ``duplicate key value violates unique
+    constraint "urls_run_id_url_key"`` the moment the target run already has
+    that URL text. adopt_orphaned_urls must never raise for that case — it
+    drops the conflicting duplicate first, then reassigns the rest, as TWO
+    statements in that order, both scoped by status IN ('pending','error')
+    so in-flight/terminal rows are left untouched."""
+    cur = _Cur()
+    cur.rowcount = 7
+    conn = _Conn(cur)
+    import orchestrator.image_harvest.store as st
+
+    orig = st._connect
+    st._connect = lambda: conn
+    try:
+        n = st.adopt_orphaned_urls(18)
+    finally:
+        st._connect = orig
+    assert n == 7
+    assert conn.committed is True
+    assert len(cur.executed) == 2
+    delete_sql, delete_params = cur.executed[0]
+    assert delete_sql.strip().upper().startswith("DELETE FROM URLS")
+    assert "run_id <> %s" in delete_sql
+    assert "status IN ('pending', 'error')" in delete_sql
+    assert "EXISTS" in delete_sql
+    assert delete_params == (18, 18)
+    update_sql, update_params = cur.executed[1]
+    assert update_sql.strip().upper().startswith("UPDATE URLS")
+    assert "run_id = %s" in update_sql
+    assert "run_id <> %s" in update_sql
+    assert update_params == (18, 18)
+
+
+def test_adopt_orphaned_urls_scoped_to_one_source_run():
+    cur = _Cur()
+    conn = _Conn(cur)
+    import orchestrator.image_harvest.store as st
+
+    orig = st._connect
+    st._connect = lambda: conn
+    try:
+        st.adopt_orphaned_urls(18, source_run_id=5)
+    finally:
+        st._connect = orig
+    delete_sql, delete_params = cur.executed[0]
+    assert "run_id = %s" in delete_sql
+    assert delete_params == (5, 18)
+    update_sql, update_params = cur.executed[1]
+    assert update_params == (18, 5)
+
+
+def test_adopt_orphaned_urls_db_down_returns_zero_no_raise(monkeypatch):
+    monkeypatch.setattr(harvest_store, "_connect", lambda: None)
+    assert harvest_store.adopt_orphaned_urls(18) == 0
 
 
 # ── category_seeds queue (broad, no-name discovery) ─────────────────────

@@ -850,6 +850,14 @@ def run_cycle(
                 counts = store.frontier_counts(int(run_id)) or {}
                 leftover = int(counts.get("pending") or 0)
                 result["pending_leftover"] = leftover
+                # The frontier is a single shared pool now (store.claim_url) —
+                # this cycle's own leftover rows are just as claimable by the
+                # NEXT cycle's run as anything else, so also surface the
+                # global backlog for visibility (it used to silently grow
+                # forever, invisible to any single run's own count).
+                global_counts = store.frontier_counts(None) or {}
+                global_pending = int(global_counts.get("pending") or 0)
+                result["global_pending_leftover"] = global_pending
                 if leftover:
                     _log(
                         f"[name-loop] cycle {cycle} run #{run_id}: "
@@ -857,7 +865,8 @@ def run_cycle(
                         f"(max_pages={pages_override}, enqueued={enqueued}) "
                         f"— left pending for resume; raise "
                         f"IMAGE_HARVEST_NAME_LOOP_MAX_PAGES / "
-                        f"IMAGE_HARVEST_NAME_LOOP_PER_HOST if this is routine"
+                        f"IMAGE_HARVEST_NAME_LOOP_PER_HOST if this is routine "
+                        f"(global backlog across all runs: {global_pending})"
                     )
             except Exception as exc:
                 result["errors"].append(f"frontier_counts: {exc}")

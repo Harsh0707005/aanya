@@ -996,6 +996,219 @@ def test_run_until_done_abandons_hung_future(monkeypatch, tmp_path):
     assert stats.get("pages_error", 0) >= 1
 
 
+# ── global frontier (the frozen-crawler incident) ───────────────────────
+#
+# Live evidence: run=18 sat idle for 7+ minutes logging
+# "pending=0 fetching=1" while 8,942 already-discovered URLs sat pending
+# under OLDER, already-finished run_ids — permanently unreachable because
+# claim_url/frontier_counts were scoped to the CURRENT run_id only. Fixed by
+# making the frontier one shared pool: run_id is provenance (who first
+# discovered a URL), never a claim scope. See store.claim_url's docstring.
+
+
+def test_run_until_done_drains_urls_orphaned_under_a_different_run(monkeypatch, tmp_path):
+    """A URL enqueued/left pending under a DIFFERENT (older/finished) run
+    must still be claimed and processed by the CURRENT run — this is the
+    exact shape of the incident: this run's own frontier is empty, but a
+    row exists, pending, under some other run_id."""
+    from orchestrator.image_harvest import runner as harvest_runner
+
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "local")
+    monkeypatch.setenv("IMAGE_HARVEST_LOCAL_DIR", str(tmp_path))
+    monkeypatch.setenv("IMAGE_HARVEST_PROGRESS_LOG", "0")
+    monkeypatch.setenv("IMAGE_HARVEST_HTTP_CONCURRENCY", "1")
+    monkeypatch.setenv("IMAGE_HARVEST_HOST_CONCURRENCY", "1")
+
+    current_run_id = 18
+    orphan_run_id = 5  # a different, already-finished run
+
+    rows = {
+        1: {
+            "id": 1,
+            "url": "https://orphan.test/a",
+            "host": "orphan.test",
+            "depth": 0,
+            "status": "pending",
+            "attempts": 0,
+            "run_id": orphan_run_id,  # discovered/enqueued by a DIFFERENT run
+            "seed": None,
+            "seed_category": None,
+            "discovery_source": None,
+            "license": None,
+            "attribution": None,
+            "creator": None,
+            "credit": None,
+        },
+    }
+    finished: list[tuple] = []
+
+    def fake_get_run(rid):
+        return {
+            "id": rid,
+            "status": "running",
+            "scope": "page",
+            "seeds": ["https://orphan.test/a"],
+            "include_pattern": None,
+            "config": {"max_pages": 5, "max_depth": 0, "force": False},
+            "label": "orphan-test",
+        }
+
+    def fake_claim(rid, max_attempts=3, lease_minutes=5):
+        # Mirrors the REAL store.claim_url: `rid` (the caller's active run)
+        # plays no part in which rows are claimable — global, by status only.
+        for row in rows.values():
+            if row["status"] in ("pending", "error") and row["attempts"] < max_attempts:
+                row["status"] = "fetching"
+                row["attempts"] += 1
+                return dict(row)
+        return None
+
+    def fake_finish(url_id, *, status, http_status=None, error=None,
+                     retry_after_seconds=None, exhaust_retries=False):
+        finished.append((url_id, status))
+        if url_id in rows:
+            rows[url_id]["status"] = status
+
+    def fake_frontier_counts(rid=None):
+        from collections import Counter
+
+        if rid is None:
+            return Counter(r["status"] for r in rows.values())
+        return Counter(r["status"] for r in rows.values() if r["run_id"] == rid)
+
+    class _FakeFetcher:
+        def fetch(self, url, **kwargs):
+            return fetch.FetchResult(ok=False, status_code=404, url=url, error="not found")
+
+        def fetch_image(self, url, **kwargs):
+            return self.fetch(url, **kwargs)
+
+    monkeypatch.setattr(harvest_store, "get_run", fake_get_run)
+    monkeypatch.setattr(harvest_store, "claim_url", fake_claim)
+    monkeypatch.setattr(harvest_store, "finish_url", fake_finish)
+    monkeypatch.setattr(harvest_store, "frontier_counts", fake_frontier_counts)
+    monkeypatch.setattr(harvest_store, "reclaim_stale_leases", lambda *a, **k: 0)
+    monkeypatch.setattr(harvest_store, "heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(harvest_store, "update_run_stats", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.report.write_report",
+        lambda *a, **k: tmp_path / "report.md",
+    )
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.summary.run_summary_pass",
+        lambda *a, **k: {"skipped": "test"},
+    )
+
+    hr = harvest_runner.HarvestRunner(
+        storage=sink.LocalStorage(tmp_path),
+        fetcher=_FakeFetcher(),
+    )
+
+    t0 = time.monotonic()
+    stats = hr.run_until_done(current_run_id)
+    elapsed = time.monotonic() - t0
+
+    # Before the fix this would spin idle forever (claim_url scoped to
+    # current_run_id=18 would never see the orphan's row, and run-scoped
+    # frontier_counts(18) would read as {} → the loop would break WITHOUT
+    # ever touching the orphaned backlog, silently leaving it stranded).
+    assert elapsed < 5.0, f"run stalled instead of claiming the orphaned URL ({elapsed:.1f}s)"
+    assert finished and finished[0][0] == 1, finished
+    # Provenance is untouched — claim_url never needs to rewrite run_id.
+    assert rows[1]["run_id"] == orphan_run_id
+    assert stats.get("pages_error", 0) >= 1  # the fake 404 fetch
+
+
+def test_resume_reclaims_globally_not_scoped_to_its_own_run(monkeypatch, tmp_path):
+    """runner.resume() must reclaim stale leases GLOBALLY before draining —
+    a lease stuck under a DIFFERENT run_id must come back too, since the
+    frontier resume() is about to drain is shared across every run (see
+    store.claim_url). A resumed run whose OWN frontier is empty must also
+    finish promptly and move on rather than idling — proven here by the
+    call completing without hanging on an all-empty global frontier."""
+    from orchestrator.image_harvest import runner as harvest_runner
+
+    monkeypatch.setenv("IMAGE_HARVEST_STORE_BACKEND", "local")
+    monkeypatch.setenv("IMAGE_HARVEST_LOCAL_DIR", str(tmp_path))
+    monkeypatch.setenv("IMAGE_HARVEST_PROGRESS_LOG", "0")
+
+    reclaim_calls: list[object] = []
+
+    def fake_reclaim(rid, **kwargs):
+        reclaim_calls.append(rid)
+        return 0
+
+    monkeypatch.setattr(harvest_store, "reclaim_stale_leases", fake_reclaim)
+    monkeypatch.setattr(harvest_store, "set_run_status", lambda *a, **k: True)
+    monkeypatch.setattr(
+        harvest_store,
+        "get_run",
+        lambda rid: {
+            "id": rid,
+            "status": "running",
+            "scope": "page",
+            "seeds": ["https://x.test/"],
+            "include_pattern": None,
+            "config": {"max_pages": 1, "max_depth": 0, "force": False},
+            "label": "resume-test",
+        },
+    )
+    # Frontier is drained everywhere — a resumed run must finish promptly,
+    # not idle, when there is genuinely nothing left to claim.
+    monkeypatch.setattr(harvest_store, "claim_url", lambda *a, **k: None)
+    monkeypatch.setattr(harvest_store, "frontier_counts", lambda *a, **k: {})
+    monkeypatch.setattr(harvest_store, "heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(harvest_store, "update_run_stats", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.report.write_report",
+        lambda *a, **k: tmp_path / "report.md",
+    )
+    monkeypatch.setattr(
+        "orchestrator.image_harvest.summary.run_summary_pass",
+        lambda *a, **k: {"skipped": "test"},
+    )
+
+    t0 = time.monotonic()
+    summary = harvest_runner.resume(99)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 5.0, f"resume() idled instead of finishing ({elapsed:.1f}s)"
+    # Called at least twice — once by resume() itself, once inside
+    # run_until_done's own top-of-function reclaim — and EVERY call must be
+    # global (None), never scoped to the run_id (99) being resumed.
+    assert reclaim_calls, "resume() never called reclaim_stale_leases"
+    assert all(rid is None for rid in reclaim_calls), reclaim_calls
+    assert isinstance(summary, str)
+
+
+def test_run_until_done_reads_global_frontier_source_shape():
+    """SQL/contract-shape guard (mirrors test_reclaim_stale_leases_sql_shape
+    and test_claim_url_sql_orders_by_host_active_count's own convention):
+    every liveness decision inside the tool-call loop — the idle-break, the
+    periodic reclaim, and the stall warning's forced re-claim — must read
+    the GLOBAL frontier (``None``), never a run-scoped one, or the loop can
+    silently stop looking at the shared backlog again."""
+    import inspect
+
+    from orchestrator.image_harvest import runner as harvest_runner
+
+    src = inspect.getsource(harvest_runner.HarvestRunner.run_until_done)
+    assert src.count("store.frontier_counts(None)") == 3
+    assert src.count("store.reclaim_stale_leases(") == 4
+    # Every reclaim_stale_leases call site passes None (global), never
+    # run_id — checked as one exact recurring continuation rather than a
+    # brittle whitespace-sensitive match.
+    assert src.count("None, max_attempts=fetch.max_retries()") == 4
+    assert "reclaim_stale_leases(run_id" not in src.replace("\n", "").replace(" ", "")
+    # The stall branch must react to a nonzero GLOBAL pending count, not
+    # just log and keep idling on the existing throttles.
+    assert "stall_pending" in src
+    assert "forcing an immediate reclaim" in src
+
+    resume_src = inspect.getsource(harvest_runner.resume)
+    assert "reclaim_stale_leases(None" in resume_src
+
+
 def test_reclaim_stale_leases_sql_shape():
     """reclaim_stale_leases bumps attempts / errors exhausted rows (SQL contract)."""
     import inspect

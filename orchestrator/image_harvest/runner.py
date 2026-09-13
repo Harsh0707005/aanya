@@ -334,8 +334,11 @@ class HarvestRunner:
 
     def run_until_done(self, run_id: int) -> dict:
         render.reset_render_budget()
+        # Global reclaim: the frontier is a single shared pool across every
+        # run (see store.claim_url's docstring), so a lease stuck under a
+        # DIFFERENT run_id must be reclaimed too, or it can sit forever.
         reclaimed = store.reclaim_stale_leases(
-            run_id, max_attempts=fetch.max_retries()
+            None, max_attempts=fetch.max_retries()
         )
         if reclaimed:
             _log_harvest(
@@ -394,7 +397,10 @@ class HarvestRunner:
                 or (now - last_progress_t >= 10.0)
             ):
                 hosts = len(self._fetched_hosts) or int(self.stats.get("distinct_hosts") or 0)
-                counts = store.frontier_counts(run_id) or {}
+                # GLOBAL counts, not run-scoped: the frontier is one shared
+                # pool (store.claim_url), so this is what actually predicts
+                # whether the next claim will find work.
+                counts = store.frontier_counts(None) or {}
                 line = (
                     f"[harvest] run={run_id} pages_ok={pages_ok} "
                     f"hosts={hosts} candidates={self.stats.get('candidates', 0)} "
@@ -427,8 +433,10 @@ class HarvestRunner:
 
             now = time.monotonic()
             if now - last_reclaim_t >= 30.0:
+                # Global: a lease can now be stuck under any run_id (see
+                # store.claim_url), not just this one.
                 n = store.reclaim_stale_leases(
-                    run_id, max_attempts=fetch.max_retries()
+                    None, max_attempts=fetch.max_retries()
                 )
                 if n:
                     _log_harvest(
@@ -438,13 +446,31 @@ class HarvestRunner:
                 last_reclaim_t = now
 
             if now - last_completion_t >= stall_s and now - last_stall_warn_t >= stall_s:
+                stall_counts = store.frontier_counts(None) or {}
+                stall_pending = stall_counts.get("pending", 0)
+                stall_fetching = stall_counts.get("fetching", 0)
                 _log_harvest(
                     f"[harvest] run={run_id} WARNING: no URL completed for "
                     f"{int(now - last_completion_t)}s "
                     f"(pages_ok={self.stats.get('pages_ok', 0)} "
-                    f"stored={self.stats.get('images_stored', 0)})"
+                    f"stored={self.stats.get('images_stored', 0)} "
+                    f"global_pending={stall_pending} global_fetching={stall_fetching})"
                 )
                 last_stall_warn_t = now
+                # A stall with GLOBAL pending work sitting there is a bug —
+                # the whole point of the shared frontier is that this can't
+                # happen — so don't just log it and keep idling on the
+                # 30s/idle_rounds throttles: re-adopt/re-claim immediately.
+                if stall_pending > 0:
+                    n = store.reclaim_stale_leases(
+                        None, max_attempts=fetch.max_retries()
+                    )
+                    _log_harvest(
+                        f"[harvest] run={run_id} WARNING: stalled with "
+                        f"{stall_pending} pending URL(s) globally claimable — "
+                        f"forcing an immediate reclaim ({n} lease(s) freed)"
+                    )
+                    last_reclaim_t = now
 
             claimed = []
             for _ in range(workers):
@@ -453,7 +479,12 @@ class HarvestRunner:
                     claimed.append(row)
             if not claimed:
                 idle_rounds += 1
-                counts = store.frontier_counts(run_id)
+                # GLOBAL counts: whether this run can still find work depends
+                # on the whole shared frontier, not what this run itself
+                # discovered — a run must never idle out just because ITS
+                # OWN backlog looks empty while thousands of already-
+                # discovered URLs from other runs sit claimable.
+                counts = store.frontier_counts(None)
                 # Only pending/fetching keep the loop alive. Exhausted ``error``
                 # rows are not claimable (attempts >= max), so counting them as
                 # pending pinned the runner forever after deadline-abandons.
@@ -463,7 +494,7 @@ class HarvestRunner:
                     break
                 if idle_rounds > 3:
                     n = store.reclaim_stale_leases(
-                        run_id, max_attempts=fetch.max_retries()
+                        None, max_attempts=fetch.max_retries()
                     )
                     if n:
                         _log_harvest(
@@ -1087,7 +1118,11 @@ def harvest(
 
 
 def resume(run_id: int, *, storage: sink.Storage | None = None) -> str:
-    n = store.reclaim_stale_leases(run_id, max_attempts=fetch.max_retries())
+    # Global reclaim (not scoped to run_id): the frontier is shared across
+    # runs (see store.claim_url), so a stale fetching lease left by ANY run
+    # — not just this one — must come back before this run starts draining
+    # the shared pool.
+    n = store.reclaim_stale_leases(None, max_attempts=fetch.max_retries())
     if n:
         _log_harvest(
             f"[harvest] run={run_id} reclaimed {n} stale "
