@@ -435,6 +435,7 @@ OFFSET {offset}
                 occupation=occ_label,
                 source="wikidata",
                 rationale=" | ".join(rationale_parts),
+                qid=qid,
             )
         )
     return out

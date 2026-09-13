@@ -145,6 +145,9 @@ def _extract_qid(seed: NameSeed | dict, explicit: str | None = None) -> str:
             return q
         rationale = str(seed.get("notes") or seed.get("rationale") or "")
     else:
+        q = str(getattr(seed, "qid", "") or "").strip()
+        if q.startswith("Q"):
+            return q
         rationale = seed.rationale or ""
     m = _QID_RE.search(rationale)
     return m.group(1) if m else ""

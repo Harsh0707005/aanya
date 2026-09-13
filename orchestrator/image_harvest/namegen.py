@@ -215,6 +215,7 @@ class NameSeed:
     occupation: str = ""
     source: str = "llm"
     rationale: str = ""
+    qid: str = ""
 
 
 def _env_int(name: str, default: int) -> int:
@@ -289,6 +290,7 @@ def _filter_seeds(
                 occupation=(s.occupation or "").strip(),
                 source=s.source or "llm",
                 rationale=(s.rationale or "").strip(),
+                qid=(s.qid or "").strip(),
             )
         )
         if len(out) >= batch_size:

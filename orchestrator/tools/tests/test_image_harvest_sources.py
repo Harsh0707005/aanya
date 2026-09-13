@@ -115,6 +115,7 @@ def test_wikidata_humans_parses_sparql_bindings():
     assert s.occupation == "politician"
     assert s.region == ""  # citizenship is not a region
     assert s.source == "wikidata"
+    assert s.qid == "Q123"
     assert "Q123" in (s.rationale or "")
     assert "TP" in (s.rationale or "") or "टीस्ट पर्सन" in (s.rationale or "")
     assert "aliases:" in (s.rationale or "")
@@ -161,6 +162,7 @@ def test_wikidata_humans_one_seed_per_qid_strips_honorific():
     assert len(seeds) == 1
     s = seeds[0]
     assert s.name == "Rajendra Prasad"  # honorific stripped
+    assert s.qid == "Q73181"
     assert "Q73181" in s.rationale
     assert "Dr. Rajendra Prasad" in s.rationale or "Babu Rajendra Prasad" in s.rationale
     assert s.region == ""
