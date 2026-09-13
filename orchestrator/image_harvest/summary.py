@@ -20,15 +20,22 @@ from . import names
 
 
 def summary_enabled() -> bool:
-    raw = (os.environ.get("IMAGE_HARVEST_SUMMARY_ENABLED") or "false").strip().lower()
+    # Default ON (was off): measured in production at 0/46,338 occurrences
+    # ever summarised because this was opt-in and never opted into. Text-only
+    # metadata to the LLM is allowed by policy — image pixels are still never
+    # sent (see the module docstring / run_summary_pass, which only ever
+    # reads alt/title/caption/nearby_text, never image bytes).
+    raw = (os.environ.get("IMAGE_HARVEST_SUMMARY_ENABLED") or "true").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
 def max_calls() -> int:
     try:
-        return int(os.environ.get("IMAGE_HARVEST_SUMMARY_MAX_CALLS") or "50")
+        # Raised 50 → 300/run: at 50/run the backlog only grows across a
+        # long-lived crawl with thousands of occurrences created per cycle.
+        return int(os.environ.get("IMAGE_HARVEST_SUMMARY_MAX_CALLS") or "300")
     except ValueError:
-        return 50
+        return 300
 
 
 def compose_prompt(signals: dict[str, Any]) -> str:
