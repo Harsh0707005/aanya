@@ -143,6 +143,66 @@ def test_runner_passes_seed_provenance_into_heuristic_signals():
     assert "commons_depicts" in src
 
 
+@pytest.mark.parametrize(
+    "chrome",
+    [
+        "The Guardian",
+        "Guardian Holidays",
+        "Travel Deals",
+        "City Breaks",
+        "App Store",
+        "World News App",
+        "Google Play",
+        "Solar System Exploration",
+        "Rijksmuseum Amsterdam",
+        "Smithsonian American Art Museum National Portrait Gallery",
+        "Official BBC",
+        "Doctor Who Merch",
+    ],
+)
+def test_heuristic_rejects_site_chrome_as_person_names(chrome):
+    from orchestrator.image_harvest.namegen import is_plausible_person_name
+
+    assert is_plausible_person_name(chrome) is False
+    assert names._looks_like_name(chrome) is False
+    out = names.extract_names_heuristic(
+        {"nearby_text": chrome, "page_title": chrome, "alt": chrome}
+    )
+    assert chrome not in out.person_names
+    assert not any(_case_key_eq(chrome, n) for n in out.person_names)
+
+
+def _case_key_eq(a: str, b: str) -> bool:
+    return a.casefold().strip() == b.casefold().strip()
+
+
+@pytest.mark.parametrize(
+    "person",
+    [
+        "Mary Kom",
+        "Narendra Modi",
+        "A. P. J. Abdul Kalam",
+        "Sachin Tendulkar",
+        "Mamata Banerjee",
+        "Ratan Tata",
+        "Sundar Pichai",
+    ],
+)
+def test_heuristic_still_accepts_real_person_names(person):
+    from orchestrator.image_harvest.namegen import is_plausible_person_name
+
+    assert is_plausible_person_name(person) is True
+    assert names._looks_like_name(person) is True
+    out = names.extract_names_heuristic({"alt": person, "page_title": person})
+    assert any(_case_key_eq(person, n) or person in n for n in out.person_names)
+
+
+def test_the_article_plus_surname_exception_keeps_curated_token():
+    """'The Singh' keeps Singh (curated surname); 'The Guardian' does not."""
+    assert names._looks_like_name("The Singh") is True
+    assert names._looks_like_name("The Guardian") is False
+
+
 def test_merge_prefers_union_and_marks_merged():
     heur = names.NameExtraction(
         person_names=["Narendra Modi"],

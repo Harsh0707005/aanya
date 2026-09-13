@@ -283,8 +283,106 @@ _ORG_PHRASES: frozenset[str] = frozenset(
         "house of representatives",
         "lok sabha",
         "rajya sabha",
+        # News / museum / app-store chrome harvested from crawled pages.
+        "the guardian",
+        "guardian holidays",
+        "travel deals",
+        "city breaks",
+        "app store",
+        "google play",
+        "play store",
+        "world news app",
+        "world news",
+        "news app",
+        "official bbc",
+        "doctor who merch",
+        "solar system exploration",
+        "rijksmuseum amsterdam",
+        "smithsonian american art museum national portrait gallery",
+        "national portrait gallery",
+        "watch live",
+        "sign in",
+        "log in",
     }
 )
+
+# Single tokens that mark nav/footer/ads chrome. A candidate containing any of
+# these is rejected unless it is otherwise strongly name-like (curated Indian
+# first+surname, or initialed form like "A. P. J. Abdul Kalam").
+_CHROME_TOKENS: frozenset[str] = frozenset(
+    {
+        "guardian",
+        "bbc",
+        "holidays",
+        "merch",
+        "store",
+        "shop",
+        "tickets",
+        "subscription",
+        "newsletter",
+        "expedition",
+        "rijksmuseum",
+        "smithsonian",
+        "podcast",
+        "weather",
+        "sport",
+        "culture",
+        "lifestyle",
+        "video",
+        "official",
+        "play",
+        "google",
+        "app",
+        "deals",
+        "breaks",
+        "travel",
+        "news",
+        "watch",
+        "live",
+        "sign",
+        "login",
+        "log",
+        "solar",
+        "system",
+        "exploration",
+        "portrait",  # "National Portrait Gallery" chrome; real "Portrait of X" handled elsewhere
+        "gallery",
+        "museum",
+        "amsterdam",
+    }
+)
+
+# Institution / place vocabulary — reject when the candidate is made of these
+# (plus stopwords), e.g. "National Portrait Gallery", "Harvard University".
+_INSTITUTION_TOKENS: frozenset[str] = frozenset(
+    {
+        "museum",
+        "gallery",
+        "university",
+        "college",
+        "institute",
+        "ministry",
+        "department",
+        "corporation",
+        "limited",
+        "pvt",
+        "inc",
+        "ltd",
+        "llc",
+        "corp",
+        "company",
+        "foundation",
+        "library",
+        "academy",
+        "school",
+        "hospital",
+        "centre",
+        "center",
+    }
+)
+
+# Article / stopword first tokens for the "The Guardian" structural rule.
+_LEADING_ARTICLE_TOKENS: frozenset[str] = frozenset({"the", "a", "an"})
 
 _ORG_CONTEXT_RE = re.compile(
     r"(?:"
@@ -376,6 +474,65 @@ def _is_stop_token(tok: str) -> bool:
     return not t or t in _STOP or t.isdigit()
 
 
+def _curated_indian_tokens() -> frozenset[str]:
+    """First names + surnames from namegen (lazy — namegen imports this module)."""
+    cached = getattr(_curated_indian_tokens, "_cache", None)
+    if cached is not None:
+        return cached
+    from .namegen import _FEMALE_FIRST, _MALE_FIRST, _SURNAMES_BY_REGION
+
+    toks: set[str] = set()
+    for n in _MALE_FIRST:
+        toks.add(n.casefold())
+    for n in _FEMALE_FIRST:
+        toks.add(n.casefold())
+    for surnames in _SURNAMES_BY_REGION.values():
+        for s in surnames:
+            toks.add(s.casefold())
+    result = frozenset(toks)
+    _curated_indian_tokens._cache = result  # type: ignore[attr-defined]
+    return result
+
+
+def _is_curated_indian_token(tok: str) -> bool:
+    t = tok.strip(".").casefold()
+    return bool(t) and t in _curated_indian_tokens()
+
+
+def _has_initial_tokens(parts: list[str]) -> bool:
+    return any(len(p) <= 2 and p.endswith(".") for p in parts)
+
+
+def _strongly_name_like(candidate: str, parts: list[str] | None = None) -> bool:
+    """True for initialed forms or curated Indian first+surname pairs."""
+    parts = parts if parts is not None else candidate.split()
+    if _has_initial_tokens(parts):
+        meaningful = [p for p in parts if not (len(p) <= 2 and p.endswith("."))]
+        if meaningful:
+            return True
+    firsts = [p for p in parts if _is_curated_indian_token(p)]
+    # Need at least two curated tokens (typically given + surname), or one
+    # curated given name plus another non-chrome token that isn't a stop.
+    if len(firsts) >= 2:
+        return True
+    return False
+
+
+def _is_institution_phrase(candidate: str, meaningful: list[str]) -> bool:
+    """True when the phrase is entirely institution/place vocabulary (+ stops)."""
+    if not meaningful:
+        return False
+    if not any(p.casefold() in _INSTITUTION_TOKENS for p in meaningful):
+        return False
+    return all(
+        p.casefold() in _INSTITUTION_TOKENS or _is_stop_token(p) for p in meaningful
+    )
+
+
+def _has_chrome_token(meaningful: list[str]) -> bool:
+    return any(p.casefold() in _CHROME_TOKENS for p in meaningful)
+
+
 def _looks_like_name(candidate: str) -> bool:
     parts = candidate.split()
     if len(parts) < 2:
@@ -392,6 +549,20 @@ def _looks_like_name(candidate: str) -> bool:
         return False
     # Organisation / website phrases (Wikimedia Foundation, Creative Commons, …).
     if _case_key(candidate) in _ORG_PHRASES:
+        return False
+    # "The Guardian" / "The Wire": article + one other token, unless that token
+    # is a curated Indian given name or surname (keeps rare genuine forms).
+    if (
+        len(parts) == 2
+        and parts[0].casefold() in _LEADING_ARTICLE_TOKENS
+        and not _is_curated_indian_token(parts[1])
+    ):
+        return False
+    # Entirely a place/institution phrase.
+    if _is_institution_phrase(candidate, meaningful):
+        return False
+    # Nav/footer/ads chrome tokens — unless strongly name-like.
+    if _has_chrome_token(meaningful) and not _strongly_name_like(candidate, parts):
         return False
     # Majority stop/org tokens → not a person ("Wikimedia Foundation").
     org_tokens = {
@@ -415,6 +586,10 @@ def _looks_like_name(candidate: str) -> bool:
         "college",
         "museum",
         "library",
+        "gallery",
+        "institute",
+        "limited",
+        "pvt",
     }
     org_hits = sum(1 for p in meaningful if p.casefold() in org_tokens or _is_stop_token(p))
     if org_hits >= 2 and org_hits >= len(meaningful) - 0:
