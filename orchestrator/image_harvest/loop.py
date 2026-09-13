@@ -29,7 +29,7 @@ import signal
 import sys
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from . import namegen, runner, sources, store
@@ -726,32 +726,119 @@ def loop_summary() -> dict:
     }
 
 
+def _parse_iso_utc(ts: str) -> datetime:
+    s = (ts or "").strip().replace("Z", "+00:00")
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _format_window_duration(hours: float) -> str:
+    """Short label for an equal-length comparison window (e.g. '24 min', '2.5h')."""
+    h = max(0.0, float(hours or 0))
+    minutes = h * 60.0
+    if minutes <= 0:
+        return "0 min"
+    if minutes < 90:
+        return f"{max(1, int(round(minutes)))} min"
+    if h < 10:
+        return f"{h:.1f}h"
+    return f"{h:.3f}h"
+
+
+def _delta_signed(n: int | float | None) -> str:
+    """Format a delta with an explicit sign so growth reads as positive."""
+    try:
+        v = int(n or 0)
+    except (TypeError, ValueError):
+        v = 0
+    return f"+{v}" if v > 0 else str(v)
+
+
 def before_after_report(*, since: str | None = None) -> dict:
-    """BEFORE vs AFTER corpus evidence around the loop's first cycle (or ``since``)."""
+    """BEFORE vs AFTER corpus evidence around the loop's first cycle (or ``since``).
+
+    Count lines keep the full partitions (all images before the pivot vs all
+    since). Rates and DELTA use an equal-length window ending at the pivot so
+    BEFORE human/h is comparable to AFTER human/h — not diluted over the
+    whole pre-pivot corpus history. DELTA is always AFTER − BEFORE on those
+    equal windows (positive when the post-pivot window outpaced the matched
+    pre-pivot window).
+    """
     state = store.loop_state_get(LOOP_STATE_KEY) or {}
     pivot = (since or "").strip() or state.get("first_cycle_at") or state.get("started_at")
     if not pivot:
         pivot = _now_iso()
     before = store.corpus_window_stats(until=pivot)
     after = store.corpus_window_stats(since=pivot)
+
+    after_hours = float(after.get("hours") or 0)
+    before_comparable: dict | None = None
+    before_rate_note: str | None = None
+    before_rate_window_label = ""
+    before_human_per_hour: float | None = None
+
+    if after_hours > 0:
+        try:
+            pivot_dt = _parse_iso_utc(pivot)
+            window_start = (pivot_dt - timedelta(hours=after_hours)).isoformat(
+                timespec="seconds"
+            )
+            before_comparable = store.corpus_window_stats(
+                since=window_start, until=pivot
+            )
+            before_rate_window_label = (
+                f"last {_format_window_duration(after_hours)} before pivot"
+            )
+            # Honest rate only when the equal window actually has corpus data.
+            if int(before_comparable.get("images") or 0) <= 0 and int(
+                before_comparable.get("is_human") or 0
+            ) <= 0:
+                before_rate_note = (
+                    f"no data in equal-length window ({before_rate_window_label})"
+                )
+                before_human_per_hour = None
+            else:
+                before_human_per_hour = before_comparable.get("human_per_hour")
+        except (TypeError, ValueError) as exc:
+            before_rate_note = f"could not build equal-length before window: {exc}"
+            before_comparable = None
+    else:
+        before_rate_note = (
+            "no AFTER window duration yet — cannot compare equal-length BEFORE rate"
+        )
+
+    # DELTA over equal windows (fallback: AFTER vs empty before → AFTER counts).
+    b_delta = before_comparable if before_comparable is not None else {
+        "images": 0,
+        "is_human": 0,
+        "human_named": 0,
+        "human_face_named": 0,
+        "occurrences": 0,
+    }
+    deltas = {
+        "images": int(after.get("images") or 0) - int(b_delta.get("images") or 0),
+        "is_human": int(after.get("is_human") or 0) - int(b_delta.get("is_human") or 0),
+        "human_named": int(after.get("human_named") or 0)
+        - int(b_delta.get("human_named") or 0),
+        "human_face_named": int(after.get("human_face_named") or 0)
+        - int(b_delta.get("human_face_named") or 0),
+        "occurrences": int(after.get("occurrences") or 0)
+        - int(b_delta.get("occurrences") or 0),
+    }
     return {
         "pivot": pivot,
         "before": before,
         "after": after,
-        "deltas": {
-            "images": int(after.get("images") or 0) - int(before.get("images") or 0),
-            "is_human": int(after.get("is_human") or 0) - int(before.get("is_human") or 0),
-            "human_named": int(after.get("human_named") or 0)
-            - int(before.get("human_named") or 0),
-            "human_face_named": int(after.get("human_face_named") or 0)
-            - int(before.get("human_face_named") or 0),
-            "occurrences": int(after.get("occurrences") or 0)
-            - int(before.get("occurrences") or 0),
-        },
+        "before_comparable": before_comparable,
+        "deltas": deltas,
         "after_by_discovery_source": after.get("by_discovery_source") or {},
         "after_top_seeds": after.get("top_seeds") or [],
         "after_top_discovery_sources": after.get("top_discovery_sources") or [],
-        "before_human_per_hour": before.get("human_per_hour"),
+        "before_human_per_hour": before_human_per_hour,
+        "before_rate_note": before_rate_note,
+        "before_rate_window_label": before_rate_window_label,
         "after_human_per_hour": after.get("human_per_hour"),
     }
 
@@ -760,13 +847,21 @@ def _format_before_after(report: dict) -> str:
     b = report.get("before") or {}
     a = report.get("after") or {}
     d = report.get("deltas") or {}
+    rate_label = report.get("before_rate_window_label") or "equal-length window before pivot"
+    before_rate_note = report.get("before_rate_note")
+    before_rate = report.get("before_human_per_hour")
+    if before_rate_note:
+        before_rate_bit = before_rate_note
+    else:
+        before_rate_bit = f"human/h ({rate_label})={before_rate}"
     lines = [
         f"Before/after report (pivot={report.get('pivot')})",
         (
+            # All-time partition counts — rate is NOT the all-time figure.
             f"BEFORE: images={b.get('images')} human={b.get('is_human')} "
             f"named={b.get('human_named')} face+named={b.get('human_face_named')} "
             f"occ={b.get('occurrences')} pages={b.get('pages')} hosts={b.get('hosts')} "
-            f"human/h={b.get('human_per_hour')}"
+            f"{before_rate_bit}"
         ),
         (
             f"AFTER:  images={a.get('images')} human={a.get('is_human')} "
@@ -775,9 +870,13 @@ def _format_before_after(report: dict) -> str:
             f"human/h={a.get('human_per_hour')}"
         ),
         (
-            f"DELTA:  images={d.get('images')} human={d.get('is_human')} "
-            f"named={d.get('human_named')} face+named={d.get('human_face_named')} "
-            f"occ={d.get('occurrences')}"
+            # Explicit AFTER − BEFORE so growth reads positive.
+            f"DELTA (AFTER − BEFORE): "
+            f"images={_delta_signed(d.get('images'))} "
+            f"human={_delta_signed(d.get('is_human'))} "
+            f"named={_delta_signed(d.get('human_named'))} "
+            f"face+named={_delta_signed(d.get('human_face_named'))} "
+            f"occ={_delta_signed(d.get('occurrences'))}"
         ),
     ]
     by_src = report.get("after_by_discovery_source") or {}

@@ -422,40 +422,63 @@ def test_feedback_leg_passes_found_names(monkeypatch):
 
 
 def test_before_after_report_windowed_counts(monkeypatch):
+    """DELTA is AFTER − BEFORE on equal-length windows; BEFORE rate matches that window."""
     fake = FakeStore()
     fake.loop_state["name_loop"] = {"first_cycle_at": "2026-08-01T00:00:00+00:00"}
+    calls: list[dict] = []
 
     def fake_window(*, since=None, until=None):
+        calls.append({"since": since, "until": until})
+        # All-time BEFORE partition (until=pivot, no since) — large, long history.
         if until and not since:
             return {
-                "images": 100,
-                "is_human": 40,
-                "human_named": 10,
-                "human_face_named": 5,
-                "occurrences": 120,
-                "pages": 50,
-                "hosts": 20,
+                "images": 10000,
+                "is_human": 3500,
+                "human_named": 1200,
+                "human_face_named": 1200,
+                "occurrences": 40000,
+                "pages": 600,
+                "hosts": 250,
                 "by_discovery_source": {},
                 "top_seeds": [],
                 "top_discovery_sources": [],
-                "hours": 10.0,
-                "human_per_hour": 4.0,
+                "hours": 12.9,
+                "human_per_hour": 263.722,  # misleading all-time rate — must not be used
                 "since": since,
                 "until": until,
             }
+        # Equal-length BEFORE window ending at pivot (since + until both set).
+        if since and until:
+            return {
+                "images": 20,
+                "is_human": 10,
+                "human_named": 4,
+                "human_face_named": 3,
+                "occurrences": 30,
+                "pages": 8,
+                "hosts": 3,
+                "by_discovery_source": {},
+                "top_seeds": [],
+                "top_discovery_sources": [],
+                "hours": 0.4,  # ~24 min
+                "human_per_hour": 25.0,
+                "since": since,
+                "until": until,
+            }
+        # AFTER window (since=pivot only) — corpus grew vs equal before window.
         return {
-            "images": 30,
-            "is_human": 20,
-            "human_named": 8,
-            "human_face_named": 4,
-            "occurrences": 40,
-            "pages": 15,
-            "hosts": 8,
+            "images": 76,
+            "is_human": 60,
+            "human_named": 59,
+            "human_face_named": 59,
+            "occurrences": 126,
+            "pages": 52,
+            "hosts": 2,
             "by_discovery_source": {"openverse": 12, "commons_depicts": 8},
             "top_seeds": [{"seed": "Mary Kom", "count": 9}],
             "top_discovery_sources": [{"discovery_source": "openverse", "count": 15}],
-            "hours": 5.0,
-            "human_per_hour": 4.0,
+            "hours": 0.4,  # same length as the comparable before window
+            "human_per_hour": 150.0,
             "since": since,
             "until": until,
         }
@@ -465,15 +488,103 @@ def test_before_after_report_windowed_counts(monkeypatch):
 
     report = loop.before_after_report()
     assert report["pivot"] == "2026-08-01T00:00:00+00:00"
-    assert report["before"]["images"] == 100
-    assert report["after"]["images"] == 30
-    assert report["deltas"]["is_human"] == -20  # 20 - 40
+    # All-time count lines preserved.
+    assert report["before"]["images"] == 10000
+    assert report["after"]["images"] == 76
+    # Equal-length before window was queried (since + until).
+    assert any(c["since"] and c["until"] for c in calls)
+    assert report["before_comparable"] is not None
+    assert report["before_comparable"]["images"] == 20
+    # DELTA = AFTER − BEFORE (equal windows) — positive when the corpus grew.
+    assert report["deltas"]["images"] == 76 - 20
+    assert report["deltas"]["is_human"] == 60 - 10
+    assert report["deltas"]["images"] > 0
+    assert report["deltas"]["is_human"] > 0
+    # BEFORE rate comes from the equal-length window, not all-time 263.722.
+    assert report["before_human_per_hour"] == 25.0
+    assert "last" in (report.get("before_rate_window_label") or "")
+    assert "before pivot" in (report.get("before_rate_window_label") or "")
     assert report["after_by_discovery_source"]["openverse"] == 12
     assert report["after_top_seeds"][0]["seed"] == "Mary Kom"
 
     text = loop._format_before_after(report)
     assert "BEFORE:" in text and "AFTER:" in text
+    assert "DELTA (AFTER − BEFORE):" in text
+    assert "images=+56" in text  # 76 - 20
+    assert "human=+50" in text  # 60 - 10
+    assert "263.722" not in text  # must not print the misleading all-time rate
+    assert "human/h (last" in text and "before pivot)=25.0" in text
     assert "openverse=12" in text
+
+
+def test_before_after_report_no_data_in_equal_before_window(monkeypatch):
+    """When the equal-length before window is empty, say so instead of a fake rate."""
+    fake = FakeStore()
+    fake.loop_state["name_loop"] = {"first_cycle_at": "2026-08-01T00:00:00+00:00"}
+
+    def fake_window(*, since=None, until=None):
+        if until and not since:
+            return {
+                "images": 5,
+                "is_human": 2,
+                "human_named": 0,
+                "human_face_named": 0,
+                "occurrences": 5,
+                "pages": 2,
+                "hosts": 1,
+                "hours": 10.0,
+                "human_per_hour": 0.2,
+                "by_discovery_source": {},
+                "top_seeds": [],
+                "top_discovery_sources": [],
+                "since": since,
+                "until": until,
+            }
+        if since and until:
+            return {
+                "images": 0,
+                "is_human": 0,
+                "human_named": 0,
+                "human_face_named": 0,
+                "occurrences": 0,
+                "pages": 0,
+                "hosts": 0,
+                "hours": 0.5,
+                "human_per_hour": 0.0,
+                "by_discovery_source": {},
+                "top_seeds": [],
+                "top_discovery_sources": [],
+                "since": since,
+                "until": until,
+            }
+        return {
+            "images": 10,
+            "is_human": 8,
+            "human_named": 7,
+            "human_face_named": 7,
+            "occurrences": 12,
+            "pages": 4,
+            "hosts": 1,
+            "hours": 0.5,
+            "human_per_hour": 16.0,
+            "by_discovery_source": {},
+            "top_seeds": [],
+            "top_discovery_sources": [],
+            "since": since,
+            "until": until,
+        }
+
+    monkeypatch.setattr(loop.store, "loop_state_get", fake.loop_state_get)
+    monkeypatch.setattr(loop.store, "corpus_window_stats", fake_window)
+
+    report = loop.before_after_report()
+    assert report["before_human_per_hour"] is None
+    assert report["before_rate_note"] and "no data" in report["before_rate_note"]
+    assert report["deltas"]["is_human"] == 8 - 0  # AFTER − empty BEFORE window
+    text = loop._format_before_after(report)
+    assert "no data in equal-length window" in text
+    assert "DELTA (AFTER − BEFORE):" in text
+    assert "human=+8" in text
 
 
 # ── CLI / tool surface ───────────────────────────────────────────────
