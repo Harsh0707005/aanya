@@ -64,6 +64,129 @@ DEFAULT_CATEGORIES: tuple[str, ...] = (
     "Category:Heads of state",
 )
 
+# ── Broad, no-name-required, no-notability-filter category pool ───────
+# General Indian population imagery: ordinary people, not just celebrities.
+# Commons has deep place + occupation/activity category trees; these seed
+# ``expand_seeds(categories=..., max_depth>=1)`` which walks subcategories
+# too, so each root here fans out into many more. Some of these categories
+# may not exist on Commons for every place/term — that is harmless: a
+# missing category simply returns zero members (see ``_commons_category_members``)
+# and the crawl moves on to the next seed.
+INDIA_STATES_UTS: tuple[str, ...] = (
+    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh",
+    "Goa", "Gujarat", "Haryana", "Himachal Pradesh", "Jharkhand", "Karnataka",
+    "Kerala", "Madhya Pradesh", "Maharashtra", "Manipur", "Meghalaya",
+    "Mizoram", "Nagaland", "Odisha", "Punjab, India", "Rajasthan", "Sikkim",
+    "Tamil Nadu", "Telangana", "Tripura", "Uttar Pradesh", "Uttarakhand",
+    "West Bengal", "Delhi", "Jammu and Kashmir", "Ladakh", "Puducherry",
+    "Chandigarh", "Andaman and Nicobar Islands",
+)
+
+INDIA_CITIES: tuple[str, ...] = (
+    "Mumbai", "Delhi", "Bangalore", "Chennai", "Kolkata", "Hyderabad",
+    "Pune", "Ahmedabad", "Jaipur", "Lucknow", "Surat", "Varanasi", "Agra",
+    "Amritsar", "Kanpur", "Nagpur", "Indore", "Bhopal", "Patna", "Vadodara",
+    "Ludhiana", "Coimbatore", "Kochi", "Visakhapatnam", "Nashik", "Madurai",
+    "Meerut", "Rajkot", "Guwahati", "Chandigarh", "Thiruvananthapuram",
+    "Bhubaneswar", "Mysore", "Jodhpur", "Ranchi", "Raipur", "Dehradun",
+    "Shimla", "Srinagar", "Udaipur",
+)
+
+INDIA_OCCUPATION_ACTIVITY: tuple[str, ...] = (
+    "Farmers of India", "Farmers in India", "Fishermen of India",
+    "Fishing in India", "Weavers of India", "Potters of India",
+    "Textile industry in India", "Handicrafts of India",
+    "Tea plantations in India", "Tea pickers", "Agriculture in India",
+    "Street vendors in India", "Markets in India", "Bazaars in India",
+    "Street food in India", "Street photography in India",
+    "Vendors in India", "Craftspeople of India", "Artisans of India",
+    "Blacksmiths", "Carpenters", "Construction workers",
+    "Labour in India", "Working class culture in India",
+    "Rural life in India", "Villages in India", "Slums in India",
+    "Urban culture in India", "Daily life in India",
+    "Education in India", "Schoolchildren in India", "Schools in India",
+    "Universities in India", "Students of India", "Teachers of India",
+    "Healthcare in India", "Hospitals in India", "Nurses of India",
+    "Doctors of India", "Public transport in India", "Railway stations in India",
+    "Indian Railways", "Auto rickshaws in India", "Bus stations in India",
+    "Temples in India", "Pilgrimage in India", "Pilgrims",
+    "Religious festivals in India", "Festivals in India",
+    "Weddings in India", "Indian wedding traditions",
+    "Diwali", "Holi", "Durga Puja", "Ganesh Chaturthi", "Pongal", "Onam",
+    "Eid al-Fitr in India", "Christmas in India", "Kumbh Mela",
+    "Crowds in India", "Elections in India", "Protests in India",
+    "Sports in India", "Cricket in India", "Kabaddi", "Wrestling in India",
+    "Yoga in India", "Dance of India", "Folk dances of India",
+    "Musicians of India", "Street musicians", "Traditional occupations of India",
+    "Tribal people of India", "Indigenous peoples of India",
+    "Women of India", "Men of India", "Children of India",
+    "Elderly people of India", "Families of India",
+    "Portraits of people of India", "People by state of India",
+    "People by city in India",
+)
+
+# Hosts that either serve no image content at all (donation/stats/policy
+# pages) or exist purely for site infrastructure — enqueuing them just
+# burns per-host page budget that could go toward real photo content.
+BLOCKED_HOSTS: frozenset[str] = frozenset(
+    {
+        "donate.wikimedia.org",
+        "foundation.wikimedia.org",
+        "wikimediafoundation.org",
+        "pageviews.wmcloud.org",
+        "stats.wikimedia.org",
+        "analytics.wikimedia.org",
+        "phabricator.wikimedia.org",
+        "gerrit.wikimedia.org",
+        "wikitech.wikimedia.org",
+        "office.wikimedia.org",
+        "meta.wikimedia.org",
+        "outreach.wikimedia.org",
+        "wikimediafoundation.wufoo.com",
+    }
+)
+
+
+def _extra_blocked_hosts() -> frozenset[str]:
+    raw = (os.environ.get("IMAGE_HARVEST_BLOCKED_HOSTS") or "").strip()
+    if not raw:
+        return frozenset()
+    return frozenset(h.strip().lower() for h in raw.split(",") if h.strip())
+
+
+def is_blocked_host(host_or_url: str) -> bool:
+    """True for hosts that never yield photo content (donation/stats/infra pages)."""
+    raw = (host_or_url or "").strip()
+    if not raw:
+        return False
+    host = (urlparse(raw).hostname or raw).lower() if "://" in raw else raw.lower()
+    if not host:
+        return False
+    if host in BLOCKED_HOSTS or host in _extra_blocked_hosts():
+        return True
+    return False
+
+
+def default_broad_categories() -> list[str]:
+    """The full broad pool: root categories + every state/city/occupation seed."""
+    out: list[str] = list(DEFAULT_CATEGORIES)
+    for state in INDIA_STATES_UTS:
+        out.append(f"Category:People of {state}")
+    for city in INDIA_CITIES:
+        out.append(f"Category:People of {city}")
+    for term in INDIA_OCCUPATION_ACTIVITY:
+        out.append(f"Category:{term}")
+    # Dedup while preserving order.
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for c in out:
+        k = c.casefold()
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(c)
+    return uniq
+
 _WIKI_API = "https://en.wikipedia.org/w/api.php"
 _COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 
@@ -638,6 +761,8 @@ def expand_seeds(
             return False
         n = normalize_url(hit.url) or hit.url
         if not n or n in seen_urls:
+            return True
+        if is_blocked_host(n):
             return True
         seen_urls.add(n)
         hit.url = n

@@ -1103,6 +1103,8 @@ def discover_name(
             nurl = normalize_url(h.url) or h.url
             if not nurl or nurl in seen:
                 continue
+            if discovery.is_blocked_host(nurl):
+                continue
             host = (urlparse(nurl).hostname or "").lower()
             if host and not robots_allows(nurl):
                 continue
