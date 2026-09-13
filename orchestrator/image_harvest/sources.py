@@ -287,6 +287,49 @@ def _sparql_value(binding: dict, key: str) -> str:
     return str(entry.get("value") or "").strip()
 
 
+def _wikidata_humans_sparql(
+    *,
+    offset: int,
+    limit: int,
+    occupation_qid: str | None = None,
+) -> str:
+    """One SPARQL row = one person (subquery DISTINCT + outer GROUP BY).
+
+    A flat ``SELECT ?p ?pLabel ?occLabel … LIMIT N`` fans out one row per
+    occupation (and per alt-label binding), so ``LIMIT 8`` could collapse to a
+    single human after Python de-dup. Inner ``SELECT DISTINCT ?p`` pages by
+    person; the outer query aggregates occupations / image / alts.
+    """
+    occ_clause = ""
+    if occupation_qid:
+        occ_clause = f" ; wdt:P106 wd:{occupation_qid}"
+    return f"""
+SELECT ?p ?pLabel
+       (GROUP_CONCAT(DISTINCT ?occLabel; SEPARATOR=", ") AS ?occupations)
+       (SAMPLE(?image) AS ?image)
+       (SAMPLE(?pAltLabel) AS ?pAltLabel)
+WHERE {{
+  {{
+    SELECT DISTINCT ?p WHERE {{
+      ?p wdt:P31 wd:{_HUMAN_QID} ;
+         wdt:P27 wd:{_INDIA_QID}{occ_clause} .
+    }}
+    LIMIT {limit}
+    OFFSET {offset}
+  }}
+  OPTIONAL {{ ?p wdt:P18 ?image . }}
+  OPTIONAL {{ ?p wdt:P106 ?occ . }}
+  SERVICE wikibase:label {{
+    bd:serviceParam wikibase:language "en,hi,ta,te,bn,mr,gu,pa,ml,kn,or,as" .
+    ?p rdfs:label ?pLabel .
+    ?p skos:altLabel ?pAltLabel .
+    ?occ rdfs:label ?occLabel .
+  }}
+}}
+GROUP BY ?p ?pLabel
+""".strip()
+
+
 def wikidata_humans(
     *,
     offset: int = 0,
@@ -300,25 +343,16 @@ def wikidata_humans(
     stripped — and stashes alias/native-label forms in ``rationale`` so the
     variant leg can use them without polluting the queue with one row per
     alias. ``region`` is left empty (citizenship is not a region).
+
+    The SPARQL itself returns one aggregated row per person (see
+    ``_wikidata_humans_sparql``); the per-QID collapse below remains as a
+    safety net for hermetic fixtures / residual duplicates.
     """
     limit = max(1, min(int(limit), 500))
     offset = max(0, int(offset))
-    occ_clause = ""
-    if occupation_qid:
-        occ_clause = f" ; wdt:P106 wd:{occupation_qid}"
-    query = f"""
-SELECT ?p ?pLabel ?pAltLabel ?occLabel ?image WHERE {{
-  ?p wdt:P31 wd:{_HUMAN_QID} ;
-     wdt:P27 wd:{_INDIA_QID}{occ_clause} .
-  OPTIONAL {{ ?p wdt:P18 ?image . }}
-  OPTIONAL {{ ?p wdt:P106 ?occ . }}
-  SERVICE wikibase:label {{
-    bd:serviceParam wikibase:language "en,hi,ta,te,bn,mr,gu,pa,ml,kn,or,as" .
-  }}
-}}
-LIMIT {limit}
-OFFSET {offset}
-""".strip()
+    query = _wikidata_humans_sparql(
+        offset=offset, limit=limit, occupation_qid=occupation_qid
+    )
     sess = _ensure_session(
         session, rps=_env_float("IMAGE_HARVEST_WIKIDATA_RPS", 1.0)
     )
@@ -337,7 +371,8 @@ OFFSET {offset}
         # 60s timeouts / 429s are normal — skip this page, caller keeps offset.
         return []
 
-    # Collapse alias rows + multi-occupation bindings into one seed per QID.
+    # Collapse multi-occupation / multi-alias bindings into one seed per QID
+    # (also covers hermetic fixtures that still emit one row per occupation).
     by_qid: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for b in _sparql_bindings(data if isinstance(data, dict) else {}):
@@ -346,7 +381,9 @@ OFFSET {offset}
         qid = qid_url.rsplit("/", 1)[-1] if qid_url else ""
         if not qid.startswith("Q"):
             continue
-        occ = _sparql_value(b, "occLabel")
+        # Live SPARQL uses GROUP_CONCAT → ?occupations; fixtures may still
+        # send a single ?occLabel per row.
+        occ = _sparql_value(b, "occupations") or _sparql_value(b, "occLabel")
         image = _sparql_value(b, "image")
         alts_raw = _sparql_value(b, "pAltLabel")
         entry = by_qid.get(qid)
@@ -366,10 +403,15 @@ OFFSET {offset}
         if image and not entry["image"]:
             entry["image"] = image
         if occ and not occ.startswith("http"):
-            occ_key = occ.casefold()
-            if occ_key not in entry["occ_seen"]:
-                entry["occ_seen"].add(occ_key)
-                entry["occs"].append(occ)
+            # Split both pre-aggregated "a, b" and single-label rows.
+            for part in re.split(r"\s*,\s*", occ):
+                part = part.strip()
+                if not part or part.startswith("http"):
+                    continue
+                occ_key = part.casefold()
+                if occ_key not in entry["occ_seen"]:
+                    entry["occ_seen"].add(occ_key)
+                    entry["occs"].append(part)
         variants = [label] if label else []
         if alts_raw:
             for a in re.split(r"\s*,\s*", alts_raw):
