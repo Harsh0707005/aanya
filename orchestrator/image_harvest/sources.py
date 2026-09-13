@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote, urlparse
 from urllib.robotparser import RobotFileParser
 
-from . import discovery, fetch
+from . import discovery, fetch, names
 from .extract import normalize_url
 from .namegen import NameSeed
 
@@ -107,6 +107,13 @@ def _default_session(rps: float | None = None) -> discovery._RateLimitedSession:
     return discovery._RateLimitedSession(rps=rps)
 
 
+def _ensure_session(
+    session: HttpSession | None, *, rps: float | None = None
+) -> HttpSession:
+    """Use the caller's session, or build the module default when None."""
+    return session if session is not None else _default_session(rps=rps)
+
+
 def _session_get_json(session: HttpSession, url: str, params: dict | None = None) -> dict:
     """Call session.get_json if present, else session.get(...).json()."""
     params = params or {}
@@ -188,16 +195,22 @@ def robots_allows(host_or_url: str, *, ua: str | None = None) -> bool:
 # ── Wikidata ─────────────────────────────────────────────────────────
 
 
-def resolve_qid(session: HttpSession, name: str) -> str | None:
-    """Resolve a personal name to a Wikidata QID (prefer P27=India humans)."""
+def resolve_qid(session: HttpSession | None, name: str) -> str | None:
+    """Resolve a personal name to a Wikidata QID (prefer P27=India humans).
+
+    ``session=None`` falls back to ``_default_session()``. Internal errors
+    (network, bad session, parse failures) return None WITHOUT poisoning the
+    in-process cache — only a genuine empty/failed lookup is cached as a miss.
+    """
     key = (name or "").strip().casefold()
     if not key:
         return None
     if key in _QID_CACHE:
         return _QID_CACHE[key]
+    sess = _ensure_session(session)
     try:
         data = _session_get_json(
-            session,
+            sess,
             _WIKIDATA_API,
             {
                 "action": "wbsearchentities",
@@ -210,7 +223,8 @@ def resolve_qid(session: HttpSession, name: str) -> str | None:
             },
         )
     except Exception:
-        _QID_CACHE[key] = None
+        # Do NOT cache — a transient/internal failure must not permanently
+        # skip commons_depicts for this name in-process.
         return None
 
     hits = data.get("search") or []
@@ -259,6 +273,7 @@ def resolve_qid(session: HttpSession, name: str) -> str | None:
                 chosen = qid
     if chosen is None:
         chosen = (hits[0].get("id") or "").strip() or None
+    # Cache real lookup outcomes only (including a genuine "no QID" miss).
     _QID_CACHE[key] = chosen
     return chosen
 
@@ -279,7 +294,13 @@ def wikidata_humans(
     occupation_qid: str | None = None,
     session: HttpSession | None = None,
 ) -> list[NameSeed]:
-    """Enumerate documented Indian humans via WDQS SPARQL (P31=Q5, P27=Q668)."""
+    """Enumerate documented Indian humans via WDQS SPARQL (P31=Q5, P27=Q668).
+
+    Emits ONE NameSeed per QID — the English label with leading honorifics
+    stripped — and stashes alias/native-label forms in ``rationale`` so the
+    variant leg can use them without polluting the queue with one row per
+    alias. ``region`` is left empty (citizenship is not a region).
+    """
     limit = max(1, min(int(limit), 500))
     offset = max(0, int(offset))
     occ_clause = ""
@@ -298,8 +319,8 @@ SELECT ?p ?pLabel ?pAltLabel ?occLabel ?image WHERE {{
 LIMIT {limit}
 OFFSET {offset}
 """.strip()
-    sess = session or _default_session(
-        rps=_env_float("IMAGE_HARVEST_WIKIDATA_RPS", 1.0)
+    sess = _ensure_session(
+        session, rps=_env_float("IMAGE_HARVEST_WIKIDATA_RPS", 1.0)
     )
     try:
         # SPARQL endpoint accepts GET with query=…
@@ -316,42 +337,111 @@ OFFSET {offset}
         # 60s timeouts / 429s are normal — skip this page, caller keeps offset.
         return []
 
-    out: list[NameSeed] = []
-    seen: set[str] = set()
+    # Collapse alias rows + multi-occupation bindings into one seed per QID.
+    by_qid: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
     for b in _sparql_bindings(data if isinstance(data, dict) else {}):
         label = _sparql_value(b, "pLabel")
         qid_url = _sparql_value(b, "p")
         qid = qid_url.rsplit("/", 1)[-1] if qid_url else ""
+        if not qid.startswith("Q"):
+            continue
         occ = _sparql_value(b, "occLabel")
         image = _sparql_value(b, "image")
         alts_raw = _sparql_value(b, "pAltLabel")
+        entry = by_qid.get(qid)
+        if entry is None:
+            entry = {
+                "label": label,
+                "occs": [],
+                "occ_seen": set(),
+                "image": image,
+                "alts": [],
+                "alt_seen": set(),
+            }
+            by_qid[qid] = entry
+            order.append(qid)
+        elif label and not entry["label"]:
+            entry["label"] = label
+        if image and not entry["image"]:
+            entry["image"] = image
+        if occ and not occ.startswith("http"):
+            occ_key = occ.casefold()
+            if occ_key not in entry["occ_seen"]:
+                entry["occ_seen"].add(occ_key)
+                entry["occs"].append(occ)
         variants = [label] if label else []
         if alts_raw:
             for a in re.split(r"\s*,\s*", alts_raw):
                 a = a.strip()
                 if a and a not in variants:
                     variants.append(a)
-        for name in variants:
-            key = name.casefold()
-            if not name or key in seen:
+        for v in variants:
+            vk = v.casefold()
+            if vk and vk not in entry["alt_seen"]:
+                entry["alt_seen"].add(vk)
+                entry["alts"].append(v)
+
+    out: list[NameSeed] = []
+    for qid in order:
+        entry = by_qid[qid]
+        raw_label = (entry["label"] or "").strip()
+        if not raw_label and entry["alts"]:
+            raw_label = entry["alts"][0]
+        if not raw_label:
+            continue
+        canonical, _roles = names.split_honorific_and_role(raw_label)
+        canonical = names.normalize_display_name(canonical) or names.normalize_display_name(
+            raw_label
+        )
+        if not canonical:
+            continue
+        # Aliases = every other form (incl. honorific-bearing label), not the
+        # canonical itself — for the variant leg to consume without queue rows.
+        canon_key = canonical.casefold()
+        alias_forms: list[str] = []
+        alias_seen: set[str] = {canon_key}
+        for v in entry["alts"]:
+            cleaned = names.normalize_display_name(v)
+            if not cleaned:
                 continue
-            seen.add(key)
-            rationale = f"P18={image}" if image else ""
-            out.append(
-                NameSeed(
-                    name=name,
-                    gender="",
-                    region="India",
-                    occupation=occ if not occ.startswith("http") else "",
-                    source="wikidata",
-                    rationale=f"{qid} {rationale}".strip(),
-                )
+            ck = cleaned.casefold()
+            if ck in alias_seen:
+                continue
+            # Also skip forms that normalize to the same person after honorific strip.
+            stripped, _ = names.split_honorific_and_role(cleaned)
+            stripped = names.normalize_display_name(stripped)
+            if stripped and stripped.casefold() == canon_key and cleaned.casefold() != canon_key:
+                # Keep the honorific form as a useful search variant.
+                alias_seen.add(ck)
+                alias_forms.append(cleaned)
+                continue
+            if stripped and stripped.casefold() == canon_key:
+                continue
+            alias_seen.add(ck)
+            alias_forms.append(cleaned)
+
+        rationale_parts = [qid]
+        if alias_forms:
+            rationale_parts.append("aliases: " + ", ".join(alias_forms[:20]))
+        if entry["image"]:
+            rationale_parts.append(f"P18={entry['image']}")
+        occ_label = ", ".join(entry["occs"][:3]) if entry["occs"] else ""
+        out.append(
+            NameSeed(
+                name=canonical,
+                gender="",
+                region="",  # citizenship≠region; leave empty
+                occupation=occ_label,
+                source="wikidata",
+                rationale=" | ".join(rationale_parts),
             )
+        )
     return out
 
 
 def _commons_titles_from_imageinfo(
-    session: HttpSession,
+    session: HttpSession | None,
     titles: list[str],
     *,
     person_name: str = "",
@@ -365,12 +455,13 @@ def _commons_titles_from_imageinfo(
     titles = [t for t in titles if discovery.is_plausible_image_file(t)]
     if not titles:
         return []
+    sess = _ensure_session(session)
     out: list[SourceHit] = []
     # Batch in chunks of 10 (MediaWiki titles= limit courtesy).
     for i in range(0, len(titles), 10):
         chunk = titles[i : i + 10]
         try:
-            lic_map = discovery._commons_file_info(session, chunk)
+            lic_map = discovery._commons_file_info(sess, chunk)
         except Exception:
             continue
         for title, meta in lic_map.items():
@@ -401,15 +492,16 @@ def _commons_titles_from_imageinfo(
 
 
 def wikidata_person_images(
-    session: HttpSession, qid: str, name: str = ""
+    session: HttpSession | None, qid: str, name: str = ""
 ) -> list[SourceHit]:
     """P18 image file → Commons imageinfo → direct upload URL."""
     qid = (qid or "").strip()
     if not qid.startswith("Q"):
         return []
+    sess = _ensure_session(session)
     try:
         data = _session_get_json(
-            session,
+            sess,
             _WIKIDATA_API,
             {
                 "action": "wbgetentities",
@@ -440,7 +532,7 @@ def wikidata_person_images(
         labels = entity.get("labels") or {}
         name = ((labels.get("en") or {}).get("value")) or ""
     return _commons_titles_from_imageinfo(
-        session,
+        sess,
         file_titles,
         person_name=name,
         qid=qid,
@@ -450,20 +542,21 @@ def wikidata_person_images(
 
 
 def commons_depicts(
-    session: HttpSession, qid: str, name: str = "", limit: int = 50
+    session: HttpSession | None, qid: str, name: str = "", limit: int = 50
 ) -> list[SourceHit]:
     """Commons SDC search: haswbstatement:P180=QID → imageinfo → direct URLs."""
     qid = (qid or "").strip()
     if not qid.startswith("Q"):
         return []
     limit = max(1, min(int(limit), 200))
+    sess = _ensure_session(session)
     titles: list[str] = []
     offset = 0
     while len(titles) < limit:
         page_size = min(50, limit - len(titles))
         try:
             data = _session_get_json(
-                session,
+                sess,
                 _COMMONS_API,
                 {
                     "action": "query",
@@ -489,7 +582,7 @@ def commons_depicts(
             break
         offset = int(cont["sroffset"])
     return _commons_titles_from_imageinfo(
-        session,
+        sess,
         titles[:limit],
         person_name=name,
         qid=qid,
@@ -499,16 +592,17 @@ def commons_depicts(
 
 
 def commons_name_search(
-    session: HttpSession, name: str, limit: int = 40
+    session: HttpSession | None, name: str, limit: int = 40
 ) -> list[SourceHit]:
     """Commons File-namespace full-text search for the person's name."""
     name = (name or "").strip()
     if not name:
         return []
     limit = max(1, min(int(limit), 100))
+    sess = _ensure_session(session)
     try:
         data = _session_get_json(
-            session,
+            sess,
             _COMMONS_API,
             {
                 "action": "query",
@@ -527,7 +621,7 @@ def commons_name_search(
         if t and discovery.is_plausible_image_file(t):
             titles.append(t)
     return _commons_titles_from_imageinfo(
-        session,
+        sess,
         titles[:limit],
         person_name=name,
         source="commons_search",
@@ -538,7 +632,7 @@ def commons_name_search(
 # ── Openverse ────────────────────────────────────────────────────────
 
 
-def _openverse_token(session: HttpSession) -> str | None:
+def _openverse_token(session: HttpSession | None) -> str | None:
     """Optional client_credentials token; cached in-process, refreshed on 401."""
     cached = _OPENVERSE_TOKEN_CACHE.get("access_token")
     if cached:
@@ -549,9 +643,10 @@ def _openverse_token(session: HttpSession) -> str | None:
     ).strip()
     if not client_id or not client_secret:
         return None
+    sess = _ensure_session(session)
     try:
-        if hasattr(session, "post"):
-            resp = session.post(
+        if hasattr(sess, "post"):
+            resp = sess.post(
                 _OPENVERSE_TOKEN,
                 data={
                     "client_id": client_id,
@@ -617,7 +712,7 @@ def _parse_openverse_results(
 
 
 def openverse_search(
-    session: HttpSession,
+    session: HttpSession | None,
     name: str,
     limit: int = 40,
     page: int = 1,
@@ -629,7 +724,8 @@ def openverse_search(
         return []
     limit = max(1, min(int(limit), 100))
     page = max(1, int(page))
-    token = session_token or _openverse_token(session)
+    sess = _ensure_session(session)
+    token = session_token or _openverse_token(sess)
     headers = {"User-Agent": fetch.user_agent(), "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -644,18 +740,18 @@ def openverse_search(
         ),
     }
     try:
-        if hasattr(session, "get") and callable(session.get):
+        if hasattr(sess, "get") and callable(sess.get):
             try:
-                resp = session.get(
+                resp = sess.get(
                     _OPENVERSE_API,
                     params=params,
                     headers=headers,
                     timeout=source_timeout(),
                 )
             except TypeError:
-                resp = session.get(_OPENVERSE_API, params)
+                resp = sess.get(_OPENVERSE_API, params)
         else:
-            data = _session_get_json(session, _OPENVERSE_API, params)
+            data = _session_get_json(sess, _OPENVERSE_API, params)
             return _parse_openverse_results(data, name=name)
 
         # Handle Response-like objects.
@@ -663,10 +759,10 @@ def openverse_search(
         hdrs = getattr(resp, "headers", {}) or {}
         if status == 401 and token:
             _OPENVERSE_TOKEN_CACHE.clear()
-            token2 = _openverse_token(session)
+            token2 = _openverse_token(sess)
             if token2 and token2 != token:
                 return openverse_search(
-                    session, name, limit=limit, page=page, session_token=token2
+                    sess, name, limit=limit, page=page, session_token=token2
                 )
         if status == 429:
             # Back off; return whatever we have (nothing yet).
@@ -696,7 +792,7 @@ _IMAGE_EXTS = frozenset(
 
 
 def archive_org_search(
-    session: HttpSession, name: str, limit: int = 25
+    session: HttpSession | None, name: str, limit: int = 25
 ) -> list[SourceHit]:
     """Archive.org advanced search for image mediatype (env-gated)."""
     if not archive_org_enabled():
@@ -705,9 +801,10 @@ def archive_org_search(
     if not name:
         return []
     limit = max(1, min(int(limit), 50))
+    sess = _ensure_session(session)
     try:
         data = _session_get_json(
-            session,
+            sess,
             _ARCHIVE_SEARCH,
             {
                 "q": f"{name} AND mediatype:image",
@@ -734,7 +831,7 @@ def archive_org_search(
         license_url = (doc.get("licenseurl") or "").strip()
         # Fetch metadata for file list.
         try:
-            meta = _session_get_json(session, f"{_ARCHIVE_META}{quote(ident)}", {})
+            meta = _session_get_json(sess, f"{_ARCHIVE_META}{quote(ident)}", {})
         except Exception:
             continue
         files = meta.get("files") or []
@@ -772,7 +869,7 @@ def archive_org_search(
 
 
 def wikidata_aliases(
-    session: HttpSession, qid: str, *, limit: int = 12
+    session: HttpSession | None, qid: str, *, limit: int = 12
 ) -> list[str]:
     """Return aliases + non-English labels for a QID (variant name forms).
 
@@ -782,9 +879,10 @@ def wikidata_aliases(
     if not qid.startswith("Q"):
         return []
     limit = max(1, min(int(limit), 40))
+    sess = _ensure_session(session)
     try:
         data = _session_get_json(
-            session,
+            sess,
             _WIKIDATA_API,
             {
                 "action": "wbgetentities",
@@ -825,15 +923,16 @@ def wikidata_aliases(
 
 
 def wikipedia_name_images(
-    session: HttpSession, name: str, limit: int = 20
+    session: HttpSession | None, name: str, limit: int = 20
 ) -> list[SourceHit]:
     """Wikipedia search → page images → Commons direct upload URLs."""
     name = (name or "").strip()
     if not name:
         return []
+    sess = _ensure_session(session)
     out: list[SourceHit] = []
     try:
-        titles = discovery._wiki_search(session, name, limit=3)
+        titles = discovery._wiki_search(sess, name, limit=3)
     except Exception:
         titles = []
     if not titles:
@@ -865,11 +964,11 @@ def wikipedia_name_images(
             )
         )
     try:
-        files = discovery._wiki_page_images(session, titles[:2])
+        files = discovery._wiki_page_images(sess, titles[:2])
         file_titles = [ft for _p, ft in files[: limit]]
         out.extend(
             _commons_titles_from_imageinfo(
-                session,
+                sess,
                 file_titles,
                 person_name=name,
                 source="wikipedia",
@@ -878,7 +977,7 @@ def wikipedia_name_images(
         )
     except Exception:
         pass
-    return out[: max(limit + 3, limit(limit))]
+    return out[: max(limit + 3, len(out))]
 
 
 # ── per-name orchestrator ────────────────────────────────────────────
@@ -909,8 +1008,10 @@ def discover_name(
     per = per_source_limit if per_source_limit is not None else 40
     per = max(1, int(per))
     cap = hits_per_name_cap()
-    sess = session or _default_session()
+    sess = _ensure_session(session)
 
+    # QID resolution failure (exception OR genuine miss) only skips QID-gated
+    # sources (commons_depicts / wikidata_p18). Non-QID sources always run.
     resolved_qid = qid
     if resolved_qid is None and any(
         s in ("commons_depicts", "wikidata_p18", "wikidata") for s in src_list
