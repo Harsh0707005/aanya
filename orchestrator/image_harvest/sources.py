@@ -1,0 +1,919 @@
+"""Name → image search sources for the image-harvest seed loop.
+
+Reuses discovery helpers (rate-limited session, image-file filters, Commons
+imageinfo → direct upload URLs). Each network call is independently
+try/except'd so one failing source never aborts the others.
+
+Never scrapes Google/Bing Images or personal social-media profiles.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+from urllib.parse import quote, urlparse
+from urllib.robotparser import RobotFileParser
+
+from . import discovery, fetch
+from .extract import normalize_url
+from .namegen import NameSeed
+
+_WIKIDATA_API = "https://www.wikidata.org/w/api.php"
+_WIKIDATA_SPARQL = "https://query.wikidata.org/sparql"
+_COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+_OPENVERSE_API = "https://api.openverse.org/v1/images/"
+_OPENVERSE_TOKEN = "https://api.openverse.org/v1/auth_tokens/token/"
+_ARCHIVE_SEARCH = "https://archive.org/advancedsearch.php"
+_ARCHIVE_META = "https://archive.org/metadata/"
+
+_INDIA_QID = "Q668"
+_HUMAN_QID = "Q5"
+
+# In-process caches.
+_QID_CACHE: dict[str, str | None] = {}
+_OPENVERSE_TOKEN_CACHE: dict[str, Any] = {}
+_ROBOTS_CACHE: dict[str, RobotFileParser | None] = {}
+
+HttpSession = Any  # duck-typed: get_json(url, params) and optionally get(url, params)
+
+
+@dataclass
+class SourceHit:
+    url: str
+    source: str
+    seed: str = ""
+    person_name: str = ""
+    qid: str = ""
+    kind: str = "file"
+    title: str = ""
+    license: str = ""
+    attribution: str = ""
+    creator: str = ""
+    credit: str = ""
+    context: str = ""
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def namesearch_sources() -> list[str]:
+    raw = (
+        os.environ.get("IMAGE_HARVEST_NAMESEARCH_SOURCES")
+        or "commons_depicts,commons_search,wikipedia,openverse"
+    )
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def hits_per_name_cap() -> int:
+    return max(1, _env_int("IMAGE_HARVEST_NAME_HITS_PER_NAME", 80))
+
+
+def source_timeout() -> float:
+    return max(5.0, _env_float("IMAGE_HARVEST_SOURCE_TIMEOUT", 25.0))
+
+
+def archive_org_enabled() -> bool:
+    return _env_bool("IMAGE_HARVEST_ARCHIVE_ORG_ENABLED", False)
+
+
+def _default_session(rps: float | None = None) -> discovery._RateLimitedSession:
+    return discovery._RateLimitedSession(rps=rps)
+
+
+def _session_get_json(session: HttpSession, url: str, params: dict | None = None) -> dict:
+    """Call session.get_json if present, else session.get(...).json()."""
+    params = params or {}
+    if hasattr(session, "get_json"):
+        return session.get_json(url, params)
+    resp = session.get(url, params=params, timeout=source_timeout())
+    if hasattr(resp, "json"):
+        return resp.json()
+    if isinstance(resp, dict):
+        return resp
+    raise TypeError("session.get must return a response with .json() or a dict")
+
+
+def _session_get(
+    session: HttpSession, url: str, params: dict | None = None, **kwargs: Any
+) -> Any:
+    """Raw GET for endpoints that need headers/status (Openverse rate limits)."""
+    params = params or {}
+    if hasattr(session, "get") and not isinstance(
+        getattr(session, "get"), type(None)
+    ):
+        try:
+            return session.get(url, params=params, timeout=source_timeout(), **kwargs)
+        except TypeError:
+            # Stub that only accepts (url, params).
+            return session.get(url, params)
+    # Fall back through get_json for hermetic stubs.
+    return _session_get_json(session, url, params)
+
+
+# ── robots ───────────────────────────────────────────────────────────
+
+
+def robots_allows(host_or_url: str, *, ua: str | None = None) -> bool:
+    """True when robots.txt allows our UA to fetch the URL/host.
+
+    Fetches /robots.txt at most once per host (in-process cache). Fail CLOSED
+    for page crawls only when robots is explicitly disallowing; missing/
+    unreadable robots defaults to allow (same spirit as fetch.RobotsCache 404).
+    """
+    raw = (host_or_url or "").strip()
+    if not raw:
+        return True
+    if "://" in raw:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or "/"
+    else:
+        host = raw.lower().split("/")[0]
+        path = "/"
+    if not host:
+        return True
+    if host in _ROBOTS_CACHE:
+        rp = _ROBOTS_CACHE[host]
+        if rp is None:
+            return True
+        return bool(rp.can_fetch(ua or fetch.user_agent(), path))
+
+    rp = RobotFileParser()
+    robots_url = f"https://{host}/robots.txt"
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            robots_url,
+            headers={"User-Agent": ua or fetch.user_agent()},
+        )
+        with urllib.request.urlopen(req, timeout=min(10.0, source_timeout())) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        rp.parse(body.splitlines())
+        _ROBOTS_CACHE[host] = rp
+        return bool(rp.can_fetch(ua or fetch.user_agent(), path))
+    except Exception:
+        # Unreachable / missing → allow (one request spent learning that).
+        _ROBOTS_CACHE[host] = None
+        return True
+
+
+# ── Wikidata ─────────────────────────────────────────────────────────
+
+
+def resolve_qid(session: HttpSession, name: str) -> str | None:
+    """Resolve a personal name to a Wikidata QID (prefer P27=India humans)."""
+    key = (name or "").strip().casefold()
+    if not key:
+        return None
+    if key in _QID_CACHE:
+        return _QID_CACHE[key]
+    try:
+        data = _session_get_json(
+            session,
+            _WIKIDATA_API,
+            {
+                "action": "wbsearchentities",
+                "search": name,
+                "language": "en",
+                "uselang": "en",
+                "type": "item",
+                "limit": 5,
+                "format": "json",
+            },
+        )
+    except Exception:
+        _QID_CACHE[key] = None
+        return None
+
+    hits = data.get("search") or []
+    if not hits:
+        _QID_CACHE[key] = None
+        return None
+
+    # Prefer an entity whose description mentions India / Indian, else first.
+    chosen: str | None = None
+    for h in hits:
+        qid = (h.get("id") or "").strip()
+        if not qid.startswith("Q"):
+            continue
+        desc = (h.get("description") or "").casefold()
+        if "india" in desc or "indian" in desc:
+            # Prefer human-ish descriptions.
+            if any(
+                t in desc
+                for t in (
+                    "politician",
+                    "actor",
+                    "actress",
+                    "cricketer",
+                    "singer",
+                    "writer",
+                    "scientist",
+                    "athlete",
+                    "player",
+                    "minister",
+                    "judge",
+                    "journalist",
+                    "businessperson",
+                    "businessman",
+                    "businesswoman",
+                    "author",
+                    "poet",
+                    "musician",
+                    "director",
+                    "human",
+                    "person",
+                )
+            ) or "indian" in desc:
+                chosen = qid
+                break
+            if chosen is None:
+                chosen = qid
+    if chosen is None:
+        chosen = (hits[0].get("id") or "").strip() or None
+    _QID_CACHE[key] = chosen
+    return chosen
+
+
+def _sparql_bindings(data: dict) -> list[dict]:
+    return (data.get("results") or {}).get("bindings") or []
+
+
+def _sparql_value(binding: dict, key: str) -> str:
+    entry = binding.get(key) or {}
+    return str(entry.get("value") or "").strip()
+
+
+def wikidata_humans(
+    *,
+    offset: int = 0,
+    limit: int = 200,
+    occupation_qid: str | None = None,
+    session: HttpSession | None = None,
+) -> list[NameSeed]:
+    """Enumerate documented Indian humans via WDQS SPARQL (P31=Q5, P27=Q668)."""
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+    occ_clause = ""
+    if occupation_qid:
+        occ_clause = f" ; wdt:P106 wd:{occupation_qid}"
+    query = f"""
+SELECT ?p ?pLabel ?pAltLabel ?occLabel ?image WHERE {{
+  ?p wdt:P31 wd:{_HUMAN_QID} ;
+     wdt:P27 wd:{_INDIA_QID}{occ_clause} .
+  OPTIONAL {{ ?p wdt:P18 ?image . }}
+  OPTIONAL {{ ?p wdt:P106 ?occ . }}
+  SERVICE wikibase:label {{
+    bd:serviceParam wikibase:language "en,hi,ta,te,bn,mr,gu,pa,ml,kn,or,as" .
+  }}
+}}
+LIMIT {limit}
+OFFSET {offset}
+""".strip()
+    sess = session or _default_session(
+        rps=_env_float("IMAGE_HARVEST_WIKIDATA_RPS", 1.0)
+    )
+    try:
+        # SPARQL endpoint accepts GET with query=…
+        if hasattr(sess, "get_json"):
+            data = sess.get_json(
+                _WIKIDATA_SPARQL,
+                {"query": query, "format": "json"},
+            )
+        else:
+            data = _session_get_json(
+                sess, _WIKIDATA_SPARQL, {"query": query, "format": "json"}
+            )
+    except Exception:
+        # 60s timeouts / 429s are normal — skip this page, caller keeps offset.
+        return []
+
+    out: list[NameSeed] = []
+    seen: set[str] = set()
+    for b in _sparql_bindings(data if isinstance(data, dict) else {}):
+        label = _sparql_value(b, "pLabel")
+        qid_url = _sparql_value(b, "p")
+        qid = qid_url.rsplit("/", 1)[-1] if qid_url else ""
+        occ = _sparql_value(b, "occLabel")
+        image = _sparql_value(b, "image")
+        alts_raw = _sparql_value(b, "pAltLabel")
+        variants = [label] if label else []
+        if alts_raw:
+            for a in re.split(r"\s*,\s*", alts_raw):
+                a = a.strip()
+                if a and a not in variants:
+                    variants.append(a)
+        for name in variants:
+            key = name.casefold()
+            if not name or key in seen:
+                continue
+            seen.add(key)
+            rationale = f"P18={image}" if image else ""
+            out.append(
+                NameSeed(
+                    name=name,
+                    gender="",
+                    region="India",
+                    occupation=occ if not occ.startswith("http") else "",
+                    source="wikidata",
+                    rationale=f"{qid} {rationale}".strip(),
+                )
+            )
+    return out
+
+
+def _commons_titles_from_imageinfo(
+    session: HttpSession,
+    titles: list[str],
+    *,
+    person_name: str = "",
+    qid: str = "",
+    source: str = "commons",
+    seed: str = "",
+) -> list[SourceHit]:
+    """imageinfo → SourceHit list with direct upload URLs."""
+    if not titles:
+        return []
+    titles = [t for t in titles if discovery.is_plausible_image_file(t)]
+    if not titles:
+        return []
+    out: list[SourceHit] = []
+    # Batch in chunks of 10 (MediaWiki titles= limit courtesy).
+    for i in range(0, len(titles), 10):
+        chunk = titles[i : i + 10]
+        try:
+            lic_map = discovery._commons_file_info(session, chunk)
+        except Exception:
+            continue
+        for title, meta in lic_map.items():
+            info = meta.get("_imageinfo") if isinstance(meta, dict) else None
+            direct = discovery.direct_upload_url(
+                info if isinstance(info, dict) else None
+            )
+            if not direct:
+                # Fall back to File: page only if we somehow lack upload URL —
+                # prefer skipping rather than enqueueing a non-image page.
+                continue
+            out.append(
+                SourceHit(
+                    url=direct,
+                    source=source,
+                    seed=seed or person_name,
+                    person_name=person_name,
+                    qid=qid,
+                    kind="file",
+                    title=title,
+                    license=meta.get("license") or "",
+                    attribution=meta.get("attribution") or "",
+                    creator=meta.get("creator") or "",
+                    credit=meta.get("credit") or "",
+                )
+            )
+    return out
+
+
+def wikidata_person_images(
+    session: HttpSession, qid: str, name: str = ""
+) -> list[SourceHit]:
+    """P18 image file → Commons imageinfo → direct upload URL."""
+    qid = (qid or "").strip()
+    if not qid.startswith("Q"):
+        return []
+    try:
+        data = _session_get_json(
+            session,
+            _WIKIDATA_API,
+            {
+                "action": "wbgetentities",
+                "ids": qid,
+                "props": "claims|labels",
+                "languages": "en",
+                "format": "json",
+            },
+        )
+    except Exception:
+        return []
+    entity = ((data.get("entities") or {}).get(qid)) or {}
+    claims = entity.get("claims") or {}
+    p18 = claims.get("P18") or []
+    file_titles: list[str] = []
+    for claim in p18:
+        mainsnak = claim.get("mainsnak") or {}
+        datavalue = mainsnak.get("datavalue") or {}
+        val = datavalue.get("value")
+        if isinstance(val, str) and val.strip():
+            title = val.strip()
+            if not title.lower().startswith("file:"):
+                title = "File:" + title.replace(" ", "_")
+            else:
+                title = title.replace(" ", "_")
+            file_titles.append(title)
+    if not name:
+        labels = entity.get("labels") or {}
+        name = ((labels.get("en") or {}).get("value")) or ""
+    return _commons_titles_from_imageinfo(
+        session,
+        file_titles,
+        person_name=name,
+        qid=qid,
+        source="wikidata_p18",
+        seed=name,
+    )
+
+
+def commons_depicts(
+    session: HttpSession, qid: str, name: str = "", limit: int = 50
+) -> list[SourceHit]:
+    """Commons SDC search: haswbstatement:P180=QID → imageinfo → direct URLs."""
+    qid = (qid or "").strip()
+    if not qid.startswith("Q"):
+        return []
+    limit = max(1, min(int(limit), 200))
+    titles: list[str] = []
+    offset = 0
+    while len(titles) < limit:
+        page_size = min(50, limit - len(titles))
+        try:
+            data = _session_get_json(
+                session,
+                _COMMONS_API,
+                {
+                    "action": "query",
+                    "list": "search",
+                    "srnamespace": 6,
+                    "srsearch": f"haswbstatement:P180={qid}",
+                    "srlimit": page_size,
+                    "sroffset": offset,
+                    "format": "json",
+                },
+            )
+        except Exception:
+            break
+        results = (data.get("query") or {}).get("search") or []
+        if not results:
+            break
+        for r in results:
+            t = (r.get("title") or "").strip()
+            if t and discovery.is_plausible_image_file(t):
+                titles.append(t)
+        cont = data.get("continue") or {}
+        if "sroffset" not in cont:
+            break
+        offset = int(cont["sroffset"])
+    return _commons_titles_from_imageinfo(
+        session,
+        titles[:limit],
+        person_name=name,
+        qid=qid,
+        source="commons_depicts",
+        seed=name,
+    )
+
+
+def commons_name_search(
+    session: HttpSession, name: str, limit: int = 40
+) -> list[SourceHit]:
+    """Commons File-namespace full-text search for the person's name."""
+    name = (name or "").strip()
+    if not name:
+        return []
+    limit = max(1, min(int(limit), 100))
+    try:
+        data = _session_get_json(
+            session,
+            _COMMONS_API,
+            {
+                "action": "query",
+                "list": "search",
+                "srnamespace": 6,
+                "srsearch": name,
+                "srlimit": limit,
+                "format": "json",
+            },
+        )
+    except Exception:
+        return []
+    titles = []
+    for r in (data.get("query") or {}).get("search") or []:
+        t = (r.get("title") or "").strip()
+        if t and discovery.is_plausible_image_file(t):
+            titles.append(t)
+    return _commons_titles_from_imageinfo(
+        session,
+        titles[:limit],
+        person_name=name,
+        source="commons_search",
+        seed=name,
+    )
+
+
+# ── Openverse ────────────────────────────────────────────────────────
+
+
+def _openverse_token(session: HttpSession) -> str | None:
+    """Optional client_credentials token; cached in-process, refreshed on 401."""
+    cached = _OPENVERSE_TOKEN_CACHE.get("access_token")
+    if cached:
+        return str(cached)
+    client_id = (os.environ.get("IMAGE_HARVEST_OPENVERSE_CLIENT_ID") or "").strip()
+    client_secret = (
+        os.environ.get("IMAGE_HARVEST_OPENVERSE_CLIENT_SECRET") or ""
+    ).strip()
+    if not client_id or not client_secret:
+        return None
+    try:
+        if hasattr(session, "post"):
+            resp = session.post(
+                _OPENVERSE_TOKEN,
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "grant_type": "client_credentials",
+                },
+                timeout=source_timeout(),
+            )
+            data = resp.json() if hasattr(resp, "json") else resp
+        else:
+            # Hermetic stubs rarely implement POST — skip auth.
+            return None
+        token = (data.get("access_token") if isinstance(data, dict) else None) or ""
+        if token:
+            _OPENVERSE_TOKEN_CACHE["access_token"] = token
+            return token
+    except Exception:
+        return None
+    return None
+
+
+def _parse_openverse_results(
+    data: dict, *, name: str, source: str = "openverse"
+) -> list[SourceHit]:
+    out: list[SourceHit] = []
+    for item in data.get("results") or []:
+        url = (item.get("url") or "").strip()
+        if not url or not discovery.is_plausible_image_file(url):
+            # Openverse URLs are often CDN paths without classic File: titles —
+            # accept http(s) image-ish URLs even when extension check is soft.
+            if not url or not url.startswith("http"):
+                continue
+            ext_ok = any(
+                url.lower().split("?", 1)[0].endswith(e)
+                for e in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".tif", ".tiff")
+            )
+            # Some providers omit extension; keep if foreign_landing looks real.
+            if not ext_ok and not item.get("foreign_landing_url"):
+                continue
+        license_ = (item.get("license") or "").strip()
+        version = (item.get("license_version") or "").strip()
+        if license_ and version:
+            license_ = f"{license_} {version}".strip()
+        creator = (item.get("creator") or "").strip()
+        title = (item.get("title") or "").strip()
+        landing = (item.get("foreign_landing_url") or "").strip()
+        out.append(
+            SourceHit(
+                url=url,
+                source=source,
+                seed=name,
+                person_name=name,
+                kind="file",
+                title=title,
+                license=license_,
+                attribution=landing or creator,
+                creator=creator,
+                credit=(item.get("source") or "").strip(),
+                context=landing,
+            )
+        )
+    return out
+
+
+def openverse_search(
+    session: HttpSession,
+    name: str,
+    limit: int = 40,
+    page: int = 1,
+    session_token: str | None = None,
+) -> list[SourceHit]:
+    """Search Openverse images API (optional authenticated token)."""
+    name = (name or "").strip()
+    if not name:
+        return []
+    limit = max(1, min(int(limit), 100))
+    page = max(1, int(page))
+    token = session_token or _openverse_token(session)
+    headers = {"User-Agent": fetch.user_agent(), "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    params = {
+        "q": name,
+        "page": page,
+        "page_size": limit,
+        "mature": "false",
+        "fields": (
+            "id,title,creator,source,url,thumbnail,license,"
+            "license_version,foreign_landing_url"
+        ),
+    }
+    try:
+        if hasattr(session, "get") and callable(session.get):
+            try:
+                resp = session.get(
+                    _OPENVERSE_API,
+                    params=params,
+                    headers=headers,
+                    timeout=source_timeout(),
+                )
+            except TypeError:
+                resp = session.get(_OPENVERSE_API, params)
+        else:
+            data = _session_get_json(session, _OPENVERSE_API, params)
+            return _parse_openverse_results(data, name=name)
+
+        # Handle Response-like objects.
+        status = getattr(resp, "status_code", 200)
+        hdrs = getattr(resp, "headers", {}) or {}
+        if status == 401 and token:
+            _OPENVERSE_TOKEN_CACHE.clear()
+            token2 = _openverse_token(session)
+            if token2 and token2 != token:
+                return openverse_search(
+                    session, name, limit=limit, page=page, session_token=token2
+                )
+        if status == 429:
+            # Back off; return whatever we have (nothing yet).
+            retry = hdrs.get("Retry-After") or hdrs.get("X-RateLimit-Reset")
+            try:
+                wait = float(retry) if retry else 2.0
+            except (TypeError, ValueError):
+                wait = 2.0
+            time.sleep(min(wait, 30.0))
+            return []
+        if status >= 400:
+            return []
+        data = resp.json() if hasattr(resp, "json") else resp
+        if not isinstance(data, dict):
+            return []
+        return _parse_openverse_results(data, name=name)
+    except Exception:
+        return []
+
+
+# ── Archive.org (off by default) ─────────────────────────────────────
+
+
+_IMAGE_EXTS = frozenset(
+    {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".gif"}
+)
+
+
+def archive_org_search(
+    session: HttpSession, name: str, limit: int = 25
+) -> list[SourceHit]:
+    """Archive.org advanced search for image mediatype (env-gated)."""
+    if not archive_org_enabled():
+        return []
+    name = (name or "").strip()
+    if not name:
+        return []
+    limit = max(1, min(int(limit), 50))
+    try:
+        data = _session_get_json(
+            session,
+            _ARCHIVE_SEARCH,
+            {
+                "q": f"{name} AND mediatype:image",
+                "fl[]": "identifier,title,creator,licenseurl",
+                "rows": limit,
+                "page": 1,
+                "output": "json",
+            },
+        )
+    except Exception:
+        return []
+    docs = ((data.get("response") or {}).get("docs")) or []
+    out: list[SourceHit] = []
+    for doc in docs:
+        ident = (doc.get("identifier") or "").strip()
+        if not ident:
+            continue
+        title = (doc.get("title") or ident).strip()
+        if isinstance(title, list):
+            title = title[0] if title else ident
+        creator = doc.get("creator") or ""
+        if isinstance(creator, list):
+            creator = ", ".join(str(c) for c in creator[:3])
+        license_url = (doc.get("licenseurl") or "").strip()
+        # Fetch metadata for file list.
+        try:
+            meta = _session_get_json(session, f"{_ARCHIVE_META}{quote(ident)}", {})
+        except Exception:
+            continue
+        files = meta.get("files") or []
+        for f in files:
+            fname = (f.get("name") or "").strip()
+            if not fname:
+                continue
+            ext = "." + fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+            if ext not in _IMAGE_EXTS:
+                continue
+            # Skip tiny derived thumbs when a larger original exists — still ok.
+            url = f"https://archive.org/download/{quote(ident)}/{quote(fname)}"
+            if not discovery.is_plausible_image_file(url):
+                continue
+            out.append(
+                SourceHit(
+                    url=url,
+                    source="archive_org",
+                    seed=name,
+                    person_name=name,
+                    kind="file",
+                    title=str(title),
+                    license=license_url,
+                    creator=str(creator),
+                    credit=ident,
+                )
+            )
+            break  # one image file per identifier is enough
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+# ── Wikipedia (reuse discovery) ──────────────────────────────────────
+
+
+def wikipedia_name_images(
+    session: HttpSession, name: str, limit: int = 20
+) -> list[SourceHit]:
+    """Wikipedia search → page images → Commons direct upload URLs."""
+    name = (name or "").strip()
+    if not name:
+        return []
+    out: list[SourceHit] = []
+    try:
+        titles = discovery._wiki_search(session, name, limit=3)
+    except Exception:
+        titles = []
+    if not titles:
+        # Direct article URL guess — still useful as a page seed.
+        url = "https://en.wikipedia.org/wiki/" + quote(name.replace(" ", "_"), safe=":_()/")
+        out.append(
+            SourceHit(
+                url=url,
+                source="wikipedia",
+                seed=name,
+                person_name=name,
+                kind="page",
+                title=name,
+            )
+        )
+        return out
+    for title in titles:
+        url = "https://en.wikipedia.org/wiki/" + quote(
+            title.replace(" ", "_"), safe=":_()/"
+        )
+        out.append(
+            SourceHit(
+                url=url,
+                source="wikipedia",
+                seed=name,
+                person_name=name,
+                kind="page",
+                title=title,
+            )
+        )
+    try:
+        files = discovery._wiki_page_images(session, titles[:2])
+        file_titles = [ft for _p, ft in files[: limit]]
+        out.extend(
+            _commons_titles_from_imageinfo(
+                session,
+                file_titles,
+                person_name=name,
+                source="wikipedia",
+                seed=name,
+            )
+        )
+    except Exception:
+        pass
+    return out[: max(limit + 3, limit(limit))]
+
+
+# ── per-name orchestrator ────────────────────────────────────────────
+
+
+def discover_name(
+    name: str,
+    *,
+    sources: list[str] | None = None,
+    session: HttpSession | None = None,
+    per_source_limit: int | None = None,
+    qid: str | None = None,
+) -> list[SourceHit]:
+    """Resolve one personal name across Wikimedia / Openverse / Archive.
+
+    Default source order: commons_depicts (when QID resolves), commons_search,
+    wikipedia, openverse. Dedupes by normalized URL, caps total hits, and
+    skips hosts disallowed by robots.txt. Each source is independently
+    try/except'd so one failure never aborts the others.
+    """
+    name = (name or "").strip()
+    if not name:
+        return []
+    src_list = sources if sources is not None else namesearch_sources()
+    if archive_org_enabled() and "archive_org" not in src_list:
+        # Only auto-append when explicitly enabled and not already listed.
+        pass
+    per = per_source_limit if per_source_limit is not None else 40
+    per = max(1, int(per))
+    cap = hits_per_name_cap()
+    sess = session or _default_session()
+
+    resolved_qid = qid
+    if resolved_qid is None and any(
+        s in ("commons_depicts", "wikidata_p18", "wikidata") for s in src_list
+    ):
+        try:
+            resolved_qid = resolve_qid(sess, name)
+        except Exception:
+            resolved_qid = None
+
+    hits: list[SourceHit] = []
+    seen: set[str] = set()
+
+    def _add_all(batch: list[SourceHit]) -> None:
+        for h in batch:
+            if len(hits) >= cap:
+                return
+            nurl = normalize_url(h.url) or h.url
+            if not nurl or nurl in seen:
+                continue
+            host = (urlparse(nurl).hostname or "").lower()
+            if host and not robots_allows(nurl):
+                continue
+            seen.add(nurl)
+            h.url = nurl
+            if not h.person_name:
+                h.person_name = name
+            if not h.seed:
+                h.seed = name
+            if resolved_qid and not h.qid:
+                h.qid = resolved_qid
+            hits.append(h)
+
+    for src in src_list:
+        if len(hits) >= cap:
+            break
+        try:
+            if src in ("commons_depicts", "depicts"):
+                if resolved_qid:
+                    _add_all(
+                        commons_depicts(
+                            sess, resolved_qid, name=name, limit=per
+                        )
+                    )
+            elif src in ("commons_search", "commons"):
+                _add_all(commons_name_search(sess, name, limit=per))
+            elif src in ("wikipedia", "wiki"):
+                _add_all(wikipedia_name_images(sess, name, limit=per))
+            elif src == "openverse":
+                _add_all(openverse_search(sess, name, limit=per))
+            elif src in ("wikidata_p18", "wikidata"):
+                if resolved_qid:
+                    _add_all(
+                        wikidata_person_images(sess, resolved_qid, name=name)
+                    )
+            elif src in ("archive_org", "archive"):
+                _add_all(archive_org_search(sess, name, limit=min(per, 25)))
+        except Exception:
+            continue
+    return hits[:cap]

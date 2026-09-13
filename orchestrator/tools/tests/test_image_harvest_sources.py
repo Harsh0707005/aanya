@@ -1,0 +1,426 @@
+"""Hermetic tests for image_harvest.sources (no network, injected sessions)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from orchestrator.image_harvest import namegen, sources
+from orchestrator.image_harvest.sources import SourceHit
+
+
+class FakeSession:
+    """Minimal get_json / get / post stub keyed by URL substring + action."""
+
+    def __init__(self, routes: dict[str, Any] | None = None):
+        self.routes = routes or {}
+        self.calls: list[tuple[str, dict]] = []
+
+    def _match(self, url: str, params: dict | None) -> Any:
+        params = params or {}
+        self.calls.append((url, dict(params)))
+        # Exact key first.
+        if url in self.routes:
+            val = self.routes[url]
+            return val(params) if callable(val) else val
+        for key, val in self.routes.items():
+            if key in url:
+                return val(params) if callable(val) else val
+        # Action-based MediaWiki routing.
+        action = params.get("action") or ""
+        list_ = params.get("list") or ""
+        prop = params.get("prop") or ""
+        key = f"action={action}|list={list_}|prop={prop}"
+        if key in self.routes:
+            val = self.routes[key]
+            return val(params) if callable(val) else val
+        if action and f"action={action}" in self.routes:
+            val = self.routes[f"action={action}"]
+            return val(params) if callable(val) else val
+        return {}
+
+    def get_json(self, url: str, params: dict | None = None) -> dict:
+        result = self._match(url, params)
+        if isinstance(result, Exception):
+            raise result
+        return result if isinstance(result, dict) else {}
+
+    def get(self, url: str, params: dict | None = None, **kwargs):
+        result = self._match(url, params)
+        if isinstance(result, Exception):
+            raise result
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {}
+        resp.json.return_value = result if isinstance(result, dict) else {}
+        return resp
+
+    def post(self, url: str, data=None, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = self.routes.get("token", {"access_token": "tok"})
+        return resp
+
+
+def _imageinfo_page(title: str, url: str) -> dict:
+    return {
+        "title": title,
+        "imageinfo": [
+            {
+                "url": url,
+                "thumburl": url,
+                "mime": "image/jpeg",
+                "size": 10000,
+                "extmetadata": {
+                    "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                    "Artist": {"value": "Photographer"},
+                    "Credit": {"value": "Credit line"},
+                },
+            }
+        ],
+    }
+
+
+# ── parsers ──────────────────────────────────────────────────────────
+
+
+def test_wikidata_humans_parses_sparql_bindings():
+    sess = FakeSession(
+        {
+            "query.wikidata.org": {
+                "results": {
+                    "bindings": [
+                        {
+                            "p": {"value": "http://www.wikidata.org/entity/Q123"},
+                            "pLabel": {"value": "Test Person"},
+                            "pAltLabel": {"value": "टीस्ट पर्सन, TP"},
+                            "occLabel": {"value": "politician"},
+                            "image": {
+                                "value": "http://commons.wikimedia.org/wiki/Special:FilePath/Test.jpg"
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+    )
+    seeds = sources.wikidata_humans(offset=0, limit=10, session=sess)
+    names = {s.name for s in seeds}
+    assert "Test Person" in names
+    assert "TP" in names or "टीस्ट पर्सन" in names
+    assert any(s.source == "wikidata" for s in seeds)
+    assert any("Q123" in (s.rationale or "") for s in seeds)
+
+
+def test_wikidata_humans_survives_timeout():
+    sess = FakeSession({"query.wikidata.org": TimeoutError("60s")})
+    # FakeSession raises Exception instances stored as values.
+    sess.routes["query.wikidata.org"] = TimeoutError("slow")
+    assert sources.wikidata_humans(session=sess) == []
+
+
+def test_commons_name_search_and_imageinfo():
+    def router(params: dict) -> dict:
+        if params.get("list") == "search":
+            return {
+                "query": {
+                    "search": [
+                        {"title": "File:Mary_Kom_2012.jpg"},
+                        {"title": "File:logo.svg"},  # rejected
+                        {"title": "File:Some_Portrait.png"},
+                    ]
+                }
+            }
+        if params.get("prop") == "imageinfo":
+            titles = (params.get("titles") or "").split("|")
+            pages = {}
+            for i, t in enumerate(titles):
+                pages[str(i)] = _imageinfo_page(
+                    t,
+                    f"https://upload.wikimedia.org/wikipedia/commons/{i}/x.jpg",
+                )
+            return {"query": {"pages": pages}}
+        return {}
+
+    sess = FakeSession()
+    sess.get_json = lambda url, params=None: router(params or {})  # type: ignore
+    hits = sources.commons_name_search(sess, "Mary Kom", limit=10)
+    assert hits
+    assert all(h.source == "commons_search" for h in hits)
+    assert all("upload.wikimedia.org" in h.url for h in hits)
+    assert all(h.license for h in hits)
+
+
+def test_commons_depicts_paginates():
+    calls = {"n": 0}
+
+    def router(params: dict) -> dict:
+        if params.get("list") == "search":
+            calls["n"] += 1
+            if params.get("sroffset", 0) == 0:
+                return {
+                    "query": {"search": [{"title": "File:Depicts_One.jpg"}]},
+                    "continue": {"sroffset": 1},
+                }
+            return {
+                "query": {"search": [{"title": "File:Depicts_Two.jpg"}]},
+            }
+        if params.get("prop") == "imageinfo":
+            titles = (params.get("titles") or "").split("|")
+            pages = {
+                str(i): _imageinfo_page(
+                    t, f"https://upload.wikimedia.org/wikipedia/commons/{i}/d.jpg"
+                )
+                for i, t in enumerate(titles)
+            }
+            return {"query": {"pages": pages}}
+        return {}
+
+    sess = FakeSession()
+    sess.get_json = lambda url, params=None: router(params or {})  # type: ignore
+    hits = sources.commons_depicts(sess, "Q42", name="Ada", limit=10)
+    assert len(hits) >= 2
+    assert all(h.qid == "Q42" for h in hits)
+    assert all(h.source == "commons_depicts" for h in hits)
+
+
+def test_wikidata_person_images_p18():
+    def router(params: dict) -> dict:
+        if params.get("action") == "wbgetentities":
+            return {
+                "entities": {
+                    "Q1": {
+                        "labels": {"en": {"value": "Test Human"}},
+                        "claims": {
+                            "P18": [
+                                {
+                                    "mainsnak": {
+                                        "datavalue": {"value": "Test_Human.jpg"}
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                }
+            }
+        if params.get("prop") == "imageinfo":
+            return {
+                "query": {
+                    "pages": {
+                        "1": _imageinfo_page(
+                            "File:Test_Human.jpg",
+                            "https://upload.wikimedia.org/wikipedia/commons/t/th.jpg",
+                        )
+                    }
+                }
+            }
+        return {}
+
+    sess = FakeSession()
+    sess.get_json = lambda url, params=None: router(params or {})  # type: ignore
+    hits = sources.wikidata_person_images(sess, "Q1")
+    assert len(hits) == 1
+    assert hits[0].source == "wikidata_p18"
+    assert "upload.wikimedia.org" in hits[0].url
+
+
+def test_openverse_search_parser():
+    payload = {
+        "results": [
+            {
+                "id": "abc",
+                "title": "Portrait",
+                "creator": "Jane Doe",
+                "source": "flickr",
+                "url": "https://cdn.example.com/photos/mary-kom.jpg",
+                "license": "by-sa",
+                "license_version": "4.0",
+                "foreign_landing_url": "https://flickr.com/x",
+            },
+            {
+                "id": "bad",
+                "title": "nope",
+                "url": "",
+            },
+        ]
+    }
+    sess = FakeSession({sources._OPENVERSE_API: payload})
+    hits = sources.openverse_search(sess, "Mary Kom", limit=10)
+    assert len(hits) == 1
+    assert hits[0].source == "openverse"
+    assert hits[0].license == "by-sa 4.0"
+    assert hits[0].creator == "Jane Doe"
+    assert "flickr.com" in hits[0].attribution
+
+
+def test_archive_org_search_env_gated(monkeypatch):
+    monkeypatch.delenv("IMAGE_HARVEST_ARCHIVE_ORG_ENABLED", raising=False)
+    sess = FakeSession()
+    assert sources.archive_org_search(sess, "Nehru") == []
+
+    monkeypatch.setenv("IMAGE_HARVEST_ARCHIVE_ORG_ENABLED", "true")
+
+    def router(url: str, params: dict) -> dict:
+        if "advancedsearch" in url:
+            return {
+                "response": {
+                    "docs": [
+                        {
+                            "identifier": "nehru-photos",
+                            "title": "Nehru album",
+                            "creator": "Archive User",
+                            "licenseurl": "https://creativecommons.org/licenses/by/4.0/",
+                        }
+                    ]
+                }
+            }
+        if "metadata" in url:
+            return {
+                "files": [
+                    {"name": "readme.txt"},
+                    {"name": "portrait.jpg", "size": "50000"},
+                ]
+            }
+        return {}
+
+    sess = FakeSession()
+    sess.get_json = lambda url, params=None: router(url, params or {})  # type: ignore
+    hits = sources.archive_org_search(sess, "Nehru", limit=5)
+    assert len(hits) == 1
+    assert hits[0].source == "archive_org"
+    assert hits[0].url.endswith("portrait.jpg")
+
+
+def test_resolve_qid_prefers_indian_human():
+    sess = FakeSession(
+        {
+            "action=wbsearchentities": {
+                "search": [
+                    {
+                        "id": "Q999",
+                        "description": "American actor",
+                    },
+                    {
+                        "id": "Q42",
+                        "description": "Indian politician",
+                    },
+                ]
+            }
+        }
+    )
+    sources._QID_CACHE.clear()
+    assert sources.resolve_qid(sess, "Some Name") == "Q42"
+
+
+def test_discover_name_dedupes_caps_and_survives_source_error(monkeypatch):
+    monkeypatch.setenv(
+        "IMAGE_HARVEST_NAMESEARCH_SOURCES",
+        "commons_search,openverse,wikipedia",
+    )
+    monkeypatch.setenv("IMAGE_HARVEST_NAME_HITS_PER_NAME", "3")
+    monkeypatch.setattr(sources, "robots_allows", lambda *a, **k: True)
+    monkeypatch.setattr(sources, "resolve_qid", lambda *a, **k: None)
+
+    url_a = "https://upload.wikimedia.org/wikipedia/commons/a/aa.jpg"
+    url_b = "https://cdn.example.com/b.jpg"
+    url_dup = url_a  # same as commons — should dedupe
+
+    def commons(session, name, limit=40):
+        return [
+            SourceHit(url=url_a, source="commons_search", person_name=name),
+            SourceHit(url=url_b, source="commons_search", person_name=name),
+        ]
+
+    def openverse(session, name, limit=40, page=1, session_token=None):
+        raise RuntimeError("openverse down")
+
+    def wiki(session, name, limit=20):
+        return [
+            SourceHit(url=url_dup, source="wikipedia", person_name=name, kind="file"),
+            SourceHit(
+                url="https://en.wikipedia.org/wiki/Mary_Kom",
+                source="wikipedia",
+                person_name=name,
+                kind="page",
+            ),
+        ]
+
+    monkeypatch.setattr(sources, "commons_name_search", commons)
+    monkeypatch.setattr(sources, "openverse_search", openverse)
+    monkeypatch.setattr(sources, "wikipedia_name_images", wiki)
+
+    hits = sources.discover_name("Mary Kom", session=FakeSession())
+    assert len(hits) <= 3
+    urls = [h.url for h in hits]
+    assert len(urls) == len(set(urls))
+    # Openverse raised — other sources still contributed.
+    assert any("upload.wikimedia.org" in u for u in urls)
+
+
+def test_discover_name_docstring_present():
+    assert sources.discover_name.__doc__
+    assert "Openverse" in sources.discover_name.__doc__ or "openverse" in (
+        sources.discover_name.__doc__ or ""
+    ).lower()
+
+
+# ── schema guard ─────────────────────────────────────────────────────
+
+
+_FORBIDDEN_SQL = [
+    # Explicit foreign-schema / foreign-table SQL shapes.
+    re.compile(
+        r"(?i)\b(?:FROM|INTO|JOIN|UPDATE|TABLE|REFERENCES)\s+"
+        r"(?:ONLY\s+)?(?!image_harvest\.)(?:memories|exchanges|conversations|"
+        r"conversation_exchanges|meetings|entities|entity_aliases|relations|"
+        r"episodes|procedures|actions|schedules|workflows|tasks|projects|"
+        r"watchers|watcher_events)\b"
+    ),
+    re.compile(
+        r"(?i)\b(?:memory|memories|tasks|schedules|workflows|conversations|"
+        r"auth)\.[a-z_][a-z0-9_]*\b"
+    ),
+]
+
+
+def test_schema_guard_new_modules_only_touch_image_harvest():
+    """Grep new modules' SQL: only the ``image_harvest`` schema (or public ext)."""
+    root = Path(__file__).resolve().parents[2] / "image_harvest"
+    offenders: list[str] = []
+
+    for fname in ("namegen.py", "sources.py", "store.py"):
+        text = (root / fname).read_text(encoding="utf-8")
+        for pat in _FORBIDDEN_SQL:
+            for m in pat.finditer(text):
+                offenders.append(f"{fname}: {m.group(0)!r}")
+
+    store = (root / "store.py").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS image_harvest.name_seeds" in store
+    assert "CREATE TABLE IF NOT EXISTS image_harvest.loop_state" in store
+
+    # Every DML/DDL mention of the new tables must be image_harvest-qualified.
+    for needle in ("name_seeds", "loop_state"):
+        for m in re.finditer(
+            rf"(?i)\b(?:FROM|INTO|UPDATE|JOIN|TABLE|REFERENCES)\s+"
+            rf"(?:ONLY\s+)?([a-z_][a-z0-9_]*\.)?{needle}\b",
+            store,
+        ):
+            schema = (m.group(1) or "").rstrip(".")
+            if schema != "image_harvest":
+                offenders.append(
+                    f"store.py: {needle} not image_harvest-qualified: {m.group(0)!r}"
+                )
+
+    assert not offenders, "schema guard failed:\n" + "\n".join(offenders)
+
+
+def test_namegen_lists_are_sized():
+    assert len(namegen._MALE_FIRST) >= 140
+    assert len(namegen._FEMALE_FIRST) >= 140
+    total_surnames = sum(len(v) for v in namegen._SURNAMES_BY_REGION.values())
+    assert total_surnames >= 200
+    assert len(namegen._REGIONS) >= 10
