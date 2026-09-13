@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Start the self-expanding name-seeded harvest loop (detached).
 # Refuses to start if another image_harvest crawler is already running.
+#
+# All command-line arguments are forwarded ("$@") to the name-loop CLI, e.g.:
+#   name_loop_start.sh --names-per-cycle 12 --label x
+#   name_loop_start.sh --cycles 1 --offline-names
 set -euo pipefail
 
 AANYA_ROOT="${AANYA_ROOT:-/opt/aanya}"
@@ -43,9 +47,17 @@ rm -f "${STOP_FILE}"
 
 export IMAGE_HARVEST_NAME_LOOP_STOP_FILE="${STOP_FILE}"
 
+# Show what we will forward so silent-default launches are obvious.
+if [[ "$#" -gt 0 ]]; then
+  echo "name-loop args: $*"
+else
+  echo "name-loop args: (none — CLI / env defaults)"
+fi
+
 # Detached launch: setsid + nohup so logout / terminal close won't kill it.
 # One process only — run_loop itself never spawns parallel harvest runs.
-setsid nohup "${PYTHON}" -m orchestrator.image_harvest.cli name-loop \
+# "$@" forwards every operator flag to the CLI (names-per-cycle, label, …).
+setsid nohup "${PYTHON}" -m orchestrator.image_harvest.cli name-loop "$@" \
   >>"${LOG_FILE}" 2>&1 < /dev/null &
 pid=$!
 echo "${pid}" >"${PID_FILE}"
