@@ -679,3 +679,343 @@ def test_parse_exported_for_direct_import():
     # handler + parser are importable for tests / tooling
     assert callable(_parse_profile_html)
     assert callable(_instagram_profiles)
+
+
+# ---------------------------------------------------------------------------
+# tab ownership — another job's tab must not hijack us or fool the session check
+# ---------------------------------------------------------------------------
+
+
+def test_parse_tabs_text():
+    from orchestrator.tools.instagram_profiles import _parse_tabs_text
+
+    text = (
+        "### Result\n"
+        "- 0: (current) [Instagram](https://www.instagram.com/uttam_kapadiya/)\n"
+        "- 1: [Instagram](https://www.instagram.com/krushaligohil/)\n"
+        "- 2: [Re: x - a@b.com - Gmail](https://mail.google.com/mail/u/0/#all/FMf)\n"
+    )
+    tabs = _parse_tabs_text(text)
+    assert [t["index"] for t in tabs] == [0, 1, 2]
+    assert tabs[0]["current"] is True
+    assert tabs[1]["current"] is False
+    assert tabs[0]["url"].startswith("https://www.instagram.com/")
+    assert "mail.google.com" in tabs[2]["url"]
+
+
+def test_assert_own_tab_reselects_our_tab_when_gmail_is_current(monkeypatch):
+    """The Gmail monitor made Gmail current; we must select our own tab again."""
+    from orchestrator.tools import instagram_profiles as mod
+
+    tabs_out = (
+        "- 0: [Instagram](https://www.instagram.com/uttam_kapadiya/)\n"
+        "- 1: (current) [Gmail](https://mail.google.com/mail/u/0/#all/x)\n"
+    )
+    state = {"href": "https://mail.google.com/mail/u/0/#all/x"}
+    calls: list[tuple] = []
+
+    def _raw(tool, arguments=None, timeout=None):
+        calls.append((tool, dict(arguments or {})))
+        if tool == "browser_tabs":
+            action = (arguments or {}).get("action")
+            if action == "list":
+                return tabs_out, None
+            if action == "select":
+                state["href"] = "https://www.instagram.com/uttam_kapadiya/"
+                return "selected", None
+        if tool == "browser_evaluate":
+            return f'### Result\n{{"href": "{state["href"]}"}}\n', None
+        return "", None
+
+    monkeypatch.setenv("INSTAGRAM_PROFILES_PIN_TAB", "1")
+    monkeypatch.setattr(mod, "_raw_mcp", _raw)
+    monkeypatch.setattr(mod, "_tab_remember", lambda index, url: None)
+    monkeypatch.setattr(mod, "_own_tab_index", None)
+    monkeypatch.setattr(mod, "_own_tab_url", None)
+    monkeypatch.setattr(mod, "_tab_asserted_at", 0.0)
+
+    assert mod._assert_own_tab(purpose="browser_evaluate") is None
+    assert ("browser_tabs", {"action": "select", "index": 0}) in calls
+    assert state["href"].startswith("https://www.instagram.com/")
+    # and a same-second follow-up action is served from the assertion cache
+    before = len(calls)
+    assert mod._assert_own_tab(purpose="browser_evaluate") is None
+    assert len(calls) == before
+
+
+def test_assert_own_tab_opens_a_tab_when_none_exists(monkeypatch):
+    from orchestrator.tools import instagram_profiles as mod
+
+    state = {"href": "https://mail.google.com/mail/u/0/#all/x", "created": False}
+
+    def _raw(tool, arguments=None, timeout=None):
+        if tool == "browser_tabs":
+            action = (arguments or {}).get("action")
+            if action == "new":
+                state["created"] = True
+                state["href"] = "https://www.instagram.com/"
+                return "new tab", None
+            if action == "list":
+                if state["created"]:
+                    return "- 0: (current) [Instagram](https://www.instagram.com/)\n", None
+                return "- 0: (current) [Gmail](https://mail.google.com/mail/u/0/#all/x)\n", None
+            return "ok", None
+        if tool == "browser_evaluate":
+            return f'### Result\n{{"href": "{state["href"]}"}}\n', None
+        return "", None
+
+    monkeypatch.setenv("INSTAGRAM_PROFILES_PIN_TAB", "1")
+    monkeypatch.setattr(mod, "_raw_mcp", _raw)
+    monkeypatch.setattr(mod, "_tab_remember", lambda index, url: None)
+    monkeypatch.setattr(mod, "_own_tab_index", None)
+    monkeypatch.setattr(mod, "_own_tab_url", None)
+    monkeypatch.setattr(mod, "_tab_asserted_at", 0.0)
+
+    assert mod._assert_own_tab(purpose="browser_navigate") is None
+    assert state["created"] is True
+    assert state["href"] == "https://www.instagram.com/"
+
+
+def test_assert_own_tab_can_be_disabled(monkeypatch):
+    from orchestrator.tools import instagram_profiles as mod
+
+    monkeypatch.setenv("INSTAGRAM_PROFILES_PIN_TAB", "0")
+    monkeypatch.setattr(mod, "_tab_asserted_at", 0.0)
+
+    def _boom(*a, **k):  # pragma: no cover - must never run
+        raise AssertionError("guard ran while pinning was disabled")
+
+    monkeypatch.setattr(mod, "_raw_mcp", _boom)
+    assert mod._assert_own_tab(purpose="browser_evaluate") is None
+
+
+def test_browser_call_surfaces_tab_guard_error(monkeypatch):
+    """A failed tab claim must be reported, never turned into 'not signed in'."""
+    from orchestrator.tools import instagram_profiles as mod
+
+    class _BM:
+        @staticmethod
+        def ensure_browser_reachable():
+            return None
+
+        @staticmethod
+        def _server():  # pragma: no cover - must never be reached
+            raise AssertionError("acted on a tab we do not own")
+
+    monkeypatch.setattr(mod, "_browser_mod", lambda: _BM())
+    monkeypatch.setattr(
+        mod,
+        "_assert_own_tab",
+        lambda purpose="": "error: could not make our Instagram tab current",
+    )
+    text, err = mod._browser_call("browser_navigate", {"url": "https://x/"})
+    assert text is None
+    assert "could not make our Instagram tab current" in (err or "")
+
+
+# ---------------------------------------------------------------------------
+# unbounded walk + batched writes
+# ---------------------------------------------------------------------------
+
+
+def test_parse_walk_count_unbounded_by_default():
+    from orchestrator.tools.instagram_profiles import _parse_walk_count
+
+    for raw in (None, "", 0, "0", "unlimited", "inf", "all"):
+        assert _parse_walk_count(raw) is None
+    assert _parse_walk_count(5) == 5
+    assert _parse_walk_count("7") == 7
+
+
+def test_walk_unbounded_and_flushes_in_batches(monkeypatch):
+    """count='unlimited' has no cap and writes go out in verified batches."""
+    from orchestrator.tools import instagram_profiles as mod
+
+    names = [f"user_{i}" for i in range(7)]
+    hops = [(names[i + 1], "suggestions", None) for i in range(6)]
+    hops.append((None, "none", "no_onward_link"))
+    hop_iter = iter(hops)
+    flushes: list[list[str]] = []
+
+    def _one(u, **kw):
+        return _fake_profile(u, followers_count=None, posts_count=None)
+
+    def _store(batch, *, verify=False):
+        assert verify is True
+        flushes.append([p["username"] for p in batch])
+        return None, None
+
+    with patch.object(mod, "_ensure_ig_session", return_value=None), patch.object(
+        mod, "_extract_one", side_effect=_one
+    ), patch.object(
+        mod, "_pick_next_hop", side_effect=lambda *a, **k: next(hop_iter)
+    ), patch.object(mod, "_store_profiles", side_effect=_store):
+        out = mod._instagram_profiles(
+            action="walk",
+            start_username="seed_user",
+            count="unlimited",
+            pacing_seconds=0,
+            batch_size=3,
+        )
+
+    assert "requested=unlimited" in out
+    assert "stopped" not in out.lower()
+    assert [len(b) for b in flushes] == [3, 3, 1]
+    # celebrity-sized and unparseable-count accounts are walked and stored too
+    assert "user_6" in flushes[-1]
+    assert "STORE ERROR" not in out
+    assert "stored: 7 of 7" in out
+
+
+def test_walk_default_count_is_still_small(monkeypatch):
+    """The interactive action keeps its small default; only explicit 0 = no cap."""
+    from orchestrator.tools import instagram_profiles as mod
+
+    calls: list[str] = []
+    hop_iter = iter([(f"u{i}", "suggestions", None) for i in range(1, 40)])
+
+    def _one(u, **kw):
+        calls.append(u)
+        return _fake_profile(u)
+
+    with patch.object(mod, "_ensure_ig_session", return_value=None), patch.object(
+        mod, "_extract_one", side_effect=_one
+    ), patch.object(
+        mod, "_pick_next_hop", side_effect=lambda *a, **k: next(hop_iter)
+    ), patch.object(mod, "_store_profiles", return_value=(None, None)):
+        out = mod._instagram_profiles(
+            action="walk", start_username="seed_user", pacing_seconds=0
+        )
+    assert len(calls) == 5
+    assert "requested=5" in out
+
+
+def test_walk_store_errors_are_loud(monkeypatch):
+    from orchestrator.tools import instagram_profiles as mod
+
+    hop_iter = iter([("b", "suggestions", None)] * 4)
+
+    with patch.object(mod, "_ensure_ig_session", return_value=None), patch.object(
+        mod, "_extract_one", side_effect=lambda u, **kw: _fake_profile(u)
+    ), patch.object(
+        mod, "_pick_next_hop", side_effect=lambda *a, **k: next(hop_iter)
+    ), patch.object(
+        mod,
+        "_store_profiles",
+        return_value=("store verify: @b: no row after write", None),
+    ):
+        out = mod._instagram_profiles(
+            action="walk", start_username="seed_user", count=2, pacing_seconds=0
+        )
+    assert "STORE ERRORS" in out
+    assert "no row after write" in out
+
+
+def test_extract_many_batches_before_the_end(monkeypatch):
+    from orchestrator.tools import instagram_profiles as mod
+
+    names = [f"u{i}" for i in range(5)]
+    flushes: list[list[str]] = []
+
+    def _store(batch, *, verify=False):
+        flushes.append([p["username"] for p in batch])
+        return None, None
+
+    with patch.object(mod, "_ensure_ig_session", return_value=None), patch.object(
+        mod, "_extract_one", side_effect=lambda u, **kw: _fake_profile(u)
+    ), patch.object(mod, "_store_profiles", side_effect=_store):
+        out = mod._instagram_profiles(
+            action="extract_many",
+            usernames=names,
+            pacing_seconds=0,
+            limit=10,
+            batch_size=2,
+        )
+    assert [len(b) for b in flushes] == [2, 2, 1]
+    assert "5 ok" in out
+    assert "flushes=3" in out
+
+
+def test_verify_stored_flags_missing_row(monkeypatch):
+    from orchestrator.tools import instagram_profiles as mod
+
+    profiles = [
+        {
+            "username": "ghost",
+            "has_image": True,
+            "image_sha256": "a" * 64,
+            "image_bytes": 10,
+            "s3_verified_bytes": 10,
+        }
+    ]
+    monkeypatch.setattr(mod, "_ssm_query_json", lambda sql: [])
+    err = mod._verify_stored(profiles)
+    assert err and "no row after write" in err
+    assert profiles[0]["store_error"]
+
+
+def test_verify_stored_flags_sha_mismatch_and_accepts_a_good_row(monkeypatch):
+    from orchestrator.tools import instagram_profiles as mod
+
+    good = {
+        "username": "devdesai25",
+        "has_image": True,
+        "image_sha256": "b" * 64,
+        "image_bytes": 42,
+        "s3_verified_bytes": 42,
+    }
+    monkeypatch.setattr(
+        mod,
+        "_ssm_query_json",
+        lambda sql: [{"username": "devdesai25", "image_sha256": "b" * 64, "image_bytes": 42}],
+    )
+    assert mod._verify_stored([good]) is None
+    assert not good.get("store_error")
+
+    monkeypatch.setattr(
+        mod,
+        "_ssm_query_json",
+        lambda sql: [{"username": "devdesai25", "image_sha256": "c" * 64, "image_bytes": 42}],
+    )
+    bad = dict(good)
+    err = mod._verify_stored([bad])
+    assert err and "image_sha256 mismatch" in err
+
+    unverified = dict(good)
+    unverified.pop("s3_verified_bytes")
+    monkeypatch.setattr(
+        mod,
+        "_ssm_query_json",
+        lambda sql: [{"username": "devdesai25", "image_sha256": "b" * 64, "image_bytes": 42}],
+    )
+    err2 = mod._verify_stored([unverified])
+    assert err2 and "S3 object not verified" in err2
+
+
+def test_store_profiles_verify_turns_missing_row_into_error(monkeypatch):
+    from orchestrator.tools import instagram_profiles as mod
+
+    profiles = [
+        {
+            "username": "ok_one",
+            "s3_key": "images/cc/dd/alive.jpg",
+            "s3_bucket": "bucket",
+            "has_image": True,
+            "image_sha256": "c" * 64,
+            "image_mime": "image/jpeg",
+            "image_bytes": 4,
+            "image_width": 1,
+            "image_height": 1,
+            "_image_data": b"\xff\xd8\xff\xd9",
+        }
+    ]
+    monkeypatch.setattr(mod, "_upload_image", lambda p: None)
+    monkeypatch.setattr(
+        mod,
+        "_ssm_exec_sql",
+        lambda sql, on_error_stop=True: {"status": "Success", "stdout": "", "stderr": ""},
+    )
+    monkeypatch.setattr(mod, "_pages_occurrences_sql", lambda profiles: "-- corpus")
+    monkeypatch.setattr(mod, "_verify_stored", lambda profiles: "store verify: gone")
+    err, _warn = mod._store_profiles(profiles, verify=True)
+    assert err and "store verify: gone" in err

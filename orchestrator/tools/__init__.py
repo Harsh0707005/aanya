@@ -7,7 +7,10 @@ from pathlib import Path
 from .registry import all_schemas, execute, registered_names
 
 # Modules in this package that are infrastructure, not tools themselves.
-_NON_TOOL_MODULES = {"base", "registry"}
+# `instagram_harvest_runner` is the standalone OS process that drives the
+# instagram_profiles tool from the shell; the aanya process must not import it
+# as a tool (it also avoids the double-import under `python -m`).
+_NON_TOOL_MODULES = {"base", "registry", "instagram_harvest_runner"}
 
 # Source mtime of each tool module as last loaded, so an EDITED tool can be
 # picked up without restarting.

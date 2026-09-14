@@ -66,9 +66,14 @@ _AUTHOR_FROM_OG_URL_RE = re.compile(
     r"^https://www\.instagram\.com/([A-Za-z0-9._]+)/"
 )
 
-_WALK_HARD_CAP = 25
+# The walk has NO depth cap and NO profile-count cap. ``count`` of
+# None/""/0/"unlimited" means "keep hopping until cancelled or dead-ended".
+_WALK_HARD_CAP = None
 _PROFILE_READY_TIMEOUT_S = 25.0
 _DIALOG_READY_TIMEOUT_S = 12.0
+
+# Profiles buffered per S3 + Postgres flush (see _batch_size).
+_DEFAULT_BATCH_SIZE = 5
 
 # Reserved path segments that look like /username/ but aren't profiles.
 _NON_PROFILE_SEGMENTS = frozenset(
@@ -118,6 +123,24 @@ def _parse_bool(val: Any, default: bool) -> bool:
     if s in ("0", "false", "no", "off"):
         return False
     return default
+
+
+def _batch_size(val: Any = None) -> int:
+    """How many profiles to buffer before one S3 + Postgres flush.
+
+    Explicit argument wins, then INSTAGRAM_PROFILES_BATCH_SIZE, then the
+    default. Never returns < 1, so a bad value cannot disable flushing.
+    """
+    for raw in (val, os.environ.get("INSTAGRAM_PROFILES_BATCH_SIZE")):
+        if raw in (None, ""):
+            continue
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n
+    return _DEFAULT_BATCH_SIZE
 
 
 def _normalize_username(raw: str) -> str:
@@ -253,6 +276,248 @@ def _parse_profile_html(html: str, expected_username: str | None = None) -> dict
 
 
 # ---------------------------------------------------------------------------
+# Tab ownership — this harvest OWNS its own Instagram tab
+#
+# A separate scheduled job (the Ishita Gmail monitor) drives this same
+# automation browser. When it made a Gmail tab current between two of our
+# calls, our in-page session check ran against Gmail, read logged_in=false and
+# the tool falsely reported "browser is up but not signed in to Instagram".
+# The guard below re-asserts our own Instagram tab before EVERY browser
+# action, so another job's tab can never hijack our navigation or make us
+# misreport session state. Deterministic: MCP tab calls + DOM only.
+# ---------------------------------------------------------------------------
+
+_TAB_MARKER = "instagram.com"
+_TAB_HOME_URL = "https://www.instagram.com/"
+_own_tab_index: int | None = None
+_own_tab_url: str | None = None
+_tab_asserted_at: float = 0.0
+_TABS_LINE_RE = re.compile(
+    r"^\s*-\s*(\d+):\s*(\(current\)\s*)?\[(.*?)\]\((.*?)\)\s*$", re.M
+)
+
+
+def _tab_pinning_enabled() -> bool:
+    """On by default: tab theft is a live failure, not a hypothetical."""
+    return _parse_bool(os.environ.get("INSTAGRAM_PROFILES_PIN_TAB"), True)
+
+
+def _tab_assert_ttl() -> float:
+    """Seconds a successful tab assertion stays valid (0 = re-check every call)."""
+    raw = (os.environ.get("INSTAGRAM_PROFILES_TAB_ASSERT_TTL") or "").strip()
+    if raw == "":
+        return 1.5
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 1.5
+
+
+def _tab_state_path() -> Path:
+    raw = (os.environ.get("INSTAGRAM_PROFILES_TAB_STATE") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".aanya" / "instagram_harvest" / "tab.json"
+
+
+def _tab_load_state() -> None:
+    global _own_tab_index, _own_tab_url
+    try:
+        data = json.loads(_tab_state_path().read_text())
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict):
+        idx = data.get("tab_index")
+        if isinstance(idx, int) and idx >= 0:
+            _own_tab_index = idx
+        if data.get("url"):
+            _own_tab_url = str(data["url"])
+
+
+def _tab_remember(index: int, url: str) -> None:
+    """Remember which tab is ours (in memory + best effort on disk)."""
+    global _own_tab_index, _own_tab_url
+    if index >= 0:
+        _own_tab_index = index
+    _own_tab_url = url or _TAB_HOME_URL
+    try:
+        path = _tab_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "owner": "instagram_profiles",
+                    "tab_index": _own_tab_index,
+                    "url": _own_tab_url,
+                    "updated_at": time.time(),
+                },
+                indent=1,
+            )
+        )
+    except OSError:
+        pass
+
+
+def _parse_tabs_text(text: str) -> list[dict[str, Any]]:
+    """Parse ``browser_tabs`` list output, e.g. ``- 0: (current) [t](https://…)``."""
+    out: list[dict[str, Any]] = []
+    for m in _TABS_LINE_RE.finditer(text or ""):
+        out.append(
+            {
+                "index": int(m.group(1)),
+                "current": bool(m.group(2)),
+                "title": m.group(3),
+                "url": m.group(4),
+            }
+        )
+    return out
+
+
+def _raw_mcp(
+    tool_name: str, arguments: dict | None = None, *, timeout: float = 45.0
+) -> tuple[str | None, str | None]:
+    """Call the MCP directly. Used by the tab guard so it never re-enters it."""
+    bm = _browser_mod()
+    problem = bm.ensure_browser_reachable()
+    if problem:
+        return None, problem
+    try:
+        outcome = bm._server().call(tool_name, arguments or {}, timeout=timeout)
+    except Exception as exc:
+        return None, f"error: browser automation unavailable: {type(exc).__name__}: {exc}"
+    text = outcome.text or ""
+    if outcome.is_error:
+        return None, f"error: browser {tool_name} failed: {text[:800]}"
+    return text, None
+
+
+def _current_href() -> str | None:
+    """location.href of whatever page the automation browser is pointed at."""
+    text, err = _raw_mcp(
+        "browser_evaluate", {"function": "() => ({href: location.href})"}, timeout=30.0
+    )
+    if err:
+        return None
+    val = _coerce_evaluate_result((text or "").strip())
+    if isinstance(val, dict):
+        href = val.get("href")
+        return str(href) if href else None
+    if isinstance(val, str) and val.startswith("http"):
+        return val
+    return None
+
+
+def _claim_own_tab(*, force: bool = False) -> tuple[str | None, str | None]:
+    """Select (or open) OUR Instagram tab. Returns (href, error)."""
+    _tab_load_state()
+    text, err = _raw_mcp("browser_tabs", {"action": "list"}, timeout=30.0)
+    if err:
+        return None, err
+    ig_tabs = [
+        t for t in _parse_tabs_text(text or "") if _TAB_MARKER in (t.get("url") or "")
+    ]
+
+    target: dict[str, Any] | None = None
+    if not force and _own_tab_index is not None:
+        for t in ig_tabs:
+            if t["index"] == _own_tab_index:
+                target = t
+                break
+    if target is None and _own_tab_url:
+        for t in ig_tabs:
+            if (t.get("url") or "").rstrip("/") == _own_tab_url.rstrip("/"):
+                target = t
+                break
+    if target is None and ig_tabs:
+        target = ig_tabs[-1]
+
+    created = False
+    if target is None:
+        _new, nerr = _raw_mcp(
+            "browser_tabs", {"action": "new", "url": _TAB_HOME_URL}, timeout=45.0
+        )
+        if nerr:
+            return None, nerr
+        created = True
+        text2, err2 = _raw_mcp("browser_tabs", {"action": "list"}, timeout=30.0)
+        if err2:
+            return None, err2
+        ig_tabs = [
+            t
+            for t in _parse_tabs_text(text2 or "")
+            if _TAB_MARKER in (t.get("url") or "")
+        ]
+        if not ig_tabs:
+            return None, "error: could not open an Instagram tab in the automation browser"
+        target = ig_tabs[-1]
+
+    if not created:
+        _sel, serr = _raw_mcp(
+            "browser_tabs", {"action": "select", "index": target["index"]}, timeout=30.0
+        )
+        if serr:
+            return None, serr
+
+    href = _current_href()
+    if not href or _TAB_MARKER not in href:
+        # The select did not stick (another job flipped it under us) — retry
+        # once on a fresh list, then fail loudly instead of acting on a
+        # stranger's tab.
+        text3, err3 = _raw_mcp("browser_tabs", {"action": "list"}, timeout=30.0)
+        if err3:
+            return None, err3
+        ig_tabs = [
+            t
+            for t in _parse_tabs_text(text3 or "")
+            if _TAB_MARKER in (t.get("url") or "")
+        ]
+        if not ig_tabs:
+            return None, "error: no Instagram tab available in the automation browser"
+        retry = ig_tabs[-1]
+        _sel2, serr2 = _raw_mcp(
+            "browser_tabs", {"action": "select", "index": retry["index"]}, timeout=30.0
+        )
+        if serr2:
+            return None, serr2
+        href = _current_href()
+        if not href or _TAB_MARKER not in href:
+            return None, (
+                "error: could not make our Instagram tab current in the automation "
+                f"browser (current page is {href or 'unknown'})"
+            )
+        target = retry
+
+    _tab_remember(target["index"], href)
+    return href, None
+
+
+def _assert_own_tab(*, purpose: str = "") -> str | None:
+    """Guarantee the browser is on OUR Instagram tab before we act. None == ok.
+
+    Returns an error string when ownership could not be established, so a
+    caller never mistakes "browser state unknown" for "not signed in".
+    """
+    global _own_tab_url, _tab_asserted_at
+    if not _tab_pinning_enabled():
+        return None
+    now = time.monotonic()
+    if _tab_asserted_at and (now - _tab_asserted_at) < _tab_assert_ttl():
+        return None
+    href = _current_href()
+    if href and _TAB_MARKER in href:
+        if _own_tab_url != href:
+            _tab_remember(_own_tab_index if _own_tab_index is not None else -1, href)
+        _tab_asserted_at = time.monotonic()
+        return None
+    claimed, err = _claim_own_tab(force=True)
+    if err:
+        return err
+    _tab_asserted_at = time.monotonic()
+    _ = (claimed, purpose)
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Browser drive — Playwright MCP (same Chrome as browser_mcp)
 # ---------------------------------------------------------------------------
 
@@ -274,6 +539,13 @@ def _browser_call(
     problem = bm.ensure_browser_reachable()
     if problem:
         return None, problem
+    if tool_name in ("browser_navigate", "browser_evaluate"):
+        # Own our tab BEFORE acting. Another scheduled job sharing this browser
+        # must never make us navigate its tab, nor make our session check read
+        # a stranger's page.
+        guard_err = _assert_own_tab(purpose=tool_name)
+        if guard_err:
+            return None, guard_err
     try:
         outcome = bm._server().call(tool_name, arguments or {}, timeout=timeout)
     except Exception as exc:  # mcp_client.MCPServerError and friends
@@ -901,10 +1173,13 @@ def _s3_client():
 
 
 def _upload_image(profile: dict[str, Any]) -> str | None:
-    """Upload profile["_image_data"] to S3. Returns an error string, or None on success.
+    """Upload profile["_image_data"] to S3 and CONFIRM the object is there.
 
-    Missing bytes with a claimed ``s3_key`` is an error (never silently skip) —
-    that used to let Postgres rows point at objects that were never uploaded.
+    Returns an error string, or None on success. Missing bytes with a claimed
+    ``s3_key`` is an error (never silently skip) — that used to let Postgres
+    rows point at objects that were never uploaded. After the put we HEAD the
+    object again and compare byte size, so "uploaded" is a verified fact, not
+    an assumption about a call that returned without raising.
     """
     data = profile.pop("_image_data", None)
     key = profile.get("s3_key")
@@ -916,20 +1191,19 @@ def _upload_image(profile: dict[str, Any]) -> str | None:
     mime = profile.get("image_mime") or "image/jpeg"
     try:
         client = _s3_client()
+        already = False
         try:
-            client.head_object(Bucket=bucket, Key=key)
-            return None
-        except Exception as exc:
-            code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
-            msg = str(exc).lower()
-            if code not in ("404", "NoSuchKey", "NotFound") and "404" not in msg and "not found" not in msg:
-                pass
-        client.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=data,
-            ContentType=mime,
-        )
+            head = client.head_object(Bucket=bucket, Key=key)
+            already = int(head.get("ContentLength") or 0) == len(data)
+        except Exception:
+            already = False
+        if not already:
+            client.put_object(Bucket=bucket, Key=key, Body=data, ContentType=mime)
+        head = client.head_object(Bucket=bucket, Key=key)
+        size = int(head.get("ContentLength") or 0)
+        if size != len(data):
+            return f"S3 verify failed: {key} holds {size} bytes, expected {len(data)}"
+        profile["s3_verified_bytes"] = size
         return None
     except Exception as exc:
         return f"S3 upload failed: {type(exc).__name__}: {exc}"
@@ -1223,12 +1497,76 @@ def _pages_occurrences_sql(profiles: list[dict[str, Any]]) -> str:
     return "\n".join(stmts)
 
 
-def _store_profiles(profiles: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+def _verify_stored(profiles: list[dict[str, Any]]) -> str | None:
+    """Read the rows back after a write. None == every row is really there.
+
+    A profile is never reported as stored on the strength of the write call
+    alone: the row is SELECTed again and its sha256/byte count compared with
+    what we intended to write.
+    """
+    names = [p.get("username") for p in profiles if p.get("username")]
+    if not names:
+        return None
+    where = ", ".join(f"lower({_sql_str(n)})" for n in names)
+    try:
+        rows = _ssm_query_json(
+            "SELECT username, has_image, image_sha256, image_bytes "
+            "FROM image_harvest.instagram_profiles "
+            f"WHERE lower(username) IN ({where})"
+        )
+    except Exception as exc:
+        msg = f"store verify FAILED ({type(exc).__name__}: {exc}) — rows unconfirmed"
+        for p in profiles:
+            if not p.get("store_error"):
+                p["store_error"] = msg
+        return msg
+
+    got = {str(r.get("username") or "").lower(): r for r in (rows or [])}
+    problems: list[str] = []
+    for p in profiles:
+        uname = str(p.get("username") or "")
+        row = got.get(uname.lower())
+        if row is None:
+            problems.append(f"@{uname}: no row after write")
+            p["store_error"] = "row missing after DB write"
+            continue
+        if p.get("has_image"):
+            want_sha = (p.get("image_sha256") or "").strip().lower()
+            have_sha = str(row.get("image_sha256") or "").strip().lower()
+            want_bytes = int(p.get("image_bytes") or 0)
+            have_bytes = int(row.get("image_bytes") or 0)
+            if want_sha and have_sha != want_sha:
+                problems.append(f"@{uname}: image_sha256 mismatch after write")
+                p["store_error"] = "image_sha256 mismatch after write"
+            elif have_bytes != want_bytes:
+                problems.append(
+                    f"@{uname}: image_bytes {have_bytes} != {want_bytes} after write"
+                )
+                p["store_error"] = f"image_bytes {have_bytes} != {want_bytes}"
+            elif int(p.get("s3_verified_bytes") or 0) != want_bytes:
+                problems.append(
+                    f"@{uname}: S3 object not verified ({p.get('s3_key')})"
+                )
+                p["store_error"] = "S3 object not verified after upload"
+    if problems:
+        return "store verify: " + "; ".join(problems)
+    return None
+
+
+def _store_profiles(
+    profiles: list[dict[str, Any]],
+    *,
+    verify: bool = False,
+) -> tuple[str | None, str | None]:
     """Upload images then upsert Postgres rows.
 
     A profile whose S3 upload fails is NOT written to Postgres (avoids dangling
     ``s3_key`` rows). Failures are returned as a clear per-profile error string
     so callers surface them in tool output instead of silently claiming success.
+
+    ``verify=True`` additionally reads every row back (``_verify_stored``) and
+    refuses to let a missing/mismatched row count as stored — the tool's own
+    call paths pass ``verify=True``.
     """
     if not profiles:
         return None, None
@@ -1273,14 +1611,18 @@ def _store_profiles(profiles: list[dict[str, Any]]) -> tuple[str | None, str | N
     except Exception as exc:
         warning = f"corpus pages/occurrences write warning: {type(exc).__name__}: {exc}"
 
-    err_out = None
+    problems: list[str] = []
     if upload_failures:
-        err_out = (
+        problems.append(
             f"{len(upload_failures)} of {len(profiles)} profile(s) not stored "
-            f"(S3 upload failed); {len(ok)} stored. Failures: "
+            f"(S3 upload failed); {len(ok)} written. Failures: "
             + "; ".join(upload_failures)
         )
-    return err_out, warning
+    if verify:
+        verify_err = _verify_stored(ok)
+        if verify_err:
+            problems.append(verify_err)
+    return (" | ".join(problems) if problems else None), warning
 
 
 # ---------------------------------------------------------------------------
@@ -1412,7 +1754,7 @@ def _extract_one(
     profile = _resolve_picture(parsed, username=u, hd_image=hd_image)
 
     if store:
-        err, warn = _store_profiles([profile])
+        err, warn = _store_profiles([profile], verify=True)
         if err:
             profile["store_error"] = err
         if warn:
@@ -1507,6 +1849,7 @@ def _act_extract_many(
     pacing_seconds: Any = 3,
     limit: Any = 25,
     store: Any = True,
+    batch_size: Any = None,
     cancel_event: Any = None,
 ) -> str:
     names: list[str] = []
@@ -1553,6 +1896,7 @@ def _act_extract_many(
 
     do_store = _parse_bool(store, True)
     do_hd = _parse_bool(hd_image, True)
+    batch = _batch_size(batch_size)
 
     sess_err = _ensure_ig_session()
     if sess_err:
@@ -1560,8 +1904,26 @@ def _act_extract_many(
 
     successes: list[dict[str, Any]] = []
     failures: list[str] = []
+    store_errors: list[str] = []
+    store_warn: str | None = None
+    buffer: list[dict[str, Any]] = []
+    flushes = 0
+
+    def flush() -> None:
+        nonlocal flushes, store_warn
+        if not buffer:
+            return
+        err, warn = _store_profiles(buffer, verify=True)
+        flushes += 1
+        if err:
+            store_errors.append(err)
+        if warn:
+            store_warn = warn
+        buffer.clear()
+
     for i, name in enumerate(names):
         if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            flush()
             return "(cancelled)"
         result = _extract_one(
             name,
@@ -1577,13 +1939,17 @@ def _act_extract_many(
                 break
         else:
             successes.append(result)
+            if do_store:
+                buffer.append(result)
+                if len(buffer) >= batch:
+                    flush()
         if i < len(names) - 1 and pace > 0:
             if _pace_sleep(pace, cancel_event):
+                flush()
                 return "(cancelled)"
 
-    store_err = store_warn = None
-    if do_store and successes:
-        store_err, store_warn = _store_profiles(successes)
+    if do_store:
+        flush()  # trailing partial batch
     # Never leak raw image bytes into tool text output
     for p in successes:
         p.pop("_image_data", None)
@@ -1591,15 +1957,17 @@ def _act_extract_many(
     stored_ok = sum(1 for p in successes if do_store and not p.get("store_error"))
     lines = [
         f"extract_many: {len(successes)} ok, {len(failures)} failed "
-        f"(of {len(names)} requested, limit={lim})",
+        f"(of {len(names)} requested, limit={lim}, batch_size={batch}, flushes={flushes})",
     ]
-    if store_err:
-        lines.append(f"STORE ERROR: {store_err}")
-    if do_store and successes and not store_err:
-        lines.append(f"stored: yes (batched SSM write, {stored_ok} profile(s))")
-    elif do_store and successes and store_err and stored_ok:
+    for e in store_errors:
+        lines.append(f"STORE ERROR: {e}")
+    if do_store and successes and not store_errors:
         lines.append(
-            f"stored: partial ({stored_ok} of {len(successes)} profile(s) written)"
+            f"stored: yes (batched S3 + SSM write, verified, {stored_ok} profile(s))"
+        )
+    elif do_store and successes and store_errors and stored_ok:
+        lines.append(
+            f"stored: partial ({stored_ok} of {len(successes)} profile(s) verified)"
         )
     elif not do_store:
         lines.append("stored: no")
@@ -1619,23 +1987,55 @@ def _act_extract_many(
     return "\n".join(lines)
 
 
+def _parse_walk_count(raw: Any) -> int | None:
+    """None means UNBOUNDED. Accepts 5 / "5" / "" / None / 0 / "unlimited"."""
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if s in ("", "0", "unlimited", "inf", "infinite", "none", "all", "forever"):
+        return None
+    try:
+        n = int(float(s))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _flush_buffer(buffer: list[dict[str, Any]], *, verify: bool = True) -> str | None:
+    """Store one batch: picture bytes to S3, metadata to Postgres, read back.
+
+    Returns a loud per-profile failure report, or None when every profile in the
+    batch is confirmed present in BOTH S3 and Postgres. Callers must surface it.
+    """
+    if not buffer:
+        return None
+    err, _warn = _store_profiles(buffer, verify=verify)
+    for p in buffer:
+        p.pop("_image_data", None)
+    return err
+
+
 def _act_walk(
     start_username: str = "",
     count: Any = 5,
     pacing_seconds: Any = 4,
     hd_image: Any = True,
     store: Any = True,
+    batch_size: Any = None,
     cancel_event: Any = None,
 ) -> str:
+    """Chain-walk profile → profile through the live rendered page.
+
+    ``count`` of None/0/"unlimited" means NO cap: keep hopping until cancelled
+    or the chain dead-ends. Writes are buffered and flushed every ``batch_size``
+    profiles and once more on the way out, so a long walk is not one S3 +
+    Postgres round trip per profile.
+    """
     start = _normalize_username(start_username)
     if not start:
         return "error: walk requires start_username"
 
-    try:
-        n = int(count) if count not in (None, "") else 5
-    except (TypeError, ValueError):
-        n = 5
-    n = max(1, min(n, _WALK_HARD_CAP))
+    n = _parse_walk_count(count)
 
     try:
         pace = float(pacing_seconds) if pacing_seconds not in (None, "") else 4.0
@@ -1645,6 +2045,7 @@ def _act_walk(
 
     do_store = _parse_bool(store, True)
     do_hd = _parse_bool(hd_image, True)
+    batch = _batch_size(batch_size)
 
     sess_err = _ensure_ig_session()
     if sess_err:
@@ -1656,25 +2057,55 @@ def _act_walk(
     current = start
     hop_used = "start"
     stop_reason = None
+    buffer: list[dict[str, Any]] = []
+    store_errors: list[str] = []
+    flushes = 0
 
-    for step in range(n):
+    def flush() -> None:
+        nonlocal flushes
+        if not buffer:
+            return
+        err = _flush_buffer(buffer, verify=True)
+        flushes += 1
+        if err:
+            store_errors.append(err)
+        by_name = {str(p.get("username") or "").lower(): p for p in buffer}
+        for e in trail:
+            p = by_name.get(str(e.get("username") or "").lower())
+            if p is None:
+                continue
+            if p.get("store_error"):
+                e["store_error"] = p["store_error"]
+                e["stored"] = False
+            elif e.get("ok"):
+                e["stored"] = True
+        buffer.clear()
+
+    step = 0
+    while True:
+        if n is not None and step >= n:
+            stop_reason = "count_reached"
+            break
         if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            flush()
             return "(cancelled)"
         if current.lower() in visited:
             skipped.append(f"@{current}: already visited (dedup)")
             stop_reason = "dedup_exhausted"
             break
         visited.add(current.lower())
+        step += 1
 
         result = _extract_one(
             current,
             hd_image=do_hd,
-            store=do_store,
+            store=False,
+            keep_image_data=do_store,
             skip_session_check=True,
         )
 
         entry: dict[str, Any] = {
-            "step": step + 1,
+            "step": step,
             "username": current,
             "hop": hop_used,
             "ok": "error" not in result,
@@ -1705,11 +2136,14 @@ def _act_walk(
                 "user_id": result.get("user_id"),
             }
         )
-        if result.get("store_error"):
-            entry["store_error"] = result["store_error"]
         trail.append(entry)
 
-        if step >= n - 1:
+        if do_store:
+            buffer.append(result)
+            if len(buffer) >= batch:
+                flush()
+
+        if n is not None and step >= n:
             stop_reason = "count_reached"
             break
 
@@ -1726,15 +2160,24 @@ def _act_walk(
         hop_used = hop_kind
         current = nxt
         if _pace_sleep(pace, cancel_event):
+            flush()
             return "(cancelled)"
 
+    flush()
+
     lines = [
-        f"walk: start=@{start} requested={n} visited={len(trail)} "
-        f"stop={stop_reason or 'done'}",
+        f"walk: start=@{start} requested={n if n is not None else 'unlimited'} "
+        f"visited={len(trail)} stop={stop_reason or 'done'} "
+        f"batch_size={batch} flushes={flushes}",
         f"mechanism: Playwright MCP (browser_navigate / browser_evaluate clicks)",
-        "",
-        "trail:",
     ]
+    if do_store:
+        lines.append(
+            f"stored: {sum(1 for e in trail if e.get('stored'))} of {len(trail)} "
+            "profile(s) verified in S3 + Postgres"
+        )
+    lines.append("")
+    lines.append("trail:")
     for e in trail:
         status = "ok" if e.get("ok") else f"FAIL:{e.get('error')}"
         lines.append(
@@ -1747,6 +2190,10 @@ def _act_walk(
             lines.append(f"      {e['message']}")
         if e.get("store_error"):
             lines.append(f"      STORE ERROR: {e['store_error']}")
+    if store_errors:
+        lines.append("")
+        lines.append("STORE ERRORS (batch writes that did NOT verify):")
+        lines.extend(f"  {s}" for s in store_errors)
     if skipped:
         lines.append("")
         lines.append("skipped:")
@@ -1919,6 +2366,7 @@ def _instagram_profiles(
     file_path: str = "",
     hd_image: Any = True,
     store: Any = True,
+    batch_size: Any = None,
     pacing_seconds: Any = 3,
     count: Any = 5,
     limit: Any = 50,
@@ -1943,6 +2391,7 @@ def _instagram_profiles(
                 pacing_seconds=pacing_seconds,
                 limit=limit if limit not in (None, "") else 25,
                 store=store,
+                batch_size=batch_size,
                 cancel_event=cancel_event,
             )
         if act == "walk":
@@ -1952,6 +2401,7 @@ def _instagram_profiles(
                 pacing_seconds=pacing_seconds if pacing_seconds not in (None, "") else 4,
                 hd_image=hd_image,
                 store=store,
+                batch_size=batch_size,
                 cancel_event=cancel_event,
             )
         if act == "get_profile":
@@ -2042,7 +2492,17 @@ register(
                 "count": {
                     "type": "integer",
                     "description": (
-                        "walk: how many profiles to visit (default 5, hard cap 25)."
+                        "walk: how many profiles to visit (default 5). 0 or "
+                        "'unlimited' means NO cap — keep hopping until cancelled "
+                        "or the chain dead-ends."
+                    ),
+                },
+                "batch_size": {
+                    "type": "integer",
+                    "description": (
+                        "Profiles buffered per S3 + Postgres flush for walk / "
+                        "extract_many (default 5). A flush also runs at the end, "
+                        "so nothing is lost on exit."
                     ),
                 },
                 "limit": {
