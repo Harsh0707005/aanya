@@ -47,6 +47,7 @@ import fcntl
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 import traceback
@@ -530,6 +531,62 @@ def run(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# detached launch
+# ---------------------------------------------------------------------------
+
+
+def detach(argv: list[str]) -> int:
+    """Re-exec this runner as a truly detached session leader.
+
+    macOS has no ``setsid`` binary, so the detachment is done here with
+    ``start_new_session=True``: the child gets its own session and process
+    group, its stdio goes to the log file, and it is reparented to launchd when
+    this short-lived parent exits — so it survives the shell, the task and the
+    terminal that launched it.
+    """
+    log_path = Path(_log_path())
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    child_argv = [
+        sys.executable,
+        "-u",
+        "-m",
+        "orchestrator.tools.instagram_harvest_runner",
+    ] + [a for a in argv if a != "--detach"]
+    try:
+        with open(log_path, "a", buffering=1) as logf:
+            proc = subprocess.Popen(
+                child_argv,
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=os.environ.copy(),
+                close_fds=True,
+            )
+    except OSError as exc:
+        print(f"error: could not detach: {type(exc).__name__}: {exc}")
+        return 1
+    try:
+        _pid_path().write_text(str(proc.pid))
+    except OSError:
+        pass
+    print(f"detached runner pid={proc.pid} log={log_path}")
+    # Give it a moment to prove it stayed up (bad env, no seed, lock held …).
+    time.sleep(4)
+    if _pid_alive(proc.pid):
+        print("runner is alive and walking")
+        return 0
+    print(f"error: detached runner exited immediately — tail of {log_path}:")
+    try:
+        for line in log_path.read_text(errors="replace").splitlines()[-15:]:
+            print("  " + line)
+    except OSError:
+        pass
+    return 1
+
+
+# ---------------------------------------------------------------------------
 # status / stop
 # ---------------------------------------------------------------------------
 
@@ -646,6 +703,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--state-dir", default="", help=f"Override ${STATE_DIR_ENV}")
     parser.add_argument("--log-file", default="", help="Where stdout is being logged (informational)")
+    parser.add_argument(
+        "--detach",
+        action="store_true",
+        help="Re-exec in a new session (fully detached) and return immediately",
+    )
     parser.add_argument("--status", action="store_true", help="Show runner + harvest state")
     parser.add_argument("--stop", action="store_true", help="Stop the runner cleanly via its pidfile")
     return parser
@@ -664,6 +726,8 @@ def main(argv: list[str] | None = None) -> int:
         return status()
     if args.stop:
         return stop_runner()
+    if args.detach:
+        return detach(argv if argv is not None else sys.argv[1:])
     return run(args)
 
 

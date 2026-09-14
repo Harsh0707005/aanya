@@ -56,19 +56,23 @@ else
   echo "  args:      (none — resuming from state; pass --start-username on a first launch)"
 fi
 
-setsid nohup "$PYTHON" -u -m orchestrator.tools.instagram_harvest_runner \
-  --log-file "$LOG_FILE" "$@" >>"$LOG_FILE" 2>&1 </dev/null &
-pid=$!
-echo "$pid" >"$PID_FILE"
+# Detached launch: the runner re-execs itself with start_new_session=True (its
+# own session + process group, stdio to the log file), so it survives this
+# shell, the task and the terminal. macOS has no `setsid`; --detach is portable.
+if ! "$PYTHON" -u -m orchestrator.tools.instagram_harvest_runner \
+  --log-file "$LOG_FILE" --detach "$@"; then
+  echo "error: could not start the detached runner — tail of $LOG_FILE:"
+  tail -n 30 "$LOG_FILE" 2>/dev/null || true
+  rm -f "$PID_FILE"
+  exit 1
+fi
 
-sleep 3
-if kill -0 "$pid" 2>/dev/null; then
+pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+if [[ -n "${pid:-}" ]] && kill -0 "$pid" 2>/dev/null; then
   echo "started pid=$pid log=$LOG_FILE"
   echo "status: $AANYA_ROOT/orchestrator/tools/scripts/instagram_harvest_status.sh"
   echo "stop:   $AANYA_ROOT/orchestrator/tools/scripts/instagram_harvest_stop.sh"
 else
-  echo "error: runner exited immediately — tail of $LOG_FILE:"
-  tail -n 30 "$LOG_FILE" 2>/dev/null || true
-  rm -f "$PID_FILE"
+  echo "error: no live runner pid in $PID_FILE"
   exit 1
 fi
