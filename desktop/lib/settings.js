@@ -12,6 +12,7 @@ const DEFAULTS = {
   activityOpen: false,
   sidebarWidth: 260,
   lastConversationId: null,
+  mode: 'chat', // 'chat' | 'office'
   window: { x: undefined, y: undefined, width: 1180, height: 760 },
 };
 

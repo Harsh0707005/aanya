@@ -239,6 +239,11 @@ function buildMenu() {
           accelerator: 'Shift+CmdOrCtrl+A',
           click: () => sendToRenderer('menu:action', 'toggle-activity'),
         },
+        {
+          label: 'Toggle Office',
+          accelerator: 'Shift+CmdOrCtrl+O',
+          click: () => sendToRenderer('menu:action', 'toggle-office'),
+        },
         { type: 'separator' },
         {
           label: 'Theme',
@@ -432,7 +437,7 @@ function registerIpc() {
     if (!patch || typeof patch !== 'object') throw new Error('bad payload');
     const allowed = [
       'serverUrl', 'token', 'theme', 'fontSize', 'sidebarOpen',
-      'activityOpen', 'sidebarWidth', 'lastConversationId',
+      'activityOpen', 'sidebarWidth', 'lastConversationId', 'mode',
     ];
     let reconnect = false;
     for (const k of Object.keys(patch)) {
@@ -470,6 +475,10 @@ function registerIpc() {
     if (patch.sidebarWidth !== undefined) settings.sidebarWidth = Number(patch.sidebarWidth) || 260;
     if (patch.lastConversationId !== undefined) {
       settings.lastConversationId = patch.lastConversationId;
+    }
+    if (patch.mode !== undefined) {
+      if (!['chat', 'office'].includes(patch.mode)) throw new Error('bad mode');
+      settings.mode = patch.mode;
     }
     persistSettings();
 

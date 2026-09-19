@@ -84,6 +84,7 @@
 
     state.settings = await window.aanya.settingsGet();
     applySettings(state.settings);
+    initOffice(state.settings);
 
     const health = await window.aanya.serverHealth();
     handleHealth(health);
@@ -104,17 +105,42 @@
     $('#btn-theme').innerHTML = Icons.theme();
     $('#btn-activity').insertAdjacentHTML('afterbegin', Icons.activity());
     $('#btn-sidebar-toggle').innerHTML = Icons.sidebar();
+    $('#btn-office-sidebar-toggle').innerHTML = Icons.sidebar();
+    $('#btn-office').innerHTML = Icons.office();
+    $('#office-send').innerHTML = Icons.send();
     $('#btn-send').innerHTML = Icons.send();
     $('#btn-stop').innerHTML = Icons.stop();
     $('#search-icon').innerHTML = Icons.search();
   }
 
+  let officeReady = false;
   function applySettings(s) {
     state.settings = s;
     document.documentElement.style.setProperty('--font-chat', (s.fontSize || 15) + 'px');
     document.getElementById('app').classList.toggle('sidebar-collapsed', !s.sidebarOpen);
     document.getElementById('app').classList.toggle('activity-collapsed', !s.activityOpen);
     applyTheme(s.theme);
+  }
+
+  function initOffice(s) {
+    if (!window.AanyaOffice || officeReady) return;
+    officeReady = true;
+    AanyaOffice.init({
+      currentConversationId: () => state.currentId,
+      createConversation: async (title) => {
+        const created = await api('POST', '/conversations', { body: { title } });
+        state.conversations.unshift({
+          id: created.id,
+          title: created.title || title,
+          updated_at: new Date().toISOString(),
+          kind: 'conversation',
+        });
+        renderConvoList();
+        return created.id;
+      },
+      toast,
+    });
+    if (s.mode === 'office') toggleOffice(true);
   }
 
   function applyTheme(theme) {
@@ -128,6 +154,9 @@
     $('#btn-settings').addEventListener('click', () => openSettings());
     $('#btn-theme').addEventListener('click', cycleTheme);
     $('#btn-activity').addEventListener('click', () => toggleActivity());
+    $('#btn-office').addEventListener('click', () => toggleOffice());
+    $('#btn-office-back').addEventListener('click', () => toggleOffice(false));
+    $('#btn-office-sidebar-toggle').addEventListener('click', () => toggleSidebar(true));
     $('#btn-sidebar-toggle').addEventListener('click', () => toggleSidebar(true));
     $('#btn-send').addEventListener('click', () => sendMessage());
     $('#btn-stop').addEventListener('click', () => abortCurrentStream());
@@ -269,6 +298,7 @@
       case 'settings': openSettings(); break;
       case 'toggle-sidebar': toggleSidebar(); break;
       case 'toggle-activity': toggleActivity(); break;
+      case 'toggle-office': toggleOffice(); break;
       case 'focus-search': $('#convo-filter').focus(); break;
       case 'focus-composer': $('#composer-input').focus(); break;
       case 'rename-current': if (state.currentId) renameConversation(state.currentId); break;
@@ -1188,6 +1218,10 @@
 
   function handleWsEvent(ev) {
     if (!ev || !ev.type) return;
+    if (window.AanyaOffice) {
+      try { AanyaOffice.handleWsEvent(ev); } catch (err) { console.error('office', err); }
+    }
+    if (ev.type === 'aanya') return;
     if (ev.type === 'snapshot') {
       state.tasks.clear();
       for (const t of ev.tasks || []) {
@@ -1407,6 +1441,17 @@
   function toggleSidebar(forceOpen) {
     const open = forceOpen === true ? true : !state.settings.sidebarOpen;
     window.aanya.settingsSet({ sidebarOpen: open }).then(applySettings);
+  }
+
+  // ── Office mode ──────────────────────────────────────────────
+  function toggleOffice(force) {
+    const app = document.getElementById('app');
+    const on = force === undefined ? !app.classList.contains('mode-office') : !!force;
+    app.classList.toggle('mode-office', on);
+    $('#btn-office').classList.toggle('active', on);
+    if (window.AanyaOffice) AanyaOffice.setVisible(on);
+    window.aanya.settingsSet({ mode: on ? 'office' : 'chat' }).catch(() => {});
+    if (!on) $('#composer-input').focus();
   }
 
   function toggleActivity(forceOpen) {

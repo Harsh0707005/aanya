@@ -36,6 +36,7 @@
         <button type="button" class="sidebar-toggle" id="btn-sidebar-toggle" title="Show sidebar"></button>
         <div class="chat-title" id="chat-title">aanya</div>
         <span class="processing-label" id="processing-label">aanya is working…</span>
+        <button type="button" class="header-btn" id="btn-office" title="Office (⇧⌘O)"></button>
         <button type="button" class="header-btn" id="btn-activity" title="Activity (⇧⌘A)">
           <span id="activity-badge" class="badge" hidden>0</span>
         </button>
@@ -53,6 +54,40 @@
           <textarea id="composer-input" rows="1" placeholder="Message aanya…" autocomplete="off"></textarea>
           <button type="button" class="send-btn" id="btn-send" title="Send" disabled></button>
           <button type="button" class="stop-btn" id="btn-stop" title="Stop watching"></button>
+        </div>
+      </div>
+    </main>
+
+    <main id="office">
+      <div class="chat-header office-header">
+        <button type="button" class="sidebar-toggle" id="btn-office-sidebar-toggle" title="Show sidebar"></button>
+        <div class="chat-title">Office</div>
+        <span class="office-status" id="office-status">no workers · aanya is free</span>
+        <button type="button" class="header-btn office-back" id="btn-office-back" title="Back to chat (⇧⌘O)">Chat</button>
+      </div>
+      <div class="office-body">
+        <div class="office-scene" id="office-scene">
+          <canvas id="office-canvas" aria-label="aanya's office: click a character to talk to it"></canvas>
+          <div class="office-legend">Click aanya or a worker to talk to them</div>
+          <div class="office-hover" id="office-hover" hidden></div>
+        <aside class="office-panel office-pop" id="office-panel" hidden>
+          <div class="office-panel-head">
+            <div class="office-panel-titles">
+              <div class="office-panel-title" id="office-panel-title">aanya</div>
+              <div class="office-panel-sub" id="office-panel-sub"></div>
+            </div>
+            <button type="button" class="office-cancel" id="office-cancel" title="Cancel this task" hidden>Cancel</button>
+            <button type="button" class="office-close" id="office-panel-close" title="Close">×</button>
+          </div>
+          <div class="office-panel-body" id="office-panel-body"></div>
+          <div class="office-composer-wrap">
+            <div class="composer office-composer">
+              <textarea id="office-input" rows="1" placeholder="Message aanya…" autocomplete="off"></textarea>
+              <button type="button" class="tell-btn" id="office-tell" title="Send as a direction to the worker (it reads it before its next step)" hidden>Tell worker</button>
+              <button type="button" class="send-btn" id="office-send" title="Ask"></button>
+            </div>
+          </div>
+        </aside>
         </div>
       </div>
     </main>
@@ -135,6 +170,7 @@
 
   <script src="icons.js"></script>
   <script src="markdown.js"></script>
+  <script src="office.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

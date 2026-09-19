@@ -36,6 +36,17 @@ cd /Users/harshmaster/Desktop/Projects/agent
 - Conversation history: sidebar list w/ search filter, open/rename/delete,
   message history hydrate from `GET /conversations/{id}/messages`.
 - Persisted window state, last conversation, sidebar/activity open state.
+- Office mode (⇧⌘O or the header button): a 2D office (wood floor, windows,
+  plants, coffee corner, swivel chairs) where every
+  background worker walks in and sits at a desk while its task runs, with
+  done/failed/cancelled badges, and aanya at her own desk napping, working,
+  or wandering over to check on workers. Click aanya for chat, click a
+  worker for a floating popover with its live status/log plus "Ask" (routed
+  to that task's conversation) and "Tell worker" (`POST /tasks/{id}/thought`);
+  hover for a mini-card. Workers show thought bubbles derived from their live
+  progress lines, and aanya's desk visits become a short exchange composed
+  from what the worker is actually doing. Driven by the same `/ws` events as
+  the activity panel (`renderer/office.js`).
 - Theme: dark (default) / light / system — monochrome palette, no loud colors.
   Theme also drives Electron native UI via `nativeTheme.themeSource`.
 

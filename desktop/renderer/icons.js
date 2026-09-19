@@ -27,5 +27,6 @@
     sidebar: () => svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>'),
     more: () => svg('<circle cx="6" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.2" fill="currentColor" stroke="none"/>'),
     stop: () => svg('<rect x="7" y="7" width="10" height="10" rx="1.5"/>'),
+    office: () => svg('<rect x="3" y="10" width="18" height="4" rx="1"/><path d="M6 14v6M18 14v6M9 10V6h6v4M12 4v2"/>'),
   };
 })(typeof window !== 'undefined' ? window : globalThis);
