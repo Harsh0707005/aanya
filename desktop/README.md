@@ -12,6 +12,14 @@ present at the repo root (supplies `AANYA_API_TOKEN` on first run; the token is
 stored in the app's userData after that).
 
 ```sh
+aanya-desktop    # one command: starts the backend (aanya-server, with the
+                 # scheduler thread) on 8010 AND the app;
+                 # closing the window (or Ctrl+C) stops both, nothing left behind
+```
+
+Or by hand, app only (needs a backend already running):
+
+```sh
 cd /Users/harshmaster/Desktop/Projects/agent/desktop
 npm start        # or: ./node_modules/.bin/electron .
 ```

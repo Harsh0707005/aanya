@@ -610,8 +610,10 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  // macOS: keep alive
-  if (process.platform !== 'darwin') {
+  // macOS convention is to keep the app alive with no windows. When we were
+  // started by `aanya-desktop` (which also owns the backend and tears both
+  // down together), closing the window is the user closing the app.
+  if (process.platform !== 'darwin' || process.env.AANYA_DESKTOP_QUIT_ON_CLOSE === '1') {
     app.quit();
   }
 });
