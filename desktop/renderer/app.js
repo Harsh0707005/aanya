@@ -15,6 +15,12 @@
     offset: 0,
     filter: '',
     currentId: null,
+    // Bumped every time the visible conversation changes (newChat / openConversation).
+    // sendMessage() captures this before any await; if it's moved on by the time
+    // a network round trip resolves (the user switched views while we were still
+    // creating a new conversation), we must NOT go on to hijack whatever they're
+    // now looking at — see sendMessage()'s use of it below.
+    viewToken: 0,
     messages: [], // hydrated exchange pairs for current convo
     processing: false,
     loadingList: false,
@@ -25,6 +31,12 @@
     streams: new Map(), // requestId -> { conversationId, messageEl, answered, startedAt, steps }
     liveLines: [],
     tasks: new Map(), // id -> summary
+    // taskId -> conversationId, learned from any event that names both.
+    // Authoritative regardless of which process/session first created that
+    // LOCAL task id — local ids (t1, t2, ...) reset and collide across a
+    // server restart, so DOM presence alone isn't a safe way to decide a
+    // live update belongs to the conversation currently on screen.
+    taskOwners: new Map(),
     activityUnread: 0,
     activityTab: 'live',
     ctxConvoId: null,
@@ -417,6 +429,7 @@
 
   // ── Open / new / rename / delete ─────────────────────────────
   async function newChat() {
+    state.viewToken += 1;
     state.currentId = null;
     state.messages = [];
     state.processing = false;
@@ -459,6 +472,7 @@
 
   async function openConversation(id) {
     if (!id) return;
+    state.viewToken += 1;
     state.currentId = id;
     window.aanya.settingsSet({ lastConversationId: id });
     renderConvoList();
@@ -469,6 +483,7 @@
 
   async function loadMessages(id) {
     state.loadingMessages = true;
+    const requestToken = state.viewToken;
     const inner = $('#messages-inner');
     inner.innerHTML = '';
     for (let i = 0; i < 3; i++) {
@@ -482,16 +497,27 @@
     }
     try {
       const data = await api('GET', `/conversations/${id}/messages`);
+      // The user may have switched to a DIFFERENT conversation while this
+      // fetch was in flight (two clicks in quick succession can resolve out
+      // of order over the network) — rendering a stale response now would
+      // paste this conversation's history into whatever is on screen next.
+      if (state.viewToken !== requestToken || state.currentId !== id) return;
       state.messages = data.messages || [];
       state.processing = !!data.processing;
       $('#processing-label').classList.toggle('show', state.processing);
       renderMessages();
-      // Subscribe to any non-terminal tasks
+      // Every task id this conversation's persisted history mentions belongs
+      // to it — record that ownership so a later live update naming the same
+      // (possibly reused, post-restart) local id can be recognized as
+      // belonging elsewhere instead of being guessed onto this conversation.
       for (const m of state.messages) {
         for (const t of m.tasks || []) {
+          const tid = normalizeTaskId(t.task_id || t.id);
+          if (!tid) continue;
+          state.taskOwners.set(tid, id);
           if (t.status && !isTerminal(t.status)) {
-            state.tasks.set(normalizeTaskId(t.task_id || t.id), {
-              id: normalizeTaskId(t.task_id || t.id),
+            state.tasks.set(tid, {
+              id: tid,
               title: t.title,
               status: t.status,
               result: t.result,
@@ -502,12 +528,37 @@
         }
       }
       renderTasks();
+      _reattachLiveStreams(id);
     } catch (err) {
+      if (state.viewToken !== requestToken || state.currentId !== id) return;
       inner.innerHTML = `<div class="error-bubble">${escapeHtml(err.message)} <span class="retry" data-retry-load="${id}">Retry</span></div>`;
     } finally {
-      state.loadingMessages = false;
-      updateSendEnabled();
-      scrollToBottom(true);
+      if (state.viewToken === requestToken && state.currentId === id) {
+        state.loadingMessages = false;
+        updateSendEnabled();
+        scrollToBottom(true);
+      }
+    }
+  }
+
+  function _reattachLiveStreams(conversationId) {
+    // A stream's `messageEl` was captured against whatever DOM existed at
+    // send time; loadMessages() just rebuilt #messages-inner from scratch
+    // (a fresh fetch, not a diff), so a still-open stream for THIS
+    // conversation needs to be repointed at the freshly-hydrated element —
+    // otherwise its remaining live updates (thought steps, task chips, the
+    // eventual answer) keep landing on a node that fell out of the DOM when
+    // we switched away and back, and reopening the conversation would look
+    // "stuck" until the next full reload. Only one un-answered stream is
+    // ever live per conversation (sending is disabled while one is), so the
+    // most recent assistant bubble is unambiguously the right target.
+    const assistants = $$('.msg-assistant');
+    if (!assistants.length) return;
+    const last = assistants[assistants.length - 1];
+    for (const stream of state.streams.values()) {
+      if (stream.conversationId === conversationId && !stream.answered) {
+        stream.messageEl = last;
+      }
     }
   }
 
@@ -693,6 +744,7 @@
     if (streamingHere) return;
 
     let conversationId = state.currentId;
+    const viewTokenAtSend = state.viewToken;
     try {
       if (!conversationId) {
         const title = text.slice(0, 40) + (text.length > 40 ? '…' : '');
@@ -704,28 +756,51 @@
           updated_at: new Date().toISOString(),
           kind: 'conversation',
         });
-        state.currentId = conversationId;
-        window.aanya.settingsSet({ lastConversationId: conversationId });
+        // Only take over the visible chat if the user is still looking at
+        // the "new chat" placeholder this send started from. The POST above
+        // is a network round trip — if the user has since opened a
+        // different conversation (or started another new chat) while it was
+        // in flight, forcing state.currentId back to this one now would yank
+        // their view out from under them and paste this message (and its
+        // "Working…" bubble) into whatever they've since switched to. The
+        // message still sends and is still tracked below — it just doesn't
+        // grab the screen.
+        if (state.viewToken === viewTokenAtSend) {
+          state.currentId = conversationId;
+          window.aanya.settingsSet({ lastConversationId: conversationId });
+          $('#chat-title').textContent = created.title || title;
+          $('#messages-inner').innerHTML = '';
+        }
+        // Rendered once, after state.currentId is settled either way, so the
+        // new row's active-highlight (or lack of it) reflects reality.
         renderConvoList();
-        $('#chat-title').textContent = created.title || title;
-        $('#messages-inner').innerHTML = '';
       }
     } catch (err) {
-      showInlineError(err.message, text);
-      if (err.kind === 'unreachable') showBanner('offline', unreachableMsg(), 'Retry');
-      if (err.kind === 'auth') showBanner('auth', err.message, 'Settings');
+      if (state.viewToken === viewTokenAtSend) {
+        showInlineError(err.message, text);
+        if (err.kind === 'unreachable') showBanner('offline', unreachableMsg(), 'Retry');
+        if (err.kind === 'auth') showBanner('auth', err.message, 'Settings');
+      } else {
+        toast(`Could not send to the new conversation: ${err.message || 'error'}`);
+      }
       return;
     }
 
-    // Clear empty state / append user bubble
-    const empty = $('#messages-inner .empty-state');
-    if (empty) empty.remove();
+    // Whether the conversation this message belongs to is what's actually on
+    // screen right now — true unconditionally for an existing conversation
+    // (nothing async happened above), and only for a new one if nobody
+    // navigated elsewhere during its creation (see above).
+    const onScreen = state.currentId === conversationId;
 
-    const user = document.createElement('div');
-    user.className = 'msg msg-user';
-    user.innerHTML = `<div class="bubble"></div>`;
-    user.querySelector('.bubble').textContent = text;
-    $('#messages-inner').appendChild(user);
+    if (onScreen) {
+      const empty = $('#messages-inner .empty-state');
+      if (empty) empty.remove();
+      const user = document.createElement('div');
+      user.className = 'msg msg-user';
+      user.innerHTML = `<div class="bubble"></div>`;
+      user.querySelector('.bubble').textContent = text;
+      $('#messages-inner').appendChild(user);
+    }
 
     const asst = document.createElement('div');
     asst.className = 'msg msg-assistant';
@@ -747,11 +822,13 @@
     ans.className = 'answer';
     asst.appendChild(ans);
     asst._answerEl = ans;
-    $('#messages-inner').appendChild(asst);
-    scrollToBottom(true);
 
-    $('#composer-input').value = '';
-    autosize($('#composer-input'));
+    if (onScreen) {
+      $('#messages-inner').appendChild(asst);
+      scrollToBottom(true);
+      $('#composer-input').value = '';
+      autosize($('#composer-input'));
+    }
 
     const requestId = 'r' + Date.now() + Math.random().toString(36).slice(2, 8);
     state.streams.set(requestId, {
@@ -760,8 +837,10 @@
       answered: false,
       startedAt: Date.now(),
     });
-    state.processing = true;
-    $('#processing-label').classList.add('show');
+    if (onScreen) {
+      state.processing = true;
+      $('#processing-label').classList.add('show');
+    }
     updateSendEnabled();
 
     // Bump convo to top
@@ -777,10 +856,12 @@
       await window.aanya.streamStart({ requestId, conversationId, text });
     } catch (err) {
       state.streams.delete(requestId);
-      asst._answerEl.innerHTML = `<div class="error-bubble">${escapeHtml(err.message || 'Stream failed')} <span class="retry" data-retry-text="${escapeHtml(text)}">Retry</span></div>`;
-      finishThoughts(asst, true);
-      state.processing = false;
-      $('#processing-label').classList.remove('show');
+      if (state.currentId === conversationId) {
+        asst._answerEl.innerHTML = `<div class="error-bubble">${escapeHtml(err.message || 'Stream failed')} <span class="retry" data-retry-text="${escapeHtml(text)}">Retry</span></div>`;
+        finishThoughts(asst, true);
+        state.processing = false;
+        $('#processing-label').classList.remove('show');
+      }
       updateSendEnabled();
     }
   }
@@ -807,6 +888,12 @@
 
     if (event.type === 'task') {
       upsertTask(event);
+      // This stream is itself the authoritative dispatch — it was started
+      // with an explicit conversationId (see sendMessage()), so a task it
+      // reports belongs there even on the rare event that misses its own
+      // conversation_id field.
+      const id = normalizeTaskId(event.task_id || event.id);
+      if (id && !state.taskOwners.has(id)) state.taskOwners.set(id, conversationId);
       if (asst) updateTaskChip(asst, event);
       if (onScreen) maybeScroll();
       return;
@@ -1196,6 +1283,7 @@
   function upsertTask(event) {
     const id = normalizeTaskId(event.task_id || event.id);
     if (!id) return;
+    if (event.conversation_id) state.taskOwners.set(id, event.conversation_id);
     const prev = state.tasks.get(id) || {};
     state.tasks.set(id, {
       ...prev,
@@ -1209,11 +1297,19 @@
       recent_activity: prev.recent_activity || [],
     });
     if (state.activityTab === 'tasks') renderTasks();
+  }
 
-    // Mark processing on matching conversation in sidebar
-    if (event.conversation_id && !isTerminal(event.status)) {
-      /* visual handled via processing label when open */
-    }
+  // Local task ids (t1, t2, ...) are only unique within one server process
+  // lifetime — after a restart a brand-new, unrelated task can reuse an id
+  // that an OLD, already-rendered message still has under a different
+  // title. Treat that as "belongs elsewhere" rather than silently
+  // overwriting the old message's chip/outcome with the new task's data.
+  function taskBelongsElsewhere(asst, taskId, title) {
+    const existing = asst && asst._tasks && asst._tasks.get(taskId);
+    if (!existing) return false;
+    const existingTitle = (existing.title || '').trim();
+    const incomingTitle = (title || '').trim();
+    return !!existingTitle && !!incomingTitle && existingTitle !== incomingTitle;
   }
 
   function handleWsEvent(ev) {
@@ -1225,7 +1321,9 @@
     if (ev.type === 'snapshot') {
       state.tasks.clear();
       for (const t of ev.tasks || []) {
-        state.tasks.set(normalizeTaskId(t.id), t);
+        const tid = normalizeTaskId(t.id);
+        state.tasks.set(tid, t);
+        if (t.conversation_id) state.taskOwners.set(tid, t.conversation_id);
       }
       for (const line of ev.activity_backfill || []) {
         addLiveLine(line.message || line.text || String(line), line.task_id);
@@ -1235,14 +1333,26 @@
     }
     if (ev.type === 'activity') {
       addLiveLine(ev.text || '', ev.task_id);
-      // Mirror into on-screen message thoughts if matching
-      const asst = findAssistantForTask(ev.task_id);
-      if (asst) appendThoughtStep(asst, ev.text || '', ev.task_id);
+      const id = normalizeTaskId(ev.task_id);
+      if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
+      // Mirror into the on-screen message's thoughts panel — but only when
+      // this task is actually known to belong to the conversation on
+      // screen (explicitly, via the event's own conversation_id, or via a
+      // previously-learned owner). Without a resolvable owner at all we
+      // still fall through to a same-id DOM match, matching pre-existing
+      // behaviour for events from a server that predates this field.
+      const owner = ev.conversation_id || state.taskOwners.get(id);
+      if (!owner || owner === state.currentId) {
+        const asst = findAssistantForTask(id);
+        if (asst) appendThoughtStep(asst, ev.text || '', ev.task_id);
+      }
       return;
     }
     if (ev.type === 'task_log') {
       addLiveLine(ev.message || '', ev.task_id);
-      const t = state.tasks.get(normalizeTaskId(ev.task_id));
+      const id = normalizeTaskId(ev.task_id);
+      if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
+      const t = state.tasks.get(id);
       if (t) {
         t.recent_activity = t.recent_activity || [];
         t.recent_activity.push({ message: ev.message });
@@ -1253,19 +1363,26 @@
       upsertTask(ev);
       // Update chips in current thread
       if (ev.conversation_id === state.currentId) {
-        $$('.msg-assistant').forEach((asst) => {
-          if (asst._tasks && asst._tasks.has(normalizeTaskId(ev.task_id))) {
+        const id = normalizeTaskId(ev.task_id);
+        let matched = null;
+        for (const asst of $$('.msg-assistant')) {
+          if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
+            matched = asst;
             updateTaskChip(asst, ev);
-          } else if (ev.conversation_id === state.currentId) {
-            // new task for this convo — attach to latest assistant msg
-            const last = $$('.msg-assistant').pop();
-            if (last) updateTaskChip(last, ev);
           }
-        });
+        }
+        if (!matched) {
+          // New task for this conversation, not yet attached to any
+          // message — the dispatching message is unambiguously the most
+          // recent one, UNLESS that slot is already claimed by an
+          // unrelated (id-collided) task under a different title.
+          const last = $$('.msg-assistant').pop();
+          if (last && !taskBelongsElsewhere(last, id, ev.title)) updateTaskChip(last, ev);
+        }
         if (isTerminal(ev.status) && ev.result) {
           // Prefer outcome on the latest assistant bubble that owns this task
-          const asst = findAssistantForTask(ev.task_id) || $$('.msg-assistant').pop();
-          if (asst && asst._answerEl) {
+          const asst = findAssistantForTask(id, ev.title) || $$('.msg-assistant').pop();
+          if (asst && asst._answerEl && !taskBelongsElsewhere(asst, id, ev.title)) {
             const allDone = [...(asst._tasks || new Map()).values()].every((t) => isTerminal(t.status));
             if (allDone || !asst._tasks || asst._tasks.size <= 1) {
               asst._answerEl.innerHTML = AanyaMarkdown.renderMarkdownLite(ev.result);
@@ -1282,10 +1399,12 @@
     }
   }
 
-  function findAssistantForTask(taskId) {
+  function findAssistantForTask(taskId, title) {
     const id = normalizeTaskId(taskId);
     if (!id) return null;
-    return $$('.msg-assistant').find((el) => el._tasks && el._tasks.has(id)) || null;
+    return $$('.msg-assistant').find(
+      (el) => el._tasks && el._tasks.has(id) && !taskBelongsElsewhere(el, id, title)
+    ) || null;
   }
 
   // ── Rename / delete ──────────────────────────────────────────
@@ -1689,6 +1808,16 @@
     if (/\b401\b|\b403\b|unauthorized/i.test(s))
       return 'The API token was rejected. Open Settings to fix it.';
     return s.length > 200 ? 'Something went wrong — please try again.' : s;
+  }
+
+  // Test-only escape hatch: expose the pure, DOM-free routing helpers to a
+  // Node test harness (see orchestrator/tests/desktop_conversation_routing_cases.js).
+  // `module` never exists in the renderer's browser context, so this block —
+  // and the early `return` that skips the real app's DOM-dependent init() —
+  // is dead code there and changes nothing about how the app actually runs.
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { taskBelongsElsewhere, normalizeTaskId, isTerminal };
+    return;
   }
 
   // Init live empty state
