@@ -17,9 +17,9 @@ so the PWA can share handlers:
 
     {"type":"hello"}
     {"type":"snapshot","tasks":[ <Task.summary()>, ... ]}
-    {"type":"activity","text":"...","task_id":"t1"?}
+    {"type":"activity","text":"...","task_id":"t1"?,"conversation_id"?}
     {"type":"task","task_id":"t1","status":"started|done|failed|...","title":"...","result"?,"error"?,"conversation_id"?}
-    {"type":"task_log","task_id":"t1","message":"..."}
+    {"type":"task_log","task_id":"t1","message":"...","conversation_id"?}
     {"type":"aanya","state":"busy|idle"}      # the foreground manager (an /ask
                                               # turn) started / finished
     {"type":"ping"} / {"type":"pong"}
@@ -223,10 +223,32 @@ def broadcast_aanya(busy: bool) -> None:
         pass
 
 
+def task_conversation_id(task_id: str | None) -> str | None:
+    """The conversation a task was dispatched from, or None (no task, no
+    conversation, or the task no longer exists). Shared by ``broadcast_task_log``
+    and ``activity.publish`` so every WS event that names a task ALSO names its
+    owning conversation explicitly — a thin client should never have to guess
+    which conversation a live update belongs to from DOM presence or timing."""
+    if not task_id:
+        return None
+    try:
+        from .tasks import runner as task_runner
+
+        task = task_runner.registry().get(task_id)
+        cid = getattr(task, "conversation_id", None) if task else None
+        return str(cid) if cid else None
+    except Exception:
+        return None
+
+
 def broadcast_task_log(task_id: str, message: str) -> None:
     if not task_id or not message or not has_subscribers():
         return
-    broadcast({"type": "task_log", "task_id": task_id, "message": message})
+    event: dict = {"type": "task_log", "task_id": task_id, "message": message}
+    cid = task_conversation_id(task_id)
+    if cid:
+        event["conversation_id"] = cid
+    broadcast(event)
 
 
 def tasks_snapshot() -> list[dict]:

@@ -160,11 +160,28 @@ def publish(event: dict, *, task_id: str | None = None) -> None:
     thread before ``ui.set_run_label`` runs). Otherwise routing uses the
     current thread id / run label. WebSocket clients receive every event
     (they're a single-user persistent connection, not a per-request stream).
+
+    When the event names a task and doesn't already carry a
+    ``conversation_id``, one is looked up and attached here — so a thin
+    client routing a live line to a chat thread has an explicit, durable
+    signal to key off instead of guessing from whichever conversation
+    happens to be on screen (or from DOM presence, which a reused local
+    task id across a restart could satisfy for the WRONG conversation).
     """
     sse = bool(_sessions)
     ws = _ws_listening()
     if not sse and not ws:
         return
+    resolved_task_id = task_id or event.get("task_id")
+    if resolved_task_id and not event.get("conversation_id"):
+        try:
+            from . import ws_hub
+
+            cid = ws_hub.task_conversation_id(resolved_task_id)
+            if cid:
+                event["conversation_id"] = cid
+        except Exception:
+            pass
     label = None
     try:
         from . import ui

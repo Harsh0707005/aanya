@@ -297,6 +297,130 @@ def test_dispatch_stamps_conversation_id_on_task(client, monkeypatch):
     assert task.summary()["conversation_id"] == "conv-d"
 
 
+def test_task_conversation_id_lookup(client):
+    c, srv = client
+    task = srv.task_runner.registry().create(
+        title="lookup", request="r", conversation_id="conv-lookup"
+    )
+    assert ws_hub.task_conversation_id(task.id) == "conv-lookup"
+    assert ws_hub.task_conversation_id("no-such-task") is None
+    assert ws_hub.task_conversation_id(None) is None
+    other = srv.task_runner.registry().create(title="no-convo", request="r")
+    assert ws_hub.task_conversation_id(other.id) is None
+
+
+def test_broadcast_task_log_includes_conversation_id(client):
+    """A thin client must be able to tell which chat thread a live task_log
+    line belongs to WITHOUT guessing from whatever conversation happens to
+    be open — this is what makes a task's activity stay pinned to the
+    conversation it was dispatched from even while another one is on screen."""
+    c, srv = client
+    task = srv.task_runner.registry().create(
+        title="pinned", request="r", conversation_id="conv-pinned"
+    )
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(15)) as ws:
+        _drain_hello(ws)
+
+        def worker():
+            srv.task_runner.registry().add_activity(task.id, "step for conv-pinned")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        deadline = time.monotonic() + 2.0
+        event = None
+        while time.monotonic() < deadline:
+            event = ws.receive_json()
+            if event.get("type") == "task_log" and event.get("task_id") == task.id:
+                break
+        assert event is not None
+        assert event["conversation_id"] == "conv-pinned"
+
+
+def test_broadcast_task_log_omits_conversation_id_when_task_has_none(client):
+    c, srv = client
+    task = srv.task_runner.registry().create(title="unscoped", request="r")
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(16)) as ws:
+        _drain_hello(ws)
+
+        def worker():
+            srv.task_runner.registry().add_activity(task.id, "no conversation here")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        deadline = time.monotonic() + 2.0
+        event = None
+        while time.monotonic() < deadline:
+            event = ws.receive_json()
+            if event.get("type") == "task_log" and event.get("task_id") == task.id:
+                break
+        assert event is not None
+        assert "conversation_id" not in event
+
+
+def test_activity_publish_attaches_conversation_id_for_task_scoped_line(client):
+    """orchestrator.ui.write_line(task_id=...) is what core.run's per-worker
+    status lines go through — the resulting WS 'activity' event must carry
+    the task's owning conversation so a client can route it correctly even
+    when it isn't currently displaying that conversation."""
+    c, srv = client
+    task = srv.task_runner.registry().create(
+        title="worker line", request="r", conversation_id="conv-activity"
+    )
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(17)) as ws:
+        _drain_hello(ws)
+
+        def worker():
+            ui.write_line("→ using tool: run_shell(...)", task_id=task.id)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        deadline = time.monotonic() + 2.0
+        event = None
+        while time.monotonic() < deadline:
+            event = ws.receive_json()
+            if event.get("type") == "activity" and event.get("task_id") == task.id:
+                break
+        assert event is not None
+        assert event["conversation_id"] == "conv-activity"
+
+
+def test_activity_publish_does_not_overwrite_explicit_conversation_id(client):
+    """If a caller already set conversation_id on the event, the lookup must
+    not clobber it with the task's own (defends against a future caller that
+    deliberately routes an event to a different conversation)."""
+    c, srv = client
+    task = srv.task_runner.registry().create(
+        title="explicit", request="r", conversation_id="conv-from-task"
+    )
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(18)) as ws:
+        _drain_hello(ws)
+
+        def worker():
+            activity.publish(
+                {
+                    "type": "activity",
+                    "text": "explicit routing",
+                    "task_id": task.id,
+                    "conversation_id": "conv-explicit-override",
+                }
+            )
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        deadline = time.monotonic() + 2.0
+        event = None
+        while time.monotonic() < deadline:
+            event = ws.receive_json()
+            if event.get("type") == "activity" and event.get("text") == "explicit routing":
+                break
+        assert event is not None
+        assert event["conversation_id"] == "conv-explicit-override"
+
+
 def test_ws_receives_task_log_from_add_activity(client):
     c, srv = client
     task = srv.task_runner.registry().create(title="log me", request="r")
