@@ -20,6 +20,8 @@ so the PWA can share handlers:
     {"type":"activity","text":"...","task_id":"t1"?}
     {"type":"task","task_id":"t1","status":"started|done|failed|...","title":"...","result"?,"error"?,"conversation_id"?}
     {"type":"task_log","task_id":"t1","message":"..."}
+    {"type":"aanya","state":"busy|idle"}      # the foreground manager (an /ask
+                                              # turn) started / finished
     {"type":"ping"} / {"type":"pong"}
     {"type":"error","error":"..."}
 """
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -38,6 +40,24 @@ _HEARTBEAT_SECONDS = 25.0
 
 _lock = threading.Lock()
 _connections: list["WsConnection"] = []
+
+# Set by the server to its in-flight /ask counter so a fresh client's
+# snapshot can say whether the foreground manager is busy right now (the
+# desktop "office" scene uses it to decide whether aanya is at her desk or
+# napping). Optional — without it the snapshot reports idle.
+_busy_provider: Callable[[], int] | None = None
+
+
+def set_busy_provider(fn: Callable[[], int] | None) -> None:
+    global _busy_provider
+    _busy_provider = fn
+
+
+def aanya_busy() -> bool:
+    try:
+        return bool(_busy_provider and _busy_provider() > 0)
+    except Exception:
+        return False
 
 
 class WsConnection:
@@ -55,7 +75,7 @@ class WsConnection:
         if self.task_ids is None:
             return True
         kind = event.get("type")
-        if kind in {"hello", "snapshot", "ping", "pong", "error"}:
+        if kind in {"hello", "snapshot", "ping", "pong", "error", "aanya"}:
             return True
         tid = event.get("task_id")
         if not tid:
@@ -190,6 +210,19 @@ def broadcast_task(kind: str, task: Any, detail: str = "") -> None:
         pass
 
 
+def broadcast_aanya(busy: bool) -> None:
+    """The foreground manager went busy (an /ask turn began) or idle (the
+    last in-flight turn ended). Emitted by the server's own in-flight
+    counter, so it fires for every client that talks to this server (PWA,
+    desktop, voice in server mode), not just the one that asked."""
+    if not has_subscribers():
+        return
+    try:
+        broadcast({"type": "aanya", "state": "busy" if busy else "idle"})
+    except Exception:
+        pass
+
+
 def broadcast_task_log(task_id: str, message: str) -> None:
     if not task_id or not message or not has_subscribers():
         return
@@ -226,7 +259,12 @@ def snapshot_with_backfill() -> list[dict]:
                     "message": msg,
                     "backfill": True,
                 })
-    return [{"type": "snapshot", "tasks": tasks, "activity_backfill": backfill}]
+    return [{
+        "type": "snapshot",
+        "tasks": tasks,
+        "activity_backfill": backfill,
+        "aanya_busy": aanya_busy(),
+    }]
 
 
 def _handle_client_message(conn: WsConnection, msg: dict) -> None:

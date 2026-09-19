@@ -90,12 +90,21 @@ def _ask_enter() -> None:
     global _ask_in_flight
     with _ask_lock:
         _ask_in_flight += 1
+        first = _ask_in_flight == 1
+    # Edge-triggered: one "busy" when the first turn starts, one "idle" when
+    # the last one ends — live clients (the desktop office scene) animate
+    # aanya off it, so they must not see a flap per overlapping request.
+    if first:
+        ws_hub.broadcast_aanya(True)
 
 
 def _ask_leave() -> None:
     global _ask_in_flight
     with _ask_lock:
         _ask_in_flight = max(0, _ask_in_flight - 1)
+        last = _ask_in_flight == 0
+    if last:
+        ws_hub.broadcast_aanya(False)
 
 
 def _ask_busy() -> int:
@@ -108,6 +117,9 @@ deploy_queue = DeployQueue(
     in_flight=_ask_busy,
     active_tasks=lambda: len(task_runner.registry().active()),
 )
+
+# Lets a freshly connected /ws client's snapshot say whether aanya is mid-turn.
+ws_hub.set_busy_provider(_ask_busy)
 
 # Process start time — this pipeline restarts the process on every deploy
 # (see autodeploy.py), so this doubles as "when was this build last
@@ -773,6 +785,26 @@ def cancel_task(task_id: str) -> dict:
         return {"cancelled": False, "status": task.status.value, "detail": "already finished"}
     task.cancel_event.set()
     return {"cancelled": True, "status": TaskStatus.CANCELLED.value}
+
+
+class ThoughtRequest(BaseModel):
+    text: str = Field(default="", description="A note, direction or question for the running task.")
+
+
+@app.post("/tasks/{task_id}/thought", dependencies=[Depends(_require_auth)])
+def post_task_thought(task_id: str, payload: ThoughtRequest) -> dict:
+    """Drop a thought into a background task's inbox — the HTTP twin of the
+    manager-only ``send_thought`` tool. The worker reads it before its next
+    step and acknowledges it in its live progress (a ``task_log`` line on
+    ``/ws``). A thought posted to an already-finished task is kept as
+    undelivered rather than dropped, mirroring the tool."""
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="text is required")
+    res = task_runner.registry().post_thought(task_id, text)
+    if not res.get("found"):
+        raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
+    return {"queued": True, "task_id": task_id, "terminal": bool(res.get("terminal"))}
 
 
 @app.websocket("/ws")
