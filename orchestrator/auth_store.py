@@ -27,7 +27,16 @@ user to reference from the moment the schema first migrates. This is who the
 legacy `AANYA_API_TOKEN` master-token bearer resolves to (see
 `owner_resolved_user()`), and who pre-existing NULL-`user_id` rows are
 effectively owned by (see `user_scope.py`'s scope-clause semantics). Its
-email comes from `AANYA_OWNER_EMAIL` (default `owner@aanya.local`).
+email comes from `AANYA_OWNER_EMAIL` (default `owner@aanya.local`). The owner
+is always the bootstrap admin (`is_admin = TRUE`); schema init promotes that
+flag idempotently and never demotes it.
+
+**Account statuses.** `'pending'` (awaiting invite approval — the default for
+new signups), `'active'` (can log in; `resolve_session` only returns these),
+`'declined'` (invite rejected), and `'suspended'` (pre-existing inactive
+state). `AANYA_ADMIN_EMAILS` (comma-separated) emails are auto-created /
+promoted as active admins at signup / schema init so an operator can never
+lock themselves out.
 """
 
 from __future__ import annotations
@@ -58,12 +67,22 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active',
+    is_admin BOOLEAN NOT NULL DEFAULT false,
+    approved_at TIMESTAMPTZ,
+    approved_by UUID,
+    declined_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Case-insensitive uniqueness, matching entities_name_lower_idx's pattern in
 -- memory/store.py (a UNIQUE table-constraint can't use an expression).
 CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
+
+-- Additive columns for installs that already had the pre-admin users table.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_by UUID;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS sessions (
     id UUID PRIMARY KEY,
@@ -103,6 +122,8 @@ _hasher = PasswordHasher()
 _owner_cache: dict | None = None
 _owner_cache_lock = threading.Lock()
 
+_VALID_STATUSES = frozenset({"pending", "active", "declined", "suspended"})
+
 
 class EmailTakenError(Exception):
     """Raised by create_user() when the (case-insensitive) email is already
@@ -121,6 +142,7 @@ class ResolvedUser:
     status: str
     is_owner: bool
     auth_method: str  # "master" | "session"
+    is_admin: bool = False
     session_id: uuid.UUID | None = None
     created_at: object | None = None
     # {"id","created_at","expires_at","last_seen_at","user_agent","ip"} or
@@ -130,6 +152,13 @@ class ResolvedUser:
 
 def _owner_email() -> str:
     return (os.environ.get("AANYA_OWNER_EMAIL") or "owner@aanya.local").strip().lower()
+
+
+def _admin_emails() -> set[str]:
+    """Emails listed in AANYA_ADMIN_EMAILS (comma-separated), trimmed and
+    lowercased. Blanks ignored."""
+    raw = os.environ.get("AANYA_ADMIN_EMAILS") or ""
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
 
 
 def _ensure_schema(conn) -> None:
@@ -146,11 +175,36 @@ def _ensure_schema(conn) -> None:
             # this on every process start must never touch it again (a
             # signed-in owner may have changed display_name/status since).
             cur.execute(
-                "INSERT INTO users (id, email, password_hash, display_name, status) "
-                "VALUES (%s, %s, '', 'owner', 'active') "
+                "INSERT INTO users (id, email, password_hash, display_name, status, is_admin) "
+                "VALUES (%s, %s, '', 'owner', 'active', TRUE) "
                 "ON CONFLICT (id) DO NOTHING",
                 (user_scope.OWNER_USER_ID, _owner_email()),
             )
+            # Promote owner to admin without ever demoting; rescue pending only.
+            cur.execute(
+                "UPDATE users SET is_admin = TRUE "
+                "WHERE id = %s AND is_admin IS NOT TRUE",
+                (user_scope.OWNER_USER_ID,),
+            )
+            cur.execute(
+                "UPDATE users SET status = 'active' "
+                "WHERE id = %s AND status = 'pending'",
+                (user_scope.OWNER_USER_ID,),
+            )
+            # AANYA_ADMIN_EMAILS: promote any EXISTING matching users.
+            admin_emails = sorted(_admin_emails())
+            if admin_emails:
+                cur.execute(
+                    "UPDATE users SET is_admin = TRUE "
+                    "WHERE lower(email) = ANY(%s) AND is_admin IS NOT TRUE",
+                    (admin_emails,),
+                )
+                cur.execute(
+                    "UPDATE users SET status = 'active', "
+                    "approved_at = COALESCE(approved_at, now()) "
+                    "WHERE lower(email) = ANY(%s) AND status = 'pending'",
+                    (admin_emails,),
+                )
         conn.commit()
         _schema_ready = True
 
@@ -200,32 +254,57 @@ def _hash_token(raw_token: str) -> str:
 
 
 def _user_row_to_dict(row) -> dict:
+    """Map a SELECT id, email, display_name, status, created_at, is_admin,
+    approved_at, declined_at row into the public user dict."""
     return {
         "id": row[0],
         "email": row[1],
         "display_name": row[2],
         "status": row[3],
         "created_at": row[4],
+        "is_admin": bool(row[5]) if row[5] is not None else False,
+        "approved_at": row[6],
+        "declined_at": row[7],
     }
 
 
+_USER_SELECT = (
+    "id, email, display_name, status, created_at, is_admin, approved_at, declined_at"
+)
+
+
 def create_user(email: str, password: str, display_name: str = "") -> dict:
-    """Create an account. Raises EmailTakenError on a duplicate (case-
-    insensitive) email, ConnectionError if the store is unreachable."""
+    """Create an account. New accounts are `pending` unless the email is in
+    AANYA_ADMIN_EMAILS (then active + is_admin). Raises EmailTakenError on a
+    duplicate (case-insensitive) email, ConnectionError if the store is
+    unreachable."""
     email_norm = (email or "").strip().lower()
     conn = _connect()
     if conn is None:
         raise ConnectionError("database unavailable")
     uid = uuid.uuid4()
     pw_hash = hash_password(password)
+    is_admin_email = email_norm in _admin_emails()
+    status = "active" if is_admin_email else "pending"
+    is_admin = bool(is_admin_email)
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO users (id, email, password_hash, display_name, status) "
-                "VALUES (%s, %s, %s, %s, 'active') "
-                "RETURNING id, email, display_name, status, created_at",
-                (uid, email_norm, pw_hash, (display_name or "").strip()),
-            )
+            if is_admin_email:
+                cur.execute(
+                    "INSERT INTO users (id, email, password_hash, display_name, status, "
+                    "is_admin, approved_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, now()) "
+                    f"RETURNING {_USER_SELECT}",
+                    (uid, email_norm, pw_hash, (display_name or "").strip(), status, is_admin),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO users (id, email, password_hash, display_name, status, "
+                    "is_admin) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) "
+                    f"RETURNING {_USER_SELECT}",
+                    (uid, email_norm, pw_hash, (display_name or "").strip(), status, is_admin),
+                )
             row = cur.fetchone()
         conn.commit()
         return _user_row_to_dict(row)
@@ -248,7 +327,8 @@ def find_user_for_login(email: str) -> dict | None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, email, password_hash, display_name, status, created_at "
+                "SELECT id, email, password_hash, display_name, status, created_at, "
+                "is_admin, approved_at, declined_at "
                 "FROM users WHERE lower(email) = %s",
                 (email_norm,),
             )
@@ -262,6 +342,9 @@ def find_user_for_login(email: str) -> dict | None:
             "display_name": row[3],
             "status": row[4],
             "created_at": row[5],
+            "is_admin": bool(row[6]) if row[6] is not None else False,
+            "approved_at": row[7],
+            "declined_at": row[8],
         }
     except Exception as exc:
         print(f"[auth_store] warning: failed to look up user: {exc}", file=sys.stderr)
@@ -277,13 +360,232 @@ def get_user(user_id: uuid.UUID) -> dict | None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, email, display_name, status, created_at FROM users WHERE id = %s",
+                f"SELECT {_USER_SELECT} FROM users WHERE id = %s",
                 (user_id,),
             )
             row = cur.fetchone()
         return _user_row_to_dict(row) if row else None
     except Exception as exc:
         print(f"[auth_store] warning: failed to fetch user {user_id}: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def find_user_by_email(email: str) -> dict | None:
+    """Look up a user by email (case-insensitive). Best-effort; None on miss
+    or store failure."""
+    email_norm = (email or "").strip().lower()
+    if not email_norm:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_USER_SELECT} FROM users WHERE lower(email) = %s",
+                (email_norm,),
+            )
+            row = cur.fetchone()
+        return _user_row_to_dict(row) if row else None
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to look up email: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def _admin_list_row(row) -> dict:
+    return {
+        "id": row[0],
+        "email": row[1],
+        "display_name": row[2],
+        "status": row[3],
+        "is_admin": bool(row[4]) if row[4] is not None else False,
+        "created_at": row[5],
+        "updated_at": row[6],
+        "last_active_at": row[7],
+        "session_count": int(row[8] or 0),
+    }
+
+
+def list_users(limit: int = 50, offset: int = 0, status: str | None = None) -> list[dict]:
+    """Admin listing: newest created first. Optional status filter.
+    Best-effort — returns [] on store failure."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        limit = max(0, int(limit))
+        offset = max(0, int(offset))
+        clauses: list[str] = []
+        params: list = []
+        if status:
+            clauses.append("u.status = %s")
+            params.append(status)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.extend([limit, offset])
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT u.id, u.email, u.display_name, u.status, u.is_admin,
+                       u.created_at, u.updated_at,
+                       MAX(s.last_seen_at) AS last_active_at,
+                       COUNT(s.id) AS session_count
+                FROM users u
+                LEFT JOIN sessions s ON s.user_id = u.id
+                {where}
+                GROUP BY u.id, u.email, u.display_name, u.status, u.is_admin,
+                         u.created_at, u.updated_at
+                ORDER BY u.created_at DESC
+                LIMIT %s OFFSET %s
+                """,
+                params,
+            )
+            return [_admin_list_row(r) for r in cur.fetchall()]
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to list users: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def count_users(status: str | None = None) -> int:
+    """Total users, optionally filtered by status. Best-effort — 0 on failure."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            if status:
+                cur.execute("SELECT COUNT(*) FROM users WHERE status = %s", (status,))
+            else:
+                cur.execute("SELECT COUNT(*) FROM users")
+            return int(cur.fetchone()[0])
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to count users: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
+
+def get_user_detail(user_id: uuid.UUID) -> dict | None:
+    """Full admin row (list_users fields plus approved_at/approved_by/
+    declined_at). Best-effort — None on miss or store failure."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.email, u.display_name, u.status, u.is_admin,
+                       u.created_at, u.updated_at,
+                       MAX(s.last_seen_at) AS last_active_at,
+                       COUNT(s.id) AS session_count,
+                       u.approved_at, u.approved_by, u.declined_at
+                FROM users u
+                LEFT JOIN sessions s ON s.user_id = u.id
+                WHERE u.id = %s
+                GROUP BY u.id, u.email, u.display_name, u.status, u.is_admin,
+                         u.created_at, u.updated_at, u.approved_at,
+                         u.approved_by, u.declined_at
+                """,
+                (user_id,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        detail = _admin_list_row(row[:9])
+        detail["approved_at"] = row[9]
+        detail["approved_by"] = row[10]
+        detail["declined_at"] = row[11]
+        return detail
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to fetch user detail: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def set_user_status(
+    user_id: uuid.UUID, status: str, actor_id: uuid.UUID | None = None
+) -> dict | None:
+    """Set a user's status. When becoming active, stamps approved_at /
+    approved_by and clears declined_at; when declined, stamps declined_at.
+    Non-active statuses also revoke live sessions. Returns the updated
+    detail row, or None on failure / unknown user."""
+    if status not in _VALID_STATUSES:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            if status == "active":
+                cur.execute(
+                    "UPDATE users SET status = %s, updated_at = now(), "
+                    "approved_at = now(), approved_by = %s, declined_at = NULL "
+                    "WHERE id = %s",
+                    (status, actor_id, user_id),
+                )
+            elif status == "declined":
+                cur.execute(
+                    "UPDATE users SET status = %s, updated_at = now(), "
+                    "declined_at = now() WHERE id = %s",
+                    (status, user_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE users SET status = %s, updated_at = now() WHERE id = %s",
+                    (status, user_id),
+                )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return None
+            if status != "active":
+                cur.execute(
+                    "UPDATE sessions SET revoked_at = now() "
+                    "WHERE user_id = %s AND revoked_at IS NULL",
+                    (user_id,),
+                )
+        conn.commit()
+        return get_user_detail(user_id)
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to set user status: {exc}", file=sys.stderr)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    finally:
+        conn.close()
+
+
+def set_user_admin(user_id: uuid.UUID, is_admin: bool) -> dict | None:
+    """Set/clear the is_admin flag. Returns the updated detail row, or None
+    on failure / unknown user."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET is_admin = %s, updated_at = now() WHERE id = %s",
+                (bool(is_admin), user_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return None
+        conn.commit()
+        return get_user_detail(user_id)
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to set user admin: {exc}", file=sys.stderr)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return None
     finally:
         conn.close()
@@ -343,7 +645,7 @@ def resolve_session(raw_token: str) -> ResolvedUser | None:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT s.id, s.user_id, s.created_at, s.expires_at, s.user_agent, s.ip, "
-                "u.email, u.display_name, u.status, u.created_at "
+                "u.email, u.display_name, u.status, u.created_at, u.is_admin "
                 "FROM sessions s JOIN users u ON u.id = s.user_id "
                 "WHERE s.token_hash = %s AND s.revoked_at IS NULL AND s.expires_at > now() "
                 "AND u.status = 'active'",
@@ -355,7 +657,19 @@ def resolve_session(raw_token: str) -> ResolvedUser | None:
             sid = row[0]
             cur.execute("UPDATE sessions SET last_seen_at = now() WHERE id = %s", (sid,))
         conn.commit()
-        (sid, uid, created_at, expires_at, user_agent, ip, email, display_name, status, user_created_at) = row
+        (
+            sid,
+            uid,
+            created_at,
+            expires_at,
+            user_agent,
+            ip,
+            email,
+            display_name,
+            status,
+            user_created_at,
+            is_admin,
+        ) = row
         return ResolvedUser(
             user_id=uid,
             email=email,
@@ -363,6 +677,7 @@ def resolve_session(raw_token: str) -> ResolvedUser | None:
             status=status,
             is_owner=user_scope.is_owner(uid),
             auth_method="session",
+            is_admin=bool(is_admin) if is_admin is not None else False,
             session_id=sid,
             created_at=user_created_at,
             session={
@@ -444,7 +759,8 @@ def owner_resolved_user() -> ResolvedUser:
     to. Deliberately does at most ONE DB read ever per process (memoized) —
     this is on the hot path of every authenticated request today (via the
     scoping middleware in server.py), and that path must keep its existing
-    zero-steady-state-DB-dependency reliability characteristics."""
+    zero-steady-state-DB-dependency reliability characteristics. The owner
+    is always the bootstrap admin (`is_admin=True`)."""
     global _owner_cache
     if _owner_cache is None:
         with _owner_cache_lock:
@@ -456,6 +772,7 @@ def owner_resolved_user() -> ResolvedUser:
                     "display_name": "owner",
                     "status": "active",
                     "created_at": None,
+                    "is_admin": True,
                 }
     row = _owner_cache
     return ResolvedUser(
@@ -465,6 +782,7 @@ def owner_resolved_user() -> ResolvedUser:
         status=row["status"],
         is_owner=True,
         auth_method="master",
+        is_admin=True,
         session_id=None,
         created_at=row.get("created_at"),
         session=None,

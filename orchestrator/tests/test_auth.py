@@ -103,6 +103,28 @@ def _signup(c, email, password="hunter2222", display_name="", headers=None):
     )
 
 
+def _approve(c, user_id, headers=None):
+    return c.post(f"/admin/users/{user_id}/approve", headers=headers or GOOD)
+
+
+def _signup_then_login(c, email, password="hunter2222", display_name="", headers=None):
+    """Invite-only flow: signup (pending) → approve as owner → login → token."""
+    r = _signup(c, email, password=password, display_name=display_name, headers=headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body.get("token") in (None, "")
+    assert body["user"]["status"] == "pending"
+    ar = _approve(c, body["user"]["id"])
+    assert ar.status_code == 200, ar.text
+    login = c.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+        headers=headers or {},
+    )
+    assert login.status_code == 200, login.text
+    return login.json()
+
+
 # ---------------------------------------------------------------------
 # signup / login
 # ---------------------------------------------------------------------
@@ -110,6 +132,9 @@ def _signup(c, email, password="hunter2222", display_name="", headers=None):
 
 @requires_db
 def test_signup_creates_account_and_first_session(client, created_emails):
+    """Signup is pending (no session); after admin approval, login yields a
+    live session token — same end state the old active-on-signup contract
+    covered."""
     c, _srv = client
     email = _fresh_email("signup")
     created_emails.append(email)
@@ -119,13 +144,25 @@ def test_signup_creates_account_and_first_session(client, created_emails):
     body = r.json()
     assert body["user"]["email"] == email
     assert body["user"]["display_name"] == "Harsh"
-    assert body["user"]["status"] == "active"
+    assert body["user"]["status"] == "pending"
+    assert body["requires_approval"] is True
+    assert body["token"] is None
     assert "id" in body["user"] and "created_at" in body["user"]
-    assert body["token"] and len(body["token"]) > 20
-    assert body["expires_at"]
+    assert body["message"]
 
-    # The returned token is already a live session — no separate login needed.
-    r2 = c.get("/auth/whoami", headers={"Authorization": f"Bearer {body['token']}"})
+    ar = _approve(c, body["user"]["id"])
+    assert ar.status_code == 200
+    login = c.post(
+        "/auth/login",
+        json={"email": email, "password": "hunter2222"},
+        headers=_ip(1),
+    )
+    assert login.status_code == 200
+    token = login.json()["token"]
+    assert token and len(token) > 20
+    assert login.json()["expires_at"]
+
+    r2 = c.get("/auth/whoami", headers={"Authorization": f"Bearer {token}"})
     assert r2.status_code == 200
     assert r2.json()["user"]["email"] == email
     assert r2.json()["auth"] == "session"
@@ -166,7 +203,10 @@ def test_login_success_and_wrong_password(client, created_emails):
     c, _srv = client
     email = _fresh_email("login")
     created_emails.append(email)
-    _signup(c, email, password="correct-horse-battery", headers=_ip(3))
+    session = _signup_then_login(
+        c, email, password="correct-horse-battery", headers=_ip(3)
+    )
+    assert session["token"]
 
     bad = c.post("/auth/login", json={"email": email, "password": "nope"}, headers=_ip(3))
     assert bad.status_code == 401
@@ -197,7 +237,11 @@ def test_login_inactive_account_403(client, created_emails):
     c, _srv = client
     email = _fresh_email("inactive")
     created_emails.append(email)
-    _signup(c, email, password="hunter2222", headers=_ip(5))
+    r = _signup(c, email, password="hunter2222", headers=_ip(5))
+    assert r.status_code == 200
+    user_id = r.json()["user"]["id"]
+    # Approve then suspend — covers the pre-existing suspended path.
+    assert _approve(c, user_id).status_code == 200
 
     import psycopg
 
@@ -208,6 +252,9 @@ def test_login_inactive_account_403(client, created_emails):
 
     r = c.post("/auth/login", json={"email": email, "password": "hunter2222"}, headers=_ip(5))
     assert r.status_code == 403
+    body = r.json()
+    assert body.get("code") == "inactive"
+    assert "not active" in body.get("error", "").lower()
 
 
 # ---------------------------------------------------------------------
@@ -220,8 +267,7 @@ def test_session_token_authenticates_whoami_and_an_existing_protected_endpoint(c
     c, _srv = client
     email = _fresh_email("proto")
     created_emails.append(email)
-    r = _signup(c, email, headers=_ip(6))
-    token = r.json()["token"]
+    token = _signup_then_login(c, email, headers=_ip(6))["token"]
     headers = {"Authorization": f"Bearer {token}"}
 
     who = c.get("/auth/whoami", headers=headers)
@@ -244,7 +290,7 @@ def test_revoked_token_rejected(client, created_emails):
     c, _srv = client
     email = _fresh_email("revoke")
     created_emails.append(email)
-    token = _signup(c, email, headers=_ip(7)).json()["token"]
+    token = _signup_then_login(c, email, headers=_ip(7))["token"]
     headers = {"Authorization": f"Bearer {token}"}
 
     assert c.get("/auth/whoami", headers=headers).status_code == 200
@@ -269,7 +315,7 @@ def test_expired_token_rejected(client, created_emails):
     c, _srv = client
     email = _fresh_email("expire")
     created_emails.append(email)
-    token = _signup(c, email, headers=_ip(8)).json()["token"]
+    token = _signup_then_login(c, email, headers=_ip(8))["token"]
 
     import hashlib
 
@@ -311,7 +357,7 @@ def test_login_lockout_429_after_repeated_failures(client, created_emails):
     c, srv = client
     email = _fresh_email("lockout")
     created_emails.append(email)
-    _signup(c, email, password="hunter2222", headers=_ip(9))
+    _signup_then_login(c, email, password="hunter2222", headers=_ip(9))
 
     last = None
     for _ in range(srv._MAX_AUTH_FAILURES):
@@ -567,8 +613,8 @@ def test_conversation_scoping_end_to_end_over_http_with_two_real_accounts(client
     email_b = _fresh_email("scopeb")
     created_emails.extend([email_a, email_b])
 
-    token_a = _signup(c, email_a, headers=_ip(11)).json()["token"]
-    token_b = _signup(c, email_b, headers=_ip(12)).json()["token"]
+    token_a = _signup_then_login(c, email_a, headers=_ip(11))["token"]
+    token_b = _signup_then_login(c, email_b, headers=_ip(12))["token"]
     headers_a = {"Authorization": f"Bearer {token_a}"}
     headers_b = {"Authorization": f"Bearer {token_b}"}
 

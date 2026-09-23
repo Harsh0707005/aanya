@@ -19,14 +19,22 @@ import sidesteps that entirely (the same "import where you need it, not at
 the top" convention this codebase already uses e.g. in `pwa.py`), and is
 cheap — the module is already fully loaded by the time any of these routes
 actually run.
+
+**Invite-only signup.** New accounts are created `pending` (no session
+token) until an admin approves them. Emails listed in `AANYA_ADMIN_EMAILS`
+are auto-approved as active admins and do get a session immediately.
+Structured stderr events `user.signup_pending` / `user.signup_auto_approved`
+are the seam a later task will hook transactional emails onto.
 """
 
 from __future__ import annotations
 
 import re
 import secrets
+import sys
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
@@ -46,6 +54,10 @@ _bearer = HTTPBearer(auto_error=False)
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 _MIN_PASSWORD_LENGTH = 8
+
+_PENDING_SIGNUP_MESSAGE = (
+    "Your invitation has been received. We'll be in touch as soon as it's approved."
+)
 
 
 def _client_ip(request: Request) -> str:
@@ -91,6 +103,7 @@ class UserOut(BaseModel):
     display_name: str
     status: str
     created_at: str | None = None
+    is_admin: bool = False
 
 
 class SessionOut(BaseModel):
@@ -105,6 +118,15 @@ class SessionOut(BaseModel):
 class AuthResponse(BaseModel):
     user: UserOut
     token: str
+    expires_at: str | None = None
+
+
+class SignupResponse(BaseModel):
+    user: UserOut
+    status: str
+    requires_approval: bool
+    message: str
+    token: str | None = None
     expires_at: str | None = None
 
 
@@ -134,6 +156,7 @@ def _user_out(row: dict) -> UserOut:
         display_name=row.get("display_name") or "",
         status=row.get("status") or "active",
         created_at=_iso(row.get("created_at")),
+        is_admin=bool(row.get("is_admin")),
     )
 
 
@@ -164,8 +187,8 @@ def _resolved_user(
     return srv._resolved_user(request, credentials)
 
 
-@router.post("/auth/signup", response_model=AuthResponse)
-def signup(payload: SignupRequest, request: Request) -> AuthResponse:
+@router.post("/auth/signup", response_model=SignupResponse)
+def signup(payload: SignupRequest, request: Request) -> SignupResponse:
     from . import server as srv
 
     ip = _client_ip(request)
@@ -186,6 +209,26 @@ def signup(payload: SignupRequest, request: Request) -> AuthResponse:
             detail="account store unavailable (is DATABASE_URL reachable?)",
         )
 
+    user_status = user.get("status") or "pending"
+    if user_status != "active":
+        # Pending (the normal invite-only case): no session — a session for a
+        # non-active account would be dead on arrival (resolve_session only
+        # returns status='active').
+        print(
+            f"[auth] event=user.signup_pending email={user['email']} user_id={user['id']}",
+            file=sys.stderr,
+        )
+        return SignupResponse(
+            user=_user_out(user),
+            status=user_status,
+            requires_approval=True,
+            message=_PENDING_SIGNUP_MESSAGE,
+            token=None,
+            expires_at=None,
+        )
+
+    # Auto-active (AANYA_ADMIN_EMAILS): issue a real session so an operator
+    # can sign in immediately without waiting for approval.
     created = auth_store.create_session(
         user["id"], user_agent=request.headers.get("user-agent", ""), ip=ip
     )
@@ -195,11 +238,22 @@ def signup(payload: SignupRequest, request: Request) -> AuthResponse:
             detail="account store unavailable (is DATABASE_URL reachable?)",
         )
     raw_token, session = created
-    return AuthResponse(user=_user_out(user), token=raw_token, expires_at=_iso(session.get("expires_at")))
+    print(
+        f"[auth] event=user.signup_auto_approved email={user['email']} user_id={user['id']}",
+        file=sys.stderr,
+    )
+    return SignupResponse(
+        user=_user_out(user),
+        status="active",
+        requires_approval=False,
+        message="Your account is ready.",
+        token=raw_token,
+        expires_at=_iso(session.get("expires_at")),
+    )
 
 
 @router.post("/auth/login", response_model=AuthResponse)
-def login(payload: LoginRequest, request: Request) -> AuthResponse:
+def login(payload: LoginRequest, request: Request):
     from . import server as srv
 
     ip = _client_ip(request)
@@ -219,8 +273,31 @@ def login(payload: LoginRequest, request: Request) -> AuthResponse:
         # distinguishing them would let an attacker enumerate real emails.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid email or password")
 
-    if row.get("status") != "active":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="account is not active")
+    account_status = row.get("status") or ""
+    if account_status != "active":
+        # Correct password but not active — do NOT count as a lockout failure.
+        # Return JSONResponse directly so the body keeps both `error` and
+        # `code` (HTTPException's handler wraps detail into {"error": ...}
+        # alone).
+        if account_status == "pending":
+            code = "pending"
+            message = (
+                "Your account is waiting for approval. "
+                "We'll be in touch as soon as it's approved."
+            )
+        elif account_status == "declined":
+            code = "declined"
+            message = (
+                "This account wasn't approved. "
+                "Reply to the invitation email if you think that's a mistake."
+            )
+        else:
+            code = "inactive"
+            message = "This account is not active."
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": message, "code": code, "status": account_status},
+        )
 
     created = auth_store.create_session(
         row["id"], user_agent=request.headers.get("user-agent", ""), ip=ip
@@ -283,6 +360,7 @@ def whoami(resolved: "auth_store.ResolvedUser" = Depends(_resolved_user)) -> Who
         "display_name": resolved.display_name,
         "status": resolved.status,
         "created_at": resolved.created_at,
+        "is_admin": resolved.is_admin,
     }
     return WhoamiResponse(
         user=_user_out(user_row),

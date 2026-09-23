@@ -49,8 +49,10 @@ paths (see CLAUDE.md's entry for this feature for the full reasoning).
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import uuid
+from collections.abc import Iterator
 
 # Fixed (not random) so it is stable across restarts/processes without a
 # lookup — every user_id column can reference this row from the moment the
@@ -80,6 +82,23 @@ def reset_current_user_id(token) -> None:
         _current_user_id.reset(token)
     except Exception:
         pass
+
+
+@contextlib.contextmanager
+def acting_as(user_id: uuid.UUID | None) -> Iterator[None]:
+    """Temporarily bind ``user_id`` as the effective caller for scoped
+    store reads/writes, then restore whatever was bound before.
+
+    Used by admin endpoints that need to inspect another user's
+    conversations/memories (and by tests) without permanently changing the
+    request-scoped identity. Always restores in a ``finally`` block so an
+    exception mid-body cannot leave the wrong user stamped on the context.
+    """
+    token = set_current_user_id(user_id)
+    try:
+        yield
+    finally:
+        reset_current_user_id(token)
 
 
 def current_user_id() -> uuid.UUID | None:

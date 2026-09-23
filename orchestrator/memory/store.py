@@ -462,6 +462,55 @@ def all_memories(include_superseded: bool = False, include_archived: bool = Fals
         conn.close()
 
 
+def count_memories(include_superseded: bool = False, include_archived: bool = False) -> int:
+    """Count of memories visible to the effective user (same filters as
+    ``all_memories``). Best-effort — returns 0 on store failure."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        where, where_params = _memory_where(include_superseded, include_archived)
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM memories{where}", where_params)
+            return int(cur.fetchone()[0])
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to count memories: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
+
+def list_memories_page(
+    limit: int,
+    offset: int,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+) -> list[dict]:
+    """Paginated memories for the effective user, newest ``created_at`` first.
+    Same filter semantics as ``all_memories``. Best-effort — returns [] on
+    store failure."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        where, where_params = _memory_where(include_superseded, include_archived)
+        limit = max(0, int(limit))
+        offset = max(0, int(offset))
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_MEMORY_COLS} FROM memories{where} "
+                "ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                (*where_params, limit, offset),
+            )
+            rows = cur.fetchall()
+        return [_row_to_memory(r) for r in rows]
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to list memories page: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
 def insert_memory(
     type_: str,
     content: str,
