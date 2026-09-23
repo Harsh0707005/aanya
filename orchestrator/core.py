@@ -1,5 +1,6 @@
 import contextvars
 import json
+import os
 import re
 import sys
 import threading
@@ -44,6 +45,9 @@ MAX_TOOL_TURNS = 60
 # tests / callers share one source of truth; re-exported here for the existing
 # test surface.
 _BUDGET_EXTENSION_TURNS = DEFAULT_EXTENSION_TURNS
+# Tool calls granted AFTER a STUCK verdict, purely to commit a best-supported
+# answer (see the wrap-up block in _run_loop). Small on purpose.
+_WRAPUP_TURNS = 3
 
 # Tools whose schemas are always sent in full, regardless of how many other
 # tools exist — they're the mechanism for the lightweight-disclosure path
@@ -260,6 +264,25 @@ def _note_attempt(attempts: dict, tool_name: str, arguments: dict, status: str, 
         entry["success"] = _signature_preview(arguments)
 
 
+def _no_learn() -> bool:
+    """True when durable learning is switched off for this process (benchmarks)."""
+    return os.environ.get("AANYA_NO_LEARN", "").strip().lower() in {"1", "true", "yes"}
+
+
+EPHEMERAL_PREFIX = "ephemeral:"
+
+
+def _log_source(source) -> str | None:
+    """The `source` an exchange/action row is logged under. Under AANYA_NO_LEARN
+    it is prefixed `ephemeral:` so every learning reader in memory/store.py
+    (consolidation, procedure mining, recent-work, conversation replay) skips
+    the row — turning learning off in THIS process is not enough, because any
+    other aanya process would otherwise consolidate the rows it left behind."""
+    if not _no_learn():
+        return source
+    return EPHEMERAL_PREFIX + (str(source) if source else "run")
+
+
 def _flush_lessons(attempts: dict) -> None:
     """Turn failure->success pairs from this run into durable tool lessons.
 
@@ -414,7 +437,7 @@ def _run_parallel(calls, source, on_tool_start, cancel_event, excluded=None) -> 
     return [o for o in outcomes if o is not None]
 
 
-_WORKER_SOURCE_KINDS = ("task", "schedule", "watcher")
+_WORKER_SOURCE_KINDS = ("task", "schedule", "watcher", "ephemeral")
 
 
 def _is_worker_source(source) -> bool:
@@ -749,6 +772,8 @@ def _run_loop(
     budget_report = ""
     budget = MAX_TOOL_TURNS
     extensions = 0
+    in_wrapup = False
+    reported_budget = None
     turn = 0
     breaker = _LoopBreaker()
     looping = False
@@ -840,7 +865,7 @@ def _run_loop(
                 query=query,
                 response=response.content,
                 actions="; ".join(actions_taken) or None,
-                source=source,
+                source=_log_source(source),
                 conversation_id=conversation_id,
             )
             # Any files a send_file call produced this run — merged onto the
@@ -856,21 +881,27 @@ def _run_loop(
             if action_records:
                 from .memory import store as _mem_store
 
-                _mem_store.log_actions(exchange_id, action_records, source)
-            # Distil this run's tool mistakes into durable lessons.
-            _flush_lessons(attempts)
-            if should_consolidate():
-                trigger_background_consolidation()
-            # Never asks — decides on its own, entirely as a background
-            # post-step, so it costs the user nothing on the response they're
-            # waiting on. See workflows/capture.py.
-            if exchange_id is not None and _looks_like_a_big_task(action_records):
-                workflow_capture.trigger_background_capture(exchange_id)
-                # Reflect on how the task went and remember what would make it
-                # faster/better next time (feeds app_memory + feedback memories).
-                # Same detached, zero-latency background pattern as capture.
-                from .reflect import trigger_background_reflection
-                trigger_background_reflection(exchange_id)
+                _mem_store.log_actions(exchange_id, action_records, _log_source(source))
+            # AANYA_NO_LEARN=1: log the exchange/actions (audit trails need
+            # them) but skip every durable-learning post-step — lessons,
+            # consolidation, workflow capture, reflection. Used by benchmark
+            # runs (GAIA) so evaluation questions never seed long-term memory;
+            # the previous GAIA run had to be purged from memory by hand.
+            if not _no_learn():
+                # Distil this run's tool mistakes into durable lessons.
+                _flush_lessons(attempts)
+                if should_consolidate():
+                    trigger_background_consolidation()
+                # Never asks — decides on its own, entirely as a background
+                # post-step, so it costs the user nothing on the response they're
+                # waiting on. See workflows/capture.py.
+                if exchange_id is not None and _looks_like_a_big_task(action_records):
+                    workflow_capture.trigger_background_capture(exchange_id)
+                    # Reflect on how the task went and remember what would make it
+                    # faster/better next time (feeds app_memory + feedback memories).
+                    # Same detached, zero-latency background pattern as capture.
+                    from .reflect import trigger_background_reflection
+                    trigger_background_reflection(exchange_id)
             return response.content
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
@@ -980,6 +1011,8 @@ def _run_loop(
         # no extension cap, so the inspector's verdict alone decides whether
         # the run continues (PROGRESS → extend) or stops (STUCK / fail-closed).
         # Its report is also what the user gets instead of a bare turn count.
+        if turn >= budget and in_wrapup:
+            break   # the wrap-up grace is spent; fail with the STUCK report already in hand
         if turn >= budget:
             keep_going, budget_report = _assess_budget(
                 provider,
@@ -1003,6 +1036,26 @@ def _run_loop(
                     "restart anything already done."
                 )))
                 continue
+            # STUCK (or the inspector failed): a short WRAP-UP grace instead of
+            # an immediate kill. A benchmark run that dies here leaves a blank,
+            # which scores exactly like a wrong answer; a task run leaves no
+            # result file and no report. Give the model a few tool calls to
+            # commit whatever it has — write the answer file, report the best
+            # supported result — then stop for real. The reported budget stays
+            # the pre-grace number so the failure reads honestly.
+            if not in_wrapup:
+                in_wrapup = True
+                reported_budget = budget
+                budget += _WRAPUP_TURNS
+                _status(f"budget exhausted — {_WRAPUP_TURNS} wrap-up turns to commit a best-supported answer")
+                messages.append(Message(role="user", content=(
+                    f"Your tool-call budget is exhausted. You have {_WRAPUP_TURNS} more calls, "
+                    "for WRAP-UP ONLY: do not start or retry any investigation. Write your "
+                    "best-supported answer wherever this task requires it (an answer file, "
+                    "a report) with an honest confidence note, then give your final reply. "
+                    "An unanswered task scores exactly like a wrong one."
+                )))
+                continue
             break
 
     # Record what happened before giving up. This path used to raise straight
@@ -1016,7 +1069,9 @@ def _run_loop(
     # blocked it, because "exceeded 30 tool-call turns" told the user nothing —
     # in one real case it was reported for a task that had already installed
     # almost everything it was asked to.
-    failure = failure_head or f"ran out of tool calls after {budget} turns"
+    failure = failure_head or f"ran out of tool calls after {reported_budget or budget} turns"
+    if in_wrapup and not failure_head:
+        failure += f" (plus {_WRAPUP_TURNS} wrap-up turns to commit an answer)"
     if budget_report:
         failure += f"\n\n{budget_report}"
     try:
@@ -1026,7 +1081,7 @@ def _run_loop(
             query=query,
             response=f"(failed) {failure}",
             actions="; ".join(actions_taken) or None,
-            source=source,
+            source=_log_source(source),
             conversation_id=conversation_id,
         )
         # A partial success before running out of budget can still have
@@ -1039,7 +1094,7 @@ def _run_loop(
         if action_records:
             from .memory import store as _mem_store
 
-            _mem_store.log_actions(exchange_id, action_records, source)
+            _mem_store.log_actions(exchange_id, action_records, _log_source(source))
         _flush_lessons(attempts)
     except Exception as exc:  # never let bookkeeping mask the real failure
         print(f"[memory] warning: could not log the failed run: {exc}", file=sys.stderr)

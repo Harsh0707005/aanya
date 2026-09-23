@@ -328,6 +328,7 @@ def recent_work(limit: int = 6, within_hours: int = 24) -> list[dict]:
                        COALESCE(source, 'chat') AS src, query, created_at
                 FROM exchanges
                 WHERE created_at >= now() - (%s || ' hours')::interval
+                  AND (source IS NULL OR source NOT LIKE 'ephemeral:%%')
                 ORDER BY COALESCE(source, 'chat'), created_at DESC
                 """,
                 (within_hours,),
@@ -353,6 +354,7 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
                 """
                 SELECT query, response, actions, source FROM exchanges
                 WHERE created_at >= now() - (%s || ' minutes')::interval
+                  AND (source IS NULL OR source NOT LIKE 'ephemeral:%%')
                 ORDER BY created_at DESC
                 LIMIT %s
                 """,
@@ -867,7 +869,8 @@ def exchanges_since_marker() -> tuple[list[dict], int]:
             row = cur.fetchone()
             marker = row[0] if row else 0
             cur.execute(
-                "SELECT id, query, response FROM exchanges WHERE id > %s ORDER BY id",
+                "SELECT id, query, response FROM exchanges WHERE id > %s "
+                "AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') ORDER BY id",
                 (marker,),
             )
             rows = cur.fetchall()
@@ -1083,6 +1086,7 @@ def tool_usage_weights(half_life_days: float = 14.0, lookback_days: int = 120) -
                 "                      / (%s * 86400))) AS weight "
                 "FROM actions "
                 "WHERE created_at > now() - (%s || ' days')::interval "
+                "AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') "
                 "GROUP BY tool_name",
                 (half_life_days, lookback_days),
             )
@@ -1268,7 +1272,7 @@ def actions_since_mined() -> tuple[list[dict], int]:
             # is indistinguishable from a single step.
             cur.execute(
                 "SELECT id, exchange_id, tool_name, status, args_preview FROM actions "
-                "WHERE id > %s ORDER BY id ASC",
+                "WHERE id > %s AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') ORDER BY id ASC",
                 (marker,),
             )
             rows = cur.fetchall()

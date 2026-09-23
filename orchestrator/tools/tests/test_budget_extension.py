@@ -165,8 +165,10 @@ def test_a_failing_assessment_stops_rather_than_extending(monkeypatch, small_bud
         def complete(self, messages, tools=None, system=None):
             if tools is None:
                 raise RuntimeError("provider down")
+            # vary the call per turn: identical calls are (correctly) a loop,
+            # and the wrap-up grace after STUCK adds turns that would trip it
             return Response(content="", model="fake", raw={}, tool_calls=[
-                ToolCall(id="1", name="run_shell", arguments={"command": "echo t"})])
+                ToolCall(id="1", name="run_shell", arguments={"command": f"echo t {len(messages)}"})])
 
     monkeypatch.setattr(core, "load_provider", lambda: P())
     with pytest.raises(RuntimeError) as e:
