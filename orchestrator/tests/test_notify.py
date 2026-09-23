@@ -115,6 +115,39 @@ def _block_urlopen(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", _boom)
 
 
+def test_default_http_send_sets_explicit_user_agent(monkeypatch):
+    """urllib's default UA is banned by Cloudflare (error 1010); we must set ours."""
+    captured: list = []
+
+    class _FakeResp:
+        def read(self):
+            return b'{"id":"fake-1"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def _fake_urlopen(req, timeout=None):
+        captured.append(req)
+        return _FakeResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    out = notify._default_http_send(
+        "test-key",
+        {"from": "a@b.c", "to": ["x@y.z"], "subject": "t", "html": "<p>t</p>"},
+    )
+    assert out == {"id": "fake-1"}
+    assert len(captured) == 1
+    req = captured[0]
+    ua = req.get_header("User-agent")
+    assert ua == notify._USER_AGENT
+    assert "Python-urllib" not in (ua or "")
+    assert req.get_header("Authorization") == "Bearer test-key"
+
+
 # ---------------------------------------------------------------------
 # resolve_api_key / sender
 # ---------------------------------------------------------------------

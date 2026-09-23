@@ -63,6 +63,10 @@ _RESEND_URL = "https://api.resend.com/emails"
 _DEFAULT_FROM = "aanya <hello@doitaanya.com>"
 _TIMEOUT_SECONDS = 10
 _BODY_LOG_LIMIT = 400
+# Cloudflare in front of api.resend.com returns HTTP 403 error 1010
+# (browser_signature_banned) for urllib's default User-Agent, so we must
+# send an explicit app User-Agent.
+_USER_AGENT = "aanya-notify/1.0 (+https://doitaanya.com)"
 
 # Injected HTTP seam — tests replace this so no real network is ever hit.
 # Signature: (api_key: str, payload: dict) -> dict (parsed JSON response).
@@ -200,6 +204,7 @@ def _default_http_send(api_key: str, payload: dict) -> dict:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
         },
     )
     try:
