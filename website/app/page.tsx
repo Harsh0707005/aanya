@@ -8,14 +8,6 @@ const HOME_LINKS: SiteHeaderLink[] = [
   { href: "#memory", label: "Memory" },
   { href: "#surfaces", label: "Where she works" },
   { href: "/download", label: "Download" },
-  { href: "/login", label: "Log in" },
-  { href: "/signup", label: "Sign up" },
-  {
-    href: "https://x.com/sheisaanya",
-    label: "@sheisaanya",
-    external: true,
-    className: "nav-x",
-  },
 ];
 
 export default function HomePage() {
@@ -970,7 +962,7 @@ export default function HomePage() {
                 rel="me noopener"
                 target="_blank"
               >
-                X
+                @sheisaanya on X
               </a>
             </li>
             <li>

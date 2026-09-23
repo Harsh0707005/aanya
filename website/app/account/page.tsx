@@ -94,18 +94,22 @@ export default function AccountPage() {
               <DesktopHandoff token={session.token} />
 
               <div className="account-actions">
+                <a className="btn btn-ghost" href="/download">
+                  Download
+                </a>
                 <button
-                  className="btn btn-ghost"
+                  className="btn btn-ghost account-signout"
                   type="button"
                   onClick={onSignOut}
                   disabled={signingOut}
                 >
                   {signingOut ? "Signing out…" : "Sign out"}
                 </button>
-                <a className="btn btn-ghost" href="/download">
-                  Download
-                </a>
               </div>
+              <p className="account-signout-note">
+                Signing out ends this session on aanya&apos;s servers and in
+                this browser.
+              </p>
             </div>
           ) : null}
         </div>
