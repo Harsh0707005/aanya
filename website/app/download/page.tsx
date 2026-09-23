@@ -156,8 +156,41 @@ export default function DownloadPage() {
                 <p className="download-note">
                   Apple silicon. Requires macOS {state.data.min_macos} or later.
                 </p>
+                <p className="download-note">
+                  macOS will ask you to confirm the first time you open it. That
+                  is expected, since aanya is not notarized with Apple yet.
+                </p>
+                <details className="download-firstrun">
+                  <summary>First time opening on macOS</summary>
+                  <p className="download-firstrun-intro">
+                    macOS warns simply because the app is not notarized with
+                    Apple yet. That is normal and only happens once.
+                  </p>
+                  <ol className="download-firstrun-steps">
+                    <li>
+                      Open aanya from your Applications folder once, then
+                      dismiss the warning.
+                    </li>
+                    <li>
+                      Open System Settings, go to Privacy &amp; Security and
+                      scroll down. You will see a line about aanya being
+                      blocked. Choose Open Anyway and confirm.
+                    </li>
+                    <li>
+                      If macOS says the app is damaged, right click aanya in
+                      Applications and choose Open. You can also run this in
+                      Terminal:{" "}
+                      <code>
+                        xattr -dr com.apple.quarantine /Applications/aanya.app
+                      </code>
+                    </li>
+                  </ol>
+                </details>
                 <details className="download-verify">
-                  <summary>Verify the download (SHA-256)</summary>
+                  <summary>SHA-256</summary>
+                  <p className="download-sha-lede">
+                    The download&apos;s checksum, if you want to check it.
+                  </p>
                   <div className="download-sha-row">
                     <code className="download-sha">{state.data.sha256}</code>
                     <button

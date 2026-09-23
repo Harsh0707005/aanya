@@ -652,6 +652,7 @@ html[data-theme="light"] .field-error { color: #a33c2c; }
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+.download-firstrun,
 .download-verify {
   margin-top: 1.5rem;
   font-size: var(--step--1);
@@ -659,11 +660,43 @@ html[data-theme="light"] .field-error { color: #a33c2c; }
   border-top: 1px solid var(--line);
   padding-top: 1rem;
 }
+.download-firstrun summary,
 .download-verify summary {
   cursor: pointer;
   color: var(--text-2);
 }
+.download-firstrun summary:hover,
 .download-verify summary:hover { color: var(--text); }
+.download-firstrun-intro,
+.download-sha-lede {
+  margin-top: 0.75rem;
+  color: var(--text-3);
+  max-width: 48ch;
+}
+.download-firstrun-steps {
+  margin: 0.75rem 0 0;
+  padding-left: 1.25rem;
+  list-style: decimal;
+  color: var(--text-2);
+  max-width: 52ch;
+}
+.download-firstrun-steps li {
+  margin-top: 0.4rem;
+  padding-left: 0.25rem;
+}
+.download-firstrun-steps li:first-child { margin-top: 0; }
+.download-firstrun-steps code {
+  display: inline-block;
+  margin-top: 0.35rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--text-2);
+  word-break: break-all;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 0.2rem 0.4rem;
+}
 .download-sha-row {
   display: flex;
   flex-wrap: wrap;
