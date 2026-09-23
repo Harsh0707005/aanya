@@ -14,6 +14,7 @@ const path = require('path');
 const fs = require('fs');
 
 const settingsLib = require('./lib/settings');
+const profile = require('./lib/profile');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
@@ -47,6 +48,15 @@ const authState = createAuthState();
 /** Buffered deep-link URL delivered before the window exists (macOS cold start). */
 let pendingDeepLink = null;
 let authManager = null;
+
+// Explicit profile dirs BEFORE requestSingleInstanceLock — packaged and
+// dev must not share Application Support (SingletonLock collision).
+const APP_DATA_DIR = app.getPath('appData');
+profile.migrateLegacyDevProfile({
+  appDataDir: APP_DATA_DIR,
+  isPackaged: app.isPackaged,
+});
+app.setPath('userData', profile.resolveUserDataPath(APP_DATA_DIR, app.isPackaged));
 
 // Register open-url at top level BEFORE whenReady — macOS can deliver the URL
 // before the app is ready on a cold start via aanya://…
