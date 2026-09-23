@@ -32,6 +32,7 @@ dependencies = [
     "lxml>=5.0",  # BeautifulSoup backend for image_harvester
     "tinycss2>=1.2",  # CSS url() parsing for image_harvester linked/inline stylesheets
     "playwright>=1.40",  # headless-browser render fallback for image_harvest (orchestrator/image_harvest/render.py)
+    "argon2-cffi>=21.3",  # argon2id password hashing for the multi-user identity layer (orchestrator/auth_store.py)
 ]
 
 [project.optional-dependencies]

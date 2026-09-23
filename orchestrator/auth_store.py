@@ -1,0 +1,471 @@
+"""Durable users + sessions store (Postgres) — the account/session-token
+identity layer beneath the legacy single `AANYA_API_TOKEN` bearer.
+
+Self-migrating and best-effort, matching `memory/store.py`'s pattern exactly:
+idempotent `CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` DDL, a
+`_schema_ready` flag guarding against re-running the multi-statement DDL
+block on every connection (the real deadlock that pattern exists to avoid —
+see `memory/store.py`'s own incident writeup), and the SAME shared
+`pg_advisory_xact_lock` key every self-migrating module in this project
+reuses on purpose.
+
+**Password hashing is argon2id, and ONLY for passwords.** Session tokens are
+a completely different mechanism: a high-entropy opaque random string
+(`secrets.token_urlsafe(32)`) handed to the caller exactly once, with only its
+deterministic SHA-256 hash ever stored — that's what makes "look this token up
+by its hash" possible without ever keeping the raw, replayable secret at rest.
+Hashing a session token with argon2 (slow, salted, non-deterministic by
+design) would make every single authenticated request pay a deliberately
+expensive KDF AND would prevent the direct hash-equality lookup this store
+relies on — the two mechanisms solve different problems and must not be
+conflated.
+
+**The built-in "owner" identity.** A fixed row (`user_scope.OWNER_USER_ID`)
+with an EMPTY `password_hash` — meaning password login is disabled for it —
+upserted idempotently during schema init so every `user_id` column has a real
+user to reference from the moment the schema first migrates. This is who the
+legacy `AANYA_API_TOKEN` master-token bearer resolves to (see
+`owner_resolved_user()`), and who pre-existing NULL-`user_id` rows are
+effectively owned by (see `user_scope.py`'s scope-clause semantics). Its
+email comes from `AANYA_OWNER_EMAIL` (default `owner@aanya.local`).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import os
+import secrets
+import sys
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+
+try:
+    import psycopg
+except ImportError:
+    psycopg = None
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHash, VerifyMismatchError
+
+from . import user_scope
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id UUID PRIMARY KEY,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Case-insensitive uniqueness, matching entities_name_lower_idx's pattern in
+-- memory/store.py (a UNIQUE table-constraint can't use an expression).
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    user_agent TEXT,
+    ip TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    last_seen_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS sessions_token_hash_idx ON sessions (token_hash);
+CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id);
+"""
+
+# DDL run at most once per process, not on every connection — see
+# memory/store.py's _ensure_schema for the deadlock this pattern avoids.
+_schema_ready = False
+_schema_lock = threading.Lock()
+_SCHEMA_LOCK_KEY = 727001
+
+# 30 days — long enough that a logged-in device/app doesn't get silently
+# booted, short enough that a leaked token doesn't stay valid forever.
+_DEFAULT_SESSION_TTL_SECONDS = int(
+    os.environ.get("AANYA_SESSION_TTL_SECONDS", str(60 * 60 * 24 * 30))
+)
+
+_hasher = PasswordHasher()
+
+# Memoized after the first successful DB read (see owner_resolved_user()) —
+# the owner row's email/display_name/status essentially never change at
+# runtime, and the master-token auth path (used on every request today, with
+# ZERO DB dependency) must not gain a per-request DB round trip just to
+# report a nicer /auth/whoami. Falls back to env-derived defaults if the DB
+# was unreachable the first time this was needed.
+_owner_cache: dict | None = None
+_owner_cache_lock = threading.Lock()
+
+
+class EmailTakenError(Exception):
+    """Raised by create_user() when the (case-insensitive) email is already
+    registered — the caller maps this to HTTP 409."""
+
+
+@dataclasses.dataclass
+class ResolvedUser:
+    """The concrete identity a request authenticated as — returned by the
+    dependency in server.py that resolves EITHER the legacy master token
+    (owner) or a valid session token."""
+
+    user_id: uuid.UUID
+    email: str
+    display_name: str
+    status: str
+    is_owner: bool
+    auth_method: str  # "master" | "session"
+    session_id: uuid.UUID | None = None
+    created_at: object | None = None
+    # {"id","created_at","expires_at","last_seen_at","user_agent","ip"} or
+    # None for a master-token caller (there is no session to describe).
+    session: dict | None = None
+
+
+def _owner_email() -> str:
+    return (os.environ.get("AANYA_OWNER_EMAIL") or "owner@aanya.local").strip().lower()
+
+
+def _ensure_schema(conn) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+            cur.execute(_SCHEMA)
+            # Idempotent: the owner row is created once, ever; re-running
+            # this on every process start must never touch it again (a
+            # signed-in owner may have changed display_name/status since).
+            cur.execute(
+                "INSERT INTO users (id, email, password_hash, display_name, status) "
+                "VALUES (%s, %s, '', 'owner', 'active') "
+                "ON CONFLICT (id) DO NOTHING",
+                (user_scope.OWNER_USER_ID, _owner_email()),
+            )
+        conn.commit()
+        _schema_ready = True
+
+
+def _connect():
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        conn = psycopg.connect(dsn, connect_timeout=5)
+        _ensure_schema(conn)
+        return conn
+    except Exception as exc:
+        print(f"[auth_store] warning: store unavailable: {exc}", file=sys.stderr)
+        return None
+
+
+# ---------------------------------------------------------------------
+# Passwords
+# ---------------------------------------------------------------------
+
+
+def hash_password(password: str) -> str:
+    return _hasher.hash(password)
+
+
+def verify_password(password_hash: str, password: str) -> bool:
+    if not password_hash:
+        # The owner row (and any account with login disabled) has an empty
+        # hash — never a match, never even attempted against argon2.
+        return False
+    try:
+        return _hasher.verify(password_hash, password)
+    except (VerifyMismatchError, InvalidHash):
+        return False
+    except Exception:
+        return False
+
+
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------
+# Users
+# ---------------------------------------------------------------------
+
+
+def _user_row_to_dict(row) -> dict:
+    return {
+        "id": row[0],
+        "email": row[1],
+        "display_name": row[2],
+        "status": row[3],
+        "created_at": row[4],
+    }
+
+
+def create_user(email: str, password: str, display_name: str = "") -> dict:
+    """Create an account. Raises EmailTakenError on a duplicate (case-
+    insensitive) email, ConnectionError if the store is unreachable."""
+    email_norm = (email or "").strip().lower()
+    conn = _connect()
+    if conn is None:
+        raise ConnectionError("database unavailable")
+    uid = uuid.uuid4()
+    pw_hash = hash_password(password)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (id, email, password_hash, display_name, status) "
+                "VALUES (%s, %s, %s, %s, 'active') "
+                "RETURNING id, email, display_name, status, created_at",
+                (uid, email_norm, pw_hash, (display_name or "").strip()),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        return _user_row_to_dict(row)
+    except psycopg.errors.UniqueViolation:
+        conn.rollback()
+        raise EmailTakenError(email_norm)
+    finally:
+        conn.close()
+
+
+def find_user_for_login(email: str) -> dict | None:
+    """Full row (including password_hash) for a login attempt. Never expose
+    password_hash beyond this module."""
+    email_norm = (email or "").strip().lower()
+    if not email_norm:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, email, password_hash, display_name, status, created_at "
+                "FROM users WHERE lower(email) = %s",
+                (email_norm,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row[0],
+            "email": row[1],
+            "password_hash": row[2],
+            "display_name": row[3],
+            "status": row[4],
+            "created_at": row[5],
+        }
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to look up user: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def get_user(user_id: uuid.UUID) -> dict | None:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, email, display_name, status, created_at FROM users WHERE id = %s",
+                (user_id,),
+            )
+            row = cur.fetchone()
+        return _user_row_to_dict(row) if row else None
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to fetch user {user_id}: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------
+
+
+def create_session(
+    user_id: uuid.UUID,
+    user_agent: str = "",
+    ip: str = "",
+    ttl_seconds: int | None = None,
+) -> tuple[str, dict] | None:
+    """Create a session, returning (raw_token, session_dict) — the raw token
+    is returned to the caller exactly once and never stored anywhere."""
+    conn = _connect()
+    if conn is None:
+        return None
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_token(raw_token)
+    sid = uuid.uuid4()
+    ttl = ttl_seconds if ttl_seconds is not None else _DEFAULT_SESSION_TTL_SECONDS
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(1, ttl))
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO sessions (id, user_id, token_hash, user_agent, ip, expires_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id, created_at, expires_at",
+                (sid, user_id, token_hash, (user_agent or "")[:500], (ip or "")[:100], expires_at),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        return raw_token, {"id": row[0], "created_at": row[1], "expires_at": row[2]}
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to create session: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def resolve_session(raw_token: str) -> ResolvedUser | None:
+    """Resolve a raw session token to its user, iff the session is neither
+    revoked nor expired and the owning account is active. Updates
+    last_seen_at as a side effect. Returns None on any miss (unknown token,
+    revoked, expired, inactive account, or the store being unreachable)."""
+    raw_token = (raw_token or "").strip()
+    if not raw_token:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        token_hash = _hash_token(raw_token)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT s.id, s.user_id, s.created_at, s.expires_at, s.user_agent, s.ip, "
+                "u.email, u.display_name, u.status, u.created_at "
+                "FROM sessions s JOIN users u ON u.id = s.user_id "
+                "WHERE s.token_hash = %s AND s.revoked_at IS NULL AND s.expires_at > now() "
+                "AND u.status = 'active'",
+                (token_hash,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            sid = row[0]
+            cur.execute("UPDATE sessions SET last_seen_at = now() WHERE id = %s", (sid,))
+        conn.commit()
+        (sid, uid, created_at, expires_at, user_agent, ip, email, display_name, status, user_created_at) = row
+        return ResolvedUser(
+            user_id=uid,
+            email=email,
+            display_name=display_name,
+            status=status,
+            is_owner=user_scope.is_owner(uid),
+            auth_method="session",
+            session_id=sid,
+            created_at=user_created_at,
+            session={
+                "id": str(sid),
+                "created_at": created_at,
+                "expires_at": expires_at,
+                "last_seen_at": datetime.now(timezone.utc),
+                "user_agent": user_agent,
+                "ip": ip,
+            },
+        )
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to resolve session: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def find_session_by_token(raw_token: str) -> dict | None:
+    """Look up a session by its raw token's hash, WITHOUT filtering on
+    revoked/expiry state. Used ONLY by /auth/logout, so a repeat logout call
+    with an already-revoked token still identifies a real session (and can
+    therefore return 200/idempotent) instead of looking exactly like an
+    unknown/garbage token. Never used for ordinary request authentication —
+    resolve_session() is the strict version that everything else goes
+    through."""
+    raw_token = (raw_token or "").strip()
+    if not raw_token:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        token_hash = _hash_token(raw_token)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, user_id, revoked_at FROM sessions WHERE token_hash = %s",
+                (token_hash,),
+            )
+            row = cur.fetchone()
+        return {"id": row[0], "user_id": row[1], "revoked_at": row[2]} if row else None
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to look up session: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def revoke_session(raw_token: str) -> int:
+    """Revoke the session for this raw token. Idempotent: revoking an
+    already-revoked (or unknown/master) token just returns 0. Returns the
+    number of sessions revoked (0 or 1)."""
+    raw_token = (raw_token or "").strip()
+    if not raw_token:
+        return 0
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        token_hash = _hash_token(raw_token)
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE sessions SET revoked_at = now() "
+                "WHERE token_hash = %s AND revoked_at IS NULL",
+                (token_hash,),
+            )
+            n = cur.rowcount
+        conn.commit()
+        return n
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to revoke session: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
+
+def owner_resolved_user() -> ResolvedUser:
+    """The identity the legacy AANYA_API_TOKEN master-token bearer resolves
+    to. Deliberately does at most ONE DB read ever per process (memoized) —
+    this is on the hot path of every authenticated request today (via the
+    scoping middleware in server.py), and that path must keep its existing
+    zero-steady-state-DB-dependency reliability characteristics."""
+    global _owner_cache
+    if _owner_cache is None:
+        with _owner_cache_lock:
+            if _owner_cache is None:
+                row = get_user(user_scope.OWNER_USER_ID)
+                _owner_cache = row or {
+                    "id": user_scope.OWNER_USER_ID,
+                    "email": _owner_email(),
+                    "display_name": "owner",
+                    "status": "active",
+                    "created_at": None,
+                }
+    row = _owner_cache
+    return ResolvedUser(
+        user_id=row["id"],
+        email=row["email"],
+        display_name=row["display_name"],
+        status=row["status"],
+        is_owner=True,
+        auth_method="master",
+        session_id=None,
+        created_at=row.get("created_at"),
+        session=None,
+    )
