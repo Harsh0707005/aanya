@@ -1,0 +1,188 @@
+"use client";
+
+import { FormEvent, useState } from "react";
+import SiteHeader from "@/components/SiteHeader";
+import DesktopHandoff from "@/components/DesktopHandoff";
+import {
+  MIN_PASSWORD_LENGTH,
+  looksLikeEmail,
+  signup,
+  storeSession,
+} from "@/lib/auth";
+
+type FieldErrors = {
+  email?: string;
+  password?: string;
+  confirm?: string;
+};
+
+export default function SignupPage() {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+  const [formError, setFormError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [token, setToken] = useState<string | null>(null);
+
+  const validate = (): boolean => {
+    const next: FieldErrors = {};
+    if (!looksLikeEmail(email)) {
+      next.email = "Enter a valid email address.";
+    }
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      next.password = `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`;
+    }
+    if (password !== confirm) {
+      next.confirm = "Passwords do not match.";
+    }
+    setFieldErrors(next);
+    return Object.keys(next).length === 0;
+  };
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    if (!validate()) return;
+
+    setPending(true);
+    try {
+      const result = await signup({
+        email,
+        password,
+        display_name: displayName,
+      });
+      if (result.ok) {
+        storeSession(result.data);
+        setToken(result.data.token);
+        return;
+      }
+      setFormError(result.message);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <>
+      <a className="skip" href="#main">
+        Skip to content
+      </a>
+      <SiteHeader />
+
+      <main id="main" className="auth-page">
+        <div className="wrap auth-wrap">
+          {token ? (
+            <div className="auth-card">
+              <p className="eyebrow">You are in</p>
+              <h1>Welcome. Next, open the desktop app.</h1>
+              <p className="auth-lede">
+                Your account is ready. Finish by opening aanya on your Mac.
+              </p>
+              <DesktopHandoff token={token} />
+            </div>
+          ) : (
+            <div className="auth-card">
+              <p className="eyebrow">Sign up</p>
+              <h1>Create your aanya account.</h1>
+              <p className="auth-lede">
+                One account for the website and the desktop app.
+              </p>
+
+              <form className="auth-form" onSubmit={onSubmit} noValidate>
+                <label className="field">
+                  <span className="field-label">Email</span>
+                  <input
+                    className="field-input"
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    disabled={pending}
+                    required
+                  />
+                  {fieldErrors.email ? (
+                    <span className="field-error">{fieldErrors.email}</span>
+                  ) : null}
+                </label>
+
+                <label className="field">
+                  <span className="field-label">
+                    Display name{" "}
+                    <span className="field-optional">(optional)</span>
+                  </span>
+                  <input
+                    className="field-input"
+                    type="text"
+                    autoComplete="nickname"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    disabled={pending}
+                  />
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Password</span>
+                  <input
+                    className="field-input"
+                    type="password"
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    disabled={pending}
+                    required
+                    minLength={MIN_PASSWORD_LENGTH}
+                  />
+                  {fieldErrors.password ? (
+                    <span className="field-error">{fieldErrors.password}</span>
+                  ) : null}
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Confirm password</span>
+                  <input
+                    className="field-input"
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirm}
+                    onChange={(e) => setConfirm(e.target.value)}
+                    disabled={pending}
+                    required
+                  />
+                  {fieldErrors.confirm ? (
+                    <span className="field-error">{fieldErrors.confirm}</span>
+                  ) : null}
+                </label>
+
+                {formError ? (
+                  <p className="form-notice form-notice-error" role="alert">
+                    {formError}
+                    {formError.includes("already has an account") ? (
+                      <>
+                        {" "}
+                        <a href="/login">Log in instead</a>.
+                      </>
+                    ) : null}
+                  </p>
+                ) : null}
+
+                <button
+                  className="btn btn-primary auth-submit"
+                  type="submit"
+                  disabled={pending}
+                >
+                  {pending ? "Creating account…" : "Create account"}
+                </button>
+              </form>
+
+              <p className="auth-switch">
+                Already have an account? <a href="/login">Log in</a>
+              </p>
+            </div>
+          )}
+        </div>
+      </main>
+    </>
+  );
+}

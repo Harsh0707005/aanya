@@ -1,0 +1,143 @@
+"use client";
+
+import { FormEvent, useState } from "react";
+import SiteHeader from "@/components/SiteHeader";
+import DesktopHandoff from "@/components/DesktopHandoff";
+import { looksLikeEmail, login, storeSession } from "@/lib/auth";
+
+type FieldErrors = {
+  email?: string;
+  password?: string;
+};
+
+export default function LoginPage() {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+  const [formError, setFormError] = useState<string | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [token, setToken] = useState<string | null>(null);
+
+  const validate = (): boolean => {
+    const next: FieldErrors = {};
+    if (!looksLikeEmail(email)) {
+      next.email = "Enter a valid email address.";
+    }
+    if (!password) {
+      next.password = "Enter your password.";
+    }
+    setFieldErrors(next);
+    return Object.keys(next).length === 0;
+  };
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    setHint(null);
+    if (!validate()) return;
+
+    setPending(true);
+    try {
+      const result = await login({ email, password });
+      if (result.ok) {
+        storeSession(result.data);
+        setToken(result.data.token);
+        return;
+      }
+      setFormError(result.message);
+      if (result.kind === "unauthorized") {
+        setHint(
+          "For your privacy, aanya does not say whether the email or the password was wrong.",
+        );
+      }
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <>
+      <a className="skip" href="#main">
+        Skip to content
+      </a>
+      <SiteHeader />
+
+      <main id="main" className="auth-page">
+        <div className="wrap auth-wrap">
+          {token ? (
+            <div className="auth-card">
+              <p className="eyebrow">Signed in</p>
+              <h1>You are in. Open the desktop app.</h1>
+              <p className="auth-lede">
+                Finish by opening aanya on your Mac with this session.
+              </p>
+              <DesktopHandoff token={token} />
+            </div>
+          ) : (
+            <div className="auth-card">
+              <p className="eyebrow">Log in</p>
+              <h1>Welcome back.</h1>
+              <p className="auth-lede">
+                Sign in with the email you used for aanya.
+              </p>
+
+              <form className="auth-form" onSubmit={onSubmit} noValidate>
+                <label className="field">
+                  <span className="field-label">Email</span>
+                  <input
+                    className="field-input"
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    disabled={pending}
+                    required
+                  />
+                  {fieldErrors.email ? (
+                    <span className="field-error">{fieldErrors.email}</span>
+                  ) : null}
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Password</span>
+                  <input
+                    className="field-input"
+                    type="password"
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    disabled={pending}
+                    required
+                  />
+                  {fieldErrors.password ? (
+                    <span className="field-error">{fieldErrors.password}</span>
+                  ) : null}
+                </label>
+
+                {formError ? (
+                  <p className="form-notice form-notice-error" role="alert">
+                    {formError}
+                  </p>
+                ) : null}
+                {hint ? <p className="form-notice form-notice-hint">{hint}</p> : null}
+
+                <button
+                  className="btn btn-primary auth-submit"
+                  type="submit"
+                  disabled={pending}
+                >
+                  {pending ? "Signing in…" : "Log in"}
+                </button>
+              </form>
+
+              <p className="auth-switch">
+                New here? <a href="/signup">Create an account</a>
+              </p>
+            </div>
+          )}
+        </div>
+      </main>
+    </>
+  );
+}
