@@ -335,7 +335,7 @@ fi
 
 log "waiting for pid $PID to exit"
 i=0
-while kill -0 "$PID" 2>/dev/null; do
+while [ "$PID" != "none" ] && kill -0 "$PID" 2>/dev/null; do
   i=$((i + 1))
   if [ "$i" -ge 600 ]; then
     log "error: pid still alive after 120s — aborting without changes"
@@ -404,6 +404,7 @@ function createUpdater(deps) {
   let error = null;
   let manifest = null;
   let stagedDmgPath = null;
+  let selfPid = process.pid; // overridable by tests via _internal.forceReady
   let stagedAppPath = null;
   let stagingRoot = null;
   let backupDir = null;
@@ -893,9 +894,10 @@ function createUpdater(deps) {
    * No hdiutil, no ditto, no slow work — must not hang quit or the UI.
    */
   function _prepareSwap({ relaunch }) {
-    if (phase !== 'ready') {
-      return { ok: false, reason: 'not_ready' };
-    }
+    // Deliberately NOT gated on `phase === 'ready'`: install() flips the
+    // phase to 'installing' before calling us, so such a guard made every
+    // install self-reject (found by end-to-end test, fixed). Readiness is
+    // the caller's precondition; the real requirement is a staged .app.
     if (!stagedAppPath || !stagingRoot || !backupDir || !bundlePathCached) {
       return { ok: false, reason: 'not_ready' };
     }
@@ -915,7 +917,7 @@ function createUpdater(deps) {
       const relaunchFlag = relaunch ? '1' : '0';
       const args = [
         helperPath,
-        String(process.pid),
+        String(selfPid),
         bundlePathCached,
         stagedAppPath,
         backupDir,
@@ -1041,6 +1043,20 @@ function createUpdater(deps) {
       getStagedDmgPath: () => stagedDmgPath,
       getStagedAppPath: () => stagedAppPath,
       getLastError: () => lastError,
+      forceReady: (opts) => {
+        // TEST SEAM — drives the updater to the post-staging 'ready' state
+        // without a real DMG so the apply/swap path is testable off-device.
+        const o = opts || {};
+        if (o.manifest) manifest = o.manifest;
+        stagedAppPath = o.stagedAppPath || null;
+        stagingRoot = o.stagingRoot || null;
+        backupDir = o.backupDir || null;
+        bundlePathCached = o.bundlePath || null;
+        if (o.pid) selfPid = o.pid;
+        installInProgress = false;
+        phase = 'ready';
+        return statusObject();
+      },
     },
   };
 }
