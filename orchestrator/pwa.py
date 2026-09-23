@@ -170,10 +170,24 @@ def get_conversation_messages(conversation_id: str) -> dict:
     # aborted /ask/stream) whether an agent run for this conversation is
     # still going server-side — the work already continues after disconnect;
     # this flag is what lets the client wait instead of showing "load failed".
-    from . import inflight
+    from . import inflight, pending_turns
 
+    messages = format_pwa_messages(exchanges)
+    # A turn that was sent but whose process died before answering (the app
+    # was closed mid-reply): show the user's own text so it is not lost and
+    # can be resent, instead of a conversation that looks empty/unopenable.
+    for turn in pending_turns.interrupted(conversation_id):
+        messages.append({
+            "id": f"pending-{turn['id']}",
+            "query": turn["query"],
+            "response": "",
+            "created_at": _iso(turn.get("started_at")),
+            "interrupted": True,
+            "steps": [],
+            "tasks": [],
+        })
     return {
-        "messages": format_pwa_messages(exchanges),
+        "messages": messages,
         "processing": inflight.is_processing(conversation_id),
     }
 

@@ -54,7 +54,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, coding_concurrency, inflight, ui, ws_hub
+from . import activity, coding_concurrency, inflight, pending_turns, ui, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -433,6 +433,10 @@ def ask(payload: AskRequest) -> AskResponse:
     """
     _ask_enter()
     inflight.begin(payload.conversation_id)
+    # Durable "sent, not yet answered" marker: survives the process dying
+    # mid-turn so the question is not lost (see pending_turns.py).
+    pending_turns.clear_stale(payload.conversation_id)
+    pending_id = pending_turns.begin(payload.conversation_id, payload.text)
     try:
         try:
             answer = core_run(
@@ -460,6 +464,7 @@ def ask(payload: AskRequest) -> AskResponse:
             files = get_exchange_trace(exchange_id).get("attachments") or []
         return AskResponse(answer=answer, attachments=files)
     finally:
+        pending_turns.end(pending_id)
         inflight.end(payload.conversation_id)
         _ask_leave()
 
@@ -597,6 +602,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         # generator — the generator is abandoned when the
                         # client disconnects (iOS suspend), but this finally
                         # always runs when core_run finishes.
+                        pending_turns.end(pending_id)
                         inflight.end(payload.conversation_id)
                         activity.reset_current(_token)
                         # Unblock the generator if it's waiting on the queue
@@ -607,10 +613,15 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                 # client that polls /messages immediately sees processing=true.
                 # Paired with inflight.end in _run's finally (survives SSE cancel).
                 inflight.begin(payload.conversation_id)
+                # Durable "sent, not yet answered" marker (pending_turns.py):
+                # if the process dies mid-turn the question is still there.
+                pending_turns.clear_stale(payload.conversation_id)
+                pending_id = pending_turns.begin(payload.conversation_id, payload.text)
                 try:
                     worker = threading.Thread(target=_run, name="ask-stream", daemon=True)
                     worker.start()
                 except Exception:
+                    pending_turns.end(pending_id)
                     inflight.end(payload.conversation_id)
                     raise
 

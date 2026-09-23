@@ -440,15 +440,27 @@
   }
 
   function showEmptyChat(fresh) {
-    $('#chat-title').textContent = 'aanya';
+    // An OPEN conversation with no saved turns (e.g. the app was closed
+    // before its first reply landed) must still look open: keep its title
+    // and say what happened, instead of the brand screen that reads as
+    // "nothing is selected".
+    const opened = !fresh && state.currentId
+      ? state.conversations.find((x) => x.id === state.currentId)
+      : null;
+    $('#chat-title').textContent = (opened && opened.title) || 'aanya';
     $('#processing-label').classList.remove('show');
     const inner = $('#messages-inner');
     inner.innerHTML = '';
     const empty = document.createElement('div');
     empty.className = 'empty-state';
+    const hint = fresh || !state.conversations.length
+      ? 'Ask aanya anything.'
+      : (opened
+          ? 'No saved messages in this conversation yet — say something to start it.'
+          : 'Say something to start this conversation.');
     empty.innerHTML =
       `<div class="brand">aanya</div>` +
-      `<div class="hint">${fresh || !state.conversations.length ? 'Ask aanya anything.' : 'Say something to start this conversation.'}</div>`;
+      `<div class="hint">${hint}</div>`;
     if (!state.conversations.length || fresh) {
       const chips = document.createElement('div');
       chips.className = 'suggestion-chips';
@@ -591,6 +603,22 @@
         user.appendChild(attachChips(m.user_attachments));
       }
       wrap.appendChild(user);
+    }
+
+    // A turn that was sent but never answered — the process died mid-reply
+    // (see pending_turns.py). Show the user's text and offer to resend it.
+    if (m.interrupted) {
+      const note = document.createElement('div');
+      note.className = 'error-bubble interrupted';
+      note.innerHTML = `aanya was closed before this was answered. <span class="retry">Resend</span>`;
+      note.querySelector('.retry').addEventListener('click', () => {
+        $('#composer-input').value = m.query || '';
+        autosize($('#composer-input'));
+        updateSendEnabled();
+        sendMessage();
+      });
+      wrap.appendChild(note);
+      return wrap;
     }
 
     // Assistant
