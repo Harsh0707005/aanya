@@ -66,6 +66,7 @@ from .logging_store import (
     update_exchange_trace,
 )
 from .auth import router as auth_router
+from .admin import router as admin_router
 from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -449,6 +450,9 @@ app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
 # concrete resolved user, so each route in auth.py applies its own auth
 # requirement (or none) individually.
 app.include_router(auth_router)
+# Admin user-approval endpoints — admin.py applies its own per-route auth
+# (owner/master token OR an is_admin session).
+app.include_router(admin_router)
 
 # CORS for the marketing site (doitaanya.com) calling /auth/* cross-origin.
 # Registered LAST via add_middleware so it sits OUTERMOST: Starlette's
