@@ -533,6 +533,20 @@ async def sync_state(request: Request) -> dict:
     """
     from .state_sync import handle_sync_request
 
+    # Owner-only. state_sync replicates whole tables BY NAME with no per-user
+    # filtering anywhere in its pull/push path (see its _DEFAULT_TABLES), so
+    # any authenticated non-owner reaching this route receives the owner's
+    # entire memory/conversation history. Scoping the sync protocol per user
+    # is a real design change; restricting the channel to the owner identity
+    # is the correct minimal close. The master token (the only caller
+    # production uses) resolves to the owner, so nothing changes for the real
+    # user, while a session token belonging to anyone else is refused.
+    if not user_scope.is_owner(user_scope.effective_user_id()):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="state sync is owner-only",
+        )
+
     try:
         body = await request.json()
     except Exception as exc:

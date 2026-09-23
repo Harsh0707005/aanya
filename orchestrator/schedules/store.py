@@ -134,10 +134,16 @@ def all_schedules() -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
+            # Scoped like every other per-user store: the owner sees the
+            # pre-existing NULL-stamped rows, everyone else sees only rows
+            # stamped with their own id (see user_scope.py).
             cur.execute(
                 "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled "
-                "FROM schedules ORDER BY enabled DESC, next_run_at ASC NULLS LAST"
+                f"FROM schedules WHERE {scope_sql} "
+                "ORDER BY enabled DESC, next_run_at ASC NULLS LAST",
+                scope_params,
             )
             rows = cur.fetchall()
         out = []

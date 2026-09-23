@@ -165,6 +165,19 @@ def delete_conversation(conversation_id: str) -> dict:
 
 @router.get("/conversations/{conversation_id}/messages")
 def get_conversation_messages(conversation_id: str) -> dict:
+    # Ownership check FIRST. conversation_exchanges() reads the raw exchange
+    # log by conversation id alone (the `exchanges` table has no user_id and
+    # the query has no scope clause), so without this any authenticated user
+    # could read any thread's full history just by knowing its id.
+    # get_conversation() IS scope-aware (user_scope.scope_clause()), so a
+    # thread outside the caller's scope simply isn't found. Synthetic voice
+    # "day:" groups aren't rows in `conversations` at all, so they keep their
+    # existing (empty) behaviour.
+    if not conversation_id.startswith("day:") and conversations.get_conversation(conversation_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="conversation not found",
+        )
     exchanges = conversations.conversation_exchanges(conversation_id)
     # ``processing`` tells a re-attaching PWA client (e.g. after iOS suspend
     # aborted /ask/stream) whether an agent run for this conversation is
