@@ -41,8 +41,28 @@ export default function HomePage() {
                 you ask. She&apos;s the one who gets it done.
               </p>
               <div className="cta-row">
+                <a className="btn btn-primary" href="/download">
+                  Download for macOS
+                  <svg
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                    focusable="false"
+                  >
+                    <path
+                      d="M5 12h13M13 6l6 6-6 6"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </a>
+                <a className="btn btn-ghost" href="/signup">
+                  Create an account
+                </a>
                 <a
-                  className="btn btn-primary"
+                  className="btn btn-ghost"
                   href="https://x.com/sheisaanya"
                   rel="me noopener"
                   target="_blank"
