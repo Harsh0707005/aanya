@@ -51,7 +51,8 @@
         }
       ],
       "icon": "assets/icon-1024.png",
-      "identity": null,
+      "identity": "-",
+      "hardenedRuntime": false,
       "minimumSystemVersion": "13.0",
       "protocols": [
         {
