@@ -296,18 +296,15 @@ def headless_excluded_tools() -> set[str]:
     front instead of erroring confusingly mid-task.
 
     A server has no screen, so screen_capture is meaningless there. Detected
-    from the platform rather than hardcoded for the deployment, so the same
-    code runs correctly on a Mac (nothing excluded) and on a Linux box.
-    AANYA_HEADLESS=1/0 overrides when the guess is wrong.
+    via ``device_routing.brain_is_remote()`` — the SAME signal the device-
+    routing layer uses to decide whether to send Mac-intended tools over
+    the bridge — so the two can never drift (AANYA_HEADLESS override, else
+    ``sys.platform != "darwin"``). Defined in device_routing rather than
+    here so that module stays free of a server.py import cycle.
     """
-    override = os.environ.get("AANYA_HEADLESS", "").strip()
-    if override in {"1", "true", "yes"}:
-        headless = True
-    elif override in {"0", "false", "no"}:
-        headless = False
-    else:
-        headless = sys.platform != "darwin"
-    return {"screen_capture"} if headless else set()
+    from .device_routing import brain_is_remote
+
+    return {"screen_capture"} if brain_is_remote() else set()
 
 
 class AttachmentMeta(BaseModel):
@@ -1042,42 +1039,109 @@ class DeviceRegisterRequest(BaseModel):
     device_id: str = Field(..., min_length=1)
     bridge_port: int = Field(..., ge=1, le=65535)
     name: str = ""
+    # Per-device secret the client generated; the server stores it and sends
+    # it back as the Bearer token when calling the bridge. NEVER echoed in
+    # any response payload (see _device_payload). Cap length so a buggy
+    # client can't stuff megabytes into the in-memory registry.
+    bridge_secret: str = Field(default="", max_length=512)
+    platform: str = Field(default="", max_length=64)
 
 
 class DeviceHeartbeatRequest(BaseModel):
     device_id: str = Field(..., min_length=1)
     bridge_port: int | None = Field(default=None, ge=1, le=65535)
     name: str | None = None
+    bridge_secret: str | None = Field(default=None, max_length=512)
+    platform: str | None = Field(default=None, max_length=64)
 
 
 def _device_payload(info) -> dict:
+    """Public device view. bridge_secret must NEVER leave the server — it is
+    the credential the server uses to call the device's local bridge, and
+    leaking it (even to the device's own owner via /device/list) would let
+    any holder of a session token impersonate the server to that bridge."""
     return {
         "device_id": info.device_id,
         "bridge_port": info.bridge_port,
         "name": info.name,
+        "user_id": info.user_id,
+        "platform": info.platform,
+        "registered_at": info.registered_at,
         "last_seen": info.last_seen,
     }
 
 
-@app.post("/device/register", dependencies=[Depends(_require_auth)])
-def device_register(payload: DeviceRegisterRequest) -> dict:
-    """Thin client announces itself — upserts into the in-memory registry."""
+def _port_conflict_messages() -> list[str]:
+    """Human-readable strings for /device/list's conflicts key."""
+    out: list[str] = []
+    for port, devices in device_registry.port_conflicts():
+        n = len(devices)
+        out.append(
+            f"bridge port {port} is claimed by {n} live devices — commands "
+            "will reach only the one whose tunnel actually holds the port"
+        )
+    return out
+
+
+@app.post("/device/register")
+def device_register(
+    payload: DeviceRegisterRequest,
+    resolved: auth_store.ResolvedUser = Depends(_resolved_user),
+) -> dict:
+    """Thin client announces itself — upserts into the CALLER's device pool.
+
+    Auth is ``_resolved_user`` (not bare ``_require_auth``) on purpose: the
+    earlier version resolved the caller and then threw the identity away, so
+    every device landed in one global pool and any authenticated user could
+    have run shell commands on another user's Mac. Same class of bug that
+    was found for /sync, /schedules and /conversations — fail closed, scope
+    every device to ``str(resolved.user_id)``.
+    """
+    uid = str(resolved.user_id)
     try:
         info = device_registry.register(
+            uid,
             payload.device_id,
             payload.bridge_port,
             payload.name or "",
+            bridge_secret=payload.bridge_secret or "",
+            platform=payload.platform or "",
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"ok": True, "device": _device_payload(info)}
+    # Warn when ANOTHER live device (different device_id — this user's or
+    # anyone else's) is already registered on the same bridge_port. Only one
+    # reverse-SSH tunnel can actually hold a given server-side port, so
+    # commands aimed at this newly-registered device will miss until it
+    # reconnects on a free port.
+    warning: str | None = None
+    for port, devices in device_registry.port_conflicts():
+        if port != info.bridge_port:
+            continue
+        others = [d for d in devices if not (d.user_id == uid and d.device_id == info.device_id)]
+        if others:
+            names = ", ".join(f"{d.name} ({d.device_id})" for d in others)
+            warning = (
+                f"bridge port {port} is already taken by {names} — commands "
+                "will not reach this device until it reconnects on a free port"
+            )
+            break
+    body: dict = {"ok": True, "device": _device_payload(info)}
+    if warning:
+        body["warning"] = warning
+    return body
 
 
-@app.post("/device/heartbeat", dependencies=[Depends(_require_auth)])
-def device_heartbeat(payload: DeviceHeartbeatRequest) -> dict:
-    """Refresh last_seen so the device stays in list_live()."""
+@app.post("/device/heartbeat")
+def device_heartbeat(
+    payload: DeviceHeartbeatRequest,
+    resolved: auth_store.ResolvedUser = Depends(_resolved_user),
+) -> dict:
+    """Refresh last_seen so the device stays in list_live() for THIS user."""
+    uid = str(resolved.user_id)
     try:
         info = device_registry.heartbeat(
+            uid,
             payload.device_id,
             bridge_port=payload.bridge_port,
             name=payload.name,
@@ -1089,14 +1153,44 @@ def device_heartbeat(payload: DeviceHeartbeatRequest) -> dict:
             status_code=404,
             detail=f"unknown device '{payload.device_id}' — register first",
         )
+    # Optional mid-life updates (platform rename, secret rotation). Mutated
+    # in place under the registry's own lock? heartbeat already returned the
+    # live object; a concurrent expire could race, but the window is tiny and
+    # the next heartbeat re-asserts. bridge_secret is never echoed back.
+    if payload.platform is not None and payload.platform.strip():
+        info.platform = payload.platform.strip()
+    if payload.bridge_secret is not None and payload.bridge_secret.strip():
+        info.bridge_secret = payload.bridge_secret.strip()
     return {"ok": True, "device": _device_payload(info)}
 
 
-@app.get("/device/list", dependencies=[Depends(_require_auth)])
-def device_list() -> dict:
+@app.get("/device/list")
+def device_list(
+    resolved: auth_store.ResolvedUser = Depends(_resolved_user),
+) -> dict:
+    """ONLY the caller's live devices, plus any cross-user port conflicts."""
+    uid = str(resolved.user_id)
     return {
-        "devices": [_device_payload(d) for d in device_registry.list_live()],
+        "devices": [_device_payload(d) for d in device_registry.list_live(uid)],
+        "conflicts": _port_conflict_messages(),
     }
+
+
+@app.post("/device/unregister")
+def device_unregister(
+    payload: DeviceHeartbeatRequest,
+    resolved: auth_store.ResolvedUser = Depends(_resolved_user),
+) -> dict:
+    """Drop the CALLER's own device immediately (clean client quit).
+
+    Returns removed=false (not an error) when the device wasn't theirs / wasn't
+    registered — so a client that races an expiry doesn't get a 404, and a
+    malicious caller probing another user's device_id learns nothing useful
+    beyond "not removed".
+    """
+    uid = str(resolved.user_id)
+    removed = device_registry.unregister(uid, payload.device_id)
+    return {"ok": True, "removed": removed}
 
 
 @app.exception_handler(HTTPException)

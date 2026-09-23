@@ -35,6 +35,30 @@ class Tool:
     # parallel_safe, because tools are auto-discovered/machine-generated and
     # the core cannot know their names.
     family: str | None = None
+    # Where this tool's PURPOSE lives, for the brain/hands device-routing
+    # layer (orchestrator/device_routing.py). Declared per tool for the same
+    # reason as parallel_safe/family: tools are auto-discovered and can be
+    # machine-generated, so the core cannot know their names in advance.
+    #
+    #   "server"  — every existing tool's default. Stays on the aanya process
+    #               regardless of whether a Mac is connected. Behaviour
+    #               unchanged.
+    #   "device"  — purpose is the user's own machine (macOS-only or
+    #               local-machine-only: screen, desktop AX, local Contacts /
+    #               WhatsApp / Teams DBs, native notifications). When the
+    #               brain is remote and no Mac is connected, the call is
+    #               REFUSED — never silently executed on the server.
+    #   "either"  — meaningful on both; the user's Mac is preferred when a
+    #               device is connected (run_shell / terminal).
+    #
+    # `bridgeable` is the second half of the same decision: True means the
+    # shell bridge can actually carry this call (today: run_shell and
+    # terminal action='run'). A device-purpose tool that is NOT bridgeable
+    # is refused with a clear "nothing was run on the server" message rather
+    # than degraded — the bridge only carries shell today; screen/AX/etc.
+    # are a deliberately out-of-scope follow-on.
+    runs_on: str = "server"  # "server" | "device" | "either"
+    bridgeable: bool = False
 
     def schema(self) -> dict:
         """Canonical, provider-agnostic shape. Each adapter converts this to

@@ -16,6 +16,7 @@ const fs = require('fs');
 const settingsLib = require('./lib/settings');
 const profile = require('./lib/profile');
 const updaterLib = require('./lib/updater');
+const { createDeviceBridge } = require('./lib/device-bridge');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
@@ -48,6 +49,7 @@ let settings = null;
 let saveWindowTimer = null;
 let healthTimer = null;
 let updater = null;
+let deviceBridge = null;
 const streams = new Map(); // requestId -> AbortController
 const authState = createAuthState();
 
@@ -162,6 +164,54 @@ function onAuthChanged(status) {
   sendToRenderer('auth:changed', status);
   buildMenu();
   syncWsForAuth(status);
+  syncDeviceBridgeForAuth(status);
+}
+
+/**
+ * Device bridge lifecycle follows auth, not window focus.
+ *
+ * Packaged app (or AANYA_DESKTOP_BRIDGE=1): start when signed in so the
+ * server can reach this Mac. Dev/`npm start` stays EXACTLY as today —
+ * bridge off unless explicitly forced — so local iteration never opens
+ * tunnels or registers a half-baked device.
+ * AANYA_DESKTOP_BRIDGE=0 is a hard off switch in every mode.
+ */
+function deviceBridgeAllowed() {
+  if (String(process.env.AANYA_DESKTOP_BRIDGE || '').trim() === '0') return false;
+  if (String(process.env.AANYA_DESKTOP_BRIDGE || '').trim() === '1') return true;
+  return Boolean(app.isPackaged);
+}
+
+function syncDeviceBridgeForAuth(status) {
+  if (!deviceBridge) return;
+  try {
+    const signedIn = status && status.mode && status.mode !== 'none';
+    if (deviceBridgeAllowed() && signedIn) {
+      Promise.resolve(deviceBridge.start()).catch((err) => {
+        try {
+          console.error('[device-bridge] start failed:', err && err.message);
+        } catch { /* ignore */ }
+      });
+    } else {
+      Promise.resolve(deviceBridge.stop({ unregister: true })).catch(() => {});
+    }
+  } catch (err) {
+    try {
+      console.error('[device-bridge] sync failed:', err && err.message);
+    } catch { /* ignore */ }
+  }
+}
+
+/** Bounded flush on quit — never hang shutdown waiting on unregister/ssh. */
+function stopDeviceBridgeOnQuit() {
+  if (!deviceBridge) return;
+  try {
+    const p = Promise.resolve(deviceBridge.stop({ unregister: true }));
+    const timeout = new Promise((resolve) => setTimeout(resolve, 1500));
+    Promise.race([p, timeout]).catch(() => {});
+  } catch {
+    /* ignore */
+  }
 }
 
 function syncWsForAuth(status) {
@@ -743,6 +793,24 @@ function registerIpc() {
     return updater.check({ manual: true });
   });
 
+  ipcMain.handle('device:status', async () => {
+    if (!deviceBridge) {
+      return {
+        enabled: false,
+        running: false,
+        phase: 'disabled',
+        localPort: null,
+        remotePort: null,
+        deviceId: null,
+        lastError: null,
+        lastRegisterAt: null,
+        tunnelAttempts: 0,
+      };
+    }
+    // Status object only — never the bridge secret or app token.
+    return deviceBridge.status();
+  });
+
   ipcMain.handle('update:install', async () => {
     if (!updater) return { ok: false, reason: 'disabled' };
     const result = updater.install({ relaunch: true });
@@ -859,9 +927,45 @@ app.whenReady().then(async () => {
   });
 
   try {
+    deviceBridge = createDeviceBridge({
+      getServerUrl: () => {
+        const s = ensureSettings();
+        return String((s && s.serverUrl) || '').replace(/\/+$/, '');
+      },
+      // Prefer live session token; fall back to legacy master token in settings.
+      getToken: () => {
+        const sessionTok = authManager ? authManager.getSessionToken() : null;
+        if (sessionTok) return String(sessionTok).trim();
+        return getLegacyToken();
+      },
+      isSignedIn: () => {
+        if (!authManager) return false;
+        return authManager.status().mode !== 'none';
+      },
+      log: (msg) => {
+        try { console.error(msg); } catch { /* ignore */ }
+      },
+      logError: (msg) => {
+        try { console.error(msg); } catch { /* ignore */ }
+      },
+    });
+  } catch (err) {
+    console.error('[device-bridge] failed to create:', err && err.message ? err.message : err);
+    deviceBridge = null;
+  }
+
+  try {
     await authManager.resolve();
   } catch {
     /* resolve never throws in practice; belt-and-suspenders */
+  }
+
+  // resolve() emits onChanged only on transitions; kick the bridge once for
+  // the cold-start signed-in case (session restored from disk).
+  try {
+    syncDeviceBridgeForAuth(authManager.status());
+  } catch {
+    /* ignore */
   }
 
   nativeTheme.themeSource = (settings && settings.theme) || 'light';
@@ -914,6 +1018,7 @@ app.on('window-all-closed', () => {
   // started by `aanya-desktop` (which also owns the backend and tears both
   // down together), closing the window is the user closing the app.
   if (process.platform !== 'darwin' || process.env.AANYA_DESKTOP_QUIT_ON_CLOSE === '1') {
+    stopDeviceBridgeOnQuit();
     app.quit();
   }
 });
@@ -935,6 +1040,7 @@ app.on('before-quit', () => {
   try {
     if (updater) updater.stop();
   } catch { /* ignore */ }
+  stopDeviceBridgeOnQuit();
   abortAllStreams();
   if (wsClient) wsClient.disconnect();
   if (settings) persistSettings();

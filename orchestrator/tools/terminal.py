@@ -200,6 +200,18 @@ register(
                         "Ctrl-C), 'SIGTERM', 'SIGKILL'."
                     ),
                 },
+                "where": {
+                    "type": "string",
+                    "enum": ["auto", "server", "device"],
+                    "description": (
+                        "Which machine to run on. auto (default) = the user's Mac when its "
+                        "desktop app is connected, otherwise this server. Pass 'server' to "
+                        "force the command onto this server itself, or 'device' to require "
+                        "the user's Mac (refuses if none is connected). Only action='run' "
+                        "is executable on the device; other actions stay on the server "
+                        "(or refuse)."
+                    ),
+                },
             },
             "required": ["action"],
         },
@@ -210,5 +222,7 @@ register(
         # screen_capture/cursor_agent's reasoning for opting out of the
         # default parallel execution of a batch of tool calls.
         parallel_safe=False,
+        runs_on="either",
+        bridgeable=True,
     )
 )

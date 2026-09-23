@@ -548,6 +548,15 @@ def run(
 
     messages = turns + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice, manager=manager)
+    # Device bridge block — cheap in-memory registry read, "" when the brain
+    # is local (so the prompt stays byte-identical on a Mac). Appended the
+    # same way memory/workflows blocks are, so the model actually sees that
+    # a Mac is (or isn't) connected and routes accordingly.
+    from .device_routing import device_prompt_block
+
+    _device_block = device_prompt_block()
+    if _device_block:
+        system += "\n\n" + _device_block
     if memory_context:
         system += (
             "\n\nRelevant things you already know about the user/project, from past sessions:\n"

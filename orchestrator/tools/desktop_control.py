@@ -2205,5 +2205,11 @@ register(
         handler=_desktop_control,
         # Not concurrency-safe: drives exclusive resources (screen, mouse, keyboard, focus).
         parallel_safe=False,
+        # macOS desktop AX / mouse / keyboard — purpose is the user's own
+        # machine. The shell bridge cannot carry this yet; when the brain is
+        # remote and no Mac is connected the call is refused rather than
+        # silently attempted on the server.
+        runs_on="device",
+        bridgeable=False,
     )
 )

@@ -710,5 +710,9 @@ register(
             "required": ["action"],
         },
         handler=_teams_local,
+        # Reads the local Teams on-disk cache — Mac/local-machine only, not
+        # reachable over the shell bridge.
+        runs_on="device",
+        bridgeable=False,
     )
 )

@@ -1,21 +1,31 @@
 """device_remote — operate the user's local device from aanya-server.
 
-When a thin client (aanya-voice / aanya-chat / aanya-tui / aanya CLI) is
-running with AANYA_MODE=server, it opens a reverse SSH tunnel and registers
-with this server. This tool talks to that bridge over localhost to run
-commands on the user's machine (shell, open apps, read/copy files, etc.).
+When a thin client (aanya-voice / aanya-chat / aanya-tui / aanya CLI / the
+desktop app) is running with AANYA_MODE=server, it opens a reverse SSH
+tunnel and registers with this server under the authenticated user's id.
+This tool talks to that bridge over localhost to run commands on the
+USER'S OWN machine (shell, open apps, read/copy files, etc.).
 
-If no client is connected, returns a clear message so the agent continues
-operating on the server instead of inventing a failure reason.
+It is the ONLY way to touch the user's machine when the brain runs on the
+server — run_shell/terminal may be auto-routed there too (see
+device_routing), but anything that needs an explicit one-shot on a named
+device goes through here. Every action is scoped by
+``user_scope.effective_user_id()`` so one user can never see or drive
+another user's device (the same class of bug that was found for /sync,
+/schedules and /conversations).
+
+If no client is connected for this user, returns a clear message so the
+agent continues operating on the server instead of inventing a failure
+reason.
 """
 
 from __future__ import annotations
 
-import os
-
 import requests
 
+from .. import user_scope
 from ..device_registry import registry
+from ..device_routing import bridge_auth_token
 from .base import Tool
 from .registry import register
 
@@ -25,8 +35,12 @@ _NO_DEVICE_MSG = (
 )
 
 
+def _uid() -> str:
+    return str(user_scope.effective_user_id())
+
+
 def _resolve_device(device: str | None):
-    live = registry.list_live()
+    live = registry.list_live(_uid())
     if not live:
         return None, _NO_DEVICE_MSG
     needle = (device or "").strip()
@@ -40,8 +54,13 @@ def _resolve_device(device: str | None):
     return None, f"error: no connected device matching '{needle}'. Live: {names}"
 
 
-def _format_run_result(data: dict) -> str:
+def _format_run_result(data: dict, *, device_name: str, platform: str = "") -> str:
+    plat = (platform or "").strip() or "unknown"
+    header = (
+        f"[ran on {device_name} ({plat}) — the user's own device]"
+    )
     parts = [
+        header,
         f"exit_code={data.get('exit_code')}",
         f"timed_out={bool(data.get('timed_out'))}",
     ]
@@ -63,12 +82,18 @@ def _device_remote(
     timeout: int = 60,
 ) -> str:
     action = (action or "list").strip().lower()
+    uid = _uid()
 
     if action == "list":
-        live = registry.list_live()
+        live = registry.list_live(uid)
         if not live:
             return "No devices currently connected."
-        lines = [f"{d.name} (id={d.device_id}, bridge_port={d.bridge_port})" for d in live]
+        lines = []
+        for d in live:
+            plat = f", platform={d.platform}" if d.platform else ""
+            lines.append(
+                f"{d.name} (id={d.device_id}, bridge_port={d.bridge_port}{plat})"
+            )
         return "Connected devices:\n" + "\n".join(lines)
 
     if action == "run":
@@ -80,9 +105,12 @@ def _device_remote(
             # Preserve the exact no-device message the LLM must see.
             return err
         assert info is not None
-        token = os.environ.get("AANYA_API_TOKEN", "").strip()
+        token = bridge_auth_token(info)
         if not token:
-            return "error: AANYA_API_TOKEN is not set on the server — cannot auth to the device bridge"
+            return (
+                "error: no bridge auth available — the device did not register a "
+                "bridge_secret and AANYA_API_TOKEN is not set on the server"
+            )
         url = f"http://127.0.0.1:{info.bridge_port}/run"
         try:
             timeout_i = int(timeout) if timeout is not None else 60
@@ -106,7 +134,10 @@ def _device_remote(
                 f"({exc}). The client may have disconnected."
             )
         if resp.status_code == 401:
-            return "error: device bridge rejected the token (AANYA_API_TOKEN mismatch)"
+            return (
+                "error: device bridge rejected the token "
+                "(bridge_secret / AANYA_API_TOKEN mismatch)"
+            )
         if not resp.ok:
             return f"error: device bridge returned HTTP {resp.status_code}: {(resp.text or '')[:500]}"
         try:
@@ -115,7 +146,9 @@ def _device_remote(
             return f"error: device bridge returned non-JSON: {(resp.text or '')[:500]}"
         if not isinstance(data, dict):
             return f"error: unexpected bridge response: {data!r}"
-        return _format_run_result(data)
+        return _format_run_result(
+            data, device_name=info.name, platform=info.platform
+        )
 
     return (
         f"error: unknown action '{action}'. Use action='list' or action='run'."
@@ -126,16 +159,20 @@ register(
     Tool(
         name="device_remote",
         description=(
-            "Operate the user's LOCAL device (the machine running their aanya "
-            "thin client — Mac, Linux, etc.) when one is connected via the "
-            "device bridge. Use this to run shell commands, read/copy files, "
-            "open apps/URLs, or otherwise act on that device from the server. "
-            "action='list' shows currently connected devices. action='run' "
-            "executes a shell command on a connected device (pass `command`; "
-            "optional `device` name/id and `timeout` seconds). If no device is "
-            "connected (user isn't running a local client, or they're on the "
-            "web UI only), the tool says so clearly — then continue operating "
-            "on the server instead."
+            "Operate the user's OWN machine (the Mac running their aanya "
+            "desktop app / thin client) when one is connected via the device "
+            "bridge. This is the ONLY way to touch that machine when the brain "
+            "is running on the server — the server is a SEPARATE box, and "
+            "run_shell/terminal without a connected device would act there "
+            "instead. Use this to run shell commands, read/copy files, open "
+            "apps/URLs, or otherwise act on the user's device. action='list' "
+            "shows currently connected devices for THIS user only. "
+            "action='run' executes a shell command on a connected device "
+            "(pass `command`; optional `device` name/id and `timeout` "
+            "seconds). If no device is connected (user isn't running a local "
+            "client, or they're on the web UI only), the tool says so "
+            "clearly — then continue operating on the server instead, and "
+            "tell the user Mac-only work needs the desktop app."
         ),
         parameters={
             "type": "object",

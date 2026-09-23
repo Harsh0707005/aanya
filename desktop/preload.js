@@ -40,4 +40,5 @@ contextBridge.exposeInMainWorld('aanya', {
   updateCheck: () => invoke('update:check', {}),
   updateInstall: () => invoke('update:install', {}),
   onUpdateStatus: (handler) => on('update:status', handler),
+  deviceStatus: () => invoke('device:status', {}),
 });

@@ -96,9 +96,39 @@ def execute(name: str, arguments: dict, cancel_event: "threading.Event | None" =
     validation_error = _validate_arguments(name, tool, arguments)
     if validation_error is not None:
         return validation_error
+    # Device routing — the ONE choke point every tool call already funnels
+    # through (core._execute_call → here). Decide local vs device vs refuse
+    # BEFORE the handler runs, so a Mac-intended call can never silently
+    # execute on the server. `where` is an optional routing hint the model
+    # may pass; handlers do not declare it, so it is popped here.
+    call_args = dict(arguments or {})
+    props = (tool.schema().get("parameters") or {}).get("properties") or {}
+    runs_on = (getattr(tool, "runs_on", None) or "server").strip().lower() or "server"
+    where = "auto"
+    if "where" in props or runs_on != "server":
+        raw_where = call_args.pop("where", None)
+        if raw_where is not None and str(raw_where).strip():
+            where = str(raw_where).strip().lower()
+    try:
+        from .. import device_routing
+
+        route = device_routing.plan_route(
+            tool, where=where, arguments=call_args
+        )
+        if route.mode == "refuse":
+            return route.message
+        if route.mode == "device":
+            return device_routing.execute_on_device(
+                tool, call_args, route.device
+            )
+        # mode == "local" — fall through to the existing handler path.
+    except Exception as exc:
+        # Routing itself must never take down a tool call; surface the error
+        # the same way a handler failure would, so the model can recover.
+        return f"error: tool '{name}' failed: {exc}"
     try:
         if cancel_event is not None and _accepts_cancel_event(tool.handler):
-            return tool.handler(**arguments, cancel_event=cancel_event)
-        return tool.handler(**arguments)
+            return tool.handler(**call_args, cancel_event=cancel_event)
+        return tool.handler(**call_args)
     except Exception as exc:
         return f"error: tool '{name}' failed: {exc}"

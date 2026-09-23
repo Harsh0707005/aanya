@@ -362,12 +362,26 @@ register(
                     "description": (
                         "If true, run inside your persistent terminal session (state carries "
                         "across calls) instead of a fresh hermetic subprocess. Default false. "
-                        "Prefer the terminal tool for interactive/long-running processes."
+                        "Prefer the terminal tool for interactive/long-running processes. "
+                        "Cannot be used when the call is routed to the user's Mac over the "
+                        "device bridge (a bridge call is one-shot)."
+                    ),
+                },
+                "where": {
+                    "type": "string",
+                    "enum": ["auto", "server", "device"],
+                    "description": (
+                        "Which machine to run on. auto (default) = the user's Mac when its "
+                        "desktop app is connected, otherwise this server. Pass 'server' to "
+                        "force the command onto this server itself, or 'device' to require "
+                        "the user's Mac (refuses if none is connected)."
                     ),
                 },
             },
             "required": ["command"],
         },
         handler=_run_shell,
+        runs_on="either",
+        bridgeable=True,
     )
 )

@@ -346,5 +346,9 @@ register(
         },
         handler=_mac_notification,
         parallel_safe=True,
+        # Native macOS Notification Center banner — Mac-only. Refused when
+        # the brain is remote and no device is connected.
+        runs_on="device",
+        bridgeable=False,
     )
 )

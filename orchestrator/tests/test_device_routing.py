@@ -1,0 +1,340 @@
+"""Device-routing layer — local vs bridge vs refuse.
+
+The critical property under test: a Mac-intended tool call must NEVER silently
+execute on the server. Either it goes over the bridge, or it refuses loudly
+with a message that says nothing was run on the server. Silent server-side
+execution of e.g. ``rm -rf ~/Downloads`` on the aanya-server box is the
+failure mode being prevented.
+"""
+
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+
+from orchestrator import device_bridge, device_routing
+from orchestrator.device_registry import registry as global_registry
+from orchestrator.tools.base import Tool
+from orchestrator.tools.registry import execute, registered_names
+from orchestrator.user_scope import OWNER_USER_ID
+
+USER = str(OWNER_USER_ID)
+
+_NO_DEVICE_REFUSAL_SNIPPET = (
+    "error: this needs to run on the user's own Mac, and no device is connected "
+    "for this user"
+)
+
+_EPHEMERAL_TOOLS: set[str] = set()
+
+
+@pytest.fixture(autouse=True)
+def _reset(monkeypatch):
+    global_registry.clear()
+    # Default: routing ON, brain remote (so routing actually engages). Each
+    # test that wants local-Mac behaviour overrides AANYA_HEADLESS=0.
+    monkeypatch.setenv("AANYA_DEVICE_ROUTING", "1")
+    monkeypatch.setenv("AANYA_HEADLESS", "1")
+    yield
+    global_registry.clear()
+    device_bridge.stop()
+    # Drop any disposable tools this file registered so they can't leak
+    # into later test modules in a full-suite run.
+    from orchestrator.tools import registry as reg_mod
+
+    for name in list(_EPHEMERAL_TOOLS):
+        reg_mod._REGISTRY.pop(name, None)
+    _EPHEMERAL_TOOLS.clear()
+
+
+@pytest.fixture
+def local_bridge(monkeypatch):
+    monkeypatch.setenv("AANYA_API_TOKEN", "test-bridge-token")
+    monkeypatch.setenv("AANYA_BRIDGE", "1")
+    device_bridge.stop()
+    port = device_bridge.start(skip_tunnel=True, skip_register=True)
+    assert port is not None and port > 0
+    yield port
+    device_bridge.stop()
+
+
+def _register_fake_device_tool(*, bridgeable: bool, name: str = "fake_mac_tool"):
+    """Register a disposable tool for this test; returns (tool, calls list).
+    The autouse fixture unregisters afterward."""
+    calls: list[dict] = []
+
+    def handler(**kwargs):
+        calls.append(kwargs)
+        return "handler-ran-locally"
+
+    tool = Tool(
+        name=name,
+        description="test-only mac tool",
+        parameters={
+            "type": "object",
+            "properties": {
+                "x": {"type": "string"},
+            },
+            "required": [],
+        },
+        handler=handler,
+        runs_on="device",
+        bridgeable=bridgeable,
+    )
+    from orchestrator.tools.registry import register
+
+    register(tool)
+    _EPHEMERAL_TOOLS.add(name)
+    return tool, calls
+
+
+# ------------------------------------------------------------------ 1. CRITICAL
+
+
+def test_device_tool_refuses_when_no_device_handler_never_runs(monkeypatch):
+    """THE CRITICAL ONE: runs_on=device, no device → refusal, handler NEVER
+    invoked, no subprocess spawned."""
+    _tool, calls = _register_fake_device_tool(bridgeable=True, name="crit_mac_tool")
+    spawned: list = []
+
+    real_run = subprocess.run
+
+    def spy_run(*args, **kwargs):
+        spawned.append((args, kwargs))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    # Also spy Popen in case anything uses it.
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        spawned.append(("Popen", args, kwargs))
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+
+    result = execute("crit_mac_tool", {"x": "anything"})
+    assert result.startswith(_NO_DEVICE_REFUSAL_SNIPPET)
+    assert "crit_mac_tool" in result
+    assert "Nothing was run on the server" in result
+    assert calls == []  # handler NEVER invoked
+    assert spawned == []  # no subprocess
+
+
+# ------------------------------------------------------------------ 2. either, no device → local
+
+
+def test_run_shell_no_device_still_runs_locally(monkeypatch):
+    """runs_on=either with no device connected → local handler, unchanged."""
+    from orchestrator.tools import run_shell as rs_mod
+
+    calls: list = []
+    real_handler = rs_mod._run_shell
+
+    def spy(**kwargs):
+        calls.append(kwargs)
+        return real_handler(**kwargs)
+
+    from orchestrator.tools import registry as reg_mod
+
+    tool = reg_mod._REGISTRY["run_shell"]
+    monkeypatch.setattr(tool, "handler", spy)
+
+    result = execute("run_shell", {"command": "echo local-ok"})
+    assert calls, "local handler must have been invoked"
+    assert "local-ok" in result
+
+
+# ------------------------------------------------------------------ 3. either + device → bridge
+
+
+def test_run_shell_with_device_goes_over_bridge(monkeypatch, local_bridge):
+    """With a device connected and brain remote, run_shell hits the bridge
+    and the LOCAL handler is NOT called."""
+    monkeypatch.setenv("AANYA_API_TOKEN", "test-bridge-token")
+    global_registry.register(
+        USER, "bridge-dev", local_bridge, "Bridge Mac", platform="darwin"
+    )
+
+    from orchestrator.tools import registry as reg_mod
+
+    tool = reg_mod._REGISTRY["run_shell"]
+    local_calls: list = []
+    real_handler = tool.handler
+
+    def spy(**kwargs):
+        local_calls.append(kwargs)
+        return real_handler(**kwargs)
+
+    monkeypatch.setattr(tool, "handler", spy)
+
+    result = execute("run_shell", {"command": "echo from-bridge"})
+    assert local_calls == [], "local handler must NOT run when routed to device"
+    assert "from-bridge" in result
+    assert "exit_code=0" in result
+    assert "ran on" in result
+    assert "not on the server" in result
+
+
+# ------------------------------------------------------------------ 4. where= force
+
+
+def test_where_server_forces_local_even_with_device(monkeypatch, local_bridge):
+    monkeypatch.setenv("AANYA_API_TOKEN", "test-bridge-token")
+    global_registry.register(USER, "d", local_bridge, "Mac")
+
+    from orchestrator.tools import registry as reg_mod
+
+    tool = reg_mod._REGISTRY["run_shell"]
+    local_calls: list = []
+    real = tool.handler
+
+    def spy(**kwargs):
+        local_calls.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(tool, "handler", spy)
+
+    result = execute(
+        "run_shell", {"command": "echo forced-local", "where": "server"}
+    )
+    assert local_calls, "where=server must force the local handler"
+    assert "forced-local" in result
+
+
+def test_where_device_with_no_device_refuses(monkeypatch):
+    result = execute(
+        "run_shell", {"command": "echo nope", "where": "device"}
+    )
+    assert result.startswith(_NO_DEVICE_REFUSAL_SNIPPET)
+    assert "run_shell" in result
+
+
+# ------------------------------------------------------------------ 5. kill switches
+
+
+def test_routing_disabled_always_local(monkeypatch):
+    monkeypatch.setenv("AANYA_DEVICE_ROUTING", "0")
+    _tool, calls = _register_fake_device_tool(
+        bridgeable=True, name="disabled_route_tool"
+    )
+    # No device connected, routing off → local (handler runs).
+    result = execute("disabled_route_tool", {})
+    assert calls, "routing off must run the handler locally"
+    assert result == "handler-ran-locally"
+
+
+def test_brain_on_mac_runs_device_tool_locally(monkeypatch):
+    """AANYA_HEADLESS=0 → brain IS the Mac; runs_on=device runs locally."""
+    monkeypatch.setenv("AANYA_HEADLESS", "0")
+    assert device_routing.brain_is_remote() is False
+    _tool, calls = _register_fake_device_tool(
+        bridgeable=False, name="local_mac_tool"
+    )
+    result = execute("local_mac_tool", {})
+    assert calls
+    assert result == "handler-ran-locally"
+
+
+# ------------------------------------------------------------------ 6. bridge limitations
+
+
+def test_run_shell_use_session_refuses_over_bridge(monkeypatch, local_bridge):
+    monkeypatch.setenv("AANYA_API_TOKEN", "test-bridge-token")
+    global_registry.register(USER, "d", local_bridge, "Mac")
+    result = execute(
+        "run_shell", {"command": "echo x", "use_session": True}
+    )
+    assert result.startswith("error:")
+    assert "use_session" in result
+    assert "Nothing was run" in result or "cannot run" in result
+
+
+def test_terminal_read_refuses_over_bridge(monkeypatch, local_bridge):
+    monkeypatch.setenv("AANYA_API_TOKEN", "test-bridge-token")
+    global_registry.register(USER, "d", local_bridge, "Mac")
+    result = execute("terminal", {"action": "read"})
+    assert result.startswith("error:")
+    assert "read" in result.lower() or "action" in result.lower()
+    assert "Nothing was run" in result or "cannot run" in result
+
+
+# ------------------------------------------------------------------ 7. not bridgeable
+
+
+def test_non_bridgeable_device_tool_refuses(monkeypatch, local_bridge):
+    monkeypatch.setenv("AANYA_API_TOKEN", "test-bridge-token")
+    global_registry.register(USER, "d", local_bridge, "Mac")
+    _tool, calls = _register_fake_device_tool(
+        bridgeable=False, name="ax_only_tool"
+    )
+    result = execute("ax_only_tool", {})
+    assert result.startswith("error:")
+    assert "Nothing was run on the server" in result
+    assert calls == []
+
+
+# ------------------------------------------------------------------ 8. prompt block
+
+
+def test_device_prompt_block_empty_when_local(monkeypatch):
+    monkeypatch.setenv("AANYA_HEADLESS", "0")
+    assert device_routing.device_prompt_block() == ""
+
+
+def test_device_prompt_block_names_connected_device(monkeypatch):
+    global_registry.register(
+        USER, "mac-1", 43210, "Harsh's MacBook Air", platform="darwin"
+    )
+    block = device_routing.device_prompt_block(USER)
+    assert "CONNECTED" in block
+    assert "Harsh's MacBook Air" in block
+    assert "darwin" in block
+    assert "where=\"server\"" in block or 'where="server"' in block
+
+
+def test_device_prompt_block_says_not_connected(monkeypatch):
+    block = device_routing.device_prompt_block(USER)
+    assert "NOT connected" in block
+    assert "server" in block.lower()
+
+
+# ------------------------------------------------------------------ 9. schema
+
+
+def test_run_shell_schema_advertises_where():
+    from orchestrator.tools import registry as reg_mod
+
+    schema = reg_mod._REGISTRY["run_shell"].schema()
+    props = schema["parameters"]["properties"]
+    assert "where" in props
+    assert set(props["where"]["enum"]) == {"auto", "server", "device"}
+
+
+def test_terminal_schema_advertises_where():
+    from orchestrator.tools import registry as reg_mod
+
+    schema = reg_mod._REGISTRY["terminal"].schema()
+    props = schema["parameters"]["properties"]
+    assert "where" in props
+
+
+def test_declared_device_tools_have_runs_on_device():
+    """The Mac-only tools from §7 must declare runs_on=device."""
+    from orchestrator.tools import registry as reg_mod
+
+    expected = {
+        "desktop_control",
+        "screen_capture",
+        "mac_notification",
+        "whatsapp_local",
+        "teams_local",
+        "contacts_integration",
+    }
+    for name in expected:
+        if name not in registered_names():
+            pytest.skip(f"{name} not registered in this environment")
+        tool = reg_mod._REGISTRY[name]
+        assert tool.runs_on == "device", name
+        assert tool.bridgeable is False, name

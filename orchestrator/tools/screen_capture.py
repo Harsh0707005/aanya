@@ -62,5 +62,10 @@ register(
         handler=_screen_capture,
         # Not concurrency-safe: drives one exclusive resource (the screen / an interactive selector).
         parallel_safe=False,
+        # Captures the user's Mac screen — meaningless on the server. Refused
+        # (not silently skipped) when the brain is remote and no device is
+        # connected; on a Mac, behaviour is unchanged.
+        runs_on="device",
+        bridgeable=False,
     )
 )

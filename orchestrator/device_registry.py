@@ -5,6 +5,16 @@ local thin client is running; entries expire after a short quiet window so a
 client that crashed (or exited without unregistering) stops looking "live"
 within about a minute. No persistence — a server restart means no devices
 until a client reconnects, which is the intended security property.
+
+**Per-user ownership (fail closed).** Devices are keyed by
+``(user_id, device_id)`` — never by device_id alone. Two users may register
+the same device_id string without colliding, and NO method may ever return
+or mutate another user's device. This is the same class of bug that was
+found (and fixed) for /sync, /schedules and /conversations: an earlier
+version of this registry was a single global pool, so any authenticated
+caller could have listed or run shell commands on another user's Mac.
+Every public method takes ``user_id`` as its FIRST positional argument
+precisely so that cannot happen again by accident.
 """
 
 from __future__ import annotations
@@ -22,16 +32,32 @@ class DeviceInfo:
     device_id: str
     bridge_port: int
     name: str
-    last_seen: float  # time.monotonic()
+    user_id: str
+    bridge_secret: str = ""
+    platform: str = ""
+    registered_at: float = 0.0  # time.monotonic()
+    last_seen: float = 0.0  # time.monotonic()
 
 
 class DeviceRegistry:
     def __init__(self, expire_after: float = _EXPIRE_AFTER_SECONDS) -> None:
         self._expire_after = expire_after
         self._lock = threading.Lock()
-        self._devices: dict[str, DeviceInfo] = {}
+        # Keyed by (user_id, device_id) — see module docstring.
+        self._devices: dict[tuple[str, str], DeviceInfo] = {}
 
-    def register(self, device_id: str, bridge_port: int, name: str = "") -> DeviceInfo:
+    def register(
+        self,
+        user_id: str,
+        device_id: str,
+        bridge_port: int,
+        name: str = "",
+        bridge_secret: str = "",
+        platform: str = "",
+    ) -> DeviceInfo:
+        user_id = (user_id or "").strip()
+        if not user_id:
+            raise ValueError("user_id is required")
         device_id = (device_id or "").strip()
         if not device_id:
             raise ValueError("device_id is required")
@@ -42,30 +68,40 @@ class DeviceRegistry:
         if not (1 <= port <= 65535):
             raise ValueError("bridge_port must be between 1 and 65535")
         name = (name or device_id).strip() or device_id
+        now = time.monotonic()
         info = DeviceInfo(
             device_id=device_id,
             bridge_port=port,
             name=name,
-            last_seen=time.monotonic(),
+            user_id=user_id,
+            bridge_secret=(bridge_secret or "").strip(),
+            platform=(platform or "").strip(),
+            registered_at=now,
+            last_seen=now,
         )
         with self._lock:
-            self._devices[device_id] = info
+            self._devices[(user_id, device_id)] = info
         return info
 
     def heartbeat(
         self,
+        user_id: str,
         device_id: str,
         bridge_port: int | None = None,
         name: str | None = None,
     ) -> DeviceInfo | None:
         """Refresh last_seen. Returns None if the device was never registered
-        (or already expired and swept)."""
+        for this user (or already expired and swept). Never touches another
+        user's device of the same device_id."""
+        user_id = (user_id or "").strip()
+        if not user_id:
+            raise ValueError("user_id is required")
         device_id = (device_id or "").strip()
         if not device_id:
             raise ValueError("device_id is required")
         with self._lock:
             self._expire_locked()
-            info = self._devices.get(device_id)
+            info = self._devices.get((user_id, device_id))
             if info is None:
                 return None
             info.last_seen = time.monotonic()
@@ -75,16 +111,53 @@ class DeviceRegistry:
                 info.name = name.strip()
             return info
 
-    def list_live(self) -> list[DeviceInfo]:
-        with self._lock:
-            self._expire_locked()
-            return list(self._devices.values())
-
-    def get(self, device_id: str) -> DeviceInfo | None:
+    def get(self, user_id: str, device_id: str) -> DeviceInfo | None:
+        user_id = (user_id or "").strip()
         device_id = (device_id or "").strip()
+        if not user_id or not device_id:
+            return None
         with self._lock:
             self._expire_locked()
-            return self._devices.get(device_id)
+            return self._devices.get((user_id, device_id))
+
+    def list_live(self, user_id: str) -> list[DeviceInfo]:
+        """ONLY this user's live devices. Expiry applied. Never returns
+        another user's devices."""
+        user_id = (user_id or "").strip()
+        with self._lock:
+            self._expire_locked()
+            return [info for (uid, _), info in self._devices.items() if uid == user_id]
+
+    def unregister(self, user_id: str, device_id: str) -> bool:
+        """Remove this user's device. Returns True if it was present.
+        Never removes another user's device of the same device_id."""
+        user_id = (user_id or "").strip()
+        device_id = (device_id or "").strip()
+        if not user_id or not device_id:
+            return False
+        with self._lock:
+            key = (user_id, device_id)
+            if key not in self._devices:
+                return False
+            del self._devices[key]
+            return True
+
+    def port_conflicts(self) -> list[tuple[int, list[DeviceInfo]]]:
+        """Bridge ports held by more than one live device, across users.
+
+        Used to surface a clear warning when two tunnels claim the same
+        server-side reverse-forward port — only one can actually hold it,
+        so commands to the other device would silently miss."""
+        with self._lock:
+            self._expire_locked()
+            by_port: dict[int, list[DeviceInfo]] = {}
+            for info in self._devices.values():
+                by_port.setdefault(info.bridge_port, []).append(info)
+            return [
+                (port, devices)
+                for port, devices in sorted(by_port.items())
+                if len(devices) > 1
+            ]
 
     def expire(self) -> int:
         """Drop stale entries. Returns how many were removed."""
@@ -101,12 +174,12 @@ class DeviceRegistry:
     def _expire_locked(self) -> None:
         now = time.monotonic()
         stale = [
-            did
-            for did, info in self._devices.items()
+            key
+            for key, info in self._devices.items()
             if now - info.last_seen > self._expire_after
         ]
-        for did in stale:
-            del self._devices[did]
+        for key in stale:
+            del self._devices[key]
 
 
 # Process-wide singleton used by aanya-server endpoints and the device_remote tool.

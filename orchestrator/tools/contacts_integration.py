@@ -907,5 +907,8 @@ register(
         # sync_to_memory / update_memory / forget_memory are read-modify-write
         # on shared memory + the sync-state file.
         parallel_safe=False,
+        # Local macOS AddressBook — Mac-only, not reachable over the shell bridge.
+        runs_on="device",
+        bridgeable=False,
     )
 )

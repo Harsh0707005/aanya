@@ -757,5 +757,9 @@ register(
             "required": ["action"],
         },
         handler=_whatsapp_local,
+        # Reads the local macOS WhatsApp ChatStorage.sqlite — Mac-only, not
+        # reachable over the shell bridge.
+        runs_on="device",
+        bridgeable=False,
     )
 )
