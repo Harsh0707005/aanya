@@ -1,5 +1,22 @@
 import siteMetrics from "../data/metrics.json";
 import StatValue from "../components/StatValue";
+import SiteHeader, { type SiteHeaderLink } from "../components/SiteHeader";
+
+const HOME_LINKS: SiteHeaderLink[] = [
+  { href: "#capabilities", label: "What she does" },
+  { href: "#day", label: "A day" },
+  { href: "#memory", label: "Memory" },
+  { href: "#surfaces", label: "Where she works" },
+  { href: "/download", label: "Download" },
+  { href: "/login", label: "Log in" },
+  { href: "/signup", label: "Sign up" },
+  {
+    href: "https://x.com/sheisaanya",
+    label: "@sheisaanya",
+    external: true,
+    className: "nav-x",
+  },
+];
 
 export default function HomePage() {
   return (
@@ -8,81 +25,7 @@ export default function HomePage() {
         Skip to content
       </a>
 
-      <header className="site-header">
-        <div className="wrap nav-row">
-          <a className="brand" href="#top" aria-label="aanya, home">
-            <span className="brand-name">aanya</span>
-          </a>
-
-          <button
-            className="nav-toggle"
-            type="button"
-            aria-expanded="false"
-            aria-controls="site-nav"
-          >
-            <span className="nav-toggle-bar"></span>
-            <span className="nav-toggle-bar"></span>
-            <span className="visually-hidden">Menu</span>
-          </button>
-
-          <nav id="site-nav" className="site-nav" aria-label="Sections">
-            <a href="#capabilities">What she does</a>
-            <a href="#day">A day</a>
-            <a href="#memory">Memory</a>
-            <a href="#surfaces">Where she works</a>
-            <a
-              className="nav-x"
-              href="https://x.com/sheisaanya"
-              rel="me noopener"
-              target="_blank"
-            >
-              @sheisaanya
-            </a>
-            <button
-              className="theme-toggle"
-              type="button"
-              aria-label="Switch colour scheme"
-              title="Switch colour scheme"
-            >
-              <svg
-                className="icon-sun"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-                focusable="false"
-              >
-                <circle
-                  cx="12"
-                  cy="12"
-                  r="4"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                />
-                <path
-                  d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                />
-              </svg>
-              <svg
-                className="icon-moon"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-                focusable="false"
-              >
-                <path
-                  d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </button>
-          </nav>
-        </div>
-      </header>
+      <SiteHeader brandHref="#top" navLabel="Sections" links={HOME_LINKS} />
 
       <main id="main">
         {/* ============ HERO ============ */}

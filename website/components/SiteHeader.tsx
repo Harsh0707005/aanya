@@ -1,12 +1,36 @@
 "use client";
 
-/** Shared sticky header for signup / login / download. Matches homepage
- * markup so SiteEnhancements (theme toggle + mobile nav) keeps working. */
-export default function SiteHeader() {
+export type SiteHeaderLink = {
+  href: string;
+  label: string;
+  external?: boolean;
+  className?: string;
+};
+
+const DEFAULT_LINKS: SiteHeaderLink[] = [
+  { href: "/", label: "Home" },
+  { href: "/download", label: "Download" },
+  { href: "/login", label: "Log in" },
+  { href: "/signup", label: "Sign up" },
+];
+
+type SiteHeaderProps = {
+  brandHref?: string;
+  navLabel?: string;
+  links?: SiteHeaderLink[];
+};
+
+/** Shared sticky header for the whole site. Matches homepage markup so
+ * SiteEnhancements (theme toggle + mobile nav) keeps working. */
+export default function SiteHeader({
+  brandHref = "/",
+  navLabel = "Site",
+  links = DEFAULT_LINKS,
+}: SiteHeaderProps) {
   return (
     <header className="site-header">
       <div className="wrap nav-row">
-        <a className="brand" href="/" aria-label="aanya, home">
+        <a className="brand" href={brandHref} aria-label="aanya, home">
           <span className="brand-name">aanya</span>
         </a>
 
@@ -21,11 +45,28 @@ export default function SiteHeader() {
           <span className="visually-hidden">Menu</span>
         </button>
 
-        <nav id="site-nav" className="site-nav" aria-label="Site">
-          <a href="/">Home</a>
-          <a href="/download">Download</a>
-          <a href="/login">Log in</a>
-          <a href="/signup">Sign up</a>
+        <nav id="site-nav" className="site-nav" aria-label={navLabel}>
+          {links.map((link) =>
+            link.external ? (
+              <a
+                key={link.href + link.label}
+                href={link.href}
+                className={link.className}
+                target="_blank"
+                rel="me noopener"
+              >
+                {link.label}
+              </a>
+            ) : (
+              <a
+                key={link.href + link.label}
+                href={link.href}
+                className={link.className}
+              >
+                {link.label}
+              </a>
+            )
+          )}
           <button
             className="theme-toggle"
             type="button"
