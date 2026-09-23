@@ -16,6 +16,8 @@ try:
 except ImportError:
     psycopg = None
 
+from .. import user_scope
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watchers (
     id SERIAL PRIMARY KEY,
@@ -76,6 +78,13 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            # Per-user scoping foundation — see orchestrator/user_scope.py.
+            # Schema-only for now: list_running() must stay system-wide (the
+            # daemon resumes every user's watchers, not just one), and this
+            # store is exercised from the standalone daemon process, which
+            # doesn't carry request-scoped user identity — see that
+            # module's docstring on the propagation gap.
+            user_scope.add_user_id_column(cur, "watchers")
         conn.commit()
         _schema_ready = True
 

@@ -31,6 +31,8 @@ try:
 except ImportError:  # pragma: no cover
     psycopg = None
 
+from . import user_scope
+
 # Landmark kinds — descriptive only; nothing branches on the value.
 #   quirk    — a gotcha ("search field not in the AX tree; use vision")
 #   approach — how to accomplish something ("switch workspace via the far-left rail icons")
@@ -81,6 +83,13 @@ def _connect():
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
                         cur.execute(_SCHEMA)
+                        # Per-user scoping foundation — see
+                        # orchestrator/user_scope.py. Schema-only for now,
+                        # same reasoning as site_memory.py (its sibling
+                        # store): written from worker threads without
+                        # request-scoped identity yet, and arguably shared
+                        # know-how rather than private data.
+                        user_scope.add_user_id_column(cur, "app_landmarks")
                     conn.commit()
                     _schema_ready = True
                 except Exception as exc:

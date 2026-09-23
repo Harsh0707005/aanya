@@ -20,6 +20,8 @@ try:
 except ImportError:
     psycopg = None
 
+from . import user_scope
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
@@ -116,6 +118,9 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            # Per-user scoping foundation — see user_scope.py. Purely
+            # additive; every pre-existing row stays NULL (never migrated).
+            user_scope.add_user_id_column(cur, "conversations")
         conn.commit()
         _schema_ready = True
 
@@ -142,9 +147,9 @@ def create_conversation(title: str, source: str = "tui") -> str | None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO conversations (id, title, source, title_source) "
-                "VALUES (%s, %s, %s, 'seed')",
-                (cid, title or _PLACEHOLDER_TITLE, source or "tui"),
+                "INSERT INTO conversations (id, title, source, title_source, user_id) "
+                "VALUES (%s, %s, %s, 'seed', %s)",
+                (cid, title or _PLACEHOLDER_TITLE, source or "tui", user_scope.stamp_user_id()),
             )
         conn.commit()
         return cid
@@ -194,11 +199,12 @@ def get_conversation(conversation_id: str) -> dict | None:
     if conn is None:
         return None
     try:
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, title, title_source, source, created_at, updated_at "
-                "FROM conversations WHERE id = %s",
-                (conversation_id,),
+                f"FROM conversations WHERE id = %s AND {scope_sql}",
+                (conversation_id, *scope_params),
             )
             row = cur.fetchone()
             if not row:
@@ -231,7 +237,17 @@ def delete_conversation(conversation_id: str) -> tuple[bool, int] | None:
     if conn is None:
         return None
     try:
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
+            # Ownership check FIRST — otherwise the UPDATE below would
+            # already have detached another user's exchanges before finding
+            # out this caller doesn't own the conversation at all.
+            cur.execute(
+                f"SELECT 1 FROM conversations WHERE id = %s AND {scope_sql}",
+                (conversation_id, *scope_params),
+            )
+            if cur.fetchone() is None:
+                return (False, 0)
             cur.execute(
                 "UPDATE exchanges SET conversation_id = NULL WHERE conversation_id = %s",
                 (conversation_id,),
@@ -352,15 +368,17 @@ def list_conversations(limit: int | None = None, offset: int = 0) -> list[dict]:
         return []
     try:
         with conn.cursor() as cur:
-            sql = """
+            scope_sql, scope_params = user_scope.scope_clause("c.user_id")
+            sql = f"""
                 SELECT c.id, c.title, c.updated_at, c.source,
                        COUNT(e.id) AS message_count
                 FROM conversations c
                 LEFT JOIN exchanges e ON e.conversation_id = c.id
+                WHERE {scope_sql}
                 GROUP BY c.id, c.title, c.updated_at, c.source
                 ORDER BY c.updated_at DESC
             """
-            params: list = []
+            params: list = list(scope_params)
             if limit is not None:
                 sql += " LIMIT %s OFFSET %s"
                 params.extend([int(limit), int(offset)])
@@ -393,8 +411,9 @@ def count_conversations() -> int:
     if conn is None:
         return 0
     try:
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM conversations")
+            cur.execute(f"SELECT COUNT(*) FROM conversations WHERE {scope_sql}", scope_params)
             return int(cur.fetchone()[0])
     except Exception as exc:
         print(f"[conversations] warning: failed to count conversations: {exc}", file=sys.stderr)
@@ -496,9 +515,9 @@ def upgrade_day_to_conversation(
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO conversations (id, title, source, title_source) "
-                "VALUES (%s, %s, %s, 'seed')",
-                (cid, title or _PLACEHOLDER_TITLE, source or "tui"),
+                "INSERT INTO conversations (id, title, source, title_source, user_id) "
+                "VALUES (%s, %s, %s, 'seed', %s)",
+                (cid, title or _PLACEHOLDER_TITLE, source or "tui", user_scope.stamp_user_id()),
             )
             cur.execute(
                 """

@@ -42,6 +42,8 @@ except ImportError:  # pragma: no cover
 
 import os
 
+from . import user_scope
+
 # Landmark kinds — a small, open vocabulary. Purely descriptive (rendered as a
 # tag in the map); nothing branches on the value, so an unknown kind is fine.
 KINDS = ("page", "path", "selector", "action", "api", "gotcha", "note")
@@ -94,6 +96,14 @@ def _connect():
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
                         cur.execute(_SCHEMA)
+                        # Per-user scoping foundation — see
+                        # orchestrator/user_scope.py. Schema-only for now:
+                        # landmarks are typically written from a dispatched
+                        # worker thread that doesn't yet carry
+                        # request-scoped user identity, and a host's map is
+                        # arguably shared know-how rather than private data
+                        # — deferred rather than wired without a clear win.
+                        user_scope.add_user_id_column(cur, "site_landmarks")
                     conn.commit()
                     _schema_ready = True
                 except Exception as exc:

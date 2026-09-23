@@ -35,6 +35,8 @@ try:
 except ImportError:
     psycopg = None
 
+from . import user_scope
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
     id SERIAL PRIMARY KEY,
@@ -70,6 +72,9 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            # Per-user scoping foundation — see user_scope.py. Purely
+            # additive; every pre-existing row stays NULL (never migrated).
+            user_scope.add_user_id_column(cur, "projects")
         conn.commit()
         _schema_ready = True
 
@@ -102,8 +107,12 @@ def all_projects() -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLS} FROM projects ORDER BY lower(name)")
+            cur.execute(
+                f"SELECT {_COLS} FROM projects WHERE {scope_sql} ORDER BY lower(name)",
+                scope_params,
+            )
             return [_row_to_project(r) for r in cur.fetchall()]
     except Exception as exc:
         print(f"[projects] warning: list failed: {exc}", file=sys.stderr)
@@ -130,14 +139,15 @@ def add(name: str, path: str, aliases: list[str] | None = None,
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO projects (name, path, aliases, default_branch, notes) "
-                "VALUES (%s, %s, %s, %s, %s) "
+                "INSERT INTO projects (name, path, aliases, default_branch, notes, user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (lower(name)) DO UPDATE SET path = EXCLUDED.path, "
                 "aliases = EXCLUDED.aliases, default_branch = EXCLUDED.default_branch, "
                 "notes = COALESCE(EXCLUDED.notes, projects.notes) "
                 "RETURNING id",
                 (name, expanded, [a.strip() for a in (aliases or []) if a.strip()],
-                 (default_branch or "").strip() or None, (notes or "").strip() or None),
+                 (default_branch or "").strip() or None, (notes or "").strip() or None,
+                 user_scope.stamp_user_id()),
             )
             pid = cur.fetchone()[0]
         conn.commit()

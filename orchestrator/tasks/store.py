@@ -36,6 +36,8 @@ try:
 except ImportError:
     psycopg = None
 
+from .. import user_scope
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id SERIAL PRIMARY KEY,
@@ -101,6 +103,13 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            # Per-user scoping foundation — see orchestrator/user_scope.py.
+            # Schema-only for now: tasks are created from background worker
+            # threads that don't yet carry request-scoped user identity (see
+            # that module's docstring on the propagation gap), so
+            # stamping/filtering here would just always show "owner" —
+            # deferred rather than wired for a false sense of scoping.
+            user_scope.add_user_id_column(cur, "tasks")
         conn.commit()
         _schema_ready = True
 

@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 
+from .. import user_scope
 from .redact import redact
 
 try:
@@ -287,6 +288,25 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            # Per-user scoping foundation (application-layer only — see
+            # user_scope.py's module docstring; RLS is explicit future
+            # hardening). Purely additive: a fresh column on every one of
+            # these tables, defaulting every pre-existing row to NULL (never
+            # backfilled/migrated — see the project's own constraints on
+            # this). Only `memories` itself is actually filtered/stamped
+            # below (all_memories/keyword_search/insert_memory) in this
+            # pass; entities/relations/episodes/actions/procedures/lessons
+            # get the column now so a future pass can wire them without
+            # another migration, but are not yet read/write-scoped — they
+            # sit deep inside the retrieval/consolidation pipeline shared by
+            # every user today, and scoping them for real needs user
+            # identity threaded through background workers first (see
+            # user_scope.py's docstring on that gap).
+            for _table in (
+                "memories", "entities", "relations", "episodes",
+                "actions", "procedures", "lessons",
+            ):
+                user_scope.add_user_id_column(cur, _table)
         conn.commit()
         _schema_ready = True
 
@@ -404,27 +424,35 @@ def _row_to_memory(r) -> dict:
     return dict(zip(_MEMORY_COLS_LIST, r))
 
 
-def _memory_where(include_superseded: bool, include_archived: bool) -> str:
+def _memory_where(include_superseded: bool, include_archived: bool) -> tuple[str, tuple]:
+    """WHERE clause (with its %s params) for the memories table, ALWAYS
+    including the per-user scope clause — see user_scope.py. Owner scope
+    covers pre-existing NULL-user_id rows too, so this is purely additive
+    for every caller that predates accounts."""
     clauses = []
+    params: list = []
     if not include_superseded:
         clauses.append("superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now())")
     if not include_archived:
         clauses.append("archived = false")
-    return (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    scope_sql, scope_params = user_scope.scope_clause()
+    clauses.append(scope_sql)
+    params.extend(scope_params)
+    return " WHERE " + " AND ".join(clauses), tuple(params)
 
 
 def all_memories(include_superseded: bool = False, include_archived: bool = False) -> list[dict]:
-    """Every current memory. By default excludes superseded/expired/archived
-    ones so retrieval only sees what's currently true and actively relevant;
-    pass include_superseded/include_archived to see the full history or to
-    search on demand into the cold-storage tier."""
+    """Every current memory the effective user can see. By default excludes
+    superseded/expired/archived ones so retrieval only sees what's currently
+    true and actively relevant; pass include_superseded/include_archived to
+    see the full history or to search on demand into the cold-storage tier."""
     conn = _connect()
     if conn is None:
         return []
     try:
-        where = _memory_where(include_superseded, include_archived)
+        where, where_params = _memory_where(include_superseded, include_archived)
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_MEMORY_COLS} FROM memories{where}")
+            cur.execute(f"SELECT {_MEMORY_COLS} FROM memories{where}", where_params)
             rows = cur.fetchall()
         return [_row_to_memory(r) for r in rows]
     except Exception as exc:
@@ -441,16 +469,19 @@ def insert_memory(
     confidence: float = 0.7,
     source_exchange_id: int | None = None,
 ) -> int | None:
-    """Insert a memory, returning its new id (needed to attach entities)."""
+    """Insert a memory, returning its new id (needed to attach entities).
+    Stamped with the effective user (defaults to the owner — see
+    user_scope.py) so a fresh memory is always attributable, even though
+    pre-existing rows stay NULL."""
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO memories (type, content, embedding, confidence, source_exchange_id) "
-                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                (type_, content, embedding, confidence, source_exchange_id),
+                "INSERT INTO memories (type, content, embedding, confidence, source_exchange_id, user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (type_, content, embedding, confidence, source_exchange_id, user_scope.stamp_user_id()),
             )
             new_id = cur.fetchone()[0]
         conn.commit()
@@ -581,16 +612,15 @@ def keyword_search(
     if conn is None or not query_text.strip():
         return []
     try:
-        where = _memory_where(include_superseded, include_archived)
-        joiner = " AND " if where else " WHERE "
+        where, where_params = _memory_where(include_superseded, include_archived)
         with conn.cursor() as cur:
             cur.execute(
                 f"SELECT {_MEMORY_COLS}, "
                 "ts_rank(to_tsvector('english', content), plainto_tsquery('english', %s)) AS rank "
-                f"FROM memories{where}{joiner}"
+                f"FROM memories{where} AND "
                 "to_tsvector('english', content) @@ plainto_tsquery('english', %s) "
                 "ORDER BY rank DESC LIMIT %s",
-                (query_text, query_text, limit),
+                (query_text, *where_params, query_text, limit),
             )
             rows = cur.fetchall()
         out = []
