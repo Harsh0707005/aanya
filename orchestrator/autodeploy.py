@@ -230,6 +230,35 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
   else
     log "skipping web build (no web/package.json or npm missing)"
   fi
+  # A push that adds or changes a Python dependency (pyproject.toml) otherwise
+  # leaves the running service crash-looping on ModuleNotFoundError with no
+  # recovery until someone SSHes in and installs it by hand — mirrors the
+  # dependency sync aanya-boot-update.sh already does on every boot.
+  if [ -x "$REPO/.venv/bin/pip" ]; then
+    log "syncing python deps"
+    set +e
+    timeout 300 "$REPO/.venv/bin/pip" install -e "$REPO" -q >> "$LOG" 2>&1
+    dep_rc=$?
+    set -e
+    if [ "$dep_rc" -ne 0 ]; then
+      log "dep sync failed (rc=$dep_rc); leaving marker in place"
+      exit 1
+    fi
+    log "deps synced"
+    # Confirm the newly-deployed code actually imports before calling this
+    # round a success — a broken/missing dep here means the service would be
+    # left crash-looping on restart even though the pull+sync "succeeded".
+    set +e
+    import_err="$(cd "$REPO" && "$REPO/.venv/bin/python" -c 'import orchestrator.server' 2>&1)"
+    import_rc=$?
+    set -e
+    if [ "$import_rc" -ne 0 ]; then
+      log "python import check failed: $import_err"
+      exit 1
+    fi
+  else
+    log "skipping dep sync ($REPO/.venv/bin/pip not found)"
+  fi
   after="$(mtime_of "$MARKER")"
   if [ "$before" = "$after" ]; then
     rm -f "$MARKER"

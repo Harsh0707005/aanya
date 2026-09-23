@@ -166,6 +166,53 @@ def test_deploy_script_content(tmp_path):
     # Next.js PWA must rebuild after pull so FastAPI's web/out mount stays fresh.
     assert "npm ci" in script and "npm run build" in script
     assert 'cd "$REPO/web"' in script
+    # Python deps must be re-synced after pull, or a commit that adds/changes
+    # a dependency leaves the service crash-looping with no recovery.
+    assert '"$REPO/.venv/bin/pip" install -e "$REPO" -q' in script
+    assert "syncing python deps" in script
+    assert "deps synced" in script
+    assert "dep sync failed" in script
+    # Guards on the venv actually existing, mirroring the web-build guard.
+    assert '[ -x "$REPO/.venv/bin/pip" ]' in script
+    assert "skipping dep sync" in script
+    # A dep-sync failure must fail the round (leave the marker, exit nonzero)
+    # rather than silently reporting a successful deploy.
+    dep_sync_idx = script.index("syncing python deps")
+    dep_fail_idx = script.index("dep sync failed")
+    assert dep_fail_idx > dep_sync_idx
+    dep_fail_block = script[dep_fail_idx : dep_fail_idx + 100]
+    assert "exit 1" in dep_fail_block
+    # Import sanity check catches a dep sync that "succeeded" but still left
+    # the code unimportable (e.g. a transitive install failure).
+    assert "import orchestrator.server" in script
+    assert "python import check failed" in script
+    import_check_idx = script.index("import orchestrator.server")
+    import_fail_idx = script.index("python import check failed")
+    assert import_fail_idx > import_check_idx
+    import_fail_block = script[import_fail_idx : import_fail_idx + 60]
+    assert "exit 1" in import_fail_block
+
+
+def test_deploy_script_dep_sync_runs_after_web_build(tmp_path):
+    q = _queue(tmp_path)
+    script = q._deploy_script()
+    # Dep sync must come after the web build block (both after a successful
+    # pull) and before the marker-cleared success path.
+    web_build_idx = script.index("building web/")
+    dep_sync_idx = script.index("syncing python deps")
+    marker_cleared_idx = script.index('rm -f "$MARKER"')
+    assert web_build_idx < dep_sync_idx < marker_cleared_idx
+
+
+def test_deploy_script_bash_syntax_valid(tmp_path):
+    q = _queue(tmp_path)
+    script = q._deploy_script()
+    proc = subprocess.run(
+        ["bash", "-n", "-c", script],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_launch_deploy_writes_script_and_popen(tmp_path, monkeypatch):
