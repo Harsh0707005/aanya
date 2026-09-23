@@ -79,7 +79,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
       throw new ApiError({
         kind: 'auth',
         status: 401,
-        message: 'The API token was rejected. Open Settings to fix it.',
+        message: 'Your sign-in expired. Please sign in again.',
         raw: 'auth-failed',
       });
     }
@@ -154,7 +154,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
       throw new ApiError({
         kind: 'auth',
         status: res.status,
-        message: 'The API token was rejected. Open Settings to fix it.',
+        message: 'Your sign-in expired. Please sign in again.',
         raw: String(raw),
       });
     }

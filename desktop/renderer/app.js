@@ -10,7 +10,7 @@
     settings: null,
     auth: null, // { mode, user, reachable, persisted, serverUrl }
     appBooted: false,
-    effectiveTheme: 'dark',
+    effectiveTheme: 'light',
     conversations: [],
     total: 0,
     hasMore: false,
@@ -81,7 +81,7 @@
       } catch { /* keep message */ }
     }
     if (!kind) {
-      kind = /token was rejected/i.test(message) ? 'auth'
+      kind = /sign-in expired/i.test(message) ? 'auth'
         : /Can't reach|unreachable|fetch failed/i.test(message) ? 'unreachable'
         : /locked/i.test(message) ? 'locked'
         : 'http';
@@ -102,6 +102,7 @@
 
     const auth = await window.aanya.authStatus();
     await applyAuthStatus(auth);
+    syncThemeMenuSelection();
   }
 
   /**
@@ -241,6 +242,10 @@
       await applyAuthStatus(auth);
     });
     $('#signin-open-settings').addEventListener('click', () => openSettings());
+    $('#signin-theme').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openThemeMenu($('#signin-theme'));
+    });
   }
 
   async function submitSignIn() {
@@ -282,6 +287,7 @@
     $('#btn-new-chat').innerHTML = Icons.plus();
     $('#btn-settings').innerHTML = Icons.gear();
     $('#btn-theme').innerHTML = Icons.theme();
+    $('#signin-theme').innerHTML = Icons.theme();
     $('#btn-activity').insertAdjacentHTML('afterbegin', Icons.activity());
     $('#btn-sidebar-toggle').innerHTML = Icons.sidebar();
     $('#btn-office-sidebar-toggle').innerHTML = Icons.sidebar();
@@ -323,7 +329,7 @@
   }
 
   function applyTheme(theme) {
-    const effective = theme === 'system' ? state.effectiveTheme : (theme || 'dark');
+    const effective = theme === 'system' ? state.effectiveTheme : (theme || 'light');
     document.documentElement.setAttribute('data-theme', effective === 'light' ? 'light' : 'dark');
   }
 
@@ -331,7 +337,10 @@
   function wireDom() {
     $('#btn-new-chat').addEventListener('click', () => newChat());
     $('#btn-settings').addEventListener('click', () => openSettings());
-    $('#btn-theme').addEventListener('click', cycleTheme);
+    $('#btn-theme').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openThemeMenu($('#btn-theme'));
+    });
     $('#btn-activity').addEventListener('click', () => toggleActivity());
     $('#btn-office').addEventListener('click', () => toggleOffice());
     $('#btn-office-back').addEventListener('click', () => toggleOffice(false));
@@ -383,6 +392,13 @@
     $('#messages-inner').addEventListener('click', onMessagesClick);
     document.addEventListener('click', (e) => {
       if (!$('#ctx-menu').contains(e.target)) closeCtxMenu();
+      const tm = $('#theme-menu');
+      if (tm.classList.contains('open')
+          && !tm.contains(e.target)
+          && e.target !== tm._anchor
+          && !(tm._anchor && tm._anchor.contains(e.target))) {
+        closeThemeMenu();
+      }
     });
 
     // Settings modal
@@ -392,11 +408,6 @@
       const h = await window.aanya.serverHealth();
       handleHealth(h);
       updateSettingsHealth(h);
-    });
-    $('#set-token-show').addEventListener('click', () => {
-      const inp = $('#set-token');
-      inp.type = inp.type === 'password' ? 'text' : 'password';
-      $('#set-token-show').textContent = inp.type === 'password' ? 'Show' : 'Hide';
     });
     $('#set-signout').addEventListener('click', async () => {
       closeSettings();
@@ -412,6 +423,13 @@
     $('#font-inc').addEventListener('click', () => bumpFont(1));
     $('#settings-modal').addEventListener('click', (e) => {
       if (e.target === $('#settings-modal')) closeSettings();
+    });
+
+    $('#theme-menu').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-theme]');
+      if (!btn) return;
+      e.stopPropagation();
+      pickTheme(btn.dataset.theme);
     });
 
     $('#confirm-cancel').addEventListener('click', () => closeConfirm(false));
@@ -447,7 +465,7 @@
       const mode = state.auth && state.auth.mode;
       if (s.state === 'auth-failed') {
         if (mode === 'legacy' || mode === 'none') {
-          showBanner('auth', 'The API token was rejected. Open Settings to fix it.', 'Settings');
+          showBanner('auth', 'Your sign-in expired. Please sign in again.', 'OK');
         }
         // session expiry is handled via auth:changed from main
       }
@@ -492,6 +510,7 @@
         if ($('#settings-modal').classList.contains('open')) { closeSettings(); return; }
         if ($('#confirm-modal').classList.contains('open')) { closeConfirm(false); return; }
         if ($('#prompt-modal').classList.contains('open')) { closePrompt(null); return; }
+        if ($('#theme-menu').classList.contains('open')) { closeThemeMenu(); return; }
         closeCtxMenu();
       }
       if (!meta) return;
@@ -543,7 +562,7 @@
         showListBanner(err.message || 'Failed to load');
         renderConvoList();
       }
-      if (err.kind === 'auth') showBanner('auth', err.message, 'Settings');
+      if (err.kind === 'auth') showBanner('auth', err.message, 'OK');
       if (err.kind === 'unreachable') showBanner('offline', unreachableMsg(), 'Retry');
     } finally {
       state.loadingList = false;
@@ -1007,7 +1026,7 @@
       if (state.viewToken === viewTokenAtSend) {
         showInlineError(err.message, text);
         if (err.kind === 'unreachable') showBanner('offline', unreachableMsg(), 'Retry');
-        if (err.kind === 'auth') showBanner('auth', err.message, 'Settings');
+        if (err.kind === 'auth') showBanner('auth', err.message, 'OK');
       } else {
         toast(`Could not send to the new conversation: ${err.message || 'error'}`);
       }
@@ -1153,7 +1172,7 @@
           `<div class="error-bubble" title="${escapeHtml(msg)}">${escapeHtml(humanizeClient(msg))} <span class="retry">Retry</span></div>`;
       }
       finishThoughts(asst, true);
-      if (event.status === 401) showBanner('auth', 'The API token was rejected. Open Settings to fix it.', 'Settings');
+      if (event.status === 401) showBanner('auth', 'Your sign-in expired. Please sign in again.', 'OK');
       return;
     }
 
@@ -1717,13 +1736,6 @@
   // ── Settings / theme / banners ───────────────────────────────
   function openSettings() {
     const s = state.settings;
-    $('#set-url').value = s.serverUrl || '';
-    $('#set-token').value = '';
-    $('#set-token').type = 'password';
-    $('#set-token-show').textContent = 'Show';
-    $('#set-token-hint').textContent = s.tokenSet
-      ? `currently set · …${s.tokenHint || ''}`
-      : 'not set';
     $$('#set-theme button').forEach((b) => {
       b.classList.toggle('active', b.dataset.theme === s.theme);
     });
@@ -1739,7 +1751,7 @@
       $('#set-account-line').textContent = `Signed in as ${name}${email}`;
     } else if (auth && auth.mode === 'legacy') {
       acct.hidden = false;
-      $('#set-account-line').textContent = 'Using legacy owner API token';
+      $('#set-account-line').textContent = 'Signed in';
     } else {
       acct.hidden = true;
     }
@@ -1760,12 +1772,9 @@
 
   async function saveSettings() {
     const patch = {
-      serverUrl: $('#set-url').value.trim(),
-      theme: ($('#set-theme button.active') || {}).dataset.theme || 'dark',
+      theme: ($('#set-theme button.active') || {}).dataset.theme || 'light',
       fontSize: Number($('#set-font-val').textContent),
     };
-    const token = $('#set-token').value;
-    if (token.trim()) patch.token = token.trim();
     try {
       const s = await window.aanya.settingsSet(patch);
       applySettings(s);
@@ -1791,13 +1800,55 @@
     }
   }
 
-  async function cycleTheme() {
-    const order = ['dark', 'light', 'system'];
-    const cur = state.settings.theme || 'dark';
-    const next = order[(order.indexOf(cur) + 1) % order.length];
-    const s = await window.aanya.settingsSet({ theme: next });
+  const THEME_LABELS = { light: 'Light', dark: 'Dark', system: 'System (auto)' };
+
+  function syncThemeMenuSelection() {
+    const cur = (state.settings && state.settings.theme) || 'light';
+    $$('#theme-menu button[data-theme]').forEach((b) => {
+      const on = b.dataset.theme === cur;
+      b.classList.toggle('selected', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+  }
+
+  function openThemeMenu(anchorEl) {
+    const menu = $('#theme-menu');
+    if (menu.classList.contains('open') && menu._anchor === anchorEl) {
+      closeThemeMenu();
+      return;
+    }
+    closeCtxMenu();
+    syncThemeMenuSelection();
+    menu._anchor = anchorEl;
+    menu.classList.add('open');
+    // Measure after opening so offsetHeight is accurate.
+    const rect = anchorEl.getBoundingClientRect();
+    const mw = menu.offsetWidth || 160;
+    const mh = menu.offsetHeight || 120;
+    let left = rect.left;
+    let top = rect.top - mh - 6;
+    if (top < 8) top = rect.bottom + 6;
+    if (left + mw > window.innerWidth - 8) left = window.innerWidth - mw - 8;
+    if (left < 8) left = 8;
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+  }
+
+  function closeThemeMenu() {
+    const menu = $('#theme-menu');
+    menu.classList.remove('open');
+    menu._anchor = null;
+  }
+
+  async function pickTheme(theme) {
+    closeThemeMenu();
+    const s = await window.aanya.settingsSet({ theme });
     applySettings(s);
-    toast(`Theme: ${next}`);
+    // Keep the Settings modal's segment control in sync if it's open.
+    $$('#set-theme button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.theme === theme);
+    });
+    toast(`Theme: ${THEME_LABELS[theme] || theme}`);
   }
 
   function toggleSidebar(forceOpen) {
@@ -1858,8 +1909,8 @@
   }
 
   function unreachableMsg() {
-    const url = (state.settings && state.settings.serverUrl) || 'http://127.0.0.1:8010';
-    return `Can't reach aanya at ${url} — is the server running with .env loaded?`;
+    const url = (state.settings && state.settings.serverUrl) || 'https://api.doitaanya.com';
+    return `Can't reach aanya at ${url}. Check your connection.`;
   }
 
   function showBanner(kind, text, actionLabel) {
@@ -1879,7 +1930,7 @@
   function onBannerAction() {
     const kind = $('#top-banner').dataset.kind;
     if (kind === 'auth') {
-      openSettings();
+      hideBanner();
       return;
     }
     if (kind === 'offline' || kind === 'locked') {
@@ -2048,8 +2099,8 @@
     if (!s) return 'Something went wrong. Please try again.';
     if (/\b429\b|rate.?limit/i.test(s))
       return 'aanya is temporarily rate-limited — please try again in a little while.';
-    if (/\b401\b|\b403\b|unauthorized/i.test(s))
-      return 'The API token was rejected. Open Settings to fix it.';
+    if (/\b401\b|\b403\b|unauthorized|sign-in expired/i.test(s))
+      return 'Your sign-in expired. Please sign in again.';
     return s.length > 200 ? 'Something went wrong — please try again.' : s;
   }
 

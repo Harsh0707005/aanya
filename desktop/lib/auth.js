@@ -17,8 +17,8 @@ const WEBSITE_SIGNUP_URL = 'https://doitaanya.com/signup';
 /** Protocol scheme registered for deep-link handoff (`aanya://auth?token=…`). */
 const PROTOCOL_SCHEME = 'aanya';
 
-// Packaged desktop default. aanya.examplecorp.com remains a supported/legacy
-// host (existing DMG installs and the PWA still use it); override in Settings.
+// Packaged desktop default: the live production API, baked into the build
+// with no user-facing override.
 const LIVE_SERVER_DEFAULT = 'https://api.doitaanya.com';
 
 function createAuthManager({
@@ -103,7 +103,7 @@ function createAuthManager({
       const msg = err && err.message ? err.message : String(err);
       const error = new ApiError({
         kind: 'unreachable',
-        message: `Couldn't reach aanya at ${_base() || '(no server URL)'}. Check your connection, or change the server address in Settings.`,
+        message: `Couldn't reach aanya at ${_base() || '(no server URL)'}. Check your connection and try again.`,
         raw: msg,
       });
       error.attemptFailed = false;
@@ -149,7 +149,7 @@ function createAuthManager({
       kind = 'http';
       attemptFailed = false;
     } else if (statusCode === 404) {
-      message = 'The sign-in service was not found at this server. Check the server address in Settings.';
+      message = 'The sign-in service is unavailable. Please try again later.';
       kind = 'http';
       attemptFailed = false;
     } else {

@@ -106,6 +106,12 @@ function ensureSettings() {
     }
     settingsLib.save(userDataPath(), existing);
   }
+  // Packaged builds always pin the live server — a stale/missing value in an
+  // existing profile must never point anywhere else.
+  if (app.isPackaged && existing.serverUrl !== LIVE_SERVER_DEFAULT) {
+    existing.serverUrl = LIVE_SERVER_DEFAULT;
+    settingsLib.save(userDataPath(), existing);
+  }
   settings = existing;
   return settings;
 }
@@ -181,9 +187,9 @@ function bgForTheme(theme) {
 }
 
 function resolveTheme(theme) {
-  const t = theme || (settings && settings.theme) || 'dark';
+  const t = theme || (settings && settings.theme) || 'light';
   if (t === 'system') return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
-  return t === 'light' ? 'light' : 'dark';
+  return t === 'dark' ? 'dark' : 'light';
 }
 
 function emitEffectiveTheme() {
@@ -277,7 +283,7 @@ function createWindow() {
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
-  const theme = (settings && settings.theme) || 'dark';
+  const theme = (settings && settings.theme) || 'light';
   const auth = authManager ? authManager.status() : { mode: 'none' };
   const signedIn = auth.mode === 'session' || auth.mode === 'legacy';
   const emailLabel = (auth.user && (auth.user.email || auth.user.display_name)) || '';
@@ -554,25 +560,11 @@ function registerIpc() {
   ipcMain.handle('settings:set', async (_e, patch) => {
     if (!patch || typeof patch !== 'object') throw new Error('bad payload');
     const allowed = [
-      'serverUrl', 'token', 'theme', 'fontSize', 'sidebarOpen',
+      'theme', 'fontSize', 'sidebarOpen',
       'activityOpen', 'sidebarWidth', 'lastConversationId', 'mode',
     ];
-    let reconnect = false;
     for (const k of Object.keys(patch)) {
       if (!allowed.includes(k)) throw new Error(`unknown field: ${k}`);
-    }
-    if (patch.serverUrl !== undefined) {
-      if (typeof patch.serverUrl !== 'string') throw new Error('serverUrl must be string');
-      settings.serverUrl = patch.serverUrl.replace(/\/+$/, '');
-      reconnect = true;
-    }
-    if (patch.token !== undefined) {
-      if (typeof patch.token !== 'string') throw new Error('token must be string');
-      // blank = keep existing
-      if (patch.token.trim()) {
-        settings.token = patch.token.trim();
-        reconnect = true;
-      }
     }
     if (patch.theme !== undefined) {
       if (!['dark', 'light', 'system'].includes(patch.theme)) throw new Error('bad theme');
@@ -599,18 +591,6 @@ function registerIpc() {
       settings.mode = patch.mode;
     }
     persistSettings();
-
-    if (reconnect) {
-      api.resetAuth();
-      if (authManager) {
-        // Re-resolve so a newly-set legacy token (or URL change) is reflected.
-        await authManager.resolve();
-        onAuthChanged(authManager.status());
-      } else if (wsClient) {
-        wsClient.reconnectNow();
-      }
-      pushHealth();
-    }
     return settingsLib.maskForRenderer(settings);
   });
 
@@ -828,7 +808,7 @@ app.whenReady().then(async () => {
     /* resolve never throws in practice; belt-and-suspenders */
   }
 
-  nativeTheme.themeSource = (settings && settings.theme) || 'dark';
+  nativeTheme.themeSource = (settings && settings.theme) || 'light';
   if (process.platform === 'darwin' && fs.existsSync(ICON_PATH)) {
     try {
       app.dock.setIcon(ICON_PATH);

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
@@ -33,7 +33,10 @@
         <span id="signin-offline-text"></span>
         <button type="button" class="link-btn" id="signin-retry">Retry</button>
       </p>
-      <button type="button" class="link-btn signin-settings-link" id="signin-open-settings">Server settings…</button>
+      <div class="signin-footer-row">
+        <button type="button" id="signin-theme" class="signin-theme-btn" title="Theme" aria-haspopup="menu"></button>
+        <button type="button" class="link-btn signin-settings-link" id="signin-open-settings">Settings…</button>
+      </div>
     </div>
   </div>
 
@@ -138,23 +141,26 @@
     <button type="button" data-action="delete" class="danger">Delete</button>
   </div>
 
+  <div class="theme-menu" id="theme-menu" role="menu" aria-label="Theme">
+    <button type="button" role="menuitemradio" data-theme="light" aria-checked="false">
+      <span class="tm-check" aria-hidden="true"></span><span class="tm-label">Light</span>
+    </button>
+    <button type="button" role="menuitemradio" data-theme="dark" aria-checked="false">
+      <span class="tm-check" aria-hidden="true"></span><span class="tm-label">Dark</span>
+    </button>
+    <button type="button" role="menuitemradio" data-theme="system" aria-checked="false">
+      <span class="tm-check" aria-hidden="true"></span><span class="tm-label">System (auto)</span>
+    </button>
+  </div>
+
   <div class="modal-backdrop" id="settings-modal">
     <div class="modal" role="dialog" aria-labelledby="settings-title">
       <h2 id="settings-title">Settings</h2>
-      <p class="modal-sub">Connection and appearance</p>
+      <p class="modal-sub">Appearance and account</p>
       <div id="set-account" class="set-account" hidden>
         <p class="hint" id="set-account-line"></p>
         <button type="button" id="set-signout" class="ghost-btn">Sign out</button>
       </div>
-      <label for="set-url">Server URL</label>
-      <input type="url" id="set-url" spellcheck="false" />
-      <label for="set-token">Legacy API token (self-hosted / owner)</label>
-      <div class="row">
-        <input type="password" id="set-token" placeholder="Leave blank to keep" style="flex:1" autocomplete="off" />
-        <button type="button" id="set-token-show" class="ghost-btn">Show</button>
-      </div>
-      <p class="hint" id="set-token-hint"></p>
-      <p class="hint">Normal users should sign in with their email instead. This token is the advanced owner / self-hosted path.</p>
       <label>Theme</label>
       <div class="seg" id="set-theme">
         <button type="button" data-theme="dark">Dark</button>

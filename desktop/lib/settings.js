@@ -6,7 +6,7 @@ const path = require('path');
 const DEFAULTS = {
   serverUrl: 'http://127.0.0.1:8010',
   token: '',
-  theme: 'dark',
+  theme: 'light',
   fontSize: 15,
   sidebarOpen: true,
   activityOpen: false,

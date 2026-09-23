@@ -968,6 +968,45 @@ button {
 .ctx-menu button:hover { background: var(--panel-2); }
 .ctx-menu button.danger { color: var(--danger); }
 
+.theme-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 160px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 12px 40px rgba(0,0,0,.35);
+  padding: 4px;
+  display: none;
+}
+.theme-menu.open { display: block; }
+.theme-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.theme-menu button:hover { background: var(--panel-2); }
+.theme-menu button.selected {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.theme-menu .tm-check {
+  display: inline-block;
+  width: 1em;
+  flex-shrink: 0;
+  text-align: center;
+  color: var(--text);
+}
+.theme-menu button.selected .tm-check::before {
+  content: '✓';
+}
+
 /* Modal / dialog */
 .modal-backdrop {
   position: fixed;
@@ -1208,9 +1247,27 @@ button {
   color: var(--warn);
   text-align: center;
 }
+.signin-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  margin: 14px 0 0;
+}
+.signin-theme-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+.signin-theme-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
 .signin-settings-link {
-  display: block;
-  margin: 14px auto 0;
   font-size: 12px;
   color: var(--text-faint);
 }
