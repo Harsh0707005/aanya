@@ -9,7 +9,35 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div id="app">
+  <div id="signin" hidden>
+    <div class="signin-drag"></div>
+    <div class="signin-card">
+      <div class="signin-wordmark">aanya</div>
+      <p class="signin-sub">Sign in to continue</p>
+      <form id="signin-form" autocomplete="on">
+        <label for="signin-email">Email</label>
+        <input type="email" id="signin-email" name="email" autocomplete="username" required spellcheck="false" />
+        <label for="signin-password">Password</label>
+        <div class="row">
+          <input type="password" id="signin-password" name="password" autocomplete="current-password" required />
+          <button type="button" id="signin-password-show" class="ghost-btn">Show</button>
+        </div>
+        <div class="signin-error" id="signin-error" role="alert" hidden></div>
+        <button type="submit" class="primary signin-submit" id="signin-submit">Sign in</button>
+      </form>
+      <p class="signin-footer">
+        No account?
+        <button type="button" class="link-btn" id="signin-signup">Create one on the website</button>
+      </p>
+      <p class="signin-offline" id="signin-offline" hidden>
+        <span id="signin-offline-text"></span>
+        <button type="button" class="link-btn" id="signin-retry">Retry</button>
+      </p>
+      <button type="button" class="link-btn signin-settings-link" id="signin-open-settings">Server settings…</button>
+    </div>
+  </div>
+
+  <div id="app" hidden>
     <aside id="sidebar">
       <div class="sidebar-header">
         <span class="wordmark">aanya</span>
@@ -114,14 +142,19 @@
     <div class="modal" role="dialog" aria-labelledby="settings-title">
       <h2 id="settings-title">Settings</h2>
       <p class="modal-sub">Connection and appearance</p>
+      <div id="set-account" class="set-account" hidden>
+        <p class="hint" id="set-account-line"></p>
+        <button type="button" id="set-signout" class="ghost-btn">Sign out</button>
+      </div>
       <label for="set-url">Server URL</label>
       <input type="url" id="set-url" spellcheck="false" />
-      <label for="set-token">API token</label>
+      <label for="set-token">Legacy API token (self-hosted / owner)</label>
       <div class="row">
         <input type="password" id="set-token" placeholder="Leave blank to keep" style="flex:1" autocomplete="off" />
-        <button type="button" id="set-token-show" style="padding:6px 10px;border:1px solid var(--line);border-radius:6px;font-size:12px">Show</button>
+        <button type="button" id="set-token-show" class="ghost-btn">Show</button>
       </div>
       <p class="hint" id="set-token-hint"></p>
+      <p class="hint">Normal users should sign in with their email instead. This token is the advanced owner / self-hosted path.</p>
       <label>Theme</label>
       <div class="seg" id="set-theme">
         <button type="button" data-theme="dark">Dark</button>

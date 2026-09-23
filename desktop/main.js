@@ -18,6 +18,14 @@ const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
 const { createWsClient } = require('./lib/wsclient');
+const sessionStore = require('./lib/session');
+const {
+  createAuthManager,
+  parseAuthDeepLink,
+  WEBSITE_SIGNUP_URL,
+  PROTOCOL_SCHEME,
+  LIVE_SERVER_DEFAULT,
+} = require('./lib/auth');
 
 // macOS overlay scrollbars ignore CSS styling and follow the system (light)
 // appearance regardless of nativeTheme.themeSource — disable them so the
@@ -36,11 +44,28 @@ let healthTimer = null;
 const streams = new Map(); // requestId -> AbortController
 const authState = createAuthState();
 
+/** Buffered deep-link URL delivered before the window exists (macOS cold start). */
+let pendingDeepLink = null;
+let authManager = null;
+
+// Register open-url at top level BEFORE whenReady — macOS can deliver the URL
+// before the app is ready on a cold start via aanya://…
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  if (app.isReady() && mainWindow) {
+    handleDeepLink(url);
+  } else {
+    pendingDeepLink = url;
+  }
+});
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    const urlArg = (argv || []).find((a) => typeof a === 'string' && a.startsWith(PROTOCOL_SCHEME + '://'));
+    if (urlArg) handleDeepLink(urlArg);
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -61,7 +86,13 @@ function ensureSettings() {
     const boot = bootstrapFromRepoEnv(DESKTOP_DIR);
     if (!existing.token && boot.token) existing.token = boot.token;
     if (firstRun) {
-      existing.serverUrl = `http://127.0.0.1:${boot.port}`;
+      // Packaged install handed to a website user → live server.
+      // Dev/`electron .` keeps the localhost default from the repo .env port.
+      if (app.isPackaged) {
+        existing.serverUrl = LIVE_SERVER_DEFAULT;
+      } else {
+        existing.serverUrl = `http://127.0.0.1:${boot.port}`;
+      }
     }
     settingsLib.save(userDataPath(), existing);
   }
@@ -73,8 +104,23 @@ function persistSettings() {
   settingsLib.save(userDataPath(), settings);
 }
 
+/**
+ * Effective settings for API/WS/SSE clients: session token wins over the
+ * legacy master token in settings.json. lib/api.js, lib/wsclient.js and
+ * lib/sse.js need NO changes — they already read getSettings().token.
+ */
 function getSettings() {
-  return ensureSettings();
+  const s = ensureSettings();
+  const sessionTok = authManager ? authManager.getSessionToken() : null;
+  if (sessionTok) {
+    return { ...s, token: sessionTok };
+  }
+  return s;
+}
+
+function getLegacyToken() {
+  ensureSettings();
+  return String((settings && settings.token) || '').trim();
 }
 
 const api = createApiClient({
@@ -88,6 +134,35 @@ function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
     mainWindow.webContents.send(channel, payload);
   }
+}
+
+function onAuthChanged(status) {
+  sendToRenderer('auth:changed', status);
+  buildMenu();
+  syncWsForAuth(status);
+}
+
+function syncWsForAuth(status) {
+  if (!wsClient) return;
+  if (!status || status.mode === 'none') {
+    wsClient.disconnect();
+    sendToRenderer('ws:state', { state: 'disabled' });
+    return;
+  }
+  if (status.reachable === false) {
+    // Keep disconnected while offline with a stored session; UI offers retry.
+    wsClient.disconnect();
+    return;
+  }
+  api.resetAuth();
+  wsClient.reconnectNow();
+}
+
+function handleSessionExpired() {
+  if (!authManager) return;
+  if (authManager.status().mode !== 'session') return;
+  authManager.clearSessionIfSession();
+  // clearSessionIfSession already emits via onChanged
 }
 
 function bgForTheme(theme) {
@@ -171,6 +246,11 @@ function createWindow() {
     mainWindow.show();
     emitEffectiveTheme();
     pushHealth();
+    if (pendingDeepLink) {
+      const url = pendingDeepLink;
+      pendingDeepLink = null;
+      handleDeepLink(url);
+    }
   });
 
   mainWindow.on('resize', scheduleSaveWindow);
@@ -188,6 +268,21 @@ function createWindow() {
 function buildMenu() {
   const isMac = process.platform === 'darwin';
   const theme = (settings && settings.theme) || 'dark';
+  const auth = authManager ? authManager.status() : { mode: 'none' };
+  const signedIn = auth.mode === 'session' || auth.mode === 'legacy';
+  const emailLabel = (auth.user && (auth.user.email || auth.user.display_name)) || '';
+
+  const accountItems = [];
+  if (signedIn) {
+    if (emailLabel) {
+      accountItems.push({ label: emailLabel, enabled: false });
+    }
+    accountItems.push({
+      label: 'Sign Out',
+      click: () => sendToRenderer('menu:action', 'sign-out'),
+    });
+    accountItems.push({ type: 'separator' });
+  }
 
   const template = [
     ...(isMac
@@ -196,6 +291,7 @@ function buildMenu() {
           submenu: [
             { role: 'about' },
             { type: 'separator' },
+            ...accountItems,
             {
               label: 'Settings…',
               accelerator: 'CmdOrCtrl+,',
@@ -216,11 +312,15 @@ function buildMenu() {
       label: 'File',
       submenu: [
         ...(!isMac
-          ? [{
-              label: 'Settings…',
-              accelerator: 'CmdOrCtrl+,',
-              click: () => sendToRenderer('menu:action', 'settings'),
-            }, { type: 'separator' }]
+          ? [
+              ...accountItems,
+              {
+                label: 'Settings…',
+                accelerator: 'CmdOrCtrl+,',
+                click: () => sendToRenderer('menu:action', 'settings'),
+              },
+              { type: 'separator' },
+            ]
           : []),
         isMac ? { role: 'close' } : { role: 'quit' },
       ],
@@ -366,6 +466,10 @@ function registerIpc() {
     try {
       return await api.request({ method, path: p, query, body });
     } catch (err) {
+      if (err instanceof ApiError && err.kind === 'auth' && authManager
+          && authManager.status().mode === 'session') {
+        handleSessionExpired();
+      }
       throw serializeErr(err);
     }
   });
@@ -401,9 +505,13 @@ function registerIpc() {
             streams.delete(requestId);
           }
           if (event && event.type === 'error' && event.status === 401) {
-            authState.status = 'auth-failed';
-            if (wsClient) wsClient.disconnect();
-            sendToRenderer('ws:state', { state: 'auth-failed' });
+            if (authManager && authManager.status().mode === 'session') {
+              handleSessionExpired();
+            } else {
+              authState.status = 'auth-failed';
+              if (wsClient) wsClient.disconnect();
+              sendToRenderer('ws:state', { state: 'auth-failed' });
+            }
           }
         },
       });
@@ -484,13 +592,59 @@ function registerIpc() {
 
     if (reconnect) {
       api.resetAuth();
-      if (wsClient) wsClient.reconnectNow();
+      if (authManager) {
+        // Re-resolve so a newly-set legacy token (or URL change) is reflected.
+        await authManager.resolve();
+        onAuthChanged(authManager.status());
+      } else if (wsClient) {
+        wsClient.reconnectNow();
+      }
       pushHealth();
     }
     return settingsLib.maskForRenderer(settings);
   });
 
   ipcMain.handle('server:health', async () => pushHealth());
+
+  ipcMain.handle('auth:status', async () => {
+    if (!authManager) return { mode: 'none', user: null, reachable: true, persisted: true, serverUrl: '' };
+    return authManager.status();
+  });
+
+  ipcMain.handle('auth:login', async (_e, payload) => {
+    if (!authManager) throw new Error('auth not ready');
+    const email = payload && payload.email;
+    const password = payload && payload.password;
+    try {
+      const result = await authManager.login(email, password);
+      syncWsForAuth(authManager.status());
+      return result;
+    } catch (err) {
+      // Do NOT flip authState to auth-failed — that would block retries.
+      throw serializeErr(err);
+    }
+  });
+
+  ipcMain.handle('auth:logout', async () => {
+    if (!authManager) return { ok: true, mode: 'none' };
+    abortAllStreams();
+    const result = await authManager.logout();
+    syncWsForAuth(authManager.status());
+    buildMenu();
+    return result;
+  });
+
+  ipcMain.handle('auth:openSignup', async () => {
+    await shell.openExternal(WEBSITE_SIGNUP_URL);
+    return { ok: true };
+  });
+
+  ipcMain.handle('auth:retry', async () => {
+    if (!authManager) return { mode: 'none' };
+    const st = await authManager.resolve();
+    onAuthChanged(st);
+    return st;
+  });
 
   ipcMain.handle('files:fetch', async (_e, payload) => {
     if (!payload || typeof payload.fileId !== 'string') throw new Error('fileId required');
@@ -510,6 +664,9 @@ function registerIpc() {
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
+      if (res.status === 401 && authManager && authManager.status().mode === 'session') {
+        handleSessionExpired();
+      }
       throw serializeErr(new ApiError({
         kind: res.status === 401 ? 'auth' : 'http',
         status: res.status,
@@ -570,10 +727,18 @@ function startWs() {
   wsClient = createWsClient({
     getSettings,
     authState,
-    onState: (s) => sendToRenderer('ws:state', s),
+    onState: (s) => {
+      sendToRenderer('ws:state', s);
+      if (s.state === 'auth-failed' && authManager && authManager.status().mode === 'session') {
+        handleSessionExpired();
+      }
+    },
     onEvent: (ev) => sendToRenderer('ws:event', ev),
   });
-  wsClient.connect();
+  const st = authManager ? authManager.status() : { mode: 'none' };
+  if (st.mode !== 'none' && st.reachable !== false) {
+    wsClient.connect();
+  }
 }
 
 function abortAllStreams() {
@@ -583,9 +748,76 @@ function abortAllStreams() {
   streams.clear();
 }
 
-app.whenReady().then(() => {
+async function handleDeepLink(urlString) {
+  const token = parseAuthDeepLink(urlString);
+  if (token === null) return; // ignore non-auth URLs
+
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+
+  if (!authManager) {
+    sendToRenderer('auth:deep-link-error', {
+      message: 'That sign-in link is invalid or has expired.',
+    });
+    return;
+  }
+
+  try {
+    await authManager.applyToken(token, { source: 'deep-link' });
+    syncWsForAuth(authManager.status());
+    buildMenu();
+    // applyToken already emitted auth:changed
+  } catch (err) {
+    const message = (err && err.message) || 'That sign-in link is invalid or has expired.';
+    sendToRenderer('auth:deep-link-error', { message });
+  }
+}
+
+function registerProtocolClient() {
+  try {
+    if (process.defaultApp) {
+      // Unpackaged: electron . — need execPath + script path
+      if (process.argv.length >= 2) {
+        app.setAsDefaultProtocolClient(
+          PROTOCOL_SCHEME,
+          process.execPath,
+          [path.resolve(process.argv[1])],
+        );
+      }
+    } else {
+      app.setAsDefaultProtocolClient(PROTOCOL_SCHEME);
+    }
+  } catch {
+    /* never crash on registration failure */
+  }
+
+  // Cold-start deep link on Windows/Linux may arrive as a process argv.
+  const argvUrl = process.argv.find((a) => typeof a === 'string' && a.startsWith(PROTOCOL_SCHEME + '://'));
+  if (argvUrl) pendingDeepLink = argvUrl;
+}
+
+app.whenReady().then(async () => {
   app.setName('aanya');
+  registerProtocolClient();
   ensureSettings();
+
+  authManager = createAuthManager({
+    getServerUrl: () => ensureSettings().serverUrl,
+    getLegacyToken,
+    userDataPath: userDataPath(),
+    session: sessionStore,
+    authState,
+    onChanged: onAuthChanged,
+  });
+
+  try {
+    await authManager.resolve();
+  } catch {
+    /* resolve never throws in practice; belt-and-suspenders */
+  }
+
   nativeTheme.themeSource = (settings && settings.theme) || 'dark';
   if (process.platform === 'darwin' && fs.existsSync(ICON_PATH)) {
     try {

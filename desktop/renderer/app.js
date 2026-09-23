@@ -8,6 +8,8 @@
 
   const state = {
     settings: null,
+    auth: null, // { mode, user, reachable, persisted, serverUrl }
+    appBooted: false,
     effectiveTheme: 'dark',
     conversations: [],
     total: 0,
@@ -93,9 +95,26 @@
     wireDom();
     wireIpc();
     wireKeys();
+    wireSignIn();
 
     state.settings = await window.aanya.settingsGet();
     applySettings(state.settings);
+
+    const auth = await window.aanya.authStatus();
+    await applyAuthStatus(auth);
+  }
+
+  /**
+   * Post-auth bootstrap — conversations, office, health. Runs exactly once
+   * after the first successful sign-in / legacy resolve in this process.
+   */
+  async function bootApp() {
+    if (state.appBooted) return;
+    state.appBooted = true;
+
+    $('#app').hidden = false;
+    $('#signin').hidden = true;
+
     initOffice(state.settings);
 
     const health = await window.aanya.serverHealth();
@@ -109,6 +128,154 @@
     } else {
       showEmptyChat();
     }
+  }
+
+  async function applyAuthStatus(auth) {
+    state.auth = auth || { mode: 'none' };
+
+    if (auth && auth.mode === 'session' && auth.reachable === false) {
+      showSignIn({ offline: true });
+      return;
+    }
+
+    if (!auth || auth.mode === 'none') {
+      showSignIn();
+      return;
+    }
+
+    // session (reachable) or legacy → enter the app
+    await bootApp();
+  }
+
+  function showSignIn(opts = {}) {
+    $('#app').hidden = true;
+    $('#signin').hidden = false;
+    clearSignInError();
+
+    const offline = $('#signin-offline');
+    if (opts.offline) {
+      offline.hidden = false;
+      const url = (state.auth && state.auth.serverUrl) || (state.settings && state.settings.serverUrl) || '';
+      $('#signin-offline-text').textContent =
+        `Couldn't reach aanya${url ? ' at ' + url : ''}. Check your connection.`;
+    } else {
+      offline.hidden = true;
+    }
+
+    setTimeout(() => {
+      const email = $('#signin-email');
+      if (email && !email.value) email.focus();
+      else $('#signin-password') && $('#signin-password').focus();
+    }, 50);
+  }
+
+  function clearAppStateForSignOut() {
+    // Wipe in-memory conversation/task state so the next user never sees it.
+    state.conversations = [];
+    state.total = 0;
+    state.hasMore = false;
+    state.offset = 0;
+    state.filter = '';
+    state.currentId = null;
+    state.viewToken += 1;
+    state.messages = [];
+    state.processing = false;
+    state.liveLines = [];
+    state.tasks.clear();
+    state.taskOwners.clear();
+    state.activityUnread = 0;
+    state.appBooted = false;
+
+    for (const [, stream] of state.streams) {
+      if (stream && stream.requestId) {
+        try { window.aanya.streamAbort({ requestId: stream.requestId }); } catch { /* ignore */ }
+      }
+    }
+    state.streams.clear();
+
+    const convoList = $('#convo-list');
+    if (convoList) convoList.innerHTML = '';
+    const messagesInner = $('#messages-inner');
+    if (messagesInner) messagesInner.innerHTML = '';
+    const live = $('#activity-live');
+    if (live) live.innerHTML = '<div class="activity-empty">No activity yet.</div>';
+    const tasks = $('#activity-tasks');
+    if (tasks) tasks.innerHTML = '<div class="activity-empty">No tasks right now.</div>';
+    const title = $('#chat-title');
+    if (title) title.textContent = 'aanya';
+    hideBanner();
+    hideListBanner();
+    updateActivityBadge();
+
+    if (window.AanyaOffice && typeof AanyaOffice.reset === 'function') {
+      try { AanyaOffice.reset(); } catch { /* optional */ }
+    }
+  }
+
+  async function doSignOut() {
+    try {
+      await window.aanya.authLogout();
+    } catch (err) {
+      toast((err && err.message) || 'Sign out failed');
+    }
+    clearAppStateForSignOut();
+    const auth = await window.aanya.authStatus();
+    await applyAuthStatus(auth);
+  }
+
+  function wireSignIn() {
+    $('#signin-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await submitSignIn();
+    });
+    $('#signin-password-show').addEventListener('click', () => {
+      const inp = $('#signin-password');
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+      $('#signin-password-show').textContent = inp.type === 'password' ? 'Show' : 'Hide';
+    });
+    $('#signin-signup').addEventListener('click', () => {
+      window.aanya.authOpenSignup();
+    });
+    $('#signin-retry').addEventListener('click', async () => {
+      const auth = await window.aanya.authRetry();
+      await applyAuthStatus(auth);
+    });
+    $('#signin-open-settings').addEventListener('click', () => openSettings());
+  }
+
+  async function submitSignIn() {
+    const email = $('#signin-email').value.trim();
+    const password = $('#signin-password').value;
+    const btn = $('#signin-submit');
+    clearSignInError();
+    btn.disabled = true;
+    btn.textContent = 'Signing in…';
+    try {
+      await window.aanya.authLogin({ email, password });
+      $('#signin-password').value = '';
+      state.settings = await window.aanya.settingsGet();
+      applySettings(state.settings);
+      const auth = await window.aanya.authStatus();
+      await applyAuthStatus(auth);
+    } catch (err) {
+      const e = normalizeIpcError(err);
+      showSignInError(e.message || 'Sign-in failed.');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Sign in';
+    }
+  }
+
+  function showSignInError(msg) {
+    const el = $('#signin-error');
+    el.textContent = msg;
+    el.hidden = false;
+  }
+
+  function clearSignInError() {
+    const el = $('#signin-error');
+    el.textContent = '';
+    el.hidden = true;
   }
 
   function wireIcons() {
@@ -231,6 +398,10 @@
       inp.type = inp.type === 'password' ? 'text' : 'password';
       $('#set-token-show').textContent = inp.type === 'password' ? 'Show' : 'Hide';
     });
+    $('#set-signout').addEventListener('click', async () => {
+      closeSettings();
+      await doSignOut();
+    });
     $$('#set-theme button').forEach((b) => {
       b.addEventListener('click', () => {
         $$('#set-theme button').forEach((x) => x.classList.remove('active'));
@@ -273,7 +444,13 @@
     window.aanya.onWsState((s) => {
       state.wsState = s.state;
       updateStatusDot();
-      if (s.state === 'auth-failed') showBanner('auth', 'The API token was rejected. Open Settings to fix it.', 'Settings');
+      const mode = state.auth && state.auth.mode;
+      if (s.state === 'auth-failed') {
+        if (mode === 'legacy' || mode === 'none') {
+          showBanner('auth', 'The API token was rejected. Open Settings to fix it.', 'Settings');
+        }
+        // session expiry is handled via auth:changed from main
+      }
       if (s.state === 'locked') showBanner('locked', 'Too many failed attempts — the server locked this address for 15 minutes.', 'OK');
     });
     window.aanya.onWsEvent((ev) => handleWsEvent(ev));
@@ -284,6 +461,28 @@
     });
     window.aanya.onMenuAction((action) => handleMenu(action));
     window.aanya.onSettingsChanged((s) => applySettings(s));
+    window.aanya.onAuthChanged(async (auth) => {
+      const prev = state.auth && state.auth.mode;
+      state.auth = auth;
+      if (auth.mode === 'none') {
+        if (prev && prev !== 'none') {
+          clearAppStateForSignOut();
+        }
+        showSignIn();
+        return;
+      }
+      if (auth.mode === 'session' && auth.reachable === false) {
+        showSignIn({ offline: true });
+        return;
+      }
+      // Newly signed in (including deep-link) or back online
+      clearSignInError();
+      await bootApp();
+    });
+    window.aanya.onAuthDeepLinkError((payload) => {
+      showSignIn();
+      showSignInError((payload && payload.message) || 'That sign-in link is invalid or has expired.');
+    });
   }
 
   function wireKeys() {
@@ -308,6 +507,7 @@
     switch (action) {
       case 'new-chat': newChat(); break;
       case 'settings': openSettings(); break;
+      case 'sign-out': doSignOut(); break;
       case 'toggle-sidebar': toggleSidebar(); break;
       case 'toggle-activity': toggleActivity(); break;
       case 'toggle-office': toggleOffice(); break;
@@ -1529,6 +1729,21 @@
     });
     $('#set-font-val').textContent = String(s.fontSize || 15);
     updateSettingsHealth(state.serverInfo || { ok: state.serverOk });
+
+    const acct = $('#set-account');
+    const auth = state.auth;
+    if (auth && auth.mode === 'session' && auth.user) {
+      acct.hidden = false;
+      const name = auth.user.display_name || auth.user.email || 'Signed in';
+      const email = auth.user.email && auth.user.display_name ? ` (${auth.user.email})` : '';
+      $('#set-account-line').textContent = `Signed in as ${name}${email}`;
+    } else if (auth && auth.mode === 'legacy') {
+      acct.hidden = false;
+      $('#set-account-line').textContent = 'Using legacy owner API token';
+    } else {
+      acct.hidden = true;
+    }
+
     $('#settings-modal').classList.add('open');
   }
 

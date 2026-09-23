@@ -29,4 +29,11 @@ contextBridge.exposeInMainWorld('aanya', {
   openExternal: (url) => invoke('shell:openExternal', { url }),
   onThemeEffective: (handler) => on('theme:effective', handler),
   onMenuAction: (handler) => on('menu:action', handler),
+  authStatus: () => invoke('auth:status', {}),
+  authLogin: (payload) => invoke('auth:login', payload),
+  authLogout: () => invoke('auth:logout', {}),
+  authOpenSignup: () => invoke('auth:openSignup', {}),
+  authRetry: () => invoke('auth:retry', {}),
+  onAuthChanged: (handler) => on('auth:changed', handler),
+  onAuthDeepLinkError: (handler) => on('auth:deep-link-error', handler),
 });
