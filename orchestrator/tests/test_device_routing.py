@@ -338,3 +338,87 @@ def test_declared_device_tools_have_runs_on_device():
         tool = reg_mod._REGISTRY[name]
         assert tool.runs_on == "device", name
         assert tool.bridgeable is False, name
+
+
+# ------------------------------------------------------------------ 10. ws capability path (additive)
+
+
+def test_ws_device_capability_routes_advertised_tool(monkeypatch):
+    """A ws device advertising a non-bridgeable tool name can carry it;
+    the local handler is NEVER invoked (routed over the link stub)."""
+    from orchestrator import device_link
+
+    _tool, calls = _register_fake_device_tool(
+        bridgeable=False, name="ws_cap_tool"
+    )
+    global_registry.register(
+        USER,
+        "ws-cap",
+        0,
+        "WS Mac",
+        transport="ws",
+        capabilities=["ws_cap_tool"],
+        platform="darwin",
+    )
+
+    def fake_call(user_id, device_id, tool, args=None, timeout_s=60.0):
+        assert user_id == USER
+        assert device_id == "ws-cap"
+        assert tool == "ws_cap_tool"
+        return {"ok": True, "payload": {"text": "link-did-it"}}
+
+    monkeypatch.setattr(device_link.hub, "call", fake_call)
+    result = execute("ws_cap_tool", {})
+    assert result == "link-did-it"
+    assert calls == []
+
+
+def test_ws_device_missing_capability_refuses(monkeypatch):
+    _tool, calls = _register_fake_device_tool(
+        bridgeable=False, name="ws_missing_cap"
+    )
+    global_registry.register(
+        USER,
+        "ws-miss",
+        0,
+        "WS Mac",
+        transport="ws",
+        capabilities=["run_shell"],
+    )
+    result = execute("ws_missing_cap", {})
+    assert result.startswith("error:")
+    assert "Nothing was run on the server" in result
+    assert "cannot yet be reached from the server" in result
+    assert "run_shell" in result  # advertises what it DOES have
+    assert calls == []
+
+
+def test_device_prompt_block_lists_ws_capabilities(monkeypatch):
+    global_registry.register(
+        USER,
+        "ws-prompt",
+        0,
+        "Link Mac",
+        transport="ws",
+        capabilities=["run_shell", "mac_notification"],
+        platform="darwin",
+    )
+    block = device_routing.device_prompt_block(USER)
+    assert "CONNECTED" in block
+    assert "Link Mac" in block
+    assert "run_shell" in block
+    assert "mac_notification" in block
+    assert "desktop_control" in block  # still-unreachable callout
+    assert "screen_capture" in block
+
+
+def test_no_device_refusal_wording_unchanged():
+    """Pin the exact no-device refusal text — tests and the agent both
+    depend on 'Nothing was run on the server'."""
+    _tool, calls = _register_fake_device_tool(
+        bridgeable=True, name="wording_pin_tool"
+    )
+    result = execute("wording_pin_tool", {})
+    assert result.startswith(_NO_DEVICE_REFUSAL_SNIPPET)
+    assert "Nothing was run on the server" in result
+    assert calls == []

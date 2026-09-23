@@ -1,10 +1,9 @@
 """device_remote — operate the user's local device from aanya-server.
 
-When a thin client (aanya-voice / aanya-chat / aanya-tui / aanya CLI / the
-desktop app) is running with AANYA_MODE=server, it opens a reverse SSH
-tunnel and registers with this server under the authenticated user's id.
-This tool talks to that bridge over localhost to run commands on the
-USER'S OWN machine (shell, open apps, read/copy files, etc.).
+When a thin client / the desktop app is connected (legacy reverse-SSH
+bridge OR the app-native outbound WebSocket link — see ``device_link.py``),
+this tool talks to that connection to run commands on the USER'S OWN
+machine (shell, open apps, read/copy files, etc.).
 
 It is the ONLY way to touch the user's machine when the brain runs on the
 server — run_shell/terminal may be auto-routed there too (see
@@ -75,6 +74,69 @@ def _format_run_result(data: dict, *, device_name: str, platform: str = "") -> s
     return "\n".join(parts)
 
 
+def _run_via_link(info, command: str, timeout_i: int) -> str:
+    from .. import device_link
+
+    result = device_link.hub.call(
+        info.user_id,
+        info.device_id,
+        "run_shell",
+        {"command": command, "timeout": timeout_i},
+        timeout_s=float(timeout_i),
+    )
+    if not result.get("ok"):
+        err = str(result.get("error") or "device link call failed").strip()
+        return f"error: {err}"
+    payload = result.get("payload")
+    if not isinstance(payload, dict):
+        return f"error: device returned unexpected payload: {payload!r}"
+    return _format_run_result(
+        payload, device_name=info.name, platform=info.platform
+    )
+
+
+def _run_via_ssh_bridge(info, command: str, timeout_i: int) -> str:
+    token = bridge_auth_token(info)
+    if not token:
+        return (
+            "error: no bridge auth available — the device did not register a "
+            "bridge_secret and AANYA_API_TOKEN is not set on the server"
+        )
+    url = f"http://127.0.0.1:{info.bridge_port}/run"
+    http_timeout = max(timeout_i + 10, 30)
+    try:
+        resp = requests.post(
+            url,
+            json={"command": command, "timeout": timeout_i},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            timeout=http_timeout,
+        )
+    except requests.RequestException as exc:
+        return (
+            f"error: device bridge at 127.0.0.1:{info.bridge_port} unreachable "
+            f"({exc}). The client may have disconnected."
+        )
+    if resp.status_code == 401:
+        return (
+            "error: device bridge rejected the token "
+            "(bridge_secret / AANYA_API_TOKEN mismatch)"
+        )
+    if not resp.ok:
+        return f"error: device bridge returned HTTP {resp.status_code}: {(resp.text or '')[:500]}"
+    try:
+        data = resp.json()
+    except ValueError:
+        return f"error: device bridge returned non-JSON: {(resp.text or '')[:500]}"
+    if not isinstance(data, dict):
+        return f"error: unexpected bridge response: {data!r}"
+    return _format_run_result(
+        data, device_name=info.name, platform=info.platform
+    )
+
+
 def _device_remote(
     action: str = "list",
     device: str = "",
@@ -91,9 +153,17 @@ def _device_remote(
         lines = []
         for d in live:
             plat = f", platform={d.platform}" if d.platform else ""
-            lines.append(
-                f"{d.name} (id={d.device_id}, bridge_port={d.bridge_port}{plat})"
-            )
+            transport = getattr(d, "transport", "ssh") or "ssh"
+            if transport == "ws":
+                caps = ", ".join(d.capabilities) if d.capabilities else "(none)"
+                lines.append(
+                    f"{d.name} (id={d.device_id}, transport=ws, "
+                    f"capabilities=[{caps}]{plat})"
+                )
+            else:
+                lines.append(
+                    f"{d.name} (id={d.device_id}, bridge_port={d.bridge_port}{plat})"
+                )
         return "Connected devices:\n" + "\n".join(lines)
 
     if action == "run":
@@ -105,50 +175,16 @@ def _device_remote(
             # Preserve the exact no-device message the LLM must see.
             return err
         assert info is not None
-        token = bridge_auth_token(info)
-        if not token:
-            return (
-                "error: no bridge auth available — the device did not register a "
-                "bridge_secret and AANYA_API_TOKEN is not set on the server"
-            )
-        url = f"http://127.0.0.1:{info.bridge_port}/run"
         try:
             timeout_i = int(timeout) if timeout is not None else 60
         except (TypeError, ValueError):
             timeout_i = 60
-        # Give the HTTP call a little headroom over the command timeout.
-        http_timeout = max(timeout_i + 10, 30)
-        try:
-            resp = requests.post(
-                url,
-                json={"command": cmd, "timeout": timeout_i},
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                timeout=http_timeout,
-            )
-        except requests.RequestException as exc:
-            return (
-                f"error: device bridge at 127.0.0.1:{info.bridge_port} unreachable "
-                f"({exc}). The client may have disconnected."
-            )
-        if resp.status_code == 401:
-            return (
-                "error: device bridge rejected the token "
-                "(bridge_secret / AANYA_API_TOKEN mismatch)"
-            )
-        if not resp.ok:
-            return f"error: device bridge returned HTTP {resp.status_code}: {(resp.text or '')[:500]}"
-        try:
-            data = resp.json()
-        except ValueError:
-            return f"error: device bridge returned non-JSON: {(resp.text or '')[:500]}"
-        if not isinstance(data, dict):
-            return f"error: unexpected bridge response: {data!r}"
-        return _format_run_result(
-            data, device_name=info.name, platform=info.platform
-        )
+        if timeout_i < 1:
+            timeout_i = 1
+        transport = (getattr(info, "transport", None) or "ssh").strip().lower()
+        if transport == "ws":
+            return _run_via_link(info, cmd, timeout_i)
+        return _run_via_ssh_bridge(info, cmd, timeout_i)
 
     return (
         f"error: unknown action '{action}'. Use action='list' or action='run'."
@@ -161,14 +197,14 @@ register(
         description=(
             "Operate the user's OWN machine (the Mac running their aanya "
             "desktop app / thin client) when one is connected via the device "
-            "bridge. This is the ONLY way to touch that machine when the brain "
-            "is running on the server — the server is a SEPARATE box, and "
-            "run_shell/terminal without a connected device would act there "
-            "instead. Use this to run shell commands, read/copy files, open "
-            "apps/URLs, or otherwise act on the user's device. action='list' "
-            "shows currently connected devices for THIS user only. "
-            "action='run' executes a shell command on a connected device "
-            "(pass `command`; optional `device` name/id and `timeout` "
+            "link or bridge. This is the ONLY way to touch that machine when "
+            "the brain is running on the server — the server is a SEPARATE "
+            "box, and run_shell/terminal without a connected device would act "
+            "there instead. Use this to run shell commands, read/copy files, "
+            "open apps/URLs, or otherwise act on the user's device. "
+            "action='list' shows currently connected devices for THIS user "
+            "only. action='run' executes a shell command on a connected "
+            "device (pass `command`; optional `device` name/id and `timeout` "
             "seconds). If no device is connected (user isn't running a local "
             "client, or they're on the web UI only), the tool says so "
             "clearly — then continue operating on the server instead, and "

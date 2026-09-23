@@ -1,15 +1,16 @@
 """Decide whether a tool call runs locally on the server, on the user's
-connected Mac (via the device bridge), or is refused outright.
+connected Mac (via the device bridge / app link), or is refused outright.
 
 This is the single place that encodes the brain/hands split: when aanya's
 brain runs on aanya-server (Linux), the user's own Mac is a SEPARATE machine
-reachable only through the reverse-tunneled device bridge. A Mac-intended
+reachable only through a connected device (legacy reverse-SSH bridge OR the
+app-native outbound WebSocket link — see ``device_link.py``). A Mac-intended
 command that silently executes on the server instead is the failure mode
 this module exists to prevent — e.g. `rm -rf ~/Downloads` on the aanya-server
 box would be both wrong (wiping the server's Downloads, not the user's) and
 destructive. Silent server-side execution is therefore never an option for a
-tool whose purpose is the user's machine: either route it over the bridge, or
-refuse loudly and tell the caller NOTHING was run on the server.
+tool whose purpose is the user's machine: either route it over the device,
+or refuse loudly and tell the caller NOTHING was run on the server.
 
 Import direction: server.py may import this module; this module must NEVER
 import server.py (would be a cycle). ``brain_is_remote()`` is therefore
@@ -47,6 +48,16 @@ _NO_DEVICE_REFUSAL = (
     "their Mac, so `{tool}` cannot be executed there. Nothing was run on the "
     "server instead. Ask the user to open the aanya desktop app and sign in, "
     "then retry."
+)
+
+# Mac-purposed tools the app link does not yet carry. Surfaced in the prompt
+# block so the model says so instead of pretending.
+_NOT_YET_REACHABLE = (
+    "desktop_control",
+    "screen_capture",
+    "contacts_integration",
+    "whatsapp_local",
+    "teams_local",
 )
 
 
@@ -87,7 +98,8 @@ def bridge_auth_token(device: DeviceInfo | object) -> str | None:
     Prefer the per-device secret the client registered (so two users' devices
     never share credentials); fall back to the legacy AANYA_API_TOKEN for
     older clients that never sent a bridge_secret. Shared by device_remote
-    and execute_on_device so the two can never drift.
+    and execute_on_device so the two can never drift. Only meaningful for
+    ``transport="ssh"`` devices.
     """
     secret = (getattr(device, "bridge_secret", None) or "").strip()
     if secret:
@@ -120,6 +132,46 @@ def _pick_device(live: list[DeviceInfo], arguments: dict | None) -> DeviceInfo:
     # refusing; the bridge call will either work or surface a clear error.
     # (device_remote itself does stricter matching for its own action='run'.)
     return live[0]
+
+
+def device_can_carry(device: DeviceInfo | object, tool: Tool | object) -> bool:
+    """Whether ``device`` can execute ``tool`` over its transport.
+
+    - A device with a non-empty advertised ``capabilities`` list can carry
+      tool T iff ``T.name`` is in that list (the app-link hello frame).
+    - A legacy ssh device (empty capabilities) can carry it iff
+      ``tool.bridgeable`` is True — same rule as before the app link existed.
+    """
+    tool_name = (getattr(tool, "name", None) or "").strip()
+    if not tool_name:
+        return False
+    caps = tuple(getattr(device, "capabilities", ()) or ())
+    if caps:
+        return tool_name in caps
+    return bool(getattr(tool, "bridgeable", False))
+
+
+def _capability_refusal(tool: Tool | object, device: DeviceInfo | object) -> str:
+    tool_name = getattr(tool, "name", "?")
+    caps = tuple(getattr(device, "capabilities", ()) or ())
+    if caps:
+        advertised = ", ".join(caps)
+        cap_note = (
+            f"The connected device currently advertises: {advertised}."
+        )
+    else:
+        cap_note = (
+            "The connected device is on the legacy shell bridge (no capability "
+            "list), which only carries shell commands."
+        )
+    return (
+        f"error: `{tool_name}` must run on the user's own Mac, but it "
+        "cannot yet be reached from the server (the device bridge only "
+        "carries shell commands today). Nothing was run on the server. "
+        f"{cap_note} Ask the user to run this from the aanya desktop app on "
+        "their Mac, or use device_remote(action='run', command=...) for a "
+        "shell equivalent if one exists."
+    )
 
 
 def plan_route(
@@ -174,22 +226,16 @@ def plan_route(
                     message=_NO_DEVICE_REFUSAL.format(tool=tool.name),
                 )
             return Route(mode="local")
-        if not getattr(tool, "bridgeable", False):
-            # Mac capability the shell bridge cannot carry yet (screen,
-            # desktop AX, local Contacts/WhatsApp/Teams DBs, …). Refuse
+        device = _pick_device(live, arguments)
+        if not device_can_carry(device, tool):
+            # Mac capability the selected device cannot carry yet (screen,
+            # desktop AX, local Contacts/WhatsApp/Teams DBs, … — or a ws
+            # device that simply didn't advertise this tool). Refuse
             # loudly — NEVER silently run it on the server.
             return Route(
                 mode="refuse",
-                message=(
-                    f"error: `{tool.name}` must run on the user's own Mac, but it "
-                    "cannot yet be reached from the server (the device bridge only "
-                    "carries shell commands today). Nothing was run on the server. "
-                    "Ask the user to run this from the aanya desktop app on their "
-                    "Mac, or use device_remote(action='run', command=...) for a "
-                    "shell equivalent if one exists."
-                ),
+                message=_capability_refusal(tool, device),
             )
-        device = _pick_device(live, arguments)
         return Route(mode="device", device=device)
 
     # 5. Otherwise local.
@@ -272,32 +318,81 @@ def _device_header(device: DeviceInfo) -> str:
     )
 
 
+def _call_via_link(
+    device: DeviceInfo,
+    tool_name: str,
+    args: dict,
+    timeout_s: float,
+) -> dict:
+    """Push a call over the app-native WebSocket link. Returns the hub's
+    ``{ok, payload|error}`` dict — never raises for a missing link."""
+    from . import device_link
+
+    return device_link.hub.call(
+        device.user_id,
+        device.device_id,
+        tool_name,
+        args,
+        timeout_s=timeout_s,
+    )
+
+
+def _format_link_shell_result(result: dict, *, header: str) -> str:
+    if not result.get("ok"):
+        err = str(result.get("error") or "device link call failed").strip()
+        return f"error: {err}"
+    payload = result.get("payload")
+    if not isinstance(payload, dict):
+        return f"error: device returned unexpected payload: {payload!r}"
+    return _format_bridge_result(payload, header=header)
+
+
+def _format_link_text_result(result: dict) -> str:
+    if not result.get("ok"):
+        err = str(result.get("error") or "device link call failed").strip()
+        return f"error: {err}"
+    payload = result.get("payload")
+    if not isinstance(payload, dict):
+        return f"error: device returned unexpected payload: {payload!r}"
+    text = payload.get("text")
+    if text is None:
+        return f"error: device payload missing 'text': {payload!r}"
+    return str(text)
+
+
 def execute_on_device(
     tool: Tool,
     arguments: dict,
     device: DeviceInfo | object,
     user_id=None,  # noqa: ARG001 — reserved for future multi-device scoping
 ) -> str:
-    """Run a bridgeable tool on the connected device over the shell bridge.
+    """Run a tool on the connected device over its transport.
 
-    Only for tools marked bridgeable. A feature that cannot survive the
-    bridge (run_shell with use_session=true; terminal actions other than
-    'run') REFUSES loudly rather than silently degrading — the alternative
-    would be pretending session cwd/env persisted across a one-shot HTTP
-    call, which they cannot.
+    For ``transport="ws"``: push via ``device_link`` (capability-gated by
+    ``plan_route`` already). For ``transport="ssh"`` (legacy): POST to the
+    local HTTP bridge — only shell-shaped tools, same as before.
+
+    A feature that cannot survive either transport (run_shell with
+    use_session=true; terminal actions other than 'run') REFUSES loudly
+    rather than silently degrading — the alternative would be pretending
+    session cwd/env persisted across a one-shot call, which they cannot.
     """
-    if not getattr(tool, "bridgeable", False):
-        return (
-            f"error: `{tool.name}` is not bridgeable — nothing was run on the "
-            "server or the device."
-        )
     if not isinstance(device, DeviceInfo):
         # Duck-typed for tests that pass a simple namespace; coerce carefully.
         device = device  # type: ignore[assignment]
 
+    if not device_can_carry(device, tool):
+        return (
+            f"error: `{tool.name}` cannot run on the connected device — "
+            "nothing was run on the server or the device."
+        )
+
     args = dict(arguments or {})
     header = _device_header(device)  # type: ignore[arg-type]
+    transport = (getattr(device, "transport", None) or "ssh").strip().lower()
 
+    # Shared refusals — both transports are one-shot; neither has a
+    # persistent PTY / session.
     if tool.name == "run_shell":
         if args.get("use_session") is True:
             return (
@@ -313,6 +408,14 @@ def execute_on_device(
         cwd = (args.get("cwd") or "").strip()
         if cwd:
             command = f"cd {shlex.quote(cwd)} && {command}"
+        if transport == "ws":
+            result = _call_via_link(
+                device,  # type: ignore[arg-type]
+                "run_shell",
+                {"command": command, "timeout": 60},
+                60.0,
+            )
+            return _format_link_shell_result(result, header=header)
         return _post_bridge_run(device, command, 60, header=header)  # type: ignore[arg-type]
 
     if tool.name == "terminal":
@@ -333,7 +436,30 @@ def execute_on_device(
             timeout = int(args.get("timeout_seconds") or 60)
         except (TypeError, ValueError):
             timeout = 60
+        if transport == "ws":
+            result = _call_via_link(
+                device,  # type: ignore[arg-type]
+                "terminal",
+                {"action": "run", "command": command, "timeout_seconds": timeout},
+                float(timeout),
+            )
+            return _format_link_shell_result(result, header=header)
         return _post_bridge_run(device, command, timeout, header=header)  # type: ignore[arg-type]
+
+    # Non-shell tools — only the app link can carry them (capability-gated
+    # above). Device returns {"text": "<tool output>"} and we pass it through.
+    if transport == "ws":
+        try:
+            timeout_s = float(args.get("timeout") or args.get("timeout_seconds") or 60)
+        except (TypeError, ValueError):
+            timeout_s = 60.0
+        result = _call_via_link(
+            device,  # type: ignore[arg-type]
+            tool.name,
+            args,
+            timeout_s,
+        )
+        return _format_link_text_result(result)
 
     return (
         f"error: don't know how to bridge tool '{tool.name}' — nothing was run."
@@ -351,25 +477,43 @@ def device_prompt_block(user_id=None) -> str:
     live = registry.list_live(uid)
     if live:
         lines = []
+        reachable: set[str] = set()
         for d in live:
             plat = f", {d.platform}" if d.platform else ""
-            lines.append(f"- {d.name} (id={d.device_id}{plat})")
+            caps = tuple(d.capabilities or ())
+            if caps:
+                cap_s = ", ".join(caps)
+                lines.append(
+                    f"- {d.name} (id={d.device_id}{plat}; reachable: {cap_s})"
+                )
+                reachable.update(caps)
+            else:
+                # Legacy ssh bridge — shell only.
+                lines.append(
+                    f"- {d.name} (id={d.device_id}{plat}; reachable: "
+                    "run_shell, terminal)"
+                )
+                reachable.update({"run_shell", "terminal"})
         devices = "\n".join(lines)
+        still_out = [t for t in _NOT_YET_REACHABLE if t not in reachable]
+        # mac_notification is reachable once a ws device advertises it;
+        # otherwise it stays in the "not yet" list for the prompt.
+        if "mac_notification" not in reachable:
+            still_out = ["mac_notification", *still_out]
+        out_s = ", ".join(still_out) if still_out else "(none)"
         return (
             "Connected device(s) — you are running on the SERVER. The user's "
             "own Mac is a SEPARATE machine and is currently CONNECTED:\n"
             f"{devices}\n"
-            "run_shell / terminal are automatically routed to that Mac while it "
-            "is connected (their result is labelled `[ran on … — not on the "
-            "server]`); pass where=\"server\" to force a command onto this "
-            "server instead. Anything about the user's own machine — its "
-            "terminal, files, apps, screen, clipboard, opening an app or URL "
-            "— must go to that Mac (via the routed tools, or "
+            "Tools listed under each device's reachable set are automatically "
+            "routed there while it is connected (shell results are labelled "
+            "`[ran on … — not on the server]`); pass where=\"server\" to force "
+            "a command onto this server instead. Anything about the user's own "
+            "machine — its terminal, files, apps, screen, clipboard, opening "
+            "an app or URL — must go to that Mac (via the routed tools, or "
             "device_remote(action='run', command=...)); never assume it "
-            "happened locally on the server. A Mac capability that is not a "
-            "shell command (screen_capture, desktop_control, local "
-            "WhatsApp/Teams/Contacts, mac_notification) is not reachable "
-            "from here yet — say so instead of pretending."
+            "happened locally on the server. Device-purposed tools still NOT "
+            f"reachable from here: {out_s} — say so instead of pretending."
         )
     return (
         "The user's Mac is NOT connected this turn (no aanya desktop app "

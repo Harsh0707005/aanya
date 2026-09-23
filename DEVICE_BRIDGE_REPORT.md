@@ -1,5 +1,12 @@
 # Device bridge — literal evidence report (2026-09-24)
 
+> **Superseded for normal users (2026-09-24):** the reverse-SSH device bridge
+> described below is now an **optional advanced mode**. Ordinary desktop-app
+> users connect via the app-native outbound WebSocket **device link**
+> (`WS /device/ws` — see `docs/device_link.md` and `orchestrator/device_link.py`).
+> No hand-enrolled SSH key or Remote Login required. The SSH tunnel path
+> remains for already-enrolled / advanced setups and still works unchanged.
+
 Commits pushed to `origin/main` (Harsh0707005/aanya):
 - `ffa4738` [self-feature] device bridge: the user's Mac becomes the hands for the remote brain
 - `7ba6527` [self-fix] device bridge: an orphaned SSH tunnel survived the app being killed

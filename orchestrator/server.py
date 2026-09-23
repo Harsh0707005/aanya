@@ -16,6 +16,7 @@ Endpoints:
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
     WS   /ws              — live activity + task events (replaces PWA polling)
+    WS   /device/ws       — app-native outbound device link (desktop Mac)
     GET  /schedules       — scheduled jobs
     GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
     POST /settings/coding-concurrency — update that limit
@@ -35,6 +36,7 @@ run shell commands, so it locks out an IP after repeated bad tokens — access
 control alone isn't enough when brute force is expensive.
 """
 
+import asyncio
 import json
 import os
 import queue
@@ -53,9 +55,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.staticfiles import StaticFiles as StarletteStaticFiles
+from starlette.websockets import WebSocketDisconnect
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, auth_store, coding_concurrency, inflight, pending_turns, ui, user_scope, ws_hub
+from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, ui, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -1018,6 +1021,119 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         ws_hub.disconnect(conn)
 
 
+@app.websocket("/device/ws")
+async def device_link_endpoint(websocket: WebSocket) -> None:
+    """App-native outbound device link — the desktop Mac dials OUT.
+
+    Auth mirrors ``/ws`` exactly (Bearer header preferred, else ``?token=``;
+    accept-then-close with 4401/4408/4503 on failure). After a successful
+    ``hello`` frame the device is registered under THIS user's id only
+    (``transport="ws"``) and tool calls are pushed down the socket via
+    ``device_link.hub``. See ``docs/device_link.md`` for the frame protocol.
+    """
+    ip = _client_ip(websocket)
+    try:
+        resolved = _resolve_token(ip, _ws_token(websocket))
+    except HTTPException as exc:
+        await websocket.accept()
+        try:
+            await websocket.send_json({"type": "error", "error": str(exc.detail)})
+        except Exception:
+            pass
+        close_code = 4401
+        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            close_code = 4408
+        elif exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            close_code = 4503
+        await websocket.close(code=close_code)
+        return
+
+    await websocket.accept()
+    uid = str(resolved.user_id)
+    link: device_link.DeviceLink | None = None
+    device_id = ""
+    try:
+        # First frame must be hello with a non-empty device_id.
+        try:
+            raw = await websocket.receive_json()
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            try:
+                await websocket.send_json(
+                    {"type": "error", "error": "expected a hello JSON frame"}
+                )
+                await websocket.close(code=1003)
+            except Exception:
+                pass
+            return
+
+        if not isinstance(raw, dict) or (raw.get("type") or "").strip() != "hello":
+            try:
+                await websocket.send_json(
+                    {"type": "error", "error": "first frame must be type=hello"}
+                )
+                await websocket.close(code=1003)
+            except Exception:
+                pass
+            return
+
+        device_id = str(raw.get("device_id") or "").strip()
+        if not device_id:
+            try:
+                await websocket.send_json(
+                    {"type": "error", "error": "hello.device_id is required"}
+                )
+                await websocket.close(code=1003)
+            except Exception:
+                pass
+            return
+
+        name = str(raw.get("name") or "").strip() or device_id
+        platform = str(raw.get("platform") or "").strip()
+        caps_raw = raw.get("capabilities") or []
+        if not isinstance(caps_raw, list):
+            caps_raw = []
+        capabilities = tuple(
+            str(c).strip() for c in caps_raw if str(c).strip()
+        )
+
+        try:
+            device_registry.register(
+                uid,
+                device_id,
+                0,
+                name,
+                platform=platform,
+                transport="ws",
+                capabilities=capabilities,
+            )
+        except ValueError as exc:
+            try:
+                await websocket.send_json({"type": "error", "error": str(exc)})
+                await websocket.close(code=1003)
+            except Exception:
+                pass
+            return
+
+        loop = asyncio.get_running_loop()
+        link = device_link.DeviceLink(uid, device_id, websocket, loop)
+        device_link.hub.register(uid, device_id, link)
+        # hello itself counts as the first liveness touch.
+        link.touch()
+        try:
+            await websocket.send_json(
+                {"type": "hello_ack", "device_id": device_id}
+            )
+        except Exception:
+            return
+        await link.serve()
+    finally:
+        if device_id:
+            device_link.hub.unregister(uid, device_id)
+            device_registry.unregister(uid, device_id)
+
+
 @app.get("/schedules", dependencies=[Depends(_require_auth)])
 def list_schedules() -> dict:
     return {"schedules": schedule_store.all_schedules()}
@@ -1060,12 +1176,15 @@ def _device_payload(info) -> dict:
     the credential the server uses to call the device's local bridge, and
     leaking it (even to the device's own owner via /device/list) would let
     any holder of a session token impersonate the server to that bridge."""
+    caps = list(getattr(info, "capabilities", ()) or ())
     return {
         "device_id": info.device_id,
         "bridge_port": info.bridge_port,
         "name": info.name,
         "user_id": info.user_id,
         "platform": info.platform,
+        "transport": getattr(info, "transport", "ssh") or "ssh",
+        "capabilities": caps,
         "registered_at": info.registered_at,
         "last_seen": info.last_seen,
     }

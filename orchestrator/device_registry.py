@@ -1,10 +1,13 @@
-"""In-memory registry of devices currently reachable via the device bridge.
+"""In-memory registry of devices currently reachable from aanya-server.
 
-Lives only in the aanya-server process. Devices register + heartbeat while a
-local thin client is running; entries expire after a short quiet window so a
-client that crashed (or exited without unregistering) stops looking "live"
-within about a minute. No persistence — a server restart means no devices
-until a client reconnects, which is the intended security property.
+Lives only in the aanya-server process. Devices register while a local thin
+client / desktop app is connected — either via the legacy reverse-SSH bridge
+(``transport="ssh"``) or the app-native outbound WebSocket link
+(``transport="ws"``; see ``device_link.py``). Entries expire after a short
+quiet window so a client that crashed (or exited without unregistering)
+stops looking "live" within about a minute. No persistence — a server
+restart means no devices until a client reconnects, which is the intended
+security property.
 
 **Per-user ownership (fail closed).** Devices are keyed by
 ``(user_id, device_id)`` — never by device_id alone. Two users may register
@@ -21,7 +24,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # A client heartbeats every ~20s; 60s of silence means it's gone.
 _EXPIRE_AFTER_SECONDS = 60.0
@@ -35,6 +38,12 @@ class DeviceInfo:
     user_id: str
     bridge_secret: str = ""
     platform: str = ""
+    # "ssh" = legacy reverse-tunnel HTTP bridge; "ws" = app-native link.
+    transport: str = "ssh"
+    # Tool names this device can carry over its transport. Empty for legacy
+    # ssh devices (they fall back to Tool.bridgeable). Non-empty for ws
+    # devices that advertise capabilities in their hello frame.
+    capabilities: tuple[str, ...] = field(default_factory=tuple)
     registered_at: float = 0.0  # time.monotonic()
     last_seen: float = 0.0  # time.monotonic()
 
@@ -50,24 +59,51 @@ class DeviceRegistry:
         self,
         user_id: str,
         device_id: str,
-        bridge_port: int,
+        bridge_port: int = 0,
         name: str = "",
         bridge_secret: str = "",
         platform: str = "",
+        *,
+        transport: str = "ssh",
+        capabilities: tuple[str, ...] | list[str] = (),
     ) -> DeviceInfo:
+        """Register (or replace) a live device for this user.
+
+        Positional signature is unchanged for existing callers/tests:
+        ``register(user_id, device_id, bridge_port, name=…, platform=…)``.
+        ``transport`` / ``capabilities`` are keyword-only so a positional
+        ``bridge_secret`` can't be misread as a transport string.
+
+        For ``transport="ws"`` the bridge port is unused (stored as 0).
+        For ``transport="ssh"`` the port must be in 1..65535 (same
+        ValueError behaviour as before).
+        """
         user_id = (user_id or "").strip()
         if not user_id:
             raise ValueError("user_id is required")
         device_id = (device_id or "").strip()
         if not device_id:
             raise ValueError("device_id is required")
+        transport = (transport or "ssh").strip().lower() or "ssh"
+        if transport not in {"ssh", "ws"}:
+            raise ValueError("transport must be 'ssh' or 'ws'")
         try:
-            port = int(bridge_port)
+            port = int(bridge_port) if bridge_port is not None else 0
         except (TypeError, ValueError) as exc:
             raise ValueError("bridge_port must be an integer") from exc
-        if not (1 <= port <= 65535):
-            raise ValueError("bridge_port must be between 1 and 65535")
+        if transport == "ws":
+            # App link — no reverse-forward port. Always store 0 so
+            # port_conflicts() can ignore these cleanly.
+            port = 0
+        else:
+            if not (1 <= port <= 65535):
+                raise ValueError("bridge_port must be between 1 and 65535")
         name = (name or device_id).strip() or device_id
+        caps: tuple[str, ...] = tuple(
+            str(c).strip()
+            for c in (capabilities or ())
+            if str(c).strip()
+        )
         now = time.monotonic()
         info = DeviceInfo(
             device_id=device_id,
@@ -76,6 +112,8 @@ class DeviceRegistry:
             user_id=user_id,
             bridge_secret=(bridge_secret or "").strip(),
             platform=(platform or "").strip(),
+            transport=transport,
+            capabilities=caps,
             registered_at=now,
             last_seen=now,
         )
@@ -105,7 +143,7 @@ class DeviceRegistry:
             if info is None:
                 return None
             info.last_seen = time.monotonic()
-            if bridge_port is not None:
+            if bridge_port is not None and info.transport == "ssh":
                 info.bridge_port = int(bridge_port)
             if name is not None and name.strip():
                 info.name = name.strip()
@@ -143,15 +181,21 @@ class DeviceRegistry:
             return True
 
     def port_conflicts(self) -> list[tuple[int, list[DeviceInfo]]]:
-        """Bridge ports held by more than one live device, across users.
+        """Bridge ports held by more than one live *ssh* device, across users.
 
         Used to surface a clear warning when two tunnels claim the same
         server-side reverse-forward port — only one can actually hold it,
-        so commands to the other device would silently miss."""
+        so commands to the other device would silently miss. Non-ssh (ws)
+        devices use port 0 and are ignored — those collisions are not real.
+        """
         with self._lock:
             self._expire_locked()
             by_port: dict[int, list[DeviceInfo]] = {}
             for info in self._devices.values():
+                if (info.transport or "ssh") != "ssh":
+                    continue
+                if info.bridge_port <= 0:
+                    continue
                 by_port.setdefault(info.bridge_port, []).append(info)
             return [
                 (port, devices)
