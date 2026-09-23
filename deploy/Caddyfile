@@ -21,7 +21,8 @@ aanya.example.com {
 	route {
 		# Backend API / realtime (root-absolute, same-origin for the PWA).
 		# /auth/* required so the static site at doitaanya.com can reach signup/login cross-origin.
-		@api path /health /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/*
+		# admin/* is for the admin approval API (users list / approve / decline).
+		@api path /health /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/* /admin/*
 		handle @api {
 			reverse_proxy 127.0.0.1:8080 {
 				header_up X-Forwarded-For {remote_host}
@@ -83,8 +84,9 @@ api.doitaanya.com {
 	}
 
 	# API-only — no static site, no /pwa. Same path matcher as the primary
-	# host's @api block so routes behave identically.
-	@api path /health /auth/* /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws
+	# host's @api block so routes behave identically (auth + admin included
+	# on both).
+	@api path /health /auth/* /admin/* /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws
 	handle @api {
 		reverse_proxy 127.0.0.1:8080 {
 			header_up X-Forwarded-For {remote_host}
