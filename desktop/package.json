@@ -11,7 +11,9 @@
     "pack": "electron-builder --dir",
     "build": "electron-builder",
     "build:mac": "electron-builder --mac --arm64",
-    "test:profile": "node scripts/test-profile-paths.js"
+    "test:profile": "node scripts/test-profile-paths.js",
+    "test:updater": "node scripts/test-updater.js",
+    "test": "npm run test:profile && npm run test:updater"
   },
   "dependencies": {
     "ws": "8.21.3"
