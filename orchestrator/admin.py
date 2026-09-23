@@ -14,8 +14,9 @@ authenticated non-admins get 403. Auth is applied per-route via
 ``require_admin`` (same lazy-import-of-server pattern as ``auth.py``).
 
 **Events.** Successful approve / decline / admin changes print a structured
-stderr line (``[admin] event=user.approved ...``). A follow-up task will
-render this in an admin panel and send transactional emails on those events.
+stderr line (``[admin] event=user.approved ...``) and fire soft-fail
+transactional emails via ``notify.emit`` (approve / decline only). A
+follow-up task may also render these in an admin panel.
 """
 
 from __future__ import annotations
@@ -215,6 +216,11 @@ def approve_user(
         f"[admin] event=user.approved user_id={uid} actor={admin.user_id}",
         file=sys.stderr,
     )
+    # Soft-fail email — after the DB write + event line so an email problem
+    # can never make this endpoint fail or return the wrong thing.
+    from . import notify
+
+    notify.emit("user.approved", user=updated)
     out = _public_user(updated)
     out["is_owner"] = False
     return {"ok": True, "event": "user.approved", "user": out}
@@ -241,6 +247,9 @@ def decline_user(
         f"[admin] event=user.declined user_id={uid} actor={admin.user_id}",
         file=sys.stderr,
     )
+    from . import notify
+
+    notify.emit("user.declined", user=updated)
     out = _public_user(updated)
     out["is_owner"] = False
     return {"ok": True, "event": "user.declined", "user": out}

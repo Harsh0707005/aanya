@@ -24,7 +24,8 @@ actually run.
 token) until an admin approves them. Emails listed in `AANYA_ADMIN_EMAILS`
 are auto-approved as active admins and do get a session immediately.
 Structured stderr events `user.signup_pending` / `user.signup_auto_approved`
-are the seam a later task will hook transactional emails onto.
+are also emitted to ``notify.emit`` for transactional email (soft-fail —
+never blocks or breaks signup when email is unavailable).
 """
 
 from __future__ import annotations
@@ -218,6 +219,10 @@ def signup(payload: SignupRequest, request: Request) -> SignupResponse:
             f"[auth] event=user.signup_pending email={user['email']} user_id={user['id']}",
             file=sys.stderr,
         )
+        # Soft-fail email — never raises, never blocks the response.
+        from . import notify
+
+        notify.emit("user.signup_pending", user=user)
         return SignupResponse(
             user=_user_out(user),
             status=user_status,
@@ -242,6 +247,9 @@ def signup(payload: SignupRequest, request: Request) -> SignupResponse:
         f"[auth] event=user.signup_auto_approved email={user['email']} user_id={user['id']}",
         file=sys.stderr,
     )
+    from . import notify
+
+    notify.emit("user.signup_auto_approved", user=user)
     return SignupResponse(
         user=_user_out(user),
         status="active",

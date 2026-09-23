@@ -1,0 +1,534 @@
+"""Transactional email layer — soft-fail notifications via Resend.
+
+Sends invite/approval/decline/download emails through Resend's HTTP API
+using only the standard library (`urllib.request` + `json`). No third-party
+SDK, so a missing key or a network blip can never take production down via
+a dependency install failure.
+
+**Env-var scheme** (mirrors `render_integration.py`'s multi-account
+convention):
+
+- Preferred/default: ``RESEND_API_KEY``
+- Per-account: ``RESEND_<ACCOUNT>_API_KEY`` (e.g. ``RESEND_DOITAANYA_API_KEY``)
+- Sender: ``AANYA_EMAIL_FROM`` (default ``aanya <hello@doitaanya.com>``)
+- Optional reply-to: ``AANYA_EMAIL_REPLY_TO`` (omitted from the payload when unset)
+
+**Soft-fail rule (the single most important contract).** A missing/empty key,
+a network error, an HTTP error, or a bad JSON body must NEVER raise out of
+``send_*`` / ``emit``. Log one clear ``[notify]`` line to stderr and return
+an error/skipped envelope. Signup and approval must succeed even when email
+is completely unavailable.
+
+**Event → template mapping** (exact names later tasks hook on):
+
+- ``user.signup_pending`` / ``user.signup_auto_approved`` → signup_received
+- ``user.approved`` → approved
+- ``user.declined`` → declined
+- ``desktop.download_requested`` → download_link
+
+**``desktop.download_requested`` is deliberately NOT wired yet.** The
+marketing site is a static export with no server-side code, and there is no
+existing backend event for "someone asked for the download". Adding a public
+unauthenticated send endpoint would be an open email-spam/abuse vector, so
+the trigger needs a deliberate design (authenticated endpoint or
+verified-email flow) — out of scope for this pass. The template and
+``send_download_link`` / event registration exist so a follow-up can wire
+them without reinventing the email path.
+
+**Go-live steps** (when the dedicated doitaanya.com Resend account exists):
+
+1. Set ``RESEND_API_KEY`` (or ``RESEND_DOITAANYA_API_KEY``) in ``.env``.
+2. Verify the ``doitaanya.com`` sending domain in the Resend dashboard
+   (DNS records Resend provides).
+3. Optionally set ``AANYA_EMAIL_FROM`` / ``AANYA_EMAIL_REPLY_TO``.
+4. Confirm with a real send (e.g. a pending signup of your own test email).
+
+Until then, leave the keys blank — email is a logged no-op.
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import json
+import os
+import re
+import sys
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from typing import Any
+
+_RESEND_URL = "https://api.resend.com/emails"
+_DEFAULT_FROM = "aanya <hello@doitaanya.com>"
+_TIMEOUT_SECONDS = 10
+_BODY_LOG_LIMIT = 400
+
+# Injected HTTP seam — tests replace this so no real network is ever hit.
+# Signature: (api_key: str, payload: dict) -> dict (parsed JSON response).
+_SENDER: Callable[[str, dict], dict] | None = None
+
+
+def set_sender(fn: Callable[[str, dict], dict] | None) -> None:
+    """Install a fake sender for tests. ``fn(api_key, payload) -> dict``.
+
+    Injecting a fake sender is the intended test seam — production code
+    leaves this unset and uses the real urllib POST.
+    """
+    global _SENDER
+    _SENDER = fn
+
+
+def reset_sender() -> None:
+    """Restore the real urllib sender (clear any test injection)."""
+    global _SENDER
+    _SENDER = None
+
+
+def _env_var_for_account(account: str) -> str:
+    return f"RESEND_{account.strip().upper()}_API_KEY"
+
+
+def _env_get(env: dict, name: str) -> str:
+    """Case-insensitive env lookup; blank/whitespace → empty string."""
+    target = name.upper()
+    for k, v in env.items():
+        if str(k).upper() == target:
+            return (v or "").strip()
+    return ""
+
+
+def _discover_accounts(env: dict) -> list[str]:
+    """Account labels from ``RESEND_<ACCOUNT>_API_KEY`` (non-blank values).
+
+    ``RESEND_API_KEY`` itself is not an account — it's the preferred default.
+    """
+    names: set[str] = set()
+    for k, v in env.items():
+        if not (v or "").strip():
+            continue
+        ku = str(k).upper()
+        if ku == "RESEND_API_KEY":
+            continue
+        m = re.fullmatch(r"RESEND_([A-Z0-9_]+)_API_KEY", ku)
+        if m:
+            names.add(m.group(1).lower())
+    return sorted(names)
+
+
+def resolve_api_key(
+    account_name: str | None = None,
+    environ: dict | None = None,
+) -> tuple[str, str] | tuple[None, str]:
+    """Return ``(account_label, api_key)`` or ``(None, human_readable_reason)``.
+
+    Resolution order:
+      1. Explicit ``account_name`` → that account's ``RESEND_<ACCOUNT>_API_KEY``
+      2. ``RESEND_API_KEY`` (preferred/default)
+      3. Exactly one ``RESEND_<ACCOUNT>_API_KEY`` set → use it
+      4. Otherwise ``not_configured: ...`` naming which vars to set
+    """
+    env = environ if environ is not None else os.environ
+
+    if account_name is not None and str(account_name).strip():
+        account = str(account_name).strip().lower()
+        var = _env_var_for_account(account)
+        key = _env_get(env, var)
+        if not key:
+            return None, (
+                f"not_configured: no API key for account '{account}'. "
+                f"Set {var} in the environment."
+            )
+        return account, key
+
+    default_key = _env_get(env, "RESEND_API_KEY")
+    if default_key:
+        return "default", default_key
+
+    accounts = _discover_accounts(env)
+    if len(accounts) == 1:
+        only = accounts[0]
+        key = _env_get(env, _env_var_for_account(only))
+        if key:
+            return only, key
+
+    if not accounts:
+        return None, (
+            "not_configured: no Resend API key found. "
+            "Set RESEND_API_KEY or RESEND_<ACCOUNT>_API_KEY "
+            "(e.g. RESEND_DOITAANYA_API_KEY)."
+        )
+    return None, (
+        "not_configured: multiple Resend accounts configured and no "
+        "account_name given; pass account_name or set RESEND_API_KEY. "
+        f"Available: {', '.join(accounts)}"
+    )
+
+
+def sender(environ: dict | None = None) -> str:
+    """From-address used in every outbound email."""
+    env = environ if environ is not None else os.environ
+    value = _env_get(env, "AANYA_EMAIL_FROM")
+    return value or _DEFAULT_FROM
+
+
+def reply_to(environ: dict | None = None) -> str | None:
+    env = environ if environ is not None else os.environ
+    value = _env_get(env, "AANYA_EMAIL_REPLY_TO")
+    return value or None
+
+
+def email_available(environ: dict | None = None) -> tuple[bool, str]:
+    """Whether a Resend key is configured, plus the reason string."""
+    resolved = resolve_api_key(environ=environ)
+    if resolved[0] is None:
+        return False, resolved[1]
+    return True, f"configured account={resolved[0]}"
+
+
+def _log(msg: str) -> None:
+    print(f"[notify] {msg}", file=sys.stderr)
+
+
+def _default_http_send(api_key: str, payload: dict) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        _RESEND_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_TIMEOUT_SECONDS) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return {}
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        truncated = (err_body or "")[:_BODY_LOG_LIMIT]
+        raise RuntimeError(f"HTTP {e.code}: {truncated or e.reason}") from e
+
+
+def send_email(
+    to: str,
+    subject: str,
+    html: str,
+    text: str | None = None,
+    account_name: str | None = None,
+) -> dict:
+    """Low-level send. Never raises — returns an ok/skipped/error envelope."""
+    try:
+        email = (to or "").strip()
+        if not email:
+            reason = "skipped: missing recipient email"
+            _log(reason)
+            return {"ok": False, "skipped": True, "reason": reason}
+
+        resolved = resolve_api_key(account_name=account_name)
+        if resolved[0] is None:
+            reason = resolved[1]
+            _log(reason)
+            return {"ok": False, "skipped": True, "reason": reason}
+
+        account_label, api_key = resolved
+        # Subjects must be single-line — never let a caller/user value inject
+        # a newline into an email header.
+        safe_subject = re.sub(r"[\r\n]+", " ", subject or "").strip()
+        payload: dict[str, Any] = {
+            "from": sender(),
+            "to": [email],
+            "subject": safe_subject,
+            "html": html,
+            "text": text if text is not None else "",
+        }
+        rt = reply_to()
+        if rt:
+            payload["reply_to"] = rt
+
+        send_fn = _SENDER if _SENDER is not None else _default_http_send
+        result = send_fn(api_key, payload)
+        msg_id = ""
+        if isinstance(result, dict):
+            msg_id = str(result.get("id") or "")
+        return {"ok": True, "id": msg_id, "account": account_label}
+    except Exception as exc:
+        reason = f"send failed: {exc}"
+        _log(reason)
+        return {"ok": False, "error": str(exc), "reason": reason}
+
+
+# ---------------------------------------------------------------------------
+# Templates (pure — no I/O)
+# ---------------------------------------------------------------------------
+
+
+def _safe_display_name(user: dict | None) -> str:
+    raw = ""
+    if isinstance(user, dict):
+        raw = user.get("display_name") or ""
+    # Collapse newlines/CRs so a display name can never split a Subject header.
+    cleaned = re.sub(r"[\r\n]+", " ", str(raw)).strip()
+    return cleaned
+
+
+def _greeting_name(user: dict | None) -> str:
+    name = _safe_display_name(user)
+    if name:
+        return name
+    if isinstance(user, dict):
+        email = (user.get("email") or "").strip()
+        if email and "@" in email:
+            return email.split("@", 1)[0]
+    return "there"
+
+
+def _wrap_html(title: str, body_html: str) -> str:
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        f"<title>{html_lib.escape(title)}</title></head>"
+        '<body style="margin:0;padding:0;background:#f7f5f2;'
+        'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;'
+        'color:#1a1a1a;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        'style="background:#f7f5f2;padding:32px 16px;">'
+        "<tr><td align=\"center\">"
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        'style="max-width:520px;background:#ffffff;border-radius:12px;'
+        'padding:32px 28px;text-align:left;">'
+        '<tr><td style="font-size:22px;font-weight:600;letter-spacing:-0.02em;'
+        'color:#1a1a1a;padding-bottom:20px;">aanya</td></tr>'
+        f"<tr><td style=\"font-size:15px;line-height:1.55;color:#333;\">{body_html}</td></tr>"
+        '<tr><td style="padding-top:28px;font-size:13px;line-height:1.5;color:#888;">'
+        '<a href="https://doitaanya.com/" style="color:#888;text-decoration:underline;">'
+        "doitaanya.com</a></td></tr>"
+        "</table></td></tr></table></body></html>"
+    )
+
+
+def _render_signup_received(user: dict) -> tuple[str, str, str]:
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name)
+    subject = "we've got your invitation"
+    body = (
+        f"<p>hi {name_html},</p>"
+        "<p>we've received your invitation request. aanya is invite-only "
+        "right now, so there's nothing you need to do — we'll be in touch "
+        "as soon as it's approved.</p>"
+        "<p>talk soon,<br>aanya</p>"
+    )
+    text = (
+        f"hi {name},\n\n"
+        "we've received your invitation request. aanya is invite-only "
+        "right now, so there's nothing you need to do — we'll be in touch "
+        "as soon as it's approved.\n\n"
+        "talk soon,\naanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
+def _render_approved(user: dict) -> tuple[str, str, str]:
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name)
+    subject = "you're in"
+    login_url = "https://doitaanya.com/login/"
+    body = (
+        f"<p>hi {name_html},</p>"
+        "<p>you're approved — welcome.</p>"
+        f'<p>sign in here: <a href="{login_url}" style="color:#1a1a1a;">'
+        f"{login_url}</a></p>"
+        "<p>glad you're here,<br>aanya</p>"
+    )
+    text = (
+        f"hi {name},\n\n"
+        "you're approved — welcome.\n\n"
+        f"sign in here: {login_url}\n\n"
+        "glad you're here,\naanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
+def _render_declined(user: dict) -> tuple[str, str, str]:
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name)
+    subject = "about your invitation"
+    body = (
+        f"<p>hi {name_html},</p>"
+        "<p>thanks for reaching out. we weren't able to approve your "
+        "invitation this time.</p>"
+        "<p>if you think that's a mistake, just reply to this email and "
+        "we'll take another look.</p>"
+        "<p>— aanya</p>"
+    )
+    text = (
+        f"hi {name},\n\n"
+        "thanks for reaching out. we weren't able to approve your "
+        "invitation this time.\n\n"
+        "if you think that's a mistake, just reply to this email and "
+        "we'll take another look.\n\n"
+        "— aanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
+def _render_download_link(user: dict) -> tuple[str, str, str]:
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name)
+    subject = "your aanya download"
+    download_url = "https://doitaanya.com/download/"
+    body = (
+        f"<p>hi {name_html},</p>"
+        "<p>here's the desktop download:</p>"
+        f'<p><a href="{download_url}" style="color:#1a1a1a;">{download_url}</a></p>'
+        "<p>that page always points at the current release.</p>"
+        "<p>— aanya</p>"
+    )
+    text = (
+        f"hi {name},\n\n"
+        "here's the desktop download:\n"
+        f"{download_url}\n\n"
+        "that page always points at the current release.\n\n"
+        "— aanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
+def _user_email(user: dict | str | None) -> str:
+    if isinstance(user, str):
+        return user.strip()
+    if isinstance(user, dict):
+        return (user.get("email") or "").strip()
+    return ""
+
+
+def _as_user_dict(user_or_email: dict | str | None) -> dict:
+    if isinstance(user_or_email, dict):
+        return user_or_email
+    if isinstance(user_or_email, str):
+        return {"email": user_or_email.strip(), "display_name": ""}
+    return {}
+
+
+def send_signup_received(user: dict, account_name: str | None = None) -> dict:
+    email = _user_email(user)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_signup_received(user if isinstance(user, dict) else {})
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
+def send_approved(user: dict, account_name: str | None = None) -> dict:
+    email = _user_email(user)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_approved(user if isinstance(user, dict) else {})
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
+def send_declined(user: dict, account_name: str | None = None) -> dict:
+    email = _user_email(user)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_declined(user if isinstance(user, dict) else {})
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
+def send_download_link(
+    user_or_email: dict | str,
+    account_name: str | None = None,
+) -> dict:
+    user = _as_user_dict(user_or_email)
+    email = _user_email(user)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_download_link(user)
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
+# ---------------------------------------------------------------------------
+# Event dispatch
+# ---------------------------------------------------------------------------
+
+
+def _handler_signup_pending(*, user: dict, account_name: str | None = None, **_kw) -> dict:
+    return send_signup_received(user, account_name=account_name)
+
+
+def _handler_signup_auto_approved(*, user: dict, account_name: str | None = None, **_kw) -> dict:
+    return send_signup_received(user, account_name=account_name)
+
+
+def _handler_approved(*, user: dict, account_name: str | None = None, **_kw) -> dict:
+    return send_approved(user, account_name=account_name)
+
+
+def _handler_declined(*, user: dict, account_name: str | None = None, **_kw) -> dict:
+    return send_declined(user, account_name=account_name)
+
+
+def _handler_download(*, user: dict | None = None, email: str | None = None,
+                      account_name: str | None = None, **_kw) -> dict:
+    target: dict | str | None = user if user is not None else email
+    if target is None:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    return send_download_link(target, account_name=account_name)
+
+
+EVENTS: dict[str, Callable[..., dict]] = {
+    "user.signup_pending": _handler_signup_pending,
+    "user.signup_auto_approved": _handler_signup_auto_approved,
+    "user.approved": _handler_approved,
+    "user.declined": _handler_declined,
+    "desktop.download_requested": _handler_download,
+}
+
+
+def emit(event: str, sync: bool = False, **kwargs) -> dict | None:
+    """Look up ``event`` in ``EVENTS`` and run its handler.
+
+    Default (``sync=False``) runs in a daemon thread so an HTTP request never
+    blocks on Resend. ``sync=True`` is the test path — runs inline and
+    returns the handler's result dict. Unknown event → warn, return None.
+    The async path wraps everything so a thread can never raise into the
+    caller.
+    """
+    handler = EVENTS.get(event)
+    if handler is None:
+        _log(f"unknown event: {event}")
+        return None
+
+    if sync:
+        try:
+            return handler(**kwargs)
+        except Exception as exc:
+            reason = f"emit({event}) failed: {exc}"
+            _log(reason)
+            return {"ok": False, "error": str(exc), "reason": reason}
+
+    def _run() -> None:
+        try:
+            handler(**kwargs)
+        except Exception as exc:
+            _log(f"emit({event}) failed: {exc}")
+
+    t = threading.Thread(target=_run, name=f"notify-{event}", daemon=True)
+    t.start()
+    return None
