@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
+import shutil
 import subprocess
 import threading
 from pathlib import Path
+
+import pytest
 
 from orchestrator.autodeploy import DeployQueue, verify_signature
 
@@ -193,15 +197,83 @@ def test_deploy_script_content(tmp_path):
     assert "exit 1" in import_fail_block
 
 
-def test_deploy_script_dep_sync_runs_after_web_build(tmp_path):
+def test_deploy_script_dep_sync_runs_before_web_build(tmp_path):
     q = _queue(tmp_path)
     script = q._deploy_script()
-    # Dep sync must come after the web build block (both after a successful
-    # pull) and before the marker-cleared success path.
-    web_build_idx = script.index("building web/")
+    # Dep sync must come immediately after a successful pull and BEFORE the
+    # web build block — a web-build failure exits the round early, and the
+    # app being importable must not be skipped just because the PWA static
+    # export failed to rebuild (this is the exact production outage the dep
+    # sync was added to prevent).
+    pull_idx = script.index("pull --ff-only")
     dep_sync_idx = script.index("syncing python deps")
+    web_build_idx = script.index("building web/")
     marker_cleared_idx = script.index('rm -f "$MARKER"')
-    assert web_build_idx < dep_sync_idx < marker_cleared_idx
+    assert pull_idx < dep_sync_idx < web_build_idx < marker_cleared_idx
+
+
+def test_deploy_script_lock_taken_before_round_loop(tmp_path):
+    q = _queue(tmp_path)
+    script = q._deploy_script()
+    # The lock must be acquired once, up front, after the "nothing to
+    # deploy" short-circuit but before any round (pull/dep-sync/web-build)
+    # work — never per-round, and never before checking there's even
+    # something pending.
+    no_marker_idx = script.index("no marker; nothing to deploy")
+    exec_fd_idx = script.index('exec 9>"$LOCK"')
+    flock_idx = script.index("flock -n 9")
+    round_loop_idx = script.index('round=0')
+    pull_idx = script.index("pull --ff-only")
+    assert no_marker_idx < exec_fd_idx < flock_idx < round_loop_idx < pull_idx
+
+
+def test_deploy_script_lock_held_skips_without_touching_marker(tmp_path):
+    q = _queue(tmp_path)
+    script = q._deploy_script()
+    lock_held_idx = script.index("another deploy round is running")
+    flock_idx = script.index("flock -n 9")
+    assert flock_idx < lock_held_idx
+    # On losing the race it must exit 0 (so the caller doesn't treat it as a
+    # hard failure) without ever removing the marker.
+    skip_block = script[lock_held_idx : lock_held_idx + 120]
+    assert "exit 0" in skip_block
+    assert 'rm -f "$MARKER"' not in skip_block
+
+
+def test_deploy_script_lock_path_next_to_marker(tmp_path):
+    q = _queue(tmp_path)
+    script = q._deploy_script()
+    expected_lock = str(q._marker_path.parent / "deploy.lock")
+    assert expected_lock in script
+    assert f"LOCK={expected_lock!r}" in script
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock not installed on this host")
+def test_deploy_script_actually_skips_when_lock_held(tmp_path):
+    """Functional check: a concurrent lock holder makes the script bail out
+    immediately, logging the reason and leaving the marker untouched, rather
+    than racing a second round against the one already running."""
+    q = _queue(tmp_path)
+    q._write_marker({"ref": "refs/heads/main", "after": "x", "queued_at": 1.0, "pushed_at": 1.0})
+    script_path = tmp_path / "deploy-once.sh"
+    script_path.write_text(q._deploy_script())
+
+    lock_path = q._marker_path.parent / "deploy.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = subprocess.run(
+            ["bash", str(script_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    assert proc.returncode == 0, proc.stderr
+    assert q._marker_path.is_file()
+    log_text = q._log_path.read_text()
+    assert "another deploy round is running" in log_text
+    assert "pull round" not in log_text
 
 
 def test_deploy_script_bash_syntax_valid(tmp_path):

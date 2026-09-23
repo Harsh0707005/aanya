@@ -178,6 +178,7 @@ class DeployQueue:
         marker = str(self._marker_path)
         log = str(self._log_path)
         repo = str(self._repo_dir)
+        lock = str(self._marker_path.parent / "deploy.lock")
         rounds = int(self._max_pull_rounds)
         home_export = ""
         if self._home_dir:
@@ -190,12 +191,32 @@ set -euo pipefail
 {home_export}MARKER={marker!r}
 LOG={log!r}
 REPO={repo!r}
+LOCK={lock!r}
 MAX_ROUNDS={rounds}
 mkdir -p "$(dirname "$LOG")"
+mkdir -p "$(dirname "$LOCK")"
 log() {{ printf '%s %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }}
 mtime_of() {{
   python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$1" 2>/dev/null || echo 0
 }}
+if [ ! -f "$MARKER" ]; then
+  log "no marker; nothing to deploy"
+  exit 0
+fi
+# Overlapping invocations (webhook, the idle watcher, and the marker-retry
+# loop can all trigger a round) raced on the same web/node_modules and
+# corrupted it — take an exclusive, non-blocking lock for the whole deploy.
+# A round that loses the race leaves the marker untouched so a later trigger
+# (idle tick / retry loop) picks it up instead of silently dropping it.
+exec 9>"$LOCK"
+set +e
+flock -n 9
+lock_rc=$?
+set -e
+if [ "$lock_rc" -ne 0 ]; then
+  log "another deploy round is running; leaving marker for a later retry"
+  exit 0
+fi
 round=0
 while [ "$round" -lt "$MAX_ROUNDS" ]; do
   round=$((round + 1))
@@ -213,27 +234,12 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     log "git pull failed (rc=$pull_rc); leaving marker in place"
     exit 1
   fi
-  # Rebuild the Next.js PWA static export (web/out/). FastAPI serves that
-  # directory when present; without this step a code-only pull leaves the
-  # browser on a stale shell until someone runs setup.sh by hand.
-  if [ -f "$REPO/web/package.json" ] && command -v npm >/dev/null 2>&1; then
-    log "building web/ (npm ci && npm run build)"
-    set +e
-    (cd "$REPO/web" && npm ci && npm run build) >> "$LOG" 2>&1
-    web_rc=$?
-    set -e
-    if [ "$web_rc" -ne 0 ]; then
-      log "web build failed (rc=$web_rc); leaving marker in place"
-      exit 1
-    fi
-    log "web build ok"
-  else
-    log "skipping web build (no web/package.json or npm missing)"
-  fi
   # A push that adds or changes a Python dependency (pyproject.toml) otherwise
   # leaves the running service crash-looping on ModuleNotFoundError with no
   # recovery until someone SSHes in and installs it by hand — mirrors the
-  # dependency sync aanya-boot-update.sh already does on every boot.
+  # dependency sync aanya-boot-update.sh already does on every boot. Runs
+  # BEFORE the web build: the app being importable matters more than the PWA
+  # static export being fresh, and a web-build failure must never skip it.
   if [ -x "$REPO/.venv/bin/pip" ]; then
     log "syncing python deps"
     set +e
@@ -258,6 +264,23 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     fi
   else
     log "skipping dep sync ($REPO/.venv/bin/pip not found)"
+  fi
+  # Rebuild the Next.js PWA static export (web/out/). FastAPI serves that
+  # directory when present; without this step a code-only pull leaves the
+  # browser on a stale shell until someone runs setup.sh by hand.
+  if [ -f "$REPO/web/package.json" ] && command -v npm >/dev/null 2>&1; then
+    log "building web/ (npm ci && npm run build)"
+    set +e
+    (cd "$REPO/web" && npm ci && npm run build) >> "$LOG" 2>&1
+    web_rc=$?
+    set -e
+    if [ "$web_rc" -ne 0 ]; then
+      log "web build failed (rc=$web_rc); leaving marker in place"
+      exit 1
+    fi
+    log "web build ok"
+  else
+    log "skipping web build (no web/package.json or npm missing)"
   fi
   after="$(mtime_of "$MARKER")"
   if [ "$before" = "$after" ]; then

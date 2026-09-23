@@ -22,12 +22,25 @@ step for ordinary code updates.
    bash subprocess (`~/.aanya/deploy-once.sh`). The reloader can kill the
    server mid-pull; the script finishes and clears the marker. Log:
    `~/.aanya/deploy.log`.
-6. **Python dep sync + import check** — after the web build, if
-   `$REPO/.venv/bin/pip` exists, the script runs
-   `pip install -e "$REPO" -q` (mirroring what `aanya-boot-update.sh`
-   already does on every boot) so a commit that adds/changes a
-   `pyproject.toml` dependency doesn't leave the service crash-looping on
-   `ModuleNotFoundError` with no recovery. A failed sync, or a post-sync
+6. **Single-flight lock** — the webhook, the idle watcher, and the
+   marker-retry loop can all trigger a round, and two overlapping rounds
+   race on the same `web/node_modules` (`npm ci` from one run can rip the
+   tree out from under another mid-install). Before entering the pull loop,
+   the script takes an exclusive, non-blocking `flock` (fd 9) on
+   `~/.aanya/deploy.lock`, right next to the marker. A round that loses the
+   race logs `"another deploy round is running"` and exits 0 **without**
+   touching the marker, so the already-running round finishes cleanly and a
+   later idle tick / retry picks up anything still pending — a pending
+   deploy is never silently dropped.
+7. **Python dep sync + import check** — immediately after a successful
+   pull, **before** the web build, if `$REPO/.venv/bin/pip` exists, the
+   script runs `pip install -e "$REPO" -q` (mirroring what
+   `aanya-boot-update.sh` already does on every boot) so a commit that
+   adds/changes a `pyproject.toml` dependency doesn't leave the service
+   crash-looping on `ModuleNotFoundError` with no recovery. Ordered before
+   the web build deliberately: the app being importable matters more than
+   the PWA static export being fresh, and a web-build failure must never
+   cause the dep sync to be skipped. A failed sync, or a post-sync
    `python -c 'import orchestrator.server'` sanity check that fails, fails
    the round the same way a failed pull does: log it, leave the marker in
    place, exit nonzero — a broken deploy is never reported as a success.
