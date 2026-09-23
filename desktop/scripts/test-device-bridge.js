@@ -26,6 +26,11 @@ const {
   buildRegisterBody,
   buildAuthHeaders,
   sshArgs,
+  killTunnelNow,
+  parentWatchdogArgs,
+  spawnParentWatchdog,
+  _testing_removeDeathHandlers,
+  DEATH_SIGNALS,
   DEFAULT_SERVER_BRIDGE_PORT,
 } = bridge;
 
@@ -418,14 +423,167 @@ function assertAuthHelperAndSshArgs() {
   pass('isAuthorizedHeader + sshArgs shape (no StrictHostKeyChecking=no)');
 }
 
+function assertKillTunnelNow() {
+  const kills = [];
+  const stub = {
+    pid: 99901,
+    kill(sig) {
+      kills.push(sig);
+    },
+  };
+  killTunnelNow(stub);
+  assert.deepStrictEqual(kills, ['SIGKILL']);
+  // Second call / no child must not throw.
+  killTunnelNow(stub);
+  assert.strictEqual(kills.length, 2);
+  assert.doesNotThrow(() => killTunnelNow(null));
+  assert.doesNotThrow(() => killTunnelNow(undefined));
+  assert.doesNotThrow(() => killTunnelNow({}));
+  pass('killTunnelNow SIGKILLs stub child; null/missing kill is a no-op');
+}
+
+async function assertDeathHandlersRegisteredOnce() {
+  // Restore any handlers a prior failed run may have left, then measure baseline.
+  _testing_removeDeathHandlers();
+  const before = {};
+  for (const sig of DEATH_SIGNALS) {
+    before[sig] = process.listenerCount(sig);
+  }
+  before.exit = process.listenerCount('exit');
+
+  const mk = () => createDeviceBridge({
+    getServerUrl: () => 'http://127.0.0.1:9',
+    getToken: () => 'tok',
+    isSignedIn: () => true,
+    skipTunnel: true,
+    assumeTunnelUp: false,
+    bridgeSecret: crypto.randomBytes(8).toString('hex'),
+    log: () => {},
+    logError: () => {},
+    env: { AANYA_DESKTOP_BRIDGE: '1' },
+  });
+
+  const b1 = mk();
+  await b1.start();
+  for (const sig of DEATH_SIGNALS) {
+    assert.strictEqual(
+      process.listenerCount(sig),
+      before[sig] + 1,
+      `${sig} should gain exactly one listener after first start`,
+    );
+  }
+  assert.strictEqual(process.listenerCount('exit'), before.exit + 1);
+
+  // start() again on the same bridge (already running) must not double-register.
+  await b1.start();
+  for (const sig of DEATH_SIGNALS) {
+    assert.strictEqual(process.listenerCount(sig), before[sig] + 1);
+  }
+
+  // A second bridge's start() must also reuse the once-installed handlers.
+  const b2 = mk();
+  await b2.start();
+  for (const sig of DEATH_SIGNALS) {
+    assert.strictEqual(
+      process.listenerCount(sig),
+      before[sig] + 1,
+      `${sig} must stay at +1 after a second bridge start()`,
+    );
+  }
+  assert.strictEqual(process.listenerCount('exit'), before.exit + 1);
+
+  await b1.stop({ unregister: false });
+  await b2.stop({ unregister: false });
+
+  // Restore so this test does not leak handlers into the rest of the suite / process.
+  _testing_removeDeathHandlers();
+  for (const sig of DEATH_SIGNALS) {
+    assert.strictEqual(process.listenerCount(sig), before[sig]);
+  }
+  assert.strictEqual(process.listenerCount('exit'), before.exit);
+  pass('death handlers (SIGTERM/SIGINT/SIGHUP/exit) register exactly once across start()s');
+}
+
+function assertWatchdogArgsAndStopReaps() {
+  const appPid = 112233;
+  const sshPid = 445566;
+  const wd = parentWatchdogArgs(appPid, sshPid);
+  assert.strictEqual(wd.command, process.execPath);
+  assert.strictEqual(wd.args[0], '-e');
+  assert.ok(typeof wd.args[1] === 'string');
+  assert.ok(wd.args[1].includes(String(appPid)), 'watchdog script embeds app pid');
+  assert.ok(wd.args[1].includes(String(sshPid)), 'watchdog script embeds ssh pid');
+  // Numeric embedding only — no shell string around the pids.
+  assert.ok(/var a=112233,s=445566;/.test(wd.args[1]));
+
+  // spawnParentWatchdog via a stub spawner — no real long-lived process.
+  const spawned = [];
+  const fakeChild = {
+    pid: 778899,
+    killed: null,
+    kill(sig) {
+      this.killed = sig;
+    },
+    unref() {},
+  };
+  const spawnImpl = (cmd, args, opts) => {
+    spawned.push({ cmd, args, opts });
+    return fakeChild;
+  };
+  const child = spawnParentWatchdog(appPid, sshPid, spawnImpl);
+  assert.strictEqual(child, fakeChild);
+  assert.strictEqual(spawned.length, 1);
+  assert.strictEqual(spawned[0].cmd, process.execPath);
+  assert.deepStrictEqual(spawned[0].args, wd.args);
+  assert.strictEqual(spawned[0].opts.detached, true);
+  assert.strictEqual(spawned[0].opts.stdio, 'ignore');
+
+  // stop({unregister:false}) must tear the watchdog down too (via installFakeTunnel).
+  const sshKills = [];
+  const wdKills = [];
+  const b = createDeviceBridge({
+    getServerUrl: () => 'http://127.0.0.1:9',
+    getToken: () => 'tok',
+    isSignedIn: () => true,
+    skipTunnel: true,
+    bridgeSecret: 'x',
+    log: () => {},
+    logError: () => {},
+    env: { AANYA_DESKTOP_BRIDGE: '1' },
+  });
+  b._internals.installFakeTunnel({
+    tunnel: {
+      pid: sshPid,
+      kill(sig) { sshKills.push(sig); },
+    },
+    watchdog: {
+      pid: 778899,
+      kill(sig) { wdKills.push(sig); },
+    },
+  });
+  assert.strictEqual(b.status().watchdog, true);
+  // stop is async but kill path is sync — we still await to settle state.
+  return b.stop({ unregister: false }).then(() => {
+    assert.ok(wdKills.includes('SIGKILL'), `watchdog should be SIGKILLed on stop, got ${wdKills}`);
+    assert.strictEqual(b.status().watchdog, false);
+    assert.strictEqual(b._internals.getWatchdog(), null);
+    // Ensure the stub spawner path left nothing running (we never spawned a real proc).
+    assert.strictEqual(fakeChild.killed, null);
+    pass('watchdog argv carries app+ssh pids; stop({unregister:false}) reaps watchdog');
+  });
+}
+
 async function main() {
   assertAuthHelperAndSshArgs();
+  assertKillTunnelNow();
   assertPortsAndForwardFail();
   assertHostKeyDecisions();
   assertDeviceId();
   await assertHttpBridge();
   await assertRegisterBodyAndSecretNeverLogged();
   await assertUnregisterAndClose();
+  await assertDeathHandlersRegisteredOnce();
+  await assertWatchdogArgsAndStopReaps();
 
   console.log(`\n${passed} passed`);
 }

@@ -54,6 +54,130 @@ const MAX_BODY_BYTES = 256 * 1024;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const FORWARD_FAIL_RE =
   /remote port forwarding failed|forwarding failed|Address already in use/i;
+const WATCHDOG_POLL_MS = 3000;
+const DEATH_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+
+// ── Process-death teardown (orphan-ssh guard) ─────────────────────
+//
+// Electron does not reliably run before-quit/will-quit on SIGTERM (e.g.
+// `pkill -TERM`), and never reaps detached children. The reverse SSH tunnel
+// is spawned detached, so without an explicit kill it survives as an orphan
+// and holds the server's fixed bridge port. Handlers below SIGKILL the
+// tunnel synchronously (no await, no network). A separate parent-watchdog
+// covers SIGKILL of the app itself, where no handler runs at all.
+
+let _deathHandlersInstalled = false;
+const _deathHandlerRefs = []; // [{ event, fn }, ...] for test teardown
+const _liveCleanups = new Set();
+
+/**
+ * Synchronously SIGKILL an ssh (or any) child. Safe with null / missing kill.
+ * Does not await, does not touch the network — for signal/`exit` handlers.
+ */
+function killTunnelNow(proc) {
+  if (!proc) return;
+  try {
+    if (typeof proc.kill === 'function') proc.kill('SIGKILL');
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (proc.pid) process.kill(-proc.pid, 'SIGKILL');
+  } catch {
+    /* ignore — process group may already be gone or not exist */
+  }
+}
+
+/**
+ * Build argv for the parent-death watchdog. Pids are numeric only — never
+ * shell-interpolated strings — so there is no quoting hazard.
+ *
+ * Tradeoff (deliberate): one extra short-lived node process per tunnel so an
+ * orphaned ssh cannot hold the server's bridge port after the app is gone
+ * (including hard SIGKILL, where signal handlers never run). Reaped on
+ * normal stop() alongside the tunnel.
+ *
+ * @returns {{ command: string, args: string[] }}
+ */
+function parentWatchdogArgs(appPid, sshPid) {
+  const a = Number(appPid);
+  const s = Number(sshPid);
+  // Inline script: poll until app pid is gone, then SIGKILL the ssh child.
+  const script =
+    'var a=' + a + ',s=' + s + ';'
+    + 'setInterval(function(){'
+    + 'try{process.kill(a,0)}catch(e){'
+    + 'try{process.kill(s,"SIGKILL")}catch(x){}'
+    + 'try{process.kill(-s,"SIGKILL")}catch(y){}'
+    + 'process.exit(0)'
+    + '}'
+    + '},' + WATCHDOG_POLL_MS + ');';
+  return { command: process.execPath, args: ['-e', script] };
+}
+
+/**
+ * Spawn the parent-death watchdog. Returns the ChildProcess or null.
+ * Uses spawnImpl when provided (tests stub this).
+ */
+function spawnParentWatchdog(appPid, sshPid, spawnImpl) {
+  const a = Number(appPid);
+  const s = Number(sshPid);
+  if (!Number.isFinite(a) || !Number.isFinite(s) || a <= 0 || s <= 0) return null;
+  const spawn = spawnImpl || defaultSpawn;
+  const { command, args } = parentWatchdogArgs(a, s);
+  try {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      env: process.env,
+    });
+    if (child && typeof child.unref === 'function') child.unref();
+    return child;
+  } catch {
+    return null;
+  }
+}
+
+function _runLiveCleanups() {
+  for (const fn of [..._liveCleanups]) {
+    try { fn(); } catch { /* ignore */ }
+  }
+}
+
+function ensureDeathHandlers() {
+  if (_deathHandlersInstalled) return;
+  _deathHandlersInstalled = true;
+
+  const onSignal = () => {
+    _runLiveCleanups();
+    // process.once replaces Node's default terminate — exit ourselves after
+    // the sync kill so we don't hang as a zombie Electron.
+    try { process.exit(0); } catch { /* ignore */ }
+  };
+  for (const sig of DEATH_SIGNALS) {
+    process.once(sig, onSignal);
+    _deathHandlerRefs.push({ event: sig, fn: onSignal });
+  }
+  const onExit = () => {
+    _runLiveCleanups();
+  };
+  process.once('exit', onExit);
+  _deathHandlerRefs.push({ event: 'exit', fn: onExit });
+}
+
+/** Test-only: remove handlers we installed and reset the once-guard. */
+function _testing_removeDeathHandlers() {
+  for (const { event, fn } of _deathHandlerRefs) {
+    try { process.removeListener(event, fn); } catch { /* ignore */ }
+  }
+  _deathHandlerRefs.length = 0;
+  _deathHandlersInstalled = false;
+  _liveCleanups.clear();
+}
+
+function _testing_deathHandlersInstalled() {
+  return _deathHandlersInstalled;
+}
 
 // ── Pure / lightly-I/O helpers (exported for unit tests) ─────────
 
@@ -768,6 +892,7 @@ function createDeviceBridge(opts = {}) {
   let bridgeSecret = null;
   let httpServer = null;
   let tunnelProc = null;
+  let watchdogProc = null;
   let stopRequested = false;
   let startInFlight = null;
   let heartbeatTimer = null;
@@ -776,6 +901,7 @@ function createDeviceBridge(opts = {}) {
   let registered = false;
   let noKeyLogged = false;
   let backoffMs = TUNNEL_RETRY_BASE_MS;
+  let cleanupRegistered = false;
 
   function resolveDeviceName() {
     if (typeof opts.deviceName === 'function') {
@@ -796,6 +922,7 @@ function createDeviceBridge(opts = {}) {
       lastError,
       lastRegisterAt,
       tunnelAttempts,
+      watchdog: Boolean(watchdogProc),
     };
   }
 
@@ -818,7 +945,42 @@ function createDeviceBridge(opts = {}) {
     }
   }
 
+  function killWatchdogNow() {
+    const w = watchdogProc;
+    watchdogProc = null;
+    if (!w) return;
+    try {
+      if (typeof w.kill === 'function') w.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** Sync path for signals/`exit`: SIGKILL tunnel + watchdog, close HTTP. */
+  function deathCleanup() {
+    killWatchdogNow();
+    const proc = tunnelProc;
+    tunnelProc = null;
+    tunnelUp = false;
+    killTunnelNow(proc);
+    closeHttp();
+  }
+
+  function registerDeathCleanup() {
+    if (cleanupRegistered) return;
+    cleanupRegistered = true;
+    _liveCleanups.add(deathCleanup);
+    ensureDeathHandlers();
+  }
+
+  function unregisterDeathCleanup() {
+    if (!cleanupRegistered) return;
+    cleanupRegistered = false;
+    _liveCleanups.delete(deathCleanup);
+  }
+
   function killTunnel() {
+    killWatchdogNow();
     const proc = tunnelProc;
     tunnelProc = null;
     tunnelUp = false;
@@ -1088,11 +1250,19 @@ function createDeviceBridge(opts = {}) {
           setPhase('tunnel-up', null);
           lastError = null;
           log(`[device-bridge] reverse tunnel up (remote ${candidate} → 127.0.0.1:${local})`);
+          // Parent-death watchdog: kills ssh if this app pid disappears
+          // (covers SIGKILL, where signal handlers never run). See
+          // parentWatchdogArgs() for the deliberate extra-process tradeoff.
+          if (proc && proc.pid) {
+            killWatchdogNow();
+            watchdogProc = spawnParentWatchdog(process.pid, proc.pid, spawnImpl);
+          }
           resolve(true);
         }, TUNNEL_GRACE_MS);
 
         proc.on('exit', (code) => {
           if (tunnelProc === proc) tunnelProc = null;
+          killWatchdogNow();
           clearTimeout(graceTimer);
           if (settled) {
             // Died after we thought it was up — supervisor will retry.
@@ -1198,6 +1368,7 @@ function createDeviceBridge(opts = {}) {
 
       startInFlight = (async () => {
         stopRequested = false;
+        registerDeathCleanup();
         setPhase('starting', null);
         deviceId = loadOrCreateDeviceId(homeDir);
 
@@ -1270,6 +1441,7 @@ function createDeviceBridge(opts = {}) {
       remotePort = null;
       running = false;
       tunnelUp = false;
+      unregisterDeathCleanup();
       if (phase !== 'unauthorized' && phase !== 'disabled') {
         setPhase('idle', null);
       }
@@ -1300,6 +1472,14 @@ function createDeviceBridge(opts = {}) {
       bridgeSecret: () => bridgeSecret,
       getDeviceId: () => deviceId,
       isTunnelUp: () => tunnelUp,
+      killTunnelNow: deathCleanup,
+      getWatchdog: () => watchdogProc,
+      /** Test helper: plant fake tunnel/watchdog children without spawning ssh. */
+      installFakeTunnel: ({ tunnel, watchdog } = {}) => {
+        if (tunnel !== undefined) tunnelProc = tunnel;
+        if (watchdog !== undefined) watchdogProc = watchdog;
+        if (tunnel) tunnelUp = true;
+      },
       buildRegisterBody: () => buildRegisterBody({
         deviceId,
         bridgePort: remotePort,
@@ -1331,6 +1511,13 @@ module.exports = {
   bridgeKnownHostsFile,
   runShellCommand,
   aanyaDir,
+  killTunnelNow,
+  parentWatchdogArgs,
+  spawnParentWatchdog,
+  ensureDeathHandlers,
+  _testing_removeDeathHandlers,
+  _testing_deathHandlersInstalled,
+  DEATH_SIGNALS,
   DEFAULT_SERVER_BRIDGE_PORT,
   DEFAULT_HEARTBEAT_S,
 };

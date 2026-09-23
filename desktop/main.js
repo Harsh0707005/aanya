@@ -205,6 +205,17 @@ function syncDeviceBridgeForAuth(status) {
 /** Bounded flush on quit — never hang shutdown waiting on unregister/ssh. */
 function stopDeviceBridgeOnQuit() {
   if (!deviceBridge) return;
+  // Sync SIGKILL of the reverse tunnel first: Electron's before-quit path is
+  // not reliable under SIGTERM, and the async stop() below can be raced by
+  // process exit. device-bridge also installs its own signal handlers; this
+  // is belt-and-suspenders for the graceful-quit path.
+  try {
+    if (deviceBridge._internals && typeof deviceBridge._internals.killTunnelNow === 'function') {
+      deviceBridge._internals.killTunnelNow();
+    }
+  } catch {
+    /* ignore */
+  }
   try {
     const p = Promise.resolve(deviceBridge.stop({ unregister: true }));
     const timeout = new Promise((resolve) => setTimeout(resolve, 1500));
