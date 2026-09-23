@@ -65,3 +65,34 @@ aanya.example.com {
 		}
 	}
 }
+
+# Second entry point to the SAME backend for the packaged desktop app.
+# aanya.examplecorp.com (the sed-replaced aanya.example.com block above) is
+# intentionally left untouched — PWA + existing DMG installs keep working.
+# Caddy obtains a separate Let's Encrypt certificate for this host on reload;
+# do NOT reload Caddy before DNS for api.doitaanya.com resolves to this box.
+api.doitaanya.com {
+	encode zstd gzip
+
+	# Global security headers for every response.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	# API-only — no static site, no /pwa. Same path matcher as the primary
+	# host's @api block so routes behave identically.
+	@api path /health /auth/* /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws
+	handle @api {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
+		header {
+			Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+			Pragma "no-cache"
+			Expires "0"
+		}
+	}
+}

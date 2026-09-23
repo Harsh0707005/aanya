@@ -55,6 +55,19 @@ def test_auth_login_preflight_allows_www_doitaanya_origin(client):
     assert r.headers.get("access-control-allow-origin") == "https://www.doitaanya.com"
 
 
+def test_auth_login_preflight_allows_api_doitaanya_origin(client):
+    r = client.options(
+        "/auth/login",
+        headers={
+            "Origin": "https://api.doitaanya.com",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert r.status_code in (200, 204)
+    assert r.headers.get("access-control-allow-origin") == "https://api.doitaanya.com"
+
+
 def test_auth_login_preflight_rejects_unknown_origin(client):
     r = client.options(
         "/auth/login",

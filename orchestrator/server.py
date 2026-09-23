@@ -457,9 +457,16 @@ app.include_router(auth_router)
 # here (204/200 + Access-Control-* headers) without hitting auth lockout
 # or needing a bearer token. Origins are an exact allow-list — never "*".
 # Does not weaken _require_auth / _resolve_token / the master-token path.
+# api.doitaanya.com: covers the API host used as a page origin. Desktop app
+# requests come from Electron's main process and carry NO Origin header, so
+# CORS never gates them.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://doitaanya.com", "https://www.doitaanya.com"],
+    allow_origins=[
+        "https://doitaanya.com",
+        "https://www.doitaanya.com",
+        "https://api.doitaanya.com",
+    ],
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )

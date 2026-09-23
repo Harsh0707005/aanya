@@ -17,7 +17,9 @@ const WEBSITE_SIGNUP_URL = 'https://doitaanya.com/signup';
 /** Protocol scheme registered for deep-link handoff (`aanya://auth?token=…`). */
 const PROTOCOL_SCHEME = 'aanya';
 
-const LIVE_SERVER_DEFAULT = 'https://aanya.examplecorp.com';
+// Packaged desktop default. aanya.examplecorp.com remains a supported/legacy
+// host (existing DMG installs and the PWA still use it); override in Settings.
+const LIVE_SERVER_DEFAULT = 'https://api.doitaanya.com';
 
 function createAuthManager({
   getServerUrl,

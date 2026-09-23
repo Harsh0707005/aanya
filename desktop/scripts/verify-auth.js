@@ -6,7 +6,7 @@
  * Run:  cd desktop && npx electron scripts/verify-auth.js
  *
  * Uses a throwaway userData dir (never the developer's real settings),
- * hits https://aanya.examplecorp.com, and exits non-zero on any failure.
+ * hits https://api.doitaanya.com, and exits non-zero on any failure.
  */
 
 const { app, safeStorage } = require('electron');
@@ -14,7 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-const SERVER = 'https://aanya.examplecorp.com';
+const SERVER = 'https://api.doitaanya.com';
 
 let tmpDir = null;
 let failed = 0;
