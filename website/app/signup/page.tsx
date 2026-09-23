@@ -1,13 +1,14 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import SiteHeader from "@/components/SiteHeader";
-import DesktopHandoff from "@/components/DesktopHandoff";
 import {
   MIN_PASSWORD_LENGTH,
   looksLikeEmail,
   signup,
   storeSession,
+  useSession,
 } from "@/lib/auth";
 
 type FieldErrors = {
@@ -16,11 +17,11 @@ type FieldErrors = {
   confirm?: string;
 };
 
-type DoneState =
-  | { kind: "pending"; message: string }
-  | { kind: "active"; token: string };
+type DoneState = { kind: "pending"; message: string };
 
 export default function SignupPage() {
+  const session = useSession();
+  const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -29,6 +30,12 @@ export default function SignupPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [done, setDone] = useState<DoneState | null>(null);
+
+  useEffect(() => {
+    if (session.status === "signed_in" && !done) {
+      router.replace("/account");
+    }
+  }, [session.status, router, done]);
 
   const validate = (): boolean => {
     const next: FieldErrors = {};
@@ -64,7 +71,7 @@ export default function SignupPage() {
             token: result.data.token,
             expires_at: result.data.expires_at,
           });
-          setDone({ kind: "active", token: result.data.token });
+          router.replace("/account");
         } else {
           setDone({
             kind: "pending",
@@ -78,6 +85,9 @@ export default function SignupPage() {
       setPending(false);
     }
   };
+
+  const showForm =
+    session.status === "signed_out" && done === null;
 
   return (
     <>
@@ -99,16 +109,26 @@ export default function SignupPage() {
               </p>
               <p className="form-notice">{done.message}</p>
             </div>
-          ) : done?.kind === "active" ? (
-            <div className="auth-card">
-              <p className="eyebrow">You are in</p>
-              <h1>Welcome. Next, open the desktop app.</h1>
+          ) : null}
+
+          {(session.status === "unknown" ||
+            (session.status === "signed_in" && !done)) && (
+            <div className="auth-card auth-card-quiet">
+              <p className="eyebrow">Sign up</p>
+              <h1>
+                {session.status === "signed_in"
+                  ? "You are already signed in."
+                  : "Checking your session…"}
+              </h1>
               <p className="auth-lede">
-                Your account is ready. Finish by opening aanya on your Mac.
+                {session.status === "signed_in"
+                  ? "Taking you to your account."
+                  : "One moment."}
               </p>
-              <DesktopHandoff token={done.token} />
             </div>
-          ) : (
+          )}
+
+          {showForm ? (
             <div className="auth-card">
               <p className="eyebrow">Sign up</p>
               <h1>Create your aanya account.</h1>
@@ -206,7 +226,7 @@ export default function SignupPage() {
                 Already have an account? <a href="/login">Log in</a>
               </p>
             </div>
-          )}
+          ) : null}
         </div>
       </main>
     </>

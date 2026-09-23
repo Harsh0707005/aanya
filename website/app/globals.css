@@ -163,6 +163,55 @@ p { text-wrap: pretty; }
 .nav-x { color: var(--text) !important; }
 .nav-x::before { content: ""; display: inline-block; width: .45rem; height: .45rem; border-radius: 50%; background: var(--accent); margin-right: .55rem; vertical-align: .05em; }
 
+/* Auth slot — avoid a flash of Log in/Sign up for returning visitors.
+   data-auth is set pre-paint (layout.tsx) then updated by the session store. */
+.nav-auth-slot {
+  display: none;
+  align-items: center;
+  gap: .75rem;
+  min-width: 9.5rem;
+  height: 1.1rem;
+}
+.nav-auth-slot-bar {
+  display: block;
+  height: .7rem;
+  width: 4.5rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-3) 35%, transparent);
+}
+.nav-auth-slot-bar--short { width: 3.25rem; }
+html[data-auth="pending"] .nav-auth-guest { display: none !important; }
+html[data-auth="pending"] .nav-auth-slot { display: inline-flex; }
+html[data-auth="in"] .nav-auth-guest { display: none !important; }
+html[data-auth="in"] .nav-auth-slot { display: none !important; }
+html[data-auth="out"] .nav-auth-slot { display: none !important; }
+
+.nav-auth-in {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.1rem;
+}
+.nav-account {
+  font-size: var(--step--1);
+  color: var(--text);
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nav-sign-out {
+  font: inherit;
+  font-size: var(--step--1);
+  color: var(--text-2);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  transition: color .2s var(--ease);
+}
+.nav-sign-out:hover { color: var(--text); }
+.nav-sign-out:disabled { opacity: 0.65; cursor: wait; }
+
 .theme-toggle {
   width: 2.1rem; height: 2.1rem; display: grid; place-items: center;
   border-radius: 50%; color: var(--text-2); border: 1px solid var(--line);
@@ -197,6 +246,21 @@ html:not(.js) .theme-toggle { display: none; }
   html.js .site-nav.is-open { display: flex; }
   html.js .site-nav a { padding: .8rem 0; font-size: var(--step-0); width: 100%; border-bottom: 1px solid var(--line); }
   html.js .site-nav a:last-of-type { border-bottom: 0; }
+  html.js .site-nav .nav-auth-in {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+    width: 100%;
+  }
+  html.js .site-nav .nav-account,
+  html.js .site-nav .nav-sign-out {
+    padding: .8rem 0;
+    font-size: var(--step-0);
+    width: 100%;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    max-width: none;
+  }
   html.js .theme-toggle { margin-top: .75rem; }
   html:not(.js) .site-nav { flex-wrap: wrap; gap: .9rem 1.2rem; justify-content: flex-end; }
 }
@@ -217,6 +281,21 @@ html:not(.js) .theme-toggle { display: none; }
   html.js .site-header--dense .site-nav.is-open { display: flex; }
   html.js .site-header--dense .site-nav a { padding: .8rem 0; font-size: var(--step-0); width: 100%; border-bottom: 1px solid var(--line); }
   html.js .site-header--dense .site-nav a:last-of-type { border-bottom: 0; }
+  html.js .site-header--dense .site-nav .nav-auth-in {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+    width: 100%;
+  }
+  html.js .site-header--dense .site-nav .nav-account,
+  html.js .site-header--dense .site-nav .nav-sign-out {
+    padding: .8rem 0;
+    font-size: var(--step-0);
+    width: 100%;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    max-width: none;
+  }
   html.js .site-header--dense .theme-toggle { margin-top: .75rem; }
   html:not(.js) .site-header--dense .site-nav { flex-wrap: wrap; gap: .9rem 1.2rem; justify-content: flex-end; }
 }
@@ -625,6 +704,50 @@ html[data-theme="dark"] .field-error { color: #c45c4a; }
   text-underline-offset: 2px;
 }
 .auth-switch a:hover { color: var(--text); }
+.auth-switch-slot {
+  display: inline-block;
+  min-width: 14rem;
+  height: 1em;
+  vertical-align: -0.15em;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-3) 28%, transparent);
+}
+.auth-card-quiet h1 { color: var(--text-2); }
+
+.account-meta {
+  margin-top: 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+.account-meta div {
+  display: grid;
+  grid-template-columns: 7.5rem 1fr;
+  gap: 0.5rem;
+  align-items: baseline;
+}
+.account-meta dt {
+  font-size: var(--step--1);
+  color: var(--text-3);
+}
+.account-meta dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-word;
+}
+.account-status {
+  text-transform: capitalize;
+  color: var(--text-2);
+}
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1.75rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+.account-cta { margin-top: 1.5rem; }
 
 .handoff { margin-top: 1.5rem; }
 .handoff-line { color: var(--text-2); margin-bottom: 1rem; }

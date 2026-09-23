@@ -1,9 +1,9 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import SiteHeader from "@/components/SiteHeader";
-import DesktopHandoff from "@/components/DesktopHandoff";
-import { looksLikeEmail, login, storeSession } from "@/lib/auth";
+import { looksLikeEmail, login, storeSession, useSession } from "@/lib/auth";
 
 type FieldErrors = {
   email?: string;
@@ -11,13 +11,20 @@ type FieldErrors = {
 };
 
 export default function LoginPage() {
+  const session = useSession();
+  const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [token, setToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (session.status === "signed_in") {
+      router.replace("/account");
+    }
+  }, [session.status, router]);
 
   const validate = (): boolean => {
     const next: FieldErrors = {};
@@ -42,7 +49,7 @@ export default function LoginPage() {
       const result = await login({ email, password });
       if (result.ok) {
         storeSession(result.data);
-        setToken(result.data.token);
+        router.replace("/account");
         return;
       }
       setFormError(result.message);
@@ -58,6 +65,8 @@ export default function LoginPage() {
     }
   };
 
+  const showForm = session.status === "signed_out";
+
   return (
     <>
       <a className="skip" href="#main">
@@ -67,16 +76,23 @@ export default function LoginPage() {
 
       <main id="main" className="auth-page">
         <div className="wrap auth-wrap">
-          {token ? (
-            <div className="auth-card">
-              <p className="eyebrow">Signed in</p>
-              <h1>You are in. Open the desktop app.</h1>
+          {session.status === "unknown" || session.status === "signed_in" ? (
+            <div className="auth-card auth-card-quiet">
+              <p className="eyebrow">Log in</p>
+              <h1>
+                {session.status === "signed_in"
+                  ? "You are already signed in."
+                  : "Checking your session…"}
+              </h1>
               <p className="auth-lede">
-                Finish by opening aanya on your Mac with this session.
+                {session.status === "signed_in"
+                  ? "Taking you to your account."
+                  : "One moment."}
               </p>
-              <DesktopHandoff token={token} />
             </div>
-          ) : (
+          ) : null}
+
+          {showForm ? (
             <div className="auth-card">
               <p className="eyebrow">Log in</p>
               <h1>Welcome back.</h1>
@@ -137,7 +153,7 @@ export default function LoginPage() {
                 New here? <a href="/signup">Create an account</a>
               </p>
             </div>
-          )}
+          ) : null}
         </div>
       </main>
     </>

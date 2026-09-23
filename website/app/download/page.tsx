@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import SiteHeader from "@/components/SiteHeader";
+import { useSession } from "@/lib/auth";
 
 const MANIFEST_URL =
   "https://aanya-releases-014490262341.s3.ap-south-1.amazonaws.com/desktop/latest.json";
@@ -60,6 +61,7 @@ function formatReleaseDate(iso: string): string {
 }
 
 export default function DownloadPage() {
+  const session = useSession();
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [copied, setCopied] = useState(false);
 
@@ -225,9 +227,23 @@ export default function DownloadPage() {
             ) : null}
 
             <p className="auth-switch">
-              Already have an account? <a href="/login">Log in</a>
-              {" · "}
-              New here? <a href="/signup">Sign up</a>
+              {session.status === "signed_in" ? (
+                <>
+                  Signed in as{" "}
+                  {(session.user.display_name || "").trim() ||
+                    session.user.email}
+                  {" · "}
+                  <a href="/account">Your account</a>
+                </>
+              ) : session.status === "signed_out" ? (
+                <>
+                  Already have an account? <a href="/login">Log in</a>
+                  {" · "}
+                  New here? <a href="/signup">Sign up</a>
+                </>
+              ) : (
+                <span className="auth-switch-slot" aria-hidden="true" />
+              )}
             </p>
           </div>
         </div>

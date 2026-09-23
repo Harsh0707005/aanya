@@ -66,6 +66,19 @@ const themeInitScript = `(function () {
   } catch (e) { /* storage unavailable; fall back to the light default */ }
 })();`;
 
+/* Pre-paint auth hint — if a token is present, hide guest Log in/Sign up
+ * until whoami finishes so a returning visitor never flashes the signed-out
+ * header. Absence of a token marks signed-out immediately. */
+const authInitScript = `(function () {
+  var html = document.documentElement;
+  try {
+    if (localStorage.getItem('aanya-token')) html.setAttribute('data-auth', 'pending');
+    else html.setAttribute('data-auth', 'out');
+  } catch (e) {
+    html.setAttribute('data-auth', 'out');
+  }
+})();`;
+
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -76,6 +89,9 @@ export default function RootLayout({
       <head>
         <script
           dangerouslySetInnerHTML={{ __html: themeInitScript }}
+        />
+        <script
+          dangerouslySetInnerHTML={{ __html: authInitScript }}
         />
       </head>
       <body>

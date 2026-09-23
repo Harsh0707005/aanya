@@ -1,4 +1,11 @@
-/** Shared client helpers for signup / login against the live Aanya API. */
+"use client";
+
+/**
+ * Shared client helpers for signup / login against the live Aanya API,
+ * plus a tiny session store so the header and pages stay in sync.
+ */
+
+import { useEffect, useSyncExternalStore } from "react";
 
 export const AUTH_API = "https://api.doitaanya.com";
 export const TOKEN_KEY = "aanya-token";
@@ -36,6 +43,86 @@ export function looksLikeEmail(value: string): boolean {
   return EMAIL_RE.test(value.trim());
 }
 
+/* --------------------------------------------------------------------------
+   Session store — one place for token/user, whoami validation, logout.
+   -------------------------------------------------------------------------- */
+
+export type SessionState =
+  | { status: "unknown" }
+  | { status: "signed_out" }
+  | { status: "signed_in"; user: AuthUser; token: string };
+
+type Listener = () => void;
+
+let session: SessionState = { status: "unknown" };
+const listeners = new Set<Listener>();
+let hydratePromise: Promise<SessionState> | null = null;
+let storageBound = false;
+
+function setDataAuth(value: "in" | "out" | "pending"): void {
+  try {
+    document.documentElement.setAttribute("data-auth", value);
+  } catch {
+    /* SSR / no document */
+  }
+}
+
+function emit(): void {
+  for (const listener of listeners) listener();
+}
+
+function readToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function readStoredUser(): AuthUser | null {
+  try {
+    const raw = localStorage.getItem(USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof (parsed as AuthUser).email === "string" &&
+      typeof (parsed as AuthUser).id === "string"
+    ) {
+      return parsed as AuthUser;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+export function getSession(): SessionState {
+  return session;
+}
+
+export function subscribe(listener: Listener): () => void {
+  listeners.add(listener);
+  bindStorageListener();
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function bindStorageListener(): void {
+  if (storageBound || typeof window === "undefined") return;
+  storageBound = true;
+  window.addEventListener("storage", (event) => {
+    if (event.key !== TOKEN_KEY && event.key !== USER_KEY && event.key !== null) {
+      return;
+    }
+    // Another tab changed auth storage — re-validate from scratch.
+    hydratePromise = null;
+    void ensureHydrated();
+  });
+}
+
 export function storeSession(data: AuthSuccess): void {
   try {
     localStorage.setItem(TOKEN_KEY, data.token);
@@ -43,6 +130,146 @@ export function storeSession(data: AuthSuccess): void {
   } catch {
     /* storage unavailable — still have the token in memory for handoff */
   }
+  session = { status: "signed_in", user: data.user, token: data.token };
+  setDataAuth("in");
+  emit();
+}
+
+/** Drop local session without calling the API. */
+export function clearSession(): void {
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+  session = { status: "signed_out" };
+  setDataAuth("out");
+  emit();
+}
+
+/**
+ * Revoke server-side once, then always clear local storage.
+ * Never retries — the API locks an IP after repeated invalid-auth attempts.
+ */
+export async function logout(): Promise<void> {
+  const token =
+    session.status === "signed_in" ? session.token : readToken();
+  if (token) {
+    try {
+      await fetch(`${AUTH_API}/auth/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      /* network / already-invalid — still clear locally */
+    }
+  }
+  clearSession();
+}
+
+async function runHydrate(): Promise<SessionState> {
+  const token = readToken();
+  if (!token) {
+    session = { status: "signed_out" };
+    setDataAuth("out");
+    emit();
+    return session;
+  }
+
+  setDataAuth("pending");
+
+  let res: Response;
+  try {
+    res = await fetch(`${AUTH_API}/auth/whoami`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    });
+  } catch {
+    // Transient network failure: keep a stored user if we have one so a
+    // blip doesn't flip the header to "Log in".
+    const cached = readStoredUser();
+    if (cached) {
+      session = { status: "signed_in", user: cached, token };
+      setDataAuth("in");
+      emit();
+      return session;
+    }
+    session = { status: "signed_out" };
+    setDataAuth("out");
+    emit();
+    return session;
+  }
+
+  if (res.status === 401) {
+    clearSession();
+    return session;
+  }
+
+  if (!res.ok) {
+    const cached = readStoredUser();
+    if (cached) {
+      session = { status: "signed_in", user: cached, token };
+      setDataAuth("in");
+      emit();
+      return session;
+    }
+    clearSession();
+    return session;
+  }
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  const user =
+    payload &&
+    typeof payload === "object" &&
+    "user" in payload &&
+    (payload as { user: unknown }).user &&
+    typeof (payload as { user: unknown }).user === "object"
+      ? ((payload as { user: AuthUser }).user as AuthUser)
+      : null;
+
+  if (
+    !user ||
+    typeof user.id !== "string" ||
+    typeof user.email !== "string"
+  ) {
+    clearSession();
+    return session;
+  }
+
+  storeSession({ user, token });
+  return session;
+}
+
+/** Validate the stored token once; subsequent callers share the same promise. */
+export function ensureHydrated(): Promise<SessionState> {
+  if (typeof window === "undefined") {
+    return Promise.resolve(session);
+  }
+  if (!hydratePromise) {
+    hydratePromise = runHydrate().finally(() => {
+      /* keep the resolved promise so later mounts don't re-fetch immediately */
+    });
+  }
+  return hydratePromise;
+}
+
+const serverSnapshot: SessionState = { status: "unknown" };
+
+/** React hook — rehydrates on mount and stays in sync across components/tabs. */
+export function useSession(): SessionState {
+  const state = useSyncExternalStore(subscribe, getSession, () => serverSnapshot);
+  useEffect(() => {
+    void ensureHydrated();
+  }, []);
+  return state;
 }
 
 /** Map FastAPI / pydantic 422 detail into one short line. */
