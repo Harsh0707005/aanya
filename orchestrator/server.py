@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.staticfiles import StaticFiles as StarletteStaticFiles
@@ -448,6 +449,20 @@ app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
 # concrete resolved user, so each route in auth.py applies its own auth
 # requirement (or none) individually.
 app.include_router(auth_router)
+
+# CORS for the marketing site (doitaanya.com) calling /auth/* cross-origin.
+# Registered LAST via add_middleware so it sits OUTERMOST: Starlette's
+# add_middleware inserts at the front of the stack, and the last insertion
+# becomes the outermost wrapper. That lets OPTIONS preflight short-circuit
+# here (204/200 + Access-Control-* headers) without hitting auth lockout
+# or needing a bearer token. Origins are an exact allow-list — never "*".
+# Does not weaken _require_auth / _resolve_token / the master-token path.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://doitaanya.com", "https://www.doitaanya.com"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 
 
 # FastAPI/Starlette run every sync (`def`, not `async def`) route handler —
