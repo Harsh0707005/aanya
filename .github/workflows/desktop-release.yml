@@ -156,5 +156,5 @@ jobs:
             echo "- **dmg_url:** ${DMG_URL}"
             echo "- **released_at:** ${RELEASED_AT}"
             echo "- **min_macos:** 13.0"
-            echo "- **signing:** none (identity null; Apple Developer Program not used)"
+            echo "- **signing:** ad-hoc only (no Developer ID, not notarized; Apple Developer Program not used)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
