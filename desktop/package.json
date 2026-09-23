@@ -14,7 +14,8 @@
     "test:profile": "node scripts/test-profile-paths.js",
     "test:updater": "node scripts/test-updater.js",
     "test:device-bridge": "node scripts/test-device-bridge.js",
-    "test": "npm run test:profile && npm run test:updater && npm run test:updater-swap && npm run test:device-bridge",
+    "test:device-link": "node scripts/test-device-link.js",
+    "test": "npm run test:profile && npm run test:updater && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link",
     "test:updater-swap": "node scripts/test-updater-swap.js"
   },
   "dependencies": {

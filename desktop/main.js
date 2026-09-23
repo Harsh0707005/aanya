@@ -17,6 +17,7 @@ const settingsLib = require('./lib/settings');
 const profile = require('./lib/profile');
 const updaterLib = require('./lib/updater');
 const { createDeviceBridge } = require('./lib/device-bridge');
+const { createDeviceLink } = require('./lib/device-link');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
@@ -50,6 +51,7 @@ let saveWindowTimer = null;
 let healthTimer = null;
 let updater = null;
 let deviceBridge = null;
+let deviceLink = null;
 const streams = new Map(); // requestId -> AbortController
 const authState = createAuthState();
 
@@ -164,22 +166,56 @@ function onAuthChanged(status) {
   sendToRenderer('auth:changed', status);
   buildMenu();
   syncWsForAuth(status);
+  syncDeviceLinkForAuth(status);
   syncDeviceBridgeForAuth(status);
 }
 
 /**
- * Device bridge lifecycle follows auth, not window focus.
+ * Legacy SSH reverse-tunnel bridge — OPT-IN only.
  *
- * Packaged app (or AANYA_DESKTOP_BRIDGE=1): start when signed in so the
- * server can reach this Mac. Dev/`npm start` stays EXACTLY as today —
- * bridge off unless explicitly forced — so local iteration never opens
- * tunnels or registers a half-baked device.
- * AANYA_DESKTOP_BRIDGE=0 is a hard off switch in every mode.
+ * The SSH path requires a hand-enrolled public key on aanya-server plus
+ * Remote Login on the Mac, so it must NEVER be on a normal user's critical
+ * path. It stays for already-enrolled setups and debugging.
+ *
+ *   AANYA_DESKTOP_BRIDGE_SSH=1  → allow the SSH tunnel (when signed in)
+ *   AANYA_DESKTOP_BRIDGE=0      → hard off for BOTH the SSH tunnel and the
+ *                                 app-native WebSocket device link
+ *
+ * The default transport is the app-native WebSocket link (device-link.js),
+ * which needs no env var and no setup beyond signing in.
  */
 function deviceBridgeAllowed() {
   if (String(process.env.AANYA_DESKTOP_BRIDGE || '').trim() === '0') return false;
-  if (String(process.env.AANYA_DESKTOP_BRIDGE || '').trim() === '1') return true;
-  return Boolean(app.isPackaged);
+  return String(process.env.AANYA_DESKTOP_BRIDGE_SSH || '').trim() === '1';
+}
+
+/** App-native WS link — default path; no env-var prerequisite. */
+function deviceLinkAllowed() {
+  return String(process.env.AANYA_DESKTOP_BRIDGE || '').trim() !== '0';
+}
+
+function syncDeviceLinkForAuth(status) {
+  if (!deviceLink) return;
+  try {
+    const signedIn = status && status.mode && status.mode !== 'none';
+    if (deviceLinkAllowed() && signedIn) {
+      try {
+        deviceLink.start();
+      } catch (err) {
+        try {
+          console.error('[device-link] start failed:', err && err.message);
+        } catch { /* ignore */ }
+      }
+    } else {
+      try {
+        deviceLink.stop();
+      } catch { /* ignore */ }
+    }
+  } catch (err) {
+    try {
+      console.error('[device-link] sync failed:', err && err.message);
+    } catch { /* ignore */ }
+  }
 }
 
 function syncDeviceBridgeForAuth(status) {
@@ -202,8 +238,19 @@ function syncDeviceBridgeForAuth(status) {
   }
 }
 
-/** Bounded flush on quit — never hang shutdown waiting on unregister/ssh. */
+/** Bounded flush on quit — never hang shutdown waiting on unregister/ssh/ws. */
 function stopDeviceBridgeOnQuit() {
+  // App-native link first — terminate the socket synchronously so it cannot
+  // outlive the process (same orphan standard as the SSH tunnel).
+  try {
+    if (deviceLink && typeof deviceLink.stopNow === 'function') {
+      deviceLink.stopNow();
+    } else if (deviceLink) {
+      deviceLink.stop();
+    }
+  } catch {
+    /* ignore */
+  }
   if (!deviceBridge) return;
   // Sync SIGKILL of the reverse tunnel first: Electron's before-quit path is
   // not reliable under SIGTERM, and the async stop() below can be raced by
@@ -805,21 +852,53 @@ function registerIpc() {
   });
 
   ipcMain.handle('device:status', async () => {
-    if (!deviceBridge) {
-      return {
-        enabled: false,
-        running: false,
-        phase: 'disabled',
-        localPort: null,
-        remotePort: null,
-        deviceId: null,
-        lastError: null,
-        lastRegisterAt: null,
-        tunnelAttempts: 0,
-      };
+    // Prefer the app-native link status; keep legacy SSH bridge keys so
+    // anything already reading this shape does not break. Never return tokens.
+    const link = deviceLink ? deviceLink.status() : null;
+    const bridge = deviceBridge ? deviceBridge.status() : null;
+    const base = bridge || {
+      enabled: false,
+      running: false,
+      phase: 'disabled',
+      localPort: null,
+      remotePort: null,
+      deviceId: null,
+      lastError: null,
+      lastRegisterAt: null,
+      tunnelAttempts: 0,
+    };
+    if (!link) {
+      return { ...base, link: null, transport: bridge ? 'ssh' : null };
     }
-    // Status object only — never the bridge secret or app token.
-    return deviceBridge.status();
+    return {
+      ...base,
+      // Link fields win for the user-facing connection state.
+      enabled: link.enabled,
+      running: link.running,
+      phase: link.phase,
+      deviceId: link.deviceId || base.deviceId,
+      lastError: link.lastError || base.lastError,
+      transport: 'ws',
+      connectedAt: link.connectedAt,
+      link: {
+        transport: 'ws',
+        phase: link.phase,
+        deviceId: link.deviceId,
+        lastError: link.lastError,
+        connectedAt: link.connectedAt,
+        running: link.running,
+      },
+      bridge: bridge
+        ? {
+            phase: bridge.phase,
+            running: bridge.running,
+            deviceId: bridge.deviceId,
+            lastError: bridge.lastError,
+            localPort: bridge.localPort,
+            remotePort: bridge.remotePort,
+          }
+        : null,
+    };
   });
 
   ipcMain.handle('update:install', async () => {
@@ -937,29 +1016,45 @@ app.whenReady().then(async () => {
     onChanged: onAuthChanged,
   });
 
+  const sharedDeviceAuth = {
+    getServerUrl: () => {
+      const s = ensureSettings();
+      return String((s && s.serverUrl) || '').replace(/\/+$/, '');
+    },
+    // Prefer live session token; fall back to legacy master token in settings.
+    getToken: () => {
+      const sessionTok = authManager ? authManager.getSessionToken() : null;
+      if (sessionTok) return String(sessionTok).trim();
+      return getLegacyToken();
+    },
+    isSignedIn: () => {
+      if (!authManager) return false;
+      return authManager.status().mode !== 'none';
+    },
+    log: (msg) => {
+      try { console.error(msg); } catch { /* ignore */ }
+    },
+    logError: (msg) => {
+      try { console.error(msg); } catch { /* ignore */ }
+    },
+  };
+
   try {
-    deviceBridge = createDeviceBridge({
-      getServerUrl: () => {
-        const s = ensureSettings();
-        return String((s && s.serverUrl) || '').replace(/\/+$/, '');
-      },
-      // Prefer live session token; fall back to legacy master token in settings.
-      getToken: () => {
-        const sessionTok = authManager ? authManager.getSessionToken() : null;
-        if (sessionTok) return String(sessionTok).trim();
-        return getLegacyToken();
-      },
-      isSignedIn: () => {
-        if (!authManager) return false;
-        return authManager.status().mode !== 'none';
-      },
-      log: (msg) => {
-        try { console.error(msg); } catch { /* ignore */ }
-      },
-      logError: (msg) => {
-        try { console.error(msg); } catch { /* ignore */ }
-      },
+    // Default path: outbound WS /device/ws — starts on sign-in (incl. cold
+    // start with a restored session). No SSH / key / Remote Login required.
+    deviceLink = createDeviceLink({
+      ...sharedDeviceAuth,
+      userDataDir: userDataPath(),
+      appVersion: app.getVersion(),
     });
+  } catch (err) {
+    console.error('[device-link] failed to create:', err && err.message ? err.message : err);
+    deviceLink = null;
+  }
+
+  try {
+    // Legacy SSH tunnel — only started when AANYA_DESKTOP_BRIDGE_SSH=1.
+    deviceBridge = createDeviceBridge(sharedDeviceAuth);
   } catch (err) {
     console.error('[device-bridge] failed to create:', err && err.message ? err.message : err);
     deviceBridge = null;
@@ -971,8 +1066,13 @@ app.whenReady().then(async () => {
     /* resolve never throws in practice; belt-and-suspenders */
   }
 
-  // resolve() emits onChanged only on transitions; kick the bridge once for
-  // the cold-start signed-in case (session restored from disk).
+  // resolve() emits onChanged only on transitions; kick link + bridge once
+  // for the cold-start signed-in case (session restored from disk).
+  try {
+    syncDeviceLinkForAuth(authManager.status());
+  } catch {
+    /* ignore */
+  }
   try {
     syncDeviceBridgeForAuth(authManager.status());
   } catch {

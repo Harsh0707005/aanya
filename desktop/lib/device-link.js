@@ -1,0 +1,834 @@
+'use strict';
+
+/**
+ * App-native outbound device link — dials WS /device/ws with the user's
+ * session bearer token and executes Mac-local tool calls the server pushes.
+ *
+ * This is the DEFAULT path for normal users (sign in once → Mac tools work).
+ * No SSH, no hand-enrolled key, no Remote Login, no env-var prerequisite.
+ *
+ * The legacy reverse-SSH tunnel lives in ./device-bridge.js and is opt-in
+ * only (AANYA_DESKTOP_BRIDGE_SSH=1). Do not resurrect SSH as a required step.
+ *
+ * Capabilities deliberately NOT advertised (and therefore refused by the
+ * server's capability gate with an honest error — not a regression; the SSH
+ * bridge couldn't carry them either):
+ *   screen_capture, desktop_control, contacts_integration, whatsapp_local,
+ *   teams_local. They need capability this link does not carry yet.
+ *
+ * read_file / write_file: orchestrator tools with runs_on=server (default) —
+ * not advertised here.
+ *
+ * Protocol: docs/device_link.md — must match orchestrator/device_link.py.
+ */
+
+const os = require('os');
+const { spawn: defaultSpawn } = require('child_process');
+const WebSocket = require('ws');
+
+const {
+  loadOrCreateDeviceId,
+  runShellCommand,
+} = require('./device-bridge');
+
+const MIN_BACKOFF_MS = 500;
+const MAX_BACKOFF_MS = 15000;
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const CALL_GRACE_S = 5;
+const DEFAULT_CALL_TIMEOUT_S = 60;
+const MAC_NOTIFY_TIMEOUT_S = 10;
+
+/**
+ * Tools this client actually implements. Advertise EXACTLY these in hello —
+ * nothing more. Server capability gating refuses anything else loudly.
+ */
+const CAPABILITIES = Object.freeze([
+  'run_shell',
+  'terminal',
+  'mac_notification',
+]);
+
+const USE_SESSION_REFUSAL =
+  "run_shell(use_session=true) cannot run over the device link — a link "
+  + "call is a fresh one-shot process, so session cwd/env cannot persist.";
+
+const TERMINAL_ACTION_REFUSAL_PREFIX =
+  "terminal(action=";
+
+// ── Pure helpers (exported for unit tests) ───────────────────────
+
+/**
+ * Derive the device-link WebSocket URL from the app's serverUrl setting.
+ * http→ws, https→wss; strips trailing slashes; keeps host/port.
+ */
+function deviceWsUrl(serverUrl) {
+  const base = String(serverUrl || '').replace(/\/+$/, '');
+  if (!base) throw new Error('serverUrl is required');
+  const u = new URL(base);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  u.pathname = '/device/ws';
+  u.search = '';
+  u.hash = '';
+  return u.toString();
+}
+
+/**
+ * Exponential backoff with jitter. attempt is 1-based (first retry = 1).
+ * Injectable random for hermetic tests.
+ */
+function backoffMs(attempt, randomFn) {
+  const rnd = typeof randomFn === 'function' ? randomFn : Math.random;
+  const n = Math.max(1, Number(attempt) || 1);
+  const base = Math.min(MAX_BACKOFF_MS, MIN_BACKOFF_MS * Math.pow(2, n - 1));
+  const jitter = Math.floor(rnd() * base * 0.3);
+  return base + jitter;
+}
+
+/**
+ * Auth / lockout close codes from the server (mirrors /ws and wsclient.js).
+ * On these we stop reconnecting until the user signs in again / retries.
+ */
+function isAuthStopCloseCode(code) {
+  return code === 4401 || code === 4408;
+}
+
+function buildHelloFrame({
+  deviceId,
+  name,
+  platform,
+  capabilities,
+  version,
+} = {}) {
+  return {
+    type: 'hello',
+    device_id: String(deviceId || ''),
+    name: String(name || os.hostname() || 'device'),
+    platform: String(platform || process.platform || 'darwin'),
+    capabilities: Array.isArray(capabilities)
+      ? capabilities.slice()
+      : CAPABILITIES.slice(),
+    version: String(version || '0.0.0'),
+  };
+}
+
+/**
+ * Escape a string for embedding in an AppleScript double-quoted literal.
+ * Uses JSON escaping (same escapes AppleScript accepts for \ and ").
+ */
+function appleScriptQuoted(value) {
+  // JSON.stringify → `"…"` with escapes; strip outer quotes for AppleScript.
+  const json = JSON.stringify(String(value == null ? '' : value));
+  return json; // already includes surrounding double quotes
+}
+
+/**
+ * Build the osascript argv that would deliver a macOS notification.
+ * Pure — no spawn. Tests assert the escaped title/message and
+ * `display notification` without posting a real banner.
+ *
+ * Params mirror orchestrator/tools/mac_notification.py:
+ *   title (required), message (required), subtitle?, sound? (default "default"),
+ *   group? (ignored for osascript — terminal-notifier only on the server tool).
+ */
+function buildMacNotificationArgv({
+  title,
+  message,
+  subtitle,
+  sound,
+  osascriptPath,
+} = {}) {
+  const t = String(title || '').trim();
+  const m = String(message || '').trim();
+  if (!t || !m) {
+    return {
+      ok: false,
+      error: "error: 'title' and 'message' are both required (non-empty).",
+    };
+  }
+  // sound=null/undefined → default "default"; explicit "" → silent.
+  let soundName;
+  if (sound === undefined || sound === null) {
+    soundName = 'default';
+  } else {
+    soundName = String(sound).trim();
+  }
+  const sub = String(subtitle || '').trim();
+
+  // Build AppleScript from JSON-escaped strings — never shell-concatenate
+  // raw user text into a single -e argument via unescaped interpolation.
+  let script = `display notification ${appleScriptQuoted(m)} with title ${appleScriptQuoted(t)}`;
+  if (sub) {
+    script += ` subtitle ${appleScriptQuoted(sub)}`;
+  }
+  if (soundName) {
+    script += ` sound name ${appleScriptQuoted(soundName)}`;
+  }
+
+  const bin = osascriptPath || '/usr/bin/osascript';
+  return {
+    ok: true,
+    argv: [bin, '-e', script],
+    script,
+  };
+}
+
+function shellPayload(result) {
+  return {
+    exit_code: typeof result.exit_code === 'number' ? result.exit_code : -1,
+    stdout: String(result.stdout == null ? '' : result.stdout),
+    stderr: String(result.stderr == null ? '' : result.stderr),
+    timed_out: Boolean(result.timed_out),
+  };
+}
+
+/**
+ * Execute one inbound call frame. Never throws — always returns a result
+ * frame dict. cwd for run_shell is NOT applied here: the server already
+ * rewrites `cd <cwd> && …` in device_routing.execute_on_device before
+ * sending (double-applying would break quoted paths).
+ */
+async function executeCall(frame, {
+  runShellImpl,
+  spawnImpl,
+  capabilities,
+} = {}) {
+  const id = String((frame && frame.id) || '');
+  const tool = String((frame && frame.tool) || '').trim();
+  const args = (frame && frame.args && typeof frame.args === 'object')
+    ? frame.args
+    : {};
+  let timeoutS;
+  try {
+    timeoutS = Number(frame && frame.timeout_s);
+  } catch {
+    timeoutS = DEFAULT_CALL_TIMEOUT_S;
+  }
+  if (!Number.isFinite(timeoutS) || timeoutS < 1) {
+    timeoutS = DEFAULT_CALL_TIMEOUT_S;
+  }
+
+  const caps = Array.isArray(capabilities) ? capabilities : CAPABILITIES;
+  if (!caps.includes(tool)) {
+    return {
+      type: 'result',
+      id,
+      ok: false,
+      error: `tool '${tool || '?'}' is not supported by this device`,
+    };
+  }
+
+  const runShell = runShellImpl || runShellCommand;
+
+  try {
+    if (tool === 'run_shell') {
+      if (args.use_session === true) {
+        return { type: 'result', id, ok: false, error: USE_SESSION_REFUSAL };
+      }
+      const command = String(args.command || '').trim();
+      if (!command) {
+        return { type: 'result', id, ok: false, error: 'command is required' };
+      }
+      // Prefer explicit timeout from args if present (server sends "timeout").
+      let shellTimeout = timeoutS;
+      if (args.timeout != null) {
+        const t = Number(args.timeout);
+        if (Number.isFinite(t) && t >= 1) shellTimeout = t;
+      }
+      const result = await runShell(command, shellTimeout, spawnImpl);
+      return { type: 'result', id, ok: true, payload: shellPayload(result) };
+    }
+
+    if (tool === 'terminal') {
+      const action = String(args.action || '').trim().toLowerCase();
+      if (action !== 'run') {
+        return {
+          type: 'result',
+          id,
+          ok: false,
+          error: (
+            `${TERMINAL_ACTION_REFUSAL_PREFIX}'${action || '?'}') cannot run `
+            + "over the device link — only action='run' with a command is "
+            + 'executable remotely (the link has no persistent PTY).'
+          ),
+        };
+      }
+      const command = String(args.command || '').trim();
+      if (!command) {
+        return {
+          type: 'result',
+          id,
+          ok: false,
+          error: "'command' is required for action='run'",
+        };
+      }
+      let shellTimeout = timeoutS;
+      if (args.timeout_seconds != null) {
+        const t = Number(args.timeout_seconds);
+        if (Number.isFinite(t) && t >= 1) shellTimeout = t;
+      }
+      const result = await runShell(command, shellTimeout, spawnImpl);
+      return { type: 'result', id, ok: true, payload: shellPayload(result) };
+    }
+
+    if (tool === 'mac_notification') {
+      const built = buildMacNotificationArgv({
+        title: args.title,
+        message: args.message,
+        subtitle: args.subtitle,
+        sound: args.sound,
+      });
+      if (!built.ok) {
+        return { type: 'result', id, ok: false, error: built.error };
+      }
+      const text = await runOsascriptNotification(built.argv, spawnImpl);
+      return { type: 'result', id, ok: true, payload: { text } };
+    }
+
+    return {
+      type: 'result',
+      id,
+      ok: false,
+      error: `tool '${tool}' is not supported by this device`,
+    };
+  } catch (err) {
+    return {
+      type: 'result',
+      id,
+      ok: false,
+      error: (err && err.message) || String(err),
+    };
+  }
+}
+
+function runOsascriptNotification(argv, spawnImpl) {
+  const spawn = spawnImpl || defaultSpawn;
+  return new Promise((resolve) => {
+    let stderr = '';
+    let stdout = '';
+    let settled = false;
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: process.env,
+      });
+    } catch (err) {
+      resolve(`error: osascript failed: ${(err && err.message) || err}`);
+      return;
+    }
+    const finish = (ok, detail) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (ok) {
+        resolve('Notification delivered.');
+      } else {
+        resolve(detail || 'error: osascript failed');
+      }
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      finish(false, `error: osascript timed out after ${MAC_NOTIFY_TIMEOUT_S}s.`);
+    }, MAC_NOTIFY_TIMEOUT_S * 1000);
+    if (child.stdout) {
+      child.stdout.on('data', (c) => { stdout += String(c); });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (c) => { stderr += String(c); });
+    }
+    child.on('error', (err) => {
+      finish(false, `error: osascript failed: ${(err && err.message) || err}`);
+    });
+    child.on('close', (code) => {
+      if (code === 0) {
+        finish(true);
+      } else {
+        const detail = (stderr || stdout || `exit code ${code}`).trim();
+        finish(false, `error: osascript failed — ${detail}`);
+      }
+    });
+  });
+}
+
+/**
+ * Race a call against timeout_s + grace. Always replies (shell runner has
+ * its own timeout; this is a local watchdog so a hung handler cannot leave
+ * the server waiting forever without a result frame).
+ */
+async function executeCallWithWatchdog(frame, deps) {
+  let timeoutS;
+  try {
+    timeoutS = Number(frame && frame.timeout_s);
+  } catch {
+    timeoutS = DEFAULT_CALL_TIMEOUT_S;
+  }
+  if (!Number.isFinite(timeoutS) || timeoutS < 1) {
+    timeoutS = DEFAULT_CALL_TIMEOUT_S;
+  }
+  const budgetMs = (timeoutS + CALL_GRACE_S) * 1000;
+  const id = String((frame && frame.id) || '');
+
+  let timer;
+  const timed = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve({
+        type: 'result',
+        id,
+        ok: false,
+        error: `local watchdog: call exceeded ${timeoutS + CALL_GRACE_S}s`,
+      });
+    }, budgetMs);
+  });
+
+  try {
+    const result = await Promise.race([executeCall(frame, deps), timed]);
+    return result;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// ── Connection controller ────────────────────────────────────────
+
+/**
+ * @param {{
+ *   getServerUrl: () => string,
+ *   getToken: () => string,
+ *   isSignedIn: () => boolean,
+ *   userDataDir: string,
+ *   appVersion?: string,
+ *   log?: (msg: string) => void,
+ *   logError?: (msg: string) => void,
+ *   wsFactory?: typeof WebSocket,
+ *   spawnImpl?: typeof defaultSpawn,
+ *   runShellImpl?: typeof runShellCommand,
+ *   timers?: { setTimeout, clearTimeout, setInterval, clearInterval },
+ *   randomFn?: () => number,
+ *   hostname?: string,
+ *   platform?: string,
+ *   capabilities?: string[],
+ *   env?: NodeJS.ProcessEnv,
+ * }} opts
+ */
+function createDeviceLink(opts = {}) {
+  const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const logError = typeof opts.logError === 'function'
+    ? opts.logError
+    : (msg) => { try { console.error(msg); } catch { /* ignore */ } };
+  const WsCtor = opts.wsFactory || WebSocket;
+  const timers = opts.timers || {
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  const randomFn = opts.randomFn || Math.random;
+  const env = opts.env || process.env;
+  const caps = Array.isArray(opts.capabilities)
+    ? opts.capabilities.slice()
+    : CAPABILITIES.slice();
+  const spawnImpl = opts.spawnImpl || defaultSpawn;
+  const runShellImpl = opts.runShellImpl || runShellCommand;
+
+  let socket = null;
+  let intentionalClose = false;
+  let attempt = 0;
+  let retryTimer = null;
+  let heartbeatTimer = null;
+  let phase = 'idle'; // idle | connecting | connected | auth-failed | locked | disabled | closed
+  let lastError = null;
+  let connectedAt = null;
+  let deviceId = null;
+  let authStop = null; // 'auth-failed' | 'locked' | null
+  let enabled = true;
+  let started = false;
+
+  function resolveDeviceId() {
+    if (deviceId) return deviceId;
+    const userData = String(opts.userDataDir || '').trim();
+    // Pass userData as the "home" root so loadOrCreateDeviceId writes under
+    // the app profile ({userData}/.aanya/device_id), not a shared ~/.aanya
+    // that would collide across packaged + dev profiles on one machine.
+    deviceId = loadOrCreateDeviceId(
+      userData || undefined,
+      opts.hostname || os.hostname(),
+    );
+    return deviceId;
+  }
+
+  function status() {
+    return {
+      transport: 'ws',
+      enabled,
+      running: Boolean(socket) || phase === 'connecting' || phase === 'connected',
+      phase,
+      deviceId,
+      lastError,
+      connectedAt,
+      attempt,
+    };
+  }
+
+  function clearRetry() {
+    if (retryTimer) {
+      timers.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function clearHeartbeat() {
+    if (heartbeatTimer) {
+      timers.clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function clearTimers() {
+    clearRetry();
+    clearHeartbeat();
+  }
+
+  function send(frame) {
+    if (!socket || socket.readyState !== 1 /* OPEN */) return false;
+    try {
+      socket.send(JSON.stringify(frame));
+      return true;
+    } catch (err) {
+      logError(`[device-link] send failed: ${(err && err.message) || err}`);
+      return false;
+    }
+  }
+
+  function hardOff() {
+    return String(env.AANYA_DESKTOP_BRIDGE || '').trim() === '0';
+  }
+
+  function scheduleReconnect() {
+    if (!enabled || intentionalClose || !started) return;
+    if (authStop === 'auth-failed' || authStop === 'locked') {
+      phase = authStop;
+      return;
+    }
+    if (typeof opts.isSignedIn === 'function' && !opts.isSignedIn()) {
+      phase = 'idle';
+      return;
+    }
+    attempt += 1;
+    const retryInMs = backoffMs(attempt, randomFn);
+    phase = 'closed';
+    log(`[device-link] reconnect in ${retryInMs}ms (attempt ${attempt})`);
+    retryTimer = timers.setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, retryInMs);
+  }
+
+  function startHeartbeat() {
+    clearHeartbeat();
+    heartbeatTimer = timers.setInterval(() => {
+      send({ type: 'heartbeat' });
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  async function onCall(frame) {
+    const result = await executeCallWithWatchdog(frame, {
+      runShellImpl,
+      spawnImpl,
+      capabilities: caps,
+    });
+    send(result);
+  }
+
+  function onMessage(data) {
+    let frame;
+    try {
+      frame = JSON.parse(String(data));
+    } catch {
+      return;
+    }
+    if (!frame || typeof frame !== 'object') return;
+    const kind = String(frame.type || '').trim();
+
+    if (kind === 'hello_ack') {
+      phase = 'connected';
+      connectedAt = Date.now();
+      attempt = 0;
+      lastError = null;
+      authStop = null;
+      startHeartbeat();
+      log(`[device-link] connected as ${deviceId}`);
+      return;
+    }
+
+    if (kind === 'ping') {
+      send({ type: 'heartbeat' });
+      return;
+    }
+
+    if (kind === 'error') {
+      const err = String(frame.error || 'device link error').trim();
+      lastError = err;
+      logError(`[device-link] server error: ${err}`);
+      // Auth-ish wording → stop reconnecting (server also closes with 4401).
+      const lower = err.toLowerCase();
+      if (
+        lower.includes('unauthorized')
+        || lower.includes('invalid token')
+        || lower.includes('authentication')
+        || lower.includes('not authenticated')
+        || lower.includes('locked')
+      ) {
+        authStop = lower.includes('locked') ? 'locked' : 'auth-failed';
+        phase = authStop;
+      }
+      // Do not reconnect here — wait for the close event; authStop gates it.
+      return;
+    }
+
+    if (kind === 'call') {
+      // Fire-and-forget; never throw out of the frame handler.
+      Promise.resolve(onCall(frame)).catch((err) => {
+        try {
+          send({
+            type: 'result',
+            id: String(frame.id || ''),
+            ok: false,
+            error: (err && err.message) || String(err),
+          });
+        } catch { /* ignore */ }
+      });
+      return;
+    }
+    // Unknown types: ignore (forward-compatible).
+  }
+
+  function connect() {
+    clearRetry();
+    if (!enabled || !started) {
+      phase = 'disabled';
+      return;
+    }
+    if (hardOff()) {
+      enabled = false;
+      phase = 'disabled';
+      lastError = 'AANYA_DESKTOP_BRIDGE=0';
+      return;
+    }
+    if (authStop === 'auth-failed') {
+      phase = 'auth-failed';
+      return;
+    }
+    if (authStop === 'locked') {
+      phase = 'locked';
+      return;
+    }
+    if (typeof opts.isSignedIn === 'function' && !opts.isSignedIn()) {
+      phase = 'idle';
+      return;
+    }
+
+    const token = String(
+      (typeof opts.getToken === 'function' ? opts.getToken() : '') || '',
+    ).trim();
+    const serverUrl = String(
+      (typeof opts.getServerUrl === 'function' ? opts.getServerUrl() : '') || '',
+    ).replace(/\/+$/, '');
+    if (!token || !serverUrl) {
+      phase = 'idle';
+      lastError = token ? 'no serverUrl' : 'no session token';
+      return;
+    }
+
+    let wsUrl;
+    try {
+      wsUrl = deviceWsUrl(serverUrl);
+    } catch (err) {
+      phase = 'error';
+      lastError = (err && err.message) || 'bad serverUrl';
+      scheduleReconnect();
+      return;
+    }
+
+    intentionalClose = false;
+    phase = 'connecting';
+    resolveDeviceId();
+
+    try {
+      socket = new WsCtor(wsUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch (err) {
+      lastError = (err && err.message) || String(err);
+      scheduleReconnect();
+      return;
+    }
+
+    socket.on('open', () => {
+      const hello = buildHelloFrame({
+        deviceId: resolveDeviceId(),
+        name: opts.hostname || os.hostname() || 'device',
+        platform: opts.platform || process.platform || 'darwin',
+        capabilities: caps,
+        version: opts.appVersion || '0.0.0',
+      });
+      send(hello);
+    });
+
+    socket.on('message', (data) => {
+      try {
+        onMessage(data);
+      } catch (err) {
+        logError(`[device-link] message handler: ${(err && err.message) || err}`);
+      }
+    });
+
+    socket.on('close', (code) => {
+      socket = null;
+      clearHeartbeat();
+      connectedAt = null;
+      if (intentionalClose) {
+        phase = 'closed';
+        return;
+      }
+      if (isAuthStopCloseCode(code) || authStop) {
+        if (code === 4408) authStop = 'locked';
+        else if (code === 4401 || !authStop) authStop = 'auth-failed';
+        phase = authStop;
+        lastError = lastError || (
+          authStop === 'locked'
+            ? 'account locked'
+            : 'authentication failed'
+        );
+        return;
+      }
+      if (code === 4503) {
+        lastError = 'server unavailable';
+      }
+      phase = 'closed';
+      scheduleReconnect();
+    });
+
+    socket.on('error', (err) => {
+      lastError = (err && err.message) || String(err);
+      // close handler will fire and schedule reconnect (unless auth-stop).
+    });
+  }
+
+  function stop() {
+    intentionalClose = true;
+    started = false;
+    clearTimers();
+    if (socket) {
+      try {
+        socket.close();
+      } catch { /* ignore */ }
+      try {
+        if (typeof socket.terminate === 'function') socket.terminate();
+      } catch { /* ignore */ }
+      socket = null;
+    }
+    phase = 'closed';
+    connectedAt = null;
+  }
+
+  /**
+   * Sync-ish teardown for quit / SIGTERM — no await, no orphan socket.
+   * Same standard as the SSH tunnel kill path.
+   */
+  function stopNow() {
+    intentionalClose = true;
+    started = false;
+    clearTimers();
+    if (socket) {
+      try {
+        if (typeof socket.terminate === 'function') socket.terminate();
+        else socket.close();
+      } catch { /* ignore */ }
+      socket = null;
+    }
+    phase = 'closed';
+    connectedAt = null;
+  }
+
+  function start() {
+    if (hardOff()) {
+      enabled = false;
+      phase = 'disabled';
+      lastError = 'AANYA_DESKTOP_BRIDGE=0';
+      return status();
+    }
+    enabled = true;
+    if (typeof opts.isSignedIn === 'function' && !opts.isSignedIn()) {
+      phase = 'idle';
+      lastError = 'not signed in';
+      return status();
+    }
+    // Fresh start after sign-in clears a prior auth-stop so a new token can try.
+    authStop = null;
+    intentionalClose = false;
+    started = true;
+    attempt = 0;
+    if (socket) {
+      // Already connecting/connected — leave it.
+      return status();
+    }
+    connect();
+    return status();
+  }
+
+  /** Drop the socket and reconnect with the current token (token refresh). */
+  function reload() {
+    if (!started) return status();
+    intentionalClose = true;
+    clearTimers();
+    if (socket) {
+      try { socket.close(); } catch { /* ignore */ }
+      socket = null;
+    }
+    intentionalClose = false;
+    authStop = null;
+    attempt = 0;
+    connect();
+    return status();
+  }
+
+  return {
+    start,
+    stop,
+    stopNow,
+    reload,
+    status,
+    // Test seams
+    _internals: {
+      connect,
+      send,
+      onMessage,
+      executeCall: (frame) => executeCall(frame, {
+        runShellImpl,
+        spawnImpl,
+        capabilities: caps,
+      }),
+      getSocket: () => socket,
+      getPhase: () => phase,
+      setAuthStop: (v) => { authStop = v; },
+      CAPABILITIES: caps,
+    },
+  };
+}
+
+module.exports = {
+  createDeviceLink,
+  deviceWsUrl,
+  backoffMs,
+  buildHelloFrame,
+  buildMacNotificationArgv,
+  appleScriptQuoted,
+  executeCall,
+  executeCallWithWatchdog,
+  isAuthStopCloseCode,
+  CAPABILITIES,
+  MIN_BACKOFF_MS,
+  MAX_BACKOFF_MS,
+  HEARTBEAT_INTERVAL_MS,
+  USE_SESSION_REFUSAL,
+};

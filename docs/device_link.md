@@ -101,6 +101,7 @@ immediately and fails any pending futures with a clear error.
 | `orchestrator/device_routing.py` | plan / execute / prompt block |
 | `orchestrator/server.py` | `WS /device/ws` endpoint |
 | `orchestrator/tools/device_remote.py` | explicit one-shot on a named device |
+| `desktop/lib/device-link.js` | Electron client: dials `/device/ws`, sends `hello`, handles `call`/`ping`, replies with `result`/`heartbeat` — default path after sign-in; no SSH |
 
 See also `DEVICE_BRIDGE_REPORT.md` (legacy SSH bridge evidence; superseded
 for normal users by this link).

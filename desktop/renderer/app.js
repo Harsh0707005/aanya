@@ -1977,7 +1977,44 @@
       acct.hidden = true;
     }
 
+    refreshDeviceStatusLine();
     $('#settings-modal').classList.add('open');
+  }
+
+  async function refreshDeviceStatusLine() {
+    const el = $('#set-device-line');
+    if (!el) return;
+    const auth = state.auth;
+    if (!auth || auth.mode === 'none') {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    try {
+      if (!window.aanya || typeof window.aanya.deviceStatus !== 'function') {
+        el.hidden = true;
+        return;
+      }
+      const st = await window.aanya.deviceStatus();
+      const link = (st && st.link) || st;
+      const phase = (link && link.phase) || (st && st.phase) || '';
+      const err = (link && link.lastError) || (st && st.lastError) || '';
+      if (phase === 'connected') {
+        el.textContent = 'Connected to aanya';
+        el.hidden = false;
+      } else if (err && phase !== 'idle' && phase !== 'disabled') {
+        el.textContent = String(err);
+        el.hidden = false;
+      } else if (phase === 'connecting' || phase === 'closed') {
+        el.textContent = 'Connecting to aanya…';
+        el.hidden = false;
+      } else {
+        el.hidden = true;
+        el.textContent = '';
+      }
+    } catch {
+      el.hidden = true;
+    }
   }
 
   function closeSettings() {
