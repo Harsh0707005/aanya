@@ -6,12 +6,64 @@
   "main": "main.js",
   "scripts": {
     "dev": "electron .",
-    "start": "electron ."
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "build": "electron-builder",
+    "build:mac": "electron-builder --mac --arm64"
   },
   "dependencies": {
     "ws": "8.21.3"
   },
   "devDependencies": {
-    "electron": "37.10.3"
+    "electron": "37.10.3",
+    "electron-builder": "26.15.3"
+  },
+  "build": {
+    "appId": "app.aanya.desktop",
+    "productName": "aanya",
+    "copyright": "Copyright © aanya",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*",
+      "lib/**/*",
+      "assets/**/*",
+      "package.json",
+      "!docs/**",
+      "!scripts/**",
+      "!PLAN.md",
+      "!README.md",
+      "!**/*.map"
+    ],
+    "asar": true,
+    "artifactName": "aanya-desktop-${version}-${arch}.${ext}",
+    "mac": {
+      "category": "public.app-category.productivity",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "assets/icon-1024.png",
+      "identity": null,
+      "minimumSystemVersion": "13.0",
+      "protocols": [
+        {
+          "name": "aanya",
+          "schemes": [
+            "aanya"
+          ]
+        }
+      ]
+    },
+    "dmg": {
+      "title": "aanya ${version}"
+    }
   }
 }
