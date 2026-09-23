@@ -45,12 +45,15 @@ export const metadata: Metadata = {
   },
 };
 
+/*
+ * Light is the site default, so the browser chrome defaults to the light
+ * background. The OS media queries are gone on purpose: a themeColor keyed on
+ * prefers-color-scheme would contradict a light default for OS-dark visitors.
+ * SiteEnhancements keeps this meta in sync when the toggle is used.
+ */
 export const viewport: Viewport = {
-  colorScheme: "dark light",
-  themeColor: [
-    { media: "(prefers-color-scheme: dark)", color: "#0e0d0b" },
-    { media: "(prefers-color-scheme: light)", color: "#f5f2ea" },
-  ],
+  colorScheme: "light dark",
+  themeColor: "#f5f2ea",
 };
 
 /* Pre-paint theme script — same behaviour as the old js/theme.js */
@@ -60,7 +63,7 @@ const themeInitScript = `(function () {
   try {
     var saved = localStorage.getItem('aanya-theme');
     if (saved === 'light' || saved === 'dark') html.setAttribute('data-theme', saved);
-  } catch (e) { /* storage unavailable; fall back to OS preference */ }
+  } catch (e) { /* storage unavailable; fall back to the light default */ }
 })();`;
 
 export default function RootLayout({

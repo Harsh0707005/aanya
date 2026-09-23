@@ -11,15 +11,28 @@ export default function SiteEnhancements() {
     const html = document.documentElement;
 
     /* ---- colour scheme toggle ---- */
+    /* Light is the site default. Dark is opt-in: with no data-theme the answer
+       is "light", never the OS preference. */
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    const applyThemeColor = (mode: string) => {
+      if (themeMeta)
+        themeMeta.setAttribute(
+          "content",
+          mode === "dark" ? "#0e0d0b" : "#f5f2ea",
+        );
+    };
+    /* keep the browser-chrome colour honest for a saved dark preference too */
+    applyThemeColor(
+      html.getAttribute("data-theme") === "dark" ? "dark" : "light",
+    );
+
     const toggle = document.querySelector(".theme-toggle");
     const onThemeClick = () => {
-      const prefersLight = window.matchMedia(
-        "(prefers-color-scheme: light)",
-      ).matches;
       const current =
-        html.getAttribute("data-theme") || (prefersLight ? "light" : "dark");
+        html.getAttribute("data-theme") === "dark" ? "dark" : "light";
       const next = current === "light" ? "dark" : "light";
       html.setAttribute("data-theme", next);
+      applyThemeColor(next);
       try {
         localStorage.setItem("aanya-theme", next);
       } catch {
