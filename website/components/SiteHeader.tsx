@@ -27,8 +27,13 @@ export default function SiteHeader({
   navLabel = "Site",
   links = DEFAULT_LINKS,
 }: SiteHeaderProps) {
+  // The homepage's nav carries both the section links and the site links, so
+  // it runs out of row width well before the 4-link navs on the app pages —
+  // fold it into the menu button at a wider viewport threshold.
+  const dense = links.length > 6;
+
   return (
-    <header className="site-header">
+    <header className={dense ? "site-header site-header--dense" : "site-header"}>
       <div className="wrap nav-row">
         <a className="brand" href={brandHref} aria-label="aanya, home">
           <span className="brand-name">aanya</span>
@@ -45,7 +50,7 @@ export default function SiteHeader({
           <span className="visually-hidden">Menu</span>
         </button>
 
-        <nav id="site-nav" className="site-nav" aria-label={navLabel}>
+        <nav id="site-nav" className={dense ? "site-nav site-nav--dense" : "site-nav"} aria-label={navLabel}>
           {links.map((link) =>
             link.external ? (
               <a
