@@ -110,7 +110,7 @@ register(
             "an activated virtualenv), needs to keep running after the call returns (a dev "
             "server, an SSH tunnel, a file watcher, a REPL like psql/python/node), OR because a "
             "SINGLE command might just take a while to finish — run_shell has a hard 60s "
-            "timeout with no partial output, so a big directory scan/hash, a slow download, or a "
+            "timeout (it kills the command and returns only a timeout error with partial output), so a big directory scan/hash, a slow download, or a "
             "heavy build/install belongs here too, with timeout_seconds set generously (e.g. "
             "180-300), even though there's nothing interactive or backgrounded about it. It's a "
             "real pseudo-terminal, so interactive programs and prompts behave normally. run_shell "
