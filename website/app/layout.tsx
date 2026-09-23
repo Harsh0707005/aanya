@@ -3,12 +3,11 @@ import "./globals.css";
 import SiteEnhancements from "@/components/SiteEnhancements";
 
 /*
- * TODO: replace metadataBase with the real domain when the site gets one.
- * This is the single place to set the absolute site URL (OG/Twitter images,
- * canonical metadata). Until then this placeholder makes absolute URLs
- * resolve cleanly for scrapers.
+ * The single place to set the absolute site URL (OG/Twitter images, canonical
+ * metadata). Committed here rather than patched on the server so deploys stay
+ * clean fast-forwards.
  */
-export const SITE_URL = "https://aanya.example.com";
+export const SITE_URL = "https://doitaanya.com";
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
