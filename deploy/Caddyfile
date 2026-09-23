@@ -20,7 +20,8 @@ aanya.example.com {
 	# the bare-/pwa handler and swallow it with an empty 200).
 	route {
 		# Backend API / realtime (root-absolute, same-origin for the PWA).
-		@api path /health /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws
+		# /auth/* required so the static site at doitaanya.com can reach signup/login cross-origin.
+		@api path /health /ask /ask/stream /conversations* /upload* /transcribe* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/*
 		handle @api {
 			reverse_proxy 127.0.0.1:8080 {
 				header_up X-Forwarded-For {remote_host}
