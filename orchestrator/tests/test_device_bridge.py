@@ -101,6 +101,20 @@ def test_bridge_run_times_out(local_bridge):
     assert data["exit_code"] == -1
 
 
+def test_bridge_run_timeout_keeps_partial_output_and_ignores_orphans():
+    import time
+
+    from orchestrator.device_bridge import _run_command
+
+    started = time.monotonic()
+    data = _run_command("echo partial; sleep 299 & sleep 299", 1)
+    assert time.monotonic() - started < 5
+    assert data["timed_out"] is True
+    assert data["exit_code"] == -1
+    assert "partial" in data["stdout"]
+    assert "timed out after 1s" in data["stderr"]
+
+
 def test_run_command_helper_reads_token_from_env(monkeypatch):
     """Auth helper must re-read env each request (tests mutate it)."""
     monkeypatch.setenv("AANYA_API_TOKEN", "tok-a")

@@ -26,6 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .bounded_subprocess import run_bounded
+
 # Defaults (overridable via env — see .env.example).
 _DEFAULT_RUN_TIMEOUT = 60
 _DEFAULT_SERVER_BRIDGE_PORT = 43210
@@ -101,35 +103,25 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, body: dict) -> None
 
 
 def _run_command(command: str, timeout: int) -> dict[str, Any]:
-    timed_out = False
-    try:
-        completed = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+    # run_bounded (not subprocess.run(timeout=)): a backgrounded child holding
+    # the output pipes must not be able to outlive the timeout, and the whole
+    # process group is killed rather than just the shell.
+    res = run_bounded(command, timeout=timeout, shell=True)
+    if res.status == "timeout":
         return {
-            "stdout": completed.stdout or "",
-            "stderr": completed.stderr or "",
-            "exit_code": completed.returncode,
-            "timed_out": False,
-        }
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        stdout = exc.stdout or ""
-        stderr = exc.stderr or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", errors="replace")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="replace")
-        return {
-            "stdout": stdout,
-            "stderr": stderr or f"timed out after {timeout}s",
+            "stdout": res.stdout,
+            "stderr": res.stderr or f"timed out after {timeout}s",
             "exit_code": -1,
-            "timed_out": timed_out,
+            "timed_out": True,
         }
+    if res.status == "error":
+        return {"stdout": "", "stderr": res.stderr, "exit_code": -1, "timed_out": False}
+    return {
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+        "exit_code": res.returncode,
+        "timed_out": False,
+    }
 
 
 class _BridgeHandler(BaseHTTPRequestHandler):

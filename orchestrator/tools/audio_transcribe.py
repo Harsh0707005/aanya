@@ -17,12 +17,12 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import wave
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..bounded_subprocess import run_bounded
 from .base import Tool
 from .registry import register
 
@@ -39,7 +39,6 @@ _QUIET_MEAN_DB = -18.0  # normalize when mean volume is at or below this
 _DEFAULT_OUTPUT_DIR = "~/Documents/Transcripts/"
 _DEFAULT_MODEL = "gpt-4o-mini-transcribe"
 _TRANSLATE_MODEL = "whisper-1"
-_POLL_SECONDS = 0.25
 _FFMPEG_TIMEOUT = 300.0
 _API_TIMEOUT = 600.0
 
@@ -168,38 +167,26 @@ def _run_cmd(
     timeout: float,
     cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a subprocess; honour cancel_event by killing it promptly."""
-    _check_cancel(cancel_event)
-    if cancel_event is None:
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-        )
+    """Run a subprocess; honour cancel_event by killing its whole group promptly.
 
-    proc = subprocess.Popen(
+    Built on run_bounded so a timeout can't be outlived by a child that holds
+    the output pipes open (subprocess.run's own timeout kills only the direct
+    child and then blocks in communicate()).
+    """
+    _check_cancel(cancel_event)
+    res = run_bounded(
         cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        timeout=timeout,
         stdin=subprocess.DEVNULL,
-        text=True,
+        cancel_event=cancel_event,
     )
-    deadline = time.monotonic() + timeout
-    while True:
+    if res.status == "cancelled":
         _check_cancel(cancel_event)
-        if proc.poll() is not None:
-            stdout, stderr = proc.communicate()
-            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-        if time.monotonic() >= deadline:
-            proc.kill()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-            raise subprocess.TimeoutExpired(cmd, timeout)
-        time.sleep(_POLL_SECONDS)
+    if res.status == "timeout":
+        raise subprocess.TimeoutExpired(cmd, timeout, output=res.stdout, stderr=res.stderr)
+    if res.status == "error":
+        raise OSError(res.stderr)
+    return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
 
 
 def _wav_duration_seconds(path: Path) -> float:
