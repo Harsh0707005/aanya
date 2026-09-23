@@ -259,6 +259,7 @@ def send_email(
         msg_id = ""
         if isinstance(result, dict):
             msg_id = str(result.get("id") or "")
+        _log(f"sent: id={msg_id} account={account_label} to={email}")
         return {"ok": True, "id": msg_id, "account": account_label}
     except Exception as exc:
         reason = f"send failed: {exc}"
@@ -291,115 +292,177 @@ def _greeting_name(user: dict | None) -> str:
     return "there"
 
 
+# Brand tokens — match website/app/globals.css (light default).
+_FONT_DISPLAY = (
+    "'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif"
+)
+_FONT_BODY = (
+    "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', "
+    "Helvetica, Arial, sans-serif"
+)
+_DOWNLOAD_URL = "https://doitaanya.com/download"
+_APPROVED_CTA_LABEL = "download for macOS"
+
+
 def _wrap_html(title: str, body_html: str) -> str:
+    # quote=False so apostrophes stay literal (&#x27; would violate the
+    # no-semicolon copy rule once style attrs are stripped for checks).
+    safe_title = html_lib.escape(title, quote=False)
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
-        f"<title>{html_lib.escape(title)}</title></head>"
-        '<body style="margin:0;padding:0;background:#f7f5f2;'
-        'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;'
-        'color:#1a1a1a;">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{safe_title}</title></head>"
+        '<body style="margin:0;padding:0;background:#f5f2ea;'
+        f"font-family:{_FONT_BODY};"
+        'color:#1b1812;">'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
-        'style="background:#f7f5f2;padding:32px 16px;">'
-        "<tr><td align=\"center\">"
+        'border="0" style="background:#f5f2ea;padding:32px 16px;">'
+        '<tr><td align="center">'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
-        'style="max-width:520px;background:#ffffff;border-radius:12px;'
-        'padding:32px 28px;text-align:left;">'
-        '<tr><td style="font-size:22px;font-weight:600;letter-spacing:-0.02em;'
-        'color:#1a1a1a;padding-bottom:20px;">aanya</td></tr>'
-        f"<tr><td style=\"font-size:15px;line-height:1.55;color:#333;\">{body_html}</td></tr>"
-        '<tr><td style="padding-top:28px;font-size:13px;line-height:1.5;color:#888;">'
-        '<a href="https://doitaanya.com/" style="color:#888;text-decoration:underline;">'
+        'border="0" style="max-width:520px;background:#fbf9f4;border-radius:14px;'
+        "border:1px solid rgba(27,24,18,0.09);padding:36px 28px;text-align:left;\">"
+        f'<tr><td style="font-family:{_FONT_DISPLAY};font-size:26px;font-weight:400;'
+        'letter-spacing:-0.02em;color:#1b1812;padding-bottom:24px;">aanya</td></tr>'
+        f'<tr><td style="font-family:{_FONT_BODY};font-size:15px;line-height:1.6;'
+        f'color:#55503f;">{body_html}</td></tr>'
+        '<tr><td style="padding-top:32px;font-size:13px;line-height:1.5;color:#8a8474;">'
+        '<a href="https://doitaanya.com/" style="color:#8a8474;text-decoration:underline;">'
         "doitaanya.com</a></td></tr>"
         "</table></td></tr></table></body></html>"
     )
 
 
+def _cta_button(url: str, label: str) -> str:
+    """Inline-styled, table-based CTA for email-client compatibility."""
+    safe_url = html_lib.escape(url, quote=True)
+    safe_label = html_lib.escape(label, quote=False)
+    return (
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'style="margin:24px 0 8px 0;"><tr>'
+        '<td align="left" style="border-radius:8px;background:#a8641f;">'
+        f'<a href="{safe_url}" style="display:inline-block;padding:14px 24px;'
+        f"font-family:{_FONT_BODY};font-size:15px;font-weight:600;line-height:1.2;"
+        'color:#fff8ee;text-decoration:none;border-radius:8px;">'
+        f"{safe_label}</a>"
+        "</td></tr></table>"
+    )
+
+
+def _p(inner: str) -> str:
+    return (
+        f'<p style="margin:0 0 16px 0;font-family:{_FONT_BODY};'
+        f'font-size:15px;line-height:1.6;color:#55503f;">{inner}</p>'
+    )
+
+
+def _signoff() -> str:
+    return (
+        f'<p style="margin:24px 0 0 0;font-family:{_FONT_BODY};'
+        'font-size:15px;line-height:1.6;color:#55503f;">aanya</p>'
+    )
+
+
 def _render_signup_received(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
-    name_html = html_lib.escape(name)
+    name_html = html_lib.escape(name, quote=False)
     subject = "we've got your invitation"
     body = (
-        f"<p>hi {name_html},</p>"
-        "<p>we've received your invitation request. aanya is invite-only "
-        "right now, so there's nothing you need to do — we'll be in touch "
-        "as soon as it's approved.</p>"
-        "<p>talk soon,<br>aanya</p>"
+        _p(f"hi {name_html},")
+        + _p(
+            "got your invitation request. aanya is invite-only, so there's "
+            "nothing you need to do. we'll be in touch once it's approved."
+        )
+        + _signoff()
     )
     text = (
         f"hi {name},\n\n"
-        "we've received your invitation request. aanya is invite-only "
-        "right now, so there's nothing you need to do — we'll be in touch "
-        "as soon as it's approved.\n\n"
-        "talk soon,\naanya\n\nhttps://doitaanya.com/"
+        "got your invitation request. aanya is invite-only, so there's "
+        "nothing you need to do. we'll be in touch once it's approved.\n\n"
+        "aanya\n\nhttps://doitaanya.com/"
     )
     return subject, _wrap_html(subject, body), text
 
 
 def _render_approved(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
-    name_html = html_lib.escape(name)
+    name_html = html_lib.escape(name, quote=False)
     subject = "you're in"
-    login_url = "https://doitaanya.com/login/"
+    url = _DOWNLOAD_URL
     body = (
-        f"<p>hi {name_html},</p>"
-        "<p>you're approved — welcome.</p>"
-        f'<p>sign in here: <a href="{login_url}" style="color:#1a1a1a;">'
-        f"{login_url}</a></p>"
-        "<p>glad you're here,<br>aanya</p>"
+        _p(f"hi {name_html},")
+        + _p(
+            "you're approved. grab the macOS app at the link below. "
+            "that page always points at the current release."
+        )
+        + _cta_button(url, _APPROVED_CTA_LABEL)
+        + _p(
+            f'<a href="{html_lib.escape(url, quote=True)}" '
+            f'style="color:#a8641f;text-decoration:underline;word-break:break-all;">'
+            f"{html_lib.escape(url, quote=False)}</a>"
+        )
+        + _p(
+            "sign in with the same email address and password you signed up with."
+        )
+        + _signoff()
     )
     text = (
         f"hi {name},\n\n"
-        "you're approved — welcome.\n\n"
-        f"sign in here: {login_url}\n\n"
-        "glad you're here,\naanya\n\nhttps://doitaanya.com/"
+        "you're approved. grab the macOS app at the link below. "
+        "that page always points at the current release.\n\n"
+        f"{_APPROVED_CTA_LABEL}: {url}\n\n"
+        "sign in with the same email address and password you signed up with.\n\n"
+        "aanya\n\nhttps://doitaanya.com/"
     )
     return subject, _wrap_html(subject, body), text
 
 
 def _render_declined(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
-    name_html = html_lib.escape(name)
+    name_html = html_lib.escape(name, quote=False)
     subject = "about your invitation"
     body = (
-        f"<p>hi {name_html},</p>"
-        "<p>thanks for reaching out. we weren't able to approve your "
-        "invitation this time.</p>"
-        "<p>if you think that's a mistake, just reply to this email and "
-        "we'll take another look.</p>"
-        "<p>— aanya</p>"
+        _p(f"hi {name_html},")
+        + _p("we weren't able to approve your invitation this time.")
+        + _p(
+            "if you think that's a mistake, reply to this email and "
+            "we'll take another look."
+        )
+        + _signoff()
     )
     text = (
         f"hi {name},\n\n"
-        "thanks for reaching out. we weren't able to approve your "
-        "invitation this time.\n\n"
-        "if you think that's a mistake, just reply to this email and "
+        "we weren't able to approve your invitation this time.\n\n"
+        "if you think that's a mistake, reply to this email and "
         "we'll take another look.\n\n"
-        "— aanya\n\nhttps://doitaanya.com/"
+        "aanya\n\nhttps://doitaanya.com/"
     )
     return subject, _wrap_html(subject, body), text
 
 
 def _render_download_link(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
-    name_html = html_lib.escape(name)
+    name_html = html_lib.escape(name, quote=False)
     subject = "your aanya download"
-    download_url = "https://doitaanya.com/download/"
+    url = _DOWNLOAD_URL
     body = (
-        f"<p>hi {name_html},</p>"
-        "<p>here's the desktop download:</p>"
-        f'<p><a href="{download_url}" style="color:#1a1a1a;">{download_url}</a></p>'
-        "<p>that page always points at the current release.</p>"
-        "<p>— aanya</p>"
+        _p(f"hi {name_html},")
+        + _p("here's the desktop download:")
+        + _p(
+            f'<a href="{html_lib.escape(url, quote=True)}" '
+            f'style="color:#a8641f;text-decoration:underline;word-break:break-all;">'
+            f"{html_lib.escape(url, quote=False)}</a>"
+        )
+        + _p("that page always points at the current release.")
+        + _signoff()
     )
     text = (
         f"hi {name},\n\n"
         "here's the desktop download:\n"
-        f"{download_url}\n\n"
+        f"{url}\n\n"
         "that page always points at the current release.\n\n"
-        "— aanya\n\nhttps://doitaanya.com/"
+        "aanya\n\nhttps://doitaanya.com/"
     )
     return subject, _wrap_html(subject, body), text
-
 
 def _user_email(user: dict | str | None) -> str:
     if isinstance(user, str):

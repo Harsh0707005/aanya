@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import uuid
 
 import pytest
@@ -211,13 +212,13 @@ def test_templates_content_and_escaping():
         ),
         (
             notify._render_approved,
-            ["approved", "welcome", "doitaanya.com/login"],
-            [],
+            ["approved", "macOS", "doitaanya.com/download", "password"],
+            ["notariz", "signed by apple", "verified by apple"],
         ),
         (
             notify._render_declined,
             ["invitation", "mistake", "reply"],
-            [],
+            ["reaching out"],
         ),
         (
             notify._render_download_link,
@@ -237,6 +238,79 @@ def test_templates_content_and_escaping():
         assert "<script>" not in html
         assert "&lt;script&gt;" in html
         assert "alert(1)" in html
+
+
+def test_approved_email_has_download_cta():
+    subject, html, text = notify._render_approved(
+        {"email": "authtest-cta@example.com", "display_name": "Ada"}
+    )
+    assert "https://doitaanya.com/download" in html
+    assert notify._APPROVED_CTA_LABEL in html
+    assert 'background:#a8641f' in html or "background:#a8641f;" in html
+    assert "#fff8ee" in html
+    assert "https://doitaanya.com/download" in text
+    assert notify._APPROVED_CTA_LABEL in text
+    # Never claim Apple signing / notarization.
+    blob = (html + "\n" + text).lower()
+    for banned in ("notariz", "signed by apple", "verified by apple", "gatekeeper"):
+        assert banned not in blob
+
+
+def test_templates_plain_text_carries_key_urls():
+    user = {"email": "authtest-urls@example.com", "display_name": "Sam"}
+    renders = (
+        notify._render_signup_received,
+        notify._render_approved,
+        notify._render_declined,
+        notify._render_download_link,
+    )
+    for render in renders:
+        _subject, html, text = render(user)
+        # Every https URL that appears in the HTML must also appear in text.
+        html_urls = set(re.findall(r"https://[^\s\"'<>]+", html))
+        for url in html_urls:
+            # Strip trailing punctuation that HTML attributes never have but
+            # a regex on the body might pick up from surrounding markup.
+            clean = url.rstrip(".,);]")
+            assert clean in text, (
+                f"{render.__name__}: URL {clean!r} in HTML but missing from text"
+            )
+
+
+def test_templates_no_emdash_semicolon_or_emoji():
+    user = {"email": "authtest-copy@example.com", "display_name": "Sam"}
+    emoji_re = re.compile(
+        "["
+        "\U0001F300-\U0001F9FF"
+        "\U00002600-\U000027BF"
+        "\U0001F600-\U0001F64F"
+        "\U0001F680-\U0001F6FF"
+        "]+"
+    )
+    style_attr_re = re.compile(r'\sstyle="[^"]*"', re.IGNORECASE)
+
+    for render in (
+        notify._render_signup_received,
+        notify._render_approved,
+        notify._render_declined,
+        notify._render_download_link,
+    ):
+        subject, html, text = render(user)
+        # Inline CSS needs semicolons; strip style attrs so we only police copy.
+        html_prose = style_attr_re.sub("", html)
+        for part_name, part in (
+            ("subject", subject),
+            ("html", html_prose),
+            ("text", text),
+        ):
+            assert "—" not in part, f"em dash in {render.__name__} {part_name}"
+            assert ";" not in part, f"semicolon in {render.__name__} {part_name}"
+            assert emoji_re.search(part) is None, (
+                f"emoji in {render.__name__} {part_name}"
+            )
+        # Em dash / emoji must not hide inside style attrs either.
+        assert "—" not in html
+        assert emoji_re.search(html) is None
 
 
 def test_display_name_newline_cannot_reach_subject():
@@ -289,7 +363,7 @@ def test_send_email_no_key_skips_and_never_calls_network(clear_resend_env, monke
     assert calls == []
 
 
-def test_send_email_with_key_uses_fake_sender(clear_resend_env, monkeypatch):
+def test_send_email_with_key_uses_fake_sender(clear_resend_env, monkeypatch, capsys):
     monkeypatch.setenv("RESEND_API_KEY", "rk_test_key")
     _block_urlopen(monkeypatch)
     calls = []
@@ -316,12 +390,29 @@ def test_send_email_with_key_uses_fake_sender(clear_resend_env, monkeypatch):
     assert payload["text"] == "text body"
     blob = json_dumps_lower(payload)
     assert "veloxa" not in blob
+    err = capsys.readouterr().err
+    assert "sent: id=msg_abc account=default to=authtest-send@example.com" in err
+    assert "rk_test_key" not in err
 
 
 def json_dumps_lower(payload: dict) -> str:
     import json
 
     return json.dumps(payload).lower()
+
+
+def test_send_email_success_logs_resend_id(clear_resend_env, monkeypatch, capsys):
+    monkeypatch.setenv("RESEND_API_KEY", "rk_secret_never_log")
+    notify.set_sender(lambda _k, _p: {"id": "re_msg_42"})
+    result = notify.send_email(
+        "authtest-log@example.com", "s", "<p>x</p>", text="x"
+    )
+    assert result["ok"] is True
+    assert result["id"] == "re_msg_42"
+    err = capsys.readouterr().err
+    assert "sent: id=re_msg_42 account=default to=authtest-log@example.com" in err
+    assert "rk_secret_never_log" not in err
+    assert "rk_" not in err or "rk_secret" not in err
 
 
 def test_send_email_sender_raises_returns_error_envelope(clear_resend_env, monkeypatch):
@@ -477,4 +568,7 @@ def test_signup_and_approve_send_expected_templates(
     assert len(calls) == 2
     assert calls[1]["to"] == [email]
     assert "you're in" in calls[1]["subject"].lower() or "in" in calls[1]["subject"].lower()
-    assert "login" in (calls[1]["html"] + calls[1]["text"]).lower()
+    approved_blob = (calls[1]["html"] + calls[1]["text"]).lower()
+    assert "https://doitaanya.com/download" in approved_blob
+    assert "password" in approved_blob
+    assert notify._APPROVED_CTA_LABEL in calls[1]["html"]
