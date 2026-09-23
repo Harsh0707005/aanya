@@ -51,6 +51,8 @@ export default function LoginPage() {
           "For your privacy, aanya does not say whether the email or the password was wrong.",
         );
       }
+      // 403 (pending/declined/inactive): show the server's sentence only —
+      // the "we don't say which was wrong" hint is misleading there.
     } finally {
       setPending(false);
     }

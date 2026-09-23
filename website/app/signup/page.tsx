@@ -16,6 +16,10 @@ type FieldErrors = {
   confirm?: string;
 };
 
+type DoneState =
+  | { kind: "pending"; message: string }
+  | { kind: "active"; token: string };
+
 export default function SignupPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -24,7 +28,7 @@ export default function SignupPage() {
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [token, setToken] = useState<string | null>(null);
+  const [done, setDone] = useState<DoneState | null>(null);
 
   const validate = (): boolean => {
     const next: FieldErrors = {};
@@ -54,8 +58,19 @@ export default function SignupPage() {
         display_name: displayName,
       });
       if (result.ok) {
-        storeSession(result.data);
-        setToken(result.data.token);
+        if (result.data.token) {
+          storeSession({
+            user: result.data.user,
+            token: result.data.token,
+            expires_at: result.data.expires_at,
+          });
+          setDone({ kind: "active", token: result.data.token });
+        } else {
+          setDone({
+            kind: "pending",
+            message: result.data.message,
+          });
+        }
         return;
       }
       setFormError(result.message);
@@ -73,14 +88,25 @@ export default function SignupPage() {
 
       <main id="main" className="auth-page">
         <div className="wrap auth-wrap">
-          {token ? (
+          {done?.kind === "pending" ? (
+            <div className="auth-card">
+              <p className="eyebrow">Invitation received</p>
+              <h1>Thank you — your invitation is in.</h1>
+              <p className="auth-lede">
+                We&apos;ve got your details. aanya is invite-only right now, so
+                we&apos;ll be in touch as soon as your account is approved.
+                Nothing else to do for now.
+              </p>
+              <p className="form-notice">{done.message}</p>
+            </div>
+          ) : done?.kind === "active" ? (
             <div className="auth-card">
               <p className="eyebrow">You are in</p>
               <h1>Welcome. Next, open the desktop app.</h1>
               <p className="auth-lede">
                 Your account is ready. Finish by opening aanya on your Mac.
               </p>
-              <DesktopHandoff token={token} />
+              <DesktopHandoff token={done.token} />
             </div>
           ) : (
             <div className="auth-card">
