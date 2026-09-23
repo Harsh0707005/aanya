@@ -156,9 +156,7 @@
     const offline = $('#signin-offline');
     if (opts.offline) {
       offline.hidden = false;
-      const url = (state.auth && state.auth.serverUrl) || (state.settings && state.settings.serverUrl) || '';
-      $('#signin-offline-text').textContent =
-        `Couldn't reach aanya${url ? ' at ' + url : ''}. Check your connection.`;
+      $('#signin-offline-text').textContent = "Couldn't reach aanya. Check your connection.";
     } else {
       offline.hidden = true;
     }
@@ -404,11 +402,6 @@
     // Settings modal
     $('#set-cancel').addEventListener('click', closeSettings);
     $('#set-save').addEventListener('click', saveSettings);
-    $('#set-test').addEventListener('click', async () => {
-      const h = await window.aanya.serverHealth();
-      handleHealth(h);
-      updateSettingsHealth(h);
-    });
     $('#set-signout').addEventListener('click', async () => {
       closeSettings();
       await doSignOut();
@@ -1740,7 +1733,6 @@
       b.classList.toggle('active', b.dataset.theme === s.theme);
     });
     $('#set-font-val').textContent = String(s.fontSize || 15);
-    updateSettingsHealth(state.serverInfo || { ok: state.serverOk });
 
     const acct = $('#set-account');
     const auth = state.auth;
@@ -1783,20 +1775,6 @@
       hideBanner();
     } catch (err) {
       toast(err.message || 'Save failed');
-    }
-  }
-
-  function updateSettingsHealth(h) {
-    if (!h) {
-      $('#set-health').textContent = 'Server: —';
-      return;
-    }
-    if (h.ok) {
-      const commit = h.commit || h.git_commit || '?';
-      const started = h.started_at || '';
-      $('#set-health').textContent = `Server: build ${commit}${started ? ' · started ' + started : ''}`;
-    } else {
-      $('#set-health').textContent = `Server: unreachable — ${h.message || ''}`;
     }
   }
 
@@ -1909,8 +1887,7 @@
   }
 
   function unreachableMsg() {
-    const url = (state.settings && state.settings.serverUrl) || 'https://api.doitaanya.com';
-    return `Can't reach aanya at ${url}. Check your connection.`;
+    return "Can't reach aanya. Check your connection.";
   }
 
   function showBanner(kind, text, actionLabel) {
