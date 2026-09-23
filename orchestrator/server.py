@@ -54,7 +54,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, coding_concurrency, inflight, pending_turns, ui, ws_hub
+from . import activity, auth_store, coding_concurrency, inflight, pending_turns, ui, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -64,6 +64,7 @@ from .logging_store import (
     merge_exchange_trace,
     update_exchange_trace,
 )
+from .auth import router as auth_router
 from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -171,28 +172,56 @@ def _expected_token() -> str:
     return os.environ.get("AANYA_API_TOKEN", "").strip()
 
 
-def _record_auth_failure(ip: str) -> None:
-    now = time.monotonic()
+def _check_lockout(key: str) -> None:
+    """Raise 429 if `key` (an IP, or an IP/email login-lockout bucket — see
+    auth.py) is currently locked out. Split out of the old `_authenticate` so
+    the SAME dict-based lockout mechanism (and the SAME dicts — critical so
+    existing tests' `srv._auth_failures.clear()` / `srv._locked_until.clear()`
+    keeps clearing every lockout bucket, not just the master-token one) can
+    be reused for /auth/login's per-IP and per-email lockout."""
     with _lock:
-        failures = [t for t in _auth_failures[ip] if now - t < _AUTH_LOCKOUT_SECONDS]
-        failures.append(now)
-        _auth_failures[ip] = failures
-        if len(failures) >= _MAX_AUTH_FAILURES:
-            _locked_until[ip] = now + _AUTH_LOCKOUT_SECONDS
-            print(f"[server] locking out {ip} after {len(failures)} bad tokens", file=sys.stderr, flush=True)
-
-
-def _authenticate(ip: str, supplied: str) -> None:
-    """Shared auth for HTTP and WebSocket. Raises HTTPException on failure."""
-    with _lock:
-        until = _locked_until.get(ip, 0.0)
+        until = _locked_until.get(key, 0.0)
         if until and time.monotonic() < until:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="too many failed attempts; try again later",
             )
 
+
+def _record_auth_failure(key: str) -> None:
+    now = time.monotonic()
+    with _lock:
+        failures = [t for t in _auth_failures[key] if now - t < _AUTH_LOCKOUT_SECONDS]
+        failures.append(now)
+        _auth_failures[key] = failures
+        if len(failures) >= _MAX_AUTH_FAILURES:
+            _locked_until[key] = now + _AUTH_LOCKOUT_SECONDS
+            print(f"[server] locking out {key} after {len(failures)} bad attempts", file=sys.stderr, flush=True)
+
+
+def _resolve_token(ip: str, supplied: str) -> auth_store.ResolvedUser:
+    """Resolve EITHER the legacy master token (-> the built-in owner
+    identity) OR a valid, non-revoked, non-expired session token to a
+    concrete user. Raises HTTPException on failure — the single place both
+    `_authenticate` (kept for every existing `Depends(_require_auth)` call
+    site) and the new `_resolved_user` dependency go through, so they can
+    never drift apart.
+
+    Preserves the exact previously-observable failure behaviour: locked out
+    -> 429; no valid session AND the master token env var is unset -> 503
+    ("server misconfigured"); no valid session and a wrong/missing token
+    with the master token configured -> 401. A session token is checked
+    independently of the master-token lockout counter and never counts
+    against it.
+    """
+    _check_lockout(ip)
     expected = _expected_token()
+    if supplied and expected and secrets.compare_digest(supplied, expected):
+        return auth_store.owner_resolved_user()
+    if supplied:
+        resolved = auth_store.resolve_session(supplied)
+        if resolved is not None:
+            return resolved
     if not expected:
         # Fail closed. An unset token must never mean "no auth required" — that
         # would silently expose a shell-capable endpoint to the whole internet.
@@ -200,21 +229,21 @@ def _authenticate(ip: str, supplied: str) -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="server misconfigured: AANYA_API_TOKEN is not set",
         )
-
-    # compare_digest, not ==, so response time doesn't leak the token prefix.
-    if not supplied or not secrets.compare_digest(supplied, expected):
-        _record_auth_failure(ip)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid or missing bearer token",
-        )
+    _record_auth_failure(ip)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="invalid or missing bearer token",
+    )
 
 
-def _require_auth(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-) -> None:
-    ip = _client_ip(request)
+def _authenticate(ip: str, supplied: str) -> None:
+    """Shared auth for HTTP and WebSocket. Raises HTTPException on failure.
+    Kept as a thin wrapper over `_resolve_token` so every existing caller
+    (and every existing test) keeps working unchanged."""
+    _resolve_token(ip, supplied)
+
+
+def _supplied_token(request: Request, credentials: HTTPAuthorizationCredentials | None) -> str:
     supplied = credentials.credentials if credentials else ""
     # /files/ is rendered inside <img>/<object>/<iframe> tags, and browsers
     # cannot attach an Authorization header to those element requests. Same
@@ -222,7 +251,28 @@ def _require_auth(
     # file GETs only, never for API/streaming endpoints.
     if not supplied and request.url.path.startswith("/files/"):
         supplied = (request.query_params.get("token") or "").strip()
+    return supplied
+
+
+def _require_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> None:
+    ip = _client_ip(request)
+    supplied = _supplied_token(request, credentials)
     _authenticate(ip, supplied)
+
+
+def _resolved_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> auth_store.ResolvedUser:
+    """Like `_require_auth`, but hands the route the concrete resolved user
+    instead of discarding it — for routes that need to know WHO is calling
+    (whoami, logout), not just THAT the caller is authorized."""
+    ip = _client_ip(request)
+    supplied = _supplied_token(request, credentials)
+    return _resolve_token(ip, supplied)
 
 
 def _ws_token(websocket: WebSocket) -> str:
@@ -335,7 +385,69 @@ async def _cache_control_middleware(request: Request, call_next):
     return response
 
 
+def _bearer_from_request(request: Request) -> str:
+    """Same token-extraction rules as `_supplied_token`, but reading straight
+    off the raw request instead of FastAPI's `Depends(HTTPBearer)` — plain
+    ASGI middleware runs before dependency injection, so it has no
+    `credentials` object to work from."""
+    auth = request.headers.get("authorization", "")
+    supplied = ""
+    if auth.lower().startswith("bearer "):
+        supplied = auth.split(" ", 1)[1].strip()
+    if not supplied and request.url.path.startswith("/files/"):
+        supplied = (request.query_params.get("token") or "").strip()
+    return supplied
+
+
+@app.middleware("http")
+async def _user_scope_middleware(request: Request, call_next):
+    """Binds this request's resolved user to `user_scope`'s contextvar for
+    its whole duration, so per-user stores (memories, conversations, ...)
+    scope correctly from a sync route handler's own thread.
+
+    Verified directly (empirically, not assumed) that a contextvar set here
+    — in ASGI middleware, which wraps the request as one continuous async
+    call — DOES propagate into a `def` (sync) route handler's own worker
+    thread, whereas setting it inside a plain `Depends(...)` dependency does
+    NOT (FastAPI resolves dependencies and calls the endpoint as two
+    SEPARATE `anyio.to_thread.run_sync` calls, each starting from its own
+    copy of the context). A route that spawns its OWN new `threading.Thread`
+    (e.g. /ask/stream's background worker) is one hop further removed and
+    must re-bind explicitly inside that thread — see user_scope.py.
+
+    Deliberately non-raising and NEVER records a lockout failure (that stays
+    the exclusive job of `_resolve_token`/the real auth dependencies) — runs
+    on every request, including unauthenticated ones (/health, the static
+    PWA shell, the GitHub webhook), where it just leaves the context unbound
+    (falls back to the owner, exactly like every non-HTTP entry point).
+    """
+    from starlette.concurrency import run_in_threadpool
+
+    supplied = _bearer_from_request(request)
+    resolved: auth_store.ResolvedUser | None = None
+    if supplied:
+        expected = _expected_token()
+        if expected and secrets.compare_digest(supplied, expected):
+            resolved = auth_store.owner_resolved_user()
+        else:
+            # Only a genuine unknown/session token pays a DB round trip —
+            # the master-token hot path (the only thing production uses
+            # today) never does.
+            resolved = await run_in_threadpool(auth_store.resolve_session, supplied)
+    token = user_scope.set_current_user_id(resolved.user_id if resolved else None)
+    try:
+        return await call_next(request)
+    finally:
+        user_scope.reset_current_user_id(token)
+
+
 app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
+
+# No blanket auth dependency here, unlike pwa_router above — signup/login
+# must be reachable with no token at all, and logout/whoami need the
+# concrete resolved user, so each route in auth.py applies its own auth
+# requirement (or none) individually.
+app.include_router(auth_router)
 
 
 # FastAPI/Starlette run every sync (`def`, not `async def`) route handler —
@@ -534,6 +646,13 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     # also be serving aanya-scheduler-style notifications and we must not
     # leave a request-scoped sink installed after this stream ends.
     previous_sink = task_runner._event_sink
+    # This handler's own body runs in the context the scoping middleware set
+    # (verified — see _user_scope_middleware's docstring), but the plain
+    # `threading.Thread` spawned below as `_run` does NOT inherit it, so the
+    # value has to be captured here and re-bound explicitly inside that
+    # thread, mirroring the existing `activity.bind_current(session)` pattern
+    # a few lines below for the identical reason.
+    caller_user_id = user_scope.current_user_id()
 
     def generate() -> Iterator[str]:
         _ask_enter()
@@ -585,6 +704,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     # the SSE generator — that is resumed across anyio
                     # threads and cannot reset a ContextVar token.
                     _token = activity.bind_current(session)
+                    _user_token = user_scope.set_current_user_id(caller_user_id)
                     try:
                         result["answer"] = core_run(
                             _query_from_payload(payload),
@@ -605,6 +725,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         pending_turns.end(pending_id)
                         inflight.end(payload.conversation_id)
                         activity.reset_current(_token)
+                        user_scope.reset_current_user_id(_user_token)
                         # Unblock the generator if it's waiting on the queue
                         # with nothing left to drain from core_run itself.
                         session.put({"type": "_run_finished"})
