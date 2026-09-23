@@ -12,6 +12,8 @@ A simple command hides the bug, because the shell execs into it and killing
 the shell is killing the command.
 """
 
+import os
+import signal
 import time
 
 import pytest
@@ -58,20 +60,57 @@ def test_simple_command_still_times_out(monkeypatch):
     assert elapsed < 5
 
 
-def test_backgrounded_child_still_holds_the_call_open(monkeypatch):
-    """KNOWN LIMITATION, documented rather than claimed fixed.
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
-    `cmd &` returns the shell immediately, but the backgrounded child inherits
-    stdout/stderr, so communicate() waits for it anyway — the call blocks for
-    the child's full duration even though nothing timed out. The process-group
-    kill above does not help here, because no kill happens on a normal exit.
 
-    So `run_shell("something-long &")` does NOT background from run_shell's
-    point of view, and can still hit the 60s timeout. Use start_task for work
-    that should outlive the call.
-    """
-    _result, elapsed = _timed("sleep 3 & echo started", 20, monkeypatch)
-    assert elapsed >= 3, "behaviour changed — update this test and the docs"
+def _wait_dead(pid: int, within: float = 3.0) -> bool:
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
+def test_backgrounded_orphan_cannot_hold_the_call_open(monkeypatch, tmp_path):
+    """The 19-minute wedge. `cmd &` makes the shell exit at once, but the
+    backgrounded child inherits the output pipes; the old watchdog gave up when
+    the shell exited and communicate() then waited on the orphan forever. The
+    call must now end at its timeout, keep the partial output, and kill the
+    orphan (proved by pid, not a broad pgrep)."""
+    pidfile = tmp_path / "orphan.pid"
+    cmd = f"sh -c 'sleep 300 & echo $! > \"{pidfile}\"; echo started'"
+    result, elapsed = _timed(cmd, 2, monkeypatch)
+    pid = int(pidfile.read_text().strip())
+    try:
+        assert "timed out after 2s" in result
+        assert "process group killed" in result
+        assert "started" in result, f"partial output lost: {result!r}"
+        assert elapsed < 6, f"held open past its timeout: {elapsed:.1f}s"
+        assert _wait_dead(pid), "orphan survived the timeout"
+    finally:
+        if _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_timeout_keeps_partial_output_of_a_running_command(monkeypatch):
+    result, elapsed = _timed("echo partial-line; sleep 30", 2, monkeypatch)
+    assert "timed out" in result
+    assert "partial-line" in result
+    assert elapsed < 5
+
+
+def test_short_lived_backgrounded_child_is_still_captured_normally(monkeypatch):
+    """Normal behaviour preserved: a backgrounded child that finishes inside the
+    timeout is waited for and its output collected — no premature kill."""
+    result, elapsed = _timed("sh -c 'sleep 3 & echo started'", 20, monkeypatch)
+    assert result == "started"
+    assert 2.5 <= elapsed < 8
 
 
 def test_normal_commands_are_unaffected(monkeypatch):

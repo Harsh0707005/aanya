@@ -1,12 +1,9 @@
 import os
 import re
 import shlex
-import signal
-import subprocess
-import threading
-import time
 from pathlib import Path
 
+from ..bounded_subprocess import DeadlineInfo, run_bounded
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
     TimeoutInspectionContext,
@@ -161,126 +158,60 @@ def execute(
     cancel_event=None,
 ) -> tuple[int | None, str, str, str]:
     """Run one shell command. Returns (returncode, stdout, stderr, status)
-    where status is "ok", "timeout" or "cancelled".
+    where status is "ok", "timeout", "cancelled" or "error".
 
     Shared with wait_for, which needs to run the same kind of command
-    repeatedly — the process-group handling below is subtle enough that a
-    second copy of it would drift.
+    repeatedly. All process handling lives in bounded_subprocess.run_bounded,
+    which guarantees the call returns within `timeout` even when the command
+    leaves a backgrounded child holding the output pipes open.
     """
-    try:
-        proc = subprocess.Popen(
-            command,
-            shell=True,
-            cwd=workdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            # Own process group, so the watchdog below can kill the whole tree.
-            start_new_session=True,
-        )
-    except Exception as exc:
-        return None, "", f"failed to run command: {exc}", "error"
 
-    timed_out = False
-    cancelled = False
-    timeout_diagnosis = ""
-    # Mutable deadline + extension counter so the watchdog can grant grace
-    # without killing when the LLM says the command is still progressing.
-    deadline = [time.monotonic() + timeout]
-    extensions_used = [0]
-    started = time.monotonic()
-
-    def _kill_tree() -> None:
-        """Kill the shell AND anything it started.
-
-        proc.kill() alone is not enough. A simple command is exec'd by the
-        shell, so the shell IS the process and killing it works — but a
-        compound one (a loop, a pipeline, several commands) leaves a real shell
-        with children, and those children inherit the stdout/stderr pipes.
-        Killing only the shell leaves them running and holding those pipes
-        open, so communicate() below keeps blocking and the call outlives its
-        own timeout. Observed: a 60s timeout that took 90s to return, bounded
-        only by the child curl's own --max-time; a child without one would have
-        hung far longer.
-        """
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
-            proc.kill()  # already gone, or no process group (never fatal)
-
-    # Poll (not subprocess.run(timeout=...)) so a cancel_event set mid-command
-    # (the user cancelled the task this shell call belongs to) kills it
-    # promptly instead of only the fixed timeout being able to stop it — same
-    # pattern as cursor_agent/claude_code. Hitting the deadline no longer
-    # auto-kills: the default LLM inspects first (stuck → kill, progress →
-    # extend the deadline and leave the process running).
-    def _watchdog() -> None:
-        nonlocal timed_out, cancelled, timeout_diagnosis
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                _kill_tree()
-                return
-            if time.monotonic() < deadline[0]:
-                time.sleep(0.25)
-                continue
-
-            elapsed = time.monotonic() - started
-            extend, result = should_extend(
-                TimeoutInspectionContext(
-                    tool_name="run_shell",
-                    timeout_kind="wall",
-                    elapsed_seconds=elapsed,
-                    configured_timeout_seconds=float(timeout),
-                    command_or_prompt=command,
-                    recent_output=(
-                        "(stdout/stderr not yet available — still attached to "
-                        "the running process; it is alive and has not exited)"
-                    ),
-                    progress_events=[],
-                    extension_round=extensions_used[0],
-                    extra_notes=f"cwd={workdir}; process still running (poll=None)",
-                )
+    def _on_deadline(info: DeadlineInfo) -> tuple[bool, str]:
+        # `should_extend` is looked up as a module global at call time (tests
+        # monkeypatch it). Only consulted while the shell itself is alive.
+        extend, result = should_extend(
+            TimeoutInspectionContext(
+                tool_name="run_shell",
+                timeout_kind="wall",
+                elapsed_seconds=info.elapsed_seconds,
+                configured_timeout_seconds=info.timeout_seconds,
+                command_or_prompt=command,
+                recent_output=info.recent_output or "(no output captured so far)",
+                progress_events=[],
+                extension_round=info.extension_round,
+                extra_notes=f"cwd={workdir}; process still running (poll=None)",
             )
-            if extend:
-                extensions_used[0] += 1
-                deadline[0] = time.monotonic() + DEFAULT_EXTENSION_GRACE_SECONDS
-                try:
-                    from .. import ui
+        )
+        if extend:
+            try:
+                from .. import ui
 
-                    ui.write_line(
-                        ui.sub_status_line(
-                            ui.current_label(),
-                            f"run_shell: still progressing — extending "
-                            f"(extension {extensions_used[0]}): {result.reason}",
-                        )
+                ui.write_line(
+                    ui.sub_status_line(
+                        ui.current_label(),
+                        f"run_shell: still progressing — extending "
+                        f"(extension {info.extension_round + 1}): {result.reason}",
                     )
-                except Exception:
-                    pass
-                continue
+                )
+            except Exception:
+                pass
+        return extend, result.reason
 
-            timed_out = True
-            timeout_diagnosis = result.reason
-            _kill_tree()
-            return
-
-    watchdog = threading.Thread(target=_watchdog, daemon=True)
-    watchdog.start()
-
-    try:
-        stdout, stderr = proc.communicate()
-    except Exception as exc:
-        _kill_tree()
-        return None, "", f"failed to run command: {exc}", "error"
-
-    if cancelled:
-        return proc.returncode, stdout, stderr, "cancelled"
-    if timed_out:
+    res = run_bounded(
+        command,
+        timeout=timeout,
+        cwd=workdir,
+        shell=True,
+        cancel_event=cancel_event,
+        on_deadline=_on_deadline,
+        grace_seconds=DEFAULT_EXTENSION_GRACE_SECONDS,
+    )
+    if res.status == "timeout":
         # Surface the inspector diagnosis in stderr so callers (and the model)
         # see why it was stopped, not just that the wall clock expired.
-        note = f"\n[timeout inspector: {timeout_diagnosis}]" if timeout_diagnosis else ""
-        return proc.returncode, stdout, (stderr or "") + note, "timeout"
-    return proc.returncode, stdout, stderr, "ok"
+        note = f"\n[timeout inspector: {res.reason}]" if res.reason else ""
+        return res.returncode, res.stdout, (res.stderr or "") + note, "timeout"
+    return res.returncode, res.stdout, res.stderr, res.status
 
 
 def prepare(command: str, cwd: str | None) -> tuple[str | None, str | None]:
@@ -374,7 +305,10 @@ def _run_shell(
     if status == "cancelled":
         return "(cancelled)"
     if status == "timeout":
-        return f"error: command timed out after {_TIMEOUT_SECONDS}s"
+        head = f"error: command timed out after {_TIMEOUT_SECONDS}s (process group killed)"
+        if stdout.strip() or stderr.strip():
+            return f"{head}\n[partial output]\n{_format_output(0, stdout, stderr)}"
+        return head
     if status == "error":
         return f"error: {stderr}"
     return _format_output(returncode, stdout, stderr)
