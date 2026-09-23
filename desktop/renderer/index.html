@@ -35,6 +35,7 @@
       </p>
       <div class="signin-footer-row">
         <button type="button" id="signin-theme" class="signin-theme-btn" title="Theme" aria-haspopup="menu"></button>
+        <button type="button" id="signin-update" class="update-btn" hidden title="Update available"><span class="update-dot" id="signin-update-dot" hidden></span><span class="update-label">Update</span></button>
         <button type="button" class="link-btn signin-settings-link" id="signin-open-settings">Settings…</button>
       </div>
     </div>
@@ -56,6 +57,7 @@
       </div>
       <div class="convo-list" id="convo-list"></div>
       <div class="sidebar-footer">
+        <button type="button" id="btn-update" class="update-btn" hidden title="Update available"><span class="update-dot" id="update-dot" hidden></span><span class="update-label">Update</span></button>
         <button type="button" id="btn-settings" title="Settings (⌘,)"></button>
         <button type="button" id="btn-theme" title="Theme"></button>
         <span class="status-dot" id="status-dot" title="Connecting…"></span>
@@ -204,6 +206,22 @@
   </div>
 
   <div id="toasts"></div>
+
+  <div id="update-panel" class="update-panel" role="dialog" aria-label="Software update" hidden>
+    <div class="update-head"><span class="update-title">Update</span><button type="button" class="update-close" id="update-close" title="Close">×</button></div>
+    <div class="update-body">
+      <div class="update-version" id="update-version"></div>
+      <div class="update-msg" id="update-msg"></div>
+      <div class="update-progress" id="update-progress" hidden>
+        <div class="update-bar"><div class="update-bar-fill" id="update-bar-fill"></div></div>
+        <div class="update-meta"><span id="update-pct">0%</span><span id="update-bytes"></span></div>
+      </div>
+    </div>
+    <div class="update-actions">
+      <button type="button" class="primary" id="update-primary" hidden></button>
+      <button type="button" class="ghost-btn" id="update-secondary" hidden></button>
+    </div>
+  </div>
 
   <script src="icons.js"></script>
   <script src="markdown.js"></script>

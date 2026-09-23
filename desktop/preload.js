@@ -36,4 +36,8 @@ contextBridge.exposeInMainWorld('aanya', {
   authRetry: () => invoke('auth:retry', {}),
   onAuthChanged: (handler) => on('auth:changed', handler),
   onAuthDeepLinkError: (handler) => on('auth:deep-link-error', handler),
+  updateGet: () => invoke('update:get', {}),
+  updateCheck: () => invoke('update:check', {}),
+  updateInstall: () => invoke('update:install', {}),
+  onUpdateStatus: (handler) => on('update:status', handler),
 });

@@ -43,6 +43,8 @@
     activityTab: 'live',
     ctxConvoId: null,
     lockCountdown: null,
+    update: null, // last update:status payload
+    updatePanelOpen: false,
   };
 
   const PAGE = 30;
@@ -103,6 +105,8 @@
     const auth = await window.aanya.authStatus();
     await applyAuthStatus(auth);
     syncThemeMenuSelection();
+
+    wireUpdateUi();
   }
 
   /**
@@ -504,6 +508,7 @@
         if ($('#confirm-modal').classList.contains('open')) { closeConfirm(false); return; }
         if ($('#prompt-modal').classList.contains('open')) { closePrompt(null); return; }
         if ($('#theme-menu').classList.contains('open')) { closeThemeMenu(); return; }
+        if (state.updatePanelOpen) { closeUpdatePanel(); return; }
         closeCtxMenu();
       }
       if (!meta) return;
@@ -527,7 +532,231 @@
       case 'focus-composer': $('#composer-input').focus(); break;
       case 'rename-current': if (state.currentId) renameConversation(state.currentId); break;
       case 'delete-current': if (state.currentId) deleteConversation(state.currentId); break;
+      case 'check-updates': openUpdatePanelAndCheck(); break;
     }
+  }
+
+  // ── Software update (bottom-left panel) ──────────────────────
+  function formatUpdateBytes(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num) || num < 0) return '0 B';
+    if (num < 1000) return `${Math.round(num)} B`;
+    if (num < 1000 * 1000) return `${(num / 1000).toFixed(1)} KB`;
+    if (num < 1000 * 1000 * 1000) return `${(num / (1000 * 1000)).toFixed(1)} MB`;
+    return `${(num / (1000 * 1000 * 1000)).toFixed(1)} GB`;
+  }
+
+  function wireUpdateUi() {
+    if (!window.aanya || typeof window.aanya.onUpdateStatus !== 'function') return;
+
+    const toggle = () => {
+      if (state.updatePanelOpen) closeUpdatePanel();
+      else openUpdatePanel();
+    };
+    const btn = $('#btn-update');
+    const signinBtn = $('#signin-update');
+    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); toggle(); });
+    if (signinBtn) signinBtn.addEventListener('click', (e) => { e.stopPropagation(); toggle(); });
+    const closeBtn = $('#update-close');
+    if (closeBtn) closeBtn.addEventListener('click', (e) => { e.stopPropagation(); closeUpdatePanel(); });
+
+    const primary = $('#update-primary');
+    const secondary = $('#update-secondary');
+    if (primary) {
+      primary.addEventListener('click', async () => {
+        primary.disabled = true;
+        try {
+          const res = await window.aanya.updateInstall();
+          if (!res || !res.ok) {
+            renderUpdate({
+              ...(state.update || {}),
+              phase: 'failed',
+              message: "Couldn't prepare the update. Your current version is unchanged.",
+              error: "Couldn't prepare the update. Your current version is unchanged.",
+            });
+          }
+        } catch {
+          renderUpdate({
+            ...(state.update || {}),
+            phase: 'failed',
+            message: "Couldn't prepare the update. Your current version is unchanged.",
+            error: "Couldn't prepare the update. Your current version is unchanged.",
+          });
+        } finally {
+          primary.disabled = false;
+        }
+      });
+    }
+    if (secondary) {
+      secondary.addEventListener('click', async () => {
+        secondary.disabled = true;
+        try {
+          await window.aanya.updateCheck();
+        } finally {
+          secondary.disabled = false;
+        }
+      });
+    }
+
+    // Clicks outside the panel close it (same spirit as modal backdrops).
+    document.addEventListener('click', (e) => {
+      const panel = $('#update-panel');
+      if (!panel || panel.hidden) return;
+      if (panel.contains(e.target)) return;
+      if (btn && (e.target === btn || btn.contains(e.target))) return;
+      if (signinBtn && (e.target === signinBtn || signinBtn.contains(e.target))) return;
+      closeUpdatePanel();
+    });
+
+    window.aanya.onUpdateStatus((st) => renderUpdate(st));
+    window.aanya.updateGet().then((st) => renderUpdate(st)).catch(() => {});
+  }
+
+  function openUpdatePanel() {
+    state.updatePanelOpen = true;
+    const panel = $('#update-panel');
+    if (panel) panel.hidden = false;
+    if (state.update) renderUpdate(state.update);
+  }
+
+  function closeUpdatePanel() {
+    state.updatePanelOpen = false;
+    const panel = $('#update-panel');
+    if (panel) panel.hidden = true;
+  }
+
+  async function openUpdatePanelAndCheck() {
+    openUpdatePanel();
+    try {
+      await window.aanya.updateCheck();
+    } catch { /* status push / render handles it */ }
+  }
+
+  function renderUpdate(st) {
+    if (!st || typeof st !== 'object') return;
+    state.update = st;
+    const phase = st.phase || 'idle';
+
+    // Footer affordance: both sidebar + sign-in share this.
+    const showAffordance = ['available', 'downloading', 'verifying', 'ready', 'installing'].includes(phase);
+    const showDot = phase === 'ready';
+    setUpdateAffordance($('#btn-update'), $('#update-dot'), showAffordance, showDot);
+    setUpdateAffordance($('#signin-update'), $('#signin-update-dot'), showAffordance, showDot);
+
+    const panel = $('#update-panel');
+    if (!panel) return;
+    // Keep panel content fresh even when closed so opening is instant.
+    const versionEl = $('#update-version');
+    const msgEl = $('#update-msg');
+    const progEl = $('#update-progress');
+    const fill = $('#update-bar-fill');
+    const pctEl = $('#update-pct');
+    const bytesEl = $('#update-bytes');
+    const primary = $('#update-primary');
+    const secondary = $('#update-secondary');
+
+    const cur = st.currentVersion || '';
+    const latest = st.latestVersion || '';
+    let versionLine = cur ? `Current version ${cur}` : '';
+    if (latest && latest !== cur) versionLine = `Version ${latest}` + (cur ? ` · you have ${cur}` : '');
+
+    let msg = st.message || '';
+    let showProgress = false;
+    let indeterminate = false;
+    let percent = 0;
+    let bytesLine = '';
+    let primaryLabel = '';
+    let secondaryLabel = '';
+
+    switch (phase) {
+      case 'checking':
+        msg = msg || 'Checking for updates…';
+        showProgress = true;
+        indeterminate = true;
+        break;
+      case 'up-to-date':
+      case 'idle':
+      case 'disabled':
+        msg = msg || "You're up to date.";
+        if (cur) versionLine = `Version ${cur}`;
+        secondaryLabel = 'Check again';
+        break;
+      case 'available':
+        msg = msg || (latest ? `Version ${latest} is available.` : 'An update is available.');
+        showProgress = true;
+        indeterminate = true;
+        break;
+      case 'downloading': {
+        msg = msg || 'Downloading update…';
+        showProgress = true;
+        const p = st.progress || {};
+        percent = Math.max(0, Math.min(100, Number(p.percent) || 0));
+        const received = Number(p.received) || 0;
+        const total = Number(p.total) || 0;
+        if (total > 0) {
+          bytesLine = `${formatUpdateBytes(received)} of ${formatUpdateBytes(total)}`;
+        } else if (received > 0) {
+          bytesLine = formatUpdateBytes(received);
+        }
+        break;
+      }
+      case 'verifying':
+        msg = msg || 'Verifying download…';
+        showProgress = true;
+        indeterminate = true;
+        break;
+      case 'ready':
+        msg = msg || 'Update ready to install.';
+        primaryLabel = 'Restart & install';
+        break;
+      case 'installing':
+        msg = msg || 'Restarting to finish the update…';
+        showProgress = true;
+        indeterminate = true;
+        break;
+      case 'failed':
+        msg = msg || st.error || "Couldn't check for updates. We'll try again later.";
+        secondaryLabel = 'Try again';
+        break;
+      default:
+        break;
+    }
+
+    if (versionEl) versionEl.textContent = versionLine;
+    if (msgEl) msgEl.textContent = msg;
+
+    if (progEl) progEl.hidden = !showProgress;
+    if (fill) {
+      fill.classList.toggle('indeterminate', !!indeterminate);
+      if (!indeterminate) fill.style.width = `${percent.toFixed(1)}%`;
+      else fill.style.width = '';
+    }
+    if (pctEl) {
+      pctEl.textContent = showProgress && !indeterminate ? `${Math.round(percent)}%` : '';
+      pctEl.hidden = !(showProgress && !indeterminate);
+    }
+    if (bytesEl) bytesEl.textContent = bytesLine;
+
+    if (primary) {
+      primary.hidden = !primaryLabel;
+      primary.textContent = primaryLabel;
+    }
+    if (secondary) {
+      secondary.hidden = !secondaryLabel;
+      secondary.textContent = secondaryLabel;
+    }
+
+    // Auto-open once when an update becomes ready (passive — no focus steal).
+    if (phase === 'ready' && !state.updatePanelOpen && !panel.dataset.autoOpened) {
+      panel.dataset.autoOpened = '1';
+      // Leave closed — footer dot is the cue; user opens when ready.
+    }
+  }
+
+  function setUpdateAffordance(btn, dot, show, showDot) {
+    if (!btn) return;
+    btn.hidden = !show;
+    if (dot) dot.hidden = !(show && showDot);
   }
 
   // ── Conversations list ───────────────────────────────────────

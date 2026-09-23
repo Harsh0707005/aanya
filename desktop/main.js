@@ -15,6 +15,7 @@ const fs = require('fs');
 
 const settingsLib = require('./lib/settings');
 const profile = require('./lib/profile');
+const updaterLib = require('./lib/updater');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
@@ -27,6 +28,10 @@ const {
   PROTOCOL_SCHEME,
   LIVE_SERVER_DEFAULT,
 } = require('./lib/auth');
+
+/** Public release feed — main-process only; never sent to the renderer. */
+const UPDATE_FEED_URL =
+  'https://aanya-releases-014490262341.s3.ap-south-1.amazonaws.com/desktop/latest.json';
 
 // macOS overlay scrollbars ignore CSS styling and follow the system (light)
 // appearance regardless of nativeTheme.themeSource — disable them so the
@@ -42,6 +47,7 @@ let mainWindow = null;
 let settings = null;
 let saveWindowTimer = null;
 let healthTimer = null;
+let updater = null;
 const streams = new Map(); // requestId -> AbortController
 const authState = createAuthState();
 
@@ -306,6 +312,10 @@ function buildMenu() {
           label: app.name,
           submenu: [
             { role: 'about' },
+            {
+              label: 'Check for Updates…',
+              click: () => sendToRenderer('menu:action', 'check-updates'),
+            },
             { type: 'separator' },
             ...accountItems,
             {
@@ -330,6 +340,10 @@ function buildMenu() {
         ...(!isMac
           ? [
               ...accountItems,
+              {
+                label: 'Check for Updates…',
+                click: () => sendToRenderer('menu:action', 'check-updates'),
+              },
               {
                 label: 'Settings…',
                 accelerator: 'CmdOrCtrl+,',
@@ -698,6 +712,48 @@ function registerIpc() {
     await shell.openExternal(url);
     return { ok: true };
   });
+
+  ipcMain.handle('update:get', async () => {
+    if (!updater) {
+      return {
+        phase: app.isPackaged ? 'idle' : 'disabled',
+        currentVersion: app.getVersion(),
+        latestVersion: null,
+        progress: null,
+        message: null,
+        error: null,
+        supported: !!app.isPackaged,
+      };
+    }
+    return updater.getState();
+  });
+
+  ipcMain.handle('update:check', async () => {
+    if (!updater) {
+      return {
+        phase: 'disabled',
+        currentVersion: app.getVersion(),
+        latestVersion: null,
+        progress: null,
+        message: "You're up to date.",
+        error: null,
+        supported: false,
+      };
+    }
+    return updater.check({ manual: true });
+  });
+
+  ipcMain.handle('update:install', async () => {
+    if (!updater) return { ok: false, reason: 'disabled' };
+    const result = updater.install({ relaunch: true });
+    if (result && result.ok) {
+      // Helper waits for this process to exit, then swaps the .app.
+      setImmediate(() => {
+        try { app.quit(); } catch { /* ignore */ }
+      });
+    }
+    return result || { ok: false, reason: 'failed' };
+  });
 }
 
 function serializeErr(err) {
@@ -821,6 +877,28 @@ app.whenReady().then(async () => {
   createWindow();
   startWs();
 
+  try {
+    updater = updaterLib.createUpdater({
+      isPackaged: app.isPackaged,
+      currentVersion: app.getVersion(),
+      exePath: app.getPath('exe'),
+      userDataDir: userDataPath(),
+      feedUrl: UPDATE_FEED_URL,
+      log: (msg) => {
+        try { console.error('[updater]', msg); } catch { /* ignore */ }
+      },
+    });
+    updater.onStatus((st) => {
+      sendToRenderer('update:status', st);
+    });
+    if (app.isPackaged) {
+      updater.start();
+    }
+  } catch (err) {
+    console.error('[updater] failed to start:', err && err.message ? err.message : err);
+    updater = null;
+  }
+
   nativeTheme.on('updated', () => {
     if (settings && settings.theme === 'system') {
       emitEffectiveTheme();
@@ -849,6 +927,14 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', () => {
+  try {
+    if (updater) updater.applyOnQuit();
+  } catch (err) {
+    try { console.error('[updater] applyOnQuit:', err && err.message); } catch { /* ignore */ }
+  }
+  try {
+    if (updater) updater.stop();
+  } catch { /* ignore */ }
   abortAllStreams();
   if (wsClient) wsClient.disconnect();
   if (settings) persistSettings();
