@@ -496,6 +496,12 @@ async def _startup() -> None:
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)
+    try:
+        from . import release_notices
+
+        release_notices.start_background()
+    except Exception as exc:
+        print(f"[server] release-notice watcher failed to start: {exc}", file=sys.stderr, flush=True)
 
 
 @app.get("/health")

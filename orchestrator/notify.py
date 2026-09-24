@@ -25,6 +25,7 @@ is completely unavailable.
 - ``user.approved`` → approved
 - ``user.declined`` → declined
 - ``desktop.download_requested`` → download_link
+- ``desktop.version_released`` → new_version (fired by ``release_notices``)
 
 **``desktop.download_requested`` is deliberately NOT wired yet.** The
 marketing site is a static export with no server-side code, and there is no
@@ -469,6 +470,50 @@ def _render_download_link(user: dict) -> tuple[str, str, str]:
     )
     return subject, _wrap_html(subject, body), text
 
+
+def _clean_version(version: str) -> str:
+    """Single-line, stripped version string — safe for a Subject header."""
+    return re.sub(r"[\r\n]+", " ", str(version or "")).strip()
+
+
+def _render_new_version(
+    version: str, url: str, user: dict | None = None
+) -> tuple[str, str, str]:
+    """Subject/html/text for a new desktop release. ``user`` only feeds the
+    greeting ("hi there," when omitted)."""
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name, quote=False)
+    v = _clean_version(version)
+    v_html = html_lib.escape(v, quote=False)
+    subject = f"aanya {v} is out"
+    body = (
+        _p(f"hi {name_html},")
+        + _p(
+            f"there's a new version of the aanya desktop app: {v_html}. "
+            "it's the same app, just newer, and you can install it right "
+            "over the one you have."
+        )
+        + _cta_button(url, _APPROVED_CTA_LABEL)
+        + _p(
+            f'<a href="{html_lib.escape(url, quote=True)}" '
+            f'style="color:#a8641f;text-decoration:underline;word-break:break-all;">'
+            f"{html_lib.escape(url, quote=False)}</a>"
+        )
+        + _p("that page always points at the current release.")
+        + _signoff()
+    )
+    text = (
+        f"hi {name},\n\n"
+        f"there's a new version of the aanya desktop app: {v}. "
+        "it's the same app, just newer, and you can install it right "
+        "over the one you have.\n\n"
+        "that page always points at the current release.\n\n"
+        f"{_APPROVED_CTA_LABEL}: {url}\n\n"
+        "aanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
 def _user_email(user: dict | str | None) -> str:
     if isinstance(user, str):
         return user.strip()
@@ -529,6 +574,22 @@ def send_download_link(
     return send_email(email, subject, html, text=text, account_name=account_name)
 
 
+def send_new_version(
+    user: dict | str,
+    version: str,
+    account_name: str | None = None,
+) -> dict:
+    """Tell one user a new desktop version is out. Never raises."""
+    user_dict = _as_user_dict(user)
+    email = _user_email(user_dict)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_new_version(version, _DOWNLOAD_URL, user_dict)
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
 # ---------------------------------------------------------------------------
 # Event dispatch
 # ---------------------------------------------------------------------------
@@ -560,12 +621,18 @@ def _handler_download(*, user: dict | None = None, email: str | None = None,
     return send_download_link(target, account_name=account_name)
 
 
+def _handler_version_released(*, user: dict, version: str,
+                              account_name: str | None = None, **_kw) -> dict:
+    return send_new_version(user, version, account_name=account_name)
+
+
 EVENTS: dict[str, Callable[..., dict]] = {
     "user.signup_pending": _handler_signup_pending,
     "user.signup_auto_approved": _handler_signup_auto_approved,
     "user.approved": _handler_approved,
     "user.declined": _handler_declined,
     "desktop.download_requested": _handler_download,
+    "desktop.version_released": _handler_version_released,
 }
 
 

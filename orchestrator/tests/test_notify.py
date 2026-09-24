@@ -327,6 +327,7 @@ def test_templates_no_emdash_semicolon_or_emoji():
         notify._render_approved,
         notify._render_declined,
         notify._render_download_link,
+        lambda u: notify._render_new_version("1.2.3", notify._DOWNLOAD_URL, u),
     ):
         subject, html, text = render(user)
         # Inline CSS needs semicolons; strip style attrs so we only police copy.
@@ -353,6 +354,7 @@ def test_display_name_newline_cannot_reach_subject():
         notify._render_approved,
         notify._render_declined,
         notify._render_download_link,
+        lambda u: notify._render_new_version("1.2.3", notify._DOWNLOAD_URL, u),
     ):
         subject, html, text = render(user)
         assert "\n" not in subject and "\r" not in subject
@@ -502,6 +504,7 @@ def test_event_names_exact():
         "user.approved",
         "user.declined",
         "desktop.download_requested",
+        "desktop.version_released",
     }
 
 
@@ -513,6 +516,90 @@ def test_send_download_link_accepts_email_string(clear_resend_env, monkeypatch):
     assert result["ok"] is True
     assert "doitaanya.com/download" in calls[0]["html"]
     assert ".dmg" not in calls[0]["html"].lower()
+
+
+# ---------------------------------------------------------------------
+# New desktop version notice
+# ---------------------------------------------------------------------
+
+
+def test_new_version_template_content():
+    user = {"email": "ada@real-domain.io", "display_name": "Ada"}
+    subject, html, text = notify._render_new_version("1.2.3", notify._DOWNLOAD_URL, user)
+    assert subject == "aanya 1.2.3 is out"
+    for blob in (html, text):
+        assert "hi Ada," in blob
+        assert "there's a new version of the aanya desktop app: 1.2.3." in blob
+        assert "it's the same app, just newer, and you can install it right over the one you have." in blob
+        assert "that page always points at the current release." in blob
+    # CTA button + the plain URL as its own link, same pattern as the approved mail.
+    assert notify._APPROVED_CTA_LABEL in html
+    assert html.count('href="https://doitaanya.com/download"') == 2
+    assert text.endswith(
+        f"{notify._APPROVED_CTA_LABEL}: https://doitaanya.com/download\n\n"
+        "aanya\n\nhttps://doitaanya.com/"
+    )
+    # Same light-cream + amber brand shell as _render_approved.
+    assert "#f5f2ea" in html and "#a8641f" in html
+
+
+def test_new_version_greeting_falls_back_without_a_user():
+    _s, html, text = notify._render_new_version("1.2.3", notify._DOWNLOAD_URL)
+    assert "hi there," in html and "hi there," in text
+
+
+def test_new_version_is_escaped_and_cannot_reach_a_header():
+    evil = "1.2.3<script>alert(1)</script>\r\nBcc: evil@x.com"
+    subject, html, text = notify._render_new_version(evil, notify._DOWNLOAD_URL)
+    assert "\r" not in subject and "\n" not in subject
+    assert "<script>" not in html and "&lt;script&gt;" in html
+    assert "\r" not in text
+    assert notify._clean_version("  1.0.0\n") == "1.0.0"
+
+
+def test_send_new_version_sends_one_mail(clear_resend_env, monkeypatch):
+    monkeypatch.setenv("RESEND_API_KEY", "rk")
+    calls = []
+    notify.set_sender(lambda k, p: calls.append(p) or {"id": "v1"})
+    result = notify.send_new_version(
+        {"email": "ada@real-domain.io", "display_name": "Ada"}, "2.0.0"
+    )
+    assert result["ok"] is True
+    assert calls[0]["to"] == ["ada@real-domain.io"]
+    assert calls[0]["subject"] == "aanya 2.0.0 is out"
+    assert "https://doitaanya.com/download" in calls[0]["html"]
+
+
+def test_send_new_version_missing_email_is_skipped(clear_resend_env, monkeypatch):
+    monkeypatch.setenv("RESEND_API_KEY", "rk")
+    notify.set_sender(lambda k, p: pytest.fail("must not send without a recipient"))
+    for target in ({}, {"email": "  "}, "", None):
+        result = notify.send_new_version(target, "2.0.0")
+        assert result["ok"] is False and result["skipped"] is True
+        assert result["reason"] == "skipped: missing recipient email"
+
+
+def test_version_released_event_dispatches_to_send_new_version(clear_resend_env, monkeypatch):
+    monkeypatch.setenv("RESEND_API_KEY", "rk")
+    calls = []
+    notify.set_sender(lambda k, p: calls.append(p) or {"id": "e1"})
+    result = notify.emit(
+        "desktop.version_released",
+        sync=True,
+        user={"email": "ada@real-domain.io", "display_name": "Ada"},
+        version="3.1.0",
+        ignored_extra="x",
+    )
+    assert result["ok"] is True
+    assert calls[0]["subject"] == "aanya 3.1.0 is out"
+
+
+def test_version_released_event_without_key_never_raises(clear_resend_env):
+    result = notify.emit(
+        "desktop.version_released", sync=True,
+        user={"email": "ada@real-domain.io"}, version="3.1.0",
+    )
+    assert result["ok"] is False and result["skipped"] is True
 
 
 # ---------------------------------------------------------------------
