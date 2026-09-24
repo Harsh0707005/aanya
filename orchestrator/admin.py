@@ -4,9 +4,19 @@ identity layer.
 **Endpoints** (all JSON, all admin-only):
   - ``GET  /admin/users`` — paginated user list (optional ``status`` filter)
   - ``GET  /admin/users/{user_id}`` — detail + paginated conversations/memories
+  - ``GET  /admin/users/{user_id}/conversations/{conversation_id}/messages`` —
+    read one of that user's conversations (same message shape as the PWA's
+    own ``GET /conversations/{id}/messages``)
   - ``POST /admin/users/{user_id}/approve`` — set status ``active``
   - ``POST /admin/users/{user_id}/decline`` — set status ``declined``
   - ``POST /admin/users/{user_id}/admin`` — set/clear ``is_admin``
+
+**Voice day-groups.** ``day:<date>`` items are synthetic groups the chat UIs
+build out of un-threaded voice exchanges — they are not rows in the
+``conversations`` table and the only reader for them (``day_exchanges``) is not
+user-scoped. So they are EXCLUDED from the admin conversation list
+(``conversations.day_groups == "excluded"`` in the ``GET /admin/users/{id}``
+payload) and asking for one directly is a clear 404, never an unscoped read.
 
 **Auth model.** Owner/master token (``AANYA_API_TOKEN``) OR a session token
 whose resolved user has ``is_admin``. Unauthenticated callers get 401;
@@ -180,6 +190,9 @@ def get_user(
             "limit": conv_limit,
             "offset": conv_offset,
             "items": conv_items,
+            # Synthetic "Voice · day" groups are never listed here (see the
+            # module docstring) — say so, so a UI doesn't wonder where they went.
+            "day_groups": "excluded",
         },
         "memories": {
             "total": mem_total,
@@ -187,6 +200,71 @@ def get_user(
             "offset": mem_offset,
             "items": mem_items,
         },
+    }
+
+
+@router.get("/admin/users/{user_id}/conversations/{conversation_id}/messages")
+def get_user_conversation_messages(
+    user_id: str,
+    conversation_id: str,
+    _admin: "auth_store.ResolvedUser" = Depends(require_admin),
+):
+    """Read one conversation belonging to ``user_id``.
+
+    Ownership is verified through the scope-aware ``get_conversation`` under
+    ``acting_as(uid)`` BEFORE any exchange is read —
+    ``conversation_exchanges`` itself has no user scope (the ``exchanges``
+    table has no ``user_id``), so without that check an admin URL with a
+    mismatched user/conversation pair would happily read another user's thread.
+    ``day:`` voice groups are not conversations (see the module docstring) →
+    404 with an explicit message.
+    """
+    from . import pending_turns, pwa
+
+    uid = _parse_user_id(user_id)
+    detail = auth_store.get_user_detail(uid)
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
+
+    if conversation_id.startswith("day:"):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="voice day-groups are not conversations and are not readable from the admin panel",
+        )
+
+    with user_scope.acting_as(uid):
+        row = conversations.get_conversation(conversation_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="conversation not found")
+
+    exchanges = conversations.conversation_exchanges(conversation_id)
+    messages = pwa.format_pwa_messages(exchanges)
+    # Same as the PWA endpoint: a turn that was sent but never answered (the
+    # app was closed mid-reply) is shown as the user's text + interrupted flag.
+    for turn in pending_turns.interrupted(conversation_id):
+        messages.append(
+            {
+                "id": f"pending-{turn['id']}",
+                "query": turn["query"],
+                "response": "",
+                "created_at": _iso(turn.get("started_at")),
+                "interrupted": True,
+                "steps": [],
+                "tasks": [],
+            }
+        )
+
+    return {
+        "user": _public_user(detail),
+        "conversation": {
+            "id": row["id"],
+            "title": row.get("title"),
+            "source": row.get("source"),
+            "updated_at": _iso(row.get("updated_at")),
+            "message_count": len(messages),
+            "total_messages": len(exchanges),
+        },
+        "messages": messages,
     }
 
 

@@ -20,6 +20,11 @@ const DEFAULT_LINKS: SiteHeaderLink[] = [
  * on /account. */
 const AUTH_CONTROLS = 1;
 
+/** Signed-in admins get ONE extra plain link ("Admin" -> /admin). It is not an
+ * auth control (the bar still has exactly one of those); it only changes how
+ * many controls the row has to fit, so it is counted into `dense` below. */
+const ADMIN_LINK: SiteHeaderLink = { href: "/admin", label: "Admin" };
+
 /** Homepage-sized navs (4 section anchors + Download + auth = 6 controls) run
  * out of row width well before the 3-control navs on the app pages, so they
  * fold into the menu button at a wider viewport (see the 1030px block in
@@ -56,11 +61,23 @@ export default function SiteHeader({
 }: SiteHeaderProps) {
   const session = useSession();
 
-  const contentLinks = links;
+  // Admin-only: nothing at all is rendered for guests / non-admins (no
+  // placeholder, no reserved width), so their header is byte-for-byte unchanged.
+  const showAdmin = session.status === "signed_in" && session.user.is_admin === true;
+
+  const contentLinks = showAdmin ? [...links, ADMIN_LINK] : links;
   const dense = contentLinks.length + AUTH_CONTROLS > DENSE_ABOVE;
 
+  const headerClass = [
+    "site-header",
+    dense ? "site-header--dense" : "",
+    showAdmin ? "site-header--admin" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <header className={dense ? "site-header site-header--dense" : "site-header"}>
+    <header className={headerClass}>
       <div className="wrap nav-row">
         <a className="brand" href={brandHref} aria-label="aanya, home">
           <span className="brand-name">aanya</span>

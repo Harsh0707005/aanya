@@ -8,9 +8,12 @@ import {
   DETAIL_PAGE_SIZE,
   PAGE_SIZE,
   adminRequest,
+  fetchConversationMessages,
   formatConfidence,
   formatDate,
+  formatDateTime,
   isOwner,
+  isPlausibleConversationId,
   isPlausibleUserId,
   statusLabel,
   truncate,
@@ -20,6 +23,8 @@ import type {
   AdminErrorKind,
   AdminUser,
   ConversationItem,
+  ConversationMessage,
+  ConversationMessages,
   MemoryItem,
   Paged,
   StatusFilter,
@@ -59,6 +64,17 @@ type DetailState = {
   notFound: boolean;
 };
 
+type ConvState = {
+  userId: string;
+  id: string;
+  /** Title from the list row we clicked (or null on a deep link) — shown until the server's arrives. */
+  title: string | null;
+  loading: boolean;
+  data: ConversationMessages | null;
+  error: string | null;
+  notFound: boolean;
+};
+
 type Failure = { kind: AdminErrorKind; message: string };
 
 const FILTERS: { value: StatusFilter; label: string }[] = [
@@ -90,15 +106,56 @@ function normalizeDetail(raw: UserDetail): UserDetail | null {
   };
 }
 
-function setUrlUser(id: string | null): void {
+/** Marker on history entries this page pushed, so "Back" inside the panel can
+ * be the browser's own Back (keeps history tidy) when there is one to go to. */
+const NAV_DEPTH_KEY = "aanyaAdminDepth";
+
+function readUrl(): { user: string | null; conversation: string | null } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const u = params.get("user");
+    const c = params.get("conversation");
+    const user = u && isPlausibleUserId(u) ? u : null;
+    // A conversation only means something inside a user.
+    const conversation = user && c && isPlausibleConversationId(c) ? c : null;
+    return { user, conversation };
+  } catch {
+    return { user: null, conversation: null };
+  }
+}
+
+/** Reflect depth in the URL: `?user=<id>` and `?user=<id>&conversation=<id>`.
+ * `push` adds a history entry (opening a level); `replace` rewrites the current one. */
+function writeUrl(
+  user: string | null,
+  conversation: string | null,
+  mode: "push" | "replace",
+): void {
   try {
     const url = new URL(window.location.href);
-    if (id) url.searchParams.set("user", id);
+    if (user) url.searchParams.set("user", user);
     else url.searchParams.delete("user");
-    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    if (user && conversation) url.searchParams.set("conversation", conversation);
+    else url.searchParams.delete("conversation");
+    const target = url.pathname + url.search + url.hash;
+    if (mode === "push") {
+      const prev = window.history.state?.[NAV_DEPTH_KEY];
+      const depth = (typeof prev === "number" ? prev : 0) + 1;
+      window.history.pushState({ [NAV_DEPTH_KEY]: depth }, "", target);
+    } else {
+      window.history.replaceState({ [NAV_DEPTH_KEY]: 0 }, "", target);
+    }
   } catch {
     /* history unavailable — the view still works, it just isn't linkable */
   }
+}
+
+function normalizeMessages(raw: ConversationMessages): ConversationMessages | null {
+  if (!raw || typeof raw !== "object" || !raw.conversation) return null;
+  const messages: ConversationMessage[] = Array.isArray(raw.messages)
+    ? raw.messages.filter((m) => m && typeof m === "object")
+    : [];
+  return { ...raw, messages };
 }
 
 function focusId(id: string): void {
@@ -355,18 +412,167 @@ function MemoryRow({ memory }: { memory: MemoryItem }) {
   );
 }
 
+function Crumbs({ items }: { items: { label: string; onClick?: () => void }[] }) {
+  return (
+    <nav className="admin-crumbs" aria-label="Breadcrumb">
+      <ol>
+        {items.map((item, i) => (
+          <li key={`${i}-${item.label}`}>
+            {item.onClick ? (
+              <button type="button" className="admin-crumb" onClick={item.onClick}>
+                {item.label}
+              </button>
+            ) : (
+              <span className="admin-crumb admin-crumb--current" aria-current="page">
+                {item.label}
+              </span>
+            )}
+          </li>
+        ))}
+      </ol>
+    </nav>
+  );
+}
+
+function MessageTurn({ message }: { message: ConversationMessage }) {
+  const when = formatDateTime(message.created_at);
+  return (
+    <li className="admin-msg">
+      <div className="admin-msg-turn admin-msg-turn--user">
+        <p className="admin-msg-who">
+          <span>User</span>
+          <time dateTime={message.created_at ?? undefined}>{when}</time>
+        </p>
+        <p className="admin-msg-text">{message.query}</p>
+      </div>
+      {message.interrupted ? (
+        <div className="admin-msg-turn admin-msg-turn--note">
+          <p className="admin-msg-text">
+            Interrupted — aanya was closed before this was answered, so there is no reply.
+          </p>
+        </div>
+      ) : (
+        <div className="admin-msg-turn admin-msg-turn--aanya">
+          <p className="admin-msg-who">
+            <span>aanya</span>
+            <time dateTime={message.created_at ?? undefined}>{when}</time>
+          </p>
+          {message.response?.trim() ? (
+            <p className="admin-msg-text">{message.response}</p>
+          ) : (
+            <p className="admin-msg-text admin-msg-text--muted">No reply recorded.</p>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function ConversationView({
+  conv,
+  userLabel,
+  headingRef,
+  onBackToUser,
+  onBackToUsers,
+  onRetry,
+}: {
+  conv: ConvState;
+  userLabel: string;
+  headingRef: RefObject<HTMLHeadingElement | null>;
+  onBackToUser: () => void;
+  onBackToUsers: () => void;
+  onRetry: () => void;
+}) {
+  const { data, loading, error, notFound } = conv;
+  const info = data?.conversation;
+  const title = (info?.title ?? conv.title)?.trim() || (data || notFound ? "Untitled" : "Loading conversation…");
+  const heading = notFound && !data ? "Conversation not found" : title;
+  const messages = data?.messages ?? [];
+
+  const meta: string[] = [];
+  if (info) {
+    if (info.source) meta.push(info.source);
+    meta.push(`${info.message_count} ${info.message_count === 1 ? "message" : "messages"}`);
+    if (info.updated_at) meta.push(`Updated ${formatDate(info.updated_at)}`);
+  }
+
+  return (
+    <div className="admin-detail">
+      <button type="button" className="btn btn-ghost btn-sm admin-back" onClick={onBackToUser}>
+        <span aria-hidden="true">←</span> Back to {userLabel}
+        <span className="admin-kbd" aria-hidden="true">
+          Esc
+        </span>
+      </button>
+
+      <Crumbs
+        items={[
+          { label: "Users", onClick: onBackToUsers },
+          { label: userLabel, onClick: onBackToUser },
+          { label: heading },
+        ]}
+      />
+
+      <header className="admin-detail-head">
+        <p className="eyebrow">Conversation</p>
+        <h1 ref={headingRef} tabIndex={-1}>
+          {heading}
+        </h1>
+        {meta.length > 0 ? <p className="admin-detail-sub">{meta.join(" · ")}</p> : null}
+      </header>
+
+      {error ? (
+        <div className="form-notice form-notice-error admin-notice" role="alert">
+          <span>{error}</span>
+          {!notFound ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>
+              Try again
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {loading && !data ? (
+        <div className="admin-list admin-skeleton" role="status" aria-live="polite">
+          <span className="visually-hidden">Loading messages…</span>
+          {[0, 1, 2].map((i) => (
+            <div className="admin-skel-row" key={i} aria-hidden="true">
+              <span className="admin-skel admin-skel--wide" />
+              <span className="admin-skel admin-skel--mid" />
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {data ? (
+        messages.length === 0 ? (
+          <p className="admin-empty admin-empty--inline">No messages</p>
+        ) : (
+          <ol className="admin-messages" aria-label="Messages">
+            {messages.map((m, i) => (
+              <MessageTurn message={m} key={`${m.id}-${i}`} />
+            ))}
+          </ol>
+        )
+      ) : null}
+    </div>
+  );
+}
+
 function DetailView({
   detail,
   headingRef,
   onBack,
   onPage,
   onRetry,
+  onOpenConversation,
 }: {
   detail: DetailState;
   headingRef: RefObject<HTMLHeadingElement | null>;
   onBack: () => void;
   onPage: (convOffset: number, memOffset: number) => void;
   onRetry: () => void;
+  onOpenConversation: (c: ConversationItem) => void;
 }) {
   const { data, loading, error, notFound } = detail;
   const user = data?.user;
@@ -386,6 +592,13 @@ function DetailView({
           Esc
         </span>
       </button>
+
+      <Crumbs
+        items={[
+          { label: "Users", onClick: onBack },
+          { label: user ? user.display_name || user.email : notFound ? "Not found" : "Loading…" },
+        ]}
+      />
 
       <header className="admin-detail-head">
         <p className="eyebrow">User</p>
@@ -483,17 +696,24 @@ function DetailView({
             ) : (
               <ul className={loading ? "admin-items is-loading" : "admin-items"}>
                 {conv.items.map((c) => (
-                  <li className="admin-item" key={c.id}>
-                    <p className="admin-item-title">{c.title?.trim() || "Untitled"}</p>
-                    <p className="admin-item-meta">
-                      {[
-                        c.source || null,
-                        `${c.message_count} ${c.message_count === 1 ? "message" : "messages"}`,
-                        `Updated ${formatDate(c.updated_at)}`,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
+                  <li className="admin-item admin-item--link" key={c.id}>
+                    <button
+                      type="button"
+                      id={`admin-conv-${c.id}`}
+                      className="admin-row-main"
+                      onClick={() => onOpenConversation(c)}
+                    >
+                      <span className="admin-item-title">{c.title?.trim() || "Untitled"}</span>
+                      <span className="admin-item-meta">
+                        {[
+                          c.source || null,
+                          `${c.message_count} ${c.message_count === 1 ? "message" : "messages"}`,
+                          `Updated ${formatDate(c.updated_at)}`,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </button>
                   </li>
                 ))}
               </ul>
@@ -557,15 +777,21 @@ export default function AdminPage() {
   const [rows, setRows] = useState<Record<string, RowState>>({});
   const [flash, setFlash] = useState("");
   const [detail, setDetail] = useState<DetailState | null>(null);
+  const [conv, setConv] = useState<ConvState | null>(null);
 
   // Mutable bookkeeping that must not trigger renders.
   const tokenRef = useRef<string | null>(null);
   const startedRef = useRef(false);
-  const deepLinkRef = useRef<string | null>(null);
+  const deepLinkRef = useRef<{ user: string; conversation: string | null } | null>(null);
   const viewRef = useRef<{ filter: StatusFilter; offset: number }>({ filter: "all", offset: 0 });
   const listReq = useRef(0);
   const pendingReq = useRef(0);
   const detailReq = useRef(0);
+  const convReq = useRef(0);
+  const detailRef = useRef<DetailState | null>(null);
+  const convRef = useRef<ConvState | null>(null);
+  const convHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const lastConv = useRef<string | null>(null);
   const timers = useRef<Map<string, number>>(new Map());
   const flashTimer = useRef<number | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
@@ -640,9 +866,11 @@ export default function AdminPage() {
     }
     listReq.current++;
     detailReq.current++;
+    convReq.current++;
     setUsers([]);
     setTotal(0);
     setDetail(null);
+    setConv(null);
     setRows({});
     setPendingCount(null);
     setFlash("");
@@ -692,7 +920,8 @@ export default function AdminPage() {
     [escalate],
   );
 
-  const openUser = useCallback(
+  /** Show a user (state only — the URL is the caller's business). */
+  const showUser = useCallback(
     (id: string) => {
       setDetail({
         id,
@@ -703,17 +932,113 @@ export default function AdminPage() {
         error: null,
         notFound: false,
       });
-      setUrlUser(id);
       void loadDetail(id, 0, 0);
     },
     [loadDetail],
   );
 
-  const closeUser = useCallback(() => {
-    detailReq.current++;
-    setDetail(null);
-    setUrlUser(null);
-  }, []);
+  /* ---- one conversation ---- */
+
+  const loadConversation = useCallback(
+    async (userId: string, convId: string) => {
+      const token = tokenRef.current;
+      if (!token) return;
+      const reqId = ++convReq.current;
+      setConv((c) => (c && c.id === convId && c.userId === userId ? { ...c, loading: true, error: null } : c));
+
+      const res = await fetchConversationMessages(userId, convId, token);
+      if (reqId !== convReq.current) return;
+
+      if (!res.ok) {
+        if (escalate(res)) return;
+        setConv((c) =>
+          c && c.id === convId && c.userId === userId
+            ? { ...c, loading: false, error: res.message, notFound: res.kind === "not_found" }
+            : c,
+        );
+        return;
+      }
+      const data = normalizeMessages(res.data);
+      setConv((c) => {
+        if (!c || c.id !== convId || c.userId !== userId) return c;
+        if (!data) {
+          return { ...c, loading: false, error: "aanya sent back something unexpected. Try again." };
+        }
+        return { ...c, loading: false, data, error: null, notFound: false };
+      });
+    },
+    [escalate],
+  );
+
+  const showConversation = useCallback(
+    (userId: string, convId: string, title: string | null) => {
+      setConv({ userId, id: convId, title, loading: true, data: null, error: null, notFound: false });
+      void loadConversation(userId, convId);
+    },
+    [loadConversation],
+  );
+
+  /** Make the on-screen state match the URL (deep link, Back/Forward, or an
+   * in-panel "back" that rewrote the URL). The URL is the source of truth. */
+  const syncFromUrl = useCallback(() => {
+    if (!tokenRef.current) return;
+    const { user, conversation } = readUrl();
+    if (!user) {
+      detailReq.current++;
+      convReq.current++;
+      setDetail(null);
+      setConv(null);
+      return;
+    }
+    if (detailRef.current?.id !== user) showUser(user);
+    if (!conversation) {
+      convReq.current++;
+      setConv(null);
+      return;
+    }
+    const cur = convRef.current;
+    if (!cur || cur.id !== conversation || cur.userId !== user) {
+      showConversation(user, conversation, null);
+    }
+  }, [showUser, showConversation]);
+
+  const openUser = useCallback(
+    (id: string) => {
+      writeUrl(id, null, "push");
+      showUser(id);
+    },
+    [showUser],
+  );
+
+  const openConversation = useCallback(
+    (c: ConversationItem) => {
+      const userId = detailRef.current?.id;
+      if (!userId) return;
+      writeUrl(userId, c.id, "push");
+      showConversation(userId, c.id, c.title);
+    },
+    [showConversation],
+  );
+
+  /** Go up one level ("user" from a conversation, "users" from a user). When
+   * the current history entry was pushed by this page, that is exactly the
+   * browser's own Back; otherwise (deep link) rewrite the URL in place. */
+  const goUp = useCallback(
+    (to: "user" | "users") => {
+      const target = to === "user" ? (detailRef.current?.id ?? readUrl().user) : null;
+      const depth = window.history.state?.[NAV_DEPTH_KEY];
+      if (typeof depth === "number" && depth > 0) {
+        window.history.back(); // popstate -> syncFromUrl
+        return;
+      }
+      writeUrl(target, null, "replace");
+      syncFromUrl();
+    },
+    [syncFromUrl],
+  );
+
+  const closeUser = useCallback(() => goUp("users"), [goUp]);
+  const closeConversation = useCallback(() => goUp("user"), [goUp]);
 
   /* ---- user list ---- */
 
@@ -793,12 +1118,14 @@ export default function AdminPage() {
       }
 
       if (opts.initial && deepLinkRef.current) {
-        const id = deepLinkRef.current;
+        const link = deepLinkRef.current;
         deepLinkRef.current = null;
-        openUser(id);
+        // The URL already says where we are — just show it, don't push again.
+        showUser(link.user);
+        if (link.conversation) showConversation(link.user, link.conversation, null);
       }
     },
-    [escalate, openUser],
+    [escalate, showUser, showConversation],
   );
 
   /* ---- mount: read the token; no token means no API call at all ---- */
@@ -819,35 +1146,67 @@ export default function AdminPage() {
     }
     tokenRef.current = token;
 
-    const wanted = new URLSearchParams(window.location.search).get("user");
-    if (wanted && isPlausibleUserId(wanted)) deepLinkRef.current = wanted;
+    const wanted = readUrl();
+    if (wanted.user) deepLinkRef.current = { user: wanted.user, conversation: wanted.conversation };
 
     void loadList("all", 0, { initial: true });
   }, [loadList]);
 
-  /* ---- Esc closes the detail view; focus follows the selection ---- */
+  /* ---- keep refs current, follow Back/Forward, Esc closes ONE level ---- */
+
+  useEffect(() => {
+    detailRef.current = detail;
+    convRef.current = conv;
+  }, [detail, conv]);
+
+  useEffect(() => {
+    const onPop = () => syncFromUrl();
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [syncFromUrl]);
 
   const selectedId = detail?.id ?? null;
 
   useEffect(() => {
     if (!selectedId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) closeUser();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // Esc on a conversation returns to the user, not all the way out.
+      if (convRef.current) closeConversation();
+      else closeUser();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedId, closeUser]);
+  }, [selectedId, closeUser, closeConversation]);
 
   useEffect(() => {
     if (selectedId) {
       lastSelected.current = selectedId;
-      headingRef.current?.focus();
+      if (!convRef.current) headingRef.current?.focus();
     } else if (lastSelected.current) {
       const id = lastSelected.current;
       lastSelected.current = null;
       focusId(`admin-user-${id}`);
     }
   }, [selectedId]);
+
+  const convId = conv?.id ?? null;
+
+  useEffect(() => {
+    if (convId) {
+      lastConv.current = convId;
+      convHeadingRef.current?.focus();
+    } else if (lastConv.current) {
+      const id = lastConv.current;
+      lastConv.current = null;
+      // Back on the user view: land on the row we came from.
+      window.requestAnimationFrame(() => {
+        const row = document.getElementById(`admin-conv-${id}`);
+        if (row) row.focus();
+        else headingRef.current?.focus();
+      });
+    }
+  }, [convId]);
 
   /* ---- row actions ---- */
 
@@ -1018,13 +1377,27 @@ export default function AdminPage() {
 
       <main id="main" className="admin-page">
         <div className="wrap">
-          {detail ? (
+          {detail && conv ? (
+            <ConversationView
+              conv={conv}
+              userLabel={
+                (conv.data?.user ?? detail.data?.user)?.display_name ||
+                (conv.data?.user ?? detail.data?.user)?.email ||
+                "user"
+              }
+              headingRef={convHeadingRef}
+              onBackToUser={closeConversation}
+              onBackToUsers={closeUser}
+              onRetry={() => void loadConversation(conv.userId, conv.id)}
+            />
+          ) : detail ? (
             <DetailView
               detail={detail}
               headingRef={headingRef}
               onBack={closeUser}
               onPage={(c, m) => void loadDetail(detail.id, c, m)}
               onRetry={() => void loadDetail(detail.id, detail.convOffset, detail.memOffset)}
+              onOpenConversation={openConversation}
             />
           ) : (
             <>

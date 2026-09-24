@@ -340,7 +340,6 @@ def logout(
     from . import server as srv
 
     ip = _client_ip(request)
-    srv._check_lockout(ip)
     supplied = credentials.credentials if credentials else ""
     expected = srv._expected_token()
     if supplied and expected and secrets.compare_digest(supplied, expected):
@@ -353,6 +352,13 @@ def logout(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="server misconfigured: AANYA_API_TOKEN is not set",
             )
+        # Same rule as server._resolve_token: credential first, lockout only
+        # for a token that was actually presented and is wrong.
+        if not supplied:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required"
+            )
+        srv._check_lockout(ip)
         srv._record_auth_failure(ip)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid or missing bearer token")
 

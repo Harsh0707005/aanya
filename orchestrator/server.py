@@ -30,10 +30,17 @@ Endpoints:
     POST /webhook/github  — GitHub push webhook (HMAC auth, no bearer token)
     GET  /                — the aanya PWA (client/index.html + static assets)
 
-Auth: a bearer token in `Authorization: Bearer <token>`, compared in constant
-time against AANYA_API_TOKEN. This endpoint spends real money per call and can
-run shell commands, so it locks out an IP after repeated bad tokens — access
-control alone isn't enough when brute force is expensive.
+Auth: a bearer token in `Authorization: Bearer <token>` — either the master
+token (AANYA_API_TOKEN, compared in constant time) or a live session token.
+This endpoint spends real money per call and can run shell commands, so
+guessing is rate limited — but only guessing. The credential is validated
+FIRST: a valid master/session token is never blocked by, and never even reads,
+the lockout state, so an authenticated caller (admin or not) cannot be 429'd.
+Only a token that was actually PRESENTED and turned out to be wrong counts as
+a failed attempt; after `_MAX_AUTH_FAILURES` of those from one IP, further
+invalid tokens from that IP get 429 + `Retry-After` for the cooldown. A request
+with no Authorization header at all is not a guess: it gets a plain 401 and
+does not count toward the lockout.
 """
 
 import asyncio
@@ -177,20 +184,34 @@ def _expected_token() -> str:
     return os.environ.get("AANYA_API_TOKEN", "").strip()
 
 
+def _lockout_remaining(key: str) -> int:
+    """Whole seconds left on `key`'s lockout, or 0 if it isn't locked."""
+    with _lock:
+        until = _locked_until.get(key, 0.0)
+        if until:
+            left = until - time.monotonic()
+            if left > 0:
+                return int(left) + 1
+    return 0
+
+
 def _check_lockout(key: str) -> None:
     """Raise 429 if `key` (an IP, or an IP/email login-lockout bucket — see
     auth.py) is currently locked out. Split out of the old `_authenticate` so
     the SAME dict-based lockout mechanism (and the SAME dicts — critical so
     existing tests' `srv._auth_failures.clear()` / `srv._locked_until.clear()`
     keeps clearing every lockout bucket, not just the master-token one) can
-    be reused for /auth/login's per-IP and per-email lockout."""
-    with _lock:
-        until = _locked_until.get(key, 0.0)
-        if until and time.monotonic() < until:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="too many failed attempts; try again later",
-            )
+    be reused for /auth/login's per-IP and per-email lockout.
+
+    The 429 says why and carries `Retry-After`, so a client (the admin panel)
+    can tell the person exactly how long to wait instead of guessing."""
+    left = _lockout_remaining(key)
+    if left:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"rate limited: too many invalid token attempts; retry in {left} seconds",
+            headers={"Retry-After": str(left)},
+        )
 
 
 def _record_auth_failure(key: str) -> None:
@@ -212,14 +233,16 @@ def _resolve_token(ip: str, supplied: str) -> auth_store.ResolvedUser:
     site) and the new `_resolved_user` dependency go through, so they can
     never drift apart.
 
-    Preserves the exact previously-observable failure behaviour: locked out
-    -> 429; no valid session AND the master token env var is unset -> 503
-    ("server misconfigured"); no valid session and a wrong/missing token
-    with the master token configured -> 401. A session token is checked
-    independently of the master-token lockout counter and never counts
-    against it.
+    Order matters: the credential is validated BEFORE the lockout is
+    consulted, so a valid token can never be rate limited (the old order
+    checked the lockout first, which let strangers hammering a public
+    endpoint lock a real admin out of their own panel). Failure behaviour:
+      - valid master/session token            -> resolved, lockout never read
+      - no valid credential, token env unset  -> 503 ("server misconfigured")
+      - no Authorization header at all        -> 401, never counted, never 429
+      - a wrong token, IP locked out          -> 429 + Retry-After
+      - a wrong token, IP not locked out      -> 401, counted toward lockout
     """
-    _check_lockout(ip)
     expected = _expected_token()
     if supplied and expected and secrets.compare_digest(supplied, expected):
         return auth_store.owner_resolved_user()
@@ -234,6 +257,16 @@ def _resolve_token(ip: str, supplied: str) -> auth_store.ResolvedUser:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="server misconfigured: AANYA_API_TOKEN is not set",
         )
+    if not supplied:
+        # Not a brute-force attempt — nothing was guessed, so it neither counts
+        # toward the lockout nor is refused by it. (Counting these is what let
+        # five anonymous requests lock the whole IP out.)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    _check_lockout(ip)
     _record_auth_failure(ip)
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -473,6 +506,9 @@ app.add_middleware(
     ],
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    # The website (a different origin) reads Retry-After off a 429 to tell the
+    # person how long to wait; browsers hide it from fetch() unless exposed.
+    expose_headers=["Retry-After"],
 )
 
 
@@ -1320,7 +1356,11 @@ def device_unregister(
 
 @app.exception_handler(HTTPException)
 def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
+    # Forward exc.headers: Retry-After on a 429 and WWW-Authenticate on a 401
+    # are part of the response contract, and JSONResponse drops them otherwise.
+    return JSONResponse(
+        status_code=exc.status_code, content={"error": exc.detail}, headers=exc.headers
+    )
 
 
 # The PWA client (Next.js static export when available; legacy client/

@@ -94,6 +94,11 @@ export default function AccountPage() {
               <DesktopHandoff token={session.token} />
 
               <div className="account-actions">
+                {session.user.is_admin ? (
+                  <a className="btn btn-ghost" href="/admin">
+                    Admin panel
+                  </a>
+                ) : null}
                 <a className="btn btn-ghost" href="/download">
                   Download
                 </a>

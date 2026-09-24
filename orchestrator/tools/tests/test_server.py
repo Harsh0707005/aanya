@@ -73,12 +73,52 @@ def test_unset_token_fails_closed(client, monkeypatch):
 
 
 def test_lockout_after_repeated_bad_tokens(client):
+    """Guessing wrong bearer tokens is still rate limited (429 + Retry-After)."""
     c, srv = client
     ip = _ip(6)
     for _ in range(srv._MAX_AUTH_FAILURES):
         assert c.post("/ask", json={"text": "x"}, headers={"Authorization": "Bearer bad", **ip}).status_code == 401
-    # Locked now — and the CORRECT token must not bypass the lockout.
-    assert c.post("/ask", json={"text": "x"}, headers={**GOOD, **ip}).status_code == 429
+    r = c.post("/ask", json={"text": "x"}, headers={"Authorization": "Bearer bad", **ip})
+    assert r.status_code == 429
+    assert "rate limited" in r.json()["error"]
+    assert "retry in" in r.json()["error"]
+    assert 0 < int(r.headers["Retry-After"]) <= srv._AUTH_LOCKOUT_SECONDS
+
+
+def test_valid_master_token_is_never_locked_out(client):
+    """A valid credential is validated BEFORE the lockout is consulted, so
+    strangers guessing from the same IP cannot lock the real caller out."""
+    c, srv = client
+    ip = _ip(8)
+    for _ in range(srv._MAX_AUTH_FAILURES * 2):
+        c.post("/ask", json={"text": "x"}, headers={"Authorization": "Bearer bad", **ip})
+    assert srv._locked_until  # the IP really is locked for bad tokens
+    assert c.post("/ask", json={"text": "x"}, headers={**GOOD, **ip}).status_code == 200
+    assert c.get("/tasks", headers={**GOOD, **ip}).status_code == 200
+
+
+def test_missing_token_never_counts_toward_lockout(client):
+    """No Authorization header is not a brute-force attempt: always a plain
+    401, never a 429 — the live bug was 5 anonymous requests locking an IP."""
+    c, srv = client
+    ip = _ip(9)
+    codes = [c.get("/tasks", headers=ip).status_code for _ in range(15)]
+    assert codes == [401] * 15
+    assert c.post("/ask", json={"text": "x"}, headers=ip).status_code == 401
+    assert not srv._auth_failures.get("10.0.0.9")
+    assert not srv._locked_until
+    assert c.get("/tasks", headers=ip).json()["error"] == "authentication required"
+    # ...and the real token still works from that IP afterwards.
+    assert c.get("/tasks", headers={**GOOD, **ip}).status_code == 200
+
+
+def test_missing_token_from_a_locked_ip_is_still_401(client):
+    c, srv = client
+    ip = _ip(10)
+    for _ in range(srv._MAX_AUTH_FAILURES):
+        c.get("/tasks", headers={"Authorization": "Bearer bad", **ip})
+    assert c.get("/tasks", headers={"Authorization": "Bearer bad", **ip}).status_code == 429
+    assert c.get("/tasks", headers=ip).status_code == 401
 
 
 def test_authenticated_requests_are_not_rate_limited(client):

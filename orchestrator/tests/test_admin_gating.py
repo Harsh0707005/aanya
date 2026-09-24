@@ -388,3 +388,97 @@ def test_owner_is_admin_and_master_token_lists_users(client):
     assert who.status_code == 200
     assert who.json()["user"]["is_admin"] is True
     assert who.json()["auth"] == "master"
+
+
+# ---------------------------------------------------------------------
+# reading a user's conversation
+# ---------------------------------------------------------------------
+
+
+@requires_db
+def test_admin_reads_a_users_conversation_and_ownership_is_enforced(client, created_emails):
+    c, _srv = client
+    from orchestrator import conversations, logging_store, user_scope
+
+    email_a = _fresh_email("reada")
+    email_b = _fresh_email("readb")
+    created_emails.extend([email_a, email_b])
+    uid_a = uuid.UUID(_signup(c, email_a, headers=_ip(10)).json()["user"]["id"])
+    uid_b = uuid.UUID(_signup(c, email_b, headers=_ip(11)).json()["user"]["id"])
+
+    marker = f"ADMINREAD-{uuid.uuid4().hex[:8]}"
+    convo_ids: list[str] = []
+    exchange_ids: list[int] = []
+    try:
+        with user_scope.acting_as(uid_a):
+            cid = conversations.create_conversation("admin read test", source="test")
+        assert cid is not None
+        convo_ids.append(cid)
+        eid = logging_store.log_exchange(
+            "test", "test-model", f"question {marker}", f"answer {marker}", conversation_id=cid
+        )
+        assert eid is not None
+        exchange_ids.append(eid)
+
+        r = c.get(f"/admin/users/{uid_a}/conversations/{cid}/messages", headers=GOOD)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["user"]["id"] == str(uid_a)
+        assert body["conversation"]["id"] == cid
+        assert body["conversation"]["title"] == "admin read test"
+        assert body["conversation"]["message_count"] == 1
+        assert body["conversation"]["total_messages"] == 1
+        assert len(body["messages"]) == 1
+        msg = body["messages"][0]
+        assert msg["query"] == f"question {marker}"
+        assert msg["response"] == f"answer {marker}"
+        assert msg["created_at"]
+
+        # Ownership: the same conversation id under the OTHER user is a 404 —
+        # never a cross-user read (conversation_exchanges alone is unscoped).
+        wrong = c.get(f"/admin/users/{uid_b}/conversations/{cid}/messages", headers=GOOD)
+        assert wrong.status_code == 404
+        assert wrong.json()["error"] == "conversation not found"
+        assert marker not in wrong.text
+
+        # unknown user / malformed user id / unknown conversation → 404
+        assert c.get(f"/admin/users/{uuid.uuid4()}/conversations/{cid}/messages", headers=GOOD).status_code == 404
+        assert c.get(f"/admin/users/not-a-uuid/conversations/{cid}/messages", headers=GOOD).status_code == 404
+        assert c.get(f"/admin/users/{uid_a}/conversations/nope/messages", headers=GOOD).status_code == 404
+
+        # Voice day-groups are synthetic: an explicit, honest 404 and no read.
+        day = c.get(f"/admin/users/{uid_a}/conversations/day:2026-01-01/messages", headers=GOOD)
+        assert day.status_code == 404
+        assert "day-groups" in day.json()["error"]
+
+        # ...and the user's listing says day-groups are excluded, and lists
+        # only real conversations (no "day:" ids).
+        listing = c.get(f"/admin/users/{uid_a}", headers=GOOD).json()["conversations"]
+        assert listing["day_groups"] == "excluded"
+        assert all(not str(x["id"]).startswith("day:") for x in listing["items"])
+    finally:
+        import psycopg
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+            with conn.cursor() as cur:
+                if exchange_ids:
+                    cur.execute("DELETE FROM exchanges WHERE id = ANY(%s)", (exchange_ids,))
+                if convo_ids:
+                    cur.execute("DELETE FROM conversations WHERE id = ANY(%s)", (convo_ids,))
+            conn.commit()
+
+
+@requires_db
+def test_conversation_messages_require_admin(client, created_emails):
+    c, _srv = client
+    email = _fresh_email("readnoadmin")
+    created_emails.append(email)
+    r = _signup(c, email, headers=_ip(12))
+    user_id = r.json()["user"]["id"]
+    assert c.post(f"/admin/users/{user_id}/approve", headers=GOOD).status_code == 200
+    token = c.post(
+        "/auth/login", json={"email": email, "password": "hunter2222"}, headers=_ip(12)
+    ).json()["token"]
+    url = f"/admin/users/{user_id}/conversations/anything/messages"
+    assert c.get(url).status_code == 401
+    assert c.get(url, headers={"Authorization": f"Bearer {token}"}).status_code == 403

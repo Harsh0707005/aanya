@@ -353,16 +353,57 @@ def test_logout_master_token_has_no_session_to_revoke(client):
 
 
 @requires_db
+def test_valid_session_token_is_not_locked_out_by_bad_tokens_from_same_ip(client, created_emails):
+    """The live bug: an IP that had accumulated bad/missing tokens locked a
+    real admin out of their own panel. A valid session (and the master token)
+    must still get 200 from an IP that is locked out for guessing."""
+    c, srv = client
+    email = _fresh_email("nolockout")
+    created_emails.append(email)
+    token = _signup_then_login(c, email, headers=_ip(20))["token"]
+    session = {"Authorization": f"Bearer {token}"}
+
+    ip = _ip(20)
+    for _ in range(srv._MAX_AUTH_FAILURES * 2):
+        c.get("/tasks", headers={"Authorization": "Bearer definitely-wrong", **ip})
+    assert c.get("/tasks", headers={"Authorization": "Bearer definitely-wrong", **ip}).status_code == 429
+
+    assert c.get("/tasks", headers={**session, **ip}).status_code == 200
+    assert c.get("/auth/whoami", headers={**session, **ip}).status_code == 200
+    assert c.get("/tasks", headers={**GOOD, **ip}).status_code == 200
+
+
+@requires_db
+def test_admin_panel_never_429s_an_authenticated_admin(client):
+    c, srv = client
+    ip = _ip(21)
+    for _ in range(srv._MAX_AUTH_FAILURES * 2):
+        c.get("/admin/users", headers={"Authorization": "Bearer nope", **ip})
+    assert c.get("/admin/users", headers={"Authorization": "Bearer nope", **ip}).status_code == 429
+    assert c.get("/admin/users", headers={**GOOD, **ip}).status_code == 200
+
+
+@requires_db
+def test_anonymous_requests_do_not_lock_out_the_admin_panel(client):
+    """15 unauthenticated calls (what the panel's early, pre-token requests
+    look like) → 401 every time, never 429."""
+    c, _srv = client
+    codes = [c.get("/admin/users", headers=_ip(22)).status_code for _ in range(15)]
+    assert codes == [401] * 15
+
+
+@requires_db
 def test_login_lockout_429_after_repeated_failures(client, created_emails):
     c, srv = client
     email = _fresh_email("lockout")
     created_emails.append(email)
     _signup_then_login(c, email, password="hunter2222", headers=_ip(9))
 
-    last = None
+    # Every failure up to and including the one that TRIPS the lockout still
+    # reports itself as a plain 401; the next attempt is the first 429.
     for _ in range(srv._MAX_AUTH_FAILURES):
-        last = c.post("/auth/login", json={"email": email, "password": "wrongwrong"}, headers=_ip(9))
-    assert last.status_code == 401  # the failure that TRIPS the lockout still reports itself
+        r = c.post("/auth/login", json={"email": email, "password": "wrongwrong"}, headers=_ip(9))
+        assert r.status_code == 401
 
     locked = c.post("/auth/login", json={"email": email, "password": "wrongwrong"}, headers=_ip(9))
     assert locked.status_code == 429

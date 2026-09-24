@@ -83,6 +83,33 @@ export type UserDetail = {
   memories: Paged<MemoryItem>;
 };
 
+/** One turn of a conversation, in the same shape the PWA's own
+ * `GET /conversations/{id}/messages` returns (the server reuses its formatter).
+ * `interrupted` marks a turn that was sent but never answered (the app was
+ * closed mid-reply): it has the user's text and an empty `response`. */
+export type ConversationMessage = {
+  id: number | string;
+  query: string;
+  response: string;
+  created_at: string | null;
+  interrupted?: boolean;
+};
+
+export type ConversationSummary = {
+  id: string;
+  title: string | null;
+  source: string | null;
+  updated_at: string | null;
+  message_count: number;
+  total_messages: number;
+};
+
+export type ConversationMessages = {
+  user: AdminUser;
+  conversation: ConversationSummary;
+  messages: ConversationMessage[];
+};
+
 export type ActionResponse = {
   ok?: boolean;
   event?: string;
@@ -188,12 +215,20 @@ export async function adminRequest<T>(
     };
   }
   if (status === 429) {
+    // The server sends Retry-After (seconds) with an honest reason; use it so
+    // the person knows how long to wait instead of guessing "a few minutes".
+    const secs = Number.parseInt(res.headers.get("Retry-After") ?? "", 10);
+    const wait =
+      Number.isFinite(secs) && secs > 0
+        ? secs >= 90
+          ? `about ${Math.ceil(secs / 60)} minutes`
+          : `${secs} seconds`
+        : "a few minutes";
     return {
       ok: false,
       kind: "rate_limit",
       status,
-      message:
-        "aanya is asking you to slow down. Try again in a few minutes.",
+      message: `aanya is asking you to slow down. Try again in ${wait}.`,
     };
   }
   if (status >= 500) {
@@ -212,6 +247,22 @@ export async function adminRequest<T>(
   };
 }
 
+/**
+ * Read one of a user's conversations. Goes through `adminRequest`, so it keeps
+ * the same no-store + error-mapping behaviour as every other admin call, and
+ * nothing is persisted anywhere: the messages live only in React state.
+ */
+export function fetchConversationMessages(
+  userId: string,
+  conversationId: string,
+  token: string,
+): Promise<AdminResult<ConversationMessages>> {
+  return adminRequest<ConversationMessages>(
+    `/admin/users/${encodeURIComponent(userId)}/conversations/${encodeURIComponent(conversationId)}/messages`,
+    token,
+  );
+}
+
 /* ---- formatting ---- */
 
 export function formatDate(iso?: string | null): string {
@@ -222,6 +273,19 @@ export function formatDate(iso?: string | null): string {
     year: "numeric",
     month: "short",
     day: "numeric",
+  });
+}
+
+export function formatDateTime(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
   });
 }
 
@@ -240,5 +304,12 @@ export function statusLabel(status: string): string {
 
 /** ids go into a URL path, so only accept what a uuid/slug could contain. */
 export function isPlausibleUserId(id: string): boolean {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(id);
+}
+
+/** Same idea for conversation ids (uuid hex). Synthetic `day:` voice groups
+ * contain a colon and are deliberately NOT plausible: the server can't read
+ * them, so a `?conversation=day:…` link is ignored rather than shown as a 404. */
+export function isPlausibleConversationId(id: string): boolean {
   return /^[A-Za-z0-9_-]{1,64}$/.test(id);
 }
