@@ -51,12 +51,15 @@ class Tool:
     #   "either"  — meaningful on both; the user's Mac is preferred when a
     #               device is connected (run_shell / terminal).
     #
-    # `bridgeable` is the second half of the same decision: True means the
-    # shell bridge can actually carry this call (today: run_shell and
-    # terminal action='run'). A device-purpose tool that is NOT bridgeable
-    # is refused with a clear "nothing was run on the server" message rather
-    # than degraded — the bridge only carries shell today; screen/AX/etc.
-    # are a deliberately out-of-scope follow-on.
+    # `bridgeable` is the second half of the same decision, for the LEGACY
+    # reverse-SSH shell bridge only: True means that bridge can carry this call
+    # (run_shell and terminal action='run'). The app-native device link instead
+    # gates on the capabilities the Mac advertises in its hello frame — a tool
+    # name, or `family:<name>` covering every tool that shares a `family` — and
+    # finishes each Mac-purposed tool with a device_exec executor (the Mac
+    # captures/reads/browses, the brain analyses). A device-purpose tool the
+    # connected device cannot carry is refused with a clear "nothing was run on
+    # the server" message rather than degraded.
     runs_on: str = "server"  # "server" | "device" | "either"
     bridgeable: bool = False
 

@@ -14,7 +14,16 @@ _SELECT_INTENT = (
 )
 
 
-def _screen_capture(question: str = "", region: str = "full") -> str:
+def effective_region(question: str = "", region: str = "full") -> str:
+    """The region a screen_capture call should actually use.
+
+    Kept in ONE place because two paths need the identical safety net: the
+    local handler (brain on the Mac) and the device executor
+    (``device_exec.execute_screen_capture``, brain on the server, capture on
+    the Mac). A region other than 'full' is honoured only when the question
+    shows the user genuinely asked to select something — otherwise it is
+    downgraded to a full capture, so a stray region choice never pops the
+    disruptive crosshair on a plain "what is this"."""
     region = (region or "full").strip().lower()
     if region != "full":
         q = (question or "").lower()
@@ -22,7 +31,11 @@ def _screen_capture(question: str = "", region: str = "full") -> str:
             # Model asked for a region without the user actually asking to
             # select one — don't interrupt them with the crosshair.
             region = "full"
-    return capture_and_analyze(question=question, region=region)
+    return region
+
+
+def _screen_capture(question: str = "", region: str = "full") -> str:
+    return capture_and_analyze(question=question, region=effective_region(question, region))
 
 
 register(

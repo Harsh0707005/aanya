@@ -62,38 +62,31 @@ def _preview(text: str) -> str:
     return t[:_BODY_PREVIEW] + f"\n… (truncated, {len(t)} chars total)"
 
 
-def _web_api_call(
-    url: str,
-    method: str = "GET",
-    headers: dict | None = None,
-    body: str = "",
-    csrf_from_cookie: str = "",
-    host: str = "",
-    allow_no_session: bool = False,
-) -> str:
+def validate_request(url: str, method: str) -> tuple[str, str, str | None]:
+    """(url, METHOD, error). Shared so both paths reject the same inputs."""
     u = (url or "").strip()
     if not u.lower().startswith(("http://", "https://")):
-        return "error: 'url' must be a full http(s) URL."
+        return u, "", "error: 'url' must be a full http(s) URL."
     m = (method or "GET").strip().upper()
     if m not in _METHODS:
-        return f"error: unsupported method {method!r}. Use one of {', '.join(sorted(_METHODS))}."
+        return u, m, f"error: unsupported method {method!r}. Use one of {', '.join(sorted(_METHODS))}."
+    return u, m, None
 
-    target_host = site_memory.host_of(host) if host else site_memory.host_of(u)
 
-    # --- attach the live browser session -----------------------------------
-    if not browser_mcp.cdp_alive():
-        return (
-            "error: the automation browser isn't running, so there's no session to use. "
-            "Start it and sign into the site first, then retry — or do this through the browser UI."
-        )
-    cookies = browser_mcp.session_cookies(target_host)
-    if not cookies and not allow_no_session:
-        return (
-            f"error: no live session for {target_host} in the automation browser (not signed in, "
-            "or the session expired). Sign in there once in the browser UI, then retry. If this is "
-            "a public endpoint that needs no login, pass allow_no_session=true."
-        )
+def no_session_error(target_host: str) -> str:
+    return (
+        f"error: no live session for {target_host} in the automation browser (not signed in, "
+        "or the session expired). Sign in there once in the browser UI, then retry. If this is "
+        "a public endpoint that needs no login, pass allow_no_session=true."
+    )
 
+
+def build_request_headers(cookies: dict[str, str], csrf_from_cookie: str = "",
+                          headers: dict | None = None) -> dict[str, str]:
+    """The exact request headers for a replay — UA, Accept, the live Cookie,
+    the csrf-token rule, and caller headers (minus any Cookie). Shared by the
+    local path and the device path (which sends the same headers, but from the
+    Mac). The returned dict contains the session cookie: never print it."""
     req_headers = {
         "User-Agent": _UA,
         "Accept": "application/json, text/plain, */*",
@@ -111,24 +104,49 @@ def _web_api_call(
         if str(k).strip().lower() == "cookie":
             continue
         req_headers[str(k)] = str(v)
+    return req_headers
 
-    data = body.encode("utf-8") if (body and m in _CHANGING) else None
 
-    try:
-        resp = requests.request(
-            m, u, headers=req_headers, data=data, timeout=_TIMEOUT, allow_redirects=False
-        )
-    except requests.Timeout:
-        return f"error: request to {target_host} timed out after {_TIMEOUT}s. Try once more or use the browser UI."
-    except requests.RequestException as exc:
-        return f"error: request failed: {exc}"
+def request_body(body: str, method: str):
+    return body.encode("utf-8") if (body and method in _CHANGING) else None
 
-    status = resp.status_code
-    attached = f"(session: {len(cookies)} cookie(s) attached for {target_host})"
 
-    # --- classify -----------------------------------------------------------
+def timeout_error(target_host: str) -> str:
+    return f"error: request to {target_host} timed out after {_TIMEOUT}s. Try once more or use the browser UI."
+
+
+def _header(headers, name: str) -> str:
+    """Case-insensitive header lookup over a plain dict or a requests mapping."""
+    want = name.lower()
+    for k, v in (headers or {}).items():
+        if str(k).lower() == want:
+            return str(v)
+    return ""
+
+
+def classify_response(
+    m: str,
+    u: str,
+    target_host: str,
+    status: int,
+    headers,
+    body_text: str,
+    cookies_count: int,
+    json_loader=None,
+) -> str:
+    """Turn an HTTP response into what the model is told: authwall / rate-limit
+    / auth-failure guidance, or the (pretty-printed, truncated) body with the
+    verify-the-write note. Pure — shared by the local path and the device path
+    (where the request was made ON the Mac and only status/headers/body came
+    back). Only the COUNT of session cookies is ever mentioned, never a value.
+
+    ``json_loader`` (optional) parses the JSON body; default json.loads on
+    ``body_text``. The local path passes ``resp.json`` so behaviour there is
+    exactly what it always was."""
+    attached = f"(session: {cookies_count} cookie(s) attached for {target_host})"
+
     if 300 <= status < 400:
-        loc = resp.headers.get("Location", "")
+        loc = _header(headers, "Location")
         if any(frag in loc.lower() for frag in _AUTHWALL):
             return (
                 f"session expired / blocked: {m} {u} redirected ({status}) to a login or checkpoint "
@@ -147,15 +165,16 @@ def _web_api_call(
             f"{status} {'unauthorized' if status == 401 else 'forbidden'}: {m} {u}. {attached}\n"
             "Likely a missing/expired auth header (e.g. a csrf-token — pass csrf_from_cookie), an "
             "expired session, or the endpoint is protected. Make ONE corrected attempt, then fall "
-            "back to the browser UI — don't hammer it.\nbody: " + _preview(resp.text)
+            "back to the browser UI — don't hammer it.\nbody: " + _preview(body_text)
         )
 
-    body_text = _preview(resp.text)
+    shown = _preview(body_text)
     # Pretty-print JSON so the model can read the shape; fall back to raw text.
-    ctype = resp.headers.get("Content-Type", "")
+    ctype = _header(headers, "Content-Type")
     if "json" in ctype.lower():
         try:
-            body_text = _preview(json.dumps(resp.json(), indent=2)[: _BODY_PREVIEW * 2])
+            loaded = json_loader() if json_loader is not None else json.loads(body_text)
+            shown = _preview(json.dumps(loaded, indent=2)[: _BODY_PREVIEW * 2])
         except ValueError:
             pass
 
@@ -164,7 +183,57 @@ def _web_api_call(
     note = "" if ok else "\nThis is a non-2xx response — read the body; don't assume it worked."
     if ok and m in _CHANGING:
         note = "\nWrite succeeded at the HTTP level — now VERIFY the actual effect (the change is real), don't just trust the 2xx."
-    return f"{status} {verb} — {m} {u} {attached}{note}\nbody:\n{body_text}"
+    return f"{status} {verb} — {m} {u} {attached}{note}\nbody:\n{shown}"
+
+
+def _web_api_call(
+    url: str,
+    method: str = "GET",
+    headers: dict | None = None,
+    body: str = "",
+    csrf_from_cookie: str = "",
+    host: str = "",
+    allow_no_session: bool = False,
+) -> str:
+    u, m, err = validate_request(url, method)
+    if err:
+        return err
+
+    target_host = site_memory.host_of(host) if host else site_memory.host_of(u)
+
+    # A remote brain has no browser session of its own — replaying "the user's
+    # session" from the server would be both wrong and a different IP. This is
+    # a Mac-purposed tool; routed to the device it goes through device_exec.
+    refusal = browser_mcp.server_browser_refusal()
+    if refusal:
+        return refusal
+
+    # --- attach the live browser session -----------------------------------
+    if not browser_mcp.cdp_alive():
+        return (
+            "error: the automation browser isn't running, so there's no session to use. "
+            "Start it and sign into the site first, then retry — or do this through the browser UI."
+        )
+    cookies = browser_mcp.session_cookies(target_host)
+    if not cookies and not allow_no_session:
+        return no_session_error(target_host)
+
+    req_headers = build_request_headers(cookies, csrf_from_cookie, headers)
+    data = request_body(body, m)
+
+    try:
+        resp = requests.request(
+            m, u, headers=req_headers, data=data, timeout=_TIMEOUT, allow_redirects=False
+        )
+    except requests.Timeout:
+        return timeout_error(target_host)
+    except requests.RequestException as exc:
+        return f"error: request failed: {exc}"
+
+    return classify_response(
+        m, u, target_host, resp.status_code, resp.headers, resp.text, len(cookies),
+        json_loader=resp.json,
+    )
 
 
 register(
@@ -220,6 +289,12 @@ register(
             "required": ["url"],
         },
         handler=_web_api_call,
+        # The request is made FROM THE USER'S MAC with their live session — a
+        # remote brain must never replay that session from the server's IP.
+        # Routed to the device (see device_exec.execute_web_api_call), never
+        # run on the server.
+        runs_on="device",
+        bridgeable=False,
         # Uses the one shared browser session (its cookies) and performs outward
         # writes — keep it off the parallel path, and group it with the browser
         # family so it unlocks alongside web_api_probe / browser_* schemas.

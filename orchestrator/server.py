@@ -327,20 +327,47 @@ def _ws_token(websocket: WebSocket) -> str:
     return (websocket.query_params.get("token") or "").strip()
 
 
-def headless_excluded_tools() -> set[str]:
+def headless_excluded_tools(*, assume_no_device: bool = False) -> set[str]:
     """Tools that cannot work on this host, excluded so they fail clearly up
     front instead of erroring confusingly mid-task.
 
-    A server has no screen, so screen_capture is meaningless there. Detected
-    via ``device_routing.brain_is_remote()`` — the SAME signal the device-
-    routing layer uses to decide whether to send Mac-intended tools over
-    the bridge — so the two can never drift (AANYA_HEADLESS override, else
-    ``sys.platform != "darwin"``). Defined in device_routing rather than
-    here so that module stays free of a server.py import cycle.
+    A server has no screen, so on its own screen_capture is meaningless here.
+    Detected via ``device_routing.brain_is_remote()`` — the SAME signal the
+    device-routing layer uses to decide whether to send Mac-intended tools
+    over the device link — so the two can never drift (AANYA_HEADLESS
+    override, else ``sys.platform != "darwin"``). Defined in device_routing
+    rather than here so that module stays free of a server.py import cycle.
+
+    But a connected Mac CAN carry screen_capture (it captures there and ships
+    the pixels up for analysis on the brain), so it is stripped ONLY when the
+    brain is remote AND no live device for the CURRENT user
+    (``user_scope.effective_user_id()``) can carry the real registered tool.
+    Cheap (an in-memory registry read) and it never raises: any failure
+    defaults to the old behaviour — exclude it.
+
+    ``assume_no_device=True`` skips the device lookup and reports the
+    no-device answer. ``/health`` uses it: that endpoint is unauthenticated and
+    has no user context, so it must not (and cannot) say anything about one
+    user's devices; it reports what this HOST can do on its own.
     """
     from .device_routing import brain_is_remote
 
-    return {"screen_capture"} if brain_is_remote() else set()
+    if not brain_is_remote():
+        return set()
+    if not assume_no_device:
+        try:
+            from . import device_routing
+            from .device_registry import registry as _device_registry
+            from .tools import registry as _tool_registry
+
+            tool = _tool_registry._REGISTRY.get("screen_capture")
+            if tool is not None:
+                live = _device_registry.list_live(str(user_scope.effective_user_id()))
+                if any(device_routing.device_can_carry(d, tool) for d in live):
+                    return set()
+        except Exception:
+            pass
+    return {"screen_capture"}
 
 
 class AttachmentMeta(BaseModel):
@@ -548,7 +575,7 @@ def health() -> dict:
     return {
         "status": "ok",
         "platform": sys.platform,
-        "excluded_tools": sorted(headless_excluded_tools()),
+        "excluded_tools": sorted(headless_excluded_tools(assume_no_device=True)),
         "database": bool(os.environ.get("DATABASE_URL")),
         "started_at": _STARTED_AT,
         "commit": _git_commit(),

@@ -50,15 +50,55 @@ _NO_DEVICE_REFUSAL = (
     "then retry."
 )
 
-# Mac-purposed tools the app link does not yet carry. Surfaced in the prompt
-# block so the model says so instead of pretending.
+# Mac-purposed tools NO device carries yet (the Mac side has no handler for
+# them), regardless of what it advertises. Surfaced in the prompt block so the
+# model says so instead of pretending. Tools the Mac DOES implement
+# (screen_capture, desktop_control, view_image, browser_*, …) are not listed
+# here — device_prompt_block works out per-turn which of those the connected
+# device(s) actually advertise, so an older app that lacks one is still
+# reported as unreachable.
 _NOT_YET_REACHABLE = (
-    "desktop_control",
-    "screen_capture",
     "contacts_integration",
     "whatsapp_local",
     "teams_local",
 )
+
+# Brain tool name -> the ``device_exec`` function that runs it on the Mac and
+# finishes it here. THE mapping table for the brain/hands split: every Mac-
+# purposed tool the app link can carry beyond a plain shell command appears
+# here, and each entry says (in device_exec) which wire tools it calls and what
+# is finished server-side (vision analysis, parsing, classification).
+#
+#   tool              wire tool(s) it calls on the Mac      finished on the brain
+#   ----------------  ------------------------------------  ---------------------------
+#   screen_capture    screen_capture                        vision analysis
+#   view_image        view_image                            vision analysis
+#   image_locate      image_locate | view_image (video)     coarse-to-fine locate + vision
+#   desktop_control   local_tool(desktop_control)           — (Mac runs the action)
+#   browser_connect   browser_ensure                        —
+#   browser_vision    browser_mcp(screenshot) +             vision analysis
+#                     browser_read_file + browser_mcp(evaluate)
+#   web_api_probe     browser_mcp(network log)              parse / rank / mask
+#   web_api_call      browser_cookies + http_request        classify the response
+#   <any browser_*>   browser_mcp(name=<tool>)              site memory + truncation
+#                     (every remaining family "browser" tool)
+#
+# Values are attribute names on ``device_exec`` resolved lazily so importing
+# this module never imports the (heavier) executors.
+DEVICE_EXECUTORS: dict[str, str] = {
+    "screen_capture": "execute_screen_capture",
+    "view_image": "execute_view_image",
+    "image_locate": "execute_image_locate",
+    "desktop_control": "execute_desktop_control",
+    "browser_connect": "execute_browser_connect",
+    "browser_vision": "execute_browser_vision",
+    "web_api_probe": "execute_web_api_probe",
+    "web_api_call": "execute_web_api_call",
+}
+# Family whose remaining members (the mounted Playwright-MCP tools) all go
+# through the one generic executor.
+_BROWSER_MCP_FAMILY = "browser"
+_BROWSER_MCP_EXECUTOR = "execute_browser_mcp_tool"
 
 
 @dataclass(frozen=True)
@@ -138,7 +178,10 @@ def device_can_carry(device: DeviceInfo | object, tool: Tool | object) -> bool:
     """Whether ``device`` can execute ``tool`` over its transport.
 
     - A device with a non-empty advertised ``capabilities`` list can carry
-      tool T iff ``T.name`` is in that list (the app-link hello frame).
+      tool T iff ``T.name`` is in that list (the app-link hello frame) OR T
+      belongs to a family F (``Tool.family``) and the list contains
+      ``"family:F"`` — one string covers a whole group of tools designed to be
+      used together (the ~25 browser_* tools), instead of advertising each.
     - A legacy ssh device (empty capabilities) can carry it iff
       ``tool.bridgeable`` is True — same rule as before the app link existed.
     """
@@ -147,7 +190,10 @@ def device_can_carry(device: DeviceInfo | object, tool: Tool | object) -> bool:
         return False
     caps = tuple(getattr(device, "capabilities", ()) or ())
     if caps:
-        return tool_name in caps
+        if tool_name in caps:
+            return True
+        family = (getattr(tool, "family", None) or "").strip()
+        return bool(family) and f"family:{family}" in caps
     return bool(getattr(tool, "bridgeable", False))
 
 
@@ -165,10 +211,11 @@ def _capability_refusal(tool: Tool | object, device: DeviceInfo | object) -> str
             "list), which only carries shell commands."
         )
     return (
-        f"error: `{tool_name}` must run on the user's own Mac, but it "
-        "cannot yet be reached from the server (the device bridge only "
-        "carries shell commands today). Nothing was run on the server. "
-        f"{cap_note} Ask the user to run this from the aanya desktop app on "
+        f"error: `{tool_name}` must run on the user's own Mac, but the "
+        "connected device does not advertise support for it (the app on their "
+        "Mac may be an older version, or the capability is not available "
+        "there). Nothing was run on the server. "
+        f"{cap_note} Ask the user to update/restart the aanya desktop app on "
         "their Mac, or use device_remote(action='run', command=...) for a "
         "shell equivalent if one exists."
     )
@@ -360,6 +407,54 @@ def _format_link_text_result(result: dict) -> str:
     return str(text)
 
 
+# Playwright-MCP tools are addressed on the wire as ONE tool, browser_mcp,
+# with the real tool name inside the arguments. These brain tools are NOT
+# Playwright tools even though they share the browser_ prefix / family.
+_NOT_PLAYWRIGHT = frozenset({"browser_connect", "browser_vision"})
+
+
+def wire_call(tool_name: str, args: dict | None = None) -> tuple[str, dict]:
+    """The ONE place a brain tool call is translated into a device-link wire
+    call: ``(wire_tool_name, wire_args)``.
+
+      desktop_control     -> local_tool    {name: desktop_control, arguments: args}
+      browser_connect     -> browser_ensure {relaunch?}
+      browser_<playwright> -> browser_mcp   {name: <tool>, arguments: args}
+      anything else       -> unchanged (run_shell, terminal, screen_capture,
+                             view_image, image_locate, and the wire-only
+                             browser_read_file / browser_cookies / http_request)
+    """
+    a = dict(args or {})
+    if tool_name == "desktop_control":
+        return "local_tool", {"name": "desktop_control", "arguments": a}
+    if tool_name == "browser_connect":
+        return "browser_ensure", ({"relaunch": True} if a.get("relaunch") else {})
+    if tool_name.startswith("browser_") and tool_name not in _NOT_PLAYWRIGHT and tool_name not in {
+        "browser_ensure", "browser_mcp", "browser_cookies", "browser_read_file",
+    }:
+        return "browser_mcp", {"name": tool_name, "arguments": a}
+    return tool_name, a
+
+
+def executor_for(tool: Tool | object):
+    """The ``device_exec`` executor ``(device, arguments) -> str`` for a tool
+    that needs more than a plain text round trip, or None if the generic
+    text-payload path applies. See DEVICE_EXECUTORS for the table."""
+    name = (getattr(tool, "name", None) or "").strip()
+    fn_name = DEVICE_EXECUTORS.get(name)
+    if fn_name is None:
+        family = (getattr(tool, "family", None) or "").strip()
+        if family == _BROWSER_MCP_FAMILY and name.startswith("browser_"):
+            from . import device_exec
+
+            fn = getattr(device_exec, _BROWSER_MCP_EXECUTOR)
+            return lambda device, arguments: fn(device, name, arguments)
+        return None
+    from . import device_exec
+
+    return getattr(device_exec, fn_name)
+
+
 def execute_on_device(
     tool: Tool,
     arguments: dict,
@@ -447,8 +542,15 @@ def execute_on_device(
         return _post_bridge_run(device, command, timeout, header=header)  # type: ignore[arg-type]
 
     # Non-shell tools — only the app link can carry them (capability-gated
-    # above). Device returns {"text": "<tool output>"} and we pass it through.
+    # above). Tools in DEVICE_EXECUTORS (screen, image, browser, desktop
+    # control…) run on the Mac and are FINISHED here by their executor, which
+    # never raises and never lets anything fall through to the server.
     if transport == "ws":
+        executor = executor_for(tool)
+        if executor is not None:
+            return executor(device, args)
+        # Any other advertised tool: the device returns
+        # {"text": "<tool output>"} and we pass it through.
         try:
             timeout_s = float(args.get("timeout") or args.get("timeout_seconds") or 60)
         except (TypeError, ValueError):
@@ -464,6 +566,37 @@ def execute_on_device(
     return (
         f"error: don't know how to bridge tool '{tool.name}' — nothing was run."
     )
+
+
+def _unreachable_device_tools(live: list[DeviceInfo], reachable: set[str]) -> list[str]:
+    """Mac-purposed tools that NO live device can carry right now: the static
+    never-implemented list, plus every registered ``runs_on='device'`` tool the
+    connected device(s) do not advertise (an older desktop app, say). A whole
+    family that is unreachable is reported once ("the browser tools"), not as
+    25 separate names."""
+    out: list[str] = [t for t in _NOT_YET_REACHABLE if t not in reachable]
+    try:
+        from .tools import registry as _tool_registry
+
+        tools = list(_tool_registry._REGISTRY.values())
+    except Exception:
+        tools = []
+    seen_families: set[str] = set()
+    for tool in tools:
+        if (getattr(tool, "runs_on", None) or "server").strip().lower() != DEVICE:
+            continue
+        if tool.name in _NOT_YET_REACHABLE or tool.name == "mac_notification":
+            continue
+        if any(device_can_carry(d, tool) for d in live):
+            continue
+        family = (getattr(tool, "family", None) or "").strip()
+        if family:
+            if family not in seen_families:
+                seen_families.add(family)
+                out.append(f"the {family} tools")
+        elif tool.name not in out:
+            out.append(tool.name)
+    return out
 
 
 def device_prompt_block(user_id=None) -> str:
@@ -495,18 +628,19 @@ def device_prompt_block(user_id=None) -> str:
                 )
                 reachable.update({"run_shell", "terminal"})
         devices = "\n".join(lines)
-        still_out = [t for t in _NOT_YET_REACHABLE if t not in reachable]
+        still_out = _unreachable_device_tools(live, reachable)
         # mac_notification is reachable once a ws device advertises it;
         # otherwise it stays in the "not yet" list for the prompt.
         if "mac_notification" not in reachable:
-            still_out = ["mac_notification", *still_out]
+            still_out = ["mac_notification", *[t for t in still_out if t != "mac_notification"]]
         out_s = ", ".join(still_out) if still_out else "(none)"
         return (
             "Connected device(s) — you are running on the SERVER. The user's "
             "own Mac is a SEPARATE machine and is currently CONNECTED:\n"
             f"{devices}\n"
             "Tools listed under each device's reachable set are automatically "
-            "routed there while it is connected (shell results are labelled "
+            "routed there while it is connected (a `family:X` entry covers every "
+            "tool in that family, e.g. all the browser_* tools; shell results are labelled "
             "`[ran on … — not on the server]`); pass where=\"server\" to force "
             "a command onto this server instead. Anything about the user's own "
             "machine — its terminal, files, apps, screen, clipboard, opening "

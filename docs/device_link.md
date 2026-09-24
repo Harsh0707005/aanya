@@ -41,12 +41,50 @@ Send `heartbeat` ~every 20s. **Any** inbound frame also refreshes liveness
 An `error` frame is followed by a close. Missing/empty `hello.device_id`
 is rejected that way — the server never registers an unnamed device.
 
+### Capabilities
+
+The `hello` frame's `capabilities` list is what the server's capability gate
+reads (`device_routing.device_can_carry`). An entry is either a **tool name**
+or a **family** entry `family:<name>` that covers every brain tool declaring
+that `Tool.family` (one string instead of ~25 browser tool names). A device
+advertises today:
+
+`run_shell`, `terminal`, `mac_notification`, `screen_capture`, `view_image`,
+`image_locate`, `browser_vision`, `desktop_control`, `family:browser`
+
+Capabilities are claims about **brain tools**. What actually goes over the
+socket are **wire tools** (next section); the executor for each brain tool
+decides which wire tools it calls.
+
+### Wire tools (what the Mac implements)
+
+| Wire tool | args | payload |
+|-----------|------|---------|
+| `run_shell` | `{command, timeout}` | SHELL |
+| `terminal` | `{action:"run", command, timeout_seconds}` | SHELL |
+| `mac_notification` | tool args | TEXT |
+| `screen_capture` | `{question?, region?}` | IMAGE (the Mac's real screen) |
+| `view_image` | `{path, question?, at_seconds?, region?}` | IMAGE (1..8 images) |
+| `image_locate` | `{path}` | IMAGE (1 image, full resolution) |
+| `browser_read_file` | `{filename}` (a file under `~/.aanya/browser/`) | IMAGE |
+| `browser_mcp` | `{name, arguments}` — one Playwright-MCP tool run against the Mac's Chrome | TEXT |
+| `browser_ensure` | `{relaunch?}` — make the automation Chrome + MCP bridge reachable | TEXT |
+| `browser_cookies` | `{host}` | COOKIES |
+| `http_request` | `{method, url, headers, body, timeout}` — the request is **made from the Mac** | HTTP |
+| `local_tool` | `{name, arguments}` — runs a `runs_on="device"` orchestrator tool's handler with the Mac's own Python (`python -m orchestrator.local_tool_exec`) | TEXT |
+
 ### Result payload shapes
 
-| Tool | `ok: true` payload |
+| Kind | `ok: true` payload |
 |------|--------------------|
-| `run_shell` / `terminal` (action=`run`) | `{"exit_code":int,"stdout":str,"stderr":str,"timed_out":bool}` |
-| other advertised tools (e.g. `mac_notification`) | `{"text":"<the tool's normal output string>"}` |
+| SHELL — `run_shell` / `terminal` (action=`run`) | `{"exit_code":int,"stdout":str,"stderr":str,"timed_out":bool}` |
+| TEXT — other advertised tools, `browser_mcp`, `browser_ensure`, `local_tool` | `{"text":"<the tool's normal output string>","is_error":bool?}` |
+| IMAGE | `{"images":[{"mime","data"(base64),"label","width","height","path"?}],"text"?,"meta":{"host","platform","captured_at","downscaled","context"?}}` |
+| COOKIES — `browser_cookies` | `{"cookies":{"name":"value",…}}` (values are secrets: used to build a request, never returned to the model) |
+| HTTP — `http_request` | `{"status":int,"headers":{…},"body":"<text>"}` |
+
+A failed call is `{"type":"result","id":…,"ok":false,"error":"…"}`; the
+server turns it into an `error: …` tool result.
 
 Shell results are formatted on the server with the same
 `[ran on <name> (your Mac, <platform>) — not on the server]` header the
@@ -72,12 +110,68 @@ funnels through):
 
 `execute_on_device` then:
 
-- `transport="ws"` → `device_link.hub.call(...)` (sync, safe from a
-  worker thread);
+- `transport="ws"` → for tools in `device_routing.DEVICE_EXECUTORS` (and the
+  rest of the `browser` family) the matching `device_exec` executor, which
+  makes one or more wire calls and **finishes the job on the brain**; any
+  other advertised tool → a plain `device_link.hub.call(...)` text round trip
+  (sync, safe from a worker thread);
 - `transport="ssh"` → HTTP POST to the reverse-tunneled local bridge.
 
 Both transports refuse `run_shell(use_session=true)` and
 `terminal(action != 'run')` — neither has a persistent PTY.
+
+## Brain / hands split: what runs where
+
+The rule: **the Mac does the Mac-only part; only bytes/data travel up; the
+LLM/vision/parsing happens on the brain.** Nothing Mac-purposed ever runs on
+the server — a tool declared `runs_on="device"` is either routed to a capable
+device or refused with `Nothing was run on the server`.
+
+| Brain tool | Wire call(s) on the Mac | Finished on the brain (server) |
+|------------|-------------------------|-------------------------------|
+| `run_shell`, `terminal` (run) | `run_shell` / `terminal` | — |
+| `mac_notification` | `mac_notification` | — |
+| `screen_capture` | `screen_capture` | vision analysis (`vision.analyze`); region safety net (`screen_capture.effective_region`) |
+| `view_image` | `view_image` | vision analysis; question default / context strings / frame prefixes / join (`view_image` helpers) |
+| `image_locate` | `image_locate` (or `view_image` for a video frame) | coarse-to-fine locate on a temp copy (`image_locate.locate_file`; crops saved under the server's `~/.aanya/locate`); a `pano_id` needs no Mac and runs entirely on the server |
+| `desktop_control` | `local_tool {name:"desktop_control"}` | — (the Mac runs the action) |
+| `browser_connect` | `browser_ensure` | — |
+| every other `browser_*` (Playwright) | `browser_ensure` (cached ~45 s) + `browser_mcp {name}` | site memory + 30k truncation (`browser_mcp.decorate_result`) |
+| `browser_vision` | `browser_mcp` (screenshot, `.aanya/browser/…`) + `browser_read_file` + `browser_mcp` (`browser_evaluate` for URL/title) | vision analysis (`browser_vision.vision_answer`) |
+| `web_api_probe` | `browser_mcp` (`browser_network_requests` / `browser_network_request`) | parse / rank / secret-mask (`web_api_probe.probe`) |
+| `web_api_call` | `browser_cookies` + `http_request` (request made **from the Mac**) | header building + response classification (`web_api_call.classify_response`) |
+| `captcha_solve` | — (no device path yet) | refuses on a remote brain; never probes the server's CDP port |
+| `contacts_integration`, `whatsapp_local`, `teams_local` | — (not implemented on the Mac) | refused; listed as "still NOT reachable" in the prompt |
+| everything else (`runs_on="server"`) | — | runs on the server as always |
+
+A Mac brain (`brain_is_remote()` false: darwin, or `AANYA_HEADLESS=0`) plans
+every tool `local` and runs the original handlers unchanged.
+
+### No browser on the server
+
+`browser_mcp.launch_instance()` refuses (raises) and
+`browser_mcp.ensure_browser_reachable()` returns a loud `error: …` whenever
+the brain is remote — they never spawn `open`/`npx` or adopt a server-side CDP
+endpoint. `AANYA_ALLOW_SERVER_BROWSER=1` is the one explicit opt-out (a
+developer deliberately running a browser on the server box; it also re-enables
+attaching to `AANYA_BROWSER_CDP`). The browser tools themselves are mounted on
+a Linux server only when `AANYA_BROWSER=1` (schemas come from a checked-in
+cache; nothing is spawned at startup).
+
+### `screen_capture` visibility
+
+`server.headless_excluded_tools()` strips `screen_capture` from the model's
+tool list only when the brain is remote **and** no live device for the current
+user can carry it. `/health` has no user context and always reports the
+no-device answer.
+
+### `local_tool` entry point
+
+`python -m orchestrator.local_tool_exec` reads one `{"name","arguments"}` JSON
+object on stdin and writes one `{"text":…}` / `{"error":…}` object on stdout
+(exit code 0 either way). It imports only the named tool's module (not the
+whole registry) and refuses any tool whose `runs_on` is not `"device"`, so it
+can never be used to run an arbitrary server tool on the Mac.
 
 ## Per-user isolation
 
@@ -98,10 +192,12 @@ immediately and fails any pending futures with a clear error.
 |--------|------|
 | `orchestrator/device_link.py` | `DeviceLink` + `LinkHub` (call / pending futures) |
 | `orchestrator/device_registry.py` | live devices (`transport`, `capabilities`) |
-| `orchestrator/device_routing.py` | plan / execute / prompt block |
+| `orchestrator/device_routing.py` | plan / execute / prompt block; `DEVICE_EXECUTORS` table, `wire_call` mapping |
+| `orchestrator/device_exec.py` | per-tool "run on the Mac, finish on the brain" executors |
+| `orchestrator/local_tool_exec.py` | Mac-side entry point for the `local_tool` wire tool |
 | `orchestrator/server.py` | `WS /device/ws` endpoint |
 | `orchestrator/tools/device_remote.py` | explicit one-shot on a named device |
-| `desktop/lib/device-link.js` | Electron client: dials `/device/ws`, sends `hello`, handles `call`/`ping`, replies with `result`/`heartbeat` — default path after sign-in; no SSH |
+| `desktop/lib/device-link.js` (+ `device-media.js`, `device-browser.js`) | Electron client: dials `/device/ws`, sends `hello`, handles `call`/`ping`, replies with `result`/`heartbeat` — default path after sign-in; no SSH |
 
 See also `DEVICE_BRIDGE_REPORT.md` (legacy SSH bridge evidence; superseded
 for normal users by this link).

@@ -261,6 +261,14 @@ def test_runner_teardown_hook_destroys_session_on_task_end(monkeypatch):
 
     assert task.is_terminal(), f"task did not finish: {task.status}"
     assert opened_owner == [task.id]
+    # The task flips to DONE BEFORE the runner's `finally` tears its session
+    # down (result persistence + the terminal event come in between), so wait
+    # for the teardown rather than asserting it the instant the status changes.
+    # Same behavioural assertion, minus a race that fired whenever another test
+    # had imported orchestrator.server first.
+    teardown_deadline = time.monotonic() + 5
+    while sessions._manager.get(task.id) is not None and time.monotonic() < teardown_deadline:
+        time.sleep(0.02)
     assert sessions._manager.get(task.id) is None
     assert "done" in events
 

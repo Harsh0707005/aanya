@@ -12,6 +12,7 @@ and his own accounts only.
 from __future__ import annotations
 
 from ..captcha import solve as _solve
+from . import browser_mcp
 from .base import Tool
 from .registry import register
 
@@ -26,6 +27,16 @@ def _captcha(
     wall_clock_budget: float | None = None,
     timeout_seconds: float | None = None,
 ) -> str:
+    # This tool drives the automation browser over its own CDP connection
+    # (orchestrator/captcha/cdp.py), not through browser_mcp — so the
+    # "no browser on the server" rule has to be applied here too. On a remote
+    # brain the browser belongs to the user's Mac and there is no device path
+    # for this pipeline yet: refuse loudly rather than probe the server's
+    # localhost. (A Mac brain is unaffected: this returns None.)
+    refusal = browser_mcp.server_browser_refusal()
+    if refusal:
+        return refusal
+
     action = (action or "solve").strip().lower()
     if action not in _VALID_ACTIONS:
         return f"error: unknown action '{action}'. Valid actions: {', '.join(sorted(_VALID_ACTIONS))}"

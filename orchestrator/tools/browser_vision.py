@@ -48,10 +48,27 @@ def _resolve_question(question: str = "") -> str:
     return q if q else _DEFAULT_QUESTION
 
 
+def screenshot_name() -> str:
+    """Bare, unique screenshot file name (no directory)."""
+    return f"browser_vision_{int(time.time())}.png"
+
+
 def _screenshot_filename() -> str:
     # Absolute path — Playwright MCP 0.0.79 writes relative filenames relative to
     # the MCP process cwd, not --output-dir. Absolute paths land where we ask.
-    return str(browser_mcp._OUTPUT_DIR / f"browser_vision_{int(time.time())}.png")
+    return str(browser_mcp._OUTPUT_DIR / screenshot_name())
+
+
+# Remote (brain on the server, browser on the user's Mac): the server's
+# ~/.aanya/browser is the WRONG machine's home, so an absolute server path
+# cannot be sent. The Mac's Playwright MCP runs with cwd=$HOME and
+# --output-dir ~/.aanya/browser, so this cwd-relative path lands the file in
+# the Mac's ~/.aanya/browser — the only directory `browser_read_file` may read.
+REMOTE_SCREENSHOT_DIR = ".aanya/browser"
+
+
+def remote_screenshot_filename() -> str:
+    return f"{REMOTE_SCREENSHOT_DIR}/{screenshot_name()}"
 
 
 def _screenshot_args(filename: str, full_page: bool = False) -> dict:
@@ -154,18 +171,16 @@ def _parse_page_meta(text: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _page_context() -> str:
-    """Best-effort URL + title of the active automation-browser page."""
-    try:
-        outcome = browser_mcp._server().call(
-            "browser_evaluate",
-            {"function": "() => ({url: location.href, title: document.title})"},
-        )
-    except mcp_client.MCPServerError:
+# Read-only and tiny: the one expression both the local and the remote path
+# run to learn which page the screenshot is of.
+PAGE_CONTEXT_ARGS = {"function": "() => ({url: location.href, title: document.title})"}
+
+
+def context_from_evaluate(text: str, is_error: bool = False) -> str:
+    """The vision context string for the result of PAGE_CONTEXT_ARGS."""
+    if is_error:
         return _FALLBACK_CONTEXT
-    if outcome.is_error:
-        return _FALLBACK_CONTEXT
-    url, title = _parse_page_meta(outcome.text or "")
+    url, title = _parse_page_meta(text or "")
     if not url and not title:
         return _FALLBACK_CONTEXT
     parts = ["Screenshot of aanya's automation browser."]
@@ -174,6 +189,22 @@ def _page_context() -> str:
     if title:
         parts.append(f"Page title: {title}")
     return " ".join(parts)
+
+
+def _page_context() -> str:
+    """Best-effort URL + title of the active automation-browser page."""
+    try:
+        outcome = browser_mcp._server().call("browser_evaluate", PAGE_CONTEXT_ARGS)
+    except mcp_client.MCPServerError:
+        return _FALLBACK_CONTEXT
+    return context_from_evaluate(outcome.text or "", outcome.is_error)
+
+
+def vision_answer(image_b64: str, question: str, context: str) -> str:
+    """Prompt/answer assembly shared by the local handler and the device
+    executor: resolve the question default, ask the vision model, tidy."""
+    answer = analyze(image_b64, _resolve_question(question), context)
+    return (answer or "").strip()
 
 
 def _unlink(path: Path) -> None:
@@ -209,13 +240,10 @@ def _browser_vision(question: str = "", full_page: bool = False) -> str:
         return f"error: could not read screenshot file {path}: {exc}"
 
     context = _page_context()
-    q = _resolve_question(question)
     try:
-        answer = analyze(image_b64, q, context)
+        return vision_answer(image_b64, question, context)
     finally:
         _unlink(path)
-
-    return (answer or "").strip()
 
 
 register(
@@ -261,5 +289,10 @@ register(
         handler=_browser_vision,
         parallel_safe=False,
         family="browser",
+        # Screenshots the USER'S Mac's automation Chrome. With a remote brain
+        # the Mac takes the shot and ships the pixels up; the vision analysis
+        # runs here — see device_exec.execute_browser_vision.
+        runs_on="device",
+        bridgeable=False,
     )
 )

@@ -388,7 +388,11 @@ def test_ws_device_missing_capability_refuses(monkeypatch):
     result = execute("ws_missing_cap", {})
     assert result.startswith("error:")
     assert "Nothing was run on the server" in result
-    assert "cannot yet be reached from the server" in result
+    # Wording is about the DEVICE not advertising the tool (the old text
+    # claimed the link "only carries shell commands", which is no longer true).
+    assert "does not advertise support for it" in result
+    assert "only carries shell commands today" not in result
+    assert "ws_missing_cap" in result
     assert "run_shell" in result  # advertises what it DOES have
     assert calls == []
 

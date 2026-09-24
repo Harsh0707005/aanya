@@ -117,7 +117,15 @@ def _server_call(name: str, args: dict) -> tuple[str, bool]:
     return (outcome.text or ""), bool(outcome.is_error)
 
 
-def _web_api_probe(filter: str = "", index: int | None = None, top: int = 8) -> str:
+def probe(fetch, filter: str = "", index: int | None = None, top: int = 8) -> str:
+    """Distil the network log into ranked candidates / one masked recipe.
+
+    ``fetch(tool_name, args) -> (text, is_error)`` is the ONLY thing that
+    touches a browser — it reads the network log. Everything else (candidate
+    filtering, ranking, secret masking, formatting) is pure and lives here, so
+    running the browser on the user's Mac (``device_exec.execute_web_api_probe``
+    supplies a fetch that goes over the device link) changes nothing about what
+    the model is shown."""
     # ---- detail mode -------------------------------------------------------
     if index is not None:
         recipe = {"request": {}, "response": {}}
@@ -127,7 +135,7 @@ def _web_api_probe(filter: str = "", index: int | None = None, top: int = 8) -> 
             ("response-headers", "resp_headers"),
             ("response-body", "resp_body"),
         ):
-            text, is_err = _server_call("browser_network_request", {"index": int(index), "part": part})
+            text, is_err = fetch("browser_network_request", {"index": int(index), "part": part})
             if is_err:
                 # index out of range / no such request — return the raw error
                 return text or f"error: could not read request #{index}."
@@ -158,7 +166,7 @@ def _web_api_probe(filter: str = "", index: int | None = None, top: int = 8) -> 
     args = {"static": False}
     if (filter or "").strip():
         args["filter"] = filter.strip()
-    text, is_err = _server_call("browser_network_requests", args)
+    text, is_err = fetch("browser_network_requests", args)
     if is_err:
         return text or "error: could not read the network log."
     rows = _parse_list(text)
@@ -186,6 +194,10 @@ def _web_api_probe(filter: str = "", index: int | None = None, top: int = 8) -> 
         shown = u if len(u) <= 140 else u[:137] + "…"
         lines.append(f"  #{i}  [{m}] {shown}")
     return "\n".join(lines)
+
+
+def _web_api_probe(filter: str = "", index: int | None = None, top: int = 8) -> str:
+    return probe(_server_call, filter=filter, index=index, top=top)
 
 
 register(
@@ -223,6 +235,11 @@ register(
             "required": [],
         },
         handler=_web_api_probe,
+        # Reads the USER'S Mac's automation browser network log. With a remote
+        # brain that log is fetched over the device link and parsed here — see
+        # device_exec.execute_web_api_probe.
+        runs_on="device",
+        bridgeable=False,
         # Drives the one shared browser session (its network log) — same as the
         # other browser_* tools, and part of the same family for schema
         # disclosure so it unlocks together with them.

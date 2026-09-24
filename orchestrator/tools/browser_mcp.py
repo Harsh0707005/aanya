@@ -49,6 +49,7 @@ import urllib.request
 from pathlib import Path
 
 from .. import mcp_client
+from ..device_routing import brain_is_remote
 from .base import Tool
 from .registry import register
 
@@ -242,10 +243,53 @@ def instance_running() -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Server-side browser is OFF by default
+# ---------------------------------------------------------------------------
+#
+# The automation browser is the USER'S Mac's Chrome. When the brain runs on
+# aanya-server (Linux), a "browser" that launched on the server would be a
+# different machine with none of the user's logins — and worse, would look like
+# it worked. So on a remote brain every browser tool is declared
+# runs_on="device" (routed over the app-native device link; see
+# device_routing/device_exec) and THIS module refuses to launch, attach to, or
+# spawn anything on the server itself. AANYA_ALLOW_SERVER_BROWSER=1 is the one
+# explicit opt-out, for a developer deliberately running a headless browser on
+# the server box (it restores the old behaviour, including attaching to
+# AANYA_BROWSER_CDP).
+
+SERVER_BROWSER_REFUSAL = (
+    "error: the automation browser must run on the user's own Mac, not on this "
+    "server. Browser tools are routed to the connected Mac through the device "
+    "link; nothing was launched or attached to on the server. Ask the user to "
+    "open the aanya desktop app and sign in, then retry. (Developers only: set "
+    "AANYA_ALLOW_SERVER_BROWSER=1 to deliberately run a browser on the server.)"
+)
+
+
+def server_browser_allowed() -> bool:
+    return os.environ.get("AANYA_ALLOW_SERVER_BROWSER", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def server_browser_refusal() -> str | None:
+    """The loud error to return when this process is a remote brain and was not
+    explicitly told to run a browser itself; None when a local browser is fine
+    (the brain IS the Mac, or AANYA_ALLOW_SERVER_BROWSER=1)."""
+    if brain_is_remote() and not server_browser_allowed():
+        return SERVER_BROWSER_REFUSAL
+    return None
+
+
 def launch_instance() -> None:
     """Start a separate instance of the browser on our profile with remote
     debugging on. `-n` forces a new instance even if the user already has the
-    same app open on their own profile."""
+    same app open on their own profile.
+
+    Refuses (raises) on a remote brain — see the block above: launching a
+    browser on the server is never what a Mac-purposed tool wants."""
+    refusal = server_browser_refusal()
+    if refusal:
+        raise RuntimeError(refusal)
     profile_dir().mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -281,7 +325,14 @@ def _wait_cdp(seconds: float) -> bool:
 def ensure_browser_reachable(wait: float = 20.0) -> str | None:
     """None if the CDP endpoint answers; otherwise an error string that tells
     the model exactly what to do next. Launches our own instance when nothing
-    is listening — that is always safe, it is a separate profile."""
+    is listening — that is always safe, it is a separate profile.
+
+    On a remote brain this NEVER launches anything, spawns anything, or falls
+    back to a CDP endpoint on the server: it returns a loud error saying the
+    browser belongs on the user's Mac (see SERVER_BROWSER_REFUSAL)."""
+    refusal = server_browser_refusal()
+    if refusal:
+        return refusal
     if cdp_alive():
         return None
     if sys.platform != "darwin" and not os.environ.get("AANYA_BROWSER_CDP"):
@@ -305,6 +356,9 @@ def ensure_browser_reachable(wait: float = 20.0) -> str | None:
 
 
 def _connect(relaunch: bool = False, **_) -> str:
+    refusal = server_browser_refusal()
+    if refusal:
+        return refusal
     if relaunch:
         kill_instance()
         launch_instance()
@@ -357,6 +411,33 @@ def _truncate(text: str, limit: int = _MAX_RESULT_CHARS) -> str:
     )
 
 
+def decorate_result(tool_name: str, arguments: dict, text: str, is_error: bool = False) -> str:
+    """What the model finally sees for one browser tool call: the MCP text plus
+    aanya's own additions. Shared by the local handler and the device executor
+    (``device_exec.execute_browser_mcp_tool``) so a call made on the Mac's
+    Chrome and one made on a local Chrome produce byte-identical results.
+
+    Site memory: navigating to a page is aanya arriving somewhere she may
+    already have a map for. Record the page (builds the sitemap on its own)
+    and, if she has learned anything about this host before, surface the whole
+    map right here so she goes straight to what she needs instead of
+    re-crawling. Best-effort — a store hiccup must not affect the navigation
+    result. Finally the 30k truncation.
+    """
+    text = text or "(no output)"
+    if tool_name == "browser_navigate" and not is_error:
+        url = (arguments or {}).get("url") or ""
+        try:
+            from .. import site_memory
+            site_memory.note_visit(url)
+            site_map = site_memory.render_map(url)
+        except Exception:
+            site_map = ""
+        if site_map:
+            text = f"[site memory] {site_map}\n\n{text}"
+    return _truncate(text)
+
+
 def _make_handler(tool_name: str):
     def handler(cancel_event=None, **arguments) -> str:
         if cancel_event is not None and cancel_event.is_set():
@@ -368,24 +449,7 @@ def _make_handler(tool_name: str):
             outcome = _server().call(tool_name, arguments)
         except mcp_client.MCPServerError as exc:
             return f"error: browser automation unavailable: {exc}"
-        text = outcome.text or "(no output)"
-        # Site memory: navigating to a page is aanya arriving somewhere she may
-        # already have a map for. Record the page (builds the sitemap on its
-        # own) and, if she has learned anything about this host before, surface
-        # the whole map right here so she goes straight to what she needs
-        # instead of re-crawling. Best-effort — a store hiccup must not affect
-        # the navigation result.
-        if tool_name == "browser_navigate" and not outcome.is_error:
-            url = arguments.get("url") or ""
-            try:
-                from .. import site_memory
-                site_memory.note_visit(url)
-                site_map = site_memory.render_map(url)
-            except Exception:
-                site_map = ""
-            if site_map:
-                text = f"[site memory] {site_map}\n\n{text}"
-        return _truncate(text)
+        return decorate_result(tool_name, arguments, outcome.text, outcome.is_error)
 
     handler.__name__ = f"browser_mcp_{tool_name}"
     return handler
@@ -425,6 +489,12 @@ def mount() -> list[str]:
             # a full parameter schema in a turn, all of them get one — see
             # Tool.family for the incident this prevents.
             family=_FAMILY,
+            # The browser is the user's Mac's Chrome. With a remote brain the
+            # call is executed there over the device link (never on the
+            # server) — see device_exec.execute_browser_mcp_tool. On a Mac
+            # brain plan_route says "local" and this handler runs as before.
+            runs_on="device",
+            bridgeable=False,
         ))
         names.append(name)
     register(Tool(
@@ -448,6 +518,8 @@ def mount() -> list[str]:
         handler=_connect,
         parallel_safe=False,
         family=_FAMILY,
+        runs_on="device",
+        bridgeable=False,
     ))
     names.append("browser_connect")
     return names
