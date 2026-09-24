@@ -217,7 +217,13 @@ export default function AdminLogsPage() {
       return;
     }
     setPhase("checking");
-    const res = await adminRequest<GateResponse>("/admin/logs?scope=device&limit=1", token);
+    // Probe with scope=server on purpose: this page is the ADMIN log view, so a
+    // signed-in non-admin must land on the forbidden state rather than being let
+    // into a device view here. scope=device is legitimately readable by any
+    // signed-in user (the desktop app's own device-log panel uses it); it is
+    // therefore NOT a valid admin gate. scope=server is the admin-only scope, so
+    // a 403 here means exactly "not an admin".
+    const res = await adminRequest<GateResponse>("/admin/logs?scope=server&limit=1", token);
     if (res.ok) {
       setPhase("ready");
       return;
