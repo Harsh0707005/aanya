@@ -13,8 +13,11 @@
  * Capabilities deliberately NOT advertised (and therefore refused by the
  * server's capability gate with an honest error — not a regression; the SSH
  * bridge couldn't carry them either):
- *   screen_capture, desktop_control, contacts_integration, whatsapp_local,
- *   teams_local. They need capability this link does not carry yet.
+ *   contacts_integration, whatsapp_local, teams_local. They need capability
+ *   this link does not carry yet.
+ *
+ * Mac-side "eyes and browser" (image payloads / browser bridge) live in
+ * ./device-media.js and ./device-browser.js; this file only gates + dispatches.
  *
  * read_file / write_file: orchestrator tools with runs_on=server (default) —
  * not advertised here.
@@ -30,6 +33,10 @@ const {
   loadOrCreateDeviceId,
   runShellCommand,
 } = require('./device-bridge');
+const { createMediaTools } = require('./device-media');
+const { createBrowserTools } = require('./device-browser');
+const { createHttpTools } = require('./device-http');
+const { createLocalTools } = require('./device-local');
 
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
@@ -46,7 +53,59 @@ const CAPABILITIES = Object.freeze([
   'run_shell',
   'terminal',
   'mac_notification',
+  'screen_capture',
+  'view_image',
+  'image_locate',
+  'browser_vision',
+  'desktop_control',
+  // "This device can carry every tool whose family is 'browser'" — the
+  // server's capability gate understands family:<name>.
+  'family:browser',
 ]);
+
+/**
+ * Wire tool names this client actually has a handler for. The dispatcher
+ * rejects everything else, whatever is advertised — a capability string like
+ * 'browser_vision' or 'family:browser' is a claim about the brain's tools, not
+ * a wire tool name.
+ */
+const IMPLEMENTED_TOOLS = Object.freeze([
+  'run_shell',
+  'terminal',
+  'mac_notification',
+  'screen_capture',
+  'view_image',
+  'image_locate',
+  'browser_read_file',
+  'browser_ensure',
+  'browser_mcp',
+  'browser_cookies',
+  'http_request',
+  'local_tool',
+]);
+
+const MEDIA_TOOLS = new Set([
+  'screen_capture', 'view_image', 'image_locate', 'browser_read_file',
+]);
+const BROWSER_TOOLS = new Set(['browser_ensure', 'browser_mcp', 'browser_cookies']);
+
+// Orchestrator tools the Mac may run locally through local_tool. Each must
+// also be an advertised capability (the server's desktop_control call arrives
+// as local_tool {name:"desktop_control"}). Deliberately NOT a free-for-all:
+// local_tool never runs run_shell & co. — those have their own wire tools.
+const LOCAL_TOOLS = Object.freeze(['desktop_control']);
+
+// Capabilities (besides the tool's own name) that carry a given wire tool.
+const TOOL_CARRIERS = Object.freeze({
+  browser_read_file: ['family:browser', 'browser_vision'],
+  browser_ensure: ['family:browser'],
+  browser_mcp: ['family:browser'],
+  browser_cookies: ['family:browser'],
+  // web_api_call (a family:browser brain tool) is built from browser_cookies
+  // + http_request, so the browser family carries the request half too.
+  http_request: ['family:browser'],
+  local_tool: LOCAL_TOOLS,
+});
 
 const USE_SESSION_REFUSAL =
   "run_shell(use_session=true) cannot run over the device link — a link "
@@ -172,6 +231,36 @@ function buildMacNotificationArgv({
   };
 }
 
+/**
+ * Client-side gate: a call is accepted only if this client implements the
+ * tool AND the (advertised) capability list carries it — by its own name or
+ * by a family/vision capability that covers it. Unknown names never pass.
+ */
+function isToolSupported(tool, capabilities) {
+  const name = String(tool || '').trim();
+  if (!IMPLEMENTED_TOOLS.includes(name)) return false;
+  const caps = Array.isArray(capabilities) ? capabilities : CAPABILITIES;
+  if (caps.includes(name)) return true;
+  return (TOOL_CARRIERS[name] || []).some((c) => caps.includes(c));
+}
+
+let sharedBrowserTools = null;
+function defaultBrowserTools() {
+  if (!sharedBrowserTools) sharedBrowserTools = createBrowserTools();
+  return sharedBrowserTools;
+}
+
+/** Turn a handler's {ok,payload|error} into a result frame. */
+function toResultFrame(id, r) {
+  if (r && r.ok) return { type: 'result', id, ok: true, payload: r.payload };
+  return {
+    type: 'result',
+    id,
+    ok: false,
+    error: String((r && r.error) || 'error: tool failed'),
+  };
+}
+
 function shellPayload(result) {
   return {
     exit_code: typeof result.exit_code === 'number' ? result.exit_code : -1,
@@ -191,6 +280,10 @@ async function executeCall(frame, {
   runShellImpl,
   spawnImpl,
   capabilities,
+  mediaImpl,
+  browserImpl,
+  httpImpl,
+  localImpl,
 } = {}) {
   const id = String((frame && frame.id) || '');
   const tool = String((frame && frame.tool) || '').trim();
@@ -208,7 +301,7 @@ async function executeCall(frame, {
   }
 
   const caps = Array.isArray(capabilities) ? capabilities : CAPABILITIES;
-  if (!caps.includes(tool)) {
+  if (!isToolSupported(tool, caps)) {
     return {
       type: 'result',
       id,
@@ -282,6 +375,36 @@ async function executeCall(frame, {
       }
       const text = await runOsascriptNotification(built.argv, spawnImpl);
       return { type: 'result', id, ok: true, payload: { text } };
+    }
+
+    if (MEDIA_TOOLS.has(tool)) {
+      const media = mediaImpl || createMediaTools({ spawn: spawnImpl });
+      return toResultFrame(id, await media[tool](args, { timeoutS }));
+    }
+
+    if (BROWSER_TOOLS.has(tool)) {
+      const browser = browserImpl
+        || (spawnImpl ? createBrowserTools({ spawn: spawnImpl }) : defaultBrowserTools());
+      return toResultFrame(id, await browser[tool](args, { timeoutS }));
+    }
+
+    if (tool === 'http_request') {
+      const http = httpImpl || createHttpTools();
+      return toResultFrame(id, await http.http_request(args, { timeoutS }));
+    }
+
+    if (tool === 'local_tool') {
+      const localName = String(args.name || '').trim();
+      if (!LOCAL_TOOLS.includes(localName) || !caps.includes(localName)) {
+        return {
+          type: 'result',
+          id,
+          ok: false,
+          error: `local tool '${localName || '?'}' is not supported by this device`,
+        };
+      }
+      const local = localImpl || createLocalTools({ spawn: spawnImpl });
+      return toResultFrame(id, await local.local_tool(args, { timeoutS }));
     }
 
     return {
@@ -429,6 +552,15 @@ function createDeviceLink(opts = {}) {
     : CAPABILITIES.slice();
   const spawnImpl = opts.spawnImpl || defaultSpawn;
   const runShellImpl = opts.runShellImpl || runShellCommand;
+  const mediaImpl = opts.mediaImpl || createMediaTools({ spawn: spawnImpl, env });
+  // Lazy: no browser / node process exists until the first browser call.
+  const browserImpl = opts.browserImpl || createBrowserTools({ spawn: spawnImpl, env });
+  const httpImpl = opts.httpImpl || createHttpTools();
+  const localImpl = opts.localImpl || createLocalTools({ spawn: spawnImpl, env });
+
+  function shutdownBrowser() {
+    try { browserImpl.shutdown(); } catch { /* ignore */ }
+  }
 
   let socket = null;
   let intentionalClose = false;
@@ -535,6 +667,10 @@ function createDeviceLink(opts = {}) {
       runShellImpl,
       spawnImpl,
       capabilities: caps,
+      mediaImpl,
+      browserImpl,
+      httpImpl,
+      localImpl,
     });
     send(result);
   }
@@ -727,6 +863,7 @@ function createDeviceLink(opts = {}) {
       } catch { /* ignore */ }
       socket = null;
     }
+    shutdownBrowser();
     phase = 'closed';
     connectedAt = null;
   }
@@ -746,6 +883,7 @@ function createDeviceLink(opts = {}) {
       } catch { /* ignore */ }
       socket = null;
     }
+    shutdownBrowser();
     phase = 'closed';
     connectedAt = null;
   }
@@ -807,6 +945,10 @@ function createDeviceLink(opts = {}) {
         runShellImpl,
         spawnImpl,
         capabilities: caps,
+        mediaImpl,
+        browserImpl,
+        httpImpl,
+        localImpl,
       }),
       getSocket: () => socket,
       getPhase: () => phase,
@@ -826,7 +968,9 @@ module.exports = {
   executeCall,
   executeCallWithWatchdog,
   isAuthStopCloseCode,
+  isToolSupported,
   CAPABILITIES,
+  IMPLEMENTED_TOOLS,
   MIN_BACKOFF_MS,
   MAX_BACKOFF_MS,
   HEARTBEAT_INTERVAL_MS,

@@ -16,7 +16,8 @@
     "test:updater-cadence": "node scripts/test-updater-cadence.js",
     "test:device-bridge": "node scripts/test-device-bridge.js",
     "test:device-link": "node scripts/test-device-link.js",
-    "test": "npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link",
+    "test:device-tools": "node scripts/test-device-tools.js",
+    "test": "npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link && npm run test:device-tools",
     "test:updater-swap": "node scripts/test-updater-swap.js"
   },
   "dependencies": {

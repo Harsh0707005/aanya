@@ -1,0 +1,628 @@
+'use strict';
+
+/**
+ * The Mac browser bridge for the app-native device link.
+ *
+ * aanya's brain runs on the server but the browser it drives is a Chrome on
+ * the user's Mac. This module makes that possible:
+ *
+ *   browser_ensure   — make the automation Chrome + the Playwright MCP
+ *                      bridge ready (TEXT payload)
+ *   browser_mcp      — run ONE Playwright-MCP tool against that Chrome and
+ *                      return its text (TEXT payload {text,is_error})
+ *   browser_cookies  — live cookies (incl. httpOnly) the automation Chrome
+ *                      holds for a host, over CDP → {"cookies":{name:value}}
+ *
+ * (browser_read_file lives in device-media.js: it returns an IMAGE payload.)
+ *
+ * The automation browser is a SEPARATE Chrome instance on its own profile
+ * (~/.aanya/chrome-profile, remote debugging on :9222), launched with
+ * `open -na` so it coexists with the user's own Chrome, which is never
+ * touched (relaunch kills ONLY processes carrying our --user-data-dir).
+ *
+ * Handlers return `{ ok: true, payload }` / `{ ok: false, error }` and never
+ * throw. Errors never include cookie values, tokens or page/file contents
+ * beyond what the MCP tool itself returned as its answer.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { spawn: defaultSpawn } = require('child_process');
+const WebSocket = require('ws');
+
+const { runCmd, childEnv } = require('./device-media');
+
+const MCP_PACKAGE = '@playwright/mcp@0.0.79';
+const DEFAULT_CDP = 'http://127.0.0.1:9222';
+const DEFAULT_APP = 'Google Chrome';
+const MCP_PROTOCOL_VERSION = '2024-11-05';
+// The brain truncates at ~30k chars anyway; this only stops a runaway page
+// dump from ballooning one WebSocket frame.
+const MAX_TEXT_CHARS = 1_000_000;
+const CDP_PROBE_TIMEOUT_MS = 1500;
+const COOKIE_TIMEOUT_MS = 8000;
+const DEFAULT_CALL_TIMEOUT_MS = 60_000;
+const FORBIDDEN_MCP_TOOLS = new Set(['browser_run_code_unsafe']);
+
+// ── Pure helpers (exported for unit tests) ───────────────────────
+
+/** Resolve the automation-browser settings from env (same knobs as the Python tool). */
+function browserConfig({ env = process.env, homedir = os.homedir() } = {}) {
+  const expandHome = (p) => (
+    p === '~' || p.startsWith('~/') ? path.join(homedir, p.slice(1)) : p
+  );
+  const profile = String(env.AANYA_BROWSER_PROFILE || '').trim();
+  const cdp = String(env.AANYA_BROWSER_CDP || '').trim().replace(/\/+$/, '') || DEFAULT_CDP;
+  let port = 9222;
+  try {
+    const u = new URL(cdp);
+    if (u.port) port = Number(u.port);
+  } catch { /* keep default */ }
+  return {
+    app: String(env.AANYA_BROWSER_APP || '').trim() || DEFAULT_APP,
+    profileDir: profile ? path.resolve(expandHome(profile)) : path.join(homedir, '.aanya', 'chrome-profile'),
+    cdp,
+    port,
+    outputDir: path.join(homedir, '.aanya', 'browser'),
+  };
+}
+
+/** argv for launching our own Chrome (detached, via `open -na`). */
+function buildLaunchArgs(cfg) {
+  return [
+    '-na', cfg.app,
+    '--args',
+    `--remote-debugging-port=${cfg.port}`,
+    `--user-data-dir=${cfg.profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    'about:blank',
+  ];
+}
+
+/** argv for killing ONLY our instance (never the user's own Chrome windows). */
+function buildKillArgs(cfg) {
+  return ['-f', '--', `--user-data-dir=${cfg.profileDir}`];
+}
+
+/** argv for the Playwright MCP server (after `npx`). */
+function buildMcpArgs(cfg) {
+  return [
+    '-y', MCP_PACKAGE,
+    '--cdp-endpoint', cfg.cdp,
+    '--image-responses', 'omit',
+    '--output-dir', cfg.outputDir,
+    '--timeout-action', '15000',
+    '--timeout-navigation', '45000',
+  ];
+}
+
+/**
+ * Standard cookie-domain rule: a cookie with domain d (leading dot ignored)
+ * applies to host h when h === d or h ends with "." + d.
+ */
+function cookieDomainMatches(host, cookieDomain) {
+  const h = String(host || '').toLowerCase().replace(/^\.+/, '');
+  const d = String(cookieDomain || '').toLowerCase().replace(/^\.+/, '');
+  return Boolean(d) && (h === d || h.endsWith(`.${d}`));
+}
+
+/** Accepts "host" or a full URL; returns the lowercase hostname or ''. */
+function normalizeHost(value) {
+  const s = String(value == null ? '' : value).trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('://')) {
+    try { return new URL(s).hostname; } catch { return ''; }
+  }
+  return s.replace(/[/:?#].*$/, '');
+}
+
+/** {name:value} for the cookies (from Network.getAllCookies) that apply to host. */
+function pickCookies(host, cookies) {
+  const h = normalizeHost(host);
+  const out = {};
+  if (!h || !Array.isArray(cookies)) return out;
+  for (const c of cookies) {
+    if (c && typeof c.name === 'string' && cookieDomainMatches(h, c.domain)) {
+      out[c.name] = String(c.value == null ? '' : c.value);
+    }
+  }
+  return out;
+}
+
+/** Flatten an MCP tools/call result into {text, is_error}. */
+function formatMcpResult(result) {
+  const r = result && typeof result === 'object' ? result : {};
+  const parts = [];
+  const content = Array.isArray(r.content) ? r.content : [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.type === 'text' && typeof item.text === 'string') parts.push(item.text);
+    else if (item.type === 'image') parts.push('[image omitted]');
+    else if (item.type === 'resource' && item.resource && typeof item.resource.text === 'string') {
+      parts.push(item.resource.text);
+    }
+  }
+  let text = parts.join('\n');
+  if (!text && r.structuredContent !== undefined) {
+    try { text = JSON.stringify(r.structuredContent); } catch { /* ignore */ }
+  }
+  if (text.length > MAX_TEXT_CHARS) {
+    const dropped = text.length - MAX_TEXT_CHARS;
+    text = `${text.slice(0, MAX_TEXT_CHARS)}\n[truncated ${dropped} chars]`;
+  }
+  return { text, is_error: Boolean(r.isError) };
+}
+
+/** Only real Playwright-MCP browser tools are forwarded; nothing that runs arbitrary code. */
+function checkMcpToolName(name) {
+  if (typeof name !== 'string' || !/^browser_[a-z0-9_]+$/.test(name)) {
+    return "error: 'name' must be a browser_* tool name";
+  }
+  if (FORBIDDEN_MCP_TOOLS.has(name) || name.endsWith('_unsafe')) {
+    return `error: ${name} is not allowed over the device link`;
+  }
+  return null;
+}
+
+function readPackageVersion() {
+  try {
+    // eslint-disable-next-line global-require
+    return String(require('../package.json').version || '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+}
+
+// ── HTTP / sleep defaults ────────────────────────────────────────
+
+/** GET a URL; never throws → {status, body} | {error}. */
+function defaultHttpGet(url, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    let req;
+    try {
+      req = http.get(url, { timeout: timeoutMs }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { if (body.length < 1_000_000) body += c; });
+        res.on('end', () => done({ status: res.statusCode, body }));
+        res.on('error', (err) => done({ error: err.message || String(err) }));
+      });
+    } catch (err) {
+      done({ error: (err && err.message) || String(err) });
+      return;
+    }
+    req.on('timeout', () => { try { req.destroy(); } catch { /* ignore */ } done({ error: 'timeout' }); });
+    req.on('error', (err) => done({ error: err.message || String(err) }));
+  });
+}
+
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── MCP stdio client ─────────────────────────────────────────────
+
+/**
+ * Newline-delimited JSON-RPC 2.0 over a child process's stdin/stdout.
+ * Lazy: nothing is spawned until ensureStarted(). Calls are serialised — the
+ * automation browser has one shared tab, so two tools must never interleave.
+ * If the child dies, the in-flight call fails with a clear error and the NEXT
+ * call starts a fresh one (an in-flight call is never silently replayed: a
+ * click or form-submit could otherwise run twice).
+ */
+class McpBridge {
+  constructor({ spawn, env, cfg, homedir, version, command = 'npx' }) {
+    this.spawn = spawn;
+    this.env = childEnv(env);
+    this.cfg = cfg;
+    this.homedir = homedir;
+    this.version = version;
+    this.command = command;
+    this.child = null;
+    this.ready = false;
+    this.starting = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buf = '';
+    this.stderrTail = '';
+    this.chain = Promise.resolve();
+  }
+
+  /** Run fn after every earlier queued call has finished (errors don't block the queue). */
+  serialize(fn) {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.catch(() => {});
+    return run;
+  }
+
+  alive() {
+    return Boolean(this.child) && this.ready;
+  }
+
+  _failAll(err) {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  _onData(chunk) {
+    this.buf += String(chunk);
+    let nl;
+    // eslint-disable-next-line no-cond-assign
+    while ((nl = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      this._onMessage(msg);
+    }
+  }
+
+  _onMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    const hasId = msg.id !== undefined && msg.id !== null;
+    if (hasId && msg.method) {
+      // A request FROM the server (ping / roots / …): answer minimally.
+      const reply = msg.method === 'ping'
+        ? { jsonrpc: '2.0', id: msg.id, result: {} }
+        : { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not supported' } };
+      this._write(reply);
+      return;
+    }
+    if (!hasId) return; // notification — ignore
+    const p = this.pending.get(msg.id);
+    if (!p) return; // late reply for a timed-out call
+    this.pending.delete(msg.id);
+    clearTimeout(p.timer);
+    if (msg.error) {
+      const e = new Error(String((msg.error && msg.error.message) || 'MCP error'));
+      e.rpcError = true;
+      p.reject(e);
+    } else {
+      p.resolve(msg.result);
+    }
+  }
+
+  _write(obj) {
+    if (!this.child || !this.child.stdin) throw new Error('MCP bridge is not running');
+    this.child.stdin.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  request(method, params, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const id = this.nextId;
+      this.nextId += 1;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP ${method} timed out after ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this._write({ jsonrpc: '2.0', id, method, params });
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  }
+
+  notify(method, params) {
+    try { this._write({ jsonrpc: '2.0', method, params }); } catch { /* ignore */ }
+  }
+
+  /** Spawn + initialize once; concurrent callers share the same attempt. */
+  async ensureStarted(timeoutMs) {
+    if (this.alive()) return;
+    if (!this.starting) {
+      this.starting = this._start(timeoutMs).finally(() => { this.starting = null; });
+    }
+    await this.starting;
+  }
+
+  async _start(timeoutMs) {
+    try { fs.mkdirSync(this.cfg.outputDir, { recursive: true }); } catch { /* ignore */ }
+    this.stop();
+    this.buf = '';
+    this.stderrTail = '';
+    const args = buildMcpArgs(this.cfg);
+    let child;
+    try {
+      child = this.spawn(this.command, args, {
+        cwd: this.homedir,
+        env: this.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      throw new Error(this._spawnMessage(err));
+    }
+    this.child = child;
+    let spawnErr = null;
+    // Every handler is bound to THIS child: a stale process's late events (an
+    // old bridge closing after stop()/restart) must never fail or feed the new one.
+    child.on('error', (err) => {
+      spawnErr = err;
+      if (this.child === child) this._failAll(new Error(this._spawnMessage(err)));
+    });
+    child.on('close', (code) => {
+      if (this.child !== child) return;
+      this.child = null;
+      this.ready = false;
+      this._failAll(new Error(
+        `the browser bridge exited (code ${code == null ? '?' : code}) — it will restart on the next call`
+        + `${this.stderrTail ? `: ${this.stderrTail.trim().slice(-300)}` : ''}`,
+      ));
+    });
+    if (child.stdout) child.stdout.on('data', (c) => { if (this.child === child) this._onData(c); });
+    if (child.stderr) {
+      child.stderr.on('data', (c) => {
+        if (this.child === child) this.stderrTail = (this.stderrTail + String(c)).slice(-2000);
+      });
+    }
+    try {
+      await this.request('initialize', {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'aanya-desktop', version: this.version },
+      }, timeoutMs);
+      this.notify('notifications/initialized', {});
+      this.ready = true;
+    } catch (err) {
+      const msg = spawnErr ? this._spawnMessage(spawnErr) : ((err && err.message) || String(err));
+      this.stop();
+      throw new Error(msg);
+    }
+  }
+
+  _spawnMessage(err) {
+    if (err && err.code === 'ENOENT') {
+      return 'Node.js (npx) was not found on this Mac — install Node.js (e.g. `brew install node`) so the browser bridge can run';
+    }
+    return `could not start the browser bridge: ${(err && err.message) || err}`;
+  }
+
+  async listTools(timeoutMs) {
+    const r = await this.request('tools/list', {}, timeoutMs);
+    return Array.isArray(r && r.tools) ? r.tools : [];
+  }
+
+  async callTool(name, args, timeoutMs) {
+    return this.request('tools/call', { name, arguments: args || {} }, timeoutMs);
+  }
+
+  stop() {
+    const child = this.child;
+    this.child = null;
+    this.ready = false;
+    this._failAll(new Error('the browser bridge was stopped'));
+    if (child) {
+      try { if (child.stdin) child.stdin.end(); } catch { /* ignore */ }
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    }
+  }
+}
+
+// ── Tools ────────────────────────────────────────────────────────
+
+/**
+ * @param {{
+ *   spawn?, env?, homedir?, platform?, httpGet?, wsFactory?, sleep?, version?,
+ *   mcpCommand?: string,
+ * }} opts every seam is injectable: tests never launch Chrome or touch the network.
+ */
+function createBrowserTools(opts = {}) {
+  const spawn = opts.spawn || defaultSpawn;
+  const env = opts.env || process.env;
+  const homedir = opts.homedir || os.homedir();
+  const platform = opts.platform || process.platform;
+  const httpGet = opts.httpGet || defaultHttpGet;
+  const sleep = opts.sleep || defaultSleep;
+  const wsFactory = opts.wsFactory || ((url) => new WebSocket(url, {
+    maxPayload: 50 * 1024 * 1024,
+    perMessageDeflate: false,
+  }));
+  const cfg = browserConfig({ env, homedir });
+  const bridge = new McpBridge({
+    spawn,
+    env,
+    cfg,
+    homedir,
+    version: opts.version || readPackageVersion(),
+    command: opts.mcpCommand || 'npx',
+  });
+  const cenv = childEnv(env);
+  const fail = (error) => ({ ok: false, error });
+
+  async function cdpAlive() {
+    const r = await httpGet(`${cfg.cdp}/json/version`, CDP_PROBE_TIMEOUT_MS);
+    if (!r || r.error || r.status !== 200) return false;
+    try { JSON.parse(r.body); return true; } catch { return false; }
+  }
+
+  async function waitCdp(seconds, { down = false } = {}) {
+    const deadline = Date.now() + seconds * 1000;
+    for (;;) {
+      const up = await cdpAlive();
+      if (down ? !up : up) return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(500);
+    }
+  }
+
+  function launchChrome() {
+    try { fs.mkdirSync(cfg.outputDir, { recursive: true }); } catch { /* ignore */ }
+    const child = spawn('open', buildLaunchArgs(cfg), {
+      detached: true,
+      stdio: 'ignore',
+      env: cenv,
+    });
+    if (child && typeof child.on === 'function') child.on('error', () => {});
+    if (child && typeof child.unref === 'function') child.unref();
+  }
+
+  // ── browser_ensure ──
+  async function browser_ensure(args = {}, ctx = {}) {
+    const timeoutMs = Math.max(30, Number(ctx.timeoutS) || 120) * 1000;
+    const relaunch = args.relaunch === true;
+    try {
+      if (relaunch) {
+        if (platform !== 'darwin') {
+          return fail('error: relaunching the automation browser is only supported on macOS');
+        }
+        bridge.stop(); // its CDP connection dies with the browser
+        await runCmd(spawn, 'pkill', buildKillArgs(cfg), { timeoutMs: 10_000, env: cenv });
+        await waitCdp(5, { down: true });
+      }
+
+      let alive = await cdpAlive();
+      if (!alive) {
+        if (platform !== 'darwin') {
+          return fail(
+            `error: nothing is listening at ${cfg.cdp} and launching the automation `
+            + 'browser is only supported on macOS.',
+          );
+        }
+        launchChrome();
+        alive = await waitCdp(relaunch ? 25 : 20);
+        if (!alive) {
+          return fail(
+            `error: launched ${cfg.app} but ${cfg.cdp} never answered — check that ${cfg.app} `
+            + 'is installed, then call browser_ensure again with relaunch=true.',
+          );
+        }
+      }
+
+      try {
+        await bridge.serialize(async () => {
+          await bridge.ensureStarted(timeoutMs);
+          await bridge.listTools(Math.min(timeoutMs, 30_000));
+        });
+      } catch (err) {
+        return fail(
+          `error: the browser is up at ${cfg.cdp} but the Playwright MCP bridge failed `
+          + `to start: ${(err && err.message) || err}`,
+        );
+      }
+
+      return {
+        ok: true,
+        payload: {
+          text: `connected: automation browser reachable at ${cfg.cdp} (own profile at `
+            + `${cfg.profileDir} — logins made in that window persist).`,
+          is_error: false,
+        },
+      };
+    } catch (err) {
+      return fail(`error: browser_ensure failed: ${(err && err.message) || err}`);
+    }
+  }
+
+  // ── browser_mcp ──
+  async function browser_mcp(args = {}, ctx = {}) {
+    const bad = checkMcpToolName(args.name);
+    if (bad) return fail(bad);
+    const callArgs = args.arguments;
+    if (callArgs !== undefined && callArgs !== null
+      && (typeof callArgs !== 'object' || Array.isArray(callArgs))) {
+      return fail("error: 'arguments' must be an object");
+    }
+    const timeoutMs = Math.max(1, Number(ctx.timeoutS) || DEFAULT_CALL_TIMEOUT_MS / 1000) * 1000;
+    try {
+      const result = await bridge.serialize(async () => {
+        await bridge.ensureStarted(timeoutMs);
+        return bridge.callTool(args.name, callArgs || {}, timeoutMs);
+      });
+      return { ok: true, payload: formatMcpResult(result) };
+    } catch (err) {
+      return fail(`error: ${(err && err.message) || err}`);
+    }
+  }
+
+  // ── browser_cookies ──
+  async function browser_cookies(args = {}) {
+    const host = normalizeHost(args.host);
+    if (!host) return fail("error: 'host' is required");
+    try {
+      const cookies = await readCookies(host);
+      return { ok: true, payload: { cookies } };
+    } catch {
+      // Best-effort: a caller degrades to the browser UI. Never log values.
+      return { ok: true, payload: { cookies: {} } };
+    }
+  }
+
+  async function readCookies(host) {
+    const info = await httpGet(`${cfg.cdp}/json/version`, CDP_PROBE_TIMEOUT_MS);
+    if (!info || info.error || info.status !== 200) return {};
+    let wsUrl;
+    try { wsUrl = JSON.parse(info.body).webSocketDebuggerUrl; } catch { return {}; }
+    if (!wsUrl) return {};
+    return new Promise((resolve) => {
+      let settled = false;
+      let ws = null;
+      let timer = null;
+      const done = (v) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        try { if (ws) ws.close(); } catch { /* ignore */ }
+        resolve(v);
+      };
+      try {
+        ws = wsFactory(wsUrl);
+      } catch {
+        done({});
+        return;
+      }
+      timer = setTimeout(() => done({}), COOKIE_TIMEOUT_MS);
+      ws.on('open', () => {
+        try { ws.send(JSON.stringify({ id: 1, method: 'Network.getAllCookies' })); } catch { done({}); }
+      });
+      ws.on('message', (data) => {
+        let msg;
+        try { msg = JSON.parse(String(data)); } catch { return; }
+        if (!msg || msg.id !== 1) return;
+        if (msg.error) { done({}); return; }
+        done(pickCookies(host, msg.result && msg.result.cookies));
+      });
+      ws.on('error', () => done({}));
+      ws.on('close', () => done({}));
+    });
+  }
+
+  /** Sync teardown for sign-out / quit: no orphaned node process. */
+  function shutdown() {
+    try { bridge.stop(); } catch { /* ignore */ }
+  }
+
+  return {
+    browser_ensure,
+    browser_mcp,
+    browser_cookies,
+    shutdown,
+    _bridge: bridge,
+    _config: cfg,
+  };
+}
+
+module.exports = {
+  createBrowserTools,
+  McpBridge,
+  browserConfig,
+  buildLaunchArgs,
+  buildKillArgs,
+  buildMcpArgs,
+  cookieDomainMatches,
+  normalizeHost,
+  pickCookies,
+  formatMcpResult,
+  checkMcpToolName,
+  MCP_PACKAGE,
+  MAX_TEXT_CHARS,
+};

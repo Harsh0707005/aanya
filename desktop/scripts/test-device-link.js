@@ -42,9 +42,14 @@ function assertCapabilities() {
   assert.ok(CAPABILITIES.includes('run_shell'));
   assert.ok(CAPABILITIES.includes('terminal'));
   assert.ok(CAPABILITIES.includes('mac_notification'));
+  // Mac eyes + browser are advertised now (see test-device-tools.js).
+  for (const name of [
+    'screen_capture', 'view_image', 'image_locate', 'browser_vision',
+    'desktop_control', 'family:browser',
+  ]) {
+    assert.ok(CAPABILITIES.includes(name), `must advertise ${name}`);
+  }
   const forbidden = [
-    'screen_capture',
-    'desktop_control',
     'contacts_integration',
     'whatsapp_local',
     'teams_local',
@@ -194,8 +199,8 @@ async function assertRefusals() {
     {
       type: 'call',
       id: 't3',
-      tool: 'screen_capture',
-      args: { question: 'what' },
+      tool: 'contacts_integration',
+      args: { action: 'list' },
       timeout_s: 5,
     },
     { runShellImpl: fakeShell },
