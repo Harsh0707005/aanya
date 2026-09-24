@@ -1,5 +1,6 @@
 import inspect
 import threading
+import time
 
 from .base import Tool
 
@@ -89,6 +90,72 @@ def _accepts_cancel_event(handler) -> bool:
 
 
 def execute(name: str, arguments: dict, cancel_event: "threading.Event | None" = None) -> str:
+    """Run one tool call, and record it in the command log.
+
+    Thin wrapper around ``_execute_routed``: that function decides the route
+    (local / device / refuse) and runs the call; this one only observes it.
+    The route decision is surfaced through ``info`` so the log can say WHERE
+    the call actually ran.
+    """
+    info: dict = {}
+    started = time.monotonic()
+    result = _execute_routed(name, arguments, cancel_event, info)
+    _log_command(name, info, result, started)
+    return result
+
+
+def _log_command(name: str, info: dict, result: str, started: float) -> None:
+    # Command log hook. Lives HERE because execute() is the single choke point
+    # every tool call funnels through (core._execute_call → here), and the
+    # route it computes is the ground truth for WHERE the call ran — so the
+    # log's scope is what actually happened, not something inferred later.
+    #   device scope: ran on the user's Mac, OR was meant to (a refusal for a
+    #                 device/either tool: the user should still SEE "aanya tried
+    #                 to run X on your Mac but no device is connected").
+    #   server scope: everything else that ran on this box.
+    # Never allowed to break a tool call.
+    try:
+        if name == "get_tool_schema" or "route" not in info:
+            return  # bookkeeping noise / unknown tool / invalid args — nothing ran
+        from .. import command_log
+
+        route = info["route"]
+        runs_on = info.get("runs_on", "server")
+        where = info.get("where", "auto")
+        is_device = route.mode == "device" or (
+            route.mode == "refuse" and (runs_on in {"device", "either"} or where == "device")
+        )
+        if route.mode == "refuse":
+            status = "refused"
+        else:
+            text = (result or "").lstrip() if isinstance(result, str) else ""
+            status = "error" if text.startswith(("error:", "refused:")) else "ok"
+        device = route.device if route.mode == "device" else None
+        source = None
+        try:
+            from .. import ui
+
+            label = ui.current_label()
+            if label:
+                source = f"task:{label[0]}:{label[1]}"
+        except Exception:
+            pass
+        args = info.get("args") or {}
+        command_log.record(
+            scope=command_log.SCOPE_DEVICE if is_device else command_log.SCOPE_SERVER,
+            tool=name,
+            status=status,
+            args_preview=", ".join(f"{k}={v}" for k, v in args.items()),
+            duration_ms=int((time.monotonic() - started) * 1000),
+            device_id=getattr(device, "device_id", None),
+            device_name=getattr(device, "name", None),
+            source=source,
+        )
+    except Exception:
+        pass
+
+
+def _execute_routed(name: str, arguments: dict, cancel_event, info: dict) -> str:
     try:
         tool = _REGISTRY[name]
     except KeyError:
@@ -109,12 +176,16 @@ def execute(name: str, arguments: dict, cancel_event: "threading.Event | None" =
         raw_where = call_args.pop("where", None)
         if raw_where is not None and str(raw_where).strip():
             where = str(raw_where).strip().lower()
+    info["runs_on"] = runs_on
+    info["where"] = where
+    info["args"] = call_args
     try:
         from .. import device_routing
 
         route = device_routing.plan_route(
             tool, where=where, arguments=call_args
         )
+        info["route"] = route
         if route.mode == "refuse":
             return route.message
         if route.mode == "device":

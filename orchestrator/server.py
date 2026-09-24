@@ -77,6 +77,7 @@ from .logging_store import (
 )
 from .auth import router as auth_router
 from .admin import router as admin_router
+from .logs import router as logs_router
 from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -288,6 +289,15 @@ def _supplied_token(request: Request, credentials: HTTPAuthorizationCredentials 
     # tradeoff the WebSocket already makes (_ws_token): accept ?token= for
     # file GETs only, never for API/streaming endpoints.
     if not supplied and request.url.path.startswith("/files/"):
+        supplied = (request.query_params.get("token") or "").strip()
+    # /logs/* and /admin/logs are SSE streams; the browser EventSource API (and
+    # some Electron fetch setups) cannot set an Authorization header on one.
+    # Same tradeoff again: ?token= can land in proxy access logs, so the
+    # header is preferred and used whenever the client can send it. Scoped to
+    # these paths only — every other API/streaming endpoint stays header-only.
+    if not supplied and (
+        request.url.path.startswith("/logs/") or request.url.path.startswith("/admin/logs")
+    ):
         supplied = (request.query_params.get("token") or "").strip()
     return supplied
 
@@ -513,6 +523,11 @@ app.include_router(auth_router)
 # Admin user-approval endpoints — admin.py applies its own per-route auth
 # (owner/master token OR an is_admin session).
 app.include_router(admin_router)
+# Command-log endpoints (/logs/*, /admin/logs*). Per-route auth on purpose —
+# NO blanket _require_auth dependency, exactly like admin_router — so the
+# 401 (anonymous) vs 403 (signed-in non-admin, scope=server) distinction is
+# preserved and ?token= streams work. logs.py enforces the scope authz.
+app.include_router(logs_router)
 
 # CORS for the marketing site (doitaanya.com) calling /auth/* cross-origin.
 # Registered LAST via add_middleware so it sits OUTERMOST: Starlette's
@@ -556,6 +571,12 @@ async def _startup() -> None:
     import anyio.to_thread
 
     anyio.to_thread.current_default_thread_limiter().total_tokens = _THREAD_POOL_CAPACITY
+    try:
+        from . import command_log
+
+        command_log.info("aanya-server started")
+    except Exception:
+        pass
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)

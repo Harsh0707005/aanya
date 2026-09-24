@@ -318,6 +318,12 @@ exit 0
             return
 
         self._deploy_running = True
+        try:
+            from . import command_log
+
+            command_log.info("deploy: git pull + restart")
+        except Exception:
+            pass
         threading.Thread(
             target=self._watch_marker_clear,
             name="autodeploy-watchdog",
