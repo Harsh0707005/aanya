@@ -64,6 +64,20 @@ def _sweep_orphans_once() -> None:
                 f"under pid {row['pid']}) marked interrupted — its process is gone",
                 file=sys.stderr,
             )
+        # Old interrupted rows are plainly abandoned by now — close them so
+        # they stop presenting as pending. Kept, never deleted.
+        archived = tasks_store.archive_stale_interrupted()
+        for row in archived:
+            print(
+                f"[tasks] task {row['id']} (\"{row['title']}\", was {row['local_id']} "
+                f"under pid {row['pid']}) archived as stale — interrupted long ago, not pending",
+                file=sys.stderr,
+            )
+        if archived:
+            print(
+                f"[tasks] archived {len(archived)} stale interrupted task(s) — rows kept, not deleted",
+                file=sys.stderr,
+            )
     except Exception:
         pass
 

@@ -65,6 +65,13 @@ def _resume_task(task_key, notes: str = "") -> str:
             "It was INTERRUPTED — its owning process died mid-work (e.g. a restart), not "
             "because it failed on its own or the user cancelled it."
         )
+    elif row["status"] == tasks_store.ARCHIVED:
+        prior_outcome = (
+            "It was auto-ARCHIVED as stale — it had been interrupted long ago and was closed "
+            "as not pending, NOT because it failed or the user cancelled it."
+        )
+        if row.get("archived_reason"):
+            prior_outcome += f" ({row['archived_reason']})"
     elif row["status"] == "failed":
         prior_outcome = f"It previously FAILED with: {row['error']}"
     elif row["status"] == "cancelled":

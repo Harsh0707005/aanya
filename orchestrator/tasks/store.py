@@ -30,6 +30,7 @@ import json
 import os
 import sys
 import threading
+from datetime import datetime, timedelta, timezone
 
 try:
     import psycopg
@@ -55,6 +56,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     started_at TIMESTAMPTZ,
     finished_at TIMESTAMPTZ,
     resumed_from INTEGER REFERENCES tasks(id),
+    archived_at TIMESTAMPTZ,
+    archived_reason TEXT,
     UNIQUE (pid, local_id)
 );
 """
@@ -64,6 +67,16 @@ CREATE TABLE IF NOT EXISTS tasks (
 # progress) — a distinct, honest status so a later query says what actually
 # happened instead of guessing.
 INTERRUPTED = "interrupted"
+
+# TERMINAL and honest: "auto-closed as stale". The task was interrupted, its
+# owning process is long gone, and the work is old enough that it is plainly
+# abandoned or superseded — so it stops presenting itself as pending. Kept,
+# never deleted: it stays retrievable on request (and resumable).
+ARCHIVED = "archived"
+
+# An interrupted task older than this (measured from finished_at, falling back
+# to created_at) is treated as stale.
+STALE_INTERRUPTED_AFTER_DAYS = int(os.environ.get("AANYA_TASK_STALE_DAYS", "7"))
 
 _last_failure: str | None = None
 
@@ -103,6 +116,10 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            # Existing databases predate the archive columns — CREATE TABLE
+            # IF NOT EXISTS won't add them, so migrate in place.
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_reason TEXT")
             # Per-user scoping — see orchestrator/user_scope.py. Stamped on
             # insert; list/get reads apply scope_clause. Pre-existing NULL
             # rows stay the owner's (no backfill).
@@ -229,20 +246,139 @@ def mark_orphans_interrupted() -> list[dict]:
         conn.close()
 
 
-def recent_tasks(limit: int = 20) -> list[dict]:
+def is_stale(row: dict, *, now=None, older_than_days: int = STALE_INTERRUPTED_AFTER_DAYS) -> bool:
+    """True for an INTERRUPTED row whose last known timestamp (finished_at,
+    falling back to created_at) is older than `older_than_days`. Pure — no DB."""
+    if row.get("status") != INTERRUPTED:
+        return False
+    when = row.get("finished_at") or row.get("created_at")
+    if when is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return now - when > timedelta(days=older_than_days)
+
+
+def archive_stale_interrupted(
+    *, older_than_days: int = STALE_INTERRUPTED_AFTER_DAYS, reason: str | None = None
+) -> list[dict]:
+    """Close old INTERRUPTED rows as ARCHIVED so they stop looking pending.
+    Never deletes — the row, its result and its action trail all stay. Global
+    maintenance (not user-scoped): staleness is a property of the row's age,
+    not of who is asking. Returns the rows it just archived, for logging."""
+    conn = _connect()
+    if conn is None:
+        return []
+    if reason is None:
+        reason = (
+            f"auto-archived as stale: interrupted more than {older_than_days}d ago and its "
+            "owning process is long gone (superseded or abandoned) — row kept, not deleted"
+        )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tasks SET status = %s, archived_at = now(), archived_reason = %s, "
+                "finished_at = COALESCE(finished_at, now()) "
+                "WHERE status = %s "
+                "AND COALESCE(finished_at, created_at) < now() - make_interval(days => %s) "
+                "RETURNING id, pid, local_id, title",
+                (ARCHIVED, reason, INTERRUPTED, older_than_days),
+            )
+            rows = cur.fetchall()
+        conn.commit()
+        return [{"id": r[0], "pid": r[1], "local_id": r[2], "title": r[3]} for r in rows]
+    except Exception as exc:
+        print(f"[tasks.store] warning: stale-archive sweep failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def archive_task(task_id: int, *, reason: str, force: bool = False) -> tuple[bool, str]:
+    """Close ONE row as ARCHIVED — a maintenance/CLI operation, so it is
+    deliberately NOT user-scoped (the operator naming a row by id is the
+    authority here, unlike the per-caller read paths). Refuses a missing or
+    already-terminal row, and one whose pid is still alive unless `force`:
+    pids get recycled, so liveness of an old row's pid number proves little
+    and `force=True` is the deliberate override. Never deletes."""
+    conn = _connect()
+    if conn is None:
+        return False, "database unavailable"
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status, pid FROM tasks WHERE id = %s", (task_id,))
+            row = cur.fetchone()
+            if row is None:
+                return False, f"no task with id {task_id}"
+            status, pid = row
+            if status in ("done", "failed", "cancelled", ARCHIVED):
+                return False, f"task {task_id} is already terminal ('{status}') — left alone"
+            if _pid_alive(pid) and not force:
+                return False, (
+                    f"task {task_id} is under pid {pid}, which is alive — but pid numbers get "
+                    "recycled, so that is unreliable for old rows. Pass force=True to close it anyway."
+                )
+            cur.execute(
+                "UPDATE tasks SET status = %s, archived_at = now(), archived_reason = %s, "
+                "finished_at = COALESCE(finished_at, now()) WHERE id = %s",
+                (ARCHIVED, reason, task_id),
+            )
+        conn.commit()
+        return True, f"task {task_id} archived (row kept, not deleted)"
+    except Exception as exc:
+        print(f"[tasks.store] warning: failed to archive task {task_id}: {exc}", file=sys.stderr)
+        return False, f"failed to archive: {exc}"
+    finally:
+        conn.close()
+
+
+def count_archived() -> int:
+    """How many archived rows the effective caller can see."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        clause, params = user_scope.scope_clause()
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT count(*) FROM tasks WHERE ({clause}) AND status = %s",
+                (*params, ARCHIVED),
+            )
+            return cur.fetchone()[0]
+    except Exception as exc:
+        print(f"[tasks.store] warning: failed to count archived tasks: {exc}", file=sys.stderr)
+        return 0
+    finally:
+        conn.close()
+
+
+def recent_tasks(
+    limit: int = 20, include_archived: bool = False, only_archived: bool = False
+) -> list[dict]:
     """Recent tasks across ALL process lifetimes (not just this one), newest
     first — for `list_tasks` to also surface interrupted/finished work from
     before the current process started, not just what's live in memory.
+    Archived (auto-closed stale) rows are hidden unless `include_archived`;
+    `only_archived` returns just those (they're old by definition, so a shared
+    newest-first window would almost never reach them).
     Scoped to the effective caller (owner still sees NULL + own rows)."""
     conn = _connect()
     if conn is None:
         return []
     try:
         clause, params = user_scope.scope_clause()
+        if only_archived:
+            clause = f"({clause}) AND status = %s"
+            params = (*params, ARCHIVED)
+        elif not include_archived:
+            clause = f"({clause}) AND status <> %s"
+            params = (*params, ARCHIVED)
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, pid, local_id, source, title, request, status, result, "
-                "error, review, rechecked, created_at, started_at, finished_at, resumed_from "
+                "error, review, rechecked, created_at, started_at, finished_at, resumed_from, "
+                "archived_at, archived_reason "
                 f"FROM tasks WHERE {clause} ORDER BY created_at DESC LIMIT %s",
                 (*params, limit),
             )
@@ -272,7 +408,8 @@ def find_by_local_id(local_id: str) -> dict | None:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, pid, local_id, source, title, request, status, result, "
-                "error, review, rechecked, created_at, started_at, finished_at, resumed_from "
+                "error, review, rechecked, created_at, started_at, finished_at, resumed_from, "
+                "archived_at, archived_reason "
                 f"FROM tasks WHERE local_id = %s AND {clause} "
                 "ORDER BY created_at DESC LIMIT 1",
                 (local_id, *params),
@@ -297,7 +434,8 @@ def get_task(task_key: int) -> dict | None:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, pid, local_id, source, title, request, status, result, "
-                "error, review, rechecked, created_at, started_at, finished_at, resumed_from "
+                "error, review, rechecked, created_at, started_at, finished_at, resumed_from, "
+                "archived_at, archived_reason "
                 f"FROM tasks WHERE id = %s AND {clause}",
                 (task_key, *params),
             )
@@ -316,5 +454,5 @@ def _row_to_dict(r) -> dict:
         "request": r[5], "status": r[6], "result": r[7], "error": r[8],
         "review": json.loads(r[9]) if r[9] else None, "rechecked": r[10],
         "created_at": r[11], "started_at": r[12], "finished_at": r[13],
-        "resumed_from": r[14],
+        "resumed_from": r[14], "archived_at": r[15], "archived_reason": r[16],
     }

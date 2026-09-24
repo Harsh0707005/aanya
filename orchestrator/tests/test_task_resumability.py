@@ -110,6 +110,12 @@ def test_orphan_sweep_runs_once_on_first_dispatch(monkeypatch, cleanup_my_pid):
     monkeypatch.setattr(
         tasks_store, "mark_orphans_interrupted", lambda: (calls.append(1) or [])
     )
+    # The sweep also archives stale interrupted rows — stub it so this test
+    # can never touch (archive) real task history in the live database.
+    archive_calls = []
+    monkeypatch.setattr(
+        tasks_store, "archive_stale_interrupted", lambda: (archive_calls.append(1) or [])
+    )
     monkeypatch.setattr("orchestrator.core.run", lambda *a, **k: "ok")
 
     t1 = runner.dispatch(title="a", request="a")
@@ -118,6 +124,7 @@ def test_orphan_sweep_runs_once_on_first_dispatch(monkeypatch, cleanup_my_pid):
     _wait_for_terminal(t2)
 
     assert calls == [1], "the sweep must run exactly once per process, not once per dispatch"
+    assert archive_calls == [1], "the stale-archive sweep rides the same once-per-process sweep"
 
 
 @requires_db
