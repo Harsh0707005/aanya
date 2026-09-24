@@ -1365,22 +1365,47 @@
       // to it — record that ownership so a later live update naming the same
       // (possibly reused, post-restart) local id can be recognized as
       // belonging elsewhere instead of being guessed onto this conversation.
+      //
+      // A task's status is recorded MORE THAN ONCE across a conversation (a
+      // mid-flight persist writes 'running' with no title, the terminal
+      // persist writes 'done' with one), so what matters is the LAST record
+      // per id, not the first non-terminal one. Seeding on the first
+      // 'running' record left a phantom card labelled just "t12" with a
+      // Cancel button, even though the same conversation goes on to record
+      // t12 as 'done' ("Bring api.doitaanya.com live on aanya-server + ship
+      // DMG 1.0.5"). So reduce to the latest record per id first, and only
+      // then decide whether a card should exist at all.
+      const latest = new Map();
       for (const m of state.messages) {
         for (const t of m.tasks || []) {
           const tid = normalizeTaskId(t.task_id || t.id);
           if (!tid) continue;
           state.taskOwners.set(tid, id);
-          if (t.status && !isTerminal(t.status)) {
-            state.tasks.set(tid, {
-              id: tid,
-              title: t.title,
-              status: t.status,
-              result: t.result,
-              error: t.error,
-              conversation_id: id,
-            });
-          }
+          latest.set(tid, t);
         }
+      }
+      // Even the last record can lie: a task whose owning process DIED
+      // mid-work never gets a terminal record, so its final persisted status
+      // stays 'running' forever (the "Create a new email account for Aanya
+      // (retry 1)" card was exactly this — its process died and nothing ever
+      // superseded the record). Anything seeded from history is therefore
+      // only a provisional, last-known guess: flag it `fromHistory` so the
+      // card can say so and withhold Cancel, and never let it overwrite a
+      // genuinely live entry that refreshTasks()/GET /tasks already supplied
+      // (those are fresh objects from the brain's real registry, so they
+      // carry no `fromHistory` key and keep their normal treatment).
+      for (const [tid, t] of latest) {
+        if (!t.status || isTerminal(t.status)) continue;
+        if (state.tasks.has(tid)) continue;
+        state.tasks.set(tid, {
+          id: tid,
+          title: t.title,
+          status: t.status,
+          result: t.result,
+          error: t.error,
+          conversation_id: id,
+          fromHistory: true,
+        });
       }
       renderTasks();
       _reattachLiveStreams(id);
@@ -2109,15 +2134,23 @@
     card.className = 'task-card';
     card.dataset.taskId = id;
     const status = (t.status || '').toLowerCase();
+    // A card seeded from persisted history (loadMessages) is only the last
+    // status a conversation happened to record — the "t12" and "Create a new
+    // email account for Aanya" phantoms were both mid-flight 'running' records
+    // for tasks that were long finished or whose process had died. Say so in
+    // the pill, and give it no Cancel button: POST /tasks/<id>/cancel on a
+    // task the brain isn't running is meaningless, and that button is what
+    // made the phantom look live and actionable.
+    const provisional = !!t.fromHistory;
     card.innerHTML =
       `<button type="button" class="task-card-head">` +
       `<span class="tc-title">${escapeHtml(t.title || id)}</span>` +
-      `<span class="status-pill ${escapeHtml(status)}">${escapeHtml(status || '?')}</span>` +
+      `<span class="status-pill ${escapeHtml(status)}">${escapeHtml((status || '?') + (provisional ? ' (last known)' : ''))}</span>` +
       `</button>` +
       `<div class="task-card-body">` +
       (t.current_step ? `<div class="tc-step">${escapeHtml(t.current_step)}</div>` : '') +
       `<div class="tc-log"></div>` +
-      (!isTerminal(status)
+      (!isTerminal(status) && !provisional
         ? `<button type="button" class="cancel-btn">Cancel</button>`
         : '') +
       `</div>`;
