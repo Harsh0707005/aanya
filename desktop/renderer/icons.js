@@ -45,6 +45,16 @@
     folder: () => svg('<path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.2h8A1.5 1.5 0 0 1 20.5 9.7v8.8A1.5 1.5 0 0 1 19 20H5a1.5 1.5 0 0 1-1.5-1.5v-11z"/>'),
     globe: () => svg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9z"/>'),
     chevronUp: () => svg('<path d="M6 15l6-6 6 6"/>'),
+    paperclip: (size = 16) => svg('<path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 1 1 5.66 5.66l-9.2 9.19a2 2 0 1 1-2.83-2.83l8.49-8.48"/>', size),
+    // File-type chips (drag-and-drop attachment strip): one shared document
+    // outline (folded-corner page) with a type-specific mark inside, in the
+    // same stroke family as the rest of this set.
+    fileGeneric: (size = 16) => svg('<path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/><path d="M14 3.5v4h4"/>', size),
+    fileText: (size = 16) => svg('<path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/><path d="M14 3.5v4h4"/><path d="M8 13h8M8 16h8M8 19h5"/>', size),
+    fileCode: (size = 16) => svg('<path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/><path d="M14 3.5v4h4"/><path d="M9.5 13.5l-2 2 2 2M14.5 13.5l2 2-2 2"/>', size),
+    fileImage: (size = 16) => svg('<path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/><path d="M14 3.5v4h4"/><circle cx="9.3" cy="13.3" r="1.1"/><path d="M7 19l3-3.4 2 2 3-3.4 3 4.8"/>', size),
+    fileArchive: (size = 16) => svg('<path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/><path d="M14 3.5v4h4"/><path d="M11.5 12v1.4M11.5 15v1.4M11.5 18v1"/><rect x="10.3" y="13" width="2.4" height="2" rx=".5"/>', size),
+    filePdf: (size = 16) => svg('<path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/><path d="M14 3.5v4h4"/><text x="7.3" y="17.2" font-size="6.2" font-weight="700" letter-spacing="-.3" fill="currentColor" stroke="none">PDF</text>', size),
     /**
      * The brand mark: the app-icon tile (near-black squircle, three amber bars),
      * drawn inline from the same geometry as assets/icon-1024.png. `tile:false`

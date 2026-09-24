@@ -1,6 +1,6 @@
 'use strict';
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 function invoke(channel, payload) {
   return ipcRenderer.invoke(channel, payload);
@@ -26,6 +26,18 @@ contextBridge.exposeInMainWorld('aanya', {
   serverHealth: () => invoke('server:health', {}),
   onServerHealth: (handler) => on('server:health', handler),
   filesFetch: (payload) => invoke('files:fetch', payload),
+  filesUpload: (payload) => invoke('files:upload', payload),
+  pickAttachments: () => invoke('dialog:pickFiles', {}),
+  // Electron 32+ removed File.path; webUtils.getPathForFile is the
+  // preload-only replacement (must be called here, not in the renderer).
+  // Called synchronously by the renderer with a real DOM File from a drop.
+  getPathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return null;
+    }
+  },
   openExternal: (url) => invoke('shell:openExternal', { url }),
   onThemeEffective: (handler) => on('theme:effective', handler),
   onMenuAction: (handler) => on('menu:action', handler),

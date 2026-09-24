@@ -46,6 +46,13 @@
     update: null, // last update:status payload
     device: null, // last device:status payload (local IPC only)
     updatePanelOpen: false,
+    // Attachments staged in the composer, not yet sent — survives view
+    // switches / re-renders / settings open-close on purpose (see
+    // renderAttachStrip); cleared only by a successful sendMessage() or an
+    // explicit remove/clear. { localId, name, size, path, previewUrl,
+    // meta, uploading, error }
+    staged: [],
+    dragDepth: 0,
   };
 
   const PAGE = 30;
@@ -100,6 +107,7 @@
     wireKeys();
     wireSignIn();
     wireProfile();
+    wireAttachments();
 
     state.settings = await window.aanya.settingsGet();
     applySettings(state.settings);
@@ -191,6 +199,7 @@
     state.taskOwners.clear();
     state.activityUnread = 0;
     state.appBooted = false;
+    clearStaged(); // revokes any pending preview object URLs too
 
     for (const [, stream] of state.streams) {
       if (stream && stream.requestId) {
@@ -341,6 +350,8 @@
     $('#btn-send').innerHTML = Icons.send();
     $('#btn-stop').innerHTML = Icons.stop();
     $('#search-icon').innerHTML = Icons.search();
+    $('#btn-attach').innerHTML = Icons.paperclip();
+    $('#drop-overlay-mark').innerHTML = Icons.paperclip(34);
   }
 
   let officeReady = false;
@@ -822,6 +833,7 @@
     document.addEventListener('keydown', (e) => {
       const meta = e.metaKey || e.ctrlKey;
       if (e.key === 'Escape') {
+        if (isDropOverlayVisible()) { hideDropOverlay(); return; }
         if (profilePop.open) {
           const anchor = profilePop.anchor;
           const wasPinned = profilePop.pinned;
@@ -1653,20 +1665,304 @@
     }
   }
 
+  // ── Attachments (drag & drop / native picker) ───────────────────
+  // Server contract mirrored from the PWA (orchestrator/pwa.py + attachments.py):
+  // POST /upload (multipart field "file") → {id, filename, content_type, size, path};
+  // POST /ask/stream body gains attachments: [meta, ...]. The 25MB cap and
+  // filename→icon mapping are unit-tested in desktop/lib/attachments.js —
+  // duplicated here (not required()'d) because the renderer has no module
+  // system under contextIsolation.
+  const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+  function newAttachId() {
+    return 'att-' + Date.now() + Math.random().toString(36).slice(2, 8);
+  }
+
+  function looksLikeImageName(name) {
+    return /\.(png|jpe?g|gif|webp|svg)$/i.test(String(name || ''));
+  }
+
+  function attachIconFor(name) {
+    const n = String(name || '').toLowerCase();
+    if (looksLikeImageName(n)) return Icons.fileImage();
+    if (/\.pdf$/.test(n)) return Icons.filePdf();
+    if (/\.(zip|tar|gz|tgz|rar|7z)$/.test(n)) return Icons.fileArchive();
+    if (/\.(py|jsx?|tsx?|java|go|rs|rb|php|c|cpp|h|hpp|cs|swift|kt|scala|sh|bash|zsh|sql|html|css|json|ya?ml|toml|xml)$/.test(n)) return Icons.fileCode();
+    if (/\.(txt|md|markdown|csv|log|ini|cfg|env)$/.test(n)) return Icons.fileText();
+    return Icons.fileGeneric();
+  }
+
+  function isSignedIn() {
+    return !!(state.auth && state.auth.mode && state.auth.mode !== 'none');
+  }
+
+  function isFileDrag(e) {
+    const types = e.dataTransfer && e.dataTransfer.types;
+    if (!types) return false;
+    if (typeof types.includes === 'function') return types.includes('Files');
+    if (typeof types.contains === 'function') return types.contains('Files'); // older DOMStringList
+    return false;
+  }
+
+  function safeGetPathForFile(file) {
+    try {
+      return (window.aanya.getPathForFile && window.aanya.getPathForFile(file)) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Reads dt.items (preferred — gives webkitGetAsEntry for real directory
+   * detection) with a dt.files fallback for browsers/paths that lack it.
+   * Resolves each File's absolute path via preload's webUtils bridge (the
+   * upload IPC is path-based, not Blob-based — see files:upload) and, for
+   * images, creates a preview object URL up front (revoked on remove/clear).
+   * Zero-byte entries are silently dropped — often a directory placeholder
+   * when the items/webkitGetAsEntry API is unavailable — mirroring
+   * web/src/hooks/useAttachments.ts's `f.size > 0` filter exactly. A real
+   * directory (webkitGetAsEntry().isDirectory) is counted separately so the
+   * caller can show one explicit, calm rejection message instead of
+   * silently doing nothing.
+   */
+  function gatherDropEntries(dt) {
+    const files = [];
+    let folderCount = 0;
+    if (dt.items && dt.items.length) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind !== 'file') continue;
+        const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+        if (entry && entry.isDirectory) { folderCount += 1; continue; }
+        const f = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+        if (f) files.push(f);
+      }
+    } else if (dt.files && dt.files.length) {
+      for (const f of Array.from(dt.files)) files.push(f);
+    }
+    const validFiles = files.filter((f) => f && f.size > 0);
+
+    let unresolvedCount = 0;
+    const entries = [];
+    for (const f of validFiles) {
+      const filePath = safeGetPathForFile(f);
+      if (!filePath) { unresolvedCount += 1; continue; }
+      let previewUrl = null;
+      if (looksLikeImageName(f.name)) {
+        try { previewUrl = URL.createObjectURL(f); } catch { previewUrl = null; }
+      }
+      entries.push({ localId: newAttachId(), name: f.name, size: f.size, path: filePath, previewUrl });
+    }
+    return { entries, folderCount, unresolvedCount };
+  }
+
+  function renderAttachStrip() {
+    const strip = $('#composer-attach-strip');
+    strip.innerHTML = '';
+    strip.hidden = !state.staged.length;
+    for (const a of state.staged) {
+      const chip = document.createElement('div');
+      chip.className = 'stage-chip' + (a.uploading ? ' uploading' : '') + (a.error ? ' error' : '');
+      chip.dataset.localId = a.localId;
+      const iconHtml = a.previewUrl ? `<img src="${a.previewUrl}" alt="" />` : attachIconFor(a.name);
+      const subText = a.error || (a.uploading ? 'Uploading…' : formatSize(a.size));
+      chip.innerHTML =
+        `<span class="stage-chip-icon">${iconHtml}</span>` +
+        `<span class="stage-chip-meta">` +
+          `<span class="stage-chip-name">${escapeHtml(a.name || 'file')}</span>` +
+          `<span class="stage-chip-sub">${escapeHtml(subText)}</span>` +
+        `</span>` +
+        `<button type="button" class="stage-chip-remove" aria-label="Remove ${escapeHtml(a.name || 'file')}" title="Remove">${Icons.x(11)}</button>`;
+      chip.querySelector('.stage-chip-remove').addEventListener('click', () => removeStaged(a.localId));
+      strip.appendChild(chip);
+    }
+    updateSendEnabled();
+  }
+
+  function revokeStagedPreview(a) {
+    if (a && a.previewUrl) {
+      try { URL.revokeObjectURL(a.previewUrl); } catch { /* best-effort */ }
+    }
+  }
+
+  function removeStaged(localId) {
+    const item = state.staged.find((a) => a.localId === localId);
+    revokeStagedPreview(item);
+    state.staged = state.staged.filter((a) => a.localId !== localId);
+    renderAttachStrip();
+  }
+
+  // No argument: drop everything. With a Set of localIds: drop only those
+  // (a send clears just what it sent, not files staged while it was starting).
+  function clearStaged(onlyIds) {
+    const drop = (a) => !onlyIds || onlyIds.has(a.localId);
+    for (const a of state.staged) if (drop(a)) revokeStagedPreview(a);
+    state.staged = state.staged.filter((a) => !drop(a));
+    renderAttachStrip();
+  }
+
+  // Uploads sequentially (mirrors web/src/hooks/useAttachments.ts's
+  // stageFiles — a for..of with await inside, not Promise.all) so chip
+  // order and upload order always agree.
+  async function stageEntries(entries) {
+    for (const entry of entries) {
+      const localId = entry.localId || newAttachId();
+      if (entry.size > MAX_UPLOAD_BYTES) {
+        state.staged.push({
+          localId, name: entry.name, size: entry.size, path: entry.path,
+          previewUrl: entry.previewUrl || null, meta: null, uploading: false,
+          error: `File too large — max ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB.`,
+        });
+        renderAttachStrip();
+        continue;
+      }
+      state.staged.push({
+        localId, name: entry.name, size: entry.size, path: entry.path,
+        previewUrl: entry.previewUrl || null, meta: null, uploading: true, error: null,
+      });
+      renderAttachStrip();
+      try {
+        const meta = await window.aanya.filesUpload({ path: entry.path, filename: entry.name });
+        const idx = state.staged.findIndex((a) => a.localId === localId);
+        if (idx === -1) continue; // removed while uploading
+        state.staged[idx] = { ...state.staged[idx], meta, uploading: false };
+      } catch (err) {
+        const idx = state.staged.findIndex((a) => a.localId === localId);
+        if (idx === -1) continue;
+        state.staged[idx] = { ...state.staged[idx], uploading: false, error: (err && err.message) || 'File upload failed' };
+      }
+      renderAttachStrip();
+    }
+  }
+
+  async function openAttachmentPicker() {
+    if ($('#btn-attach').disabled) return;
+    let res;
+    try {
+      res = await window.aanya.pickAttachments();
+    } catch (err) {
+      toast((err && err.message) || 'Could not open file picker');
+      return;
+    }
+    if (!res || res.canceled || !res.files || !res.files.length) return;
+    const entries = res.files
+      .filter((f) => f && f.size > 0) // silent zero-byte filter, same as drop
+      .map((f) => ({ localId: newAttachId(), name: f.name, size: f.size, path: f.path, previewUrl: null }));
+    if (!entries.length) return;
+    await stageEntries(entries);
+  }
+
+  function isDropOverlayVisible() {
+    const el = $('#drop-overlay');
+    return !!(el && el.classList.contains('show'));
+  }
+  function showDropOverlay() { $('#drop-overlay').classList.add('show'); }
+  function hideDropOverlay() {
+    $('#drop-overlay').classList.remove('show');
+    state.dragDepth = 0;
+  }
+
+  async function handleWindowDrop(e) {
+    if (!e.dataTransfer || !isFileDrag(e)) return;
+    if (!isSignedIn()) {
+      toast('Sign in to attach files.');
+      return;
+    }
+    const { entries, folderCount, unresolvedCount } = gatherDropEntries(e.dataTransfer);
+    if (folderCount > 0) {
+      toast("Folders can't be attached — drop the files inside instead.");
+    }
+    if (!entries.length) {
+      if (unresolvedCount > 0 && !folderCount) toast("Couldn't read that file.");
+      return;
+    }
+    const inOffice = document.getElementById('app').classList.contains('mode-office');
+    await stageEntries(entries);
+    if (inOffice) toast('Attached to chat — switch to Chat to view or send it.');
+  }
+
+  // The entire window is the drop target (sidebar, activity drawer, message
+  // list, Office view, sign-in screen included — these are all window-level
+  // listeners, never scoped to #app) so a stray file drop can never fall
+  // through to Chromium's default (pasting a path into a focused input, or
+  // navigating the window to the file). A depth counter handles the classic
+  // dragenter/dragleave-on-a-child-element thrash.
+  function wireAttachments() {
+    $('#btn-attach').addEventListener('click', openAttachmentPicker);
+
+    window.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      if (!isFileDrag(e)) return;
+      state.dragDepth += 1;
+      showDropOverlay();
+    });
+    window.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer && isFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
+    });
+    window.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      state.dragDepth = Math.max(0, state.dragDepth - 1);
+      if (state.dragDepth === 0) hideDropOverlay();
+    });
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      hideDropOverlay();
+      handleWindowDrop(e);
+    });
+    window.addEventListener('dragend', () => hideDropOverlay());
+    window.addEventListener('blur', () => hideDropOverlay());
+  }
+
   // ── Send / stream ────────────────────────────────────────────
   function updateSendEnabled() {
     const text = $('#composer-input').value.trim();
+    const hasAttachment = state.staged.length > 0;
     const streamingHere = [...state.streams.values()].some(
       (s) => s.conversationId === state.currentId && !s.answered
     );
     const busy = streamingHere || (state.processing && state.currentId);
-    $('#btn-send').disabled = !text || !!busy;
+    $('#btn-send').disabled = (!text && !hasAttachment) || !!busy;
+    $('#btn-attach').disabled = !!busy;
     $('#composer').classList.toggle('streaming', !!streamingHere && !!state.currentId);
   }
 
+  // <send-guard> — pure (no DOM, no state): scripts/test-attachments.js
+  // extracts this block from this file and runs it, so it is tested as
+  // written. Order matters: a staged attachment that is uploading or errored
+  // must ALWAYS produce its toast, even with empty composer text — an errored
+  // chip has meta:null, so checking "anything to send?" first would swallow
+  // the click silently. Only meta-bearing attachments count as sendable.
+  function evaluateSend(text, staged) {
+    const list = staged || [];
+    // A chip with no meta and no error is not ready either (never sendable,
+    // never dropped silently) — treat it like one still uploading.
+    if (list.some((a) => a.uploading || (!a.meta && !a.error))) {
+      return { ok: false, reason: 'uploading', message: 'Wait for the attachment to finish uploading.' };
+    }
+    const failed = list.find((a) => a.error);
+    if (failed) {
+      return { ok: false, reason: 'failed', message: `${failed.name} failed to attach — remove it before sending.` };
+    }
+    const attachmentMeta = list.map((a) => a.meta).filter(Boolean);
+    if (!text && !attachmentMeta.length) return { ok: false, reason: 'empty', message: '' };
+    return { ok: true, attachmentMeta };
+  }
+  // </send-guard>
+
   async function sendMessage() {
     const text = $('#composer-input').value.trim();
-    if (!text) return;
+    const guard = evaluateSend(text, state.staged);
+    if (!guard.ok) {
+      if (guard.message) toast(guard.message);
+      return;
+    }
+    const attachmentMeta = guard.attachmentMeta;
+    // Which chips belong to THIS send — cleared by id once it has started,
+    // so anything staged for the next message in the meantime survives.
+    const sentStagedIds = new Set(state.staged.map((a) => a.localId));
+    // Mirrors web/src/components/App.tsx's `displayText` — a typed message
+    // wins; an attachment-only send shows/sends this instead of blank text.
+    const displayText = text || '(attached files)';
     const streamingHere = [...state.streams.values()].some(
       (s) => s.conversationId === state.currentId && !s.answered
     );
@@ -1676,7 +1972,7 @@
     const viewTokenAtSend = state.viewToken;
     try {
       if (!conversationId) {
-        const title = text.slice(0, 40) + (text.length > 40 ? '…' : '');
+        const title = displayText.slice(0, 40) + (displayText.length > 40 ? '…' : '');
         const created = await api('POST', '/conversations', { body: { title } });
         conversationId = created.id;
         state.conversations.unshift({
@@ -1729,7 +2025,10 @@
       const user = document.createElement('div');
       user.className = 'msg msg-user';
       user.innerHTML = `<div class="bubble"></div><div class="msg-meta"></div>`;
-      user.querySelector('.bubble').textContent = text;
+      user.querySelector('.bubble').textContent = displayText;
+      if (attachmentMeta.length) {
+        user.insertBefore(attachChips(attachmentMeta), user.querySelector('.msg-meta'));
+      }
       user.querySelector('.msg-meta').textContent = fmtClock();
       exchange.appendChild(user);
     }
@@ -1738,7 +2037,7 @@
     asst.className = 'msg msg-assistant';
     asst._thoughts = { live: true, steps: 0, startedAt: Date.now() };
     asst._tasks = new Map();
-    asst._sentText = text;
+    asst._sentText = displayText;
     asst.appendChild(assistantHead());
     const panel = document.createElement('div');
     panel.className = 'thoughts open live';
@@ -1790,7 +2089,17 @@
     }
 
     try {
-      await window.aanya.streamStart({ requestId, conversationId, text });
+      await window.aanya.streamStart({
+        requestId,
+        conversationId,
+        text: text || displayText,
+        attachments: attachmentMeta.length ? attachmentMeta : undefined,
+      });
+      // Cleared only now that the send has actually started: if streamStart
+      // rejects, the chips (and their preview URLs) are still staged for a
+      // retry, same as the typed text. Cleared regardless of onScreen — they
+      // belong to this send, not to whichever conversation is showing.
+      clearStaged(sentStagedIds);
     } catch (err) {
       state.streams.delete(requestId);
       if (state.currentId === conversationId) {

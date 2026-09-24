@@ -1398,6 +1398,18 @@ kbd {
   box-shadow: none;
   display: none;
 }
+.composer .attach-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--text-dim);
+}
+.composer .attach-btn:hover:not(:disabled) { background: var(--panel-2); color: var(--text); }
+.composer .attach-btn:active:not(:disabled) { transform: translateY(1px); }
+.composer .attach-btn:disabled { color: var(--text-faint); cursor: default; }
 .composer .stop-btn:hover { background: var(--line); }
 .composer.streaming .send-btn { display: none; }
 .composer.streaming .stop-btn { display: grid; }
@@ -1433,6 +1445,149 @@ kbd {
 }
 .composer-hint span { display: inline-flex; align-items: center; gap: 4px; }
 .composer-wrap:focus-within .composer-hint { opacity: 1; }
+
+/* ── Composer attachment staging strip (drag-drop / picker, pre-send) ── */
+.composer-attach-strip {
+  max-width: 780px;
+  margin: 0 auto 8px;
+  padding: 0 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.composer-attach-strip[hidden] { display: none; }
+
+.stage-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 230px;
+  padding: 6px 8px 6px 6px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  animation: rise .18s var(--ease);
+}
+.stage-chip.error {
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: var(--danger-soft);
+}
+.stage-chip-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.stage-chip-icon svg { width: 15px; height: 15px; }
+.stage-chip-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.stage-chip.error .stage-chip-icon { color: var(--danger); }
+.stage-chip-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.stage-chip-name {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 148px;
+}
+.stage-chip-sub {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 148px;
+}
+.stage-chip.error .stage-chip-sub { color: var(--danger); }
+.stage-chip-remove {
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--text-faint);
+  margin-left: 2px;
+}
+.stage-chip-remove:hover { background: var(--line); color: var(--text); }
+.stage-chip-remove svg { width: 11px; height: 11px; }
+/* Subtle amber shimmer while an attachment uploads — deliberately not a
+   blue spinner; matches the app's one accent color everywhere else. */
+.stage-chip.uploading::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, var(--accent-soft) 50%, transparent 70%);
+  background-size: 220% 100%;
+  animation: stage-chip-shimmer 1.4s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes stage-chip-shimmer {
+  from { background-position: 160% 0; }
+  to { background-position: -60% 0; }
+}
+
+/* ── Whole-window drop overlay (drag-and-drop attachment target) ── */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 5000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .18s var(--ease);
+}
+.drop-overlay.show { opacity: 1; }
+.drop-overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 42px 56px;
+  border-radius: var(--r-lg);
+  border: 1.5px dashed var(--brand-line);
+  background: var(--panel);
+  box-shadow: var(--shadow-lg);
+  transform: scale(.96);
+  transition: transform .18s var(--ease);
+}
+.drop-overlay.show .drop-overlay-card { transform: scale(1); }
+.drop-overlay-mark {
+  color: var(--brand);
+  display: grid;
+  place-items: center;
+}
+.drop-overlay-mark svg { width: 34px; height: 34px; }
+.drop-overlay-label {
+  font-family: var(--font-display);
+  font-size: 20px;
+  letter-spacing: -.01em;
+  color: var(--text);
+}
 
 /* ── Activity panel ── */
 #activity {
@@ -2381,6 +2536,7 @@ kbd {
   /* Indeterminate/looping cues become static-but-visible rather than vanishing. */
   .thoughts.live::before { width: 100%; opacity: .55; }
   .composer.streaming::after { background-size: 100% 100%; opacity: .6; }
+  .stage-chip.uploading::after { background-size: 100% 100%; opacity: .6; }
   .answer-skeleton i { background: var(--panel-2); }
   .thoughts.live .thoughts-summary .label { -webkit-text-fill-color: currentColor; background: none; }
   .skeleton-row { background: var(--panel-2); }

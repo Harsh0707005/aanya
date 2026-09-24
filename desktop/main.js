@@ -46,6 +46,14 @@ if (process.platform === 'darwin') {
 const DESKTOP_DIR = __dirname;
 const ICON_PATH = path.join(DESKTOP_DIR, 'assets', 'icon-1024.png');
 
+const {
+  UPLOAD_MAX_BYTES,
+  ATTACH_FILE_EXTENSIONS,
+  describeUploadErrorBody,
+  humanizeUploadError,
+  looksLikeImageName,
+} = require('./lib/attachments');
+
 let mainWindow = null;
 let settings = null;
 let saveWindowTimer = null;
@@ -810,6 +818,97 @@ function registerIpc() {
     }
     const dataUrl = `data:${contentType};base64,${buf.toString('base64')}`;
     return { dataUrl, filename, contentType, size: buf.length };
+  });
+
+  ipcMain.handle('dialog:pickFiles', async () => {
+    if (!mainWindow) return { canceled: true, files: [] };
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: 'Attach files',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Attachable files', extensions: ATTACH_FILE_EXTENSIONS },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (canceled || !filePaths || !filePaths.length) return { canceled: true, files: [] };
+    const files = [];
+    for (const p of filePaths) {
+      try {
+        const st = fs.statSync(p);
+        if (!st.isFile()) continue;
+        files.push({ path: p, name: path.basename(p), size: st.size });
+      } catch {
+        /* unreadable path — skip rather than fail the whole picker */
+      }
+    }
+    return { canceled: false, files };
+  });
+
+  ipcMain.handle('files:upload', async (_e, payload) => {
+    if (!payload || typeof payload.path !== 'string' || !payload.path) {
+      throw new Error('path required');
+    }
+    const filename = (payload.filename && String(payload.filename).trim())
+      || path.basename(payload.path) || 'upload';
+    const isImg = looksLikeImageName(filename);
+
+    let data;
+    try {
+      data = fs.readFileSync(payload.path);
+    } catch {
+      throw serializeErr(new ApiError({
+        kind: 'http',
+        message: "Couldn't read that file.",
+        raw: '',
+      }));
+    }
+    if (!data.length) {
+      throw serializeErr(new ApiError({
+        kind: 'http',
+        message: 'Empty file — nothing to attach.',
+        raw: '',
+      }));
+    }
+    if (data.length > UPLOAD_MAX_BYTES) {
+      throw serializeErr(new ApiError({
+        kind: 'http',
+        message: `File too large — max ${UPLOAD_MAX_BYTES / (1024 * 1024)} MB.`,
+        raw: '',
+      }));
+    }
+
+    const form = new FormData();
+    form.append('file', new Blob([data]), filename);
+
+    let res;
+    try {
+      res = await fetch(api.baseUrl() + '/upload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${api.token()}` },
+        body: form,
+      });
+    } catch (err) {
+      throw serializeErr(new ApiError({
+        kind: 'unreachable',
+        message: api.humanizeError(err.message),
+        raw: err.message,
+      }));
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      if (res.status === 401 && authManager && authManager.status().mode === 'session') {
+        handleSessionExpired();
+      }
+      throw serializeErr(new ApiError({
+        kind: res.status === 401 ? 'auth' : 'http',
+        status: res.status,
+        message: humanizeUploadError(describeUploadErrorBody(text, res.status), isImg),
+        raw: text,
+      }));
+    }
+    return res.json().catch(() => {
+      throw serializeErr(new ApiError({ kind: 'http', message: 'File upload failed', raw: '' }));
+    });
   });
 
   ipcMain.handle('shell:openExternal', async (_e, payload) => {
