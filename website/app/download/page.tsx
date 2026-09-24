@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import SiteHeader from "@/components/SiteHeader";
 import { useSession } from "@/lib/auth";
+import releaseNotes from "@/data/release-notes.json";
 
 const MANIFEST_URL =
   "https://aanya-releases-014490262341.s3.ap-south-1.amazonaws.com/desktop/latest.json";
@@ -17,10 +18,23 @@ type Manifest = {
   min_macos: string;
 };
 
+type ReleaseKind = "feature" | "improvement" | "fix" | "maintenance";
+
+type ReleaseEntry = {
+  date: string;
+  kind: ReleaseKind;
+  notes: string[];
+};
+
 type LoadState =
   | { status: "loading" }
   | { status: "ready"; data: Manifest }
   | { status: "unavailable" };
+
+const VERSION_ENTRIES = Object.entries(
+  releaseNotes.versions as Record<string, ReleaseEntry>,
+);
+const LATEST_FROM_NOTES = VERSION_ENTRIES[0]?.[0] ?? null;
 
 function isManifest(value: unknown): value is Manifest {
   if (!value || typeof value !== "object") return false;
@@ -58,6 +72,41 @@ function formatReleaseDate(iso: string): string {
     month: "long",
     day: "numeric",
   });
+}
+
+function formatNoteDate(ymd: string): string {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return ymd;
+  return d.toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function resolveFeaturedVersion(manifestVersion: string | null): {
+  version: string;
+  entry: ReleaseEntry;
+} | null {
+  if (!VERSION_ENTRIES.length) return null;
+  if (manifestVersion && releaseNotes.versions[manifestVersion as keyof typeof releaseNotes.versions]) {
+    return {
+      version: manifestVersion,
+      entry: releaseNotes.versions[
+        manifestVersion as keyof typeof releaseNotes.versions
+      ] as ReleaseEntry,
+    };
+  }
+  if (!LATEST_FROM_NOTES) return null;
+  return {
+    version: LATEST_FROM_NOTES,
+    entry: VERSION_ENTRIES[0][1],
+  };
+}
+
+function KindPill({ kind }: { kind: ReleaseKind }) {
+  return <span className={`download-kind download-kind-${kind}`}>{kind}</span>;
 }
 
 export default function DownloadPage() {
@@ -119,6 +168,12 @@ export default function DownloadPage() {
       setCopied(false);
     }
   };
+
+  const manifestVersion = state.status === "ready" ? state.data.version : null;
+  const featured = resolveFeaturedVersion(manifestVersion);
+  const pastVersions = VERSION_ENTRIES.filter(([v]) =>
+    featured ? v !== featured.version : true,
+  );
 
   return (
     <>
@@ -226,6 +281,26 @@ export default function DownloadPage() {
               </>
             ) : null}
 
+            {featured ? (
+              <section className="download-whats-new" aria-labelledby="whats-new-heading">
+                <h2 id="whats-new-heading">What&apos;s new in this version</h2>
+                <p className="download-whats-new-meta">
+                  <span className="download-whats-new-version">
+                    {featured.version}
+                  </span>
+                  <KindPill kind={featured.entry.kind} />
+                  <span className="download-whats-new-date">
+                    {formatNoteDate(featured.entry.date)}
+                  </span>
+                </p>
+                <ul className="download-notes-list">
+                  {featured.entry.notes.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+
             <p className="auth-switch">
               {session.status === "signed_in" ? (
                 <>
@@ -246,6 +321,38 @@ export default function DownloadPage() {
               )}
             </p>
           </div>
+
+          {pastVersions.length > 0 ? (
+            <section
+              className="download-changelog"
+              aria-labelledby="changelog-heading"
+            >
+              <h2 id="changelog-heading">Earlier releases</h2>
+              <ol className="download-changelog-list">
+                {pastVersions.map(([version, entry]) => (
+                  <li key={version} className="download-changelog-item">
+                    <div className="download-changelog-head">
+                      <span className="download-changelog-version">
+                        {version}
+                      </span>
+                      <KindPill kind={entry.kind} />
+                      <time
+                        className="download-changelog-date"
+                        dateTime={entry.date}
+                      >
+                        {formatNoteDate(entry.date)}
+                      </time>
+                    </div>
+                    <ul className="download-notes-list">
+                      {entry.notes.map((line) => (
+                        <li key={line}>{line}</li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          ) : null}
         </div>
       </main>
     </>
