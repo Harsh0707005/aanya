@@ -64,10 +64,12 @@ function formatBytes(n: number): string {
   return `${gb.toFixed(2)} GB`;
 }
 
+const DATE_LOCALE = "en-US";
+
 function formatReleaseDate(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleDateString(undefined, {
+  return d.toLocaleDateString(DATE_LOCALE, {
     year: "numeric",
     month: "long",
     day: "numeric",
@@ -77,7 +79,7 @@ function formatReleaseDate(iso: string): string {
 function formatNoteDate(ymd: string): string {
   const d = new Date(`${ymd}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return ymd;
-  return d.toLocaleDateString(undefined, {
+  return d.toLocaleDateString(DATE_LOCALE, {
     year: "numeric",
     month: "long",
     day: "numeric",
