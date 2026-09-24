@@ -273,17 +273,42 @@ def plan_route(
                     message=_NO_DEVICE_REFUSAL.format(tool=tool.name),
                 )
             return Route(mode="local")
-        device = _pick_device(live, arguments)
-        if not device_can_carry(device, tool):
-            # Mac capability the selected device cannot carry yet (screen,
-            # desktop AX, local Contacts/WhatsApp/Teams DBs, … — or a ws
-            # device that simply didn't advertise this tool). Refuse
-            # loudly — NEVER silently run it on the server.
+        # Prefer a device that can actually CARRY this tool. A user can have
+        # more than one link live at once — e.g. an older build of the app
+        # (three shell capabilities) alongside a newer one — and picking by
+        # connection order alone would refuse a tool the newer device could
+        # have run. Only when NO live device can carry it do we refuse, and
+        # then the refusal names the device we would have used.
+        # An explicitly named device is honoured: if the caller asked for THAT
+        # Mac and it cannot carry the tool, refuse naming it rather than
+        # silently running on a different one.
+        needle = str((arguments or {}).get("device") or "").strip().lower()
+        named = next(
+            (
+                d
+                for d in live
+                if needle
+                and (d.device_id.lower() == needle or d.name.lower() == needle)
+            ),
+            None,
+        )
+        if named is not None and not device_can_carry(named, tool):
             return Route(
                 mode="refuse",
-                message=_capability_refusal(tool, device),
+                message=_capability_refusal(tool, named),
             )
-        return Route(mode="device", device=device)
+        capable = [d for d in live if device_can_carry(d, tool)]
+        candidates = [named] if named is not None else capable
+        if not candidates:
+            # Mac capability none of the connected devices carry yet (screen,
+            # desktop AX, local Contacts/WhatsApp/Teams DBs, … — or an older
+            # client that simply didn't advertise this tool). Refuse loudly —
+            # NEVER silently run it on the server.
+            return Route(
+                mode="refuse",
+                message=_capability_refusal(tool, _pick_device(live, arguments)),
+            )
+        return Route(mode="device", device=_pick_device(candidates, arguments))
 
     # 5. Otherwise local.
     return Route(mode="local")

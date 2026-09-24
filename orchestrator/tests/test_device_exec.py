@@ -913,3 +913,33 @@ def test_local_tool_exec_cli_protocol_end_to_end():
                              input=json.dumps({"name": "run_shell", "arguments": {"command": "echo hi"}}),
                              capture_output=True, text=True, timeout=60)
     assert refused.returncode == 0 and json.loads(refused.stdout)["error"].startswith("refused:")
+
+
+def test_a_capable_device_is_preferred_over_a_less_capable_one(monkeypatch):
+    """Two links live at once (an older app build + a newer one): the tool goes
+    to the device that advertises it, not whichever connected first."""
+    from orchestrator.device_registry import DeviceInfo
+
+    old = DeviceInfo(device_id="old-app", bridge_port=1, name="OldMac", user_id=USER)
+    old.capabilities = ("run_shell", "terminal", "mac_notification")
+    new = DeviceInfo(device_id="new-app", bridge_port=2, name="NewMac", user_id=USER)
+    new.capabilities = ("run_shell", "screen_capture", "family:browser")
+
+    tool = tool_registry._REGISTRY["screen_capture"]
+    monkeypatch.setattr(global_registry, "list_live", lambda *a, **k: [old, new])
+    route = device_routing.plan_route(tool, arguments={})
+    assert route.mode == "device"
+    assert route.device.device_id == "new-app"
+
+    # Nothing can carry it -> still a loud refusal, never a server run.
+    monkeypatch.setattr(global_registry, "list_live", lambda *a, **k: [old])
+    refused = device_routing.plan_route(tool, arguments={})
+    assert refused.mode == "refuse"
+    assert "Nothing was run on the server" in refused.message
+
+    # An explicit device name still wins, even when it cannot carry the tool:
+    # the caller asked for THAT Mac, so refusing (not silently switching) is
+    # the honest answer.
+    monkeypatch.setattr(global_registry, "list_live", lambda *a, **k: [old, new])
+    asked = device_routing.plan_route(tool, arguments={"device": "OldMac"})
+    assert asked.mode == "refuse"
