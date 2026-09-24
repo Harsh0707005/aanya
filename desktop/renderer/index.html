@@ -11,32 +11,68 @@
 <body>
   <div id="signin" hidden>
     <div class="signin-drag"></div>
-    <div class="signin-card">
-      <div class="signin-wordmark">aanya</div>
-      <p class="signin-sub">Sign in to continue</p>
-      <form id="signin-form" autocomplete="on">
-        <label for="signin-email">Email</label>
-        <input type="email" id="signin-email" name="email" autocomplete="username" required spellcheck="false" />
-        <label for="signin-password">Password</label>
-        <div class="row">
-          <input type="password" id="signin-password" name="password" autocomplete="current-password" required />
-          <button type="button" id="signin-password-show" class="ghost-btn">Show</button>
+    <div class="signin-glow" aria-hidden="true"></div>
+    <div class="signin-stage">
+      <div class="signin-card">
+        <div class="signin-brand">
+          <span class="signin-mark" id="signin-mark" aria-hidden="true"></span>
+          <span class="signin-wordmark">aanya</span>
         </div>
-        <div class="signin-error" id="signin-error" role="alert" hidden></div>
-        <button type="submit" class="primary signin-submit" id="signin-submit">Sign in</button>
-      </form>
-      <p class="signin-footer">
-        No account?
-        <button type="button" class="link-btn" id="signin-signup">Create one on the website</button>
-      </p>
-      <p class="signin-offline" id="signin-offline" hidden>
-        <span id="signin-offline-text"></span>
-        <button type="button" class="link-btn" id="signin-retry">Retry</button>
-      </p>
-      <div class="signin-footer-row">
-        <button type="button" id="signin-theme" class="signin-theme-btn" title="Theme" aria-haspopup="menu"></button>
+        <h1 class="signin-title">Welcome back</h1>
+        <p class="signin-sub">Sign in to pick up where you left off.</p>
+
+        <div class="signin-notice" id="signin-offline" role="status" hidden>
+          <span class="notice-icon" id="signin-offline-icon"></span>
+          <span class="notice-text" id="signin-offline-text"></span>
+          <button type="button" class="notice-btn" id="signin-retry">Retry</button>
+        </div>
+
+        <form id="signin-form" autocomplete="on" novalidate>
+          <div class="field">
+            <label for="signin-email">Email</label>
+            <div class="input-wrap">
+              <span class="field-icon" id="signin-email-icon" aria-hidden="true"></span>
+              <input type="email" id="signin-email" name="email" autocomplete="username" required spellcheck="false" placeholder="you@example.com" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="signin-password">Password</label>
+            <div class="input-wrap">
+              <span class="field-icon" id="signin-password-icon" aria-hidden="true"></span>
+              <input type="password" id="signin-password" name="password" autocomplete="current-password" required placeholder="Your password" />
+              <button type="button" id="signin-password-show" class="field-action" aria-label="Show password" title="Show password"></button>
+            </div>
+          </div>
+          <div class="signin-error" id="signin-error" role="alert" hidden>
+            <span class="error-icon" id="signin-error-icon" aria-hidden="true"></span>
+            <span class="error-text" id="signin-error-text"></span>
+          </div>
+          <button type="submit" class="primary signin-submit" id="signin-submit">
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span class="btn-label" id="signin-submit-label">Sign in</span>
+          </button>
+        </form>
+
+        <div class="signin-divider"><span>New to aanya?</span></div>
+        <button type="button" class="signin-create" id="signin-signup">
+          Create an account on the website
+          <span class="create-arrow" id="signin-create-arrow" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="signin-dock">
+      <div class="dock-left">
+        <button type="button" class="profile-chip" id="signin-profile" aria-haspopup="dialog" aria-expanded="false">
+          <span class="avatar" data-avatar></span>
+          <span class="pc-text"><span class="pc-name" data-name></span><span class="pc-sub" data-sub></span></span>
+          <span class="pc-chev" data-chev></span>
+        </button>
         <button type="button" id="signin-update" class="update-btn" hidden title="Update available"><span class="update-dot" id="signin-update-dot" hidden></span><span class="update-label">Update</span></button>
-        <button type="button" class="link-btn signin-settings-link" id="signin-open-settings">Settings…</button>
+      </div>
+      <div class="dock-right">
+        <button type="button" id="signin-theme" class="dock-icon-btn" title="Theme" aria-haspopup="menu"></button>
+        <button type="button" class="dock-link" id="signin-open-settings">Settings</button>
       </div>
     </div>
   </div>
@@ -57,10 +93,18 @@
       </div>
       <div class="convo-list" id="convo-list"></div>
       <div class="sidebar-footer">
-        <button type="button" id="btn-update" class="update-btn" hidden title="Update available"><span class="update-dot" id="update-dot" hidden></span><span class="update-label">Update</span></button>
-        <button type="button" id="btn-settings" title="Settings (⌘,)"></button>
-        <button type="button" id="btn-theme" title="Theme"></button>
-        <span class="status-dot" id="status-dot" title="Connecting…"></span>
+        <button type="button" class="profile-chip" id="profile-chip" aria-haspopup="dialog" aria-expanded="false">
+          <span class="avatar" data-avatar></span>
+          <span class="pc-text"><span class="pc-name" data-name></span><span class="pc-sub" data-sub></span></span>
+          <span class="pc-chev" data-chev></span>
+        </button>
+        <div class="footer-tools">
+          <button type="button" id="btn-update" class="update-btn" hidden title="Update available"><span class="update-dot" id="update-dot" hidden></span><span class="update-label">Update</span></button>
+          <span class="tools-spacer"></span>
+          <button type="button" id="btn-settings" class="tool-btn" title="Settings (⌘,)"></button>
+          <button type="button" id="btn-theme" class="tool-btn" title="Theme"></button>
+          <span class="status-dot" id="status-dot" title="Connecting…"></span>
+        </div>
       </div>
     </aside>
 
@@ -74,7 +118,8 @@
           <span id="activity-badge" class="badge" hidden>0</span>
         </button>
       </div>
-      <div class="banner" id="top-banner">
+      <div class="banner" id="top-banner" role="status">
+        <span class="banner-icon" id="top-banner-icon" aria-hidden="true"></span>
         <span id="top-banner-text"></span>
         <button type="button" id="top-banner-action">Retry</button>
       </div>
@@ -88,6 +133,7 @@
           <button type="button" class="send-btn" id="btn-send" title="Send" disabled></button>
           <button type="button" class="stop-btn" id="btn-stop" title="Stop watching"></button>
         </div>
+        <div class="composer-hint" id="composer-hint"><span><kbd>↵</kbd> send</span><span><kbd>⇧</kbd><kbd>↵</kbd> new line</span></div>
       </div>
     </main>
 
@@ -160,8 +206,11 @@
       <h2 id="settings-title">Settings</h2>
       <p class="modal-sub">Appearance and account</p>
       <div id="set-account" class="set-account" hidden>
-        <p class="hint" id="set-account-line"></p>
-        <p class="hint" id="set-device-line" hidden></p>
+        <span class="avatar avatar-md" id="set-avatar"></span>
+        <div class="set-account-text">
+          <p class="hint" id="set-account-line"></p>
+          <p class="hint" id="set-device-line" hidden></p>
+        </div>
         <button type="button" id="set-signout" class="ghost-btn">Sign out</button>
       </div>
       <label>Theme</label>
@@ -172,9 +221,9 @@
       </div>
       <label for="set-font">Chat font size</label>
       <div class="row">
-        <button type="button" id="font-dec" style="padding:4px 10px;border:1px solid var(--line);border-radius:6px">−</button>
-        <span id="set-font-val">15</span>
-        <button type="button" id="font-inc" style="padding:4px 10px;border:1px solid var(--line);border-radius:6px">+</button>
+        <button type="button" id="font-dec" class="stepper-btn" aria-label="Smaller">−</button>
+        <span id="set-font-val" class="stepper-val">15</span>
+        <button type="button" id="font-inc" class="stepper-btn" aria-label="Larger">+</button>
       </div>
       <div class="actions">
         <button type="button" id="set-cancel">Cancel</button>
@@ -206,7 +255,20 @@
     </div>
   </div>
 
-  <div id="toasts"></div>
+  <div class="profile-pop" id="profile-pop" role="dialog" aria-label="Account" hidden>
+    <div class="pp-head">
+      <span class="avatar avatar-lg" id="pp-avatar"></span>
+      <div class="pp-id">
+        <div class="pp-name" id="pp-name"></div>
+        <div class="pp-email" id="pp-email"></div>
+      </div>
+    </div>
+    <div class="pp-badges" id="pp-badges"></div>
+    <dl class="pp-rows" id="pp-rows"></dl>
+    <div class="pp-actions" id="pp-actions"></div>
+  </div>
+
+  <div id="toasts" aria-live="polite"></div>
 
   <div id="update-panel" class="update-panel" role="dialog" aria-label="Software update" hidden>
     <div class="update-head"><span class="update-title">Update</span><button type="button" class="update-close" id="update-close" title="Close">×</button></div>

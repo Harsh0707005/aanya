@@ -44,6 +44,7 @@
     ctxConvoId: null,
     lockCountdown: null,
     update: null, // last update:status payload
+    device: null, // last device:status payload (local IPC only)
     updatePanelOpen: false,
   };
 
@@ -98,6 +99,7 @@
     wireIpc();
     wireKeys();
     wireSignIn();
+    wireProfile();
 
     state.settings = await window.aanya.settingsGet();
     applySettings(state.settings);
@@ -137,6 +139,7 @@
 
   async function applyAuthStatus(auth) {
     state.auth = auth || { mode: 'none' };
+    renderProfile();
 
     if (auth && auth.mode === 'session' && auth.reachable === false) {
       showSignIn({ offline: true });
@@ -201,9 +204,9 @@
     const messagesInner = $('#messages-inner');
     if (messagesInner) messagesInner.innerHTML = '';
     const live = $('#activity-live');
-    if (live) live.innerHTML = '<div class="activity-empty">No activity yet.</div>';
+    if (live) live.innerHTML = activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
     const tasks = $('#activity-tasks');
-    if (tasks) tasks.innerHTML = '<div class="activity-empty">No tasks right now.</div>';
+    if (tasks) tasks.innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
     const title = $('#chat-title');
     if (title) title.textContent = 'aanya';
     hideBanner();
@@ -233,9 +236,21 @@
     });
     $('#signin-password-show').addEventListener('click', () => {
       const inp = $('#signin-password');
-      inp.type = inp.type === 'password' ? 'text' : 'password';
-      $('#signin-password-show').textContent = inp.type === 'password' ? 'Show' : 'Hide';
+      const btn = $('#signin-password-show');
+      const reveal = inp.type === 'password';
+      inp.type = reveal ? 'text' : 'password';
+      btn.innerHTML = reveal ? Icons.eyeOff(17) : Icons.eye(17);
+      btn.setAttribute('aria-label', reveal ? 'Hide password' : 'Show password');
+      btn.title = reveal ? 'Hide password' : 'Show password';
+      inp.focus();
     });
+    // A field the user is fixing stops shouting about the last attempt.
+    for (const id of ['#signin-email', '#signin-password']) {
+      $(id).addEventListener('input', () => {
+        $(id).closest('.input-wrap').classList.remove('invalid');
+        if (!$('#signin-error').hidden) clearSignInError();
+      });
+    }
     $('#signin-signup').addEventListener('click', () => {
       window.aanya.authOpenSignup();
     });
@@ -255,8 +270,16 @@
     const password = $('#signin-password').value;
     const btn = $('#signin-submit');
     clearSignInError();
+    if (!email || !password) {
+      const missing = !email ? '#signin-email' : '#signin-password';
+      $(missing).closest('.input-wrap').classList.add('invalid');
+      showSignInError(!email ? 'Enter the email you signed up with.' : 'Enter your password.');
+      $(missing).focus();
+      return;
+    }
     btn.disabled = true;
-    btn.textContent = 'Signing in…';
+    btn.classList.add('busy');
+    $('#signin-submit-label').textContent = 'Signing in…';
     try {
       await window.aanya.authLogin({ email, password });
       $('#signin-password').value = '';
@@ -267,22 +290,33 @@
     } catch (err) {
       const e = normalizeIpcError(err);
       showSignInError(e.message || 'Sign-in failed.');
+      // A wrong-credentials answer marks the password; an unreachable server
+      // is not the user's typo, so it marks nothing.
+      if (e.kind === 'auth') $('#signin-password').closest('.input-wrap').classList.add('invalid');
+      $('#signin-password').focus();
+      $('#signin-password').select();
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Sign in';
+      btn.classList.remove('busy');
+      $('#signin-submit-label').textContent = 'Sign in';
     }
   }
 
   function showSignInError(msg) {
     const el = $('#signin-error');
-    el.textContent = msg;
+    $('#signin-error-text').textContent = msg;
     el.hidden = false;
+    // Re-trigger the shake when the same message appears twice in a row.
+    el.style.animation = 'none';
+    void el.offsetWidth;
+    el.style.animation = '';
   }
 
   function clearSignInError() {
     const el = $('#signin-error');
-    el.textContent = '';
+    $('#signin-error-text').textContent = '';
     el.hidden = true;
+    $$('#signin-form .input-wrap').forEach((w) => w.classList.remove('invalid'));
   }
 
   function wireIcons() {
@@ -290,6 +324,15 @@
     $('#btn-settings').innerHTML = Icons.gear();
     $('#btn-theme').innerHTML = Icons.theme();
     $('#signin-theme').innerHTML = Icons.theme();
+    $('#signin-mark').innerHTML = Icons.mark(42);
+    $('#signin-email-icon').innerHTML = Icons.mail(17);
+    $('#signin-password-icon').innerHTML = Icons.lock(17);
+    $('#signin-password-show').innerHTML = Icons.eye(17);
+    $('#signin-error-icon').innerHTML = Icons.alert(16);
+    $('#signin-offline-icon').innerHTML = Icons.wifiOff(16);
+    $('#signin-create-arrow').innerHTML = Icons.chevron(15);
+    $$('[data-chev]').forEach((el) => { el.innerHTML = Icons.chevronUp(14); });
+    $('#top-banner-icon').innerHTML = Icons.alert(16);
     $('#btn-activity').insertAdjacentHTML('afterbegin', Icons.activity());
     $('#btn-sidebar-toggle').innerHTML = Icons.sidebar();
     $('#btn-office-sidebar-toggle').innerHTML = Icons.sidebar();
@@ -333,6 +376,273 @@
   function applyTheme(theme) {
     const effective = theme === 'system' ? state.effectiveTheme : (theme || 'light');
     document.documentElement.setAttribute('data-theme', effective === 'light' ? 'light' : 'dark');
+  }
+
+
+  // ── Profile: avatar + name + account popover ─────────────────
+  // Identity comes from what the app already holds (auth:status → the user
+  // the sign-in returned). No network call, and deliberately nothing about
+  // the server address or the credential is ever surfaced here.
+  function hashString(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function initialsOf(name, email) {
+    const words = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+    if (words.length === 1 && words[0].length) return words[0].slice(0, 2).toUpperCase();
+    const local = String(email || '').split('@')[0].split(/[._-]+/).filter(Boolean);
+    if (local.length >= 2) return (local[0][0] + local[1][0]).toUpperCase();
+    return (local[0] || '?').slice(0, 2).toUpperCase();
+  }
+
+  function identity() {
+    const a = state.auth || {};
+    const u = a.user || null;
+    const signedIn = a.mode === 'session' || a.mode === 'legacy';
+    if (!signedIn) {
+      return {
+        signedIn: false, name: 'Not signed in', email: '', sub: 'Sign in to sync your chats',
+        initials: '', hue: 0,
+      };
+    }
+    if (!u) {
+      // Owner running on the device's own key: signed in, but nobody to name.
+      return {
+        signedIn: true, owner: true, name: 'Owner', email: '', sub: 'Signed in on this Mac',
+        initials: 'OW', hue: 34,
+      };
+    }
+    const email = String(u.email || '');
+    const display = String(u.display_name || '').trim();
+    const local = email.split('@')[0];
+    const name = display || (local ? local.replace(/[._-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : 'Signed in');
+    return {
+      signedIn: true,
+      name,
+      email,
+      sub: email && display ? email : (u.status && u.status !== 'active' ? u.status : 'Signed in'),
+      initials: initialsOf(display, email),
+      hue: hashString((email || name).toLowerCase()) % 360,
+      user: u,
+    };
+  }
+
+  function paintAvatar(el, id) {
+    if (!el) return;
+    if (!id.signedIn) {
+      el.classList.add('anon');
+      el.style.removeProperty('--h');
+      el.innerHTML = Icons.user(18);
+      el.removeAttribute('title');
+      return;
+    }
+    el.classList.remove('anon');
+    el.style.setProperty('--h', String(id.hue));
+    el.textContent = id.initials;
+  }
+
+  function renderProfile() {
+    const id = identity();
+    $$('.profile-chip').forEach((chip) => {
+      paintAvatar($('[data-avatar]', chip), id);
+      $('[data-name]', chip).textContent = id.name;
+      $('[data-sub]', chip).textContent = id.sub;
+      chip.setAttribute('aria-label', id.signedIn ? `Account: ${id.name}` : 'Account: not signed in');
+    });
+    paintAvatar($('#set-avatar'), id);
+    if (profilePop.open) fillProfilePop();
+  }
+
+  function fmtMonthYear(iso) {
+    const t = new Date(iso);
+    if (Number.isNaN(t.getTime())) return '';
+    return t.toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+  }
+
+  function connectionLabel() {
+    if (state.serverOk === false || state.wsState === 'closed') return { text: 'Offline', tone: 'warn' };
+    if (state.wsState === 'auth-failed') return { text: 'Sign-in needs refreshing', tone: 'warn' };
+    if (state.serverOk && state.wsState === 'open') return { text: 'Connected', tone: 'ok' };
+    return { text: 'Connecting…', tone: '' };
+  }
+
+  function deviceLabel() {
+    const st = state.device;
+    if (!st) return '—';
+    const link = st.link || st;
+    const phase = link.phase || st.phase || '';
+    if (phase === 'connected') return 'Linked';
+    if (phase === 'connecting' || phase === 'closed') return 'Connecting…';
+    if (phase === 'disabled') return 'Off';
+    return 'Not linked';
+  }
+
+  function fillProfilePop() {
+    const id = identity();
+    paintAvatar($('#pp-avatar'), id);
+    $('#pp-name').textContent = id.name;
+    $('#pp-email').textContent = id.signedIn
+      ? (id.email || 'Signed in on this Mac')
+      : 'Sign in to sync your conversations.';
+
+    const badges = $('#pp-badges');
+    badges.innerHTML = '';
+    const rows = $('#pp-rows');
+    rows.innerHTML = '';
+    const addBadge = (cls, html) => {
+      const b = document.createElement('span');
+      b.className = 'pp-badge ' + cls;
+      b.innerHTML = html;
+      badges.appendChild(b);
+    };
+    const addRow = (k, v, tone) => {
+      const row = document.createElement('div');
+      row.className = 'pp-row';
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      if (tone === 'ok') dd.style.color = 'var(--success)';
+      if (tone === 'warn') dd.style.color = 'var(--warn)';
+      row.append(dt, dd);
+      rows.appendChild(row);
+    };
+
+    if (id.signedIn) {
+      const u = id.user || {};
+      const status = String(u.status || 'active').toLowerCase();
+      if (status === 'active') addBadge('ok', '<span class="dot"></span>Active');
+      else addBadge('warn', `<span class="dot"></span>${escapeHtml(status.replace(/_/g, ' '))}`);
+      if (u.is_admin) addBadge('brand', `${Icons.shield(12)}Admin`);
+      const since = u.created_at ? fmtMonthYear(u.created_at) : '';
+      if (since) addRow('Member since', since);
+      const c = connectionLabel();
+      addRow('Connection', c.text, c.tone);
+      addRow('This Mac', deviceLabel(), state.device && deviceLabel() === 'Linked' ? 'ok' : '');
+    }
+    const v = state.update && state.update.currentVersion;
+    if (v) addRow('Version', v);
+
+    const actions = $('#pp-actions');
+    actions.innerHTML = '';
+    const addAction = (cls, icon, label, fn) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'pp-btn ' + cls;
+      b.innerHTML = `${icon}<span>${escapeHtml(label)}</span>`;
+      b.addEventListener('click', () => { closeProfilePop(); fn(); });
+      actions.appendChild(b);
+    };
+    const old = $('#profile-pop .pp-note');
+    if (old) old.remove();
+    if (!id.signedIn) {
+      const note = document.createElement('p');
+      note.className = 'pp-note';
+      note.textContent = 'Once you’re signed in, your chats sync and aanya can work on this Mac for you.';
+      actions.parentNode.insertBefore(note, actions);
+      addAction('primary', Icons.user(14), 'Sign in', () => {
+        const email = $('#signin-email');
+        if (email && !$('#signin').hidden) (email.value ? $('#signin-password') : email).focus();
+      });
+      addAction('', Icons.gear(14), 'Settings', () => openSettings());
+    } else {
+      addAction('', Icons.gear(14), 'Settings', () => openSettings());
+      addAction('danger', Icons.logout(14), 'Sign out', () => doSignOut());
+    }
+  }
+
+  const profilePop = { open: false, pinned: false, anchor: null, openTimer: 0, closeTimer: 0 };
+
+  function positionProfilePop() {
+    const pop = $('#profile-pop');
+    const a = profilePop.anchor;
+    if (!a) return;
+    const rect = a.getBoundingClientRect();
+    const w = pop.offsetWidth || 296;
+    const left = Math.max(10, Math.min(rect.left, window.innerWidth - w - 10));
+    pop.style.left = left + 'px';
+    pop.style.top = 'auto';
+    pop.style.bottom = Math.max(10, window.innerHeight - rect.top + 8) + 'px';
+  }
+
+  async function refreshDeviceForProfile() {
+    try {
+      if (!window.aanya || typeof window.aanya.deviceStatus !== 'function') return;
+      state.device = await window.aanya.deviceStatus();
+      if (profilePop.open) fillProfilePop();
+    } catch { /* the row just stays as "—" */ }
+  }
+
+  function openProfilePop(anchor, pinned) {
+    clearTimeout(profilePop.openTimer);
+    clearTimeout(profilePop.closeTimer);
+    // Only one floating surface at a time.
+    closeCtxMenu();
+    closeThemeMenu();
+    if (state.updatePanelOpen) closeUpdatePanel();
+    if (profilePop.anchor && profilePop.anchor !== anchor) {
+      profilePop.anchor.setAttribute('aria-expanded', 'false');
+    }
+    profilePop.open = true;
+    profilePop.pinned = !!pinned;
+    profilePop.anchor = anchor;
+    anchor.setAttribute('aria-expanded', 'true');
+    fillProfilePop();
+    const pop = $('#profile-pop');
+    pop.hidden = false;
+    positionProfilePop();
+    refreshDeviceForProfile();
+  }
+
+  function closeProfilePop() {
+    clearTimeout(profilePop.openTimer);
+    clearTimeout(profilePop.closeTimer);
+    if (profilePop.anchor) profilePop.anchor.setAttribute('aria-expanded', 'false');
+    profilePop.open = false;
+    profilePop.pinned = false;
+    profilePop.anchor = null;
+    $('#profile-pop').hidden = true;
+  }
+
+  function scheduleProfileClose() {
+    clearTimeout(profilePop.openTimer);
+    if (!profilePop.open || profilePop.pinned) return;
+    clearTimeout(profilePop.closeTimer);
+    profilePop.closeTimer = setTimeout(closeProfilePop, 240);
+  }
+
+  function wireProfile() {
+    const pop = $('#profile-pop');
+    for (const chip of $$('.profile-chip')) {
+      chip.addEventListener('mouseenter', () => {
+        clearTimeout(profilePop.closeTimer);
+        if (profilePop.open && profilePop.anchor === chip) return;
+        clearTimeout(profilePop.openTimer);
+        profilePop.openTimer = setTimeout(() => openProfilePop(chip, false), 260);
+      });
+      chip.addEventListener('mouseleave', scheduleProfileClose);
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (profilePop.open && profilePop.anchor === chip && profilePop.pinned) closeProfilePop();
+        else openProfilePop(chip, true);
+      });
+    }
+    pop.addEventListener('mouseenter', () => clearTimeout(profilePop.closeTimer));
+    pop.addEventListener('mouseleave', scheduleProfileClose);
+    pop.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', () => { if (profilePop.open) closeProfilePop(); });
+    window.addEventListener('resize', () => { if (profilePop.open) closeProfilePop(); });
+    // Any scroll outside the popover dismisses it (capture: scroll doesn't bubble).
+    document.addEventListener('scroll', (e) => {
+      if (profilePop.open && !pop.contains(e.target)) closeProfilePop();
+    }, true);
+    window.addEventListener('blur', () => { if (profilePop.open && !profilePop.pinned) closeProfilePop(); });
   }
 
   // ── DOM wiring ───────────────────────────────────────────────
@@ -479,6 +789,7 @@
     window.aanya.onAuthChanged(async (auth) => {
       const prev = state.auth && state.auth.mode;
       state.auth = auth;
+      renderProfile();
       if (auth.mode === 'none') {
         if (prev && prev !== 'none') {
           clearAppStateForSignOut();
@@ -504,6 +815,13 @@
     document.addEventListener('keydown', (e) => {
       const meta = e.metaKey || e.ctrlKey;
       if (e.key === 'Escape') {
+        if (profilePop.open) {
+          const anchor = profilePop.anchor;
+          const wasPinned = profilePop.pinned;
+          closeProfilePop();
+          if (wasPinned && anchor) anchor.focus();
+          return;
+        }
         if ($('#settings-modal').classList.contains('open')) { closeSettings(); return; }
         if ($('#confirm-modal').classList.contains('open')) { closeConfirm(false); return; }
         if ($('#prompt-modal').classList.contains('open')) { closePrompt(null); return; }
@@ -812,13 +1130,24 @@
     if (!rows.length) {
       const empty = document.createElement('div');
       empty.className = 'convo-empty';
-      empty.textContent = state.filter
-        ? 'No conversations match.'
-        : 'No conversations yet';
+      empty.innerHTML = state.filter
+        ? `<span class="ce-icon">${Icons.search(18)}</span><span class="ce-title">No matches</span><span>Nothing here matches \u201c${escapeHtml(state.filter)}\u201d.</span>`
+        : `<span class="ce-icon">${Icons.sparkle(18)}</span><span class="ce-title">No conversations yet</span><span>Start one and it will show up here.</span>`;
       list.appendChild(empty);
       return;
     }
+    let lastGroup = null;
     for (const c of rows) {
+      if (!state.filter) {
+        const g = convoGroup(c.updated_at);
+        if (g !== lastGroup) {
+          const h = document.createElement('div');
+          h.className = 'convo-group';
+          h.textContent = g;
+          list.appendChild(h);
+          lastGroup = g;
+        }
+      }
       list.appendChild(convoRow(c));
     }
     if (state.hasMore && !state.filter) {
@@ -827,6 +1156,19 @@
       s.textContent = 'Loading more…';
       list.appendChild(s);
     }
+  }
+
+  function convoGroup(iso) {
+    const t = new Date(iso).getTime();
+    if (!Number.isFinite(t)) return 'Earlier';
+    const now = new Date();
+    const startOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const days = Math.round((startOf(now) - startOf(new Date(t))) / 86400000);
+    if (days <= 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    if (days < 8) return 'Previous 7 days';
+    if (days < 31) return 'Previous 30 days';
+    return 'Older';
   }
 
   function convoRow(c) {
@@ -854,6 +1196,56 @@
       openCtxMenu(e.clientX, e.clientY, c.id, more);
     });
     return btn;
+  }
+
+  // Shared error surface: icon, message, optional Retry button. `retryAttrs`
+  // is a pre-escaped attribute string (e.g. data-retry-text="...").
+  function errorBubbleHtml(msg, { title, retry = true, retryAttrs = '' } = {}) {
+    const t = title ? ` title="${escapeHtml(title)}"` : '';
+    return `<div class="error-bubble"${t}>` +
+      `<span class="eb-icon">${Icons.alert(16)}</span>` +
+      `<span class="eb-text">${escapeHtml(msg)}</span>` +
+      (retry ? `<button type="button" class="retry" ${retryAttrs}>${Icons.refresh(13)}Retry</button>` : '') +
+      `</div>`;
+  }
+
+  function fmtClock(iso) {
+    const t = iso ? new Date(iso) : new Date();
+    if (Number.isNaN(t.getTime())) return '';
+    return t.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  }
+
+  function dayLabel(iso) {
+    const t = new Date(iso);
+    if (Number.isNaN(t.getTime())) return '';
+    const startOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diff = Math.round((startOf(new Date()) - startOf(t)) / 86400000);
+    if (diff === 0) return 'Today';
+    if (diff === 1) return 'Yesterday';
+    if (diff < 7) return t.toLocaleDateString(undefined, { weekday: 'long' });
+    return t.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: t.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+  }
+
+  function dayKey(iso) {
+    const t = new Date(iso);
+    return Number.isNaN(t.getTime()) ? '' : `${t.getFullYear()}-${t.getMonth()}-${t.getDate()}`;
+  }
+
+  function greeting() {
+    const h = new Date().getHours();
+    const part = h < 5 ? 'Working late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+    const id = identity();
+    const first = id.signedIn && !id.owner ? String(id.name).split(/\s+/)[0] : '';
+    return first ? `${part}, ${first}` : part;
+  }
+
+  // Answers settle in block by block (CSS .reveal) rather than popping in whole.
+  function setAnswer(el, markdown) {
+    el.innerHTML = AanyaMarkdown.renderMarkdownLite(markdown);
+    el.classList.remove('reveal');
+    void el.offsetWidth;
+    el.classList.add('reveal');
+    wireAnswerLinks(el);
   }
 
   function relTime(iso) {
@@ -900,15 +1292,18 @@
           ? 'No saved messages in this conversation yet — say something to start it.'
           : 'Say something to start this conversation.');
     empty.innerHTML =
-      `<div class="brand">aanya</div>` +
+      `<div class="brand-mark">${Icons.mark(60)}</div>` +
+      `<div class="brand">${escapeHtml(opened ? (opened.title || 'aanya') : greeting())}</div>` +
       `<div class="hint">${hint}</div>`;
-    if (!state.conversations.length || fresh) {
+    if (!opened) {
       const chips = document.createElement('div');
       chips.className = 'suggestion-chips';
-      for (const s of SUGGESTIONS) {
+      const icons = [Icons.sparkle, Icons.activity, Icons.folder];
+      SUGGESTIONS.forEach((s, i) => {
         const b = document.createElement('button');
         b.type = 'button';
-        b.textContent = s;
+        b.innerHTML = `<span class="sc-icon">${icons[i % icons.length](15)}</span><span></span>`;
+        b.lastChild.textContent = s;
         b.addEventListener('click', () => {
           $('#composer-input').value = s;
           autosize($('#composer-input'));
@@ -916,7 +1311,7 @@
           sendMessage();
         });
         chips.appendChild(b);
-      }
+      });
       empty.appendChild(chips);
     }
     inner.appendChild(empty);
@@ -984,7 +1379,7 @@
       _reattachLiveStreams(id);
     } catch (err) {
       if (state.viewToken !== requestToken || state.currentId !== id) return;
-      inner.innerHTML = `<div class="error-bubble">${escapeHtml(err.message)} <span class="retry" data-retry-load="${id}">Retry</span></div>`;
+      inner.innerHTML = errorBubbleHtml(err.message || "Couldn't load this conversation.", { retryAttrs: `data-retry-load="${escapeHtml(id)}"` });
     } finally {
       if (state.viewToken === requestToken && state.currentId === id) {
         state.loadingMessages = false;
@@ -1022,9 +1417,33 @@
       showEmptyChat(false);
       return;
     }
+    let lastDay = '';
     for (const m of state.messages) {
+      const dk = dayKey(m.created_at);
+      if (dk && dk !== lastDay) {
+        const d = document.createElement('div');
+        d.className = 'day-divider';
+        d.textContent = dayLabel(m.created_at);
+        inner.appendChild(d);
+        lastDay = dk;
+      }
       inner.appendChild(hydrateExchange(m));
     }
+  }
+
+  // The small brand tile that marks aanya's side of the conversation.
+  function assistantHead() {
+    const head = document.createElement('div');
+    head.className = 'asst-head';
+    head.innerHTML = `<span class="asst-mark">${Icons.mark(28)}</span>`;
+    return head;
+  }
+
+  function assistantTime(iso) {
+    const t = document.createElement('div');
+    t.className = 'asst-time';
+    t.textContent = fmtClock(iso);
+    return t;
   }
 
   function hydrateExchange(m) {
@@ -1043,6 +1462,10 @@
       if (m.user_attachments && m.user_attachments.length) {
         user.appendChild(attachChips(m.user_attachments));
       }
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      meta.textContent = fmtClock(m.created_at);
+      user.appendChild(meta);
       wrap.appendChild(user);
     }
 
@@ -1050,15 +1473,18 @@
     // (see pending_turns.py). Show the user's text and offer to resend it.
     if (m.interrupted) {
       const note = document.createElement('div');
-      note.className = 'error-bubble interrupted';
-      note.innerHTML = `aanya was closed before this was answered. <span class="retry">Resend</span>`;
+      note.innerHTML = errorBubbleHtml('aanya was closed before this was answered.', { retry: false })
+        + `<button type="button" class="retry">${Icons.refresh(13)}Resend</button>`;
+      const failed = note.firstElementChild;
+      failed.classList.add('interrupted');
+      failed.appendChild(note.lastElementChild);
       note.querySelector('.retry').addEventListener('click', () => {
         $('#composer-input').value = m.query || '';
         autosize($('#composer-input'));
         updateSendEnabled();
         sendMessage();
       });
-      wrap.appendChild(note);
+      wrap.appendChild(failed);
       return wrap;
     }
 
@@ -1067,6 +1493,7 @@
     asst.className = 'msg msg-assistant';
     asst._thoughts = { live: false, steps: 0, startedAt: null };
     asst._tasks = new Map();
+    asst.appendChild(assistantHead());
 
     const thoughtsData = (m.activity && m.activity.length)
       ? m.activity
@@ -1101,6 +1528,7 @@
     if (m.attachments && m.attachments.length) {
       asst.appendChild(attachChips(m.attachments));
     }
+    asst.appendChild(assistantTime(m.created_at));
 
     wrap.appendChild(asst);
     return wrap;
@@ -1261,22 +1689,27 @@
     // navigated elsewhere during its creation (see above).
     const onScreen = state.currentId === conversationId;
 
+    const exchange = document.createElement('div');
+    exchange.className = 'exchange';
     if (onScreen) {
       const empty = $('#messages-inner .empty-state');
       if (empty) empty.remove();
       const user = document.createElement('div');
       user.className = 'msg msg-user';
-      user.innerHTML = `<div class="bubble"></div>`;
+      user.innerHTML = `<div class="bubble"></div><div class="msg-meta"></div>`;
       user.querySelector('.bubble').textContent = text;
-      $('#messages-inner').appendChild(user);
+      user.querySelector('.msg-meta').textContent = fmtClock();
+      exchange.appendChild(user);
     }
 
     const asst = document.createElement('div');
     asst.className = 'msg msg-assistant';
     asst._thoughts = { live: true, steps: 0, startedAt: Date.now() };
     asst._tasks = new Map();
+    asst._sentText = text;
+    asst.appendChild(assistantHead());
     const panel = document.createElement('div');
-    panel.className = 'thoughts open';
+    panel.className = 'thoughts open live';
     panel.innerHTML =
       `<button type="button" class="thoughts-summary">` +
       `<span class="spin"></span><span class="label">Working… <span class="typing-dots"><span></span><span></span><span></span></span></span>` +
@@ -1289,11 +1722,14 @@
     asst._thoughtsEl = panel;
     const ans = document.createElement('div');
     ans.className = 'answer';
+    ans.innerHTML = '<div class="answer-skeleton" aria-hidden="true"><i></i><i></i><i></i></div>';
     asst.appendChild(ans);
     asst._answerEl = ans;
+    asst.appendChild(assistantTime());
 
     if (onScreen) {
-      $('#messages-inner').appendChild(asst);
+      exchange.appendChild(asst);
+      $('#messages-inner').appendChild(exchange);
       scrollToBottom(true);
       $('#composer-input').value = '';
       autosize($('#composer-input'));
@@ -1326,7 +1762,7 @@
     } catch (err) {
       state.streams.delete(requestId);
       if (state.currentId === conversationId) {
-        asst._answerEl.innerHTML = `<div class="error-bubble">${escapeHtml(err.message || 'Stream failed')} <span class="retry" data-retry-text="${escapeHtml(text)}">Retry</span></div>`;
+        asst._answerEl.innerHTML = errorBubbleHtml(err.message || 'Stream failed', { retryAttrs: `data-retry-text="${escapeHtml(text)}"` });
         finishThoughts(asst, true);
         state.processing = false;
         $('#processing-label').classList.remove('show');
@@ -1371,10 +1807,7 @@
     if (event.type === 'answer') {
       stream.answered = true;
       const answer = event.answer || '';
-      if (asst && asst._answerEl) {
-        asst._answerEl.innerHTML = AanyaMarkdown.renderMarkdownLite(answer);
-        wireAnswerLinks(asst._answerEl);
-      }
+      if (asst && asst._answerEl) setAnswer(asst._answerEl, answer);
       const stillRunning = [...(asst && asst._tasks ? asst._tasks.values() : [])]
         .some((t) => t.status && !isTerminal(t.status));
       finishThoughts(asst, !stillRunning);
@@ -1388,10 +1821,22 @@
     }
 
     if (event.type === 'error') {
-      if (!stream.answered && asst && asst._answerEl) {
+      // An error ends this turn: hand the composer back instead of leaving it
+      // in "streaming" until a trailing done/closed event (which may not come).
+      const failedBeforeAnswer = !stream.answered;
+      stream.answered = true;
+      if (onScreen) {
+        state.processing = false;
+        $('#processing-label').classList.remove('show');
+      }
+      if (failedBeforeAnswer && asst && asst._thoughts && !asst._thoughts.steps && asst._thoughtsEl) {
+        asst._thoughtsEl.remove(); // "Worked for 1s · 0 steps" above an error is noise
+        asst._thoughtsEl = null;
+      }
+      updateSendEnabled();
+      if (failedBeforeAnswer && asst && asst._answerEl) {
         const msg = event.error || 'Error';
-        asst._answerEl.innerHTML =
-          `<div class="error-bubble" title="${escapeHtml(msg)}">${escapeHtml(humanizeClient(msg))} <span class="retry">Retry</span></div>`;
+        asst._answerEl.innerHTML = errorBubbleHtml(humanizeClient(msg), { title: msg });
       }
       finishThoughts(asst, true);
       if (event.status === 401) showBanner('auth', 'Your sign-in expired. Please sign in again.', 'OK');
@@ -1403,8 +1848,7 @@
         addLiveLine(`(stream closed: ${event.message || event.reason})`);
       } else if (event.type === 'closed' && !stream.answered && event.reason !== 'abort') {
         if (asst && asst._answerEl && !asst._answerEl.textContent) {
-          asst._answerEl.innerHTML =
-            `<div class="error-bubble">${escapeHtml(event.message || 'Connection closed')} <span class="retry">Retry</span></div>`;
+          asst._answerEl.innerHTML = errorBubbleHtml(event.message || 'Connection closed');
         }
         finishThoughts(asst, true);
       }
@@ -1443,6 +1887,11 @@
     panel._summary.innerHTML =
       `<span class="label">${escapeHtml(label)}</span><span class="chev">${Icons.chevron()}</span>`;
     asst._thoughts.live = false;
+    panel.classList.remove('live');
+    if (asst._answerEl) {
+      const sk = asst._answerEl.querySelector('.answer-skeleton');
+      if (sk) sk.remove();
+    }
     if (collapse) panel.classList.remove('open');
   }
 
@@ -1584,9 +2033,14 @@
     }
   }
 
+  function activityEmpty(title, sub, icon) {
+    return `<div class="activity-empty"><span class="ae-icon">${Icons[icon](18)}</span>` +
+      `<span style="color:var(--text-dim);font-weight:550">${escapeHtml(title)}</span><span>${escapeHtml(sub)}</span></div>`;
+  }
+
   function clearLive() {
     state.liveLines = [];
-    $('#activity-live').innerHTML = '<div class="activity-empty">No activity yet.</div>';
+    $('#activity-live').innerHTML = activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
   }
 
   function setActivityTab(tab) {
@@ -1634,7 +2088,7 @@
       return be - ae;
     });
     if (!list.length) {
-      box.innerHTML = '<div class="activity-empty">No tasks right now.</div>';
+      box.innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
       return;
     }
     for (const t of list) {
@@ -1726,7 +2180,8 @@
     if (!chips) {
       chips = document.createElement('div');
       chips.className = 'task-chips';
-      asst.appendChild(chips);
+      // Keep the timestamp last, however late the first chip arrives.
+      asst.insertBefore(chips, asst.querySelector(':scope > .asst-time'));
       asst._chipsEl = chips;
     }
     let chip = chips.querySelector(`[data-task-id="${id}"]`);
@@ -1742,8 +2197,7 @@
     if (isTerminal(event.status) && event.result && asst._answerEl) {
       const allDone = [...asst._tasks.values()].every((t) => isTerminal(t.status));
       if (allDone) {
-        asst._answerEl.innerHTML = AanyaMarkdown.renderMarkdownLite(event.result);
-        wireAnswerLinks(asst._answerEl);
+        setAnswer(asst._answerEl, event.result);
         finishThoughts(asst, true);
       }
     }
@@ -1854,8 +2308,7 @@
           if (asst && asst._answerEl && !taskBelongsElsewhere(asst, id, ev.title)) {
             const allDone = [...(asst._tasks || new Map()).values()].every((t) => isTerminal(t.status));
             if (allDone || !asst._tasks || asst._tasks.size <= 1) {
-              asst._answerEl.innerHTML = AanyaMarkdown.renderMarkdownLite(ev.result);
-              wireAnswerLinks(asst._answerEl);
+              setAnswer(asst._answerEl, ev.result);
             }
           }
           state.processing = [...state.tasks.values()].some(
@@ -1970,6 +2423,7 @@
       const name = auth.user.display_name || auth.user.email || 'Signed in';
       const email = auth.user.email && auth.user.display_name ? ` (${auth.user.email})` : '';
       $('#set-account-line').textContent = `Signed in as ${name}${email}`;
+      renderProfile();
     } else if (auth && auth.mode === 'legacy') {
       acct.hidden = false;
       $('#set-account-line').textContent = 'Signed in';
@@ -2161,6 +2615,7 @@
     b.dataset.kind = kind;
     b.classList.add('show');
     b.classList.toggle('auth', kind === 'auth');
+    $('#top-banner-icon').innerHTML = kind === 'offline' ? Icons.wifiOff(16) : Icons.alert(16);
     $('#top-banner-text').textContent = text;
     $('#top-banner-action').textContent = actionLabel || 'Retry';
   }
@@ -2194,17 +2649,20 @@
 
   function showInlineError(msg, retryText) {
     const inner = $('#messages-inner');
-    const div = document.createElement('div');
-    div.className = 'error-bubble';
-    div.innerHTML = `${escapeHtml(msg)} <span class="retry">Retry</span>`;
-    div.querySelector('.retry').addEventListener('click', () => {
-      if (retryText) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = errorBubbleHtml(msg, { retry: !!retryText });
+    const div = wrap.firstElementChild;
+    const btn = div.querySelector('.retry');
+    if (btn) {
+      btn.addEventListener('click', () => {
+        div.remove();
         $('#composer-input').value = retryText;
         autosize($('#composer-input'));
         sendMessage();
-      }
-    });
+      });
+    }
     inner.appendChild(div);
+    scrollToBottom(true);
   }
 
   // ── Dialogs / toast / utils ──────────────────────────────────
@@ -2290,10 +2748,22 @@
     if (retry) {
       if (retry.dataset.retryLoad) {
         loadMessages(retry.dataset.retryLoad);
-      } else if (retry.dataset.retryText) {
-        $('#composer-input').value = retry.dataset.retryText;
-        sendMessage();
+        return;
       }
+      // A failed live turn: put the same text back through the front door and
+      // clear the failed attempt so it doesn't leave a duplicate behind.
+      const asstEl = retry.closest('.msg-assistant');
+      const text = retry.dataset.retryText || (asstEl && asstEl._sentText);
+      if (!text) return;
+      for (const [rid, st] of state.streams) {
+        if (asstEl && st.messageEl === asstEl) state.streams.delete(rid);
+      }
+      const exchange = retry.closest('.exchange');
+      if (exchange && asstEl && asstEl._sentText) exchange.remove();
+      $('#composer-input').value = text;
+      autosize($('#composer-input'));
+      updateSendEnabled();
+      sendMessage();
     }
   }
 
@@ -2358,8 +2828,8 @@
   }
 
   // Init live empty state
-  $('#activity-live').innerHTML = '<div class="activity-empty">No activity yet.</div>';
-  $('#activity-tasks').innerHTML = '<div class="activity-empty">No tasks right now.</div>';
+  $('#activity-live').innerHTML = activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
+  $('#activity-tasks').innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
 
   init().catch((err) => {
     console.error(err);
