@@ -51,7 +51,7 @@
      * gives just the bars in currentColor for use on a coloured surface.
      */
     mark: (size = 28, tile = true) => tile
-      ? `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 1024 1024" aria-hidden="true"><rect width="1024" height="1024" rx="232" fill="#0b0d10"/><g fill="#edb561"><rect x="289" y="393" width="106" height="239" rx="22"/><rect x="459" y="273" width="107" height="479" rx="22"/><rect x="630" y="353" width="106" height="319" rx="22"/></g></svg>`
+      ? `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 1024 1024" aria-hidden="true"><rect width="1024" height="1024" rx="232" fill="#0e0d0b"/><g fill="#d9a35c"><rect x="289" y="393" width="106" height="239" rx="22"/><rect x="459" y="273" width="107" height="479" rx="22"/><rect x="630" y="353" width="106" height="319" rx="22"/></g></svg>`
       : `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="270 250 486 524" aria-hidden="true" fill="currentColor"><rect x="289" y="393" width="106" height="239" rx="22"/><rect x="459" y="273" width="107" height="479" rx="22"/><rect x="630" y="353" width="106" height="319" rx="22"/></svg>`,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -465,19 +465,19 @@
     const cs = getComputedStyle(document.documentElement);
     const v = (n, d) => (cs.getPropertyValue(n) || d).trim() || d;
     scene.theme = {
-      bg: v('--bg', '#0b0d10'),
-      floor: v('--bg-elevated', '#121419'),
-      panel: v('--panel', '#171a20'),
-      panel2: v('--panel-2', '#1d2129'),
-      line: v('--line', '#262b34'),
-      lineSoft: v('--line-soft', '#1c2028'),
-      text: v('--text', '#e8eaed'),
-      dim: v('--text-dim', '#98a1b0'),
-      faint: v('--text-faint', '#5f6673'),
-      accent: v('--accent', '#e7e9ec'),
-      success: v('--success', '#7fae86'),
-      danger: v('--danger', '#e5686c'),
-      warn: v('--warn', '#c8a15f'),
+      bg: v('--bg', '#0e0d0b'),
+      floor: v('--bg-elevated', '#13120f'),
+      panel: v('--panel', '#171613'),
+      panel2: v('--panel-2', '#1d1b17'),
+      line: v('--line', '#2a2823'),
+      lineSoft: v('--line-soft', '#1d1c18'),
+      text: v('--text', '#ece7dc'),
+      dim: v('--text-dim', '#b7b0a4'),
+      faint: v('--text-faint', '#7f796f'),
+      accent: v('--accent', '#d9a35c'),
+      success: v('--success', '#97b184'),
+      danger: v('--danger', '#c45c4a'),
+      warn: v('--warn', '#d9a35c'),
       light: document.documentElement.getAttribute('data-theme') === 'light',
     };
   }
@@ -523,19 +523,19 @@
     }
     // wall band with windows along the top
     const wallH = Math.max(64, h * 0.13);
-    ctx.fillStyle = L ? '#efe9e0' : '#1a1d23';
+    ctx.fillStyle = L ? '#efe9e0' : '#1a1814';
     ctx.fillRect(0, 0, w, wallH);
-    ctx.fillStyle = L ? '#d9cfc0' : '#2a2e36';
+    ctx.fillStyle = L ? '#d9cfc0' : '#2b2822';
     ctx.fillRect(0, wallH - 6, w, 6);                                 // skirting
     const winW = Math.min(150, w * 0.18), winH = wallH - 22;
     const wins = [w * 0.22, w * 0.52, w * 0.82];
     for (const cx of wins) {
       rounded(ctx, cx - winW / 2, 10, winW, winH, 6);
       const g = ctx.createLinearGradient(0, 10, 0, 10 + winH);
-      if (L) { g.addColorStop(0, '#bfd8ee'); g.addColorStop(1, '#eef5fb'); }
-      else { g.addColorStop(0, '#16213a'); g.addColorStop(1, '#0d1220'); }
+      if (L) { g.addColorStop(0, '#ecd9b8'); g.addColorStop(1, '#f8efdc'); }
+      else { g.addColorStop(0, '#2a2117'); g.addColorStop(1, '#171410'); }
       ctx.fillStyle = g; ctx.fill();
-      ctx.strokeStyle = L ? '#cdbfa8' : '#3a4150'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.strokeStyle = L ? '#cdbfa8' : '#3d382f'; ctx.lineWidth = 2; ctx.stroke();
       ctx.beginPath(); ctx.moveTo(cx, 10); ctx.lineTo(cx, 10 + winH); ctx.moveTo(cx - winW / 2, 10 + winH / 2); ctx.lineTo(cx + winW / 2, 10 + winH / 2); ctx.stroke();
       if (!L) { ctx.fillStyle = '#e8e2c8'; ctx.beginPath(); ctx.arc(cx + winW * 0.3, 10 + winH * 0.32, 5, 0, Math.PI * 2); ctx.fill(); }
       else { ctx.fillStyle = 'rgba(255,255,255,.7)'; ctx.beginPath(); ctx.ellipse(cx - winW * 0.25, 10 + winH * 0.3, 14, 5, 0, 0, Math.PI * 2); ctx.fill(); }
@@ -543,7 +543,7 @@
     // wall clock
     const clkX = w * 0.37, clkY = wallH / 2 - 3;
     ctx.beginPath(); ctx.arc(clkX, clkY, 11, 0, Math.PI * 2);
-    ctx.fillStyle = L ? '#fbf8f2' : '#262a32'; ctx.fill(); ctx.strokeStyle = L ? '#b9ad9a' : '#4a5160'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = L ? '#fbf8f2' : '#26231d'; ctx.fill(); ctx.strokeStyle = L ? '#b9ad9a' : '#4c463b'; ctx.lineWidth = 1.5; ctx.stroke();
     const dt = new Date();
     const ha = ((dt.getHours() % 12) + dt.getMinutes() / 60) / 12 * Math.PI * 2 - Math.PI / 2;
     const ma = dt.getMinutes() / 60 * Math.PI * 2 - Math.PI / 2;
@@ -552,21 +552,21 @@
     ctx.beginPath(); ctx.moveTo(clkX, clkY); ctx.lineTo(clkX + Math.cos(ma) * 8, clkY + Math.sin(ma) * 8); ctx.stroke();
     // a framed print
     rounded(ctx, w * 0.66 - 22, 12, 44, wallH - 26, 3);
-    ctx.fillStyle = L ? '#f7f3ea' : '#20242b'; ctx.fill(); ctx.strokeStyle = L ? '#b9ad9a' : '#4a5160'; ctx.lineWidth = 1.5; ctx.stroke();
-    ctx.fillStyle = '#edb561'; ctx.beginPath(); ctx.arc(w * 0.66 - 6, 10 + (wallH - 22) * 0.45, 7, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = L ? '#5f8a63' : '#3f6b47'; ctx.fillRect(w * 0.66 + 2, 12 + (wallH - 26) * 0.35, 12, (wallH - 26) * 0.5);
+    ctx.fillStyle = L ? '#f7f3ea' : '#221f1a'; ctx.fill(); ctx.strokeStyle = L ? '#b9ad9a' : '#4c463b'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#d9a35c'; ctx.beginPath(); ctx.arc(w * 0.66 - 6, 10 + (wallH - 22) * 0.45, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = L ? '#7d9268' : '#4d6339'; ctx.fillRect(w * 0.66 + 2, 12 + (wallH - 26) * 0.35, 12, (wallH - 26) * 0.5);
     // team rug under the desk grid
     if (scene.desks.length) {
       const xs = scene.desks.map((d) => d.x), ys = scene.desks.map((d) => d.y);
       const x0 = Math.min(...xs) - 70, x1 = Math.max(...xs) + 70, y0 = Math.min(...ys) - 46, y1 = Math.max(...ys) + 96;
       rounded(ctx, x0, y0, x1 - x0, y1 - y0, 18);
-      ctx.fillStyle = L ? 'rgba(96,128,150,.13)' : 'rgba(126,162,201,.07)'; ctx.fill();
-      ctx.strokeStyle = L ? 'rgba(96,128,150,.22)' : 'rgba(126,162,201,.12)'; ctx.lineWidth = 3; ctx.stroke();
+      ctx.fillStyle = L ? 'rgba(150,110,60,.10)' : 'rgba(217,163,92,.05)'; ctx.fill();
+      ctx.strokeStyle = L ? 'rgba(150,110,60,.20)' : 'rgba(217,163,92,.10)'; ctx.lineWidth = 3; ctx.stroke();
     }
     // aanya's rug
     rounded(ctx, scene.home.x - 72, scene.home.y - 46, 144, 122, 16);
-    ctx.fillStyle = L ? 'rgba(200,150,80,.20)' : 'rgba(237,181,97,.09)'; ctx.fill();
-    ctx.strokeStyle = L ? 'rgba(200,150,80,.35)' : 'rgba(237,181,97,.16)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = L ? 'rgba(168,100,31,.16)' : 'rgba(217,163,92,.09)'; ctx.fill();
+    ctx.strokeStyle = L ? 'rgba(168,100,31,.30)' : 'rgba(217,163,92,.16)'; ctx.lineWidth = 3; ctx.stroke();
     // plants in the corners
     drawPlant(26, wallH + 30, 1.2);
     drawPlant(w - 40, wallH + 26, 1);
@@ -575,7 +575,7 @@
     const cx = Math.max(110, w * 0.12), cy = h - 58;
     ctx.beginPath(); ctx.ellipse(cx, cy, 28, 14, 0, 0, Math.PI * 2);
     ctx.fillStyle = L ? '#cdbfa8' : '#3a3530'; ctx.fill(); ctx.strokeStyle = L ? '#b3a48c' : '#4a4540'; ctx.lineWidth = 1; ctx.stroke();
-    for (const [mx, my, col] of [[cx - 9, cy - 4, '#e8e2d5'], [cx + 8, cy - 2, '#edb561']]) {
+    for (const [mx, my, col] of [[cx - 9, cy - 4, '#e8e2d5'], [cx + 8, cy - 2, '#d9a35c']]) {
       rounded(ctx, mx - 4, my - 4, 8, 8, 2); ctx.fillStyle = col; ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,.25)'; ctx.stroke();
       ctx.beginPath(); ctx.arc(mx + 5, my, 2.5, -Math.PI / 2, Math.PI / 2); ctx.stroke();
     }
@@ -627,10 +627,10 @@
     ctx.strokeStyle = T.line; ctx.lineWidth = 1; ctx.stroke();
     // monitor
     rounded(ctx, d.x - 14, d.y - 16, 28, 18, 3);
-    ctx.fillStyle = working ? (T.light ? '#dfe7f2' : '#2b3a4d') : T.panel; ctx.fill();
+    ctx.fillStyle = working ? (T.light ? '#ecdcbf' : '#3a2f1f') : T.panel; ctx.fill();
     ctx.strokeStyle = T.line; ctx.stroke();
     if (working) {
-      ctx.fillStyle = T.light ? 'rgba(60,110,165,.35)' : 'rgba(126,162,201,.45)';
+      ctx.fillStyle = T.light ? 'rgba(168,100,31,.38)' : 'rgba(217,163,92,.5)';
       const k = Math.floor(now() * 3) % 3;
       for (let i = 0; i < 3; i += 1) {
         ctx.fillRect(d.x - 10, d.y - 12 + i * 4, 8 + ((i + k) % 3) * 4, 2);
@@ -643,7 +643,7 @@
     drawChairSeat(d);
     if (isHome) {
       // small plant
-      ctx.fillStyle = T.light ? '#8fb08a' : '#5f8a63';
+      ctx.fillStyle = T.light ? '#97b184' : '#5b7346';
       ctx.beginPath(); ctx.arc(d.x + 30, d.y - 12, 6, 0, Math.PI * 2); ctx.fill();
       ctx.beginPath(); ctx.arc(d.x + 35, d.y - 8, 5, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = T.faint; ctx.fillRect(d.x + 28, d.y - 4, 8, 6);
@@ -666,7 +666,7 @@
     ctx.fillStyle = T.line; ctx.fillRect(sx - 1.5, sy + 4, 3, 8);
     // cushion
     rounded(ctx, sx - 13, sy - 8, 26, 16, 6);
-    ctx.fillStyle = T.light ? '#d9d7d0' : '#2a2f39'; ctx.fill();
+    ctx.fillStyle = T.light ? '#dcd5c6' : '#2b2822'; ctx.fill();
     ctx.strokeStyle = T.line; ctx.lineWidth = 1; ctx.stroke();
   }
 
@@ -682,19 +682,21 @@
     const sat = (1 - Math.cos(a)) / 2;                    // 0 empty → 1 occupied
     const bw = 26 - wobble * 14, bh = 9 + wobble * 4 + sat * 6;
     rounded(ctx, cx - bw / 2, cy - bh / 2, bw, bh, 4);
-    ctx.fillStyle = T.light ? '#bfbdb5' : '#3a4150'; ctx.fill();
+    ctx.fillStyle = T.light ? '#c4bcab' : '#3d382f'; ctx.fill();
     ctx.strokeStyle = T.line; ctx.lineWidth = 1; ctx.stroke();
   }
 
   function palette(c) {
     const T = scene.theme;
     if (c.isAanya) {
-      return { body: '#edb561', bodyDark: '#b8802e', hair: '#2b1d16', skin: '#f3cdaa', accent: '#3b2a55' };
+      return { body: '#d9a35c', bodyDark: '#a8641f', hair: '#2b1d16', skin: '#f3cdaa', accent: '#4a2f1a' };
     }
     const light = T.light;
+    // shirts come from the warm, earthy set only (terracotta → amber → sage)
+    const wh = [8, 20, 34, 46, 88, 100][c.hue % 6];
     return {
-      body: `hsl(${c.hue} ${light ? 38 : 34}% ${light ? 52 : 46}%)`,
-      bodyDark: `hsl(${c.hue} ${light ? 38 : 34}% ${light ? 40 : 34}%)`,
+      body: `hsl(${wh} ${light ? 38 : 34}% ${light ? 52 : 46}%)`,
+      bodyDark: `hsl(${wh} ${light ? 38 : 34}% ${light ? 40 : 34}%)`,
       hair: light ? '#3b3430' : '#1d1a18',
       skin: ['#f0c9a8', '#d9a57f', '#b57b57', '#8d5a3c'][c.hue % 4],
     };
@@ -717,7 +719,7 @@
     const headY = y + torsoTop - hr + 1;
     const hovered = scene.hover === c;
     ctx.beginPath(); ctx.ellipse(x, c.y + 18, hovered ? 20 : 13, hovered ? 7 : 4, 0, 0, Math.PI * 2);
-    ctx.fillStyle = hovered ? (T.light ? 'rgba(28,29,31,.14)' : 'rgba(231,233,236,.14)') : (T.light ? 'rgba(0,0,0,.10)' : 'rgba(0,0,0,.35)');
+    ctx.fillStyle = hovered ? (T.light ? 'rgba(27,24,18,.14)' : 'rgba(236,231,220,.14)') : (T.light ? 'rgba(0,0,0,.10)' : 'rgba(0,0,0,.35)');
     ctx.fill();
     // aanya's long hair sits behind the body
     if (A) {
@@ -726,7 +728,7 @@
     }
     // legs
     const swing = walking ? Math.sin(c.t * 12) * 5 : 0;
-    ctx.fillStyle = A ? '#2f2a33' : P.bodyDark;                      // aanya: dark trousers
+    ctx.fillStyle = A ? '#2c261f' : P.bodyDark;                      // aanya: dark trousers
     ctx.fillRect(x - 6, y + legTop + swing, 4, legLen - swing);
     ctx.fillRect(x + 2, y + legTop - swing, 4, legLen + swing);
     // body
@@ -817,7 +819,7 @@
       const bx = x + 12, by = headY - 11;
       ctx.beginPath(); ctx.arc(bx, by, 8, 0, Math.PI * 2);
       ctx.fillStyle = col; ctx.fill();
-      ctx.strokeStyle = T.light ? '#fff' : '#0b0d10'; ctx.lineWidth = 2;
+      ctx.strokeStyle = T.light ? '#fff' : '#0e0d0b'; ctx.lineWidth = 2;
       ctx.beginPath();
       if (c.badge === 'done') { ctx.moveTo(bx - 4, by); ctx.lineTo(bx - 1, by + 3); ctx.lineTo(bx + 4, by - 3); }
       else if (c.badge === 'failed') { ctx.moveTo(bx, by - 4); ctx.lineTo(bx, by + 1); ctx.moveTo(bx, by + 3); ctx.lineTo(bx, by + 4); }
@@ -834,7 +836,7 @@
     const pw = tw + 22, ph = 18;
     const px = Math.max(4, Math.min(scene.w - pw - 4, c.x - pw / 2)), py = c.y + (c.isAanya && c.state === 'visit' ? 42 : 22); // below the feet, never over a monitor
     rounded(ctx, px, py, pw, ph, 9);
-    ctx.fillStyle = T.light ? 'rgba(255,255,255,.92)' : 'rgba(23,26,32,.92)'; ctx.fill();
+    ctx.fillStyle = T.light ? 'rgba(251,249,244,.94)' : 'rgba(23,22,19,.94)'; ctx.fill();
     ctx.strokeStyle = T.line; ctx.lineWidth = 1; ctx.stroke();
     // status dot
     const dot = c.isAanya
@@ -895,7 +897,7 @@
     if (px + pw > scene.w - 6) px = c.x - 14 - pw;
     if (py < 6) py = 6;
     rounded(ctx, px, py, pw, ph, b.kind === 'speech' ? 8 : 12);
-    ctx.fillStyle = T.light ? '#ffffff' : '#20242c';
+    ctx.fillStyle = T.light ? '#fbf9f4' : '#23211c';
     ctx.strokeStyle = T.line; ctx.lineWidth = 1;
     ctx.fill(); ctx.stroke();
     const towardsRight = px > c.x;

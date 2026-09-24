@@ -401,6 +401,11 @@
     return (local[0] || '?').slice(0, 2).toUpperCase();
   }
 
+  // Avatar tints come only from the site's warm, earthy set (terracotta →
+  // amber → olive/sage) — never an arbitrary 0–360 hue, which can land on blue
+  // or purple. Deterministic per user, as before.
+  const AVATAR_HUES = [8, 16, 24, 32, 40, 48, 84, 96];
+
   function identity() {
     const a = state.auth || {};
     const u = a.user || null;
@@ -415,7 +420,7 @@
       // Owner running on the device's own key: signed in, but nobody to name.
       return {
         signedIn: true, owner: true, name: 'Owner', email: '', sub: 'Signed in on this Mac',
-        initials: 'OW', hue: 34,
+        initials: 'OW', hue: 32,
       };
     }
     const email = String(u.email || '');
@@ -428,7 +433,7 @@
       email,
       sub: email && display ? email : (u.status && u.status !== 'active' ? u.status : 'Signed in'),
       initials: initialsOf(display, email),
-      hue: hashString((email || name).toLowerCase()) % 360,
+      hue: AVATAR_HUES[hashString((email || name).toLowerCase()) % AVATAR_HUES.length],
       user: u,
     };
   }
