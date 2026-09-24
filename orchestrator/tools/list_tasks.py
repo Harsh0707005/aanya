@@ -8,7 +8,9 @@ from .registry import register
 
 def _list_tasks() -> str:
     lines = []
-    live = runner.registry().all()
+    # Filter the shared in-memory registry to the effective caller — without
+    # this a non-owner's list_tasks surfaces every user's live workers.
+    live = runner.tasks_for_caller()
     if live:
         for t in live:
             s = t.summary()
@@ -32,7 +34,8 @@ def _list_tasks() -> str:
     # not already covered by the live list above — from an earlier process
     # that died (a restart, a crash) or, if that dead process's own worker
     # never got to update the row, may show a stale 'queued'/'running' until
-    # the next process's orphan sweep catches it.
+    # the next process's orphan sweep catches it. recent_tasks is already
+    # scoped to the effective caller in the store.
     my_pid = os.getpid()
     earlier = [r for r in tasks_store.recent_tasks(limit=15) if r["pid"] != my_pid]
     if earlier:

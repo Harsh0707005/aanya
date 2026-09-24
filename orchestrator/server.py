@@ -979,12 +979,12 @@ async def github_webhook(request: Request) -> dict:
 
 @app.get("/tasks", dependencies=[Depends(_require_auth)])
 def list_tasks() -> dict:
-    return {"tasks": [t.summary() for t in task_runner.registry().all()]}
+    return {"tasks": [t.summary() for t in task_runner.tasks_for_caller()]}
 
 
 @app.get("/tasks/{task_id}", dependencies=[Depends(_require_auth)])
 def get_task(task_id: str) -> dict:
-    task = task_runner.registry().get(task_id)
+    task = task_runner.get_task_for_caller(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
     return task.summary()
@@ -992,7 +992,7 @@ def get_task(task_id: str) -> dict:
 
 @app.post("/tasks/{task_id}/cancel", dependencies=[Depends(_require_auth)])
 def cancel_task(task_id: str) -> dict:
-    task = task_runner.registry().get(task_id)
+    task = task_runner.get_task_for_caller(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
     if task.is_terminal():
@@ -1015,10 +1015,41 @@ def post_task_thought(task_id: str, payload: ThoughtRequest) -> dict:
     text = (payload.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
+    # Ownership first — another user's task must 404 exactly like a miss,
+    # never reveal that the id exists via a successful post_thought.
+    if task_runner.get_task_for_caller(task_id) is None:
+        raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
     res = task_runner.registry().post_thought(task_id, text)
     if not res.get("found"):
         raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
     return {"queued": True, "task_id": task_id, "terminal": bool(res.get("terminal"))}
+
+
+def _ws_snapshot_for_caller() -> dict:
+    """Handshake snapshot filtered to the effective caller's tasks.
+
+    ``ws_hub.snapshot_with_backfill`` is process-wide (every live task +
+    log line); apply the same visibility rule as GET /tasks so a non-owner
+    PWA never paints another user's workers on connect. Owner scope
+    unchanged (NULL + OWNER_USER_ID).
+    """
+    frames = ws_hub.snapshot_with_backfill()
+    snap = frames[0] if frames else {
+        "type": "snapshot",
+        "tasks": [],
+        "activity_backfill": [],
+        "aanya_busy": False,
+    }
+    visible_ids = {t.id for t in task_runner.tasks_for_caller()}
+    snap["tasks"] = [
+        t for t in (snap.get("tasks") or [])
+        if str(t.get("id") or t.get("task_id") or "") in visible_ids
+    ]
+    snap["activity_backfill"] = [
+        e for e in (snap.get("activity_backfill") or [])
+        if str(e.get("task_id") or "") in visible_ids
+    ]
+    return snap
 
 
 @app.websocket("/ws")
@@ -1033,7 +1064,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     """
     ip = _client_ip(websocket)
     try:
-        _authenticate(ip, _ws_token(websocket))
+        resolved = _resolve_token(ip, _ws_token(websocket))
     except HTTPException as exc:
         # Accept-then-close so the client (and TestClient) gets a real
         # WebSocket close with an error payload, not a failed HTTP upgrade.
@@ -1050,17 +1081,22 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.close(code=close_code)
         return
 
+    # /ws bypasses the HTTP middleware that binds user_scope, so set it
+    # here — otherwise the snapshot filter would always see the unbound
+    # (owner) default and leak every user's tasks to every connection.
+    _user_token = user_scope.set_current_user_id(resolved.user_id)
     await websocket.accept()
     conn = ws_hub.connect(websocket)
     try:
         conn.put({"type": "hello"})
         # Snapshot includes task summaries + recent-log backfill so a
-        # reconnecting client can paint Live/Tasks immediately.
-        frames = ws_hub.snapshot_with_backfill()
-        conn.put(frames[0] if frames else {"type": "snapshot", "tasks": []})
+        # reconnecting client can paint Live/Tasks immediately — scoped
+        # to this connection's caller.
+        conn.put(_ws_snapshot_for_caller())
         await ws_hub.serve(conn)
     finally:
         ws_hub.disconnect(conn)
+        user_scope.reset_current_user_id(_user_token)
 
 
 @app.websocket("/device/ws")

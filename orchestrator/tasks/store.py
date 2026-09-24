@@ -103,12 +103,9 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
-            # Per-user scoping foundation — see orchestrator/user_scope.py.
-            # Schema-only for now: tasks are created from background worker
-            # threads that don't yet carry request-scoped user identity (see
-            # that module's docstring on the propagation gap), so
-            # stamping/filtering here would just always show "owner" —
-            # deferred rather than wired for a false sense of scoping.
+            # Per-user scoping — see orchestrator/user_scope.py. Stamped on
+            # insert; list/get reads apply scope_clause. Pre-existing NULL
+            # rows stay the owner's (no backfill).
             user_scope.add_user_id_column(cur, "tasks")
         conn.commit()
         _schema_ready = True
@@ -153,10 +150,14 @@ def upsert(
         return None
     try:
         with conn.cursor() as cur:
+            # Stamp user_id only on INSERT — never overwrite on conflict, so a
+            # later lifecycle upsert from a rebound worker can't reassign
+            # ownership. Pre-existing NULL rows are left alone (no backfill).
             cur.execute(
                 "INSERT INTO tasks (pid, local_id, source, title, request, status, "
-                "result, error, review, rechecked, started_at, finished_at, resumed_from) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "result, error, review, rechecked, started_at, finished_at, resumed_from, "
+                "user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (pid, local_id) DO UPDATE SET "
                 "  source = EXCLUDED.source, title = EXCLUDED.title, "
                 "  request = EXCLUDED.request, status = EXCLUDED.status, "
@@ -169,6 +170,7 @@ def upsert(
                     pid, local_id, source, title, request, status, result, error,
                     json.dumps(review) if review else None, rechecked,
                     started_at, finished_at, resumed_from,
+                    user_scope.stamp_user_id(),
                 ),
             )
             new_id = cur.fetchone()[0]
@@ -230,17 +232,19 @@ def mark_orphans_interrupted() -> list[dict]:
 def recent_tasks(limit: int = 20) -> list[dict]:
     """Recent tasks across ALL process lifetimes (not just this one), newest
     first — for `list_tasks` to also surface interrupted/finished work from
-    before the current process started, not just what's live in memory."""
+    before the current process started, not just what's live in memory.
+    Scoped to the effective caller (owner still sees NULL + own rows)."""
     conn = _connect()
     if conn is None:
         return []
     try:
+        clause, params = user_scope.scope_clause()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, pid, local_id, source, title, request, status, result, "
                 "error, review, rechecked, created_at, started_at, finished_at, resumed_from "
-                "FROM tasks ORDER BY created_at DESC LIMIT %s",
-                (limit,),
+                f"FROM tasks WHERE {clause} ORDER BY created_at DESC LIMIT %s",
+                (*params, limit),
             )
             rows = cur.fetchall()
         return [_row_to_dict(r) for r in rows]
@@ -255,7 +259,8 @@ def find_by_local_id(local_id: str) -> dict | None:
     """Most recent persisted row matching this process-local id (e.g. 't1') —
     local_id is only unique WITHIN one process lifetime, so this is a
     best-guess fallback for task_status after a restart, not a precise
-    lookup; resume_task's task_key (the durable id) is the precise one."""
+    lookup; resume_task's task_key (the durable id) is the precise one.
+    Scoped to the effective caller — another user's row is invisible."""
     local_id = (local_id or "").strip()
     if not local_id:
         return None
@@ -263,12 +268,14 @@ def find_by_local_id(local_id: str) -> dict | None:
     if conn is None:
         return None
     try:
+        clause, params = user_scope.scope_clause()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, pid, local_id, source, title, request, status, result, "
                 "error, review, rechecked, created_at, started_at, finished_at, resumed_from "
-                "FROM tasks WHERE local_id = %s ORDER BY created_at DESC LIMIT 1",
-                (local_id,),
+                f"FROM tasks WHERE local_id = %s AND {clause} "
+                "ORDER BY created_at DESC LIMIT 1",
+                (local_id, *params),
             )
             row = cur.fetchone()
         return _row_to_dict(row) if row else None
@@ -280,17 +287,19 @@ def find_by_local_id(local_id: str) -> dict | None:
 
 def get_task(task_key: int) -> dict | None:
     """One task by its durable row id (not the in-process local_id, which is
-    ambiguous across process lifetimes — use this for resume_task)."""
+    ambiguous across process lifetimes — use this for resume_task).
+    Scoped to the effective caller — another user's row returns None."""
     conn = _connect()
     if conn is None:
         return None
     try:
+        clause, params = user_scope.scope_clause()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, pid, local_id, source, title, request, status, result, "
                 "error, review, rechecked, created_at, started_at, finished_at, resumed_from "
-                "FROM tasks WHERE id = %s",
-                (task_key,),
+                f"FROM tasks WHERE id = %s AND {clause}",
+                (task_key, *params),
             )
             row = cur.fetchone()
         return _row_to_dict(row) if row else None

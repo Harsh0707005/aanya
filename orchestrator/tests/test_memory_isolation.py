@@ -322,3 +322,148 @@ def test_gather_preflight_propagates_user_id_into_pool_workers(fake_embed, monke
     assert seen, "relevant_memories was never called from the pool"
     assert seen[0] == other
     assert all(uid == other for uid in seen)
+
+
+# ---------------------------------------------------------------------
+# Background-task surface (list_tasks / GET /tasks) — the live production
+# leak: a non-owner asked "what am I working on" and list_tasks surfaced
+# another user's research task title via the unscoped registry + store.
+# ---------------------------------------------------------------------
+
+
+@requires_db
+def test_list_tasks_does_not_leak_another_users_titles():
+    """A second user's list_tasks output must contain none of the first
+    user's task titles — neither from the live registry nor from the
+    durable recent_tasks shadow."""
+    from orchestrator.tasks import runner
+    from orchestrator.tasks import store as tasks_store
+    from orchestrator.tools.list_tasks import _list_tasks
+
+    user_a = uuid.uuid4()
+    user_b = uuid.uuid4()
+    marker_a = f"ISOL-TASK-A-{uuid.uuid4().hex[:8]}"
+    marker_b = f"ISOL-TASK-B-{uuid.uuid4().hex[:8]}"
+    # Fake pid so teardown can't touch real task history.
+    fake_pid = 9_880_000 + (os.getpid() % 10_000)
+    other_pid = fake_pid + 1
+
+    reg = runner.registry()
+    saved = dict(reg._tasks)
+    reg._tasks.clear()
+    row_ids: list[int] = []
+    try:
+        with user_scope.acting_as(user_a):
+            ta = reg.create(title=marker_a, request="do a")
+            ta.user_id = user_a
+            rid = tasks_store.upsert(
+                pid=other_pid,
+                local_id="tx-a",
+                source=f"task:tx-a:{marker_a}",
+                title=marker_a,
+                request="do a",
+                status=tasks_store.INTERRUPTED,
+            )
+            assert rid is not None
+            row_ids.append(rid)
+
+        with user_scope.acting_as(user_b):
+            tb = reg.create(title=marker_b, request="do b")
+            tb.user_id = user_b
+            out = _list_tasks()
+            assert marker_a not in out
+            assert marker_b in out
+            # B's own durable row — proves the scoped read still returns
+            # the caller's rows while excluding A's.
+            rid_b = tasks_store.upsert(
+                pid=other_pid + 1,
+                local_id="tx-b",
+                source=f"task:tx-b:{marker_b}",
+                title=marker_b,
+                request="do b",
+                status="done",
+            )
+            assert rid_b is not None
+            row_ids.append(rid_b)
+            recent_b = tasks_store.recent_tasks(limit=50)
+            assert any(r["id"] == rid_b for r in recent_b)
+            assert all(r["id"] != rid for r in recent_b)
+            assert all(marker_a not in (r.get("title") or "") for r in recent_b)
+
+        with user_scope.acting_as(user_a):
+            out = _list_tasks()
+            assert marker_a in out
+            assert marker_b not in out
+    finally:
+        reg._tasks.clear()
+        reg._tasks.update(saved)
+        if row_ids:
+            import psycopg
+
+            with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM tasks WHERE id = ANY(%s)", (row_ids,))
+                conn.commit()
+
+
+@requires_db
+def test_http_tasks_endpoint_404_for_other_users_task_owner_keeps_own():
+    """GET /tasks/{id} for another user's task must 404 (not merely hide
+    from the list). The owner (unbound / master-token semantics) still
+    fetches their own NULL-scoped tasks exactly as today."""
+    from fastapi import HTTPException
+
+    from orchestrator import server
+    from orchestrator.tasks import runner
+
+    user_a = uuid.uuid4()
+    user_b = uuid.uuid4()
+    marker = f"ISOL-HTTP-TASK-{uuid.uuid4().hex[:8]}"
+    owner_marker = f"ISOL-HTTP-OWNER-{uuid.uuid4().hex[:8]}"
+
+    reg = runner.registry()
+    saved = dict(reg._tasks)
+    reg._tasks.clear()
+    try:
+        with user_scope.acting_as(user_a):
+            ta = reg.create(title=marker, request="r")
+            ta.user_id = user_a
+
+        # Legacy/CLI shape: unbound creator → user_id None (owner scope).
+        owner_t = reg.create(title=owner_marker, request="r")
+        owner_t.user_id = None
+
+        with user_scope.acting_as(user_b):
+            with pytest.raises(HTTPException) as ei:
+                server.get_task(ta.id)
+            assert ei.value.status_code == 404
+            with pytest.raises(HTTPException) as ei2:
+                server.get_task(owner_t.id)
+            assert ei2.value.status_code == 404
+            listed = server.list_tasks()
+            titles = {t.get("title") for t in listed["tasks"]}
+            assert marker not in titles
+            assert owner_marker not in titles
+            with pytest.raises(HTTPException) as ei3:
+                server.cancel_task(ta.id)
+            assert ei3.value.status_code == 404
+
+        # Unbound = owner default: own NULL-scoped task still works.
+        assert user_scope.current_user_id() is None
+        got = server.get_task(owner_t.id)
+        assert got["id"] == owner_t.id
+        assert got["title"] == owner_marker
+        owner_list = server.list_tasks()
+        assert any(t["id"] == owner_t.id for t in owner_list["tasks"])
+
+        # Owner scope does not include another account's stamped rows.
+        with pytest.raises(HTTPException) as ei4:
+            server.get_task(ta.id)
+        assert ei4.value.status_code == 404
+
+        with user_scope.acting_as(user_a):
+            got_a = server.get_task(ta.id)
+            assert got_a["title"] == marker
+    finally:
+        reg._tasks.clear()
+        reg._tasks.update(saved)

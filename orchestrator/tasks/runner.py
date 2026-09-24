@@ -122,6 +122,37 @@ def registry() -> TaskRegistry:
     return _registry
 
 
+def task_visible_to_caller(task: Task) -> bool:
+    """Whether the effective caller may see/control this in-memory task.
+
+    Mirrors ``user_scope.scope_clause`` owner semantics: the owner sees
+    tasks with ``user_id`` NULL (legacy / unbound CLI) or equal to
+    ``OWNER_USER_ID``; every other account sees only its own stamped
+    tasks. Fail closed — a non-owner never sees a task whose owner is
+    missing or mismatched.
+    """
+    from .. import user_scope
+
+    uid = user_scope.effective_user_id()
+    task_uid = getattr(task, "user_id", None)
+    if uid == user_scope.OWNER_USER_ID:
+        return task_uid is None or task_uid == user_scope.OWNER_USER_ID
+    return task_uid is not None and task_uid == uid
+
+
+def tasks_for_caller() -> list[Task]:
+    """Live registry entries visible to the effective caller."""
+    return [t for t in _registry.all() if task_visible_to_caller(t)]
+
+
+def get_task_for_caller(task_id: str) -> Task | None:
+    """One live task by id, or None if missing / not visible (404 shape)."""
+    task = _registry.get(task_id)
+    if task is None or not task_visible_to_caller(task):
+        return None
+    return task
+
+
 def _emit(kind: str, task: Task, detail: str = "") -> None:
     try:
         _event_sink(kind, task, detail)
@@ -239,9 +270,22 @@ def dispatch(
     manager turn that dispatched it belongs to — that's what lets the PWA
     reload a background-task outcome instead of staying stuck on 'started'."""
     _sweep_orphans_once()
+    # Capture the caller's identity HERE (this thread still carries the
+    # request-scoped ContextVar) and pass it into the worker. A bare
+    # threading.Thread starts with an empty context, so without this a
+    # non-owner-dispatched background task would assemble context / stamp
+    # exchanges / derive memories as the owner. None is fine — set_current
+    # with None is a no-op relative to the unbound default (owner), so CLI /
+    # scheduler / watcher / owner callers keep today's behaviour. Also stored
+    # on the in-memory Task so list_tasks / GET /tasks / /ws can filter by
+    # owner without waiting for the durable-shadow row.
+    from .. import user_scope
+
+    caller_user_id = user_scope.current_user_id()
     task = _registry.create(
         title=title, request=request, conversation_id=conversation_id
     )
+    task.user_id = caller_user_id
     source = f"{source_kind}:{task.id}:{task.title}"
     _persist(task, source, resumed_from=resumed_from)
     # Attribute this task to any active /ask/stream session on this thread so
@@ -252,16 +296,6 @@ def dispatch(
         activity.note_task(task.id)
     except Exception:
         pass
-    # Capture the caller's identity HERE (this thread still carries the
-    # request-scoped ContextVar) and pass it into the worker. A bare
-    # threading.Thread starts with an empty context, so without this a
-    # non-owner-dispatched background task would assemble context / stamp
-    # exchanges / derive memories as the owner. None is fine — set_current
-    # with None is a no-op relative to the unbound default (owner), so CLI /
-    # scheduler / watcher / owner callers keep today's behaviour.
-    from .. import user_scope
-
-    caller_user_id = user_scope.current_user_id()
     thread = threading.Thread(
         target=_run_task,
         args=(task, voice, source_kind, source, conversation_id, caller_user_id),
