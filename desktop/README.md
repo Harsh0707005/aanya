@@ -73,3 +73,5 @@ End-to-end chat (ask → tool run_shell activity → answer), live activity log,
 tasks tab, conversation history render, selection state, dark + light themes,
 window relaunch persistence, monochrome styling (no amber), dark scrollbars.
 Screenshots: `docs/screenshots/`.
+
+<!-- release workflow is manual-only; this line is a deliberate push-trigger probe (no [skip ci]) -->
