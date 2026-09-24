@@ -9,6 +9,7 @@ const {
   dialog,
   nativeTheme,
   screen,
+  powerMonitor,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -385,6 +386,12 @@ function createWindow() {
 
   mainWindow.on('resize', scheduleSaveWindow);
   mainWindow.on('move', scheduleSaveWindow);
+  // Coming back to the app is a good moment to look for a release. Wired here
+  // (not once after updater.start()) so a window re-created via `activate`
+  // keeps it; `updater` is null-safe and the check is throttled inside it.
+  mainWindow.on('focus', () => {
+    try { if (updater) updater.notifyActive(); } catch { /* best-effort */ }
+  });
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -1108,6 +1115,19 @@ app.whenReady().then(async () => {
     });
     if (app.isPackaged) {
       updater.start();
+      // Also check on wake / unlock (window focus is wired in createWindow).
+      // Throttled inside the updater. A check only downloads + stages;
+      // nothing installs or restarts without the user clicking
+      // "Restart & install".
+      const nudge = () => {
+        try { if (updater) updater.notifyActive(); } catch { /* best-effort */ }
+      };
+      try {
+        powerMonitor.on('resume', nudge);
+        powerMonitor.on('unlock-screen', nudge);
+      } catch (err) {
+        console.error('[updater] powerMonitor:', err && err.message ? err.message : err);
+      }
     }
   } catch (err) {
     console.error('[updater] failed to start:', err && err.message ? err.message : err);

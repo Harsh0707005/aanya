@@ -56,6 +56,7 @@
     home: null,           // aanya's desk
     door: { x: 0, y: 0 },
     waitSpots: [],
+    needsLayout: false,   // true while the host has no size yet (view hidden) — a real layout is still owed
   };
 
   const world = {
@@ -95,6 +96,8 @@
       t: Math.random() * 10,
       hue: nextHue(),
       desk: null,
+      waitSpot: null,      // index into scene.waitSpots while queued / waiting for a desk
+      visitDesk: null,     // (aanya) index of the desk she is walking to on a check-in
       badge: null,         // 'done' | 'failed' | 'cancelled'
       badgeUntil: 0,
       despawnAt: 0,
@@ -149,15 +152,45 @@
     scene.desks = desks;
     scene.door = { x: w - 26, y: h - 64 };
     scene.waitSpots = [0, 1, 2, 3, 4].map((k) => ({ x: w - 74 - k * 36, y: h - 76 }));
-    // snap seated characters to their (possibly moved) desks
+    reanchorCharacters();
+  }
+
+  // After the anchors (desks / home / door / wait spots) are recomputed, every
+  // in-flight character must be pointed at the CURRENT anchor for what it is
+  // doing — not only the seated ones. A walker's target is a copy of the old
+  // anchor, so without this it arrives at a stale coordinate and starts
+  // "working" in empty floor.
+  function reanchorCharacters() {
+    const clampSpot = (k) => scene.waitSpots[Math.max(0, Math.min(scene.waitSpots.length - 1, k))];
     for (const c of world.employees.values()) {
-      if (c.desk != null && (c.state === 'work' || c.badge)) {
+      if (c.desk != null) {
         const d = scene.desks[c.desk];
-        if (d) { c.x = d.seat.x; c.y = d.seat.y; }
+        if (!d) continue;
+        if (c.state === 'work' || c.badge) { c.x = d.seat.x; c.y = d.seat.y; }
+        else if (c.tx != null && c.goal === 'work') { c.tx = d.seat.x; c.ty = d.seat.y; }
+      } else if (c.tx != null && c.goal === 'despawn') {
+        c.tx = scene.door.x; c.ty = scene.door.y;
+      } else if (c.waitSpot != null) {
+        const spot = clampSpot(c.waitSpot);
+        if (!spot) continue;
+        if (c.tx != null && c.goal === 'wait') { c.tx = spot.x; c.ty = spot.y; }
+        else if (c.state === 'wait') { c.x = spot.x; c.y = spot.y; }
       }
     }
-    if (world.aanya && (world.aanya.state === 'idle' || world.aanya.state === 'nap' || world.aanya.state === 'work')) {
-      world.aanya.x = scene.home.seat.x; world.aanya.y = scene.home.seat.y;
+    const a = world.aanya;
+    if (!a) return;
+    if (a.state === 'idle' || a.state === 'nap' || a.state === 'work') {
+      a.x = scene.home.seat.x; a.y = scene.home.seat.y;
+    } else if (a.state === 'walk' && a.goal === 'home') {
+      a.tx = scene.home.seat.x; a.ty = scene.home.seat.y;
+    } else if (a.state === 'walk' && a.goal === 'visit') {
+      const d = a.visitDesk != null ? scene.desks[a.visitDesk] : null;
+      if (d) { a.tx = d.visit.x; a.ty = d.visit.y; }
+      else { a.goal = 'home'; a.tx = scene.home.seat.x; a.ty = scene.home.seat.y; }
+    } else if (a.state === 'visit') {
+      const w = a.visiting ? world.employees.get(a.visiting) : null;
+      const d = w && w.desk != null ? scene.desks[w.desk] : null;
+      if (d) { a.x = d.visit.x; a.y = d.visit.y; }
     }
   }
 
@@ -220,7 +253,9 @@
       return c;
     }
     if (status === 'queued' && c.desk == null) {
-      const spot = scene.waitSpots[Math.min(scene.waitSpots.length - 1, [...world.employees.values()].filter((e) => e.state === 'wait').length)];
+      const k = Math.min(scene.waitSpots.length - 1, [...world.employees.values()].filter((e) => e.state === 'wait').length);
+      const spot = scene.waitSpots[k];
+      c.waitSpot = k;
       if (opts.instant) { c.x = spot.x; c.y = spot.y; c.state = 'wait'; }
       else walkTo(c, spot, 'wait');
       return c;
@@ -229,15 +264,18 @@
       const idx = freeDesk();
       if (idx < 0) {
         const spot = scene.waitSpots[4];
+        c.waitSpot = 4;
         if (opts.instant) { c.x = spot.x; c.y = spot.y; c.state = 'wait'; } else walkTo(c, spot, 'wait');
         return c;
       }
       c.desk = idx;
+      c.waitSpot = null;
       scene.desks[idx].occupant = c.id;
       const seat = scene.desks[idx].seat;
       if (opts.instant) { c.x = seat.x; c.y = seat.y; c.state = 'work'; scene.desks[idx].chair.angle = Math.PI; }
       else walkTo(c, seat, 'work');
     } else if (c.state === 'wait') {
+      c.waitSpot = null;
       walkTo(c, scene.desks[c.desk].seat, 'work');
     }
     world.idleSince = now();
@@ -446,6 +484,7 @@
           const seated = scene.desks.filter((d) => d.occupant && world.employees.get(d.occupant) && world.employees.get(d.occupant).state === 'work');
           if (seated.length) {
             const d = seated[Math.floor(Math.random() * seated.length)];
+            a.visitDesk = scene.desks.indexOf(d);
             walkTo(a, d.visit, 'visit');
           }
         }
@@ -1116,18 +1155,67 @@
     scene.raf = requestAnimationFrame(frame);
   }
 
-  function resize() {
-    const host = scene.canvas.parentElement;
-    const r = host.getBoundingClientRect();
-    scene.w = Math.max(320, Math.floor(r.width));
-    scene.h = Math.max(240, Math.floor(r.height));
+  // Size used only when the canvas has NEVER been laid out and the host is
+  // still hidden (#office is display:none until Office mode opens), so that
+  // scene.home / desks / door are non-null. The real size lands on the first
+  // resize with a measurable host (setVisible(true) or the ResizeObserver).
+  const PROVISIONAL_SIZE = { w: 960, h: 720 };
+
+  function applyCanvasSize() {
     scene.dpr = window.devicePixelRatio || 1;
     scene.canvas.width = Math.floor(scene.w * scene.dpr);
     scene.canvas.height = Math.floor(scene.h * scene.dpr);
     scene.canvas.style.width = scene.w + 'px';
     scene.canvas.style.height = scene.h + 'px';
+  }
+
+  function resize() {
+    const host = scene.canvas.parentElement;
+    const r = host.getBoundingClientRect();
+    if (!(r.width > 0) || !(r.height > 0)) {
+      // Hidden (0x0). Keep the last real layout — clobbering it here is what
+      // baked desk/door coordinates for a 320x240 canvas into every worker
+      // that arrived while the view was closed.
+      scene.needsLayout = true;
+      if (scene.w) return;
+      scene.w = PROVISIONAL_SIZE.w;
+      scene.h = PROVISIONAL_SIZE.h;
+      applyCanvasSize();
+      layout();
+      return;
+    }
+    scene.w = Math.max(320, Math.floor(r.width));
+    scene.h = Math.max(240, Math.floor(r.height));
+    applyCanvasSize();
+    scene.needsLayout = false;
     layout();
     if (!scene.visible) draw();
+  }
+
+  // Re-measure on the next frame(s) until the host has a size — covers the
+  // moment setVisible(true) runs before the browser has laid #office out.
+  function relayoutSoon(tries) {
+    requestAnimationFrame(() => {
+      if (!scene.visible || !scene.needsLayout) return;
+      resize();
+      if (scene.needsLayout && tries > 1) relayoutSoon(tries - 1);
+    });
+  }
+
+  // Moving the window between a Retina and a non-Retina display changes
+  // devicePixelRatio without changing the element's CSS size, so the
+  // ResizeObserver never fires. A resolution media query does; it is one-shot
+  // per value, so it re-registers itself (removing the old listener first).
+  let dprQuery = null;
+  function watchDpr() {
+    if (typeof window.matchMedia !== 'function') return;
+    if (dprQuery) dprQuery.removeEventListener('change', onDprChange);
+    dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    dprQuery.addEventListener('change', onDprChange);
+  }
+  function onDprChange() {
+    resize();
+    watchDpr();
   }
 
   function hitTest(px, py) {
@@ -1363,6 +1451,7 @@
     resize();
     world.aanya.x = scene.home.seat.x; world.aanya.y = scene.home.seat.y;
     new ResizeObserver(() => resize()).observe(scene.canvas.parentElement);
+    watchDpr();
     new MutationObserver(() => { readTheme(); if (!scene.visible) draw(); })
       .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
@@ -1401,6 +1490,7 @@
     if (scene.visible) {
       readTheme();
       resize();
+      if (scene.needsLayout) relayoutSoon(10);
       scene.lastT = 0;
       if (!scene.raf) scene.raf = requestAnimationFrame(frame);
       updateHeader();

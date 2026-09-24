@@ -555,8 +555,10 @@
         const email = $('#signin-email');
         if (email && !$('#signin').hidden) (email.value ? $('#signin-password') : email).focus();
       });
+      addAction('', Icons.refresh(14), 'Check for updates', () => openUpdatePanelAndCheck());
       addAction('', Icons.gear(14), 'Settings', () => openSettings());
     } else {
+      addAction('', Icons.refresh(14), 'Check for updates', () => openUpdatePanelAndCheck());
       addAction('', Icons.gear(14), 'Settings', () => openSettings());
       addAction('danger', Icons.logout(14), 'Sign out', () => doSignOut());
     }

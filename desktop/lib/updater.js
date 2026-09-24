@@ -24,8 +24,13 @@ const { URL } = require('url');
 
 const CHECK_TIMEOUT_MS = 10_000;
 const INITIAL_CHECK_DELAY_MS = 5_000;
-const PERIODIC_CHECK_MS = 6 * 60 * 60 * 1000;
-const FAILURE_RETRY_MS = 30 * 60 * 1000;
+// Idle cadence: a running app polls the (tiny) feed every few minutes so a
+// release lands within minutes, not hours. Consecutive failures back off
+// exponentially so an outage / offline laptop never turns into a stampede.
+const CHECK_INTERVAL_MS = 3 * 60 * 1000;
+const MAX_BACKOFF_MS = 30 * 60 * 1000;
+// notifyActive() (window focus / wake / unlock) never checks more often than this.
+const ACTIVE_CHECK_MIN_GAP_MS = 45 * 1000;
 const PROGRESS_THROTTLE_MS = 100;
 const MAX_REDIRECTS = 8;
 
@@ -176,6 +181,18 @@ function formatBytes(n) {
   if (num < 1000 * 1000) return `${(num / 1000).toFixed(1)} KB`;
   if (num < 1000 * 1000 * 1000) return `${(num / (1000 * 1000)).toFixed(1)} MB`;
   return `${(num / (1000 * 1000 * 1000)).toFixed(1)} GB`;
+}
+
+/**
+ * Delay before the next quiet check. 0 consecutive failures → baseMs; each
+ * further failure doubles it (3m → 6m → 12m → 24m …), capped at maxMs.
+ * Pure — bad input falls back to the defaults, never throws.
+ */
+function computeCheckDelay({ failures = 0, baseMs = CHECK_INTERVAL_MS, maxMs = MAX_BACKOFF_MS } = {}) {
+  const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : CHECK_INTERVAL_MS;
+  const max = Number.isFinite(maxMs) && maxMs > 0 ? Math.max(maxMs, base) : Math.max(MAX_BACKOFF_MS, base);
+  const n = Number.isFinite(failures) && failures > 0 ? Math.min(Math.floor(failures), 30) : 0;
+  return Math.min(max, base * 2 ** n);
 }
 
 // ── HTTP download (redirect-following, streaming) ──────────────
@@ -393,6 +410,7 @@ function createUpdater(deps) {
     execFileImpl = defaultExecFile,
     now = () => Date.now(),
     log = () => {},
+    timers = { setTimeout, clearTimeout },
   } = deps || {};
 
   const note = typeof log === 'function' ? log : () => {};
@@ -415,8 +433,10 @@ function createUpdater(deps) {
   let downloading = false;
   let staging = false;
   let startTimer = null;
-  let periodicTimer = null;
-  let retryTimer = null;
+  let loopTimer = null;        // the ONE scheduler for recurring checks (idle cadence + failure backoff)
+  let started = false;
+  let failures = 0;            // consecutive failed checks / downloads
+  let lastCheckStartedAt = 0;
   const listeners = new Set();
 
   function statusObject() {
@@ -455,12 +475,27 @@ function createUpdater(deps) {
     fs.mkdirSync(updatesDir(), { recursive: true });
   }
 
-  function scheduleFailureRetry() {
-    if (retryTimer) clearTimeout(retryTimer);
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      check({ manual: false }).catch(() => {});
-    }, FAILURE_RETRY_MS);
+  /**
+   * (Re)arm the single recurring-check timer. Always clears the previous one
+   * first, so however many code paths call this there is exactly one timer.
+   * No-op until start() (tests / unpackaged builds never leak a timer).
+   */
+  function scheduleNext() {
+    if (!started) return;
+    if (loopTimer) { timers.clearTimeout(loopTimer); loopTimer = null; }
+    const delay = computeCheckDelay({ failures });
+    loopTimer = timers.setTimeout(async () => {
+      loopTimer = null;
+      try { await check({ manual: false }); } catch { /* never throws out of a timer */ }
+      // check() re-arms after a real check; this covers its quiet short-circuits.
+      scheduleNext();
+    }, delay);
+    if (loopTimer && typeof loopTimer.unref === 'function') loopTimer.unref();
+  }
+
+  function noteFailure() {
+    failures += 1;
+    scheduleNext();
   }
 
   /**
@@ -552,6 +587,7 @@ function createUpdater(deps) {
     }
 
     checking = true;
+    lastCheckStartedAt = now();
     const prevPhase = phase;
     setState({
       phase: 'checking',
@@ -564,6 +600,7 @@ function createUpdater(deps) {
       const m = await fetchManifest();
       manifest = m;
       lastError = null;
+      failures = 0;
       if (!isUpgrade(currentVersion, m.version)) {
         setState({
           phase: 'up-to-date',
@@ -588,6 +625,7 @@ function createUpdater(deps) {
     } catch (e) {
       lastError = (e && e.message) || 'check failed';
       note('update check failed: ' + lastError);
+      failures += 1;
       if (manual) {
         setState({
           phase: 'failed',
@@ -608,11 +646,11 @@ function createUpdater(deps) {
           error: null,
           progress: null,
         });
-        scheduleFailureRetry();
       }
       return statusObject();
     } finally {
       checking = false;
+      scheduleNext();
     }
   }
 
@@ -745,7 +783,7 @@ function createUpdater(deps) {
         error: calm,
         progress: null,
       });
-      scheduleFailureRetry();
+      noteFailure();
     } finally {
       staging = false;
     }
@@ -874,7 +912,7 @@ function createUpdater(deps) {
           error: calm,
           progress: null,
         });
-        scheduleFailureRetry();
+        noteFailure();
         verified = false;
       }
     }
@@ -1006,16 +1044,29 @@ function createUpdater(deps) {
       startTimer = null;
       check({ manual: false }).catch(() => {});
     }, INITIAL_CHECK_DELAY_MS);
-    periodicTimer = setInterval(() => {
-      check({ manual: false }).catch(() => {});
-    }, PERIODIC_CHECK_MS);
-    if (typeof periodicTimer.unref === 'function') periodicTimer.unref();
+    started = true;
+    scheduleNext();
   }
 
   function stop() {
+    started = false;
     if (startTimer) { clearTimeout(startTimer); startTimer = null; }
-    if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
-    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (loopTimer) { timers.clearTimeout(loopTimer); loopTimer = null; }
+  }
+
+  /**
+   * The user is (probably) looking at the app right now — window focused,
+   * Mac woke from sleep, screen unlocked. Run a quiet check, but at most once
+   * per ACTIVE_CHECK_MIN_GAP_MS so focus flapping can't hammer the feed.
+   * check() keeps its own guards (not packaged, already checking, update
+   * already found / downloading / ready). Never throws; never installs.
+   */
+  function notifyActive() {
+    try {
+      if (!isPackaged) return;
+      if (lastCheckStartedAt && now() - lastCheckStartedAt < ACTIVE_CHECK_MIN_GAP_MS) return;
+      check({ manual: false }).catch(() => {});
+    } catch { /* best-effort */ }
   }
 
   function getState() {
@@ -1036,6 +1087,7 @@ function createUpdater(deps) {
     applyOnQuit,
     start,
     stop,
+    notifyActive,
     onStatus,
     // Exported for tests / introspection — not used by renderer.
     _internal: {
@@ -1043,6 +1095,7 @@ function createUpdater(deps) {
       getStagedDmgPath: () => stagedDmgPath,
       getStagedAppPath: () => stagedAppPath,
       getLastError: () => lastError,
+      getFailureCount: () => failures,
       forceReady: (opts) => {
         // TEST SEAM — drives the updater to the post-staging 'ready' state
         // without a real DMG so the apply/swap path is testable off-device.
@@ -1069,7 +1122,11 @@ module.exports = {
   resolveBundlePath,
   verifyChecksum,
   formatBytes,
+  computeCheckDelay,
   createUpdater,
+  CHECK_INTERVAL_MS,
+  MAX_BACKOFF_MS,
+  ACTIVE_CHECK_MIN_GAP_MS,
   // test seam
   _downloadToFile,
   _helperScriptBody,
