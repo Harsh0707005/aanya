@@ -1,7 +1,7 @@
 {
   "name": "aanya-desktop",
   "productName": "aanya",
-  "version": "1.0.19",
+  "version": "1.0.20",
   "private": true,
   "description": "aanya desktop app (Electron)",
   "main": "main.js",
