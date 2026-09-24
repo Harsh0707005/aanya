@@ -1,12 +1,6 @@
 name: desktop-release
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'desktop/**'
-      - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
     inputs:
       version:
