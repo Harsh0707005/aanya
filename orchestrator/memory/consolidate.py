@@ -333,28 +333,136 @@ def main() -> None:
 
 
 def _consolidate() -> None:
-    exchanges, max_id = store.exchanges_since_marker()
+    """Consolidate unconsolidated exchanges, grouped by ``user_id``.
+
+    Each group's derived memories/entities/episodes/lessons are written under
+    ``user_scope.acting_as`` for that user (NULL / legacy rows → owner), so a
+    non-owner's chats can never be stamped into the owner's memory space.
+    The global ``memory_state.consolidated_through_id`` marker only advances
+    past an id once every group's rows up to that id have been processed —
+    a failed group never skips another user's earlier backlog.
+    """
+    from collections import defaultdict
+
+    from .. import user_scope
+
+    exchanges, _batch_max = store.exchanges_since_marker()
     if not exchanges:
         return
 
+    groups: dict[object, list[dict]] = defaultdict(list)
+    for ex in exchanges:
+        # None (pre-accounts / unstamped) shares the owner bucket.
+        groups[ex.get("user_id")].append(ex)
+
     try:
         provider = load_provider()
+    except Exception as exc:
+        print(f"[memory] consolidation LLM call failed: {exc}", file=sys.stderr)
+        return
+
+    processed_ids: set[int] = set()
+    totals = {
+        "exchanges": 0,
+        "saved": 0,
+        "entities": 0,
+        "episodes": 0,
+        "episodes_dup": 0,
+        "lessons": 0,
+        "lessons_merged": 0,
+        "procedures_merged": 0,
+        "archived": 0,
+        "procedures_mined": 0,
+    }
+
+    for raw_uid, group in groups.items():
+        acting = raw_uid if raw_uid is not None else user_scope.OWNER_USER_ID
+        try:
+            with user_scope.acting_as(acting):
+                ok, stats = _consolidate_group(provider, group)
+        except Exception as exc:
+            print(
+                f"[memory] consolidation failed for user {acting}: {exc}",
+                file=sys.stderr,
+            )
+            ok, stats = False, {}
+        if ok:
+            processed_ids.update(ex["id"] for ex in group)
+            for k, v in stats.items():
+                totals[k] = totals.get(k, 0) + v
+
+    # Procedural mining uses a single global marker — run once after groups,
+    # not per-user (or the first group would consume the whole action backlog).
+    if processed_ids:
+        try:
+            totals["procedures_mined"] = mine_procedures()
+        except Exception as exc:
+            print(f"[memory] procedure mining failed: {exc}", file=sys.stderr)
+
+    # Safe marker: largest M such that every backlog id ≤ M was processed.
+    new_marker = None
+    for eid in sorted(ex["id"] for ex in exchanges):
+        if eid not in processed_ids:
+            break
+        new_marker = eid
+    if new_marker is not None:
+        store.advance_consolidation_marker(new_marker)
+
+    if processed_ids:
+        print(
+            f"[memory] consolidated {totals['exchanges']} exchange(s) across "
+            f"{len(groups)} user group(s): {totals['saved']} memor"
+            f"{'y' if totals['saved'] == 1 else 'ies'}, {totals['entities']} entit"
+            f"{'y' if totals['entities'] == 1 else 'ies'} touched, "
+            f"{totals['episodes']} episode(s) ({totals['episodes_dup']} dup skipped), "
+            f"{totals['lessons']} lesson(s); maintenance: "
+            f"{totals['lessons_merged']} lesson(s)/{totals['procedures_merged']} "
+            f"procedure(s) deduped, {totals['archived']} memor"
+            f"{'y' if totals['archived'] == 1 else 'ies'} archived"
+            + (
+                f"; marker→{new_marker}"
+                if new_marker is not None
+                else "; marker unchanged (incomplete groups)"
+            ),
+            file=sys.stderr,
+        )
+
+
+def _consolidate_group(provider, exchanges: list[dict]) -> tuple[bool, dict]:
+    """Run extraction + store for one user's exchange group.
+
+    Returns (success, stats). success=False means the LLM call failed — the
+    caller's marker must NOT treat these exchange ids as processed.
+    """
+    stats = {
+        "exchanges": len(exchanges),
+        "saved": 0,
+        "entities": 0,
+        "episodes": 0,
+        "episodes_dup": 0,
+        "lessons": 0,
+        "lessons_merged": 0,
+        "procedures_merged": 0,
+        "archived": 0,
+        "procedures_mined": 0,
+    }
+    try:
         response = provider.complete(
             messages=[Message(role="user", content=_build_extraction_prompt(exchanges))],
             system=_EXTRACTION_SYSTEM_PROMPT,
         )
     except Exception as exc:
         print(f"[memory] consolidation LLM call failed: {exc}", file=sys.stderr)
-        return
+        return False, stats
 
     parsed = _parse_json(response.content)
     if isinstance(parsed, list):  # tolerate old bare-array shape
         parsed = {"facts": parsed, "relations": []}
     if not isinstance(parsed, dict):
-        store.advance_consolidation_marker(max_id)
-        return
+        # Nothing extractable — still count as processed so we don't retry forever.
+        return True, stats
 
-    existing = store.all_memories()  # for dedup (includes embeddings)
+    existing = store.all_memories()  # for dedup (includes embeddings); scoped
     touched_entities: dict[int, str] = {}
     saved = 0
 
@@ -364,13 +472,11 @@ def _consolidate() -> None:
         mem_id, ent_ids = _store_fact(existing, fact)
         if mem_id is not None:
             saved += 1
-        # remember entity names for summary refresh
         for name in fact.get("entities") or []:
             eid = store.get_or_create_entity(str(name).strip())
             if eid is not None:
                 touched_entities[eid] = str(name).strip()
 
-    # relations between entities
     for rel in parsed.get("relations", []):
         if not isinstance(rel, dict):
             continue
@@ -381,13 +487,7 @@ def _consolidate() -> None:
         if ea and eb:
             store.add_relation(ea, eb, str(rel.get("kind") or "related_to").strip())
 
-    # episodes — narrative arcs worth remembering as stories. Deduped against
-    # existing episodes (and against ones already inserted THIS run) so the
-    # same work-arc extracted slightly differently across separate
-    # consolidation passes doesn't pile up as near-identical stories forever —
-    # a previously known, accepted gap ("no dedup of near-identical episodes
-    # across runs").
-    existing_episodes = store.all_episodes()  # includes embeddings
+    existing_episodes = store.all_episodes()  # scoped
     episodes_saved = 0
     episodes_skipped_dup = 0
     for ep in parsed.get("episodes", []):
@@ -416,8 +516,6 @@ def _consolidate() -> None:
             if emb is not None:
                 existing_episodes.append({"id": new_id, "embedding": emb})
 
-    # lessons — durable "how to actually do this" knowledge mined from the
-    # tool calls, so a pathway found once isn't rediscovered every time.
     lessons_saved = 0
     for lesson in parsed.get("lessons", []):
         if not isinstance(lesson, dict):
@@ -426,38 +524,32 @@ def _consolidate() -> None:
         text = (lesson.get("lesson") or "").strip()
         if not tool or not text:
             continue
-        # Second line of defence behind the prompt rule: never persist a lesson
-        # that carries a live value (a token, an address, a current status).
         if looks_volatile(text):
             continue
         store.record_lesson(tool, text)
         lessons_saved += 1
 
-    # rolling per-entity summaries
     for eid, name in touched_entities.items():
         _refresh_entity_summary(provider, eid, name)
 
-    # procedural learning — mine recurring tool-workflows from the action log
-    mine_procedures()
-
-    # Maintenance: keep mined/free-text knowledge tidy, and move the truly
-    # stale into cold storage — cheap, no LLM call, safe to run every pass.
     lessons_merged = store.dedupe_lessons()
     procedures_merged = store.dedupe_procedures()
     archived = store.archive_stale_memories(
         older_than_days=_ARCHIVE_OLDER_THAN_DAYS, max_access_count=_ARCHIVE_MAX_ACCESS_COUNT
     )
 
-    store.advance_consolidation_marker(max_id)
-    print(
-        f"[memory] consolidated {len(exchanges)} exchange(s): {saved} memor"
-        f"{'y' if saved == 1 else 'ies'}, {len(touched_entities)} entit"
-        f"{'y' if len(touched_entities) == 1 else 'ies'} touched, {episodes_saved} episode(s) "
-        f"({episodes_skipped_dup} dup skipped), {lessons_saved} lesson(s); maintenance: "
-        f"{lessons_merged} lesson(s)/{procedures_merged} procedure(s) deduped, {archived} memor"
-        f"{'y' if archived == 1 else 'ies'} archived",
-        file=sys.stderr,
-    )
+    stats.update({
+        "saved": saved,
+        "entities": len(touched_entities),
+        "episodes": episodes_saved,
+        "episodes_dup": episodes_skipped_dup,
+        "lessons": lessons_saved,
+        "lessons_merged": lessons_merged,
+        "procedures_merged": procedures_merged,
+        "archived": archived,
+        "procedures_mined": 0,
+    })
+    return True, stats
 
 
 if __name__ == "__main__":

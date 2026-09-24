@@ -293,18 +293,14 @@ def _ensure_schema(conn) -> None:
             # hardening). Purely additive: a fresh column on every one of
             # these tables, defaulting every pre-existing row to NULL (never
             # backfilled/migrated — see the project's own constraints on
-            # this). Only `memories` itself is actually filtered/stamped
-            # below (all_memories/keyword_search/insert_memory) in this
-            # pass; entities/relations/episodes/actions/procedures/lessons
-            # get the column now so a future pass can wire them without
-            # another migration, but are not yet read/write-scoped — they
-            # sit deep inside the retrieval/consolidation pipeline shared by
-            # every user today, and scoping them for real needs user
-            # identity threaded through background workers first (see
-            # user_scope.py's docstring on that gap).
+            # this). `exchanges` is owned by logging_store's CREATE TABLE
+            # but lives in the same DB; we add the column here too so
+            # memory reads (recent_work/recent_exchanges/get_exchange) and
+            # consolidation can scope/group by user even if logging_store
+            # hasn't been imported yet this process.
             for _table in (
                 "memories", "entities", "relations", "episodes",
-                "actions", "procedures", "lessons",
+                "actions", "procedures", "lessons", "exchanges",
             ):
                 user_scope.add_user_id_column(cur, _table)
         conn.commit()
@@ -341,16 +337,19 @@ def recent_work(limit: int = 6, within_hours: int = 24) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT DISTINCT ON (COALESCE(source, 'chat'))
                        COALESCE(source, 'chat') AS src, query, created_at
                 FROM exchanges
                 WHERE created_at >= now() - (%s || ' hours')::interval
+                  AND (source IS NULL OR source NOT LIKE 'ephemeral:%%')
+                  AND {scope_sql}
                 ORDER BY COALESCE(source, 'chat'), created_at DESC
                 """,
-                (within_hours,),
+                (within_hours, *scope_params),
             )
             rows = cur.fetchall()
         rows.sort(key=lambda r: r[2], reverse=True)
@@ -368,15 +367,18 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT query, response, actions, source FROM exchanges
                 WHERE created_at >= now() - (%s || ' minutes')::interval
+                  AND (source IS NULL OR source NOT LIKE 'ephemeral:%%')
+                  AND {scope_sql}
                 ORDER BY created_at DESC
                 LIMIT %s
                 """,
-                (within_minutes, limit),
+                (within_minutes, *scope_params, limit),
             )
             rows = cur.fetchall()
         return [
@@ -397,10 +399,12 @@ def get_exchange(exchange_id: int) -> dict | None:
     if conn is None:
         return None
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, query, response, source FROM exchanges WHERE id = %s",
-                (exchange_id,),
+                f"SELECT id, query, response, source FROM exchanges "
+                f"WHERE id = %s AND {scope_sql}",
+                (exchange_id, *scope_params),
             )
             row = cur.fetchone()
         if row is None:
@@ -689,7 +693,8 @@ def keyword_search(
 
 def get_or_create_entity(name: str, type_: str = "thing") -> int | None:
     """Resolve a canonical entity by name (case-insensitive), creating it if
-    new. Returns its id."""
+    new. Returns its id. Lookup and create are both scoped to the effective
+    user so one account never reuses (or mutates) another's entity graph."""
     name = (name or "").strip()
     if not name:
         return None
@@ -697,13 +702,18 @@ def get_or_create_entity(name: str, type_: str = "thing") -> int | None:
     if conn is None:
         return None
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
-            cur.execute("SELECT id FROM entities WHERE lower(name) = lower(%s)", (name,))
+            cur.execute(
+                f"SELECT id FROM entities WHERE lower(name) = lower(%s) AND {scope_sql}",
+                (name, *scope_params),
+            )
             row = cur.fetchone()
             if row:
                 return row[0]
             cur.execute(
-                "INSERT INTO entities (name, type) VALUES (%s, %s) RETURNING id", (name, type_)
+                "INSERT INTO entities (name, type, user_id) VALUES (%s, %s, %s) RETURNING id",
+                (name, type_, user_scope.stamp_user_id()),
             )
             new_id = cur.fetchone()[0]
         conn.commit()
@@ -802,13 +812,16 @@ def resolve_entities(text: str) -> list[dict]:
     if conn is None:
         return []
     try:
+        # Scope the entity row (not the alias) — aliases have no user_id.
+        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT DISTINCT e.id, e.name, e.type, e.summary FROM entities e "
                 "LEFT JOIN entity_aliases a ON a.entity_id = e.id "
-                "WHERE position(lower(e.name) in %s) > 0 OR position(lower(a.alias) in %s) > 0 "
+                "WHERE (position(lower(e.name) in %s) > 0 OR position(lower(a.alias) in %s) > 0) "
+                f"AND {scope_sql} "
                 "ORDER BY 1",
-                (text, text),
+                (text, text, *scope_params),
             )
             rows = cur.fetchall()
         ents = [{"id": r[0], "name": r[1], "type": r[2], "summary": r[3]} for r in rows]
@@ -842,12 +855,17 @@ def entity_neighborhood(
             hops = [r[0] for r in cur.fetchall()]
             all_ids = list(dict.fromkeys(list(entity_ids) + hops))
             archived_clause = "" if include_archived else "AND m.archived = false "
+            # THE main cross-user leak was here: entity links pulled every
+            # user's memories attached to a shared/resolvable entity.
+            scope_sql, scope_params = user_scope.scope_clause("m.user_id")
             cur.execute(
                 f"SELECT DISTINCT {', '.join('m.' + c for c in _MEMORY_COLS.split(', '))} "
                 "FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
                 "WHERE me.entity_id = ANY(%s) AND m.superseded_by IS NULL "
-                "AND (m.valid_until IS NULL OR m.valid_until > now()) " + archived_clause,
-                (all_ids,),
+                "AND (m.valid_until IS NULL OR m.valid_until > now()) "
+                + archived_clause
+                + f"AND {scope_sql}",
+                (all_ids, *scope_params),
             )
             mems = [_row_to_memory(r) for r in cur.fetchall()]
         return all_ids, mems
@@ -868,10 +886,13 @@ def entities_for_memories(memory_ids: list[int]) -> dict[int, list[int]]:
     if conn is None:
         return {}
     try:
+        scope_sql, scope_params = user_scope.scope_clause("m.user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT memory_id, entity_id FROM memory_entities WHERE memory_id = ANY(%s)",
-                (ids,),
+                "SELECT me.memory_id, me.entity_id FROM memory_entities me "
+                "JOIN memories m ON m.id = me.memory_id "
+                f"WHERE me.memory_id = ANY(%s) AND {scope_sql}",
+                (ids, *scope_params),
             )
             rows = cur.fetchall()
         out: dict[int, list[int]] = {}
@@ -896,15 +917,17 @@ def recent_entity_names(limit: int = 60) -> list[str]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT term FROM ("
-                "  SELECT e.name AS term, e.updated_at AS ts FROM entities e"
+                f"  SELECT e.name AS term, e.updated_at AS ts FROM entities e WHERE {scope_sql}"
                 "  UNION ALL"
                 "  SELECT a.alias AS term, e.updated_at AS ts"
                 "    FROM entity_aliases a JOIN entities e ON e.id = a.entity_id"
+                f"   WHERE {scope_sql}"
                 ") t ORDER BY ts DESC LIMIT %s",
-                (limit,),
+                (*scope_params, *scope_params, limit),
             )
             return [r[0] for r in cur.fetchall() if r[0]]
     except Exception:
@@ -920,10 +943,12 @@ def entity_summaries(entity_ids: list[int]) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, name, type, summary FROM entities WHERE id = ANY(%s) AND summary <> ''",
-                (list(entity_ids),),
+                f"SELECT id, name, type, summary FROM entities "
+                f"WHERE id = ANY(%s) AND summary <> '' AND {scope_sql}",
+                (list(entity_ids), *scope_params),
             )
             rows = cur.fetchall()
         return [{"id": r[0], "name": r[1], "type": r[2], "summary": r[3]} for r in rows]
@@ -936,7 +961,13 @@ def entity_summaries(entity_ids: list[int]) -> list[dict]:
 def exchanges_since_marker() -> tuple[list[dict], int]:
     """Exchanges past the last consolidation marker (oldest first), and the
     highest exchange id among them — the value to advance the marker to
-    once those exchanges have actually been consolidated."""
+    once those exchanges have actually been consolidated.
+
+    Deliberately NOT scoped to the current user: consolidation must see every
+    user's backlog so it can group by ``user_id`` and stamp derived rows under
+    the right ``acting_as`` identity. Each returned dict includes ``user_id``
+    (UUID or None for pre-accounts / owner-legacy rows).
+    """
     conn = _connect()
     if conn is None:
         return [], 0
@@ -946,14 +977,18 @@ def exchanges_since_marker() -> tuple[list[dict], int]:
             row = cur.fetchone()
             marker = row[0] if row else 0
             cur.execute(
-                "SELECT id, query, response FROM exchanges WHERE id > %s ORDER BY id",
+                "SELECT id, query, response, user_id FROM exchanges WHERE id > %s "
+                "AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') ORDER BY id",
                 (marker,),
             )
             rows = cur.fetchall()
         if not rows:
             return [], marker
         max_id = max(r[0] for r in rows)
-        return [{"id": r[0], "query": r[1], "response": r[2]} for r in rows], max_id
+        return [
+            {"id": r[0], "query": r[1], "response": r[2], "user_id": r[3]}
+            for r in rows
+        ], max_id
     except Exception as exc:
         print(f"[orchestrator] warning: failed to read exchanges for consolidation: {exc}", file=sys.stderr)
         return [], 0
@@ -1032,10 +1067,10 @@ def record_lesson(tool_name: str, lesson: str) -> None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO lessons (tool_name, lesson) VALUES (%s, %s) "
+                "INSERT INTO lessons (tool_name, lesson, user_id) VALUES (%s, %s, %s) "
                 "ON CONFLICT (tool_name, lesson) DO UPDATE SET "
                 "support_count = lessons.support_count + 1, last_seen_at = now()",
-                (tool_name, redact(lesson)),
+                (tool_name, redact(lesson), user_scope.stamp_user_id()),
             )
         conn.commit()
     except Exception as exc:
@@ -1055,6 +1090,7 @@ def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT tool_name, lesson, support_count FROM ("
@@ -1068,10 +1104,10 @@ def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
                 # three examples of the wrong call and never the right name.
                 "                                     (lesson LIKE 'Calling %% fails:%%') ASC,"
                 "                                     last_seen_at DESC) AS rn"
-                "  FROM lessons WHERE tool_name = ANY(%s)"
+                f"  FROM lessons WHERE tool_name = ANY(%s) AND {scope_sql}"
                 ") ranked WHERE rn <= %s "
                 "ORDER BY support_count DESC, (lesson LIKE 'Calling %% fails:%%') ASC, tool_name",
-                (names, limit_per_tool),
+                (names, *scope_params, limit_per_tool),
             )
             return [{"tool_name": r[0], "lesson": r[1], "support_count": r[2]} for r in cur.fetchall()]
     except Exception:
@@ -1162,6 +1198,7 @@ def tool_usage_weights(half_life_days: float = 14.0, lookback_days: int = 120) -
                 "                      / (%s * 86400))) AS weight "
                 "FROM actions "
                 "WHERE created_at > now() - (%s || ' days')::interval "
+                "AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') "
                 "GROUP BY tool_name",
                 (half_life_days, lookback_days),
             )
@@ -1177,10 +1214,13 @@ def all_lessons() -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, tool_name, lesson, support_count FROM lessons "
-                "ORDER BY support_count DESC, last_seen_at DESC"
+                f"SELECT id, tool_name, lesson, support_count FROM lessons "
+                f"WHERE {scope_sql} "
+                "ORDER BY support_count DESC, last_seen_at DESC",
+                scope_params,
             )
             return [{"id": r[0], "tool_name": r[1], "lesson": r[2], "support_count": r[3]}
                     for r in cur.fetchall()]
@@ -1347,7 +1387,7 @@ def actions_since_mined() -> tuple[list[dict], int]:
             # is indistinguishable from a single step.
             cur.execute(
                 "SELECT id, exchange_id, tool_name, status, args_preview FROM actions "
-                "WHERE id > %s ORDER BY id ASC",
+                "WHERE id > %s AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') ORDER BY id ASC",
                 (marker,),
             )
             rows = cur.fetchall()
@@ -1392,9 +1432,10 @@ def insert_episode(title, narrative, outcome, embedding, entity_ids, started_at,
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO episodes (title, narrative, outcome, embedding, started_at, ended_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                (title, narrative, outcome, embedding, started_at, ended_at),
+                "INSERT INTO episodes (title, narrative, outcome, embedding, started_at, ended_at, user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (title, narrative, outcome, embedding, started_at, ended_at,
+                 user_scope.stamp_user_id()),
             )
             eid = cur.fetchone()[0]
             for ent in entity_ids or []:
@@ -1417,9 +1458,12 @@ def all_episodes() -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, title, narrative, outcome, embedding, created_at FROM episodes"
+                f"SELECT id, title, narrative, outcome, embedding, created_at FROM episodes "
+                f"WHERE {scope_sql}",
+                scope_params,
             )
             rows = cur.fetchall()
         return [
@@ -1441,12 +1485,13 @@ def episodes_for_entities(entity_ids: list[int]) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT DISTINCT e.id, e.title, e.narrative, e.outcome, e.embedding, e.created_at "
                 "FROM episodes e JOIN episode_entities ee ON ee.episode_id = e.id "
-                "WHERE ee.entity_id = ANY(%s)",
-                (list(entity_ids),),
+                f"WHERE ee.entity_id = ANY(%s) AND {scope_sql}",
+                (list(entity_ids), *scope_params),
             )
             rows = cur.fetchall()
         return [
@@ -1470,10 +1515,11 @@ def record_procedure(steps_json: str) -> None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO procedures (steps, support_count, last_seen_at) VALUES (%s, 1, now()) "
+                "INSERT INTO procedures (steps, support_count, last_seen_at, user_id) "
+                "VALUES (%s, 1, now(), %s) "
                 "ON CONFLICT (steps) DO UPDATE SET support_count = procedures.support_count + 1, "
                 "last_seen_at = now()",
-                (steps_json,),
+                (steps_json, user_scope.stamp_user_id()),
             )
         conn.commit()
     except Exception:
@@ -1569,11 +1615,13 @@ def top_procedures(min_support: int = 3, limit: int = 20) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT steps, support_count FROM procedures WHERE support_count >= %s "
+                f"SELECT steps, support_count FROM procedures "
+                f"WHERE support_count >= %s AND {scope_sql} "
                 "ORDER BY support_count DESC LIMIT %s",
-                (min_support, limit),
+                (min_support, *scope_params, limit),
             )
             return [{"steps": r[0], "support_count": r[1]} for r in cur.fetchall()]
     except Exception:

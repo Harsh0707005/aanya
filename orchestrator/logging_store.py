@@ -3,6 +3,8 @@ import os
 import sys
 import threading
 
+from . import user_scope
+
 try:
     import psycopg
 except ImportError:
@@ -65,6 +67,9 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            # Per-user scoping — additive NULL column; never backfill existing
+            # rows (NULL = owner under user_scope owner semantics).
+            user_scope.add_user_id_column(cur, "exchanges")
         _schema_ready = True
 
 
@@ -89,8 +94,8 @@ def log_exchange(
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO exchanges "
-                    "(provider, model, query, response, actions, source, conversation_id) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    "(provider, model, query, response, actions, source, conversation_id, user_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
                     (
                         provider,
                         model,
@@ -99,6 +104,7 @@ def log_exchange(
                         actions or None,
                         source or None,
                         conversation_id or None,
+                        user_scope.stamp_user_id(),
                     ),
                 )
                 new_id = cur.fetchone()[0]

@@ -208,8 +208,12 @@ def all_active() -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLS} FROM workflows WHERE status = 'active'")
+            cur.execute(
+                f"SELECT {_COLS} FROM workflows WHERE status = 'active' AND {scope_sql}",
+                scope_params,
+            )
             rows = cur.fetchall()
         return [_row_to_dict(r) for r in rows]
     except Exception as exc:

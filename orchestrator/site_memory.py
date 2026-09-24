@@ -216,11 +216,13 @@ def recall(host: str, *, cap: int = _RECALL_CAP) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT kind, note, support_count FROM site_landmarks WHERE host = %s "
+                f"SELECT kind, note, support_count FROM site_landmarks "
+                f"WHERE host = %s AND {scope_sql} "
                 "ORDER BY support_count DESC, last_used_at DESC LIMIT %s",
-                (h, int(cap)),
+                (h, *scope_params, int(cap)),
             )
             return [{"kind": r[0], "note": r[1], "support_count": r[2]} for r in cur.fetchall()]
     except Exception:
@@ -255,8 +257,12 @@ def known_hosts() -> list[str]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
-            cur.execute("SELECT DISTINCT host FROM site_landmarks")
+            cur.execute(
+                f"SELECT DISTINCT host FROM site_landmarks WHERE {scope_sql}",
+                scope_params,
+            )
             return [r[0] for r in cur.fetchall()]
     except Exception:
         return []
