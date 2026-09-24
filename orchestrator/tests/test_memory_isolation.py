@@ -206,3 +206,119 @@ def test_assembled_context_isolates_owner_memories_from_other_user(fake_embed):
             assert all(h["id"] != mid for h in hits)
     finally:
         _cleanup(memory_ids=memory_ids, entity_ids=entity_ids)
+
+
+@requires_db
+def test_gather_preflight_pool_isolates_owner_content(fake_embed):
+    """The measured live-box leak: a non-owner bound on the calling thread
+    still got the owner's memories/work when those lookups ran inside the
+    preflight ThreadPoolExecutor (pool threads start with an empty
+    contextvar). ``_gather_preflight`` must copy the caller's context into
+    every submission so the pool path matches a direct in-thread call.
+    """
+    from orchestrator.core import _gather_preflight
+    from orchestrator import logging_store
+
+    marker = f"ISOL-POOL-{uuid.uuid4().hex[:10]}"
+    entity_name = f"PoolWidget{uuid.uuid4().hex[:6]}"
+    work_marker = f"ISOL-POOL-WORK-{uuid.uuid4().hex[:10]}"
+    memory_ids: list[int] = []
+    entity_ids: list[int] = []
+    exchange_ids: list[int] = []
+    other = uuid.uuid4()
+
+    try:
+        mid = store.insert_memory(
+            "project",
+            f"{marker} {entity_name} is the payment integration",
+            _fake_embed(f"{marker} {entity_name} payment integration"),
+        )
+        assert mid is not None
+        memory_ids.append(mid)
+        eid = store.get_or_create_entity(entity_name)
+        assert eid is not None
+        entity_ids.append(eid)
+        store.link_memory_entity(mid, eid)
+        store.update_entity_summary(eid, f"{marker} entity summary")
+
+        xid = logging_store.log_exchange(
+            "test", "test-model", work_marker, "answer for owner"
+        )
+        assert xid is not None
+        exchange_ids.append(xid)
+
+        query = f"how's the {entity_name} thing going"
+
+        # Unbound (= owner default): pool path must still surface owner content.
+        (
+            _turns,
+            owner_memory,
+            _wf,
+            _lessons,
+            _projects,
+            owner_work,
+            _saved,
+            _site,
+            _app,
+        ) = _gather_preflight(query, tool_names=[])
+        assert marker in owner_memory
+        assert work_marker in owner_work
+
+        # Non-owner on the calling thread: pool path must see NONE of it.
+        with user_scope.acting_as(other):
+            (
+                _turns,
+                other_memory,
+                _wf,
+                _lessons,
+                _projects,
+                other_work,
+                _saved,
+                _site,
+                _app,
+            ) = _gather_preflight(query, tool_names=[])
+            assert marker not in other_memory
+            assert work_marker not in other_work
+    finally:
+        _cleanup(
+            memory_ids=memory_ids,
+            entity_ids=entity_ids,
+            exchange_ids=exchange_ids,
+        )
+
+
+@requires_db
+def test_gather_preflight_propagates_user_id_into_pool_workers(fake_embed, monkeypatch):
+    """Inside a preflight pool worker, ``current_user_id()`` must equal the
+    id bound by the caller — proof the ContextVar actually crossed the
+    thread boundary (not just that the SQL happened to filter somehow).
+    """
+    from orchestrator.core import _gather_preflight
+    from orchestrator.memory import history, retrieval as retrieval_mod
+    from orchestrator import app_memory, projects, site_memory
+    from orchestrator.workflows import retrieval as saved_workflows
+
+    seen: list[uuid.UUID | None] = []
+    other = uuid.uuid4()
+
+    def _capture_memories(query, max_tokens=None):
+        seen.append(user_scope.current_user_id())
+        return ""
+
+    monkeypatch.setattr(retrieval_mod, "relevant_memories", _capture_memories)
+    monkeypatch.setattr(retrieval_mod, "learned_workflows", lambda: "")
+    monkeypatch.setattr(retrieval_mod, "tool_lessons", lambda _names: "")
+    monkeypatch.setattr(history, "recent_turns", lambda: [])
+    monkeypatch.setattr(history, "recent_work", lambda: "")
+    monkeypatch.setattr(projects, "prompt_block", lambda: "")
+    monkeypatch.setattr(saved_workflows, "relevant_workflows", lambda _q: "")
+    monkeypatch.setattr(site_memory, "maps_for_query", lambda _q: "")
+    monkeypatch.setattr(app_memory, "maps_for_query", lambda _q: "")
+
+    with user_scope.acting_as(other):
+        assert user_scope.current_user_id() == other
+        _gather_preflight("anything", tool_names=[])
+
+    assert seen, "relevant_memories was never called from the pool"
+    assert seen[0] == other
+    assert all(uid == other for uid in seen)

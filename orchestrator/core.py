@@ -423,6 +423,83 @@ def _is_worker_source(source) -> bool:
     return bool(source) and str(source).split(":", 1)[0] in _WORKER_SOURCE_KINDS
 
 
+def _gather_preflight(
+    query: str,
+    tool_names: list[str],
+    *,
+    source: str | None = None,
+    conversation_id: str | None = None,
+) -> tuple[list, str, str, str, str, str, str, str, str]:
+    """Gather the independent pre-flight context blocks concurrently.
+
+    Returns
+    ``(turns, memory_context, workflows, lessons, project_block, work_block,
+    saved_workflow_block, sitemap_block, appmap_block)``.
+
+    Each submission runs under a *fresh* ``contextvars.copy_context()`` so
+    ``user_scope`` (and any other ContextVar bound on this thread) reaches the
+    pool workers. A bare ``ThreadPoolExecutor`` thread starts with an empty
+    context, which would otherwise fall ``effective_user_id()`` back to the
+    owner — the exact leak measured on the live box. Same pattern as
+    ``_run_parallel``; a single Context object must not be entered by two
+    threads at once, so every submit gets its own copy.
+    """
+    from . import app_memory as _app_memory
+    from . import projects as _projects
+    from . import site_memory as _site_memory
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        # TUI threads pass conversation_id so history is the opened chat, not
+        # the global recent window. Voice / REPL / one-shot / workers leave it
+        # None and keep the existing recent_turns() behaviour unchanged.
+        # A background WORKER never replays the conversation. Its brief is
+        # self-contained by contract (see manager_addendum), and the replay is
+        # actively harmful: the manager's last exchanges — "Relaunched — task
+        # t8 is running, I'll report back when it's done" — arrive as the
+        # worker's OWN prior assistant turns, so the worker concludes the work
+        # is already in flight, calls list_tasks, sees itself, and finishes
+        # instantly with "it's already live". That is the exact real failure:
+        # tasks that "start but complete quickly", done nothing.
+        def _submit(fn, *args):
+            return pool.submit(contextvars.copy_context().run, fn, *args)
+
+        if _is_worker_source(source):
+            f_turns = None
+        elif conversation_id:
+            f_turns = _submit(history.turns_for_conversation, conversation_id)
+        else:
+            f_turns = _submit(history.recent_turns)
+        f_memory = _submit(retrieval.relevant_memories, query)
+        f_workflows = _submit(retrieval.learned_workflows)
+        f_lessons = _submit(retrieval.tool_lessons, tool_names)
+        f_projects = _submit(_projects.prompt_block)
+        f_work = _submit(history.recent_work)
+        f_saved_workflows = _submit(saved_workflows.relevant_workflows, query)
+        f_sitemaps = _submit(_site_memory.maps_for_query, query)
+        f_appmaps = _submit(_app_memory.maps_for_query, query)
+        turns = f_turns.result() if f_turns is not None else []
+        memory_context = f_memory.result()
+        workflows = f_workflows.result()
+        lessons = f_lessons.result()
+        project_block = f_projects.result()
+        work_block = f_work.result()
+        saved_workflow_block = f_saved_workflows.result()
+        sitemap_block = f_sitemaps.result()
+        appmap_block = f_appmaps.result()
+
+    return (
+        turns,
+        memory_context,
+        workflows,
+        lessons,
+        project_block,
+        work_block,
+        saved_workflow_block,
+        sitemap_block,
+        appmap_block,
+    )
+
+
 def _build_tool_list(
     unlocked: set[str], exclude: set[str], query: str = ""
 ) -> list[dict] | None:
@@ -499,52 +576,29 @@ def run(
     excluded = set(exclude_tools or set())
     if not manager:
         excluded |= MANAGER_ONLY_TOOLS
-    # Everything the prompt needs is gathered CONCURRENTLY. These five lookups
+    # Everything the prompt needs is gathered CONCURRENTLY. These lookups
     # are independent read-only queries — none feeds another — and `store`
     # opens its own connection per call rather than sharing one, so running
     # them together is safe and returns exactly what running them in sequence
     # did. Serially they were the whole pre-flight cost, dominated by
     # relevant_memories' embedding round trip; now the rest hides behind it.
-    from . import app_memory as _app_memory
-    from . import projects as _projects
-    from . import site_memory as _site_memory
-
+    # ContextVars (user_scope, scratchpad, …) are copied into each pool
+    # worker inside _gather_preflight — a bare ThreadPoolExecutor thread
+    # would otherwise start empty and assemble the owner's context.
     tool_names = [s["name"] for s in (all_schemas() or []) if s["name"] not in excluded]
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        # TUI threads pass conversation_id so history is the opened chat, not
-        # the global recent window. Voice / REPL / one-shot / workers leave it
-        # None and keep the existing recent_turns() behaviour unchanged.
-        # A background WORKER never replays the conversation. Its brief is
-        # self-contained by contract (see manager_addendum), and the replay is
-        # actively harmful: the manager's last exchanges — "Relaunched — task
-        # t8 is running, I'll report back when it's done" — arrive as the
-        # worker's OWN prior assistant turns, so the worker concludes the work
-        # is already in flight, calls list_tasks, sees itself, and finishes
-        # instantly with "it's already live". That is the exact real failure:
-        # tasks that "start but complete quickly", done nothing.
-        if _is_worker_source(source):
-            f_turns = None
-        elif conversation_id:
-            f_turns = pool.submit(history.turns_for_conversation, conversation_id)
-        else:
-            f_turns = pool.submit(history.recent_turns)
-        f_memory = pool.submit(retrieval.relevant_memories, query)
-        f_workflows = pool.submit(retrieval.learned_workflows)
-        f_lessons = pool.submit(retrieval.tool_lessons, tool_names)
-        f_projects = pool.submit(_projects.prompt_block)
-        f_work = pool.submit(history.recent_work)
-        f_saved_workflows = pool.submit(saved_workflows.relevant_workflows, query)
-        f_sitemaps = pool.submit(_site_memory.maps_for_query, query)
-        f_appmaps = pool.submit(_app_memory.maps_for_query, query)
-        turns = f_turns.result() if f_turns is not None else []
-        memory_context = f_memory.result()
-        workflows = f_workflows.result()
-        lessons = f_lessons.result()
-        project_block = f_projects.result()
-        work_block = f_work.result()
-        saved_workflow_block = f_saved_workflows.result()
-        sitemap_block = f_sitemaps.result()
-        appmap_block = f_appmaps.result()
+    (
+        turns,
+        memory_context,
+        workflows,
+        lessons,
+        project_block,
+        work_block,
+        saved_workflow_block,
+        sitemap_block,
+        appmap_block,
+    ) = _gather_preflight(
+        query, tool_names, source=source, conversation_id=conversation_id
+    )
 
     messages = turns + [Message(role="user", content=query)]
     system = load_system_prompt(voice=voice, manager=manager)

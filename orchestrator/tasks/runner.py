@@ -252,9 +252,19 @@ def dispatch(
         activity.note_task(task.id)
     except Exception:
         pass
+    # Capture the caller's identity HERE (this thread still carries the
+    # request-scoped ContextVar) and pass it into the worker. A bare
+    # threading.Thread starts with an empty context, so without this a
+    # non-owner-dispatched background task would assemble context / stamp
+    # exchanges / derive memories as the owner. None is fine — set_current
+    # with None is a no-op relative to the unbound default (owner), so CLI /
+    # scheduler / watcher / owner callers keep today's behaviour.
+    from .. import user_scope
+
+    caller_user_id = user_scope.current_user_id()
     thread = threading.Thread(
         target=_run_task,
-        args=(task, voice, source_kind, source, conversation_id),
+        args=(task, voice, source_kind, source, conversation_id, caller_user_id),
         daemon=True,
     )
     thread.start()
@@ -262,6 +272,25 @@ def dispatch(
 
 
 def _run_task(
+    task: Task,
+    voice: bool,
+    source_kind: str = "task",
+    source: str | None = None,
+    conversation_id: str | None = None,
+    caller_user_id=None,
+) -> None:
+    from .. import user_scope
+
+    # Re-bind on THIS thread — mirroring server.py ask_stream._run. Passing
+    # None leaves the ContextVar unbound (owner default), same as before.
+    _user_token = user_scope.set_current_user_id(caller_user_id)
+    try:
+        _run_task_body(task, voice, source_kind, source, conversation_id)
+    finally:
+        user_scope.reset_current_user_id(_user_token)
+
+
+def _run_task_body(
     task: Task,
     voice: bool,
     source_kind: str = "task",
