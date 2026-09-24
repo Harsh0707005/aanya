@@ -1155,3 +1155,97 @@ button.admin-crumb:hover { color: var(--text); }
   .admin-skel { animation: none; }
   .admin-list, .admin-items, .admin-filter, .admin-row-main, .admin-chip { transition: none; }
 }
+
+/* --------------------------------------------------------------------------
+   Admin logs (/admin/logs) — live command log, device + server scope.
+   Shares the admin panel's tokens; every colour is a theme variable or a
+   color-mix of one, so light and dark both follow `data-theme`.
+   -------------------------------------------------------------------------- */
+.logs-page {
+  --logs-err: #a33c2c;
+  --logs-err-soft: color-mix(in srgb, var(--logs-err) 12%, transparent);
+}
+html[data-theme="dark"] .logs-page { --logs-err: #c45c4a; }
+
+.admin-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+a.btn-sm { display: inline-flex; align-items: center; gap: .4rem; }
+
+/* Toolbar: scope switch on the left, controls on the right */
+.logs-toolbar { align-items: center; justify-content: space-between; gap: .75rem 1.5rem; margin-bottom: .9rem; }
+.logs-scopes, .logs-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.logs-scope-hint { opacity: .7; }
+.logs-explain { margin: 0 0 1rem; font-size: var(--step--1); color: var(--text-2); }
+
+/* Connection pill */
+.logs-pill {
+  display: inline-flex; align-items: center; gap: .45rem; white-space: nowrap;
+  padding: .15rem .7rem; border-radius: 999px; font-size: .78rem; line-height: 1.4;
+  color: var(--text-2); border: 1px solid var(--line-strong); background: var(--surface-2);
+}
+.logs-pill-dot { width: .45rem; height: .45rem; border-radius: 50%; background: var(--text-3); flex: none; }
+.logs-pill--live { color: var(--text); background: var(--admin-ok-soft); border-color: color-mix(in srgb, var(--admin-ok) 30%, var(--line)); }
+.logs-pill--live .logs-pill-dot { background: var(--admin-ok); }
+.logs-pill--pending { color: var(--text); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
+.logs-pill--pending .logs-pill-dot { background: var(--accent); animation: admin-pulse 1.1s var(--ease) infinite; }
+
+/* The log surface */
+.logs-frame { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.logs-scroll {
+  height: clamp(20rem, 62vh, 44rem); overflow-y: auto; overscroll-behavior: contain;
+  font-family: var(--font-mono); font-size: .82rem;
+}
+.logs-scroll:focus-visible { outline-offset: -3px; }
+.logs-list { list-style: none; margin: 0; padding: 0; }
+.logs-empty { margin: 0; padding: 4rem 1.5rem; text-align: center; color: var(--text-3); font-family: var(--font-body); font-size: var(--step-0); }
+.logs-follow {
+  display: flex; align-items: center; justify-content: flex-end; min-height: 2.4rem;
+  padding: .4rem .9rem; border-top: 1px solid var(--line); background: var(--surface-2);
+  font-size: var(--step--1); color: var(--text-3);
+}
+.logs-follow-state { display: inline-flex; align-items: center; gap: .45rem; }
+.logs-follow .admin-link { margin-top: 0; }
+
+/* One entry */
+.logs-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .65rem;
+  padding: .5rem .9rem; border-bottom: 1px solid var(--line); line-height: 1.5;
+}
+.logs-row:last-child { border-bottom: 0; }
+.logs-row:hover { background: var(--surface-2); }
+.logs-row--error { background: var(--logs-err-soft); }
+.logs-row--error:hover { background: color-mix(in srgb, var(--logs-err) 18%, transparent); }
+.logs-time { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.logs-tool { font-weight: 600; color: var(--text); }
+.logs-message { flex: 1 1 14rem; min-width: 0; color: var(--text-2); font-family: var(--font-body); font-size: var(--step--1); overflow-wrap: anywhere; }
+.logs-duration, .logs-where { color: var(--text-3); font-size: .76rem; font-variant-numeric: tabular-nums; }
+.logs-where { overflow-wrap: anywhere; }
+.logs-args {
+  flex: 1 1 14rem; min-width: 0; font: inherit; color: var(--text-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* Badges: scope + status */
+.logs-badge {
+  display: inline-flex; align-items: center; white-space: nowrap;
+  padding: .05rem .55rem; border-radius: 999px; font-size: .72rem; line-height: 1.5;
+  font-family: var(--font-body); color: var(--text-2);
+  border: 1px solid var(--line-strong); background: var(--surface-2);
+}
+.logs-badge--server { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: var(--accent-soft); }
+.logs-status--ok { color: var(--admin-ok); border-color: color-mix(in srgb, var(--admin-ok) 30%, var(--line)); background: var(--admin-ok-soft); }
+.logs-status--error { color: var(--logs-err); border-color: color-mix(in srgb, var(--logs-err) 35%, var(--line)); background: var(--logs-err-soft); }
+.logs-status--refused { color: var(--text); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: var(--accent-soft); }
+.logs-status--info, .logs-status--other { color: var(--text-3); background: transparent; }
+
+/* Wide screens: keep the args on the same line as the rest of the row */
+@media (min-width: 900px) {
+  .logs-args { flex-basis: 20rem; }
+}
+@media (max-width: 760px) {
+  .logs-toolbar { flex-direction: column; align-items: stretch; }
+  .logs-scroll { font-size: .78rem; }
+  .logs-args, .logs-message { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .logs-pill--pending .logs-pill-dot { animation: none; }
+}

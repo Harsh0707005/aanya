@@ -1418,14 +1418,19 @@ export default function AdminPage() {
                     ) : null}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => void loadList(filter, offset)}
-                  disabled={listLoading}
-                >
-                  Refresh
-                </button>
+                <div className="admin-head-actions">
+                  <a className="btn btn-ghost btn-sm" href="/admin/logs">
+                    Logs
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void loadList(filter, offset)}
+                    disabled={listLoading}
+                  >
+                    Refresh
+                  </button>
+                </div>
               </header>
 
               <div className="admin-toolbar" role="group" aria-label="Filter by status">
