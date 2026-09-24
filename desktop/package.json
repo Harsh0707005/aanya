@@ -1,15 +1,18 @@
 {
   "name": "aanya-desktop",
   "productName": "aanya",
-  "version": "1.0.21",
+  "version": "1.0.23",
   "private": true,
   "description": "aanya desktop app (Electron)",
   "main": "main.js",
   "scripts": {
     "dev": "electron .",
+    "prestart": "node scripts/build-walkthroughs.js",
     "start": "electron .",
     "pack": "electron-builder --dir",
+    "prebuild": "node scripts/build-walkthroughs.js",
     "build": "electron-builder",
+    "prebuild:mac": "node scripts/build-walkthroughs.js",
     "build:mac": "electron-builder --mac --arm64",
     "test:profile": "node scripts/test-profile-paths.js",
     "test:updater": "node scripts/test-updater.js",
@@ -17,8 +20,11 @@
     "test:device-bridge": "node scripts/test-device-bridge.js",
     "test:device-link": "node scripts/test-device-link.js",
     "test:device-tools": "node scripts/test-device-tools.js",
-    "test": "npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link && npm run test:device-tools",
-    "test:updater-swap": "node scripts/test-updater-swap.js"
+    "test": "npm run test:walkthroughs && npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link && npm run test:device-tools",
+    "test:updater-swap": "node scripts/test-updater-swap.js",
+    "build:walkthroughs": "node scripts/build-walkthroughs.js",
+    "check:release": "node scripts/check-release-walkthroughs.js",
+    "test:walkthroughs": "node scripts/test-walkthrough-state.js"
   },
   "dependencies": {
     "ws": "8.21.3"

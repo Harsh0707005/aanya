@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "generatedFrom": "website/data/release-notes.json",
+  "versions": {
+    "1.0.23": {
+      "title": "what's new in 1.0.23",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "you're on a new version",
+          "body": "aanya updated to 1.0.23, and this is the short look at what changed. six steps, and you can skip from any of them.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "attachments",
+          "title": "attach a file to a message",
+          "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 25 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
+          "target": "#composer",
+          "placement": "auto",
+          "demo": "attachments"
+        },
+        {
+          "id": "office",
+          "title": "the office",
+          "body": "this opens the office: aanya at her desk, plus a worker for each background task. click anyone to ask what they are doing, or to steer a worker mid-task.",
+          "target": "#btn-office",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "activity",
+          "title": "watch the work",
+          "body": "the activity panel shows every step aanya takes while she works. live is what is happening now, tasks is background work, including anything still running from earlier.",
+          "target": "#btn-activity",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "theme",
+          "title": "light or dark",
+          "body": "the theme button switches between the cream light theme and the warm near-black one, or follows your mac. whichever you pick sticks.",
+          "target": "#btn-theme",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "your-corner",
+          "title": "your corner",
+          "body": "your profile chip lives down here, and an update shows up beside it whenever there is a new build. to see this tour again, it is in the aanya menu under what's new.",
+          "target": ".sidebar-footer",
+          "placement": "auto",
+          "demo": null
+        }
+      ]
+    }
+  }
+}

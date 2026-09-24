@@ -48,6 +48,11 @@ contextBridge.exposeInMainWorld('aanya', {
   authRetry: () => invoke('auth:retry', {}),
   onAuthChanged: (handler) => on('auth:changed', handler),
   onAuthDeepLinkError: (handler) => on('auth:deep-link-error', handler),
+  // First-run-after-update walkthrough. get() asks main whether THIS profile
+  // just updated onto a version that has one; get({force:true}) is the
+  // "show me anyway" path (the aanya menu's what's new item).
+  walkthroughGet: (payload) => invoke('walkthrough:get', payload || {}),
+  walkthroughMark: (payload) => invoke('walkthrough:mark', payload || {}),
   updateGet: () => invoke('update:get', {}),
   updateCheck: () => invoke('update:check', {}),
   updateInstall: () => invoke('update:install', {}),

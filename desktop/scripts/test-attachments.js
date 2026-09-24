@@ -182,6 +182,21 @@ function assertSendGuard() {
   assert.strictEqual(r.ok, false);
   assert.ok(r.message);
 
+  // Walkthrough preview chips are not attachments at all: they never arm a
+  // send, and they never block one. (desktop/renderer/app.js wtStageDemo)
+  const demo = { name: 'field-notes.md', meta: null, uploading: false, error: null, demo: true };
+  r = evaluateSend('', [demo]);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'empty', 'a lone demo chip is not something to send');
+
+  r = evaluateSend('hello', [demo, good]);
+  assert.strictEqual(r.ok, true, 'a demo chip must never block a real send');
+  assert.deepStrictEqual(r.attachmentMeta, [{ id: 'm1' }], 'a demo chip is never uploaded');
+
+  r = evaluateSend('', [busy, demo]);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'uploading', 'demo chips are not mistaken for a stalled upload');
+
   // Genuinely nothing to send -> blocked, silently (the send button is
   // disabled in this state, so there is nothing to explain).
   for (const staged of [[], undefined]) {

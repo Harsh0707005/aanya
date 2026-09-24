@@ -52,6 +52,13 @@ jobs:
         working-directory: desktop
         run: npm ci
 
+      - name: Check the release has decided about a walkthrough
+        # Cutting a release means either shipping a walkthrough for it or
+        # saying "walkthrough": "none" in website/data/release-notes.json.
+        # Also fails if the bundled desktop/lib/walkthroughs.json is stale.
+        working-directory: desktop
+        run: npm run check:release
+
       - name: Stamp package.json version
         working-directory: desktop
         run: npm version "$VERSION" --no-git-tag-version --allow-same-version

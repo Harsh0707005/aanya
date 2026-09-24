@@ -1,0 +1,230 @@
+{
+  "phase": "first-versioned",
+  "theme": "light",
+  "app": "/Users/harshmaster/Desktop/Projects/agent/desktop/.wt-verify/app/aanya.app",
+  "home": "/Users/harshmaster/Desktop/Projects/agent/desktop/.wt-verify/home-firstversioned",
+  "launches": [
+    {
+      "label": "first-versioned",
+      "decision": {
+        "supported": true,
+        "currentVersion": "1.0.23",
+        "show": true,
+        "reason": "pre-existing-profile",
+        "previousVersion": null,
+        "version": "1.0.23",
+        "title": "what's new in 1.0.23",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "you're on a new version",
+            "body": "aanya updated to 1.0.23, and this is the short look at what changed. six steps, and you can skip from any of them.",
+            "target": null,
+            "placement": "center",
+            "demo": null
+          },
+          {
+            "id": "attachments",
+            "title": "attach a file to a message",
+            "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 25 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
+            "target": "#composer",
+            "placement": "auto",
+            "demo": "attachments"
+          },
+          {
+            "id": "office",
+            "title": "the office",
+            "body": "this opens the office: aanya at her desk, plus a worker for each background task. click anyone to ask what they are doing, or to steer a worker mid-task.",
+            "target": "#btn-office",
+            "placement": "auto",
+            "demo": null
+          },
+          {
+            "id": "activity",
+            "title": "watch the work",
+            "body": "the activity panel shows every step aanya takes while she works. live is what is happening now, tasks is background work, including anything still running from earlier.",
+            "target": "#btn-activity",
+            "placement": "auto",
+            "demo": null
+          },
+          {
+            "id": "theme",
+            "title": "light or dark",
+            "body": "the theme button switches between the cream light theme and the warm near-black one, or follows your mac. whichever you pick sticks.",
+            "target": "#btn-theme",
+            "placement": "auto",
+            "demo": null
+          },
+          {
+            "id": "your-corner",
+            "title": "your corner",
+            "body": "your profile chip lives down here, and an update shows up beside it whenever there is a new build. to see this tour again, it is in the aanya menu under what's new.",
+            "target": ".sidebar-footer",
+            "placement": "auto",
+            "demo": null
+          }
+        ]
+      },
+      "view": {
+        "theme": "light",
+        "hasTour": true,
+        "appVisible": true
+      },
+      "shown": true,
+      "state": {
+        "open": true,
+        "index": 0,
+        "total": 6,
+        "version": "1.0.23",
+        "source": "pre-existing-profile",
+        "stepId": "welcome",
+        "demoStaged": []
+      },
+      "step1": {
+        "kicker": "what's new in 1.0.23",
+        "title": "you're on a new version",
+        "count": "1 of 6",
+        "ringHidden": true,
+        "skipVisible": true
+      },
+      "demo": {
+        "step": {
+          "open": true,
+          "index": 1,
+          "total": 6,
+          "version": "1.0.23",
+          "source": "pre-existing-profile",
+          "stepId": "attachments",
+          "demoStaged": [
+            "field-notes.md",
+            "site-sketch.png"
+          ]
+        },
+        "chipNames": [
+          "field-notes.md",
+          "site-sketch.png"
+        ],
+        "chipSubs": [
+          "demo preview",
+          "demo preview"
+        ],
+        "demoChips": 2,
+        "sendDisabled": true,
+        "ring": {
+          "left": 378,
+          "top": 702,
+          "w": 792,
+          "h": 66
+        }
+      },
+      "mid": {
+        "open": true,
+        "index": 3,
+        "total": 6,
+        "version": "1.0.23",
+        "source": "pre-existing-profile",
+        "stepId": "activity",
+        "demoStaged": []
+      },
+      "afterStepChange": {
+        "stagedChips": 0
+      },
+      "afterSkip": {
+        "state": {
+          "open": false,
+          "index": 0,
+          "total": 0,
+          "version": "1.0.23",
+          "source": "pre-existing-profile",
+          "stepId": null,
+          "demoStaged": []
+        },
+        "rootHidden": true,
+        "stagedChips": 0,
+        "focused": "BODY"
+      },
+      "mark": {
+        "supported": true,
+        "currentVersion": "1.0.23",
+        "show": true,
+        "reason": "pre-existing-profile",
+        "previousVersion": null,
+        "version": "1.0.23",
+        "title": "what's new in 1.0.23",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "you're on a new version",
+            "body": "aanya updated to 1.0.23, and this is the short look at what changed. six steps, and you can skip from any of them.",
+            "target": null,
+            "placement": "center",
+            "demo": null
+          },
+          {
+            "id": "attachments",
+            "title": "attach a file to a message",
+            "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 25 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
+            "target": "#composer",
+            "placement": "auto",
+            "demo": "attachments"
+          },
+          {
+            "id": "office",
+            "title": "the office",
+            "body": "this opens the office: aanya at her desk, plus a worker for each background task. click anyone to ask what they are doing, or to steer a worker mid-task.",
+            "target": "#btn-office",
+            "placement": "auto",
+            "demo": null
+          },
+          {
+            "id": "activity",
+            "title": "watch the work",
+            "body": "the activity panel shows every step aanya takes while she works. live is what is happening now, tasks is background work, including anything still running from earlier.",
+            "target": "#btn-activity",
+            "placement": "auto",
+            "demo": null
+          },
+          {
+            "id": "theme",
+            "title": "light or dark",
+            "body": "the theme button switches between the cream light theme and the warm near-black one, or follows your mac. whichever you pick sticks.",
+            "target": "#btn-theme",
+            "placement": "auto",
+            "demo": null
+          },
+          {
+            "id": "your-corner",
+            "title": "your corner",
+            "body": "your profile chip lives down here, and an update shows up beside it whenever there is a new build. to see this tour again, it is in the aanya menu under what's new.",
+            "target": ".sidebar-footer",
+            "placement": "auto",
+            "demo": null
+          }
+        ]
+      }
+    }
+  ],
+  "stateAfterFirstLaunch": {
+    "schema": 1,
+    "previousVersion": "1.0.23",
+    "seen": {
+      "1.0.23": "skipped"
+    }
+  },
+  "stateFile": {
+    "schema": 1,
+    "previousVersion": "1.0.23",
+    "seen": {
+      "1.0.23": "skipped"
+    }
+  },
+  "appLog": [
+    "[walkthrough] 1.0.23: show=true reason=pre-existing-profile previous=none profileExisted=true"
+  ],
+  "screenshots": [
+    "/Users/harshmaster/Desktop/Projects/agent/desktop/docs/screenshots/wt-light-first-versioned-step1-welcome.png",
+    "/Users/harshmaster/Desktop/Projects/agent/desktop/docs/screenshots/wt-light-first-versioned-step2-demo.png",
+    "/Users/harshmaster/Desktop/Projects/agent/desktop/docs/screenshots/wt-light-first-versioned-step4-mid.png",
+    "/Users/harshmaster/Desktop/Projects/agent/desktop/docs/screenshots/wt-light-first-versioned-after-skip.png"
+  ]
+}

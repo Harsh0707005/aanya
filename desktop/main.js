@@ -24,6 +24,17 @@ const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
 const { createWsClient } = require('./lib/wsclient');
 const sessionStore = require('./lib/session');
+const walkthroughState = require('./lib/walkthrough-state');
+
+// Bundled per-version walkthroughs, generated from website/data/release-notes.json
+// by scripts/build-walkthroughs.js. Missing or malformed data degrades to "no
+// version has a walkthrough" — it must never stop the app from launching.
+let walkthroughBundle = null;
+try {
+  walkthroughBundle = require('./lib/walkthroughs.json');
+} catch (err) {
+  console.error('[walkthrough] no bundled walkthroughs:', err && err.message ? err.message : err);
+}
 const {
   createAuthManager,
   parseAuthDeepLink,
@@ -76,6 +87,12 @@ profile.migrateLegacyDevProfile({
   isPackaged: app.isPackaged,
 });
 app.setPath('userData', profile.resolveUserDataPath(APP_DATA_DIR, app.isPackaged));
+
+// Did this profile already exist before this launch? Captured here, BEFORE
+// ensureSettings() can create settings.json for a first run: this is what
+// separates "freshly downloaded, show nothing" from "already installed, and
+// has just updated onto this version". See lib/walkthrough-state.js.
+const PROFILE_EXISTED_AT_LAUNCH = fs.existsSync(settingsLib.settingsPath(app.getPath('userData')));
 
 // Register open-url at top level BEFORE whenReady — macOS can deliver the URL
 // before the app is ready on a cold start via aanya://…
@@ -156,6 +173,55 @@ function getSettings() {
 function getLegacyToken() {
   ensureSettings();
   return String((settings && settings.token) || '').trim();
+}
+
+/** The bundled tour for a version, or null when that version has none. */
+function walkthroughFor(version) {
+  const versions = walkthroughBundle && walkthroughBundle.versions;
+  if (!versions || typeof versions !== 'object') return null;
+  const tour = versions[version];
+  if (!tour || !Array.isArray(tour.steps) || !tour.steps.length) return null;
+  return tour;
+}
+
+let walkthroughLaunch = null;
+
+/**
+ * Decide once per launch whether THIS profile gets the current version's
+ * walkthrough, and record the visit.
+ *
+ * The state file is written here and now: a version is marked seen the moment
+ * we decide to show it, so quitting or crashing mid-tour can never make the
+ * tour come back on its own. A launch that shows nothing still records the
+ * version, so the next launch reads it as "same version".
+ */
+function prepareWalkthrough() {
+  let decision = { show: false, reason: 'unavailable', previousVersion: null };
+  try {
+    const currentVersion = app.getVersion();
+    const tour = walkthroughFor(currentVersion);
+    const state = walkthroughState.loadState(userDataPath());
+    const result = walkthroughState.decide({
+      currentVersion,
+      state,
+      hasWalkthrough: !!tour,
+      profileExisted: PROFILE_EXISTED_AT_LAUNCH,
+    });
+    walkthroughState.saveState(userDataPath(), result.nextState);
+    decision = {
+      show: !!tour && result.show,
+      reason: result.reason,
+      previousVersion: result.previousVersion,
+    };
+    console.error(
+      `[walkthrough] ${currentVersion}: show=${decision.show} reason=${result.reason} ` +
+      `previous=${result.previousVersion || 'none'} profileExisted=${PROFILE_EXISTED_AT_LAUNCH}`
+    );
+  } catch (err) {
+    console.error('[walkthrough] could not prepare:', err && err.message ? err.message : err);
+  }
+  walkthroughLaunch = decision;
+  return decision;
 }
 
 const api = createApiClient({
@@ -439,6 +505,10 @@ function buildMenu() {
               label: 'Check for Updates…',
               click: () => sendToRenderer('menu:action', 'check-updates'),
             },
+            {
+              label: "What's New…",
+              click: () => sendToRenderer('menu:action', 'whats-new'),
+            },
             { type: 'separator' },
             ...accountItems,
             {
@@ -466,6 +536,10 @@ function buildMenu() {
               {
                 label: 'Check for Updates…',
                 click: () => sendToRenderer('menu:action', 'check-updates'),
+              },
+              {
+                label: "What's New…",
+                click: () => sendToRenderer('menu:action', 'whats-new'),
               },
               {
                 label: 'Settings…',
@@ -957,6 +1031,43 @@ function registerIpc() {
     return updater.check({ manual: true });
   });
 
+  // ── First-run-after-update walkthrough ──
+  // The renderer draws; main decides. get() is the launch decision (show at
+  // most once per version, only after an update); get({force:true}) is the
+  // "user asked" path behind the aanya menu's what's new item, and ignores
+  // what has already been seen. Nothing here talks to a server.
+  ipcMain.handle('walkthrough:get', async (_e, payload) => {
+    const force = !!(payload && payload.force);
+    const currentVersion = app.getVersion();
+    const tour = walkthroughFor(currentVersion);
+    const decision = walkthroughLaunch || { show: false, reason: 'not-prepared', previousVersion: null };
+    const include = (force || decision.show) && !!tour;
+    return {
+      supported: true,
+      currentVersion,
+      show: !force && !!decision.show && !!tour,
+      reason: force ? 'requested' : decision.reason,
+      previousVersion: decision.previousVersion || null,
+      version: include ? currentVersion : null,
+      title: include ? tour.title : null,
+      steps: include ? tour.steps : [],
+    };
+  });
+
+  ipcMain.handle('walkthrough:mark', async (_e, payload) => {
+    const version = payload && typeof payload.version === 'string' ? payload.version.trim() : '';
+    const outcome = payload && typeof payload.outcome === 'string' ? payload.outcome.trim() : '';
+    if (!version) return { ok: false, reason: 'no-version' };
+    try {
+      const state = walkthroughState.loadState(userDataPath());
+      const next = walkthroughState.markOutcome(state, version, outcome);
+      walkthroughState.saveState(userDataPath(), next);
+      return { ok: true, outcome: next.seen[version] || null };
+    } catch (err) {
+      return { ok: false, reason: (err && err.message) || 'failed' };
+    }
+  });
+
   ipcMain.handle('device:status', async () => {
     // Prefer the app-native link status; keep legacy SSH bridge keys so
     // anything already reading this shape does not break. Never return tokens.
@@ -1112,6 +1223,10 @@ app.whenReady().then(async () => {
   app.setName('aanya');
   registerProtocolClient();
   ensureSettings();
+
+  // After ensureSettings — a first run creates settings.json, and we want the
+  // decision to be able to see the file either way (it does not read it).
+  prepareWalkthrough();
 
   authManager = createAuthManager({
     getServerUrl: () => ensureSettings().serverUrl,

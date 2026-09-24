@@ -108,6 +108,7 @@
     wireSignIn();
     wireProfile();
     wireAttachments();
+    wireWalkthrough();
 
     state.settings = await window.aanya.settingsGet();
     applySettings(state.settings);
@@ -143,6 +144,11 @@
     } else {
       showEmptyChat();
     }
+
+    // Last, so the app behind it is real rather than mid-boot. Main has
+    // already decided whether THIS profile just updated onto a version with a
+    // walkthrough; when it hasn't, this is a no-op.
+    await wtBoot();
   }
 
   async function applyAuthStatus(auth) {
@@ -184,6 +190,7 @@
   }
 
   function clearAppStateForSignOut() {
+    if (wt.open) wtClose(null); // no mark: nothing changed about having seen it
     // Wipe in-memory conversation/task state so the next user never sees it.
     state.conversations = [];
     state.total = 0;
@@ -870,6 +877,7 @@
       case 'rename-current': if (state.currentId) renameConversation(state.currentId); break;
       case 'delete-current': if (state.currentId) deleteConversation(state.currentId); break;
       case 'check-updates': openUpdatePanelAndCheck(); break;
+      case 'whats-new': wtReplay(); break;
     }
   }
 
@@ -1097,6 +1105,248 @@
   }
 
   // ── Conversations list ───────────────────────────────────────
+  // ── First-run-after-update walkthrough ───────────────────────
+  // Content is authored per version next to the release notes
+  // (website/data/release-notes.json -> desktop/lib/walkthroughs.json) and
+  // bundled into the app. main.js decides whether THIS profile gets it
+  // (lib/walkthrough-state.js); this side only draws what it is handed.
+  //
+  // A step may stage fabricated demo content so you can see how something
+  // looks. That content is local-only, visibly labelled, and cleared the
+  // moment the step changes or the tour closes: nothing is uploaded, no
+  // conversation is touched, and a demo chip can never be sent (evaluateSend
+  // filters demo chips out entirely).
+  const wt = {
+    open: false,
+    steps: [],
+    index: 0,
+    version: null,
+    source: null,
+    onKey: null,
+    onResize: null,
+  };
+
+  /** Fabricated, clearly-labelled preview chips for the attachments step. */
+  function wtStageDemo(kind) {
+    if (kind !== 'attachments') return false;
+    state.staged = state.staged.concat([
+      {
+        localId: 'wt-demo-notes', name: 'field-notes.md', size: 4184,
+        path: null, previewUrl: null, meta: null, uploading: false, error: null, demo: true,
+      },
+      {
+        localId: 'wt-demo-sketch', name: 'site-sketch.png', size: 214016,
+        path: null, previewUrl: null, meta: null, uploading: false, error: null, demo: true,
+      },
+    ]);
+    renderAttachStrip();
+    return true;
+  }
+
+  /** Removes ONLY the preview chips — anything the user staged is left alone. */
+  function wtClearDemo() {
+    if (!state.staged.some((a) => a.demo)) return;
+    state.staged = state.staged.filter((a) => !a.demo);
+    renderAttachStrip();
+  }
+
+  function wtTargetRect(step) {
+    if (!step || !step.target) return null;
+    let el = null;
+    try { el = document.querySelector(step.target); } catch { return null; }
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    return r;
+  }
+
+  /** Spotlight the step's target and park the card near it (above if the
+      target sits low, below if it sits high), clamped to the window. */
+  function wtPlace(step) {
+    const ring = $('#wt-ring');
+    const card = $('#wt-card');
+    const rect = wtTargetRect(step);
+    const cw = card.offsetWidth;
+    const ch = card.offsetHeight;
+    const pad = 6;
+    const edge = 18;
+
+    if (!rect) {
+      ring.hidden = true;
+      card.style.left = Math.round(Math.max(edge, (window.innerWidth - cw) / 2)) + 'px';
+      card.style.top = Math.round(Math.max(edge, (window.innerHeight - ch) / 2)) + 'px';
+      return;
+    }
+
+    ring.hidden = false;
+    ring.style.left = Math.round(rect.left - pad) + 'px';
+    ring.style.top = Math.round(rect.top - pad) + 'px';
+    ring.style.width = Math.round(rect.width + pad * 2) + 'px';
+    ring.style.height = Math.round(rect.height + pad * 2) + 'px';
+
+    const gap = 18;
+    let left = Math.round(rect.left + rect.width / 2 - cw / 2);
+    left = Math.min(Math.max(left, edge), Math.max(edge, window.innerWidth - cw - edge));
+
+    const roomBelow = window.innerHeight - rect.bottom;
+    let top = roomBelow > ch + gap + edge ? rect.bottom + gap : rect.top - ch - gap;
+    top = Math.min(Math.max(Math.round(top), edge), Math.max(edge, window.innerHeight - ch - edge));
+
+    card.style.left = left + 'px';
+    card.style.top = top + 'px';
+  }
+
+  function wtPresent(i) {
+    wtClearDemo();
+    wt.index = Math.min(Math.max(i, 0), wt.steps.length - 1);
+    const step = wt.steps[wt.index];
+    if (!step) return;
+
+    $('#wt-title').textContent = step.title || '';
+    $('#wt-body').textContent = step.body || '';
+    $('#wt-count').textContent = (wt.index + 1) + ' of ' + wt.steps.length;
+    const back = $('#wt-back');
+    back.hidden = wt.index === 0;
+    back.disabled = wt.index === 0;
+    $('#wt-next').textContent = wt.index === wt.steps.length - 1 ? 'Done' : 'Next';
+
+    const dots = $('#wt-dots');
+    dots.innerHTML = '';
+    for (let d = 0; d < wt.steps.length; d += 1) {
+      const dot = document.createElement('span');
+      dot.className = 'wt-dot' + (d === wt.index ? ' on' : '');
+      dots.appendChild(dot);
+    }
+
+    if (step.demo) wtStageDemo(step.demo);
+    wtPlace(step);
+    const focusTarget = $('#wt-next');
+    if (focusTarget && focusTarget.focus) focusTarget.focus({ preventScroll: true });
+  }
+
+  function wtShow(payload) {
+    if (!payload || !Array.isArray(payload.steps) || !payload.steps.length) return false;
+    if (wt.open) wtClose(null);
+    wt.open = true;
+    wt.steps = payload.steps;
+    wt.version = payload.version || null;
+    wt.source = payload.source || null;
+    wt.index = 0;
+
+    $('#wt-kicker').textContent = payload.title || (wt.version ? "what's new in " + wt.version : "what's new");
+    $('#wt-root').hidden = false;
+    wtPresent(0);
+
+    if (!wt.onKey) {
+      wt.onKey = wtOnKey;
+      document.addEventListener('keydown', wt.onKey, true);
+    }
+    if (!wt.onResize) {
+      wt.onResize = () => { if (wt.open) wtPlace(wt.steps[wt.index]); };
+      window.addEventListener('resize', wt.onResize);
+    }
+    return true;
+  }
+
+  /**
+   * Close the tour. `outcome` reports back to main ('completed' | 'skipped');
+   * null closes without reporting (sign-out teardown). Either way the version
+   * was already recorded as seen when it was shown, so it cannot come back on
+   * its own.
+   */
+  function wtClose(outcome) {
+    if (!wt.open) return;
+    const version = wt.version;
+    wt.open = false;
+    wtClearDemo();
+    $('#wt-root').hidden = true;
+    $('#wt-ring').hidden = true;
+    if (wt.onKey) {
+      document.removeEventListener('keydown', wt.onKey, true);
+      wt.onKey = null;
+    }
+    if (wt.onResize) {
+      window.removeEventListener('resize', wt.onResize);
+      wt.onResize = null;
+    }
+    wt.steps = [];
+    wt.index = 0;
+    if (version && outcome && window.aanya.walkthroughMark) {
+      window.aanya
+        .walkthroughMark({ version: version, outcome: outcome })
+        .catch(() => { /* bookkeeping only — never worth surfacing */ });
+    }
+  }
+
+  function wtNext() {
+    if (!wt.open) return;
+    if (wt.index >= wt.steps.length - 1) wtClose('completed');
+    else wtPresent(wt.index + 1);
+  }
+
+  function wtBack() {
+    if (!wt.open) return;
+    wtPresent(wt.index - 1);
+  }
+
+  function wtOnKey(e) {
+    if (!wt.open) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      wtClose('skipped');
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      wtNext();
+      return;
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      wtBack();
+    }
+  }
+
+  function wireWalkthrough() {
+    $('#wt-next').addEventListener('click', wtNext);
+    $('#wt-back').addEventListener('click', wtBack);
+    // Skippable at every step, including the first and the last.
+    $('#wt-skip').addEventListener('click', () => wtClose('skipped'));
+  }
+
+  /** The real post-boot entry point: ask main, show only if it says so. */
+  async function wtBoot() {
+    let payload = null;
+    try {
+      payload = await window.aanya.walkthroughGet({});
+    } catch {
+      return false; // never let the tour break a launch
+    }
+    if (!payload || !payload.show) return false;
+    return wtShow({
+      version: payload.version,
+      title: payload.title,
+      steps: payload.steps,
+      source: payload.reason,
+    });
+  }
+
+  /** The "user asked for it" path — the aanya menu's what's new item. */
+  async function wtReplay() {
+    let payload = null;
+    try {
+      payload = await window.aanya.walkthroughGet({ force: true });
+    } catch {
+      payload = null;
+    }
+    if (!payload || !payload.steps || !payload.steps.length) {
+      toast('nothing to show for this version yet');
+      return;
+    }
+    wtShow({ version: payload.version, title: payload.title, steps: payload.steps, source: 'menu' });
+  }
+
   async function loadConversations(reset) {
     state.loadingList = true;
     if (reset) {
@@ -1760,11 +2010,13 @@
     strip.innerHTML = '';
     strip.hidden = !state.staged.length;
     for (const a of state.staged) {
+      const demo = !!a.demo;
       const chip = document.createElement('div');
-      chip.className = 'stage-chip' + (a.uploading ? ' uploading' : '') + (a.error ? ' error' : '');
+      chip.className = 'stage-chip' + (demo ? ' demo' : '') + (a.uploading ? ' uploading' : '') + (a.error ? ' error' : '');
       chip.dataset.localId = a.localId;
+      if (demo) chip.title = 'Preview from the aanya walkthrough — not a real attachment';
       const iconHtml = a.previewUrl ? `<img src="${a.previewUrl}" alt="" />` : attachIconFor(a.name);
-      const subText = a.error || (a.uploading ? 'Uploading…' : formatSize(a.size));
+      const subText = a.error || (a.uploading ? 'Uploading…' : (demo ? 'demo preview' : formatSize(a.size)));
       chip.innerHTML =
         `<span class="stage-chip-icon">${iconHtml}</span>` +
         `<span class="stage-chip-meta">` +
@@ -1916,7 +2168,9 @@
   // ── Send / stream ────────────────────────────────────────────
   function updateSendEnabled() {
     const text = $('#composer-input').value.trim();
-    const hasAttachment = state.staged.length > 0;
+    // Walkthrough preview chips are labelled demos, not attachments — they
+    // must never arm the send button.
+    const hasAttachment = state.staged.some((a) => !a.demo);
     const streamingHere = [...state.streams.values()].some(
       (s) => s.conversationId === state.currentId && !s.answered
     );
@@ -1933,7 +2187,11 @@
   // chip has meta:null, so checking "anything to send?" first would swallow
   // the click silently. Only meta-bearing attachments count as sendable.
   function evaluateSend(text, staged) {
-    const list = staged || [];
+    // Walkthrough preview chips are not attachments at all: they are local,
+    // clearly-labelled stand-ins the first-run tour stages so you can see what
+    // a staged file looks like. They are dropped here so they can never be
+    // uploaded, sent, or block a real send.
+    const list = (staged || []).filter((a) => !a.demo);
     // A chip with no meta and no error is not ready either (never sendable,
     // never dropped silently) — treat it like one still uploading.
     if (list.some((a) => a.uploading || (!a.meta && !a.error))) {
@@ -3175,6 +3433,30 @@
     module.exports = { taskBelongsElsewhere, normalizeTaskId, isTerminal };
     return;
   }
+
+  // Small, documented handle so desktop/scripts/verify-walkthrough.js can drive
+  // the real controller over CDP (read state, step, skip) instead of a second
+  // code path existing only for tests. Same convention as
+  // window.AanyaOffice._debug. Placed after the node-test escape hatch above,
+  // so it is dead code under `node`.
+  window.AanyaWalkthrough = {
+    boot: wtBoot,
+    replay: wtReplay,
+    show: wtShow,
+    next: wtNext,
+    back: wtBack,
+    skip: () => wtClose('skipped'),
+    finish: () => wtClose('completed'),
+    getState: () => ({
+      open: wt.open,
+      index: wt.index,
+      total: wt.steps.length,
+      version: wt.version,
+      source: wt.source,
+      stepId: wt.open && wt.steps[wt.index] ? wt.steps[wt.index].id : null,
+      demoStaged: state.staged.filter((a) => a.demo).map((a) => a.name),
+    }),
+  };
 
   // Init live empty state
   $('#activity-live').innerHTML = activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
