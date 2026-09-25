@@ -24,6 +24,8 @@ const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
 const { createWsClient } = require('./lib/wsclient');
 const sessionStore = require('./lib/session');
+const panelLayout = require('./lib/panel-layout');
+const viewerLib = require('./lib/viewer');
 const walkthroughState = require('./lib/walkthrough-state');
 
 // Bundled per-version walkthroughs, generated from website/data/release-notes.json
@@ -154,6 +156,23 @@ function ensureSettings() {
 
 function persistSettings() {
   settingsLib.save(userDataPath(), settings);
+}
+
+/**
+ * Scratch dir for "Open in default app" (files:open). Lives inside THIS
+ * profile's userData — not the shared OS temp dir — so two instances (dev +
+ * packaged, or a test profile) can never wipe each other's files, and it
+ * is cleared at launch so nothing lingers past a session.
+ */
+function openTempRoot() {
+  const dir = path.join(userDataPath(), 'open-tmp');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+function clearOpenTemp() {
+  try {
+    fs.rmSync(path.join(userDataPath(), 'open-tmp'), { recursive: true, force: true });
+  } catch { /* best-effort */ }
 }
 
 /**
@@ -772,7 +791,7 @@ function registerIpc() {
     if (!patch || typeof patch !== 'object') throw new Error('bad payload');
     const allowed = [
       'theme', 'fontSize', 'sidebarOpen',
-      'activityOpen', 'sidebarWidth', 'lastConversationId', 'mode',
+      'activityOpen', 'sidebarWidth', 'activityWidth', 'lastConversationId', 'mode',
     ];
     for (const k of Object.keys(patch)) {
       if (!allowed.includes(k)) throw new Error(`unknown field: ${k}`);
@@ -793,7 +812,15 @@ function registerIpc() {
     }
     if (patch.sidebarOpen !== undefined) settings.sidebarOpen = !!patch.sidebarOpen;
     if (patch.activityOpen !== undefined) settings.activityOpen = !!patch.activityOpen;
-    if (patch.sidebarWidth !== undefined) settings.sidebarWidth = Number(patch.sidebarWidth) || 260;
+    // Whole-pixel widths inside each sidebar's absolute [min,max]; anything
+    // non-numeric falls back to the default. The window-dependent clamp (chat
+    // column minimum) is the renderer's job — it needs the live window width.
+    if (patch.sidebarWidth !== undefined) {
+      settings.sidebarWidth = panelLayout.sanitizeWidth('sidebar', patch.sidebarWidth);
+    }
+    if (patch.activityWidth !== undefined) {
+      settings.activityWidth = panelLayout.sanitizeWidth('activity', patch.activityWidth);
+    }
     if (patch.lastConversationId !== undefined) {
       settings.lastConversationId = patch.lastConversationId;
     }
@@ -847,10 +874,13 @@ function registerIpc() {
     return st;
   });
 
-  ipcMain.handle('files:fetch', async (_e, payload) => {
-    if (!payload || typeof payload.fileId !== 'string') throw new Error('fileId required');
-    const fileId = payload.fileId;
-    const MAX = 25 * 1024 * 1024;
+  /**
+   * GET /files/:id with the app's own credentials → { buf, contentType,
+   * filename }. Shared by files:fetch (preview), files:save and files:open so
+   * they can never disagree about auth, error mapping or filename parsing.
+   * `filename` is only the server's Content-Disposition name, or 'file'.
+   */
+  async function downloadFile(fileId) {
     let res;
     try {
       res = await fetch(api.baseUrl() + `/files/${encodeURIComponent(fileId)}`, {
@@ -879,11 +909,20 @@ function registerIpc() {
     const disposition = res.headers.get('content-disposition') || '';
     let filename = 'file';
     const m = disposition.match(/filename\*?=(?:UTF-8''|")?([^\";]+)/i);
-    if (m) filename = decodeURIComponent(m[1].replace(/"/g, ''));
+    if (m) {
+      try { filename = decodeURIComponent(m[1].replace(/"/g, '')); } catch { filename = m[1].replace(/"/g, ''); }
+    }
     const buf = Buffer.from(await res.arrayBuffer());
+    return { buf, contentType, filename };
+  }
+
+  ipcMain.handle('files:fetch', async (_e, payload) => {
+    if (!payload || typeof payload.fileId !== 'string') throw new Error('fileId required');
+    const MAX = 25 * 1024 * 1024;
+    const { buf, contentType, filename } = await downloadFile(payload.fileId);
     if (buf.length > MAX) {
       const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
-        defaultPath: filename,
+        defaultPath: viewerLib.safeFilename(payload.filename || filename),
       });
       if (!canceled && filePath) {
         fs.writeFileSync(filePath, buf);
@@ -892,6 +931,38 @@ function registerIpc() {
     }
     const dataUrl = `data:${contentType};base64,${buf.toString('base64')}`;
     return { dataUrl, filename, contentType, size: buf.length };
+  });
+
+  // "Save as…" for any attachment — the escape hatch for a type the viewer
+  // cannot show. `filename` is only a suggestion for the dialog's default.
+  ipcMain.handle('files:save', async (_e, payload) => {
+    if (!payload || typeof payload.fileId !== 'string') throw new Error('fileId required');
+    const { buf, filename } = await downloadFile(payload.fileId);
+    const suggested = viewerLib.safeFilename(payload.filename || filename);
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, { defaultPath: suggested });
+    if (canceled || !filePath) return { canceled: true };
+    fs.writeFileSync(filePath, buf);
+    return { saved: true, path: filePath, size: buf.length };
+  });
+
+  // "Open in default app" — writes to an app-owned temp dir and hands the file
+  // to the OS. Only for passive document/image types (see
+  // viewerLib.canOpenExternally): opening an arbitrary file with whatever the
+  // OS maps its extension to can run code, so everything else stays Save-only.
+  // The allowlist is enforced HERE, not trusted from the renderer.
+  ipcMain.handle('files:open', async (_e, payload) => {
+    if (!payload || typeof payload.fileId !== 'string') throw new Error('fileId required');
+    const { buf, filename } = await downloadFile(payload.fileId);
+    const name = viewerLib.safeFilename(payload.filename || filename);
+    if (!viewerLib.canOpenExternally(name)) {
+      return { opened: false, reason: 'not-allowed' };
+    }
+    const dir = fs.mkdtempSync(path.join(openTempRoot(), 'f-'));
+    const filePath = path.join(dir, name);
+    fs.writeFileSync(filePath, buf, { mode: 0o600 });
+    const err = await shell.openPath(filePath);
+    if (err) return { opened: false, reason: 'os-error', message: err };
+    return { opened: true, path: filePath };
   });
 
   ipcMain.handle('dialog:pickFiles', async () => {
@@ -1223,6 +1294,7 @@ app.whenReady().then(async () => {
   app.setName('aanya');
   registerProtocolClient();
   ensureSettings();
+  clearOpenTemp();
 
   // After ensureSettings — a first run creates settings.json, and we want the
   // decision to be able to see the file either way (it does not read it).

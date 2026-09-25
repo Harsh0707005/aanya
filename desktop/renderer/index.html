@@ -81,7 +81,10 @@
     <aside id="sidebar">
       <div class="sidebar-header">
         <span class="wordmark">aanya</span>
-        <button type="button" id="btn-new-chat" title="New chat (⌘N)"></button>
+        <div class="sidebar-header-actions">
+          <button type="button" id="btn-new-chat" title="New chat (⌘N)"></button>
+          <button type="button" class="panel-collapse left" id="btn-sidebar-collapse" title="Hide sidebar (⌘\)" aria-label="Hide sidebar"></button>
+        </div>
       </div>
       <div class="sidebar-search">
         <span class="search-icon" id="search-icon"></span>
@@ -178,12 +181,30 @@
         <div class="activity-tabs">
           <button type="button" class="active" data-tab="live" id="tab-live">Live</button>
           <button type="button" data-tab="tasks" id="tab-tasks">Tasks</button>
+          <button type="button" data-tab="files" id="tab-files" title="Files and images opened from the conversation">Opened<span class="tab-count" id="tab-files-count" hidden>0</span></button>
         </div>
         <button type="button" class="clear-btn" id="btn-clear-live">Clear</button>
+        <button type="button" class="panel-collapse right" id="btn-activity-collapse" title="Hide this panel (⇧⌘A)" aria-label="Hide this panel"></button>
       </div>
       <div class="activity-body" id="activity-live"></div>
       <div class="activity-body" id="activity-tasks" hidden></div>
+      <div class="activity-body files-body" id="activity-files" hidden>
+        <div class="files-bar" id="files-bar" hidden>
+          <div class="files-strip-wrap" id="files-strip-wrap">
+            <div class="files-strip" id="files-strip" role="tablist" aria-label="Opened files"></div>
+          </div>
+          <button type="button" class="files-iconbtn" id="files-list-btn" aria-haspopup="menu" aria-expanded="false" title="All opened files" aria-label="All opened files"></button>
+          <button type="button" class="files-closeall" id="files-close-all" title="Close every opened file">Close all</button>
+          <div class="files-menu" id="files-menu" role="menu" aria-label="Opened files" hidden></div>
+        </div>
+        <div class="files-pane" id="files-pane"></div>
+      </div>
     </aside>
+
+    <div class="resize-handle" id="resize-sidebar" role="separator" aria-orientation="vertical"
+      aria-label="Resize conversations sidebar" tabindex="0" title="Drag to resize · double-click to reset"></div>
+    <div class="resize-handle" id="resize-activity" role="separator" aria-orientation="vertical"
+      aria-label="Resize activity panel" tabindex="0" title="Drag to resize · double-click to reset"></div>
   </div>
 
   <div class="ctx-menu" id="ctx-menu" role="menu">
@@ -316,8 +337,12 @@
     </div>
   </div>
 
+  <script src="../lib/panel-layout.js"></script>
+  <script src="../lib/viewer.js"></script>
   <script src="icons.js"></script>
   <script src="markdown.js"></script>
+  <script src="files-panel.js"></script>
+  <script src="sidebars.js"></script>
   <script src="office.js"></script>
   <script src="app.js"></script>
 </body>

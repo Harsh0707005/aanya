@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('aanya', {
   serverHealth: () => invoke('server:health', {}),
   onServerHealth: (handler) => on('server:health', handler),
   filesFetch: (payload) => invoke('files:fetch', payload),
+  filesSave: (payload) => invoke('files:save', payload),
+  filesOpen: (payload) => invoke('files:open', payload),
   filesUpload: (payload) => invoke('files:upload', payload),
   pickAttachments: () => invoke('dialog:pickFiles', {}),
   // Electron 32+ removed File.path; webUtils.getPathForFile is the

@@ -1,0 +1,2024 @@
+{
+  "version": "1.0.23",
+  "checks": [
+    {
+      "name": "[light] isolation: app read the stub URL out of the TEMP profile",
+      "ok": true,
+      "detail": "http://127.0.0.1:8799"
+    },
+    {
+      "name": "[light] isolation: temp profile settings.json is the one in use",
+      "ok": true
+    },
+    {
+      "name": "[light] app booted with no renderer exceptions",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "[light] conversation shows 9 attachment chips (user + assistant)",
+      "ok": true,
+      "detail": "f-chart,f-notes,f-report,f-server,f-data,f-zip,f-heic,f-bin,f-log"
+    },
+    {
+      "name": "[light] right sidebar starts collapsed, no Opened count",
+      "ok": true
+    },
+    {
+      "name": "[light] image renders from a real fetched PNG (640x400)",
+      "ok": true
+    },
+    {
+      "name": "[light] opening while collapsed auto-opens the sidebar (setting persisted)",
+      "ok": true
+    },
+    {
+      "name": "[light] switches to the Opened tab and shows the panel",
+      "ok": true
+    },
+    {
+      "name": "[light] header Clear is hidden on the Opened tab",
+      "ok": true,
+      "detail": "hidden"
+    },
+    {
+      "name": "[light] metadata: name, type, size, dimensions",
+      "ok": true,
+      "detail": "PNG image · 7.9 KB · 640 × 400"
+    },
+    {
+      "name": "[light] metadata: origin conversation + who + time",
+      "ok": true,
+      "detail": "FromQuarterly report reviewattached by you · 14:44Go to message"
+    },
+    {
+      "name": "[light] the fetch went through the real /files/:id path with the bearer token",
+      "ok": true
+    },
+    {
+      "name": "[light] 9 attachments -> 9 stacked tabs",
+      "ok": true,
+      "detail": "9"
+    },
+    {
+      "name": "[light] re-clicking an open attachment reuses its tab (no duplicate)",
+      "ok": true,
+      "detail": "{\"n\":9,\"active\":\"f-chart::c-quarterly\",\"open\":9}"
+    },
+    {
+      "name": "[light] open attachments are marked in the conversation",
+      "ok": true,
+      "detail": "9"
+    },
+    {
+      "name": "[light] code viewer shows the real file, monospace, nowrap by default",
+      "ok": true,
+      "detail": "{\"start\":\"\\\"\\\"\\\"Tiny status server used in \",\"ws\":\"pre\",\"overflow\":true,\"font\":\"ui-monospace\",\"meta\":\"Python source · 1.0 KB · 28 lines\"}"
+    },
+    {
+      "name": "[light] code metadata: language + size + line count",
+      "ok": true,
+      "detail": "Python source · 1.0 KB · 28 lines"
+    },
+    {
+      "name": "[light] wrap toggle: pre-wrap, no horizontal overflow, aria-pressed",
+      "ok": true,
+      "detail": "{\"ws\":\"pre-wrap\",\"overflow\":false,\"pressed\":\"true\"}"
+    },
+    {
+      "name": "[light] copy puts the whole file on the clipboard and confirms",
+      "ok": true,
+      "detail": "Copied"
+    },
+    {
+      "name": "[light] markdown renders (heading, list, table, code block) with Rendered/Source toggle",
+      "ok": true,
+      "detail": "{\"h1\":true,\"table\":true,\"code\":true,\"li\":3,\"seg\":[\"Rendered\",\"Source\"]}"
+    },
+    {
+      "name": "[light] markdown Source view shows the raw text",
+      "ok": true,
+      "detail": "# Q3 planning notes\n"
+    },
+    {
+      "name": "[light] PDF is a document card with Open + Save as… (no iframe/embed/object anywhere)",
+      "ok": true,
+      "detail": "{\"title\":\"PDF document\",\"text\":\"PDFs open best in your default viewer.\",\"actions\":[\"Save as…\",\"Open in default app\"],\"embed\":0,\"meta\":\"PDF document · 851 B\"}"
+    },
+    {
+      "name": "[light] PDF card metadata shows type + size",
+      "ok": true,
+      "detail": "PDF document · 851 B"
+    },
+    {
+      "name": "[light] a card needs no download (no GET /files/f-report was made)",
+      "ok": true
+    },
+    {
+      "name": "[light] zip: card with Save as… only (not openable externally)",
+      "ok": true,
+      "detail": "{\"actions\":[\"Save as…\"],\"title\":\"ZIP archive\"}"
+    },
+    {
+      "name": "[light] unsupported image format is a card with an explanation",
+      "ok": true,
+      "detail": "{\"text\":\"This image format can’t be shown inline.\",\"actions\":[\"Save as…\",\"Open in default app\"]}"
+    },
+    {
+      "name": "[light] main refuses to open a non-allowlisted type externally (real files:open IPC)",
+      "ok": true,
+      "detail": "{\"opened\":false,\"reason\":\"not-allowed\"}"
+    },
+    {
+      "name": "[light] a path-traversal filename is neutralised (still refused)",
+      "ok": true,
+      "detail": "{\"opened\":false,\"reason\":\"not-allowed\"}"
+    },
+    {
+      "name": "[light] 262 KB log: display truncated with an honest note",
+      "ok": true,
+      "detail": "{\"note\":\"Showing the first 200,000 of 258,361 characters. Copy and Save as… include everything.\",\"shown\":200000,\"meta\":\"Log file · 262.5 KB · 5,200 lines\"}"
+    },
+    {
+      "name": "[light] …while Copy still copies the whole file (258361 chars)",
+      "ok": true,
+      "detail": "258361"
+    },
+    {
+      "name": "[light] item from a second conversation stacks alongside (origin: Design review thread)",
+      "ok": true,
+      "detail": "{\"origin\":\"Design review thread\",\"n\":10}"
+    },
+    {
+      "name": "[light] \"Go to message\" switches conversation, scrolls the chip into view and flashes it",
+      "ok": true,
+      "detail": "{\"title\":\"Quarterly report review\",\"active\":\"c-quarterly\",\"flash\":true,\"exFlash\":true,\"inView\":true}"
+    },
+    {
+      "name": "[light] 24 opened items are capped at 12 tabs (LRU eviction)",
+      "ok": true,
+      "detail": "12"
+    },
+    {
+      "name": "[light] the strip never wraps (one row, no vertical overflow) and scrolls sideways",
+      "ok": true,
+      "detail": "{\"n\":12,\"rows\":1,\"overflows\":true,\"taller\":false,\"activeInView\":true,\"fadeLeft\":true,\"first\":\"f-small-03::c-many\"}"
+    },
+    {
+      "name": "[light] the active (newest) tab is scrolled into view, with a left edge fade",
+      "ok": true,
+      "detail": "{\"n\":12,\"rows\":1,\"overflows\":true,\"taller\":false,\"activeInView\":true,\"fadeLeft\":true,\"first\":\"f-small-03::c-many\"}"
+    },
+    {
+      "name": "[light] the all-items menu lists every open tab",
+      "ok": true,
+      "detail": "{\"open\":true,\"items\":12}"
+    },
+    {
+      "name": "[light] picking a far tab from the menu activates it and scrolls it into view",
+      "ok": true,
+      "detail": "{\"menuClosed\":true,\"key\":true,\"inView\":true}"
+    },
+    {
+      "name": "[light] × closes one tab and a neighbour takes over",
+      "ok": true,
+      "detail": "{\"n\":11,\"hasActive\":true,\"gone\":null}"
+    },
+    {
+      "name": "[light] middle-click closes a tab",
+      "ok": true,
+      "detail": "10"
+    },
+    {
+      "name": "[light] header Clear is back on the Live tab",
+      "ok": true,
+      "detail": "visible"
+    },
+    {
+      "name": "[light] Clear on Live leaves the opened tabs alone",
+      "ok": true,
+      "detail": "10"
+    },
+    {
+      "name": "[light] Close all empties the panel, hides the count and clears the \"open\" cues",
+      "ok": true,
+      "detail": "{\"n\":0,\"barHidden\":true,\"empty\":true,\"badgeHidden\":true,\"chips\":0}"
+    },
+    {
+      "name": "palette light: tab strip (.files-bar) rgb(238,235,226) is warm (R>G>B)",
+      "ok": true,
+      "detail": "238,235,226"
+    },
+    {
+      "name": "palette light: active item tab (.ftab.active) rgb(251,249,244) is warm (R>G>B)",
+      "ok": true,
+      "detail": "251,249,244"
+    },
+    {
+      "name": "palette light: preview pane header (.fv-head) rgb(251,249,244) is warm (R>G>B)",
+      "ok": true,
+      "detail": "251,249,244"
+    },
+    {
+      "name": "palette light: origin row (.fv-origin) rgb(238,235,226) is warm (R>G>B)",
+      "ok": true,
+      "detail": "238,235,226"
+    },
+    {
+      "name": "palette light: image stage margin (.fv-stage corner) rgb(242,239,231) is warm (R>G>B)",
+      "ok": true,
+      "detail": "242,239,231"
+    },
+    {
+      "name": "palette light: Go to message button (.fv-jump) rgb(230,222,208) is warm (R>G>B)",
+      "ok": true,
+      "detail": "230,222,208"
+    },
+    {
+      "name": "palette light: inactive item tab, hovered rgb(236,232,221) is warm (R>G>B)",
+      "ok": true,
+      "detail": "236,232,221"
+    },
+    {
+      "name": "palette light: code preview surface (.fv-view) rgb(242,239,231) is warm (R>G>B)",
+      "ok": true,
+      "detail": "242,239,231"
+    },
+    {
+      "name": "palette light: markdown preview surface (.fv-view) rgb(242,239,231) is warm (R>G>B)",
+      "ok": true,
+      "detail": "242,239,231"
+    },
+    {
+      "name": "palette light: document card surface (.fv-view) rgb(242,239,231) is warm (R>G>B)",
+      "ok": true,
+      "detail": "242,239,231"
+    },
+    {
+      "name": "palette light: document card icon tile (.fv-card-icon) rgb(251,249,244) is warm (R>G>B)",
+      "ok": true,
+      "detail": "251,249,244"
+    },
+    {
+      "name": "palette light: left sidebar resize handle, idle rgb(244,242,235) is warm (R>G>B)",
+      "ok": true,
+      "detail": "244,242,235"
+    },
+    {
+      "name": "palette light: left sidebar resize handle, hover rgb(215,195,171) is warm (R>G>B)",
+      "ok": true,
+      "detail": "215,195,171"
+    },
+    {
+      "name": "palette light: left sidebar resize handle, dragging rgb(159,103,47) is warm (R>G>B)",
+      "ok": true,
+      "detail": "159,103,47"
+    },
+    {
+      "name": "palette light: right sidebar resize handle, idle rgb(244,242,235) is warm (R>G>B)",
+      "ok": true,
+      "detail": "244,242,235"
+    },
+    {
+      "name": "palette light: right sidebar resize handle, hover rgb(215,195,171) is warm (R>G>B)",
+      "ok": true,
+      "detail": "215,195,171"
+    },
+    {
+      "name": "palette light: right sidebar resize handle, dragging rgb(159,103,47) is warm (R>G>B)",
+      "ok": true,
+      "detail": "159,103,47"
+    },
+    {
+      "name": "[light] defaults match the stylesheet: sidebar 268px / activity 330px",
+      "ok": true,
+      "detail": "{\"sidebar\":268,\"activity\":330,\"chat\":682,\"varS\":\"268px\",\"varA\":\"330px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":268,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] both handles are role=separator, vertical, focusable, col-resize, with aria values",
+      "ok": true,
+      "detail": "[{\"role\":\"separator\",\"orient\":\"vertical\",\"tab\":0,\"cursor\":\"col-resize\",\"label\":true,\"now\":\"268\",\"min\":\"220\",\"max\":\"420\"},{\"role\":\"separator\",\"orient\":\"vertical\",\"tab\":0,\"cursor\":\"col-resize\",\"label\":true,\"now\":\"330\",\"min\":\"280\",\"max\":\"592\"}]"
+    },
+    {
+      "name": "[light] dragging the left handle +80px resizes the sidebar live (268 → 348) and on release (348)",
+      "ok": true,
+      "detail": "[348,348]"
+    },
+    {
+      "name": "[light] …and the width is persisted to settings.json (348)",
+      "ok": true,
+      "detail": "348/348"
+    },
+    {
+      "name": "[light] chat column shrank by the same amount (602px)",
+      "ok": true
+    },
+    {
+      "name": "[light] dragging far right clamps at the sidebar max (420 = 420)",
+      "ok": true,
+      "detail": "420"
+    },
+    {
+      "name": "[light] dragging far left clamps at the sidebar min (220 = 220)",
+      "ok": true,
+      "detail": "220"
+    },
+    {
+      "name": "[light] dragging the right handle LEFT grows the activity panel (330 → 440)",
+      "ok": true,
+      "detail": "[440,440]"
+    },
+    {
+      "name": "[light] activity panel clamps at its max (640 = 640) and leaves the chat ≥ 420 (420)",
+      "ok": true,
+      "detail": "{\"sidebar\":220,\"activity\":640,\"chat\":420,\"varS\":\"220px\",\"varA\":\"640px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":220,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] ArrowRight on the focused sidebar handle grows it 16px (→ 284), aria-valuenow follows, persisted",
+      "ok": true,
+      "detail": "[284,284]"
+    },
+    {
+      "name": "[light] Shift+ArrowLeft shrinks it 48px (→ 236)",
+      "ok": true,
+      "detail": "236"
+    },
+    {
+      "name": "[light] Home → minimum (220)",
+      "ok": true,
+      "detail": "220"
+    },
+    {
+      "name": "[light] End → maximum allowed (420)",
+      "ok": true,
+      "detail": "{\"sidebar\":420,\"activity\":330,\"chat\":530,\"varS\":\"420px\",\"varA\":\"330px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] ArrowLeft on the RIGHT handle grows the activity panel (346)",
+      "ok": true,
+      "detail": "346"
+    },
+    {
+      "name": "[light] aria-valuenow tracks the applied width (346)",
+      "ok": true,
+      "detail": "346 vs 346"
+    },
+    {
+      "name": "[light] double-click resets the sidebar to its default (268 = 268)",
+      "ok": true,
+      "detail": "[268,268]"
+    },
+    {
+      "name": "[light] the collapse button hides the left sidebar (width 0px), class + setting persisted",
+      "ok": true,
+      "detail": "[0,\"sidebar-collapsed\",false]"
+    },
+    {
+      "name": "[light] its resize handle is disabled while collapsed, and the reopen button appears",
+      "ok": true,
+      "detail": "{\"handle\":\"none\",\"toggle\":\"grid\"}"
+    },
+    {
+      "name": "[light] chat grew into the freed space (950px)",
+      "ok": true
+    },
+    {
+      "name": "[light] reopening restores the remembered width (268px)",
+      "ok": true,
+      "detail": "268"
+    },
+    {
+      "name": "[light] the panel's collapse button hides the right sidebar (width 0px), handle disabled, persisted",
+      "ok": true,
+      "detail": "[0,\"none\",false]"
+    },
+    {
+      "name": "[light] …and reopening it restores its width (330px) with the open tab still there (1)",
+      "ok": true,
+      "detail": "330px, 1 tabs"
+    },
+    {
+      "name": "[light] both sidebars can be collapsed at once (chat = 1280px of 1280)",
+      "ok": true,
+      "detail": "{\"sidebar\":0,\"activity\":0,\"chat\":1280,\"varS\":\"268px\",\"varA\":\"330px\",\"cls\":\"sidebar-collapsed activity-collapsed\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":false,\"activityOpen\":false,\"sidebarWidth\":268,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] at 1280px with prefs 420 + 640: chat is held at ≥ 420 (sidebar 349, activity 511, chat 420)",
+      "ok": true,
+      "detail": "{\"sidebar\":349,\"activity\":511,\"chat\":420,\"varS\":\"349px\",\"varA\":\"511px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] shrinking the window to 1000px re-clamps live (sidebar 249, activity 331, chat 420 ≥ 420)",
+      "ok": true,
+      "detail": "{\"sidebar\":249,\"activity\":331,\"chat\":420,\"varS\":\"249px\",\"varA\":\"331px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] …without overwriting the saved preference (420/640 unchanged)",
+      "ok": true
+    },
+    {
+      "name": "[light] at the 720px window minimum the sidebars sit at their minimums (220/280), chat 220px",
+      "ok": true,
+      "detail": "{\"sidebar\":220,\"activity\":280,\"chat\":220,\"varS\":\"220px\",\"varA\":\"280px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] growing back restores the preferred widths (sidebar 349, activity 511)",
+      "ok": true,
+      "detail": "{\"sidebar\":349,\"activity\":511,\"chat\":420,\"varS\":\"349px\",\"varA\":\"511px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] no renderer exceptions during the whole run",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "[light] before restart: user set sidebar 340px / activity 470px",
+      "ok": true,
+      "detail": "{\"s\":340,\"a\":470}"
+    },
+    {
+      "name": "[light] the app quit for real (graceful)",
+      "ok": true
+    },
+    {
+      "name": "[light] settings.json on disk holds the widths + open state",
+      "ok": true,
+      "detail": "{\"serverUrl\":\"http://127.0.0.1:8799\",\"token\":\"stub-token\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":340,\"activityWidth\":470,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800}}"
+    },
+    {
+      "name": "[light] AFTER RESTART: sidebar 340px / activity 470px restored (340 / 470)",
+      "ok": true,
+      "detail": "{\"s\":340,\"a\":470,\"cls\":\"\",\"paint\":{\"shown\":{\"sidebar\":340,\"activity\":470,\"cls\":\"\"},\"widths\":[{\"sidebar\":340,\"activity\":470,\"cls\":\"\"}]}}"
+    },
+    {
+      "name": "[light] first paint already has the saved widths (340/470), no default-width flash (widths seen: 340/470)",
+      "ok": true,
+      "detail": "{\"shown\":{\"sidebar\":340,\"activity\":470,\"cls\":\"\"},\"widths\":[{\"sidebar\":340,\"activity\":470,\"cls\":\"\"}]}"
+    },
+    {
+      "name": "[light] second state on disk: left collapsed, activity 400px",
+      "ok": true,
+      "detail": "{\"serverUrl\":\"http://127.0.0.1:8799\",\"token\":\"stub-token\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":false,\"activityOpen\":true,\"sidebarWidth\":340,\"activityWidth\":400,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800}}"
+    },
+    {
+      "name": "[light] AFTER RESTART #2: left sidebar still collapsed, activity 400px",
+      "ok": true,
+      "detail": "{\"s\":0,\"a\":400,\"cls\":\"sidebar-collapsed\",\"handle\":\"none\",\"paint\":{\"shown\":{\"sidebar\":0,\"activity\":400,\"cls\":\"sidebar-collapsed\"},\"widths\":[{\"sidebar\":0,\"activity\":400,\"cls\":\"sidebar-collapsed\"}]}}"
+    },
+    {
+      "name": "[light] …collapsed from the very first paint (sidebar-collapsed)",
+      "ok": true,
+      "detail": "{\"sidebar\":0,\"activity\":400,\"cls\":\"sidebar-collapsed\"}"
+    },
+    {
+      "name": "[light] expanding after the restart brings back the remembered sidebar width (340px)",
+      "ok": true,
+      "detail": "340"
+    },
+    {
+      "name": "[light] REAL 1000×700 window with prefs 420 + 640: chat held at 420px (≥ 420)",
+      "ok": true,
+      "detail": "{\"win\":[1000,700],\"s\":249,\"a\":331,\"c\":420,\"tabsFit\":true,\"headerFit\":true,\"tabTexts\":true}"
+    },
+    {
+      "name": "[light] the three header tabs still fit at that width (activity 331px)",
+      "ok": true,
+      "detail": "{\"win\":[1000,700],\"s\":249,\"a\":331,\"c\":420,\"tabsFit\":true,\"headerFit\":true,\"tabTexts\":true}"
+    },
+    {
+      "name": "[light] at the 280px minimum the Live / Tasks / Opened tabs and header still fit",
+      "ok": true,
+      "detail": "{\"a\":280,\"fit\":true,\"texts\":true,\"hf\":true}"
+    },
+    {
+      "name": "[light] @1000x700: real window is 1000px; 4 attachments -> 4 stacked tabs, the image really rendered (640x400)",
+      "ok": true,
+      "detail": "[1000,{\"tabs\":4,\"img\":\"640x400\"}]"
+    },
+    {
+      "name": "[light] @1000x700: opening auto-opened the right sidebar and the chat kept ≥ 420px (sidebar 259, activity 321, chat 420)",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":259,\"a\":321,\"c\":420,\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":268,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] @1000x700: the code preview renders the real file in monospace",
+      "ok": true,
+      "detail": "{\"start\":\"\\\"\\\"\\\"Tiny status server \",\"font\":\"ui-monospace\"}"
+    },
+    {
+      "name": "[light] @1000x700: dragging the right handle +60px shrinks the activity panel (280px), persisted (280)",
+      "ok": true,
+      "detail": "[280,280]"
+    },
+    {
+      "name": "[light] @1000x700: dragging the left handle +120px stops where the chat hits 420px (sidebar 300px, chat 420px)",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":300,\"a\":280,\"c\":420,\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] @1000x700: left sidebar collapsed (0px), chat 720px, persisted",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":0,\"a\":280,\"c\":720,\"cls\":\"sidebar-collapsed\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":false,\"activityOpen\":true,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] @1000x700: right sidebar collapsed (0px), left back at its remembered 300px, persisted",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":300,\"a\":0,\"c\":700,\"cls\":\"activity-collapsed\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":false,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[light] @1000x700: settings.json on disk before restart: 300/280, both open",
+      "ok": true,
+      "detail": "{\"serverUrl\":\"http://127.0.0.1:8799\",\"token\":\"stub-token\",\"theme\":\"light\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700}}"
+    },
+    {
+      "name": "[light] @1000x700: AFTER RESTART both restored (300/280) and first paint already correct (widths seen: 300/280)",
+      "ok": true,
+      "detail": "{\"s\":300,\"a\":280,\"paint\":{\"shown\":{\"sidebar\":300,\"activity\":280,\"cls\":\"\"},\"widths\":[{\"sidebar\":300,\"activity\":280,\"cls\":\"\"}]}}"
+    },
+    {
+      "name": "[light] @1000x700: AFTER RESTART #2 right sidebar still collapsed (0px), left 300px, collapsed from first paint",
+      "ok": true,
+      "detail": "{\"s\":300,\"a\":0,\"cls\":\"activity-collapsed\",\"paint\":{\"shown\":{\"sidebar\":300,\"activity\":0,\"cls\":\"activity-collapsed\"},\"widths\":[{\"sidebar\":300,\"activity\":0,\"cls\":\"activity-collapsed\"}]}}"
+    },
+    {
+      "name": "[light] @1000x700: no renderer exceptions",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "[dark] isolation: app read the stub URL out of the TEMP profile",
+      "ok": true,
+      "detail": "http://127.0.0.1:8799"
+    },
+    {
+      "name": "[dark] isolation: temp profile settings.json is the one in use",
+      "ok": true
+    },
+    {
+      "name": "[dark] app booted with no renderer exceptions",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "[dark] conversation shows 9 attachment chips (user + assistant)",
+      "ok": true,
+      "detail": "f-chart,f-notes,f-report,f-server,f-data,f-zip,f-heic,f-bin,f-log"
+    },
+    {
+      "name": "[dark] right sidebar starts collapsed, no Opened count",
+      "ok": true
+    },
+    {
+      "name": "[dark] image renders from a real fetched PNG (640x400)",
+      "ok": true
+    },
+    {
+      "name": "[dark] opening while collapsed auto-opens the sidebar (setting persisted)",
+      "ok": true
+    },
+    {
+      "name": "[dark] switches to the Opened tab and shows the panel",
+      "ok": true
+    },
+    {
+      "name": "[dark] header Clear is hidden on the Opened tab",
+      "ok": true,
+      "detail": "hidden"
+    },
+    {
+      "name": "[dark] metadata: name, type, size, dimensions",
+      "ok": true,
+      "detail": "PNG image · 7.9 KB · 640 × 400"
+    },
+    {
+      "name": "[dark] metadata: origin conversation + who + time",
+      "ok": true,
+      "detail": "FromQuarterly report reviewattached by you · 14:44Go to message"
+    },
+    {
+      "name": "[dark] the fetch went through the real /files/:id path with the bearer token",
+      "ok": true
+    },
+    {
+      "name": "[dark] 9 attachments -> 9 stacked tabs",
+      "ok": true,
+      "detail": "9"
+    },
+    {
+      "name": "[dark] re-clicking an open attachment reuses its tab (no duplicate)",
+      "ok": true,
+      "detail": "{\"n\":9,\"active\":\"f-chart::c-quarterly\",\"open\":9}"
+    },
+    {
+      "name": "[dark] open attachments are marked in the conversation",
+      "ok": true,
+      "detail": "9"
+    },
+    {
+      "name": "[dark] code viewer shows the real file, monospace, nowrap by default",
+      "ok": true,
+      "detail": "{\"start\":\"\\\"\\\"\\\"Tiny status server used in \",\"ws\":\"pre\",\"overflow\":true,\"font\":\"ui-monospace\",\"meta\":\"Python source · 1.0 KB · 28 lines\"}"
+    },
+    {
+      "name": "[dark] code metadata: language + size + line count",
+      "ok": true,
+      "detail": "Python source · 1.0 KB · 28 lines"
+    },
+    {
+      "name": "[dark] wrap toggle: pre-wrap, no horizontal overflow, aria-pressed",
+      "ok": true,
+      "detail": "{\"ws\":\"pre-wrap\",\"overflow\":false,\"pressed\":\"true\"}"
+    },
+    {
+      "name": "[dark] copy puts the whole file on the clipboard and confirms",
+      "ok": true,
+      "detail": "Copied"
+    },
+    {
+      "name": "[dark] markdown renders (heading, list, table, code block) with Rendered/Source toggle",
+      "ok": true,
+      "detail": "{\"h1\":true,\"table\":true,\"code\":true,\"li\":3,\"seg\":[\"Rendered\",\"Source\"]}"
+    },
+    {
+      "name": "[dark] markdown Source view shows the raw text",
+      "ok": true,
+      "detail": "# Q3 planning notes\n"
+    },
+    {
+      "name": "[dark] PDF is a document card with Open + Save as… (no iframe/embed/object anywhere)",
+      "ok": true,
+      "detail": "{\"title\":\"PDF document\",\"text\":\"PDFs open best in your default viewer.\",\"actions\":[\"Save as…\",\"Open in default app\"],\"embed\":0,\"meta\":\"PDF document · 851 B\"}"
+    },
+    {
+      "name": "[dark] PDF card metadata shows type + size",
+      "ok": true,
+      "detail": "PDF document · 851 B"
+    },
+    {
+      "name": "[dark] a card needs no download (no GET /files/f-report was made)",
+      "ok": true
+    },
+    {
+      "name": "[dark] zip: card with Save as… only (not openable externally)",
+      "ok": true,
+      "detail": "{\"actions\":[\"Save as…\"],\"title\":\"ZIP archive\"}"
+    },
+    {
+      "name": "[dark] unsupported image format is a card with an explanation",
+      "ok": true,
+      "detail": "{\"text\":\"This image format can’t be shown inline.\",\"actions\":[\"Save as…\",\"Open in default app\"]}"
+    },
+    {
+      "name": "[dark] main refuses to open a non-allowlisted type externally (real files:open IPC)",
+      "ok": true,
+      "detail": "{\"opened\":false,\"reason\":\"not-allowed\"}"
+    },
+    {
+      "name": "[dark] a path-traversal filename is neutralised (still refused)",
+      "ok": true,
+      "detail": "{\"opened\":false,\"reason\":\"not-allowed\"}"
+    },
+    {
+      "name": "[dark] 262 KB log: display truncated with an honest note",
+      "ok": true,
+      "detail": "{\"note\":\"Showing the first 200,000 of 258,361 characters. Copy and Save as… include everything.\",\"shown\":200000,\"meta\":\"Log file · 262.5 KB · 5,200 lines\"}"
+    },
+    {
+      "name": "[dark] …while Copy still copies the whole file (258361 chars)",
+      "ok": true,
+      "detail": "258361"
+    },
+    {
+      "name": "[dark] item from a second conversation stacks alongside (origin: Design review thread)",
+      "ok": true,
+      "detail": "{\"origin\":\"Design review thread\",\"n\":10}"
+    },
+    {
+      "name": "[dark] \"Go to message\" switches conversation, scrolls the chip into view and flashes it",
+      "ok": true,
+      "detail": "{\"title\":\"Quarterly report review\",\"active\":\"c-quarterly\",\"flash\":true,\"exFlash\":true,\"inView\":true}"
+    },
+    {
+      "name": "[dark] 24 opened items are capped at 12 tabs (LRU eviction)",
+      "ok": true,
+      "detail": "12"
+    },
+    {
+      "name": "[dark] the strip never wraps (one row, no vertical overflow) and scrolls sideways",
+      "ok": true,
+      "detail": "{\"n\":12,\"rows\":1,\"overflows\":true,\"taller\":false,\"activeInView\":true,\"fadeLeft\":true,\"first\":\"f-small-03::c-many\"}"
+    },
+    {
+      "name": "[dark] the active (newest) tab is scrolled into view, with a left edge fade",
+      "ok": true,
+      "detail": "{\"n\":12,\"rows\":1,\"overflows\":true,\"taller\":false,\"activeInView\":true,\"fadeLeft\":true,\"first\":\"f-small-03::c-many\"}"
+    },
+    {
+      "name": "[dark] the all-items menu lists every open tab",
+      "ok": true,
+      "detail": "{\"open\":true,\"items\":12}"
+    },
+    {
+      "name": "[dark] picking a far tab from the menu activates it and scrolls it into view",
+      "ok": true,
+      "detail": "{\"menuClosed\":true,\"key\":true,\"inView\":true}"
+    },
+    {
+      "name": "[dark] × closes one tab and a neighbour takes over",
+      "ok": true,
+      "detail": "{\"n\":11,\"hasActive\":true,\"gone\":null}"
+    },
+    {
+      "name": "[dark] middle-click closes a tab",
+      "ok": true,
+      "detail": "10"
+    },
+    {
+      "name": "[dark] header Clear is back on the Live tab",
+      "ok": true,
+      "detail": "visible"
+    },
+    {
+      "name": "[dark] Clear on Live leaves the opened tabs alone",
+      "ok": true,
+      "detail": "10"
+    },
+    {
+      "name": "[dark] Close all empties the panel, hides the count and clears the \"open\" cues",
+      "ok": true,
+      "detail": "{\"n\":0,\"barHidden\":true,\"empty\":true,\"badgeHidden\":true,\"chips\":0}"
+    },
+    {
+      "name": "palette dark: tab strip (.files-bar) rgb(19,18,15) is warm (R>G>B)",
+      "ok": true,
+      "detail": "19,18,15"
+    },
+    {
+      "name": "palette dark: active item tab (.ftab.active) rgb(23,22,19) is warm (R>G>B)",
+      "ok": true,
+      "detail": "23,22,19"
+    },
+    {
+      "name": "palette dark: preview pane header (.fv-head) rgb(23,22,19) is warm (R>G>B)",
+      "ok": true,
+      "detail": "23,22,19"
+    },
+    {
+      "name": "palette dark: origin row (.fv-origin) rgb(19,18,15) is warm (R>G>B)",
+      "ok": true,
+      "detail": "19,18,15"
+    },
+    {
+      "name": "palette dark: image stage margin (.fv-stage corner) rgb(29,27,23) is warm (R>G>B)",
+      "ok": true,
+      "detail": "29,27,23"
+    },
+    {
+      "name": "palette dark: Go to message button (.fv-jump) rgb(42,36,26) is warm (R>G>B)",
+      "ok": true,
+      "detail": "42,36,26"
+    },
+    {
+      "name": "palette dark: inactive item tab, hovered rgb(26,25,21) is warm (R>G>B)",
+      "ok": true,
+      "detail": "26,25,21"
+    },
+    {
+      "name": "palette dark: code preview surface (.fv-view) rgb(29,27,23) is warm (R>G>B)",
+      "ok": true,
+      "detail": "29,27,23"
+    },
+    {
+      "name": "palette dark: markdown preview surface (.fv-view) rgb(29,27,23) is warm (R>G>B)",
+      "ok": true,
+      "detail": "29,27,23"
+    },
+    {
+      "name": "palette dark: document card surface (.fv-view) rgb(29,27,23) is warm (R>G>B)",
+      "ok": true,
+      "detail": "29,27,23"
+    },
+    {
+      "name": "palette dark: document card icon tile (.fv-card-icon) rgb(23,22,19) is warm (R>G>B)",
+      "ok": true,
+      "detail": "23,22,19"
+    },
+    {
+      "name": "palette dark: left sidebar resize handle, idle rgb(14,13,11) is warm (R>G>B)",
+      "ok": true,
+      "detail": "14,13,11"
+    },
+    {
+      "name": "palette dark: left sidebar resize handle, hover rgb(80,65,42) is warm (R>G>B)",
+      "ok": true,
+      "detail": "80,65,42"
+    },
+    {
+      "name": "palette dark: left sidebar resize handle, dragging rgb(209,165,103) is warm (R>G>B)",
+      "ok": true,
+      "detail": "209,165,103"
+    },
+    {
+      "name": "palette dark: right sidebar resize handle, idle rgb(14,13,11) is warm (R>G>B)",
+      "ok": true,
+      "detail": "14,13,11"
+    },
+    {
+      "name": "palette dark: right sidebar resize handle, hover rgb(80,65,42) is warm (R>G>B)",
+      "ok": true,
+      "detail": "80,65,42"
+    },
+    {
+      "name": "palette dark: right sidebar resize handle, dragging rgb(209,165,103) is warm (R>G>B)",
+      "ok": true,
+      "detail": "209,165,103"
+    },
+    {
+      "name": "[dark] defaults match the stylesheet: sidebar 268px / activity 330px",
+      "ok": true,
+      "detail": "{\"sidebar\":268,\"activity\":330,\"chat\":682,\"varS\":\"268px\",\"varA\":\"330px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":268,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] both handles are role=separator, vertical, focusable, col-resize, with aria values",
+      "ok": true,
+      "detail": "[{\"role\":\"separator\",\"orient\":\"vertical\",\"tab\":0,\"cursor\":\"col-resize\",\"label\":true,\"now\":\"268\",\"min\":\"220\",\"max\":\"420\"},{\"role\":\"separator\",\"orient\":\"vertical\",\"tab\":0,\"cursor\":\"col-resize\",\"label\":true,\"now\":\"330\",\"min\":\"280\",\"max\":\"592\"}]"
+    },
+    {
+      "name": "[dark] dragging the left handle +80px resizes the sidebar live (268 → 348) and on release (348)",
+      "ok": true,
+      "detail": "[348,348]"
+    },
+    {
+      "name": "[dark] …and the width is persisted to settings.json (348)",
+      "ok": true,
+      "detail": "348/348"
+    },
+    {
+      "name": "[dark] chat column shrank by the same amount (602px)",
+      "ok": true
+    },
+    {
+      "name": "[dark] dragging far right clamps at the sidebar max (420 = 420)",
+      "ok": true,
+      "detail": "420"
+    },
+    {
+      "name": "[dark] dragging far left clamps at the sidebar min (220 = 220)",
+      "ok": true,
+      "detail": "220"
+    },
+    {
+      "name": "[dark] dragging the right handle LEFT grows the activity panel (330 → 440)",
+      "ok": true,
+      "detail": "[440,440]"
+    },
+    {
+      "name": "[dark] activity panel clamps at its max (640 = 640) and leaves the chat ≥ 420 (420)",
+      "ok": true,
+      "detail": "{\"sidebar\":220,\"activity\":640,\"chat\":420,\"varS\":\"220px\",\"varA\":\"640px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":220,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] ArrowRight on the focused sidebar handle grows it 16px (→ 284), aria-valuenow follows, persisted",
+      "ok": true,
+      "detail": "[284,284]"
+    },
+    {
+      "name": "[dark] Shift+ArrowLeft shrinks it 48px (→ 236)",
+      "ok": true,
+      "detail": "236"
+    },
+    {
+      "name": "[dark] Home → minimum (220)",
+      "ok": true,
+      "detail": "220"
+    },
+    {
+      "name": "[dark] End → maximum allowed (420)",
+      "ok": true,
+      "detail": "{\"sidebar\":420,\"activity\":330,\"chat\":530,\"varS\":\"420px\",\"varA\":\"330px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] ArrowLeft on the RIGHT handle grows the activity panel (346)",
+      "ok": true,
+      "detail": "346"
+    },
+    {
+      "name": "[dark] aria-valuenow tracks the applied width (346)",
+      "ok": true,
+      "detail": "346 vs 346"
+    },
+    {
+      "name": "[dark] double-click resets the sidebar to its default (268 = 268)",
+      "ok": true,
+      "detail": "[268,268]"
+    },
+    {
+      "name": "[dark] the collapse button hides the left sidebar (width 0px), class + setting persisted",
+      "ok": true,
+      "detail": "[0,\"sidebar-collapsed\",false]"
+    },
+    {
+      "name": "[dark] its resize handle is disabled while collapsed, and the reopen button appears",
+      "ok": true,
+      "detail": "{\"handle\":\"none\",\"toggle\":\"grid\"}"
+    },
+    {
+      "name": "[dark] chat grew into the freed space (950px)",
+      "ok": true
+    },
+    {
+      "name": "[dark] reopening restores the remembered width (268px)",
+      "ok": true,
+      "detail": "268"
+    },
+    {
+      "name": "[dark] the panel's collapse button hides the right sidebar (width 0px), handle disabled, persisted",
+      "ok": true,
+      "detail": "[0,\"none\",false]"
+    },
+    {
+      "name": "[dark] …and reopening it restores its width (330px) with the open tab still there (1)",
+      "ok": true,
+      "detail": "330px, 1 tabs"
+    },
+    {
+      "name": "[dark] both sidebars can be collapsed at once (chat = 1280px of 1280)",
+      "ok": true,
+      "detail": "{\"sidebar\":0,\"activity\":0,\"chat\":1280,\"varS\":\"268px\",\"varA\":\"330px\",\"cls\":\"sidebar-collapsed activity-collapsed\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":false,\"activityOpen\":false,\"sidebarWidth\":268,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] at 1280px with prefs 420 + 640: chat is held at ≥ 420 (sidebar 349, activity 511, chat 420)",
+      "ok": true,
+      "detail": "{\"sidebar\":349,\"activity\":511,\"chat\":420,\"varS\":\"349px\",\"varA\":\"511px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] shrinking the window to 1000px re-clamps live (sidebar 249, activity 331, chat 420 ≥ 420)",
+      "ok": true,
+      "detail": "{\"sidebar\":249,\"activity\":331,\"chat\":420,\"varS\":\"249px\",\"varA\":\"331px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] …without overwriting the saved preference (420/640 unchanged)",
+      "ok": true
+    },
+    {
+      "name": "[dark] at the 720px window minimum the sidebars sit at their minimums (220/280), chat 220px",
+      "ok": true,
+      "detail": "{\"sidebar\":220,\"activity\":280,\"chat\":220,\"varS\":\"220px\",\"varA\":\"280px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] growing back restores the preferred widths (sidebar 349, activity 511)",
+      "ok": true,
+      "detail": "{\"sidebar\":349,\"activity\":511,\"chat\":420,\"varS\":\"349px\",\"varA\":\"511px\",\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":420,\"activityWidth\":640,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] no renderer exceptions during the whole run",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "[dark] before restart: user set sidebar 340px / activity 470px",
+      "ok": true,
+      "detail": "{\"s\":340,\"a\":470}"
+    },
+    {
+      "name": "[dark] the app quit for real (graceful)",
+      "ok": true
+    },
+    {
+      "name": "[dark] settings.json on disk holds the widths + open state",
+      "ok": true,
+      "detail": "{\"serverUrl\":\"http://127.0.0.1:8799\",\"token\":\"stub-token\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":340,\"activityWidth\":470,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800}}"
+    },
+    {
+      "name": "[dark] AFTER RESTART: sidebar 340px / activity 470px restored (340 / 470)",
+      "ok": true,
+      "detail": "{\"s\":340,\"a\":470,\"cls\":\"\",\"paint\":{\"shown\":{\"sidebar\":340,\"activity\":470,\"cls\":\"\"},\"widths\":[{\"sidebar\":340,\"activity\":470,\"cls\":\"\"}]}}"
+    },
+    {
+      "name": "[dark] first paint already has the saved widths (340/470), no default-width flash (widths seen: 340/470)",
+      "ok": true,
+      "detail": "{\"shown\":{\"sidebar\":340,\"activity\":470,\"cls\":\"\"},\"widths\":[{\"sidebar\":340,\"activity\":470,\"cls\":\"\"}]}"
+    },
+    {
+      "name": "[dark] second state on disk: left collapsed, activity 400px",
+      "ok": true,
+      "detail": "{\"serverUrl\":\"http://127.0.0.1:8799\",\"token\":\"stub-token\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":false,\"activityOpen\":true,\"sidebarWidth\":340,\"activityWidth\":400,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"x\":95,\"y\":33,\"width\":1280,\"height\":800}}"
+    },
+    {
+      "name": "[dark] AFTER RESTART #2: left sidebar still collapsed, activity 400px",
+      "ok": true,
+      "detail": "{\"s\":0,\"a\":400,\"cls\":\"sidebar-collapsed\",\"handle\":\"none\",\"paint\":{\"shown\":{\"sidebar\":0,\"activity\":400,\"cls\":\"sidebar-collapsed\"},\"widths\":[{\"sidebar\":0,\"activity\":400,\"cls\":\"sidebar-collapsed\"}]}}"
+    },
+    {
+      "name": "[dark] …collapsed from the very first paint (sidebar-collapsed)",
+      "ok": true,
+      "detail": "{\"sidebar\":0,\"activity\":400,\"cls\":\"sidebar-collapsed\"}"
+    },
+    {
+      "name": "[dark] expanding after the restart brings back the remembered sidebar width (340px)",
+      "ok": true,
+      "detail": "340"
+    },
+    {
+      "name": "[dark] REAL 1000×700 window with prefs 420 + 640: chat held at 420px (≥ 420)",
+      "ok": true,
+      "detail": "{\"win\":[1000,700],\"s\":249,\"a\":331,\"c\":420,\"tabsFit\":true,\"headerFit\":true,\"tabTexts\":true}"
+    },
+    {
+      "name": "[dark] the three header tabs still fit at that width (activity 331px)",
+      "ok": true,
+      "detail": "{\"win\":[1000,700],\"s\":249,\"a\":331,\"c\":420,\"tabsFit\":true,\"headerFit\":true,\"tabTexts\":true}"
+    },
+    {
+      "name": "[dark] at the 280px minimum the Live / Tasks / Opened tabs and header still fit",
+      "ok": true,
+      "detail": "{\"a\":280,\"fit\":true,\"texts\":true,\"hf\":true}"
+    },
+    {
+      "name": "[dark] @1000x700: real window is 1000px; 4 attachments -> 4 stacked tabs, the image really rendered (640x400)",
+      "ok": true,
+      "detail": "[1000,{\"tabs\":4,\"img\":\"640x400\"}]"
+    },
+    {
+      "name": "[dark] @1000x700: opening auto-opened the right sidebar and the chat kept ≥ 420px (sidebar 259, activity 321, chat 420)",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":259,\"a\":321,\"c\":420,\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":268,\"activityWidth\":330,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] @1000x700: the code preview renders the real file in monospace",
+      "ok": true,
+      "detail": "{\"start\":\"\\\"\\\"\\\"Tiny status server \",\"font\":\"ui-monospace\"}"
+    },
+    {
+      "name": "[dark] @1000x700: dragging the right handle +60px shrinks the activity panel (280px), persisted (280)",
+      "ok": true,
+      "detail": "[280,280]"
+    },
+    {
+      "name": "[dark] @1000x700: dragging the left handle +120px stops where the chat hits 420px (sidebar 300px, chat 420px)",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":300,\"a\":280,\"c\":420,\"cls\":\"\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] @1000x700: left sidebar collapsed (0px), chat 720px, persisted",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":0,\"a\":280,\"c\":720,\"cls\":\"sidebar-collapsed\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":false,\"activityOpen\":true,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] @1000x700: right sidebar collapsed (0px), left back at its remembered 300px, persisted",
+      "ok": true,
+      "detail": "{\"win\":1000,\"s\":300,\"a\":0,\"c\":700,\"cls\":\"activity-collapsed\",\"saved\":{\"serverUrl\":\"http://127.0.0.1:8799\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":false,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700},\"tokenSet\":true,\"tokenHint\":\"oken\"}}"
+    },
+    {
+      "name": "[dark] @1000x700: settings.json on disk before restart: 300/280, both open",
+      "ok": true,
+      "detail": "{\"serverUrl\":\"http://127.0.0.1:8799\",\"token\":\"stub-token\",\"theme\":\"dark\",\"fontSize\":15,\"sidebarOpen\":true,\"activityOpen\":true,\"sidebarWidth\":300,\"activityWidth\":280,\"layoutVersion\":1,\"lastConversationId\":\"c-quarterly\",\"mode\":\"chat\",\"window\":{\"width\":1000,\"height\":700}}"
+    },
+    {
+      "name": "[dark] @1000x700: AFTER RESTART both restored (300/280) and first paint already correct (widths seen: 300/280)",
+      "ok": true,
+      "detail": "{\"s\":300,\"a\":280,\"paint\":{\"shown\":{\"sidebar\":300,\"activity\":280,\"cls\":\"\"},\"widths\":[{\"sidebar\":300,\"activity\":280,\"cls\":\"\"}]}}"
+    },
+    {
+      "name": "[dark] @1000x700: AFTER RESTART #2 right sidebar still collapsed (0px), left 300px, collapsed from first paint",
+      "ok": true,
+      "detail": "{\"s\":300,\"a\":0,\"cls\":\"activity-collapsed\",\"paint\":{\"shown\":{\"sidebar\":300,\"activity\":0,\"cls\":\"activity-collapsed\"},\"widths\":[{\"sidebar\":300,\"activity\":0,\"cls\":\"activity-collapsed\"}]}}"
+    },
+    {
+      "name": "[dark] @1000x700: no renderer exceptions",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "the REAL profiles (aanya / aanya-dev / aanya-desktop) were not touched",
+      "ok": true,
+      "detail": "[{\"aanya\":\"1790286271735.3765:327\",\"aanya-dev\":\"1790294544496.8586:366\",\"aanya-desktop\":\"1790251401562.4658:368\"},{\"aanya\":\"1790286271735.3765:327\",\"aanya-dev\":\"1790294544496.8586:366\",\"aanya-desktop\":\"1790251401562.4658:368\"}]"
+    },
+    {
+      "name": "nothing left listening on the CDP port 9341 or stub port 8799",
+      "ok": true
+    },
+    {
+      "name": "temp profile directory removed",
+      "ok": true
+    }
+  ],
+  "palette": [
+    {
+      "theme": "light",
+      "surface": "tab strip (.files-bar)",
+      "rgb": [
+        238,
+        235,
+        226
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 951,
+        "top": 48,
+        "width": 329,
+        "height": 41
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "active item tab (.ftab.active)",
+      "rgb": [
+        251,
+        249,
+        244
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 962,
+        "top": 60,
+        "width": 109,
+        "height": 26
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "preview pane header (.fv-head)",
+      "rgb": [
+        251,
+        249,
+        244
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 951,
+        "top": 89,
+        "width": 329,
+        "height": 56
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "origin row (.fv-origin)",
+      "rgb": [
+        238,
+        235,
+        226
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 967,
+        "top": 147,
+        "width": 297,
+        "height": 80
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "image stage margin (.fv-stage corner)",
+      "rgb": [
+        242,
+        239,
+        231
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 968,
+        "top": 278,
+        "width": 6,
+        "height": 6
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "Go to message button (.fv-jump)",
+      "rgb": [
+        230,
+        222,
+        208
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 980,
+        "top": 197,
+        "width": 119,
+        "height": 22
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "inactive item tab, hovered",
+      "rgb": [
+        236,
+        232,
+        221
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 1079,
+        "top": 60,
+        "width": 106,
+        "height": 26
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "code preview surface (.fv-view)",
+      "rgb": [
+        242,
+        239,
+        231
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 965,
+        "top": 275,
+        "width": 301,
+        "height": 511
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "markdown preview surface (.fv-view)",
+      "rgb": [
+        242,
+        239,
+        231
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 965,
+        "top": 309,
+        "width": 301,
+        "height": 477
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "document card surface (.fv-view)",
+      "rgb": [
+        242,
+        239,
+        231
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 965,
+        "top": 239,
+        "width": 301,
+        "height": 547
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "document card icon tile (.fv-card-icon)",
+      "rgb": [
+        251,
+        249,
+        244
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 1090,
+        "top": 435,
+        "width": 52,
+        "height": 52
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "left sidebar resize handle, idle",
+      "rgb": [
+        244,
+        242,
+        235
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 268,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "left sidebar resize handle, hover",
+      "rgb": [
+        215,
+        195,
+        171
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 268,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "left sidebar resize handle, dragging",
+      "rgb": [
+        159,
+        103,
+        47
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 268,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "right sidebar resize handle, idle",
+      "rgb": [
+        244,
+        242,
+        235
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 949,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "right sidebar resize handle, hover",
+      "rgb": [
+        215,
+        195,
+        171
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 949,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "light",
+      "surface": "right sidebar resize handle, dragging",
+      "rgb": [
+        159,
+        103,
+        47
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 949,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "tab strip (.files-bar)",
+      "rgb": [
+        19,
+        18,
+        15
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 951,
+        "top": 48,
+        "width": 329,
+        "height": 41
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "active item tab (.ftab.active)",
+      "rgb": [
+        23,
+        22,
+        19
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 962,
+        "top": 60,
+        "width": 109,
+        "height": 26
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "preview pane header (.fv-head)",
+      "rgb": [
+        23,
+        22,
+        19
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 951,
+        "top": 89,
+        "width": 329,
+        "height": 56
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "origin row (.fv-origin)",
+      "rgb": [
+        19,
+        18,
+        15
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 967,
+        "top": 147,
+        "width": 297,
+        "height": 80
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "image stage margin (.fv-stage corner)",
+      "rgb": [
+        29,
+        27,
+        23
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 968,
+        "top": 278,
+        "width": 6,
+        "height": 6
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "Go to message button (.fv-jump)",
+      "rgb": [
+        42,
+        36,
+        26
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 980,
+        "top": 197,
+        "width": 119,
+        "height": 22
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "inactive item tab, hovered",
+      "rgb": [
+        26,
+        25,
+        21
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 1079,
+        "top": 60,
+        "width": 106,
+        "height": 26
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "code preview surface (.fv-view)",
+      "rgb": [
+        29,
+        27,
+        23
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 965,
+        "top": 275,
+        "width": 301,
+        "height": 511
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "markdown preview surface (.fv-view)",
+      "rgb": [
+        29,
+        27,
+        23
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 965,
+        "top": 309,
+        "width": 301,
+        "height": 477
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "document card surface (.fv-view)",
+      "rgb": [
+        29,
+        27,
+        23
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 965,
+        "top": 239,
+        "width": 301,
+        "height": 547
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "document card icon tile (.fv-card-icon)",
+      "rgb": [
+        23,
+        22,
+        19
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 1090,
+        "top": 435,
+        "width": 52,
+        "height": 52
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "left sidebar resize handle, idle",
+      "rgb": [
+        14,
+        13,
+        11
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 268,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "left sidebar resize handle, hover",
+      "rgb": [
+        80,
+        65,
+        42
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 268,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "left sidebar resize handle, dragging",
+      "rgb": [
+        209,
+        165,
+        103
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 268,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "right sidebar resize handle, idle",
+      "rgb": [
+        14,
+        13,
+        11
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 949,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "right sidebar resize handle, hover",
+      "rgb": [
+        80,
+        65,
+        42
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 949,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    },
+    {
+      "theme": "dark",
+      "surface": "right sidebar resize handle, dragging",
+      "rgb": [
+        209,
+        165,
+        103
+      ],
+      "warm": true,
+      "dpr": 2,
+      "cssRect": {
+        "left": 949,
+        "top": 300,
+        "width": 1,
+        "height": 200
+      }
+    }
+  ],
+  "screenshots": [
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-01-tabs-image-light.png",
+      "tag": "tabs + image preview",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-02-code-wrapped-light.png",
+      "tag": "code viewer, wrap on",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-03-markdown-rendered-light.png",
+      "tag": "markdown rendered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-04-pdf-card-light.png",
+      "tag": "PDF document card",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-05-jump-to-message-light.png",
+      "tag": "jumped back to the originating message",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-06-many-tabs-menu-light.png",
+      "tag": "12 tabs, overflow menu open",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-13-palette-image-light.png",
+      "tag": "palette: image tab",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-14-palette-hover-tab-light.png",
+      "tag": "palette: inactive tab hovered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-15-palette-code-light.png",
+      "tag": "palette: code tab",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-16-palette-markdown-light.png",
+      "tag": "palette: markdown tab",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-17-palette-card-light.png",
+      "tag": "palette: document card",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-idle-left-light.png",
+      "tag": "palette: left sidebar handle idle",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-hover-left-light.png",
+      "tag": "palette: left sidebar handle hovered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-drag-left-light.png",
+      "tag": "palette: left sidebar handle dragging",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-idle-right-light.png",
+      "tag": "palette: right sidebar handle idle",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-hover-right-light.png",
+      "tag": "palette: right sidebar handle hovered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-drag-right-light.png",
+      "tag": "palette: right sidebar handle dragging",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-07-drag-resize-light.png",
+      "tag": "mid-drag",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-08-collapsed-left-light.png",
+      "tag": "left sidebar collapsed",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-09-collapsed-right-light.png",
+      "tag": "right sidebar collapsed",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-10-clamped-1000-light.png",
+      "tag": "window shrunk to 1000px, both sidebars wide",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-11-restored-widths-light.png",
+      "tag": "after a real restart: custom widths restored",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-12-restored-collapsed-left-light.png",
+      "tag": "after a real restart: left collapsed, right 400px",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-19-narrow-1000x700-tabs-light.png",
+      "tag": "real 1000x700 window with tabs",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-20-tabs-image-1000x700-light.png",
+      "tag": "1000x700: stacked tabs, image preview",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-21-code-1000x700-light.png",
+      "tag": "1000x700: code preview",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-22-drag-resize-1000x700-light.png",
+      "tag": "mid-drag",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-23-collapsed-left-1000x700-light.png",
+      "tag": "1000x700: left sidebar collapsed",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-24-collapsed-right-1000x700-light.png",
+      "tag": "1000x700: right sidebar collapsed",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-25-restored-1000x700-light.png",
+      "tag": "1000x700: restored after a real restart",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-26-restored-collapsed-right-1000x700-light.png",
+      "tag": "1000x700: right collapsed, restored after a real restart",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-01-tabs-image-dark.png",
+      "tag": "tabs + image preview",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-02-code-wrapped-dark.png",
+      "tag": "code viewer, wrap on",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-03-markdown-rendered-dark.png",
+      "tag": "markdown rendered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-04-pdf-card-dark.png",
+      "tag": "PDF document card",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-05-jump-to-message-dark.png",
+      "tag": "jumped back to the originating message",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-06-many-tabs-menu-dark.png",
+      "tag": "12 tabs, overflow menu open",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-13-palette-image-dark.png",
+      "tag": "palette: image tab",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-14-palette-hover-tab-dark.png",
+      "tag": "palette: inactive tab hovered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-15-palette-code-dark.png",
+      "tag": "palette: code tab",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-16-palette-markdown-dark.png",
+      "tag": "palette: markdown tab",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-17-palette-card-dark.png",
+      "tag": "palette: document card",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-idle-left-dark.png",
+      "tag": "palette: left sidebar handle idle",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-hover-left-dark.png",
+      "tag": "palette: left sidebar handle hovered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-drag-left-dark.png",
+      "tag": "palette: left sidebar handle dragging",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-idle-right-dark.png",
+      "tag": "palette: right sidebar handle idle",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-hover-right-dark.png",
+      "tag": "palette: right sidebar handle hovered",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-18-palette-handle-drag-right-dark.png",
+      "tag": "palette: right sidebar handle dragging",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-07-drag-resize-dark.png",
+      "tag": "mid-drag",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-08-collapsed-left-dark.png",
+      "tag": "left sidebar collapsed",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-09-collapsed-right-dark.png",
+      "tag": "right sidebar collapsed",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-10-clamped-1000-dark.png",
+      "tag": "window shrunk to 1000px, both sidebars wide",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-11-restored-widths-dark.png",
+      "tag": "after a real restart: custom widths restored",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-12-restored-collapsed-left-dark.png",
+      "tag": "after a real restart: left collapsed, right 400px",
+      "size": "1280x800"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-19-narrow-1000x700-tabs-dark.png",
+      "tag": "real 1000x700 window with tabs",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-20-tabs-image-1000x700-dark.png",
+      "tag": "1000x700: stacked tabs, image preview",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-21-code-1000x700-dark.png",
+      "tag": "1000x700: code preview",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-22-drag-resize-1000x700-dark.png",
+      "tag": "mid-drag",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-23-collapsed-left-1000x700-dark.png",
+      "tag": "1000x700: left sidebar collapsed",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-24-collapsed-right-1000x700-dark.png",
+      "tag": "1000x700: right sidebar collapsed",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-25-restored-1000x700-dark.png",
+      "tag": "1000x700: restored after a real restart",
+      "size": "1000x700"
+    },
+    {
+      "file": "../../../../../../tmp/aanya-shots/sbx-26-restored-collapsed-right-1000x700-dark.png",
+      "tag": "1000x700: right collapsed, restored after a real restart",
+      "size": "1000x700"
+    }
+  ],
+  "notes": [],
+  "isolatedHome": "/private/var/folders/35/z09fjgcd3mj9kcdvhq2nz_7h0000gn/T/aanya-verify-GJwUGc",
+  "stubRequests": 198,
+  "stubFilesRequested": [
+    "/files/f-chart",
+    "/files/f-notes",
+    "/files/f-server",
+    "/files/f-data",
+    "/files/f-log",
+    "/files/f-bin",
+    "/files/f-mock",
+    "/files/f-small-01",
+    "/files/f-small-02",
+    "/files/f-small-03",
+    "/files/f-small-04",
+    "/files/f-small-05",
+    "/files/f-small-06",
+    "/files/f-small-07",
+    "/files/f-small-08",
+    "/files/f-small-09",
+    "/files/f-small-10",
+    "/files/f-small-11",
+    "/files/f-small-12",
+    "/files/f-small-13",
+    "/files/f-small-14"
+  ]
+}

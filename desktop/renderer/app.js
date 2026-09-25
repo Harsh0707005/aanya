@@ -109,8 +109,19 @@
     wireProfile();
     wireAttachments();
     wireWalkthrough();
+    AanyaFiles.init({
+      toast,
+      fmtClock,
+      onNeedPanel: showOpenedTab,
+      onCountChange: onOpenedCountChange,
+      conversationTitle,
+      jumpToOrigin,
+    });
 
     state.settings = await window.aanya.settingsGet();
+    // Init after the FIRST settings load and before #app is ever shown, so the
+    // persisted widths are on the very first paint (no flash of default width).
+    AanyaSidebars.init({ getSettings: () => state.settings, applySettings });
     applySettings(state.settings);
 
     const auth = await window.aanya.authStatus();
@@ -207,6 +218,7 @@
     state.activityUnread = 0;
     state.appBooted = false;
     clearStaged(); // revokes any pending preview object URLs too
+    AanyaFiles.reset(); // and every opened preview: the next user must never see them
 
     for (const [, stream] of state.streams) {
       if (stream && stream.requestId) {
@@ -367,6 +379,7 @@
     document.documentElement.style.setProperty('--font-chat', (s.fontSize || 15) + 'px');
     document.getElementById('app').classList.toggle('sidebar-collapsed', !s.sidebarOpen);
     document.getElementById('app').classList.toggle('activity-collapsed', !s.activityOpen);
+    if (window.AanyaSidebars) AanyaSidebars.apply();
     applyTheme(s.theme);
   }
 
@@ -696,6 +709,11 @@
 
     $('#tab-live').addEventListener('click', () => setActivityTab('live'));
     $('#tab-tasks').addEventListener('click', () => setActivityTab('tasks'));
+    $('#tab-files').addEventListener('click', () => setActivityTab('files'));
+    $('#btn-sidebar-collapse').innerHTML = Icons.sidebar(16);
+    $('#btn-activity-collapse').innerHTML = Icons.sidebar(16);
+    $('#btn-sidebar-collapse').addEventListener('click', () => toggleSidebar());
+    $('#btn-activity-collapse').addEventListener('click', () => toggleActivity());
 
     const input = $('#composer-input');
     input.addEventListener('input', () => {
@@ -1744,6 +1762,7 @@
     const wrap = document.createElement('div');
     wrap.className = 'exchange';
     wrap.dataset.exchangeId = m.id || '';
+    wrap.dataset.createdAt = m.created_at || '';
 
     // User bubble
     if (m.query) {
@@ -1754,7 +1773,7 @@
       bubble.textContent = AanyaMarkdown.stripAttachedFileBlocks(m.query);
       user.appendChild(bubble);
       if (m.user_attachments && m.user_attachments.length) {
-        user.appendChild(attachChips(m.user_attachments));
+        user.appendChild(attachChips(m.user_attachments, 'user'));
       }
       const meta = document.createElement('div');
       meta.className = 'msg-meta';
@@ -1820,7 +1839,7 @@
     }
 
     if (m.attachments && m.attachments.length) {
-      asst.appendChild(attachChips(m.attachments));
+      asst.appendChild(attachChips(m.attachments, 'assistant'));
     }
     asst.appendChild(assistantTime(m.created_at));
 
@@ -1876,42 +1895,123 @@
     return panel;
   }
 
-  function attachChips(list) {
+  // A conversation's attachment chips. Clicking one opens it as a tab in the
+  // right sidebar's "Opened" panel (renderer/files-panel.js) — a real preview,
+  // not a toast. `side` is who the file belongs to: 'user' (they attached it)
+  // or 'assistant' (aanya shared it).
+  function attachChips(list, side) {
     const row = document.createElement('div');
     row.className = 'attach-chips';
+    const V = window.AanyaViewer;
+    const open = AanyaFiles.openKeys();
     for (const a of list) {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'attach-chip';
-      chip.textContent = `${a.filename || 'file'}${a.size ? ' · ' + formatSize(a.size) : ''}`;
-      chip.addEventListener('click', () => fetchFile(a.id));
+      chip.dataset.fileId = a.id || '';
+      const info = V.resolveViewer({ filename: a.filename, contentType: a.content_type || a.contentType });
+      const ico = document.createElement('span');
+      ico.className = 'attach-chip-ico';
+      ico.innerHTML = Icons[{
+        image: 'fileImage', pdf: 'filePdf', archive: 'fileArchive', code: 'fileCode', text: 'fileText', generic: 'fileGeneric',
+      }[info.iconKind] || 'fileGeneric'](14);
+      const label = document.createElement('span');
+      label.className = 'attach-chip-label';
+      label.textContent = `${a.filename || 'file'}${a.size ? ' · ' + formatSize(a.size) : ''}`;
+      chip.append(ico, label);
+      chip.title = 'Open in the side panel';
+      if (open.has(V.tabKey(a.id, state.currentId))) chip.classList.add('is-open');
+      chip.addEventListener('click', () => openAttachment(a, chip, side || 'user'));
       row.appendChild(chip);
     }
     return row;
   }
 
   function formatSize(n) {
-    if (n < 1024) return n + ' B';
-    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return AanyaViewer.formatBytes(n);
   }
 
-  async function fetchFile(fileId) {
-    try {
-      const res = await window.aanya.filesFetch({ fileId });
-      if (res.tooLarge) {
-        toast('File too large — use Save dialog');
-        return;
-      }
-      if (res.contentType && res.contentType.startsWith('image/')) {
-        // simple lightbox via new window denied — show in toast note
-        toast(`Image: ${res.filename} (${formatSize(res.size)})`);
-        // Could open data URL via openExternal — skip for security; download via save already handled for large
-      } else {
-        toast(`Fetched ${res.filename}`);
-      }
-    } catch (err) {
-      toast(err.message || 'Fetch failed');
+  function openAttachment(a, chip, side) {
+    if (!a || !a.id) {
+      toast('This attachment can’t be opened');
+      return;
+    }
+    const exchange = chip && chip.closest('.exchange');
+    AanyaFiles.open({
+      fileId: a.id,
+      filename: a.filename || 'file',
+      size: a.size,
+      contentType: a.content_type || a.contentType || '',
+      conversationId: state.currentId,
+      exchangeId: exchange ? exchange.dataset.exchangeId || '' : '',
+      side,
+      createdAt: exchange ? exchange.dataset.createdAt || '' : '',
+    });
+  }
+
+  /** Opening from the chat must reveal the panel: expand it if collapsed, switch to "Opened". */
+  function showOpenedTab() {
+    setActivityTab('files');
+    if (state.settings && !state.settings.activityOpen) {
+      window.aanya.settingsSet({ activityOpen: true }).then((s) => {
+        applySettings(s);
+        state.activityUnread = 0;
+        updateActivityBadge();
+        AanyaFiles.refresh();
+      });
+    }
+  }
+
+  function onOpenedCountChange(n) {
+    const c = $('#tab-files-count');
+    if (c) {
+      c.hidden = n === 0;
+      c.textContent = String(n);
+    }
+    markOpenChips();
+  }
+
+  /** Chips whose file has a tab open in the side panel get a quiet "open" cue. */
+  function markOpenChips() {
+    const V = window.AanyaViewer;
+    const open = AanyaFiles.openKeys();
+    for (const chip of $$('.attach-chip')) {
+      chip.classList.toggle('is-open', open.has(V.tabKey(chip.dataset.fileId, state.currentId)));
+    }
+  }
+
+  function conversationTitle(id) {
+    const c = state.conversations.find((x) => x.id === id);
+    if (c && c.title) return c.title;
+    if (id === state.currentId) return $('#chat-title').textContent || 'Conversation';
+    return 'Conversation';
+  }
+
+  /** "Go to message": switch to the file's conversation, scroll to its chip and flash it. */
+  async function jumpToOrigin(tab) {
+    if (document.getElementById('app').classList.contains('mode-office')) toggleOffice(false);
+    if (state.currentId !== tab.conversationId) {
+      await openConversation(tab.conversationId);
+      if (state.currentId !== tab.conversationId) return; // navigated away while loading
+    }
+    const chips = $$('.attach-chip').filter((c) => c.dataset.fileId === tab.fileId);
+    const chip = chips.find((c) => {
+      const ex = c.closest('.exchange');
+      return tab.exchangeId && ex && ex.dataset.exchangeId === tab.exchangeId;
+    }) || chips[0];
+    if (!chip) {
+      toast('That message isn’t in this conversation any more');
+      return;
+    }
+    const exchange = chip.closest('.exchange');
+    chip.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    for (const n of [chip, exchange]) {
+      if (!n) continue;
+      const cls = n === chip ? 'flash' : 'jump-flash';
+      n.classList.remove(cls);
+      void n.offsetWidth;
+      n.classList.add(cls);
+      setTimeout(() => n.classList.remove(cls), 2400);
     }
   }
 
@@ -2277,6 +2377,7 @@
 
     const exchange = document.createElement('div');
     exchange.className = 'exchange';
+    exchange.dataset.createdAt = new Date().toISOString();
     if (onScreen) {
       const empty = $('#messages-inner .empty-state');
       if (empty) empty.remove();
@@ -2285,7 +2386,7 @@
       user.innerHTML = `<div class="bubble"></div><div class="msg-meta"></div>`;
       user.querySelector('.bubble').textContent = displayText;
       if (attachmentMeta.length) {
-        user.insertBefore(attachChips(attachmentMeta), user.querySelector('.msg-meta'));
+        user.insertBefore(attachChips(attachmentMeta, 'user'), user.querySelector('.msg-meta'));
       }
       user.querySelector('.msg-meta').textContent = fmtClock();
       exchange.appendChild(user);
@@ -2646,14 +2747,18 @@
     state.activityTab = tab;
     $('#tab-live').classList.toggle('active', tab === 'live');
     $('#tab-tasks').classList.toggle('active', tab === 'tasks');
+    $('#tab-files').classList.toggle('active', tab === 'files');
     $('#activity-live').hidden = tab !== 'live';
     $('#activity-tasks').hidden = tab !== 'tasks';
+    $('#activity-files').hidden = tab !== 'files';
+    // Clear wipes the Live log only — it is meaningless on the other tabs.
     $('#btn-clear-live').style.visibility = tab === 'live' ? 'visible' : 'hidden';
     if (tab === 'live') {
       state.activityUnread = 0;
       updateActivityBadge();
     }
     if (tab === 'tasks') refreshTasks();
+    if (tab === 'files') AanyaFiles.refresh();
   }
 
   function updateActivityBadge() {
@@ -3002,6 +3107,7 @@
       await api('DELETE', `/conversations/${id}`);
       const idx = state.conversations.findIndex((x) => x.id === id);
       state.conversations = state.conversations.filter((x) => x.id !== id);
+      AanyaFiles.closeForConversation(id);
       if (state.currentId === id) {
         const next = state.conversations[Math.min(idx, state.conversations.length - 1)];
         if (next) await openConversation(next.id);
@@ -3337,6 +3443,21 @@
     const a = e.target.closest('a[href]');
     if (a) {
       e.preventDefault();
+      // A link to one of this server's own files opens in the side panel like
+      // an attachment chip does; everything else goes to the browser.
+      const ref = AanyaViewer.parseFileRef(a.getAttribute('href'), state.settings && state.settings.serverUrl);
+      if (ref && state.currentId) {
+        const exchange = a.closest('.exchange');
+        AanyaFiles.open({
+          fileId: ref,
+          filename: 'file',
+          conversationId: state.currentId,
+          exchangeId: exchange ? exchange.dataset.exchangeId || '' : '',
+          side: 'assistant',
+          createdAt: exchange ? exchange.dataset.createdAt || '' : '',
+        });
+        return;
+      }
       window.aanya.openExternal(a.getAttribute('href'));
       return;
     }
