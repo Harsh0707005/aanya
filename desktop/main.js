@@ -687,7 +687,7 @@ function applyThemeSetting(theme) {
   }
   emitEffectiveTheme();
   buildMenu();
-  sendToRenderer('settings:changed', settingsLib.maskForRenderer(settings));
+  sendToRenderer('settings:changed', settingsForRenderer());
 }
 
 async function pushHealth() {
@@ -832,8 +832,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('settings:get', async () => {
-    ensureSettings();
-    return settingsLib.maskForRenderer(settings);
+    return settingsForRenderer();
   });
 
   ipcMain.handle('settings:set', async (_e, patch) => {
@@ -878,7 +877,7 @@ function registerIpc() {
       settings.mode = patch.mode;
     }
     persistSettings();
-    return settingsLib.maskForRenderer(settings);
+    return settingsForRenderer();
   });
 
   ipcMain.handle('server:health', async () => pushHealth());
@@ -1294,6 +1293,29 @@ function abortAllLogStreams() {
  * server enforces this too (403); checking here avoids the request at all. */
 function isAdminStatus(st) {
   return !!(st && (st.mode === 'session' || st.mode === 'legacy') && st.user && st.user.is_admin);
+}
+
+/**
+ * Local-dev-only: AANYA_DEV_LOGS=1|true|yes|on restores the unified Live tab
+ * (brain activity + command-log rows, no scope toggle).
+ *
+ * AUTHZ: this flag is read CLIENT-SIDE and only chooses which view the LOCAL
+ * app renders. It must NEVER add a scope/parameter that bypasses the server —
+ * the unified view does not request scope=server. /ws activity+task_log stay
+ * admin-gated by ws_hub._ADMIN_ONLY_EVENTS; /logs/stream still runs through
+ * logs._authorize. A non-admin on a remote brain still gets 401/403 and no
+ * activity events, so this flag cannot become an authz bypass.
+ */
+function isDevLogsEnv() {
+  const v = String(process.env.AANYA_DEV_LOGS || '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
+function settingsForRenderer() {
+  ensureSettings();
+  const masked = settingsLib.maskForRenderer(settings);
+  masked.devLogs = isDevLogsEnv();
+  return masked;
 }
 
 function abortAllStreams() {

@@ -94,6 +94,31 @@ onLogsEvent` → `desktop/lib/logs.js`:
 
 Do **not** request `scope=server` for a non-admin account — it is a hard 403.
 
+### Local-dev unified Live (`AANYA_DEV_LOGS`)
+
+For local development only, set `AANYA_DEV_LOGS=1` (also accepts `true` /
+`yes` / `on`) in the environment of the Electron **main** process. Main
+surfaces it as `settings.devLogs` on `settings:get` / `settings:changed`.
+
+When the flag is **off** (default — every real user, production, packaged
+app): behaviour is unchanged — device-only command log with the static
+caption for normal users; admins keep the This device | Server toggle;
+`/ws` `activity` + `task_log` stay admin-only and do **not** feed the Live
+tab.
+
+When the flag is **on**: the Live tab becomes a single unified list — `/ws`
+brain `activity` / `task_log` lines merged with authorised command-log rows,
+and the scope bar is hidden. The command-log stream is forced to
+`scope=device` (the unified view never requests `scope=server`).
+
+**Authz (this is not a bypass):** the flag is read client-side and only
+chooses which view the local app renders. It does not add any
+scope/parameter that bypasses the server. A non-admin on a remote/
+production brain still gets 401/403 from `logs._authorize` and no
+`activity`/`task_log` from `ws_hub` (`_ADMIN_ONLY_EVENTS`). The office
+agent-chat view similarly only ever shows lines the server already sent on
+the admin-gated `/ws` stream.
+
 ### `/ws` and `/ask/stream` are not this surface
 
 `/ws` `activity` and `task_log` events are the server brain's internal thinking

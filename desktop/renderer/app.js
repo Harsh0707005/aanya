@@ -389,6 +389,9 @@
     document.getElementById('app').classList.toggle('activity-collapsed', !s.activityOpen);
     if (window.AanyaSidebars) AanyaSidebars.apply();
     applyTheme(s.theme);
+    // AANYA_DEV_LOGS is env-driven (surfaced via settingsGet); refresh the
+    // Live chrome if the flag flipped between reloads of settings.
+    if (typeof renderScopeBar === 'function') renderScopeBar();
   }
 
   function initOffice(s) {
@@ -2747,6 +2750,16 @@
   // One row per tool call recorded by the server's command_log, streamed by
   // main via window.aanya.logsStart (GET /logs/stream). 'device' = what ran
   // on this user's Mac; 'server' (admins only) = the aanya-server box.
+  //
+  // AANYA_DEV_LOGS (state.settings.devLogs): local-dev-only unified Live view
+  // that ALSO renders /ws activity + task_log into this same list and hides
+  // the scope toggle. AUTHZ: client-side view choice only — never requests
+  // scope=server; /ws brain lines remain admin-gated server-side
+  // (_ADMIN_ONLY_EVENTS); /logs/stream still goes through logs._authorize.
+
+  function isDevLogs() {
+    return !!(state.settings && state.settings.devLogs);
+  }
 
   function isAdminUser() {
     const a = state.auth || {};
@@ -2763,10 +2776,15 @@
   }
 
   function cmdDefaultScope() {
+    // Unified dev view must NOT request scope=server (authz: flag is not a bypass).
+    if (isDevLogs()) return 'device';
     return isAdminUser() ? 'server' : 'device';
   }
 
   function cmdEmptyHtml() {
+    if (isDevLogs()) {
+      return activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
+    }
     return state.cmdLog.scope === 'server'
       ? activityEmpty('Nothing yet', 'Server activity will appear here.', 'activity')
       : activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'activity');
@@ -2775,6 +2793,12 @@
   function renderScopeBar() {
     const bar = $('#scope-bar');
     if (!bar) return;
+    // Local-dev unified Live: one list, no scope toggle.
+    if (isDevLogs()) {
+      bar.innerHTML = '';
+      bar.hidden = true;
+      return;
+    }
     const scope = state.cmdLog.scope || cmdDefaultScope();
     bar.innerHTML = '';
     if (isAdminUser()) {
@@ -2828,7 +2852,9 @@
   async function startCmdLog() {
     stopCmdLog();
     if (!cmdSignedIn()) { setCmdNote(''); return; }
-    if (!cmdScopeAllowed(state.cmdLog.scope)) state.cmdLog.scope = cmdDefaultScope();
+    // Dev unified view: always device scope — never scope=server (authz).
+    if (isDevLogs()) state.cmdLog.scope = 'device';
+    else if (!cmdScopeAllowed(state.cmdLog.scope)) state.cmdLog.scope = cmdDefaultScope();
     renderScopeBar();
     resetCmdRows();
     setCmdNote('');
@@ -2849,9 +2875,42 @@
   }
 
   function setCmdScope(scope) {
+    if (isDevLogs()) return; // no toggle in unified view
     if (!cmdScopeAllowed(scope) || scope === state.cmdLog.scope) return;
     state.cmdLog.scope = scope;
     startCmdLog();
+  }
+
+  /** Local-dev unified Live: render a brain activity / task_log line.
+   * Only called when isDevLogs(); production Live stays command-log-only. */
+  function addLiveLine(text, taskId) {
+    if (!isDevLogs()) return;
+    const clean = stripAnsi(text);
+    if (!clean) return;
+    state.liveLines.push({ text: clean, taskId });
+    if (state.liveLines.length > 500) state.liveLines.shift();
+
+    const box = $('#activity-live');
+    if (box.querySelector('.activity-empty')) box.innerHTML = '';
+    const line = document.createElement('div');
+    const level = classifyLine(clean);
+    const isSub = /^\s*(↳|\s{2,}↳)/.test(clean) || clean.trim().startsWith('↳');
+    line.className = 'log-line' + (level !== 'info' ? ` lvl-${level}` : '') + (isSub ? ' lvl-sub' : '');
+    if (taskId) {
+      line.innerHTML = `<span class="task-id-pill">${escapeHtml(normalizeTaskId(taskId))}</span>`;
+      line.appendChild(document.createTextNode(clean));
+    } else {
+      line.textContent = clean;
+    }
+    box.appendChild(line);
+    while (box.children.length > 500) box.removeChild(box.firstChild);
+
+    if (state.settings && state.settings.activityOpen && state.activityTab === 'live') {
+      box.scrollTop = box.scrollHeight;
+    } else {
+      state.activityUnread += 1;
+      updateActivityBadge();
+    }
   }
 
   function fmtClock(iso) {
@@ -2956,9 +3015,9 @@
     $('#activity-tasks').hidden = tab !== 'tasks';
     $('#activity-files').hidden = tab !== 'files';
     const scopeBar = $('#scope-bar');
-    if (scopeBar) scopeBar.hidden = tab !== 'live';
+    if (scopeBar) scopeBar.hidden = tab !== 'live' || isDevLogs();
     const scopeNote = $('#scope-note');
-    if (scopeNote) scopeNote.hidden = tab !== 'live' || !state.cmdLog.note;
+    if (scopeNote) scopeNote.hidden = tab !== 'live' || !state.cmdLog.note || isDevLogs();
     // Clear wipes the Live log only — it is meaningless on the other tabs.
     $('#btn-clear-live').style.visibility = tab === 'live' ? 'visible' : 'hidden';
     if (tab === 'live') {
@@ -3279,8 +3338,14 @@
         state.tasks.set(tid, t);
         if (t.conversation_id) state.taskOwners.set(tid, t.conversation_id);
       }
-      // ev.activity_backfill (admin-only brain lines) no longer feeds the
-      // Live tab; each task summary already carries its own recent_activity.
+      // Production: activity_backfill no longer feeds the Live tab.
+      // AANYA_DEV_LOGS: restore unified Live (admin-gated lines the server
+      // already chose to send — never a client-side authz bypass).
+      if (isDevLogs()) {
+        for (const line of ev.activity_backfill || []) {
+          addLiveLine(line.message || line.text || String(line), line.task_id);
+        }
+      }
       renderTasks();
       // Snapshot is what arrives after a WS reconnect (incl. brain reload) —
       // re-derive the header label from the live task list, not from whatever
@@ -3289,6 +3354,7 @@
       return;
     }
     if (ev.type === 'activity') {
+      if (isDevLogs()) addLiveLine(ev.text || '', ev.task_id);
       const id = normalizeTaskId(ev.task_id);
       if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
       // Mirror into the on-screen message's thoughts panel — but only when
@@ -3305,6 +3371,7 @@
       return;
     }
     if (ev.type === 'task_log') {
+      if (isDevLogs()) addLiveLine(ev.message || '', ev.task_id);
       const id = normalizeTaskId(ev.task_id);
       if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
       const t = state.tasks.get(id);

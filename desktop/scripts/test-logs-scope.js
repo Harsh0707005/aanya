@@ -184,20 +184,33 @@ function testWiringGuards() {
   assert.ok(!handler.includes('api.request('), 'must not go through api.request (would sign the user out on 403)');
   assert.ok(handler.includes('createLogStream('));
   assert.ok(/function onAuthChanged\(status\) \{\s*[^}]*abortAllLogStreams\(\)/.test(main), 'log streams stop on auth change');
+  assert.ok(main.includes('AANYA_DEV_LOGS') && main.includes('function isDevLogsEnv'), 'dev-logs env flag in main');
+  assert.ok(main.includes('masked.devLogs') || main.includes('devLogs = isDevLogsEnv'), 'devLogs surfaced to renderer');
+  // AUTHZ comment must stay next to the flag so a future edit can't forget.
+  assert.ok(/AUTHZ:[\s\S]*cannot become an authz bypass/i.test(main)
+    && /does not request scope=server/i.test(main),
+    'authz argument documented next to the flag');
   const preload = read('preload.js');
   for (const k of ['logsStart', 'logsStop', 'onLogsEvent']) assert.ok(preload.includes(k), k);
 
   const app = read('renderer/app.js');
-  assert.ok(!app.includes('addLiveLine'), 'brain lines no longer feed the Live tab');
+  // Production path: brain lines must NOT unconditionally feed Live.
+  // addLiveLine exists but is gated by isDevLogs() — never call it without the gate.
+  assert.ok(app.includes('function isDevLogs()'), 'isDevLogs helper');
+  assert.ok(app.includes('function addLiveLine'), 'addLiveLine restored for AANYA_DEV_LOGS');
+  assert.ok(/if \(isDevLogs\(\)\) addLiveLine/.test(app), 'WS activity/task_log Live feed is gated');
+  assert.ok(/if \(isDevLogs\(\)\) return;/.test(app) || /if \(!isDevLogs\(\)\) return;/.test(app),
+    'addLiveLine / setCmdScope gated');
   const ws = app.slice(app.indexOf('function handleWsEvent'), app.indexOf("if (ev.type === 'task') {", app.indexOf('function handleWsEvent')));
-  assert.ok(!ws.includes('LiveLine') && !ws.includes('liveLines'), 'handleWsEvent does not write the Live tab');
+  assert.ok(ws.includes('isDevLogs()') && ws.includes('addLiveLine'), 'handleWsEvent Live feed is gated by isDevLogs');
   assert.ok(ws.includes('appendThoughtStep'), 'thoughts panel still fed from ws activity');
   assert.ok(ws.includes('recent_activity'), 'task cards still fed from ws task_log');
   const se = app.slice(app.indexOf('function handleStreamEvent'), app.indexOf("if (event.type === 'task') {", app.indexOf('function handleStreamEvent')));
-  assert.ok(se.includes('appendThoughtStep') && !se.includes('LiveLine'));
+  assert.ok(se.includes('appendThoughtStep') && !se.includes('addLiveLine'));
   assert.ok(app.includes('function cmdScopeAllowed(scope)') && app.includes("scope === 'server' && isAdminUser()"), 'renderer gate');
   assert.ok(app.includes("isAdminUser() ? 'server' : 'device'"), 'default scope: admin server, others device');
-  pass('wiring: main gate, no api.request, preload bridge, brain lines off the Live tab, thoughts/tasks intact');
+  assert.ok(/if \(isDevLogs\(\)\) return 'device'/.test(app), 'devLogs forces device scope (never server)');
+  pass('wiring: main gate, no api.request, preload bridge, brain lines gated by AANYA_DEV_LOGS, thoughts/tasks intact');
 }
 
 (async () => {
