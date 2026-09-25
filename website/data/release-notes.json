@@ -2,6 +2,50 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.24": {
+      "date": "2026-09-25",
+      "kind": "feature",
+      "notes": [
+        "opening a file from a conversation now puts it in a tabbed panel on the right, with a real preview for images, code, text and markdown",
+        "every opened file remembers the message it came from - go to message takes you back to that conversation and highlights it",
+        "drag the edge of either side panel to resize it, double-click the edge to reset it, or collapse it altogether. widths and collapsed state are remembered the next time you open aanya",
+        "the live tab in the activity panel now shows the commands aanya runs on your mac. admins also get a switch to see server activity",
+        "fixed the buttons in the profile popover so their labels no longer wrap or spill out of the card"
+      ],
+      "walkthrough": {
+        "title": "what's new in 1.0.24",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "you're on a new version",
+            "body": "aanya updated to 1.0.24, and this is the short look at what changed. four steps, and you can skip from any of them.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "opened-files",
+            "title": "files open on the side",
+            "body": "click a file or image in a conversation and it opens in the activity panel, under the opened tab, with a real preview. each file gets its own tab, and go to message takes you back to where it came from.",
+            "target": "#btn-activity",
+            "placement": "auto"
+          },
+          {
+            "id": "resize",
+            "title": "make the panels yours",
+            "body": "drag this edge to change how wide the sidebar is, or double-click it to reset. the activity panel has the same edge, and both panels can be collapsed. aanya remembers how you left them.",
+            "target": "#resize-sidebar",
+            "placement": "auto"
+          },
+          {
+            "id": "your-mac",
+            "title": "see what runs on your mac",
+            "body": "the live tab now lists the commands aanya runs on this mac, as they happen. it only shows your own device. open the panel here any time to watch.",
+            "target": "#btn-activity",
+            "placement": "auto"
+          }
+        ]
+      }
+    },
     "1.0.23": {
       "date": "2026-09-25",
       "kind": "feature",
