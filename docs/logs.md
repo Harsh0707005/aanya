@@ -97,8 +97,17 @@ Do **not** request `scope=server` for a non-admin account — it is a hard 403.
 ### Local-dev unified Live (`AANYA_DEV_LOGS`)
 
 For local development only, set `AANYA_DEV_LOGS=1` (also accepts `true` /
-`yes` / `on`) in the environment of the Electron **main** process. Main
-surfaces it as `settings.devLogs` on `settings:get` / `settings:changed`.
+`yes` / `on`) in the **repo-root `.env`**. `aanya-desktop` loads that file
+and forwards the key into the Electron **main** process (along with a small
+whitelist of other non-secret desktop toggles). An already-exported shell
+variable takes precedence over `.env`. Main surfaces it as
+`settings.devLogs` on `settings:get` / `settings:changed`.
+
+A **full app restart** is required after changing the flag — a renderer /
+window reload does **not** pick it up, because `main.js` reads
+`process.env.AANYA_DEV_LOGS` once in the main process at startup. To confirm
+it took effect: in the desktop app console (or via CDP)
+`window.aanya.settingsGet()` should report `devLogs: true`.
 
 When the flag is **off** (default — every real user, production, packaged
 app): behaviour is unchanged — device-only command log with the static

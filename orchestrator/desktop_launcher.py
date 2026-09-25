@@ -43,9 +43,78 @@ DEFAULT_PORT = 8010
 HEALTH_TIMEOUT = 45.0     # seconds to wait for the backend to answer
 GRACE = 8.0               # seconds between SIGTERM and SIGKILL
 
+# Non-secret AANYA_*-namespaced local-dev / desktop-behaviour toggles only.
+# Each is already documented as "leave unset for production". Safe to forward
+# from the repo-root .env into the Electron child (main.js reads them):
+#   AANYA_DEV_LOGS      — unifies the Live tab (client-side view choice only)
+#   AANYA_DEVICE_ROUTING — force device routing on/off for debugging
+# NEVER add credential keys here (DATABASE_URL, AANYA_API_TOKEN, *_API_KEY,
+# *_TOKEN, *_SECRET, AWS_*, …) — those belong to the server process only.
+_DESKTOP_ENV_PASSTHROUGH = ("AANYA_DEV_LOGS", "AANYA_DEVICE_ROUTING")
+
 
 def _log(msg: str) -> None:
     print(f"[aanya-desktop] {msg}", file=sys.stderr, flush=True)
+
+
+def _parse_env_file_fallback(path: Path) -> dict[str, str]:
+    """Minimal KEY=value parser used when python-dotenv is unavailable."""
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if not key or key.startswith("#"):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        out[key] = val
+    return out
+
+
+def _read_dotenv_values(path: Path) -> dict[str, str]:
+    """Read ``path`` without mutating ``os.environ``. Prefer python-dotenv."""
+    if not path.is_file():
+        return {}
+    try:
+        from dotenv import dotenv_values  # type: ignore[import-untyped]
+
+        raw = dotenv_values(path)
+        return {k: v for k, v in raw.items() if k and v is not None}
+    except Exception:
+        return _parse_env_file_fallback(path)
+
+
+def _apply_desktop_env_passthrough(env: dict[str, str], dotenv_path: Path | None = None) -> list[str]:
+    """Fill whitelisted keys from ``.env`` when not already in ``env``.
+
+    Shell-exported values win (setdefault / ``k not in env``). Returns the
+    names of keys that were applied (never the values). Missing file / key
+    is a silent no-op.
+    """
+    path = dotenv_path if dotenv_path is not None else REPO / ".env"
+    values = _read_dotenv_values(path)
+    applied: list[str] = []
+    for key in _DESKTOP_ENV_PASSTHROUGH:
+        if key in env:
+            continue
+        val = values.get(key)
+        if val is None or val == "":
+            continue
+        env[key] = val
+        applied.append(key)
+    return applied
 
 
 def _health(port: int, timeout: float = 1.5) -> dict | None:
@@ -119,6 +188,9 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port
 
     env = dict(os.environ)
+    applied = _apply_desktop_env_passthrough(env)
+    if applied:
+        _log(f".env passthrough: {', '.join(applied)}")
     env.setdefault("AANYA_PORT", str(port))
     env["AANYA_DESKTOP_QUIT_ON_CLOSE"] = "1"   # closing the window quits the app (see desktop/main.js)
 
