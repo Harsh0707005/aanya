@@ -40,6 +40,8 @@ from typing import Any, Callable
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
+from .textutil import strip_ansi_fields
+
 _QUEUE_MAX = 256
 _HEARTBEAT_SECONDS = 25.0
 
@@ -212,9 +214,16 @@ def disconnect(conn: WsConnection) -> None:
 
 
 def broadcast(event: dict) -> None:
-    """Fan an event out to every interested connection. Safe from any thread."""
+    """Fan an event out to every interested connection. Safe from any thread.
+
+    Defensively strips ANSI from text-bearing fields so ANY event shape
+    reaching a socket is clean (covers broadcast_task_log and anything
+    that bypasses activity.publish). Cheap no-op when the strings are
+    already plain.
+    """
     if not event:
         return
+    event = strip_ansi_fields(event)
     with _lock:
         if not _connections:
             return

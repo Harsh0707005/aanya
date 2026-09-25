@@ -26,6 +26,8 @@ import threading
 from contextlib import contextmanager
 from typing import Iterator
 
+from .textutil import strip_ansi_fields
+
 _lock = threading.Lock()
 _sessions: list["ActivitySession"] = []
 
@@ -172,6 +174,11 @@ def publish(event: dict, *, task_id: str | None = None) -> None:
     ws = _ws_listening()
     if not sse and not ws:
         return
+    # Strip ANSI once here so every remote consumer (SSE, WS, and the
+    # persisted trail — server.ask_stream's record_activity reads the same
+    # event off the session queue) gets clean text, while the terminal's
+    # own coloured print path (ui.write_line → stderr) stays untouched.
+    event = strip_ansi_fields(event)
     resolved_task_id = task_id or event.get("task_id")
     if resolved_task_id and not event.get("conversation_id"):
         try:
