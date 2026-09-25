@@ -29,6 +29,10 @@ def _hud_wanted() -> bool:
     return os.environ.get("AANYA_HUD", "").strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def main() -> None:
     load_dotenv()
     # Must run before HUD/voice start: consumes AANYA_IS_RELOAD + snapshot on
@@ -42,6 +46,54 @@ def main() -> None:
             file=sys.stderr,
             flush=True,
         )
+
+    # Opt-in notch surface (AANYA_VOICE_SURFACE=notch). Absent => today's path.
+    if os.environ.get("AANYA_VOICE_SURFACE", "").strip().lower() == "notch":
+        try:
+            from .hud.notch import available as notch_available
+
+            can_notch, notch_reason = notch_available()
+        except Exception as exc:  # noqa: BLE001
+            can_notch, notch_reason = False, str(exc)
+        if can_notch:
+            from .hud.notch import app as notch_app
+
+            if _env_truthy("AANYA_VOICE_RELAY"):
+                try:
+                    from .voice import relay
+
+                    relay.serve()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[voice] event relay failed to start: {exc}",
+                          file=sys.stderr, flush=True)
+
+            def _start_voice_notch() -> None:
+                threading.Thread(target=run_forever, daemon=True).start()
+
+            print("[voice] notch surface active (AANYA_VOICE_SURFACE=notch).",
+                  file=sys.stderr, flush=True)
+            try:
+                notch_app.run(on_ready=_start_voice_notch, restored_snapshot=restored)
+            except KeyboardInterrupt:
+                print("[voice] stopping.", file=sys.stderr, flush=True)
+            return
+        print(
+            f"[voice] notch surface unavailable ({notch_reason}) — falling back.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    # Opt-in event relay for other surfaces watching aanya-voice.
+    # Absent AANYA_VOICE_RELAY => bit-for-bit today's behaviour below.
+    if _env_truthy("AANYA_VOICE_RELAY"):
+        try:
+            from .voice import relay
+
+            relay.serve()
+            print("[voice] event relay listening.", file=sys.stderr, flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[voice] event relay failed to start: {exc}",
+                  file=sys.stderr, flush=True)
 
     from .hud import available
 

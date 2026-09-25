@@ -63,6 +63,7 @@ aanya-transcribe = "orchestrator.tools.audio_transcribe:main"
 aanya-watchers = "orchestrator.watchers.daemon:main"
 aanya-harvest = "orchestrator.image_harvest.cli:main"
 aanya-desktop = "orchestrator.desktop_launcher:main"
+aanya-notch = "orchestrator.notch_cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
