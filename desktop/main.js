@@ -22,6 +22,7 @@ const { createDeviceLink } = require('./lib/device-link');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
+const { createLogStream } = require('./lib/logs');
 const { createWsClient } = require('./lib/wsclient');
 const sessionStore = require('./lib/session');
 const panelLayout = require('./lib/panel-layout');
@@ -75,6 +76,7 @@ let updater = null;
 let deviceBridge = null;
 let deviceLink = null;
 const streams = new Map(); // requestId -> AbortController
+const logStreams = new Map(); // streamId -> AbortController (command-log SSE)
 const authState = createAuthState();
 
 /** Buffered deep-link URL delivered before the window exists (macOS cold start). */
@@ -257,6 +259,9 @@ function sendToRenderer(channel, payload) {
 }
 
 function onAuthChanged(status) {
+  // The token and/or admin bit may have changed: a running log stream is
+  // now authenticated as the wrong person. The renderer restarts it.
+  abortAllLogStreams();
   sendToRenderer('auth:changed', status);
   buildMenu();
   syncWsForAuth(status);
@@ -767,6 +772,50 @@ function registerIpc() {
     return { started: true };
   });
 
+  // Command-log stream (GET /logs/stream). Goes through lib/logs.js, NOT
+  // api.request(): a 403 here is the normal answer to scope=server for a
+  // non-admin and must never mark the session as failed.
+  ipcMain.handle('logs:start', async (_e, payload) => {
+    if (!payload || typeof payload !== 'object') throw new Error('bad payload');
+    const { streamId, scope } = payload;
+    if (typeof streamId !== 'string' || !streamId) throw new Error('streamId required');
+    if (scope !== 'device' && scope !== 'server') throw new Error("scope must be 'device' or 'server'");
+    const st = authManager ? authManager.status() : { mode: 'none' };
+    if (!st || st.mode === 'none') return { started: false, status: 401 };
+    if (scope === 'server' && !isAdminStatus(st)) return { started: false, status: 403 };
+
+    const prev = logStreams.get(streamId);
+    if (prev) { try { prev.abort(); } catch { /* ignore */ } }
+    const ac = new AbortController();
+    logStreams.set(streamId, ac);
+
+    (async () => {
+      await createLogStream({
+        baseUrl: api.baseUrl(),
+        token: api.token(),
+        scope,
+        signal: ac.signal,
+        onEvent: (frame) => {
+          if (ac.signal.aborted) return;
+          sendToRenderer('logs:event', { streamId, scope, frame });
+        },
+      });
+      if (logStreams.get(streamId) === ac) logStreams.delete(streamId);
+    })();
+
+    return { started: true };
+  });
+
+  ipcMain.handle('logs:stop', async (_e, payload) => {
+    const streamId = payload && payload.streamId;
+    if (typeof streamId !== 'string') return { stopped: false };
+    const ac = logStreams.get(streamId);
+    if (!ac) return { stopped: false };
+    ac.abort();
+    logStreams.delete(streamId);
+    return { stopped: true };
+  });
+
   ipcMain.handle('stream:abort', async (_e, payload) => {
     const requestId = payload && payload.requestId;
     if (typeof requestId !== 'string') return { aborted: false };
@@ -856,6 +905,7 @@ function registerIpc() {
   ipcMain.handle('auth:logout', async () => {
     if (!authManager) return { ok: true, mode: 'none' };
     abortAllStreams();
+    abortAllLogStreams();
     const result = await authManager.logout();
     syncWsForAuth(authManager.status());
     buildMenu();
@@ -1233,6 +1283,19 @@ function startWs() {
   }
 }
 
+function abortAllLogStreams() {
+  for (const [, ac] of logStreams) {
+    try { ac.abort(); } catch { /* ignore */ }
+  }
+  logStreams.clear();
+}
+
+/** Whether the signed-in user may read the server-scope command log. The
+ * server enforces this too (403); checking here avoids the request at all. */
+function isAdminStatus(st) {
+  return !!(st && (st.mode === 'session' || st.mode === 'legacy') && st.user && st.user.is_admin);
+}
+
 function abortAllStreams() {
   for (const [, ac] of streams) {
     try { ac.abort(); } catch { /* ignore */ }
@@ -1459,6 +1522,7 @@ app.on('before-quit', () => {
   } catch { /* ignore */ }
   stopDeviceBridgeOnQuit();
   abortAllStreams();
+  abortAllLogStreams();
   if (wsClient) wsClient.disconnect();
   if (settings) persistSettings();
   if (healthTimer) clearInterval(healthTimer);

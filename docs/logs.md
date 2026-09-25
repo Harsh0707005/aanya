@@ -69,20 +69,43 @@ preferred because a query-string token can land in proxy access logs.
 Order: resolve caller (401) → validate scope (422) → non-admin + `server` (403) →
 scope the query. No query parameter can widen a non-admin's view.
 
-## WHAT THE DESKTOP APP MUST CALL
+## What the desktop app does
 
-The device-log panel shows **the user's own device activity** and nothing else:
+The desktop app's **Live** tab *is* the command log (it used to show the server
+brain's thinking lines). Everything goes through the Electron main process — the
+renderer's CSP is `connect-src 'none'` — via `window.aanya.logsStart / logsStop /
+onLogsEvent` → `desktop/lib/logs.js`:
 
-1. Initial tail: `GET /logs/events?scope=device&limit=200`
-2. Live: `GET /logs/stream?scope=device` (SSE). Send `Authorization: Bearer
-   <session token>`; `?token=<session token>` is also accepted.
+1. `GET /logs/stream?scope=<scope>&limit=200` (SSE, `Authorization: Bearer
+   <session token>`). The stream's own backfill supplies the initial tail, so no
+   separate `/logs/events` call is needed. On a dropped connection it reconnects
+   with `&after_id=<largest id seen>` and exponential backoff (1 s → 15 s).
+2. **Scope switch.** A normal user gets a static "This device" caption and always
+   streams `scope=device`. An **admin** gets a "This device | Server" segmented
+   control and defaults to `server` (in local, non-remote mode every call is
+   logged as `scope=server`, so the owner keeps seeing everything).
+3. `scope=server` is refused in main *before* any request when the signed-in user
+   is not an admin (`{started:false,status:403}`), in addition to the server's
+   own 403. The client deliberately does **not** use `lib/api.js request()`:
+   that layer marks 401 *and* 403 as auth-failed and would sign a normal user
+   out on the expected 403.
+4. A 404 (older server without `/logs`) or 403 is terminal — a quiet inline note,
+   no toast, no retry loop.
 
-Do **not** call `scope=server` for a non-admin account — it is a hard 403. The
-server-scope endpoints are for an admin view only.
+Do **not** request `scope=server` for a non-admin account — it is a hard 403.
 
-The existing `/ws` activity feed and `/ask/stream` remain the live feed of
-server-side agent activity for the current conversation. They are **not** this
-surface: they are not per-scope, and they are not filtered to device commands.
+### `/ws` and `/ask/stream` are not this surface
+
+`/ws` `activity` and `task_log` events are the server brain's internal thinking
+and every user's task logs; they come from process-wide publishers with no
+caller identity. They are therefore **admin-only** on `/ws` (`ws_hub.WsConnection`
+carries `user_id` + `is_admin`, default non-admin). `task` lifecycle events go to
+an admin, or to the user who owns the task (same owner semantics as
+`tasks.runner.task_visible_to_caller`; an unknown task is denied unless the
+connection explicitly subscribed to its id), and the handshake snapshot's
+`activity_backfill` is empty for a non-admin. `hello`, `snapshot`, `aanya`,
+ping/pong and `error` go to everyone. The desktop still feeds the per-message
+thoughts panel and task cards from the caller's own `/ask/stream` events.
 
 ## Notes
 

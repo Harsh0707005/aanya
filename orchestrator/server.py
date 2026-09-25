@@ -1073,7 +1073,7 @@ def post_task_thought(task_id: str, payload: ThoughtRequest) -> dict:
     return {"queued": True, "task_id": task_id, "terminal": bool(res.get("terminal"))}
 
 
-def _ws_snapshot_for_caller() -> dict:
+def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
     """Handshake snapshot filtered to the effective caller's tasks.
 
     ``ws_hub.snapshot_with_backfill`` is process-wide (every live task +
@@ -1093,9 +1093,11 @@ def _ws_snapshot_for_caller() -> dict:
         t for t in (snap.get("tasks") or [])
         if str(t.get("id") or t.get("task_id") or "") in visible_ids
     ]
+    # task_log lines are admin-only on /ws (see ws_hub._ADMIN_ONLY_EVENTS);
+    # the backfill must match what the connection would receive live.
     snap["activity_backfill"] = [
         e for e in (snap.get("activity_backfill") or [])
-        if str(e.get("task_id") or "") in visible_ids
+        if is_admin and str(e.get("task_id") or "") in visible_ids
     ]
     return snap
 
@@ -1134,13 +1136,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     # (owner) default and leak every user's tasks to every connection.
     _user_token = user_scope.set_current_user_id(resolved.user_id)
     await websocket.accept()
-    conn = ws_hub.connect(websocket)
+    conn = ws_hub.connect(websocket, user_id=resolved.user_id, is_admin=bool(resolved.is_admin))
     try:
         conn.put({"type": "hello"})
         # Snapshot includes task summaries + recent-log backfill so a
         # reconnecting client can paint Live/Tasks immediately — scoped
         # to this connection's caller.
-        conn.put(_ws_snapshot_for_caller())
+        conn.put(_ws_snapshot_for_caller(is_admin=bool(resolved.is_admin)))
         await ws_hub.serve(conn)
     finally:
         ws_hub.disconnect(conn)

@@ -31,7 +31,10 @@
     serverInfo: null,
     wsState: 'connecting',
     streams: new Map(), // requestId -> { conversationId, messageEl, answered, startedAt, steps }
+    // Rows of the Live tab = the COMMAND LOG (GET /logs/stream), not the
+    // server brain's thinking lines. Capped at 500, mirrors the DOM.
     liveLines: [],
+    cmdLog: { scope: null, streamId: null, seq: 0, ids: new Set(), note: '', gotRows: false },
     tasks: new Map(), // id -> summary
     // taskId -> conversationId, learned from any event that names both.
     // Authoritative regardless of which process/session first created that
@@ -143,6 +146,7 @@
     $('#signin').hidden = true;
 
     initOffice(state.settings);
+    startCmdLog();
 
     const health = await window.aanya.serverHealth();
     handleHealth(health);
@@ -232,7 +236,11 @@
     const messagesInner = $('#messages-inner');
     if (messagesInner) messagesInner.innerHTML = '';
     const live = $('#activity-live');
-    if (live) live.innerHTML = activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
+    stopCmdLog();
+    state.cmdLog.scope = null;
+    state.cmdLog.ids.clear();
+    setCmdNote('');
+    if (live) live.innerHTML = activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'activity');
     const tasks = $('#activity-tasks');
     if (tasks) tasks.innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
     const title = $('#chat-title');
@@ -822,6 +830,11 @@
       if (s.state === 'locked') showBanner('locked', 'Too many failed attempts — the server locked this address for 15 minutes.', 'OK');
     });
     window.aanya.onWsEvent((ev) => handleWsEvent(ev));
+    window.aanya.onLogsEvent((p) => handleLogsEvent(p));
+    $('#scope-bar').addEventListener('click', (e) => {
+      const b = e.target.closest('.scope-btn');
+      if (b) setCmdScope(b.dataset.scope);
+    });
     window.aanya.onServerHealth((h) => handleHealth(h));
     window.aanya.onThemeEffective((p) => {
       state.effectiveTheme = p.effective;
@@ -846,6 +859,10 @@
       }
       // Newly signed in (including deep-link) or back online
       clearSignInError();
+      // Token / admin bit may have changed: restart the command log as the
+      // new identity (main already aborted the old stream).
+      state.cmdLog.scope = null;
+      if (state.appBooted) startCmdLog(); // else bootApp() starts it
       await bootApp();
     });
     window.aanya.onAuthDeepLinkError((payload) => {
@@ -2483,10 +2500,8 @@
       if (asst && asst._thoughtsEl) {
         appendThoughtStep(asst, text, event.task_id);
       }
-      // Live tab: skip if WS open (dedupe)
-      if (state.wsState !== 'open') {
-        addLiveLine(text, event.task_id);
-      }
+      // The Live tab shows the command log now, not thinking lines — those
+      // live only in the per-message thoughts panel above.
       if (onScreen) maybeScroll();
       return;
     }
@@ -2545,7 +2560,7 @@
 
     if (event.type === 'done' || event.type === 'closed') {
       if (event.type === 'closed' && event.reason === 'network' && stream.answered) {
-        addLiveLine(`(stream closed: ${event.message || event.reason})`);
+        // Harmless post-answer tail drop — nothing to show.
       } else if (event.type === 'closed' && !stream.answered && event.reason !== 'abort') {
         if (asst && asst._answerEl && !asst._answerEl.textContent) {
           asst._answerEl.innerHTML = errorBubbleHtml(event.message || 'Connection closed');
@@ -2705,31 +2720,191 @@
     return 'info';
   }
 
-  function addLiveLine(text, taskId) {
-    const clean = stripAnsi(text);
-    state.liveLines.push({ text: clean, taskId });
+  // ---- Live tab: the command log ------------------------------------
+  // One row per tool call recorded by the server's command_log, streamed by
+  // main via window.aanya.logsStart (GET /logs/stream). 'device' = what ran
+  // on this user's Mac; 'server' (admins only) = the aanya-server box.
+
+  function isAdminUser() {
+    const a = state.auth || {};
+    return !!((a.mode === 'session' || a.mode === 'legacy') && a.user && a.user.is_admin);
+  }
+
+  function cmdSignedIn() {
+    const a = state.auth || {};
+    return (a.mode === 'session' || a.mode === 'legacy') && a.reachable !== false;
+  }
+
+  function cmdScopeAllowed(scope) {
+    return scope === 'device' || (scope === 'server' && isAdminUser());
+  }
+
+  function cmdDefaultScope() {
+    return isAdminUser() ? 'server' : 'device';
+  }
+
+  function cmdEmptyHtml() {
+    return state.cmdLog.scope === 'server'
+      ? activityEmpty('Nothing yet', 'Server activity will appear here.', 'activity')
+      : activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'activity');
+  }
+
+  function renderScopeBar() {
+    const bar = $('#scope-bar');
+    if (!bar) return;
+    const scope = state.cmdLog.scope || cmdDefaultScope();
+    bar.innerHTML = '';
+    if (isAdminUser()) {
+      const seg = document.createElement('div');
+      seg.className = 'scope-seg';
+      seg.setAttribute('role', 'tablist');
+      seg.setAttribute('aria-label', 'Command log scope');
+      for (const [value, label] of [['device', 'This device'], ['server', 'Server']]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'scope-btn' + (scope === value ? ' active' : '');
+        b.dataset.scope = value;
+        b.setAttribute('role', 'tab');
+        b.setAttribute('aria-selected', scope === value ? 'true' : 'false');
+        b.textContent = label;
+        seg.appendChild(b);
+      }
+      bar.appendChild(seg);
+    } else {
+      // A normal user has no way to ask for the server scope.
+      const cap = document.createElement('span');
+      cap.className = 'scope-caption';
+      cap.textContent = 'This device';
+      bar.appendChild(cap);
+    }
+    bar.hidden = state.activityTab !== 'live';
+  }
+
+  function setCmdNote(text) {
+    state.cmdLog.note = text || '';
+    const el = $('#scope-note');
+    if (!el) return;
+    el.textContent = state.cmdLog.note;
+    el.hidden = !state.cmdLog.note;
+  }
+
+  function stopCmdLog() {
+    const id = state.cmdLog.streamId;
+    state.cmdLog.streamId = null;
+    if (id) { try { window.aanya.logsStop({ streamId: id }); } catch { /* ignore */ } }
+  }
+
+  function resetCmdRows() {
+    state.liveLines = [];
+    state.cmdLog.ids.clear();
+    state.cmdLog.gotRows = false;
+    const box = $('#activity-live');
+    if (box) box.innerHTML = cmdEmptyHtml();
+  }
+
+  async function startCmdLog() {
+    stopCmdLog();
+    if (!cmdSignedIn()) { setCmdNote(''); return; }
+    if (!cmdScopeAllowed(state.cmdLog.scope)) state.cmdLog.scope = cmdDefaultScope();
+    renderScopeBar();
+    resetCmdRows();
+    setCmdNote('');
+    const streamId = `cmd-${++state.cmdLog.seq}`;
+    state.cmdLog.streamId = streamId;
+    let res = null;
+    try {
+      res = await window.aanya.logsStart({ streamId, scope: state.cmdLog.scope });
+    } catch {
+      res = { started: false };
+    }
+    if (state.cmdLog.streamId !== streamId) return; // superseded meanwhile
+    if (res && res.started === false) {
+      state.cmdLog.streamId = null;
+      if (res.status === 403) setCmdNote('The server log is only available to admins.');
+      else if (res.status !== 401) setCmdNote('Command log unavailable.');
+    }
+  }
+
+  function setCmdScope(scope) {
+    if (!cmdScopeAllowed(scope) || scope === state.cmdLog.scope) return;
+    state.cmdLog.scope = scope;
+    startCmdLog();
+  }
+
+  function fmtClock(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  function addCmdRow(row, { live }) {
+    if (typeof row.id === 'number') {
+      if (state.cmdLog.ids.has(row.id)) return;
+      state.cmdLog.ids.add(row.id);
+    }
+    state.liveLines.push(row);
     if (state.liveLines.length > 500) state.liveLines.shift();
 
     const box = $('#activity-live');
     if (box.querySelector('.activity-empty')) box.innerHTML = '';
+    const status = String(row.status || 'ok');
     const line = document.createElement('div');
-    const level = classifyLine(clean);
-    const isSub = /^\s*(↳|\s{2,}↳)/.test(clean) || clean.trim().startsWith('↳');
-    line.className = 'log-line' + (level !== 'info' ? ` lvl-${level}` : '') + (isSub ? ' lvl-sub' : '');
-    if (taskId) {
-      line.innerHTML = `<span class="task-id-pill">${escapeHtml(normalizeTaskId(taskId))}</span>`;
-      line.appendChild(document.createTextNode(clean));
+    line.className = 'log-line cmd-line' +
+      (status === 'error' ? ' lvl-error' : status === 'refused' ? ' lvl-warn' : status === 'info' ? ' lvl-sub' : '');
+
+    const mk = (cls, text) => {
+      const el = document.createElement('span');
+      el.className = cls;
+      el.textContent = text;
+      return el;
+    };
+    line.appendChild(mk('cmd-time', fmtClock(row.created_at)));
+    if (row.tool) {
+      line.appendChild(mk('cmd-tool', String(row.tool)));
+      if (row.args_preview) line.appendChild(mk('cmd-args', String(row.args_preview)));
     } else {
-      line.textContent = clean;
+      line.appendChild(mk('cmd-args', String(row.message || '')));
     }
+    const meta = [];
+    if (row.tool) meta.push(status);
+    if (state.cmdLog.scope === 'device' && row.device_name) meta.push(String(row.device_name));
+    if (state.cmdLog.scope === 'server' && row.user_email) meta.push(String(row.user_email));
+    if (row.duration_ms != null && row.tool) meta.push(`${row.duration_ms} ms`);
+    if (meta.length) line.appendChild(mk('cmd-meta', meta.join(' · ')));
     box.appendChild(line);
     while (box.children.length > 500) box.removeChild(box.firstChild);
 
     if (state.settings && state.settings.activityOpen && state.activityTab === 'live') {
       box.scrollTop = box.scrollHeight;
-    } else {
+    } else if (live) {
       state.activityUnread += 1;
       updateActivityBadge();
+    }
+  }
+
+  function handleLogsEvent(payload) {
+    if (!payload || payload.streamId !== state.cmdLog.streamId) return; // stale stream
+    const f = payload.frame;
+    if (!f || !f.type && f.id === undefined) return;
+    if (f.type === 'hello') { setCmdNote(''); return; }
+    if (f.type === 'logs_closed') {
+      if (f.reason === 'abort') return;
+      if (f.reason === 'http') {
+        // Terminal: main does not retry. Quiet inline note, never a toast.
+        state.cmdLog.streamId = null;
+        if (f.status === 404) setCmdNote("This server doesn't provide a command log yet.");
+        else if (f.status === 403) setCmdNote('The server log is only available to admins.');
+        else if (f.status === 401) setCmdNote('');
+        else setCmdNote('Command log unavailable.');
+        return;
+      }
+      setCmdNote('Reconnecting to the command log…'); // main retries with backoff
+      return;
+    }
+    if (f.id !== undefined && (f.tool || f.message || f.status)) {
+      if (state.cmdLog.note) setCmdNote('');
+      addCmdRow(f, { live: !f.backfill });
     }
   }
 
@@ -2739,8 +2914,10 @@
   }
 
   function clearLive() {
+    // Clears what is shown. The ids stay remembered so a reconnect that
+    // re-sends recent rows cannot bring cleared rows back.
     state.liveLines = [];
-    $('#activity-live').innerHTML = activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
+    $('#activity-live').innerHTML = cmdEmptyHtml();
   }
 
   function setActivityTab(tab) {
@@ -2751,6 +2928,10 @@
     $('#activity-live').hidden = tab !== 'live';
     $('#activity-tasks').hidden = tab !== 'tasks';
     $('#activity-files').hidden = tab !== 'files';
+    const scopeBar = $('#scope-bar');
+    if (scopeBar) scopeBar.hidden = tab !== 'live';
+    const scopeNote = $('#scope-note');
+    if (scopeNote) scopeNote.hidden = tab !== 'live' || !state.cmdLog.note;
     // Clear wipes the Live log only — it is meaningless on the other tabs.
     $('#btn-clear-live').style.visibility = tab === 'live' ? 'visible' : 'hidden';
     if (tab === 'live') {
@@ -2960,14 +3141,12 @@
         state.tasks.set(tid, t);
         if (t.conversation_id) state.taskOwners.set(tid, t.conversation_id);
       }
-      for (const line of ev.activity_backfill || []) {
-        addLiveLine(line.message || line.text || String(line), line.task_id);
-      }
+      // ev.activity_backfill (admin-only brain lines) no longer feeds the
+      // Live tab; each task summary already carries its own recent_activity.
       renderTasks();
       return;
     }
     if (ev.type === 'activity') {
-      addLiveLine(ev.text || '', ev.task_id);
       const id = normalizeTaskId(ev.task_id);
       if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
       // Mirror into the on-screen message's thoughts panel — but only when
@@ -2984,7 +3163,6 @@
       return;
     }
     if (ev.type === 'task_log') {
-      addLiveLine(ev.message || '', ev.task_id);
       const id = normalizeTaskId(ev.task_id);
       if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
       const t = state.tasks.get(id);
@@ -3580,7 +3758,7 @@
   };
 
   // Init live empty state
-  $('#activity-live').innerHTML = activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
+  $('#activity-live').innerHTML = activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'activity');
   $('#activity-tasks').innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
 
   init().catch((err) => {

@@ -24,6 +24,11 @@ so the PWA can share handlers:
                                               # turn) started / finished
     {"type":"ping"} / {"type":"pong"}
     {"type":"error","error":"..."}
+
+Audience: ``activity`` and ``task_log`` are the server brain's internal
+thinking / every user's task logs and are delivered to ADMIN connections
+only. ``task`` lifecycle events go to an admin, or to the user who owns the
+task. ``hello`` / ``snapshot`` / ``aanya`` / ping / pong / error go to all.
 """
 
 from __future__ import annotations
@@ -60,28 +65,81 @@ def aanya_busy() -> bool:
         return False
 
 
+# Event types that carry the server brain's internal thinking / other users'
+# task logs. Process-wide by construction (``activity.publish`` and
+# ``TaskRegistry.add_activity`` have no caller identity), so only an admin
+# connection may receive them.
+_ADMIN_ONLY_EVENTS = frozenset({"activity", "task_log"})
+
+
+def _task_owned_by(task_id: str, user_id: Any) -> bool:
+    """Whether ``task_id`` belongs to ``user_id`` — the same owner semantics
+    as ``tasks.runner.task_visible_to_caller``: the owner id sees NULL-owned
+    (legacy / unbound) or its own tasks; any other account sees only tasks
+    stamped with its id. Unknown task / unknown user → False (fail closed).
+    Never raises."""
+    try:
+        from . import user_scope
+        from .tasks import runner as task_runner
+
+        if user_id is None:
+            return False
+        task = task_runner.registry().get(task_id)
+        if task is None:
+            return False
+        task_uid = getattr(task, "user_id", None)
+        if user_id == user_scope.OWNER_USER_ID:
+            return task_uid is None or task_uid == user_scope.OWNER_USER_ID
+        return task_uid is not None and task_uid == user_id
+    except Exception:
+        return False
+
+
 class WsConnection:
     """One authenticated ``/ws`` client."""
 
-    def __init__(self, ws: WebSocket, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        ws: WebSocket,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        user_id: Any = None,
+        is_admin: bool = False,
+    ) -> None:
         self.ws = ws
         self.loop = loop
         self.q: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAX)
         # None = receive every task; a set restricts to those ids.
         self.task_ids: set[str] | None = None
+        # Caller identity. The default is the safe one: not an admin.
+        self.user_id = user_id
+        self.is_admin = bool(is_admin)
         self._closed = False
 
     def wants(self, event: dict) -> bool:
-        if self.task_ids is None:
-            return True
-        kind = event.get("type")
-        if kind in {"hello", "snapshot", "ping", "pong", "error", "aanya"}:
-            return True
-        tid = event.get("task_id")
-        if not tid:
-            # Foreground (no task) activity — always deliver.
-            return True
-        return tid in self.task_ids
+        try:
+            kind = event.get("type")
+            tid = event.get("task_id")
+            if kind in {"hello", "snapshot", "ping", "pong", "error", "aanya"}:
+                return True
+            if not self.is_admin:
+                # Brain thinking lines + task logs: admin-only.
+                if kind in _ADMIN_ONLY_EVENTS:
+                    return False
+                # Task lifecycle: only the caller's own tasks, unless this
+                # connection explicitly subscribed to that id.
+                if kind == "task":
+                    subscribed = self.task_ids is not None and tid in self.task_ids
+                    if not (tid and (subscribed or _task_owned_by(str(tid), self.user_id))):
+                        return False
+            if self.task_ids is None:
+                return True
+            if not tid:
+                # Foreground (no task) activity — always deliver.
+                return True
+            return tid in self.task_ids
+        except Exception:
+            return False
 
     def put(self, event: dict | None) -> None:
         """Enqueue from ANY thread. Drops the event if the client is too slow."""
@@ -136,9 +194,11 @@ def reset() -> None:
         conn._closed = True
 
 
-def connect(ws: WebSocket) -> WsConnection:
+def connect(ws: WebSocket, *, user_id: Any = None, is_admin: bool = False) -> WsConnection:
+    """Register a socket. Defaults are the safe ones (not an admin), so a
+    caller that supplies no identity never receives brain activity."""
     loop = asyncio.get_running_loop()
-    conn = WsConnection(ws, loop)
+    conn = WsConnection(ws, loop, user_id=user_id, is_admin=is_admin)
     with _lock:
         _connections.append(conn)
     return conn

@@ -17,6 +17,10 @@ contextBridge.exposeInMainWorld('aanya', {
   streamStart: (payload) => invoke('stream:start', payload),
   streamAbort: (payload) => invoke('stream:abort', payload),
   onStreamEvent: (handler) => on('stream:event', handler),
+  // Command log (GET /logs/stream): scope 'device' for everyone, 'server' admin-only.
+  logsStart: (payload) => invoke('logs:start', payload),
+  logsStop: (payload) => invoke('logs:stop', payload),
+  onLogsEvent: (handler) => on('logs:event', handler),
   wsReconnect: () => invoke('ws:reconnect', {}),
   onWsState: (handler) => on('ws:state', handler),
   onWsEvent: (handler) => on('ws:event', handler),

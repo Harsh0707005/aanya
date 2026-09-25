@@ -127,7 +127,9 @@ def test_connection_wants_filters_by_task_id():
     class _Loop:
         pass
 
-    conn = ws_hub.WsConnection(_DummyWs(), _Loop())  # type: ignore[arg-type]
+    # Admin: subscription filtering is what is under test here; the
+    # non-admin brain-activity gate has its own tests below.
+    conn = ws_hub.WsConnection(_DummyWs(), _Loop(), is_admin=True)  # type: ignore[arg-type]
     assert conn.wants({"type": "activity", "text": "hi"}) is True
     conn.task_ids = {"t1"}
     assert conn.wants({"type": "activity", "text": "hi"}) is True  # no task_id
@@ -528,3 +530,157 @@ def test_activity_publish_still_reaches_sse_when_ws_is_also_up(client, monkeypat
                 saw = True
                 break
         assert saw
+
+
+# ---------------------------------------------------------------------
+# Admin-only brain activity: 'activity' / 'task_log' / other users' 'task'
+# ---------------------------------------------------------------------
+
+
+def _as(monkeypatch, srv, *, admin: bool, user_id=None):
+    """Make /ws resolve every token to a fixed identity."""
+    import uuid
+
+    from orchestrator import auth_store
+
+    uid = user_id or uuid.uuid4()
+    resolved = auth_store.ResolvedUser(
+        user_id=uid,
+        email="u@example.test",
+        display_name="u",
+        status="active",
+        is_owner=False,
+        auth_method="session",
+        is_admin=admin,
+    )
+    monkeypatch.setattr(srv, "_resolve_token", lambda ip, supplied: resolved)
+    return uid
+
+
+def _fire_all(srv, task):
+    """One of each event type a worker/brain emits, from a worker thread."""
+
+    def worker():
+        ws_hub.broadcast({"type": "activity", "text": "→ thinking (brain)..."})
+        ws_hub.broadcast_task_log(task.id, "using run shell(command=secret)")
+        srv.task_runner._emit("started", task)
+        ws_hub.broadcast({"type": "aanya", "state": "idle"})
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+
+
+def _collect(ws, until_type="aanya", limit=10):
+    """Read frames up to and including the first ``until_type`` sentinel."""
+    seen = []
+    for _ in range(limit):
+        ev = ws.receive_json()
+        seen.append(ev)
+        if ev.get("type") == until_type:
+            break
+    return seen
+
+
+def test_non_admin_gets_no_brain_activity_or_foreign_tasks(client, monkeypatch):
+    import uuid
+
+    c, srv = client
+    _as(monkeypatch, srv, admin=False)
+    other = srv.task_runner.registry().create(title="someone else's", request="r")
+    other.user_id = uuid.uuid4()
+    with c.websocket_connect("/ws", headers=_ip(21)) as ws:
+        _drain_hello(ws)
+        _fire_all(srv, other)
+        # 'aanya' is the sentinel emitted LAST; anything the hub would have
+        # delivered before it is already in the queue, so this is complete.
+        seen = _collect(ws)
+    types = [e["type"] for e in seen]
+    assert types == ["aanya"], types
+
+
+def test_non_admin_still_gets_own_task_lifecycle(client, monkeypatch):
+    c, srv = client
+    uid = _as(monkeypatch, srv, admin=False)
+    mine = srv.task_runner.registry().create(title="mine", request="r")
+    mine.user_id = uid
+    with c.websocket_connect("/ws", headers=_ip(22)) as ws:
+        _drain_hello(ws)
+        _fire_all(srv, mine)
+        seen = _collect(ws)
+    types = [e["type"] for e in seen]
+    assert types == ["task", "aanya"], types
+    assert seen[0]["task_id"] == mine.id
+
+
+def test_non_admin_unknown_task_denied_unless_subscribed(client, monkeypatch):
+    c, srv = client
+    _as(monkeypatch, srv, admin=False)
+    with c.websocket_connect("/ws", headers=_ip(23)) as ws:
+        _drain_hello(ws)
+        ws_hub.broadcast({"type": "task", "task_id": "t999", "status": "started"})
+        ws_hub.broadcast({"type": "aanya", "state": "idle"})
+        assert [e["type"] for e in _collect(ws)] == ["aanya"]
+        # An explicit subscription is honoured even if the registry no
+        # longer knows the task (it may have been pruned).
+        ws.send_json({"type": "subscribe", "task_ids": ["t999"]})
+        ws.send_json({"type": "ping"})
+        assert ws.receive_json() == {"type": "pong"}
+        ws_hub.broadcast({"type": "task", "task_id": "t999", "status": "done"})
+        ws_hub.broadcast({"type": "activity", "task_id": "t999", "text": "nope"})
+        ws_hub.broadcast({"type": "aanya", "state": "idle"})
+        seen = _collect(ws)
+    assert [e["type"] for e in seen] == ["task", "aanya"]
+
+
+def test_admin_receives_activity_task_log_and_all_tasks(client, monkeypatch):
+    import uuid
+
+    c, srv = client
+    _as(monkeypatch, srv, admin=True)
+    other = srv.task_runner.registry().create(title="someone else's", request="r")
+    other.user_id = uuid.uuid4()
+    with c.websocket_connect("/ws", headers=_ip(24)) as ws:
+        _drain_hello(ws)
+        _fire_all(srv, other)
+        seen = _collect(ws)
+    assert [e["type"] for e in seen] == ["activity", "task_log", "task", "aanya"]
+
+
+def test_master_token_is_admin_and_still_receives_activity(client):
+    """The owner (legacy master token) keeps today's view."""
+    c, srv = client
+    t = srv.task_runner.registry().create(title="own", request="r")
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(25)) as ws:
+        _drain_hello(ws)
+        _fire_all(srv, t)
+        seen = _collect(ws)
+    assert [e["type"] for e in seen] == ["activity", "task_log", "task", "aanya"]
+
+
+def test_snapshot_backfill_is_admin_only(client, monkeypatch):
+    c, srv = client
+    uid = _as(monkeypatch, srv, admin=False)
+    mine = srv.task_runner.registry().create(title="mine", request="r")
+    mine.user_id = uid
+    srv.task_runner.registry().add_activity(mine.id, "using run shell...")
+    with c.websocket_connect("/ws", headers=_ip(26)) as ws:
+        snap = _drain_hello(ws)
+    # Their own task is still listed (Tasks tab), but no log lines.
+    assert mine.id in [t["id"] for t in snap["tasks"]]
+    assert snap["activity_backfill"] == []
+
+    _as(monkeypatch, srv, admin=True, user_id=uid)
+    with c.websocket_connect("/ws", headers=_ip(27)) as ws:
+        snap = _drain_hello(ws)
+    assert any(e["task_id"] == mine.id for e in snap["activity_backfill"])
+
+
+def test_wants_never_raises_and_defaults_to_non_admin():
+    conn = ws_hub.WsConnection(None, None)  # type: ignore[arg-type]
+    assert conn.is_admin is False
+    assert conn.wants({"type": "activity", "text": "x"}) is False
+    assert conn.wants({"type": "task_log", "task_id": "t1", "message": "x"}) is False
+    assert conn.wants({"type": "task", "task_id": "t1"}) is False
+    assert conn.wants({"type": "aanya", "state": "idle"}) is True
+    assert conn.wants(None) is False  # type: ignore[arg-type]

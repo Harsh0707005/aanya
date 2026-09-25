@@ -1697,6 +1697,62 @@ kbd {
 .log-line.lvl-warn { color: var(--warn); border-left-color: var(--warn); }
 .log-line.lvl-success { color: var(--success); border-left-color: var(--success); }
 .log-line.lvl-sub { color: var(--text-faint); padding-left: 18px; }
+/* Live tab = command log. Warm palette only (uses the theme tokens). */
+.scope-bar {
+  display: flex;
+  align-items: center;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  flex-shrink: 0;
+}
+.scope-bar[hidden], .scope-note[hidden] { display: none; }
+.scope-seg {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--panel-2);
+  border-radius: 9px;
+}
+.scope-btn {
+  padding: 4px 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.scope-btn:hover { color: var(--text); }
+.scope-btn.active {
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.scope-caption {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  letter-spacing: .01em;
+}
+.scope-note {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--text-faint);
+  border-bottom: 1px solid var(--line-soft);
+  flex-shrink: 0;
+}
+.cmd-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.cmd-line .cmd-time { color: var(--text-faint); font-size: 10.5px; }
+.cmd-line .cmd-tool { color: var(--brand-ink); font-weight: 600; }
+.cmd-line .cmd-args { order: 2; flex: 1 1 100%; min-width: 0; color: var(--text-dim); }
+.cmd-line .cmd-meta { order: 1; margin-left: auto; color: var(--text-faint); font-size: 10.5px; }
+.cmd-line.lvl-error .cmd-args,
+.cmd-line.lvl-warn .cmd-args { color: inherit; }
+
 .task-id-pill {
   display: inline-block;
   font-size: 10px;
