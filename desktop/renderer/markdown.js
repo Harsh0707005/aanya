@@ -239,10 +239,36 @@
     return s.trim();
   }
 
+  // CSI / OSC / C1 — keep in sync with orchestrator/textutil.py::strip_ansi.
+  // Fast path: no ESC / C1 → return unchanged. Used by app.js + office.js so
+  // already-stored rows with escapes never render as literal garbage.
+  const _ANSI_RE = new RegExp(
+    '(?:'
+    + '\\x1b\\[[0-9;?]*[ -/]*[@-~]'           // CSI
+    + '|\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)' // OSC
+    + '|\\x1b[@-_]'                             // other single-char Fe/Fp
+    + '|\\x9b[0-9;?]*[ -/]*[@-~]'               // 8-bit C1 CSI
+    + ')',
+    'g'
+  );
+
+  function stripAnsi(s) {
+    const str = String(s == null ? '' : s);
+    if (!str) return str;
+    if (str.indexOf('\x1b') < 0 && str.indexOf('\x9b') < 0) return str;
+    return str.replace(_ANSI_RE, '');
+  }
+
+  root.AanyaText = { stripAnsi };
   root.AanyaMarkdown = {
     escapeHtml,
     renderInline,
     renderMarkdownLite,
     stripAttachedFileBlocks,
+    stripAnsi,
   };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { stripAnsi, escapeHtml };
+  }
 })(typeof window !== 'undefined' ? window : globalThis);

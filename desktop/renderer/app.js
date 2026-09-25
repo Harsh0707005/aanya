@@ -2639,8 +2639,11 @@
   }
 
   // ── Activity parse/render (ported) ───────────────────────────
+  // Shared with office.js via window.AanyaText (defined in markdown.js).
   function stripAnsi(s) {
-    return String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
+    return (window.AanyaText && AanyaText.stripAnsi)
+      ? AanyaText.stripAnsi(s)
+      : String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
   }
 
   function parseActivityStep(text, taskId) {
@@ -2863,6 +2866,10 @@
       if (state.cmdLog.ids.has(row.id)) return;
       state.cmdLog.ids.add(row.id);
     }
+    // Defence-in-depth: strip any ANSI that may already be stored in
+    // message / args_preview (legacy rows from before the server strip).
+    if (row.message) row = { ...row, message: stripAnsi(row.message) };
+    if (row.args_preview) row = { ...row, args_preview: stripAnsi(row.args_preview) };
     state.liveLines.push(row);
     if (state.liveLines.length > 500) state.liveLines.shift();
 
@@ -3022,7 +3029,7 @@
       `<span class="status-pill ${escapeHtml(status)}">${escapeHtml((status || '?') + (provisional ? ' (last known)' : ''))}</span>` +
       `</button>` +
       `<div class="task-card-body">` +
-      (t.current_step ? `<div class="tc-step">${escapeHtml(t.current_step)}</div>` : '') +
+      (t.current_step ? `<div class="tc-step">${escapeHtml(stripAnsi(t.current_step))}</div>` : '') +
       `<div class="tc-log"></div>` +
       (!isTerminal(status) && !provisional
         ? `<button type="button" class="cancel-btn">Cancel</button>`
@@ -3036,7 +3043,7 @@
     for (const a of acts.slice(-20)) {
       const d = document.createElement('div');
       d.className = 'log-line';
-      d.textContent = typeof a === 'string' ? a : (a.message || '');
+      d.textContent = stripAnsi(typeof a === 'string' ? a : (a.message || ''));
       log.appendChild(d);
     }
     const cancel = card.querySelector('.cancel-btn');
@@ -3303,7 +3310,7 @@
       const t = state.tasks.get(id);
       if (t) {
         t.recent_activity = t.recent_activity || [];
-        t.recent_activity.push({ message: ev.message });
+        t.recent_activity.push({ message: stripAnsi(ev.message || '') });
       }
       return;
     }
@@ -3935,6 +3942,7 @@
       normalizeTaskId,
       isTerminal,
       formatDispatchDigest,
+      stripAnsi,
     };
     return;
   }

@@ -364,9 +364,11 @@ function testRendererUsesTheSameModule() {
     vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: src });
     loaded.push(src);
   }
-  for (const name of ['AanyaPanelLayout', 'AanyaViewer', 'Icons', 'AanyaMarkdown', 'AanyaFiles', 'AanyaSidebars']) {
+  for (const name of ['AanyaPanelLayout', 'AanyaViewer', 'Icons', 'AanyaMarkdown', 'AanyaText', 'AanyaFiles', 'AanyaSidebars']) {
     assert.ok(ctx[name], `${name} is defined after loading [${loaded.join(', ')}] into one shared scope`);
   }
+  assert.strictEqual(typeof ctx.AanyaText.stripAnsi, 'function');
+  assert.strictEqual(ctx.AanyaText.stripAnsi('\x1b[31mx\x1b[0m'), 'x');
   // The CSP is EXACTLY the original one: no frame-src / object-src (so no
   // <iframe>/<embed>/<object> at all), no remote origins, no inline script.
   const csp = html.match(/Content-Security-Policy"\s+content="([^"]+)"/)[1];

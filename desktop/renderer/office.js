@@ -39,6 +39,11 @@
   const $ = (sel, el = document) => el.querySelector(sel);
   const esc = (s) => (window.AanyaMarkdown ? AanyaMarkdown.escapeHtml(String(s == null ? '' : s)) : String(s));
   const now = () => performance.now() / 1000;
+  // Shared with app.js (markdown.js → window.AanyaText). Strip at every
+  // entry point so already-stored rows with escapes never render literally.
+  const stripAnsi = (s) => (window.AanyaText && AanyaText.stripAnsi)
+    ? AanyaText.stripAnsi(s)
+    : String(s == null ? '' : s).replace(/\x1b\[[0-9;]*m/g, '');
 
   // ── State ────────────────────────────────────────────────────
   const scene = {
@@ -232,7 +237,9 @@
       elapsed_seconds: ev.elapsed_seconds !== undefined ? ev.elapsed_seconds : prev.elapsed_seconds,
     };
     if (Array.isArray(ev.recent_activity) && ev.recent_activity.length && !prev.log.length) {
-      t.log = ev.recent_activity.map((a) => (typeof a === 'string' ? a : a.message || '')).filter(Boolean);
+      t.log = ev.recent_activity
+        .map((a) => stripAnsi(typeof a === 'string' ? a : a.message || ''))
+        .filter(Boolean);
     }
     world.tasks.set(id, t);
     return t;
@@ -344,13 +351,13 @@
         if (!ev.task_id) {
           world.lastManagerActivityAt = now();
           if (world.aanya && now() >= (world.aanya.nextBubbleAt || 0)) {
-            const txt = summarizeStep(ev.text || '');
+            const txt = summarizeStep(stripAnsi(ev.text || ''));
             if (txt) { showBubble(world.aanya, txt, 'thought'); world.aanya.nextBubbleAt = now() + 8; }
           }
-        } else appendLog(normId(ev.task_id), ev.text || '');
+        } else appendLog(normId(ev.task_id), stripAnsi(ev.text || ''));
         break;
       case 'task_log':
-        appendLog(normId(ev.task_id), ev.message || '');
+        appendLog(normId(ev.task_id), stripAnsi(ev.message || ''));
         break;
       case 'task': {
         const t = upsertTask(ev);
@@ -366,6 +373,7 @@
   }
 
   function appendLog(taskId, line) {
+    line = stripAnsi(line);
     if (!taskId || !line) return;
     const t = world.tasks.get(taskId) || upsertTask({ task_id: taskId, status: 'running' });
     t.log.push(line);
@@ -977,7 +985,7 @@
   const KEY_ARGS = ['command', 'url', 'query', 'path', 'prompt', 'text', 'update', 'name', 'action'];
 
   function parseStep(line) {
-    const s = String(line || '');
+    const s = stripAnsi(String(line || ''));
     let m = /using tool:\s*([\w.]+)\((.*)\)\s*$/s.exec(s) || /using tool:\s*([\w.]+)/.exec(s);
     if (m) {
       const tool = m[1];
@@ -1112,7 +1120,7 @@
       html = `<div class="oh-name"><span class="status-pill ${esc(status)}">${esc(status || '?')}</span>${esc(t.title || c.id)}</div>` +
         `<div class="oh-state">${esc(info.doing ? info.doing : status === 'queued' ? 'waiting for a free desk' : 'no progress yet')}${info.fails ? ' · ' + info.fails + ' recent error' + (info.fails > 1 ? 's' : '') : ''}</div>`;
       const lines = (t.log || []).slice(-3);
-      if (lines.length) html += `<div class="oh-lines">${lines.map((l) => `<div>${esc(l)}</div>`).join('')}</div>`;
+      if (lines.length) html += `<div class="oh-lines">${lines.map((l) => `<div>${esc(stripAnsi(l))}</div>`).join('')}</div>`;
     }
     el.innerHTML = html;
     el.hidden = false;
@@ -1285,7 +1293,7 @@
     body.innerHTML = '';
     if (t.current_step) {
       const step = document.createElement('div'); step.className = 'office-step';
-      step.innerHTML = `<span class="spin"></span>${esc(t.current_step)}`;
+      step.innerHTML = `<span class="spin"></span>${esc(stripAnsi(t.current_step))}`;
       if (isTerminal(status)) step.querySelector('.spin').remove();
       body.appendChild(step);
     }
@@ -1297,7 +1305,12 @@
     const logWrap = document.createElement('details'); logWrap.className = 'office-log'; logWrap.open = !isTerminal(status);
     logWrap.innerHTML = `<summary>Live progress <span class="office-count">${t.log.length}</span></summary><div class="office-log-lines"></div>`;
     const lines = logWrap.querySelector('.office-log-lines');
-    for (const line of t.log.slice(-MAX_PANEL_LOG)) { const d = document.createElement('div'); d.className = 'log-line'; d.textContent = line; lines.appendChild(d); }
+    for (const line of t.log.slice(-MAX_PANEL_LOG)) {
+      const d = document.createElement('div');
+      d.className = 'log-line';
+      d.textContent = stripAnsi(line);
+      lines.appendChild(d);
+    }
     body.appendChild(logWrap);
     const qa = document.createElement('div'); qa.className = 'office-msgs office-qa';
     for (const m of t.qa) qa.appendChild(m.el);
@@ -1307,6 +1320,7 @@
   }
 
   function appendPanelLogLine(line) {
+    line = stripAnsi(line);
     const lines = $('#office-panel-body .office-log-lines');
     if (!lines) return;
     const d = document.createElement('div'); d.className = 'log-line'; d.textContent = line;
