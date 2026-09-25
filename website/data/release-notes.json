@@ -18,29 +18,44 @@
           {
             "id": "welcome",
             "title": "you're on a new version",
-            "body": "aanya updated to 1.0.24, and this is the short look at what changed. four steps, and you can skip from any of them.",
+            "body": "aanya updated to 1.0.24, and this is the short look at what changed. six steps, and you can skip from any of them.",
             "target": null,
             "placement": "center"
           },
           {
+            "id": "attachments",
+            "title": "attach a file to a message",
+            "body": "drag a file anywhere onto the window, or use the paperclip. notes, pdfs, images and code all work, up to 25 MB each, and they travel with your next message. the chip below is a preview made for this tour - nothing is sent.",
+            "target": "#composer",
+            "placement": "auto",
+            "demo": "attachments"
+          },
+          {
             "id": "opened-files",
             "title": "files open on the side",
-            "body": "click a file or image in a conversation and it opens in the activity panel, under the opened tab, with a real preview. each file gets its own tab, and go to message takes you back to where it came from.",
+            "body": "click a file or image in a conversation and it opens in the activity panel, under the opened tab. each file gets its own tab, images, code, text and markdown get a real preview, and go to message takes you back to the message it came from.",
             "target": "#btn-activity",
             "placement": "auto"
           },
           {
             "id": "resize",
             "title": "make the panels yours",
-            "body": "drag this edge to change how wide the sidebar is, or double-click it to reset. the activity panel has the same edge, and both panels can be collapsed. aanya remembers how you left them.",
+            "body": "drag the edge of either side panel to resize it, double-click the edge to reset it, or collapse either panel. aanya remembers the widths and whether they were collapsed the next time you open it.",
             "target": "#resize-sidebar",
             "placement": "auto"
           },
           {
             "id": "your-mac",
             "title": "see what runs on your mac",
-            "body": "the live tab now lists the commands aanya runs on this mac, as they happen. it only shows your own device. open the panel here any time to watch.",
+            "body": "the live tab now lists the commands aanya runs on this mac, as they happen. it only shows your own device, and admins get a switch to see server activity too.",
             "target": "#btn-activity",
+            "placement": "auto"
+          },
+          {
+            "id": "your-corner",
+            "title": "your corner",
+            "body": "your profile chip lives in the bottom-left corner, with the update badge beside it whenever there is a new build. the buttons in its popover were fixed too, so their labels no longer wrap or spill past the card.",
+            "target": ".sidebar-footer",
             "placement": "auto"
           }
         ]
