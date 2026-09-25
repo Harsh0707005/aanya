@@ -215,15 +215,108 @@ def _emit_terminal(kind: str, task: Task, source: str | None = None, conversatio
         _persist_pwa_trail(task, source, conversation_id)
 
 
+_TERMINAL_STATUSES = frozenset(
+    {"done", "failed", "cancelled", "canceled", "error", "interrupted"}
+)
+
+
+def dispatch_digest(tasks: list) -> str:
+    """Build the live / final status text for a multi-worker manager turn.
+
+    Pure: takes a list of task dicts (id/title/status/result/error) and returns
+    markdown the desktop/PWA can show as the assistant answer. While any task
+    is still running it reports counts + per-task lines; once every task is
+    terminal it consolidates each outcome. Empty input → empty string.
+    """
+    cleaned: list[dict] = []
+    for t in tasks or []:
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("id") or t.get("task_id")
+        if not tid:
+            continue
+        cleaned.append(t)
+    if not cleaned:
+        return ""
+
+    def _status(t: dict) -> str:
+        return str(t.get("status") or "").lower()
+
+    def _title(t: dict) -> str:
+        return (t.get("title") or t.get("id") or t.get("task_id") or "task").strip()
+
+    def _short(text: str | None, limit: int = 280) -> str:
+        s = " ".join(str(text or "").split())
+        if len(s) <= limit:
+            return s
+        return s[: limit - 1].rstrip() + "…"
+
+    active = [t for t in cleaned if _status(t) not in _TERMINAL_STATUSES]
+    finished = [t for t in cleaned if _status(t) in _TERMINAL_STATUSES]
+
+    if not active:
+        parts: list[str] = []
+        for t in cleaned:
+            title = _title(t)
+            st = _status(t)
+            if st == "done":
+                body = _short(t.get("result"), 1200)
+                parts.append(f"**{title}** — done" + (f"\n{body}" if body else ""))
+            elif st == "failed":
+                parts.append(f"**{title}** — failed: {_short(t.get('error') or 'unknown')}")
+            elif st in ("cancelled", "canceled"):
+                parts.append(f"**{title}** — cancelled")
+            elif st == "interrupted":
+                parts.append(f"**{title}** — interrupted (process restarted before it finished)")
+            else:
+                parts.append(f"**{title}** — {st or 'done'}")
+        if len(parts) == 1:
+            # Single worker: keep the raw result as the message when present,
+            # matching the pre-digest behaviour for one-shot tasks.
+            only = cleaned[0]
+            if _status(only) == "done" and only.get("result"):
+                return str(only["result"])
+            if _status(only) == "failed" and only.get("error"):
+                return f"Task failed: {only['error']}"
+        return "\n\n".join(parts)
+
+    lines = [
+        f"{len(active)} running, {len(finished)} finished "
+        f"(of {len(cleaned)})."
+    ]
+    for t in finished:
+        st = _status(t)
+        title = _title(t)
+        if st == "done":
+            detail = _short(t.get("result"), 160)
+            lines.append(f"✓ **{title}** — done" + (f": {detail}" if detail else ""))
+        elif st == "failed":
+            lines.append(f"✗ **{title}** — failed: {_short(t.get('error') or 'unknown', 160)}")
+        else:
+            lines.append(f"· **{title}** — {st}")
+    for t in active:
+        title = _title(t)
+        step = _short(t.get("current_step"), 120)
+        st = _status(t) or "running"
+        lines.append(
+            f"… **{title}** — {st}" + (f" ({step})" if step else "")
+        )
+    return "\n".join(lines)
+
+
 def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> None:
     """Write this worker's activity + result onto the conversation so a PWA
     reload shows the real breakdown instead of the manager's 'started' ack.
 
-    Best-effort: a DB blip must never affect the actual task.
+    When several workers share one manager turn, ``outcome`` is a live digest
+    of every task on that turn (running / done / failed) — updated as each
+    worker finishes — so a reload never resurrects the stale "N workers on it"
+    ack. Best-effort: a DB blip must never affect the actual task.
     """
     try:
         from ..logging_store import (
             find_parent_exchange_for_task,
+            get_exchange_trace,
             latest_exchange_id_for_source,
             merge_exchange_trace,
         )
@@ -244,24 +337,38 @@ def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> 
         "error": task.error,
         "activity": activity_entries,
     }
-    outcome = None
-    if status == "done" and task.result:
-        outcome = task.result
-    elif status == "failed" and task.error:
-        outcome = f"Task failed: {task.error}"
     patch = {"tasks": [task_payload]}
     if activity_entries:
         patch["activity"] = activity_entries
-    if outcome:
-        patch["outcome"] = outcome
+
+    # Per-worker exchange: keep a simple single-task outcome (its own result).
+    worker_outcome = None
+    if status == "done" and task.result:
+        worker_outcome = task.result
+    elif status == "failed" and task.error:
+        worker_outcome = f"Task failed: {task.error}"
+    worker_patch = dict(patch)
+    if worker_outcome:
+        worker_patch["outcome"] = worker_outcome
+
     try:
         worker_eid = latest_exchange_id_for_source(source)
         if worker_eid:
-            merge_exchange_trace(worker_eid, patch)
+            merge_exchange_trace(worker_eid, worker_patch)
         if conversation_id:
             parent_eid = find_parent_exchange_for_task(conversation_id, task.id)
             if parent_eid and parent_eid != worker_eid:
+                # Merge this task first, then rebuild the digest from the
+                # full task list now on the parent (includes siblings).
                 merge_exchange_trace(parent_eid, patch)
+                try:
+                    existing = get_exchange_trace(parent_eid) or {}
+                    all_tasks = list(existing.get("tasks") or [])
+                except Exception:
+                    all_tasks = [task_payload]
+                digest = dispatch_digest(all_tasks)
+                if digest:
+                    merge_exchange_trace(parent_eid, {"outcome": digest})
     except Exception:
         pass
 

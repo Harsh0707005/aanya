@@ -36,8 +36,33 @@ console.log('# isTerminal');
   check(app.isTerminal('done') === true, 'done is terminal');
   check(app.isTerminal('failed') === true, 'failed is terminal');
   check(app.isTerminal('cancelled') === true, 'cancelled is terminal');
+  check(app.isTerminal('interrupted') === true, 'interrupted is terminal');
   check(app.isTerminal('running') === false, 'running is not terminal');
   check(app.isTerminal('queued') === false, 'queued is not terminal');
+}
+
+console.log('# formatDispatchDigest — live multi-worker status text');
+{
+  check(app.formatDispatchDigest([]) === '', 'empty list → empty');
+  check(
+    app.formatDispatchDigest([{ id: 't1', title: 'one', status: 'done', result: '42' }]) === '42',
+    'single done → raw result',
+  );
+  const progress = app.formatDispatchDigest([
+    { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
+    { id: 't2', title: 'beta', status: 'started' },
+    { id: 't3', title: 'gamma', status: 'queued' },
+  ]);
+  check(progress.includes('2 running, 1 finished (of 3).'), 'progress header counts');
+  check(progress.includes('✓ **alpha** — done'), 'progress lists finished');
+  check(progress.includes('… **beta** — started'), 'progress lists running');
+  const final = app.formatDispatchDigest([
+    { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
+    { id: 't2', title: 'beta', status: 'failed', error: 'nope' },
+  ]);
+  check(final.includes('**alpha** — done'), 'final consolidates done');
+  check(final.includes('**beta** — failed: nope'), 'final consolidates failed');
+  check(!final.includes('running,'), 'final has no progress header');
 }
 
 console.log('# taskBelongsElsewhere — the reused-local-id-across-a-restart guard');
@@ -88,6 +113,22 @@ check(
 check(
   src.includes('taskOwners'),
   'task ownership is tracked explicitly (conversation identity), not inferred from whatever is on screen',
+);
+check(
+  src.includes('syncProcessingLabel'),
+  'header "aanya is working" is re-derived via syncProcessingLabel (not only on terminal+result)',
+);
+check(
+  src.includes('reconcileProcessing'),
+  'a missed terminal WS event is healed by reconcileProcessing against GET /tasks',
+);
+check(
+  src.includes('formatDispatchDigest'),
+  'multi-worker turns rewrite the assistant answer via formatDispatchDigest',
+);
+check(
+  !/isTerminal\(ev\.status\)\s*&&\s*ev\.result/.test(src),
+  'processing label is no longer gated on terminal+result only',
 );
 
 if (failed) {

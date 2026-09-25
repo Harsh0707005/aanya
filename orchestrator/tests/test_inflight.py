@@ -61,6 +61,21 @@ def test_extra_end_does_not_go_negative():
     assert inflight.is_processing("ghost") is False
 
 
+def test_stale_begin_without_end_ages_out(monkeypatch):
+    """A leaked begin() must not leave processing=true forever."""
+    inflight.begin("leaked")
+    assert inflight.is_processing("leaked") is True
+    # Pretend the begin happened just past the stale threshold.
+    with inflight._lock:
+        inflight._started_at["leaked"] = time.monotonic() - (inflight._STALE_AFTER_S + 5)
+    assert inflight.is_processing("leaked") is False
+    # And the entry is gone so a later begin starts clean.
+    assert "leaked" not in inflight._counts
+    inflight.begin("leaked")
+    assert inflight.is_processing("leaked") is True
+    inflight.end("leaked")
+
+
 def test_concurrent_begin_end_is_consistent():
     n = 50
     barrier = threading.Barrier(n)

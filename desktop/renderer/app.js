@@ -828,6 +828,12 @@
         // session expiry is handled via auth:changed from main
       }
       if (s.state === 'locked') showBanner('locked', 'Too many failed attempts — the server locked this address for 15 minutes.', 'OK');
+      // Reconnect / open: re-check live tasks so a label that was lit when the
+      // socket dropped (and whose terminal event we therefore missed) can
+      // clear itself from the fresh snapshot that follows.
+      if (s.state === 'open' || s.state === 'connected') {
+        reconcileProcessing().catch(() => {});
+      }
     });
     window.aanya.onWsEvent((ev) => handleWsEvent(ev));
     window.aanya.onLogsEvent((p) => handleLogsEvent(p));
@@ -1706,6 +1712,10 @@
       }
       renderTasks();
       _reattachLiveStreams(id);
+      // Reconcile against the live task list: a fromHistory 'running' phantom
+      // or a leaked server processing flag must not keep the header lit when
+      // nothing is actually running for this conversation.
+      await reconcileProcessing();
     } catch (err) {
       if (state.viewToken !== requestToken || state.currentId !== id) return;
       inner.innerHTML = errorBubbleHtml(err.message || "Couldn't load this conversation.", { retryAttrs: `data-retry-load="${escapeHtml(id)}"` });
@@ -1835,13 +1845,20 @@
       asst._thoughts.steps = thoughtsData.length;
     }
 
-    const answerText = m.outcome || m.response || '';
+    const answerText = (() => {
+      if (m.tasks && m.tasks.length) {
+        const digest = formatDispatchDigest(m.tasks);
+        if (digest) return digest;
+      }
+      return m.outcome || m.response || '';
+    })();
     if (answerText) {
       const ans = document.createElement('div');
       ans.className = 'answer';
       ans.innerHTML = AanyaMarkdown.renderMarkdownLite(answerText);
       wireAnswerLinks(ans);
       asst.appendChild(ans);
+      asst._answerEl = ans;
     }
 
     if (m.tasks && m.tasks.length) {
@@ -2515,20 +2532,29 @@
       const id = normalizeTaskId(event.task_id || event.id);
       if (id && !state.taskOwners.has(id)) state.taskOwners.set(id, conversationId);
       if (asst) updateTaskChip(asst, event);
-      if (onScreen) maybeScroll();
+      if (onScreen) {
+        syncProcessingLabel();
+        maybeScroll();
+      }
       return;
     }
 
     if (event.type === 'answer') {
       stream.answered = true;
       const answer = event.answer || '';
-      if (asst && asst._answerEl) setAnswer(asst._answerEl, answer);
+      // If this turn already owns background workers, prefer the live digest
+      // over the manager's one-shot ack ("3 workers on it") so the bubble
+      // keeps updating as those workers finish.
+      if (asst && asst._tasks && asst._tasks.size > 0) {
+        refreshDispatchAnswer(asst);
+      } else if (asst && asst._answerEl) {
+        setAnswer(asst._answerEl, answer);
+      }
       const stillRunning = [...(asst && asst._tasks ? asst._tasks.values() : [])]
         .some((t) => t.status && !isTerminal(t.status));
       finishThoughts(asst, !stillRunning);
       if (onScreen) {
-        state.processing = stillRunning;
-        $('#processing-label').classList.toggle('show', stillRunning);
+        syncProcessingLabel();
         maybeScroll();
       }
       updateSendEnabled();
@@ -2540,10 +2566,7 @@
       // in "streaming" until a trailing done/closed event (which may not come).
       const failedBeforeAnswer = !stream.answered;
       stream.answered = true;
-      if (onScreen) {
-        state.processing = false;
-        $('#processing-label').classList.remove('show');
-      }
+      if (onScreen) syncProcessingLabel();
       if (failedBeforeAnswer && asst && asst._thoughts && !asst._thoughts.steps && asst._thoughtsEl) {
         asst._thoughtsEl.remove(); // "Worked for 1s · 0 steps" above an error is noise
         asst._thoughtsEl = null;
@@ -2571,11 +2594,8 @@
         .some((t) => t.status && !isTerminal(t.status));
       if (!stillRunning) {
         state.streams.delete(requestId);
-        if (conversationId === state.currentId) {
-          state.processing = false;
-          $('#processing-label').classList.remove('show');
-        }
       }
+      if (conversationId === state.currentId) syncProcessingLabel();
       updateSendEnabled();
     }
   }
@@ -2962,6 +2982,7 @@
       /* ignore */
     }
     renderTasks();
+    syncProcessingLabel();
   }
 
   function renderTasks() {
@@ -3068,6 +3089,7 @@
       status: event.status,
       result: event.result,
       error: event.error,
+      current_step: event.current_step,
     });
     let chips = asst._chipsEl;
     if (!chips) {
@@ -3086,14 +3108,123 @@
       chip.innerHTML =
         `<span class="dot"></span>${escapeHtml(id)} · ${escapeHtml(event.title || '')} · ${escapeHtml((event.status || '').toLowerCase())}`;
     }
-    // If task done and we have a result, prefer it as the answer
-    if (isTerminal(event.status) && event.result && asst._answerEl) {
-      const allDone = [...asst._tasks.values()].every((t) => isTerminal(t.status));
-      if (allDone) {
-        setAnswer(asst._answerEl, event.result);
-        finishThoughts(asst, true);
+    refreshDispatchAnswer(asst);
+  }
+
+  // Rewrite the assistant bubble's answer as workers progress / finish.
+  // Skips bubbles that never grew a task chip (plain Q&A) so we don't
+  // clobber a normal reply. Creates the .answer node if the manager ack
+  // arrived as a streaming skeleton that was never filled.
+  function refreshDispatchAnswer(asst) {
+    if (!asst || !asst._tasks || asst._tasks.size === 0) return;
+    const digest = formatDispatchDigest(asst._tasks);
+    if (!digest) return;
+    if (!asst._answerEl) {
+      const ans = document.createElement('div');
+      ans.className = 'answer';
+      asst.insertBefore(ans, asst._chipsEl || asst.querySelector(':scope > .asst-time'));
+      asst._answerEl = ans;
+    }
+    setAnswer(asst._answerEl, digest);
+    const allDone = [...asst._tasks.values()].every((t) => isTerminal(t.status));
+    if (allDone) finishThoughts(asst, true);
+  }
+
+  // True when THIS conversation still has real work in flight — an unanswered
+  // stream, a non-terminal live task (not a fromHistory phantom), or an
+  // on-screen chip that hasn't finished. Used to drive #processing-label so
+  // the header can never stay on "aanya is working…" after everything ended
+  // (including when the terminal WS event was missed).
+  function conversationIsBusy(conversationId) {
+    if (!conversationId) return false;
+    for (const s of state.streams.values()) {
+      if (s.conversationId !== conversationId) continue;
+      if (!s.answered) return true;
+      const tasks = s.messageEl && s.messageEl._tasks;
+      if (tasks && [...tasks.values()].some((t) => t.status && !isTerminal(t.status))) {
+        return true;
       }
     }
+    for (const t of state.tasks.values()) {
+      if (t.conversation_id !== conversationId) continue;
+      if (t.fromHistory) continue;
+      if (t.status && !isTerminal(t.status)) return true;
+    }
+    if (conversationId === state.currentId) {
+      for (const asst of $$('.msg-assistant')) {
+        if (!asst._tasks) continue;
+        if ([...asst._tasks.values()].some((t) => t.status && !isTerminal(t.status))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function syncProcessingLabel() {
+    const busy = conversationIsBusy(state.currentId);
+    state.processing = busy;
+    const el = $('#processing-label');
+    if (el) el.classList.toggle('show', busy);
+    updateSendEnabled();
+    // While the label is lit, keep reconciling against GET /tasks so a missed
+    // terminal WS event (brain reload mid-task) cannot leave it stuck.
+    if (busy) ensureProcessingReconcile();
+    else stopProcessingReconcile();
+  }
+
+  let _processingReconcileTimer = null;
+  function ensureProcessingReconcile() {
+    if (_processingReconcileTimer) return;
+    _processingReconcileTimer = setInterval(() => {
+      reconcileProcessing().catch(() => {});
+    }, 4000);
+  }
+  function stopProcessingReconcile() {
+    if (!_processingReconcileTimer) return;
+    clearInterval(_processingReconcileTimer);
+    _processingReconcileTimer = null;
+  }
+
+  async function reconcileProcessing() {
+    try {
+      const data = await api('GET', '/tasks');
+      const liveIds = new Set();
+      for (const t of data.tasks || []) {
+        const tid = normalizeTaskId(t.id);
+        liveIds.add(tid);
+        const prev = state.tasks.get(tid) || {};
+        state.tasks.set(tid, { ...prev, ...t, id: tid, fromHistory: false });
+        if (t.conversation_id) state.taskOwners.set(tid, t.conversation_id);
+      }
+      // A non-terminal live entry that the brain no longer lists was orphaned
+      // by a restart — mark it interrupted so the label can clear.
+      for (const [id, t] of state.tasks) {
+        if (t.fromHistory) continue;
+        if (!t.status || isTerminal(t.status)) continue;
+        if (!liveIds.has(id)) {
+          t.status = 'interrupted';
+          // Mirror onto any on-screen chip that still shows this id as live.
+          for (const asst of $$('.msg-assistant')) {
+            if (asst._tasks && asst._tasks.has(id)) {
+              const chipTask = asst._tasks.get(id);
+              chipTask.status = 'interrupted';
+              refreshDispatchAnswer(asst);
+              const chip = asst._chipsEl && asst._chipsEl.querySelector(`[data-task-id="${id}"]`);
+              if (chip) {
+                chip.className = 'task-chip interrupted';
+                chip.innerHTML =
+                  `<span class="dot"></span>${escapeHtml(id)} · ${escapeHtml(chipTask.title || '')} · interrupted`;
+              }
+            }
+          }
+        }
+      }
+      renderTasks();
+    } catch {
+      /* ignore — next tick retries */
+    }
+    syncProcessingLabel();
   }
 
   function upsertTask(event) {
@@ -3144,6 +3275,10 @@
       // ev.activity_backfill (admin-only brain lines) no longer feeds the
       // Live tab; each task summary already carries its own recent_activity.
       renderTasks();
+      // Snapshot is what arrives after a WS reconnect (incl. brain reload) —
+      // re-derive the header label from the live task list, not from whatever
+      // state.processing was stuck at when the connection dropped.
+      syncProcessingLabel();
       return;
     }
     if (ev.type === 'activity') {
@@ -3174,9 +3309,13 @@
     }
     if (ev.type === 'task') {
       upsertTask(ev);
-      // Update chips in current thread
-      if (ev.conversation_id === state.currentId) {
-        const id = normalizeTaskId(ev.task_id);
+      const id = normalizeTaskId(ev.task_id);
+      const owner = ev.conversation_id || state.taskOwners.get(id);
+      // Update chips whenever this task belongs to the conversation on screen
+      // (explicit conversation_id OR a previously-learned owner). Missing
+      // conversation_id used to skip the whole block — including the label
+      // recompute — which is one path that left "aanya is working…" stuck.
+      if (owner === state.currentId || (!owner && state.currentId)) {
         let matched = null;
         for (const asst of $$('.msg-assistant')) {
           if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
@@ -3184,7 +3323,7 @@
             updateTaskChip(asst, ev);
           }
         }
-        if (!matched) {
+        if (!matched && (owner === state.currentId || ev.conversation_id === state.currentId)) {
           // New task for this conversation, not yet attached to any
           // message — the dispatching message is unambiguously the most
           // recent one, UNLESS that slot is already claimed by an
@@ -3192,22 +3331,11 @@
           const last = $$('.msg-assistant').pop();
           if (last && !taskBelongsElsewhere(last, id, ev.title)) updateTaskChip(last, ev);
         }
-        if (isTerminal(ev.status) && ev.result) {
-          // Prefer outcome on the latest assistant bubble that owns this task
-          const asst = findAssistantForTask(id, ev.title) || $$('.msg-assistant').pop();
-          if (asst && asst._answerEl && !taskBelongsElsewhere(asst, id, ev.title)) {
-            const allDone = [...(asst._tasks || new Map()).values()].every((t) => isTerminal(t.status));
-            if (allDone || !asst._tasks || asst._tasks.size <= 1) {
-              setAnswer(asst._answerEl, ev.result);
-            }
-          }
-          state.processing = [...state.tasks.values()].some(
-            (t) => t.conversation_id === state.currentId && !isTerminal(t.status)
-          );
-          $('#processing-label').classList.toggle('show', state.processing);
-          updateSendEnabled();
-        }
       }
+      // Always re-derive the header label on every task lifecycle event —
+      // not only on terminal+result (failed/cancelled/empty-result and
+      // missed events used to leave it lit forever).
+      syncProcessingLabel();
     }
   }
 
@@ -3713,6 +3841,79 @@
     return ['done', 'failed', 'cancelled', 'canceled', 'error', 'interrupted'].includes(s);
   }
 
+  // Live / final text for a manager turn that dispatched background workers.
+  // Pure (no DOM) so the Node routing harness can lock the shape. While any
+  // worker is still going it reports counts + per-task lines; once every
+  // worker is terminal it consolidates each outcome into one message.
+  function formatDispatchDigest(tasks) {
+    const list = [];
+    if (tasks && typeof tasks.values === 'function') {
+      for (const t of tasks.values()) list.push(t);
+    } else if (Array.isArray(tasks)) {
+      for (const t of tasks) list.push(t);
+    }
+    if (!list.length) return '';
+
+    const titleOf = (t) => String((t && (t.title || t.id || t.task_id)) || 'task').trim();
+    const short = (text, limit) => {
+      const s = String(text || '').replace(/\s+/g, ' ').trim();
+      const n = limit || 280;
+      return s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, '') + '…';
+    };
+    const active = list.filter((t) => t && t.status && !isTerminal(t.status));
+    const finished = list.filter((t) => t && isTerminal(t.status));
+
+    if (!active.length) {
+      if (list.length === 1) {
+        const only = list[0];
+        const st = String(only.status || '').toLowerCase();
+        if (st === 'done' && only.result) return String(only.result);
+        if (st === 'failed' && only.error) return `Task failed: ${only.error}`;
+        if (st === 'cancelled' || st === 'canceled') return `${titleOf(only)} — cancelled`;
+        if (st === 'interrupted') {
+          return `${titleOf(only)} — interrupted (process restarted before it finished)`;
+        }
+      }
+      return list.map((t) => {
+        const st = String(t.status || '').toLowerCase();
+        const title = titleOf(t);
+        if (st === 'done') {
+          const body = short(t.result, 1200);
+          return `**${title}** — done` + (body ? `\n${body}` : '');
+        }
+        if (st === 'failed') return `**${title}** — failed: ${short(t.error || 'unknown')}`;
+        if (st === 'cancelled' || st === 'canceled') return `**${title}** — cancelled`;
+        if (st === 'interrupted') {
+          return `**${title}** — interrupted (process restarted before it finished)`;
+        }
+        return `**${title}** — ${st || 'done'}`;
+      }).join('\n\n');
+    }
+
+    const lines = [
+      `${active.length} running, ${finished.length} finished (of ${list.length}).`,
+    ];
+    for (const t of finished) {
+      const st = String(t.status || '').toLowerCase();
+      const title = titleOf(t);
+      if (st === 'done') {
+        const detail = short(t.result, 160);
+        lines.push(`✓ **${title}** — done` + (detail ? `: ${detail}` : ''));
+      } else if (st === 'failed') {
+        lines.push(`✗ **${title}** — failed: ${short(t.error || 'unknown', 160)}`);
+      } else {
+        lines.push(`· **${title}** — ${st}`);
+      }
+    }
+    for (const t of active) {
+      const title = titleOf(t);
+      const step = short(t.current_step, 120);
+      const st = String(t.status || 'running').toLowerCase();
+      lines.push(`… **${title}** — ${st}` + (step ? ` (${step})` : ''));
+    }
+    return lines.join('\n');
+  }
+
   function humanizeClient(raw) {
     const s = String(raw || '').trim();
     if (!s) return 'Something went wrong. Please try again.';
@@ -3729,7 +3930,12 @@
   // and the early `return` that skips the real app's DOM-dependent init() —
   // is dead code there and changes nothing about how the app actually runs.
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { taskBelongsElsewhere, normalizeTaskId, isTerminal };
+    module.exports = {
+      taskBelongsElsewhere,
+      normalizeTaskId,
+      isTerminal,
+      formatDispatchDigest,
+    };
     return;
   }
 
