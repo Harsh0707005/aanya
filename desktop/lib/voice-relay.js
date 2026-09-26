@@ -179,19 +179,49 @@ function createVoiceRelay(opts = {}) {
 }
 
 /**
- * One-shot probe: is the voice engine socket accepting connections?
- * Must not leave a socket or timer behind.
- * @returns {Promise<{available:boolean, reason:string}>}
+ * Built-in engine availability (models + onnxruntime), without opening a mic.
+ * Used by probe() so Settings can report voice as available in a DMG with no
+ * Python socket.
+ */
+function probeBuiltin() {
+  try {
+    const { modelsPresent, wakeModelsDir } = require('./wake-onnx');
+    if (!modelsPresent(wakeModelsDir())) {
+      return { available: false, reason: 'Wake-word models missing from the app bundle.' };
+    }
+    try {
+      require('onnxruntime-node');
+    } catch (err) {
+      return {
+        available: false,
+        reason: `Wake-word runtime unavailable: ${err && err.message ? err.message : err}`,
+      };
+    }
+    return { available: true, reason: 'built-in voice engine' };
+  } catch (err) {
+    return {
+      available: false,
+      reason: err && err.message ? err.message : 'built-in probe failed',
+    };
+  }
+}
+
+/**
+ * One-shot probe: is ANY voice path available — the Python socket OR the
+ * built-in Electron engine? Must not leave a socket or timer behind.
+ * @returns {Promise<{available:boolean, reason:string, source?:string}>}
  */
 function probe(opts = {}) {
   const sockPath = opts.sockPath || defaultSockPath();
   const timeoutMs = opts.timeoutMs != null ? Number(opts.timeoutMs) : 600;
+
+  // Prefer a live Python socket when present; otherwise the built-in engine.
   return new Promise((resolve) => {
     let settled = false;
     let sock = null;
     let timer = null;
 
-    function finish(available, reason) {
+    function finish(available, reason, source) {
       if (settled) return;
       settled = true;
       if (timer != null) {
@@ -203,11 +233,19 @@ function probe(opts = {}) {
         try { sock.destroy(); } catch { /* ignore */ }
         sock = null;
       }
-      resolve({ available: !!available, reason: reason || '' });
+      const out = { available: !!available, reason: reason || '' };
+      if (source) out.source = source;
+      resolve(out);
+    }
+
+    function fallbackBuiltin() {
+      const b = probeBuiltin();
+      finish(b.available, b.reason, b.available ? 'builtin' : undefined);
     }
 
     timer = setTimeout(() => {
-      finish(false, 'timeout');
+      // Socket timed out — still try built-in.
+      fallbackBuiltin();
     }, Math.max(50, timeoutMs || 600));
 
     try {
@@ -215,20 +253,35 @@ function probe(opts = {}) {
     } catch (err) {
       const code = err && err.code;
       if (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'ENOTSOCK') {
-        finish(false, 'no voice engine on this machine');
+        clearTimeout(timer);
+        timer = null;
+        fallbackBuiltin();
       } else {
-        finish(false, err && err.message ? err.message : 'probe failed');
+        clearTimeout(timer);
+        timer = null;
+        // Soft-fail to builtin rather than a hard probe failure.
+        fallbackBuiltin();
       }
       return;
     }
 
-    sock.on('connect', () => finish(true, 'connected'));
+    sock.on('connect', () => finish(true, 'connected', 'socket'));
     sock.on('error', (err) => {
       const code = err && err.code;
       if (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'ENOTSOCK') {
-        finish(false, 'no voice engine on this machine');
+        clearTimeout(timer);
+        timer = null;
+        try { sock.removeAllListeners(); } catch { /* ignore */ }
+        try { sock.destroy(); } catch { /* ignore */ }
+        sock = null;
+        fallbackBuiltin();
       } else {
-        finish(false, err && err.message ? err.message : 'probe failed');
+        clearTimeout(timer);
+        timer = null;
+        try { sock.removeAllListeners(); } catch { /* ignore */ }
+        try { sock.destroy(); } catch { /* ignore */ }
+        sock = null;
+        fallbackBuiltin();
       }
     });
   });
@@ -237,5 +290,6 @@ function probe(opts = {}) {
 module.exports = {
   createVoiceRelay,
   probe,
+  probeBuiltin,
   defaultSockPath,
 };

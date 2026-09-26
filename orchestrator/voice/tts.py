@@ -1,3 +1,4 @@
+import io
 import os
 
 from .. import markdown_lite
@@ -77,6 +78,62 @@ def _get_client() -> OpenAI:
     return _client
 
 
+def _prepare_text(text: str) -> str:
+    """The text-shaping half of speak(): strip the markdown aanya is allowed to
+    emit, then cap at a length OpenAI's TTS will accept, cutting on a sentence
+    boundary. Split out so the HTTP endpoint and local playback synthesize from
+    IDENTICAL input — a different prompt here would make the app sound like a
+    different assistant."""
+    text = markdown_lite.to_plain_text(text).strip()
+    if len(text) > _TTS_MAX_CHARS:
+        cut = text[:_TTS_MAX_CHARS]
+        end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "), cut.rfind(".\n"))
+        text = (cut[: end + 1] if end > _TTS_MAX_CHARS // 2 else cut).rstrip()
+    return text
+
+
+def synthesize_wav_bytes(text: str, instructions: str | None = None) -> bytes:
+    """Synthesize `text` and return a complete 24 kHz mono PCM16 WAV.
+
+    This is the ONE place the spoken voice is produced. Local playback
+    (`speak()` below, via afplay) and the server's `POST /speak` (used by the
+    desktop app's built-in voice engine, which must not ship an API key) both
+    call it, so "she sounds the same" is structural rather than a promise.
+
+    Returns b"" when there is nothing to say. Raises on API failure — callers
+    decide how to degrade.
+    """
+    text = _prepare_text(text)
+    if not text:
+        return b""
+    voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)
+    instr = instructions or os.environ.get("VOICE_TTS_INSTRUCTIONS") or _DEFAULT_INSTRUCTIONS
+    buf = bytearray()
+    with _get_client().audio.speech.with_streaming_response.create(
+        model=_MODEL,
+        voice=voice,
+        input=text,
+        response_format="pcm",
+        speed=_SPEED,
+        instructions=instr,
+    ) as response:
+        for chunk in response.iter_bytes(chunk_size=8192):
+            if chunk:
+                buf += chunk
+
+    usable = len(buf) - (len(buf) % 2)  # whole int16 samples only
+    if not usable:
+        return b""
+
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)  # int16
+        wav.setframerate(_SAMPLE_RATE)
+        wav.writeframes(bytes(buf[:usable]))
+    return out.getvalue()
+
+
 def speak(text: str, instructions: str | None = None) -> bool:
     """Speak text aloud via OpenAI's TTS API.
 
@@ -93,47 +150,16 @@ def speak(text: str, instructions: str | None = None) -> bool:
     # would then abort EVERY later clip — she would simply stop speaking.
     _interrupted.clear()
     _in_flight.set()
-    # Strip formatting before it reaches TTS. aanya's replies are now
-    # allowed to contain markdown so the HUD can render them, which means
-    # the speech layer has to remove it — otherwise the reader either
-    # pronounces the syntax ("star star aanya server star star") or
-    # stumbles over it.
-    text = markdown_lite.to_plain_text(text).strip()
-    if len(text) > _TTS_MAX_CHARS:
-        cut = text[:_TTS_MAX_CHARS]
-        end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "), cut.rfind(".\n"))
-        text = (cut[: end + 1] if end > _TTS_MAX_CHARS // 2 else cut).rstrip()
-    if not text:
-        _in_flight.clear()
-        return True
-    voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)
-    instr = instructions or os.environ.get("VOICE_TTS_INSTRUCTIONS") or _DEFAULT_INSTRUCTIONS
     path: str | None = None
     try:
-        buf = bytearray()
-        with _get_client().audio.speech.with_streaming_response.create(
-            model=_MODEL,
-            voice=voice,
-            input=text,
-            response_format="pcm",
-            speed=_SPEED,
-            instructions=instr,
-        ) as response:
-            for chunk in response.iter_bytes(chunk_size=8192):
-                if chunk:
-                    buf += chunk
-
-        usable = len(buf) - (len(buf) % 2)  # whole int16 samples only
-        if not usable:
+        wav_bytes = synthesize_wav_bytes(text, instructions)
+        if not wav_bytes:
             return True
 
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
             path = tmp.name
-        with wave.open(path, "wb") as wav:
-            wav.setnchannels(1)
-            wav.setsampwidth(2)  # int16
-            wav.setframerate(_SAMPLE_RATE)
-            wav.writeframes(bytes(buf[:usable]))
+        with open(path, "wb") as fh:
+            fh.write(wav_bytes)
 
         # Native out-of-process playback: smooth regardless of Python/GIL load.
         # Popen rather than run() so the process can be killed mid-clip; this

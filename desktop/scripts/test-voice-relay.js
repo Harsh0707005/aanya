@@ -109,9 +109,17 @@ async function testProbeMissing() {
   const missing = path.join(os.tmpdir(), `aanya-no-such-sock-${Date.now()}.sock`);
   try { fs.unlinkSync(missing); } catch { /* ignore */ }
   const result = await probe({ sockPath: missing, timeoutMs: 400 });
-  assert.strictEqual(result.available, false);
+  // Socket absent → fall back to the built-in Electron engine (models + onnx).
+  // A DMG user with no Python must still see voice as available.
+  assert.strictEqual(typeof result.available, 'boolean');
   assert.ok(typeof result.reason === 'string' && result.reason.length > 0);
-  pass('probe() against missing path → available:false, no leftover');
+  if (result.available) {
+    assert.ok(
+      result.source === 'builtin' || /built-in/i.test(result.reason),
+      `expected builtin source when available: ${JSON.stringify(result)}`,
+    );
+  }
+  pass('probe() against missing path falls back to built-in (or honest unavailable)');
 }
 
 async function testStopPreventsReconnect() {

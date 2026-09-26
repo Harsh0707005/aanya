@@ -4,6 +4,10 @@
  * Main-process controller for the Electron notch surface window.
  * Creates a BrowserWindow only when the voice-notch setting is enabled.
  * Idle = hidden; content animates inside a fixed H_EXPANDED frame.
+ *
+ * When enabled, starts the built-in voice engine (mic + wake + brain).
+ * The Python socket relay stays as a secondary event source for users who
+ * also run aanya-voice; the built-in engine is authoritative when running.
  */
 
 const path = require('path');
@@ -15,6 +19,8 @@ const {
   notchRect,
 } = require('./notch-geometry');
 const { createVoiceRelay } = require('./voice-relay');
+const { createVoiceEngine } = require('./voice-engine');
+const { modelsPresent, wakeModelsDir } = require('./wake-onnx');
 
 const DESKTOP_DIR = path.join(__dirname, '..');
 const IDLE_HIDE_MS = 4000;
@@ -38,14 +44,16 @@ function createNotchController(opts = {}) {
 
   let win = null;
   let relay = null;
+  let engine = null;
+  let engineStarting = false;
   let engineState = 'unavailable';
   let engineReason = 'no voice engine on this machine';
   let displayInfo = { notched: false, reason: 'not probed' };
   let hideTimer = null;
   let destroyed = false;
+  let builtinActive = false; // built-in engine is the authority when true
 
   function getScreen() {
-    // Lazy so this module is require()-able under plain node in tests.
     try {
       return require('electron').screen;
     } catch {
@@ -113,8 +121,6 @@ function createNotchController(opts = {}) {
   function boundsForWindow() {
     const info = probeDisplay();
     if (info.notched && info.x != null && info.width != null) {
-      // Measured MacBook Air path uses the fixed constants via windowBounds
-      // when the display matches; otherwise use the detected rect.
       if (info.x === 646 && info.width === 179) {
         return windowBounds(null, H_EXPANDED);
       }
@@ -183,9 +189,9 @@ function createNotchController(opts = {}) {
         hideWindow();
         return;
       }
-      if (ACTIVE_PHASES.has(phase)) {
+      if (ACTIVE_PHASES.has(phase) || phase === 'unavailable') {
         showInactive();
-        if (phase === 'notice') {
+        if (phase === 'notice' || phase === 'unavailable') {
           scheduleIdleHide();
         } else {
           clearHideTimer();
@@ -200,11 +206,12 @@ function createNotchController(opts = {}) {
   }
 
   function handleRelayStatus({ state, detail }) {
+    // Built-in engine wins when it is running.
+    if (builtinActive) return;
     engineState = state || 'disconnected';
     engineReason = detail || '';
     if (engineState === 'unavailable') {
       engineReason = engineReason || 'no voice engine on this machine';
-      // Honest unavailable notice on the surface once.
       if (win && !win.isDestroyed() && getEnabled()) {
         showInactive();
         try {
@@ -218,6 +225,18 @@ function createNotchController(opts = {}) {
         scheduleIdleHide();
       }
     }
+    sendStatusToSurface();
+    try {
+      onStatusChange(status());
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function handleEngineStatus({ state, detail }) {
+    engineState = state || 'disconnected';
+    engineReason = detail || '';
+    builtinActive = state === 'connected' || state === 'connecting';
     sendStatusToSurface();
     try {
       onStatusChange(status());
@@ -319,10 +338,45 @@ function createNotchController(opts = {}) {
   function ensureRelay() {
     if (relay) return;
     relay = createVoiceRelay({
-      onEvent: handleVoiceEvent,
+      onEvent: (kind, data) => {
+        // When the built-in engine is active it owns the surface; drop
+        // socket events so two sources don't fight over phases.
+        if (builtinActive) return;
+        handleVoiceEvent(kind, data);
+      },
       onStatus: handleRelayStatus,
     });
     relay.start();
+  }
+
+  async function ensureEngine() {
+    if (engineStarting) return;
+    if (engine && engine.status().running) return;
+    engineStarting = true;
+    try {
+      if (!engine) {
+        engine = createVoiceEngine({
+          onEvent: handleVoiceEvent,
+          onStatus: handleEngineStatus,
+        });
+      }
+      await engine.start();
+    } catch (err) {
+      engineState = 'unavailable';
+      engineReason = err && err.message ? err.message : 'voice engine failed to start';
+      builtinActive = false;
+      sendStatusToSurface();
+    } finally {
+      engineStarting = false;
+    }
+  }
+
+  async function stopEngine() {
+    builtinActive = false;
+    if (!engine) return;
+    try {
+      await engine.stop();
+    } catch { /* ignore */ }
   }
 
   function ensure() {
@@ -335,6 +389,8 @@ function createNotchController(opts = {}) {
       }
       ensureRelay();
       ensureWindow();
+      // Fire-and-forget — never throw into the app.
+      ensureEngine().catch(() => {});
     } catch {
       /* never throw */
     }
@@ -342,6 +398,9 @@ function createNotchController(opts = {}) {
 
   function destroy() {
     clearHideTimer();
+    try {
+      stopEngine();
+    } catch { /* ignore */ }
     try {
       if (relay) {
         relay.stop();
@@ -356,14 +415,15 @@ function createNotchController(opts = {}) {
     } catch { /* ignore */ }
     win = null;
     destroyed = true;
+    builtinActive = false;
   }
 
   function refresh() {
     destroyed = false;
     try {
       if (!getEnabled()) {
-        // Tear down but allow a later ensure.
         clearHideTimer();
+        try { stopEngine(); } catch { /* ignore */ }
         try {
           if (relay) {
             relay.stop();
@@ -377,6 +437,9 @@ function createNotchController(opts = {}) {
           }
         } catch { /* ignore */ }
         win = null;
+        builtinActive = false;
+        engineState = 'disconnected';
+        engineReason = 'voice notch off';
         return;
       }
       ensure();
@@ -385,17 +448,58 @@ function createNotchController(opts = {}) {
     }
   }
 
+  function thisEngineRunning() {
+    try {
+      return !!(engine && engine.status && engine.status().running);
+    } catch {
+      return false;
+    }
+  }
+
   function status() {
     try {
       probeDisplay();
-      const st = relay ? relay.status() : { state: engineState, detail: engineReason };
-      const engine = st.state === 'connected'
-        ? 'connected'
-        : (st.state === 'connecting' ? 'connecting' : (st.state === 'unavailable' ? 'unavailable' : engineState));
+      let eng = engineState;
+      let reason = engineReason;
+
+      if (builtinActive && thisEngineRunning()) {
+        const st = engine.status();
+        eng = st.engine || st.state || 'connected';
+        reason = st.detail || st.reason || 'built-in voice engine';
+      } else if (engine && engine.status) {
+        const st = engine.status();
+        if (st.running) {
+          eng = st.engine || st.state;
+          reason = st.detail || st.reason || reason;
+        } else if (st.state === 'unavailable') {
+          eng = 'unavailable';
+          reason = st.detail || st.reason || reason;
+        }
+      }
+
+      if (eng === 'unavailable' || eng === 'disconnected') {
+        if (!modelsPresent(wakeModelsDir())) {
+          eng = 'unavailable';
+          reason = reason || 'Wake-word models missing from the app bundle.';
+        }
+      }
+
+      // Prefer relay status only when built-in is not the authority.
+      if (!builtinActive && relay) {
+        const st = relay.status();
+        if (st.state === 'connected') {
+          eng = 'connected';
+          reason = st.detail || reason;
+        } else if (eng !== 'unavailable' && eng !== 'connected' && eng !== 'connecting') {
+          eng = st.state === 'connecting' ? 'connecting' : eng;
+          reason = st.detail || reason;
+        }
+      }
+
       return {
         enabled: !!getEnabled(),
-        engine,
-        reason: st.detail || engineReason || '',
+        engine: eng,
+        reason: reason || '',
         windowOpen: !!(win && !win.isDestroyed() && win.isVisible && win.isVisible()),
         display: { ...displayInfo },
       };

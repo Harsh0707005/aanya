@@ -24,6 +24,8 @@ Endpoints:
     POST /conversations           — start a new one
     GET  /conversations/{id}/messages — its exchange history
     POST /transcribe       — push-to-talk: one audio clip in, text out
+    POST /speak            — text in, spoken audio (WAV) out; the voice
+                             the desktop app's built-in engine plays
     POST /device/register — thin-client registers its reverse-tunnel bridge
     POST /device/heartbeat — keep the device marked live (~every 20s)
     GET  /device/list     — currently connected devices
@@ -63,7 +65,7 @@ from typing import Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
@@ -683,6 +685,13 @@ async def sync_state(request: Request) -> dict:
     return payload
 
 
+class SpeakRequest(BaseModel):
+    text: str = Field(default="", description="What aanya should say.")
+    # Optional delivery steering (tone/emotion/pronunciation), same meaning as
+    # voice/tts.speak(instructions=...). Omitted = the shared default voice.
+    instructions: str | None = None
+
+
 @app.post("/ask", response_model=AskResponse, dependencies=[Depends(_require_auth)])
 def ask(payload: AskRequest) -> AskResponse:
     """Run one request through the normal agent loop.
@@ -731,6 +740,49 @@ def ask(payload: AskRequest) -> AskResponse:
         pending_turns.end(pending_id)
         inflight.end(payload.conversation_id)
         _ask_leave()
+
+
+@app.post("/speak", dependencies=[Depends(_require_auth)])
+def speak(payload: SpeakRequest) -> Response:
+    """Text in, spoken audio out — the TTS half of voice, done by the brain.
+
+    Exists so the DESKTOP APP can speak without shipping an API key: the app
+    has a bearer token and the brain has OPENAI_API_KEY. It deliberately calls
+    the very same `voice.tts.synthesize_wav_bytes()` the local voice loop uses,
+    so the app's voice is the identical model/voice/instructions — not a second
+    implementation that might drift.
+
+    Deliberately does NOT run the agent: the client sends the answer text from
+    /ask (or /ask/stream) here, exactly as it would play it anyway.
+
+    Sync `def` on purpose: synthesis takes a second or two and FastAPI runs
+    sync endpoints in a threadpool, so TTS never blocks the event loop.
+    Returns raw audio/wav (24 kHz mono PCM16) rather than JSON+base64 — the
+    desktop client plays the bytes directly, and base64 would inflate them 33%.
+    """
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="empty text — nothing to speak")
+
+    from .voice import tts
+
+    try:
+        data = tts.synthesize_wav_bytes(text, payload.instructions)
+    except Exception as exc:
+        # Mirror /transcribe: a missing key is a configuration problem (503),
+        # anything else about the call itself is an upstream failure (502).
+        detail = str(exc)
+        code = 503 if "OPENAI_API_KEY" in detail else 502
+        print(f"[server] /speak failed: {detail}", file=sys.stderr, flush=True)
+        raise HTTPException(status_code=code, detail=f"speech synthesis failed: {detail}") from exc
+
+    if not data:
+        raise HTTPException(status_code=503, detail="speech synthesis produced no audio")
+    return Response(
+        content=data,
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # How long after the answer we keep the SSE connection open so background
