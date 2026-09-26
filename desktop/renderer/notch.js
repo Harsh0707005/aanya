@@ -3,6 +3,17 @@
 /**
  * Notch surface renderer — driven by voice relay events from main.
  * Spring + level meter ported from orchestrator/hud/notch/surface.py.
+ *
+ * The notch is a GLANCEABLE INDICATOR, not a reader. While speaking it shows a
+ * few words (a short leading phrase), never the full answer: the answer is
+ * spoken by TTS and listed in the main conversation view, and the expanded
+ * content area here is only 179 x ~62pt. Text shortening and the device-volume
+ * decision live in ../lib/notch-copy.js so they are unit-testable; this file
+ * only moves pixels and states.
+ *
+ * Device volume arrives on the relay event as `system_volume` (0-100, or
+ * null/absent when unknown) and `volume_muted` (boolean). Absent/null means
+ * unknown and shows NO warning — the surface never guesses.
  */
 
 (function () {
@@ -40,6 +51,21 @@
     'unavailable',
   ]);
 
+  // Shared pure logic (loaded as a plain <script> before this file). The
+  // fallback keeps the surface single-line and warning-free if that script is
+  // ever missing — the honest direction: never render a paragraph, never guess
+  // a volume.
+  const NotchCopy = (typeof window !== 'undefined'
+    && window.NotchCopy
+    && typeof window.NotchCopy.summarize === 'function')
+    ? window.NotchCopy
+    : {
+      summarize: (t) => String(t == null ? '' : t).replace(/\s+/g, ' ').trim().slice(0, 26),
+      readVolume: () => ({}),
+      combineVolume: (prev) => prev || { system_volume: null, volume_muted: null },
+      volumeWarning: () => null,
+    };
+
   function rmsToLevel(rms) {
     const value = Math.max(0, Number(rms) || 0);
     if (value <= 0) return 0;
@@ -68,6 +94,8 @@
   const barNodes = barsEl ? Array.from(barsEl.querySelectorAll('.bar')) : [];
   const toolLabel = document.getElementById('tool-label');
   const answerEl = document.getElementById('answer');
+  const volWarn = document.getElementById('vol-warn');
+  const volText = document.getElementById('vol-text');
   const quietLabel = document.getElementById('quiet-label');
   const noticeLabel = document.getElementById('notice-label');
 
@@ -84,6 +112,9 @@
   let transcript = '';
   let noticeToken = 0;
   let noticeTimer = null;
+  // Last known device output volume. Fields are null until the engine reports
+  // them; null means "unknown" everywhere downstream.
+  let volume = { system_volume: null, volume_muted: null };
 
   function setHeightImmediate(h) {
     height = h;
@@ -177,6 +208,37 @@
     if (scenes[name]) scenes[name].hidden = false;
   }
 
+  /**
+   * Show/hide the low-or-muted device volume warning.
+   * Scoped to the speaking phase: that is the only phase where the user's
+   * output volume decides whether they actually hear her. If aanya starts
+   * speaking while already muted the warning is simply there from the first
+   * paint, so no separate transient path is needed.
+   * @returns {boolean} whether anything changed (so callers can repaint lazily)
+   */
+  function paintVolumeWarning() {
+    if (!volWarn) return false;
+    const warning = phase === 'speaking' ? NotchCopy.volumeWarning(volume) : null;
+    const nextHidden = !warning;
+    const nextText = warning ? warning.text : '';
+    const nextLevel = warning ? warning.level : '';
+    const changed = volWarn.hidden !== nextHidden
+      || volWarn.dataset.level !== nextLevel
+      || (volText && volText.textContent !== nextText);
+    if (!changed) return false;
+    volWarn.hidden = nextHidden;
+    volWarn.dataset.level = nextLevel;
+    if (volText) volText.textContent = nextText;
+    return true;
+  }
+
+  function paintSpeaking() {
+    if (answerEl) {
+      answerEl.textContent = NotchCopy.summarize(answer || transcript || '');
+    }
+    paintVolumeWarning();
+  }
+
   function clearNoticeTimer() {
     if (noticeTimer != null) {
       clearTimeout(noticeTimer);
@@ -191,9 +253,12 @@
 
     if (next === 'idle' || next === 'notice_done') {
       toolName = '';
+      answer = '';
+      transcript = '';
       stopDecay();
       bars = new Array(N_BARS).fill(0);
       hideAllScenes();
+      paintVolumeWarning();
       setTargetHeight(H_COLLAPSED);
       return;
     }
@@ -202,12 +267,14 @@
       stopDecay();
       bars = new Array(N_BARS).fill(0);
       showScene('listening');
+      paintVolumeWarning();
       setTargetHeight(H_COMPACT);
       return;
     }
 
     if (next === 'capturing') {
       showScene('capturing');
+      paintVolumeWarning();
       setTargetHeight(H_COMPACT);
       paintBars();
       startDecay();
@@ -218,6 +285,7 @@
       stopDecay();
       bars = new Array(N_BARS).fill(0);
       showScene('processing');
+      paintVolumeWarning();
       if (toolLabel) {
         if (toolName) {
           toolLabel.textContent = ('working — ' + toolName).slice(0, 42);
@@ -233,9 +301,7 @@
     if (next === 'speaking') {
       stopDecay();
       showScene('speaking');
-      if (answerEl) {
-        answerEl.textContent = (answer || transcript || '').trim();
-      }
+      paintSpeaking();
       setTargetHeight(H_EXPANDED);
       return;
     }
@@ -243,6 +309,7 @@
     if (next === 'muted' || next === 'keyboard') {
       stopDecay();
       showScene('quiet');
+      paintVolumeWarning();
       if (quietLabel) quietLabel.textContent = next === 'muted' ? 'muted' : 'type';
       setTargetHeight(H_COMPACT);
       return;
@@ -251,6 +318,7 @@
     if (next === 'notice') {
       stopDecay();
       showScene('notice');
+      paintVolumeWarning();
       setTargetHeight(H_COMPACT);
       return;
     }
@@ -258,6 +326,7 @@
     if (next === 'unavailable') {
       stopDecay();
       showScene('unavailable');
+      paintVolumeWarning();
       setTargetHeight(H_COMPACT);
       return;
     }
@@ -281,10 +350,32 @@
     }, NOTICE_MS);
   }
 
+  /**
+   * Fold a volume reading out of one relay payload into the last known one.
+   * Tolerant about where it sits: `data` is the normal home (main forwards the
+   * relay event's data object verbatim), and we also read the outer payload in
+   * case the field is lifted to the top level on the way through.
+   * @returns {boolean} whether the last known reading changed
+   */
+  function absorbVolume(payload, data) {
+    const before = volume;
+    volume = NotchCopy.combineVolume(NotchCopy.combineVolume(volume, NotchCopy.readVolume(data)),
+      NotchCopy.readVolume(payload));
+    return volume.system_volume !== before.system_volume
+      || volume.volume_muted !== before.volume_muted;
+  }
+
   function handlePayload(payload) {
     if (!payload || typeof payload !== 'object') return;
     const kind = payload.kind;
     const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+
+    // Volume can ride along on any event (state, a dedicated volume event, ...)
+    // — read it first, then repaint only if it actually changed.
+    const volumeChanged = absorbVolume(payload, data);
+    if (volumeChanged && phase === 'speaking') {
+      paintVolumeWarning();
+    }
 
     if (kind === 'state') {
       const p = String(data.phase || '');
@@ -306,7 +397,7 @@
     if (kind === 'transcript') {
       transcript = String(data.text || '');
       if (phase === 'speaking' && answerEl && !answer) {
-        answerEl.textContent = transcript.trim();
+        paintSpeaking();
       }
       return;
     }
@@ -321,7 +412,7 @@
     if (kind === 'answer') {
       answer = String(data.text || '');
       if (phase === 'speaking' && answerEl) {
-        answerEl.textContent = (answer || transcript || '').trim();
+        paintSpeaking();
       }
       return;
     }
@@ -355,6 +446,7 @@
   // Boot: collapsed, nothing visible below the band.
   setHeightImmediate(H_COLLAPSED);
   hideAllScenes();
+  paintVolumeWarning();
 
   if (window.aanyaNotch) {
     window.aanyaNotch.onVoice((payload) => {

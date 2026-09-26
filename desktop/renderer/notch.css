@@ -1,4 +1,7 @@
-/* Notch surface — transparent page, black silhouette, warm amber only. */
+/* Notch surface — transparent page, black silhouette, warm amber only.
+   Palette rule: near-black base (it matches the physical notch), every accent
+   warm amber, and no cool/blue/violet anywhere. Every colour below satisfies
+   R >= G >= B. */
 html, body {
   margin: 0;
   padding: 0;
@@ -56,7 +59,7 @@ body:focus, *:focus {
   right: 14px;
   bottom: 0;
   height: 1px;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 236, 214, 0.07);
   pointer-events: none;
   border-radius: 0 0 14px 14px;
 }
@@ -151,24 +154,82 @@ body:focus, *:focus {
 
 .tool-label[hidden] { display: none !important; }
 
-/* speaking */
+/* speaking — a FEW WORDS, one line, readable at notch scale.
+   Harsh explicitly rejected a scrolling/auto-scrolling notch: this is a
+   glanceable indicator, the answer itself is spoken and lives in the main
+   conversation view. Text is hard-capped in lib/notch-copy.js (6 words /
+   26 chars) and ellipsised by the browser as a backstop, so it can never
+   wrap to a second row or overflow the surface. */
+#scene-speaking {
+  gap: 3px;
+  padding: 0 7px 5px;
+}
+
 .answer {
   margin: 0;
-  padding: 0 0 14px;
+  padding: 0;
+  display: block;
+  max-width: 100%;
   font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
-  font-size: 10.5px;
-  line-height: 1.35;
-  color: rgba(245, 245, 247, 0.96);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.1px;
+  /* warm cream, never cool white */
+  color: rgba(247, 241, 230, 0.97);
   text-align: center;
+  white-space: nowrap;
   overflow: hidden;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  word-wrap: break-word;
-  overflow-wrap: break-word;
-  max-height: calc(2 * 1.35em);
+  text-overflow: ellipsis;
   box-sizing: border-box;
+}
+
+/* speaking + low/muted device volume — the point of this surface: if the user
+   cannot hear her, the notch is what tells them why. Filled warm amber so it
+   reads at a glance from across the room; dark warm-brown text on it. */
+.vol-warn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px 2px 3px;
+  border-radius: 9px;
+  background: #e8a13c;
+  box-sizing: border-box;
+  animation: vol-pulse 1.6s ease-in-out infinite;
+}
+
+.vol-warn[hidden] { display: none !important; }
+
+.vol-dot {
+  flex: 0 0 auto;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #1a1206;
+  color: #f0b45f;
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
+  font-size: 8px;
+  font-weight: 800;
+  line-height: 11px;
+  text-align: center;
+}
+
+.vol-text {
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
+  line-height: 1.2;
+  color: #1a1206;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes vol-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
 }
 
 .quiet-label,
@@ -189,7 +250,7 @@ body:focus, *:focus {
 }
 
 .notice-label {
-  color: rgba(245, 245, 247, 0.85);
+  color: rgba(247, 241, 230, 0.85);
 }
 
 .unavail-label {
