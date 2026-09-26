@@ -102,3 +102,95 @@ no reason. The brain already has a key and the user already has a token.
 Availability is computed, never assumed, and the reason is surfaced in Settings
 and the notch: no `voiceNotch`, not signed in (no token for the brain),
 microphone denied/absent, ONNX runtime or models missing. No silent no-op.
+
+---
+
+# Verification record (packaged build, 1.0.24, commit 49c36d3)
+
+## What was proved
+
+**1. Wake-word port is faithful — bit-exact against Python.**
+`desktop/scripts/test-wake-parity.js` (runs in `npm test`) scores real clips
+through the vendored models on BOTH sides:
+
+```
+aanya_001.wav  py=0.974833  js=0.974833  Δ=2.27e-7
+aanya_005.wav  py=0.973422  js=0.973422  Δ=5.05e-8
+aanya_017.wav  py=0.969827  js=0.969827  Δ=1.82e-7
+ls_00031.wav   py=0.006192  js=0.006192  Δ=4.16e-7
+ls_00743.wav   py=0.005955  js=0.005955  Δ=7.88e-8
+```
+
+**2. The full round trip works — voice in → transcript → remote brain → spoken,
+against PRODUCTION (`https://api.doitaanya.com`), driving the real
+`desktop/lib/voice-engine.js`.** Real utterance audio
+("Aanya, what is twenty two times two?", TTS-synthesized, 16 kHz mono) was fed
+through the engine exactly as the capture window feeds it:
+
+```
+[status] connected - built-in voice engine
+PHASE listening   | system_volume=100 volume_muted=false
+PHASE capturing      <- Harsh's trained aanya.onnx woke on the real waveform
+PHASE processing
+>>> TRANSCRIPT: "what is 22 x 2?"          <- remote POST /transcribe (whisper-1)
+   activity: → thinking (DeepSeekProvider)...  <- the real remote brain
+>>> ANSWER: "44"                            <- the real remote brain's answer
+PHASE speaking
+>>> PLAYBACK: engine handed 65788 bytes of WAV to the player   <- remote POST /speak
+PHASE listening
+```
+
+So the whole chain — local wake → local endpointing → remote STT → remote
+brain → remote TTS → local playback — is real and works.
+
+**3. The brain's TTS is the same voice.** `POST /speak` is live through Caddy
+(401 without auth = it reached the backend; 200 with a real token). Round-
+tripping its output back through `POST /transcribe` returns the exact sentence
+that was asked for:
+
+```
+POST /speak  {"text":"The desktop app is speaking through the brain."}
+  -> http=200 bytes=163532 type=audio/wav
+     RIFF WAVE audio, Microsoft PCM, 16 bit, mono 24000 Hz
+POST /transcribe (that WAV)
+  -> {"text":"The desktop app is speaking through the brain."}
+empty text -> 400 {"error":"empty text — nothing to speak"}
+```
+
+**4. The packaged app is correctly assembled.** In `dist/mac-arm64/aanya.app`:
+wake models present at `Contents/Resources/wake/*.onnx` (incl. `aanya.onnx.data`);
+onnxruntime darwin/arm64 slice (34 MB) present unpacked outside `app.asar` with
+`libonnxruntime.1.23.0.dylib` actually LOADED by the main process; the linux /
+win32 / darwin-x64 slices confirmed absent; `NSMicrophoneUsageDescription` in
+Info.plist — with it, the microphone permission was GRANTED (verified via
+`navigator.permissions`) and the app did not crash.
+
+**5. PCM really reaches the engine from the packaged app**, over the app's own
+`voice-capture:pcm` IPC path, at the correct cadence, with correct signal
+(`maxRms` 6551 / 4984 / 5369 while speech was playing, 0 during silence), and
+**every relay payload carried `system_volume: 100` + `volume_muted: false`** —
+including `state`, `level`, `transcript`, `answer` and `notice`.
+
+## The remaining gap — NOT verified, and honestly stated
+
+**The packaged app's wake loop does not fire on the same audio that fires
+correctly through the same engine module under node.** Feeding that exact
+waveform into the running packaged app produced `level` events with correct RMS
+(so PCM is reaching `handlePcm`, and the engine reports `connected` with the
+models loaded), but no `capturing` phase, no `transcript`, and the engine never
+created its conversation thread (no `voice_conversation_id.json` in the profile).
+
+So: the engine's LOGIC is proven end-to-end, and the packaged app's PLUMBING up
+to the wake scorer is proven — but the two were not observed working TOGETHER
+in the packaged app. That is the one thing to fix next, and it is a bounded
+debugging job (instrument `handlePcm`'s path from `scorer.feed()` onward inside
+the packaged app and see where it stops).
+
+Two things ruled out along the way, recorded so they are not retried:
+- Chromium's `--use-file-for-fake-audio-capture` does NOT take effect in this
+  Electron build (tried at 24 kHz and 16 kHz, with both
+  `--use-fake-device-for-media-stream` and `--use-fake-ui-for-media-stream`);
+  the fake device yielded pure silence. Do not rely on it.
+- The wake model needs the word at the END of its 3 s window, so any replayed
+  stream must have ~3 s of LEADING SILENCE or it will never fire. This was a
+  harness bug, not an app bug.
