@@ -1,0 +1,197 @@
+/* Notch surface — transparent page, black silhouette, warm amber only. */
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+body:focus, *:focus {
+  outline: none;
+}
+
+#notch {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 179px;
+  height: 32px;
+  background: #000000;
+  border-radius: 0 0 14px 14px;
+  overflow: hidden;
+  box-sizing: border-box;
+  will-change: height;
+}
+
+#band {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 32px;
+  pointer-events: none;
+}
+
+#content {
+  position: absolute;
+  top: 32px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+#lip {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 0;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.05);
+  pointer-events: none;
+  border-radius: 0 0 14px 14px;
+}
+
+.scene {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 8px;
+  box-sizing: border-box;
+}
+
+.scene[hidden] {
+  display: none !important;
+}
+
+/* listening — single amber pill, slow breath */
+.listen-pill {
+  display: block;
+  width: 11px;
+  height: 4px;
+  border-radius: 2px;
+  background: #d9a35c;
+  animation: listen-breath 2.8s ease-in-out infinite;
+}
+
+@keyframes listen-breath {
+  0%, 100% { opacity: 0.30; }
+  50% { opacity: 0.75; }
+}
+
+/* capturing — 6 amber bars */
+.bars {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 100%;
+}
+
+.bar {
+  display: block;
+  width: 3px;
+  height: 2px;
+  border-radius: 1.2px;
+  background: rgba(217, 163, 92, 0.95);
+  flex-shrink: 0;
+}
+
+/* processing — three dots */
+.dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 10px;
+}
+
+.dot {
+  display: block;
+  width: 4.4px;
+  height: 4.4px;
+  border-radius: 50%;
+  background: #d9a35c;
+  animation: think-pulse 1.4s ease-in-out infinite;
+}
+
+.dot:nth-child(2) { animation-delay: 0.28s; }
+.dot:nth-child(3) { animation-delay: 0.56s; }
+
+@keyframes think-pulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.95; }
+}
+
+.tool-label {
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
+  font-size: 8px;
+  line-height: 1.2;
+  color: rgba(217, 163, 92, 0.55);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+  margin-top: 1px;
+}
+
+.tool-label[hidden] { display: none !important; }
+
+/* speaking */
+.answer {
+  margin: 0;
+  padding: 0 0 14px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: rgba(245, 245, 247, 0.96);
+  text-align: center;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  max-height: calc(2 * 1.35em);
+  box-sizing: border-box;
+}
+
+.quiet-label,
+.notice-label,
+.unavail-label {
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
+  font-size: 9px;
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.quiet-label {
+  color: rgba(217, 163, 92, 0.45);
+}
+
+.notice-label {
+  color: rgba(245, 245, 247, 0.85);
+}
+
+.unavail-label {
+  color: rgba(217, 163, 92, 0.55);
+}

@@ -3502,12 +3502,38 @@
   }
 
   // ── Settings / theme / banners ───────────────────────────────
+  async function fillVoiceNotchHint() {
+    const hint = $('#set-voice-notch-hint');
+    if (!hint) return;
+    let available = false;
+    try {
+      if (window.aanya && typeof window.aanya.notchProbe === 'function') {
+        const probe = await window.aanya.notchProbe();
+        available = !!(probe && probe.available);
+      } else if (window.aanya && typeof window.aanya.notchStatus === 'function') {
+        const st = await window.aanya.notchStatus();
+        available = !!(st && (st.available || st.engine === 'connected'));
+      }
+    } catch {
+      available = false;
+    }
+    if (available) {
+      hint.textContent = 'appears at the top of the screen while you talk with aanya';
+    } else {
+      hint.textContent = 'voice engine isn’t running on this machine — the notch will show an unavailable state';
+    }
+  }
+
   function openSettings() {
     const s = state.settings;
     $$('#set-theme button').forEach((b) => {
       b.classList.toggle('active', b.dataset.theme === s.theme);
     });
     $('#set-font-val').textContent = String(s.fontSize || 15);
+
+    const notchCb = $('#set-voice-notch');
+    if (notchCb) notchCb.checked = !!(s && s.voiceNotch);
+    fillVoiceNotchHint();
 
     const acct = $('#set-account');
     const auth = state.auth;
@@ -3579,6 +3605,7 @@
     const patch = {
       theme: ($('#set-theme button.active') || {}).dataset.theme || 'light',
       fontSize: Number($('#set-font-val').textContent),
+      voiceNotch: !!( $('#set-voice-notch') && $('#set-voice-notch').checked ),
     };
     try {
       const s = await window.aanya.settingsSet(patch);
@@ -3587,6 +3614,7 @@
       toast('Settings saved');
       hideBanner();
     } catch (err) {
+      fillVoiceNotchHint();
       toast(err.message || 'Save failed');
     }
   }

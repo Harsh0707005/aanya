@@ -28,6 +28,8 @@ const sessionStore = require('./lib/session');
 const panelLayout = require('./lib/panel-layout');
 const viewerLib = require('./lib/viewer');
 const walkthroughState = require('./lib/walkthrough-state');
+const { createNotchController } = require('./lib/notch-window');
+const voiceRelay = require('./lib/voice-relay');
 
 // Bundled per-version walkthroughs, generated from website/data/release-notes.json
 // by scripts/build-walkthroughs.js. Missing or malformed data degrades to "no
@@ -75,6 +77,8 @@ let healthTimer = null;
 let updater = null;
 let deviceBridge = null;
 let deviceLink = null;
+let notchController = null;
+let quitting = false;
 const streams = new Map(); // requestId -> AbortController
 const logStreams = new Map(); // streamId -> AbortController (command-log SSE)
 const authState = createAuthState();
@@ -492,6 +496,11 @@ function createWindow() {
   });
   mainWindow.on('closed', () => {
     mainWindow = null;
+    // A second (notch) window would otherwise keep window-all-closed from
+    // firing under AANYA_DESKTOP_QUIT_ON_CLOSE=1, leaving the app unquittable.
+    if (process.platform !== 'darwin' || process.env.AANYA_DESKTOP_QUIT_ON_CLOSE === '1') {
+      app.quit();
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -840,6 +849,7 @@ function registerIpc() {
     const allowed = [
       'theme', 'fontSize', 'sidebarOpen',
       'activityOpen', 'sidebarWidth', 'activityWidth', 'lastConversationId', 'mode',
+      'voiceNotch',
     ];
     for (const k of Object.keys(patch)) {
       if (!allowed.includes(k)) throw new Error(`unknown field: ${k}`);
@@ -876,8 +886,62 @@ function registerIpc() {
       if (!['chat', 'office'].includes(patch.mode)) throw new Error('bad mode');
       settings.mode = patch.mode;
     }
+    if (patch.voiceNotch !== undefined) {
+      if (typeof patch.voiceNotch !== 'boolean') throw new Error('voiceNotch must be boolean');
+      settings.voiceNotch = patch.voiceNotch;
+      try { getNotch().refresh(); } catch { /* best-effort */ }
+    }
     persistSettings();
     return settingsForRenderer();
+  });
+
+  ipcMain.handle('notch:status', async () => {
+    try {
+      const st = getNotch().status();
+      return {
+        ...st,
+        available: st.engine === 'connected',
+      };
+    } catch (err) {
+      return {
+        enabled: !!(settings && settings.voiceNotch),
+        engine: 'unavailable',
+        available: false,
+        reason: err && err.message ? err.message : 'status failed',
+        windowOpen: false,
+        display: { notched: false, reason: 'status failed' },
+      };
+    }
+  });
+
+  ipcMain.handle('notch:probe', async () => {
+    try {
+      return await voiceRelay.probe();
+    } catch (err) {
+      return {
+        available: false,
+        reason: err && err.message ? err.message : 'probe failed',
+      };
+    }
+  });
+
+  ipcMain.handle('notch:ready', async () => {
+    try {
+      const st = getNotch().status();
+      return {
+        ...st,
+        available: st.engine === 'connected',
+      };
+    } catch (err) {
+      return {
+        enabled: !!(settings && settings.voiceNotch),
+        engine: 'unavailable',
+        available: false,
+        reason: err && err.message ? err.message : 'not ready',
+        windowOpen: false,
+        display: { notched: false },
+      };
+    }
   });
 
   ipcMain.handle('server:health', async () => pushHealth());
@@ -1318,6 +1382,17 @@ function settingsForRenderer() {
   return masked;
 }
 
+/** Lazy notch controller — created once after app is ready. */
+function getNotch() {
+  if (!notchController) {
+    notchController = createNotchController({
+      getEnabled: () => !!(settings && settings.voiceNotch),
+      isQuitting: () => quitting,
+    });
+  }
+  return notchController;
+}
+
 function abortAllStreams() {
   for (const [, ac] of streams) {
     try { ac.abort(); } catch { /* ignore */ }
@@ -1470,6 +1545,15 @@ app.whenReady().then(async () => {
   createWindow();
   startWs();
 
+  // Voice notch surface — only when the setting is on. refresh() is idempotent.
+  try {
+    if (settings && settings.voiceNotch) {
+      getNotch().refresh();
+    }
+  } catch {
+    /* best-effort */
+  }
+
   try {
     updater = updaterLib.createUpdater({
       isPackaged: app.isPackaged,
@@ -1534,6 +1618,10 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', () => {
+  quitting = true;
+  try {
+    getNotch().destroy();
+  } catch { /* ignore */ }
   try {
     if (updater) updater.applyOnQuit();
   } catch (err) {

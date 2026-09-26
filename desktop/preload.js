@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld('aanya', {
   settingsGet: () => invoke('settings:get', {}),
   settingsSet: (patch) => invoke('settings:set', patch),
   onSettingsChanged: (handler) => on('settings:changed', handler),
+  notchStatus: () => invoke('notch:status', {}),
+  notchProbe: () => invoke('notch:probe', {}),
   serverHealth: () => invoke('server:health', {}),
   onServerHealth: (handler) => on('server:health', handler),
   filesFetch: (payload) => invoke('files:fetch', payload),

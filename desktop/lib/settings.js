@@ -20,6 +20,9 @@ const DEFAULTS = {
   layoutVersion: 1,
   lastConversationId: null,
   mode: 'chat', // 'chat' | 'office'
+  // Electron-native notch surface over the hardware notch (DMG-shippable;
+  // no Python). Off by default — needs the local voice engine socket.
+  voiceNotch: false,
   window: { x: undefined, y: undefined, width: 1180, height: 760 },
 };
 

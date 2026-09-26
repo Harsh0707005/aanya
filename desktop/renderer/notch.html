@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'none'; connect-src 'none'" />
+  <title>aanya notch</title>
+  <link rel="stylesheet" href="notch.css" />
+</head>
+<body>
+  <div id="notch" aria-hidden="true">
+    <div id="band"></div>
+    <div id="content">
+      <div id="scene-listening" class="scene" hidden>
+        <span class="listen-pill"></span>
+      </div>
+      <div id="scene-capturing" class="scene" hidden>
+        <div class="bars" id="bars">
+          <span class="bar"></span><span class="bar"></span><span class="bar"></span>
+          <span class="bar"></span><span class="bar"></span><span class="bar"></span>
+        </div>
+      </div>
+      <div id="scene-processing" class="scene" hidden>
+        <div class="dots" id="dots">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        </div>
+        <div class="tool-label" id="tool-label" hidden></div>
+      </div>
+      <div id="scene-speaking" class="scene" hidden>
+        <p class="answer" id="answer"></p>
+      </div>
+      <div id="scene-quiet" class="scene" hidden>
+        <span class="quiet-label" id="quiet-label"></span>
+      </div>
+      <div id="scene-notice" class="scene" hidden>
+        <span class="notice-label" id="notice-label"></span>
+      </div>
+      <div id="scene-unavailable" class="scene" hidden>
+        <span class="unavail-label">voice engine not running</span>
+      </div>
+    </div>
+    <div id="lip" aria-hidden="true"></div>
+  </div>
+  <script src="notch.js"></script>
+</body>
+</html>
