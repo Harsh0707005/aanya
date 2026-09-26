@@ -33,6 +33,10 @@
     connState: 'ok', // last computeConnState() — for change detection only
     loadingMessages: false,
     serverOk: null,
+    // The server answered but rejected our credential since we last succeeded
+    // (401/403). Feeds computeConnState() so the header can't say "Connected"
+    // next to a "your sign-in expired" error.
+    authRejected: false,
     serverInfo: null,
     wsState: 'connecting',
     streams: new Map(), // requestId -> { conversationId, messageEl, answered, startedAt, steps }
@@ -189,6 +193,7 @@
     // A stored session (even one main could not re-verify because the server
     // or the network is down) or legacy → enter the app. The list and message
     // area then tell the truth about the connection (computeConnState()).
+    state.authRejected = false; // fresh sign-in / successful retry
     await bootApp();
   }
 
@@ -220,6 +225,7 @@
     state.processing = false;
     state.listError = null;
     state.moreError = false;
+    state.authRejected = false;
     state.liveLines = [];
     state.tasks.clear();
     state.taskOwners.clear();
@@ -876,6 +882,7 @@
         return;
       }
       // Newly signed in (including deep-link) or back online
+      state.authRejected = false;
       clearSignInError();
       // Token / admin bit may have changed: restart the command log as the
       // new identity (main already aborted the old stream).
@@ -1428,6 +1435,7 @@
       state.offset = state.conversations.length;
       state.listError = null;
       state.moreError = false;
+      setAuthRejected(false);
       renderConvoList(); // also clears the stale-list banner
       // A successful call proves the backend answers; don't leave a "can't
       // reach" state up until main's next poll. The health edge that follows
@@ -1435,6 +1443,7 @@
       if (state.serverOk === false) window.aanya.serverHealth().then(handleHealth).catch(() => {});
     } catch (err) {
       if (seq !== listSeq) return;
+      if (err && err.kind === 'auth') setAuthRejected(true);
       if (reset) {
         // Keep whatever rows we have (renderConvoList shows the banner over
         // them); with none, it renders the failure as the list's own state.
@@ -1750,6 +1759,7 @@
       // paste this conversation's history into whatever is on screen next.
       if (state.viewToken !== requestToken || state.currentId !== id) return;
       state.messages = data.messages || [];
+      setAuthRejected(false);
       state.processing = !!data.processing && computeConnState() === 'ok';
       $('#processing-label').classList.toggle('show', state.processing);
       renderMessages();
@@ -1807,6 +1817,7 @@
       await reconcileProcessing();
     } catch (err) {
       if (state.viewToken !== requestToken || state.currentId !== id) return;
+      if (err && err.kind === 'auth') setAuthRejected(true);
       const fk = failureKind(err);
       inner.innerHTML = errorBubbleHtml(
         fk ? connSentence(fk) : (err.message || "Couldn't load this conversation."),
@@ -3798,7 +3809,8 @@
   //   offline     — this Mac has no internet (navigator.onLine)
   //   unreachable — internet is fine but the backend isn't answering
   //   expired     — the server rejected our sign-in (401/403)
-  // Priority offline > unreachable > expired: an expiry can only be learned
+  // Priority offline > unreachable > expired (a rejected credential, a dead
+  // session, or a refused socket): an expiry can only be learned
   // from a server response, but the server may have gone away since.
   const CONN_COPY = {
     offline: {
@@ -3825,6 +3837,8 @@
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
     // /health is the authority on reachability; the socket is a secondary channel.
     if (state.serverOk === false) return 'unreachable';
+    // The server IS answering, it just refuses our credential — never 'unreachable'.
+    if (state.authRejected) return 'expired';
     const a = state.auth || {};
     if (a.mode === 'none' && a.reason === 'expired') return 'expired';
     // A signed-in app whose socket was refused (legacy token rejected, etc.).
@@ -3832,6 +3846,14 @@
     // Only when health has not answered ok yet does a closed socket count as unreachable.
     if (state.serverOk !== true && state.wsState === 'closed') return 'unreachable';
     return 'ok';
+  }
+
+  /** Record (or clear) "the server rejected our credential" and refresh the UI. */
+  function setAuthRejected(v) {
+    v = !!v;
+    if (state.authRejected === v) return;
+    state.authRejected = v;
+    updateConnUi();
   }
 
   /** Classify a failed API call into a connection kind, or null if it is not one. */
@@ -3874,6 +3896,8 @@
     }
     const c = CONN_COPY[cs];
     el.className = `conn-notice kind-${cs}`;
+    // Retrying a rejected credential cannot help — the sign-in form is the fix.
+    $('#conn-notice-retry').hidden = cs === 'expired';
     $('#conn-notice-icon').innerHTML = Icons[c.icon](15);
     $('#conn-notice-text').innerHTML = `<b>${escapeHtml(c.title)}</b> · ${escapeHtml(c.body)}`;
     el.hidden = false;
@@ -3922,6 +3946,7 @@
               state.auth = a;
               renderProfile();
               if (a.mode === 'none') return; // expired — auth:changed took over
+              state.authRejected = false;
             }
           } catch { /* fall through to the loads; they report their own errors */ }
         }
