@@ -26,6 +26,11 @@
     messages: [], // hydrated exchange pairs for current convo
     processing: false,
     loadingList: false,
+    // Set when the last conversation-list load failed; cleared on success.
+    // { kind: 'offline'|'unreachable'|'expired'|'error', message }
+    listError: null,
+    moreError: false, // a "load more" page failed (rows already loaded stay)
+    connState: 'ok', // last computeConnState() — for change detection only
     loadingMessages: false,
     serverOk: null,
     serverInfo: null,
@@ -150,6 +155,12 @@
 
     const health = await window.aanya.serverHealth();
     handleHealth(health);
+    updateConnUi();
+    // Booted from a stored session main could not verify (server was down),
+    // but the server answers now: finish signing in so the socket connects.
+    if (health && health.ok && state.auth && state.auth.reachable === false) {
+      onConnectionRestored({ force: true }).catch(() => {});
+    }
 
     await loadConversations(true);
     if (state.settings.lastConversationId) {
@@ -170,17 +181,14 @@
     state.auth = auth || { mode: 'none' };
     renderProfile();
 
-    if (auth && auth.mode === 'session' && auth.reachable === false) {
-      showSignIn({ offline: true });
-      return;
-    }
-
     if (!auth || auth.mode === 'none') {
       showSignIn();
       return;
     }
 
-    // session (reachable) or legacy → enter the app
+    // A stored session (even one main could not re-verify because the server
+    // or the network is down) or legacy → enter the app. The list and message
+    // area then tell the truth about the connection (computeConnState()).
     await bootApp();
   }
 
@@ -189,13 +197,7 @@
     $('#signin').hidden = false;
     clearSignInError();
 
-    const offline = $('#signin-offline');
-    if (opts.offline) {
-      offline.hidden = false;
-      $('#signin-offline-text').textContent = "Couldn't reach aanya. Check your connection.";
-    } else {
-      offline.hidden = true;
-    }
+    renderSignInNotice(opts.offline ? 'unreachable' : null);
 
     setTimeout(() => {
       const email = $('#signin-email');
@@ -216,6 +218,8 @@
     state.viewToken += 1;
     state.messages = [];
     state.processing = false;
+    state.listError = null;
+    state.moreError = false;
     state.liveLines = [];
     state.tasks.clear();
     state.taskOwners.clear();
@@ -247,6 +251,7 @@
     if (title) title.textContent = 'aanya';
     hideBanner();
     hideListBanner();
+    renderConnNotice();
     updateActivityBadge();
 
     if (window.AanyaOffice && typeof AanyaOffice.reset === 'function') {
@@ -513,8 +518,10 @@
   }
 
   function connectionLabel() {
-    if (state.serverOk === false || state.wsState === 'closed') return { text: 'Offline', tone: 'warn' };
-    if (state.wsState === 'auth-failed') return { text: 'Sign-in needs refreshing', tone: 'warn' };
+    const cs = computeConnState();
+    if (cs === 'offline') return { text: 'No internet', tone: 'warn' };
+    if (cs === 'unreachable') return { text: "Can't reach aanya", tone: 'warn' };
+    if (cs === 'expired') return { text: 'Sign-in needs refreshing', tone: 'warn' };
     if (state.serverOk && state.wsState === 'open') return { text: 'Connected', tone: 'ok' };
     return { text: 'Connecting…', tone: '' };
   }
@@ -747,7 +754,7 @@
       closeCtxMenu();
       const el = $('#convo-list');
       if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) {
-        if (state.hasMore && !state.loadingList) loadConversations(false);
+        if (state.hasMore && !state.loadingList && !state.moreError) loadConversations(false);
       }
     });
 
@@ -821,8 +828,14 @@
   function wireIpc() {
     window.aanya.onStreamEvent((payload) => handleStreamEvent(payload));
     window.aanya.onWsState((s) => {
+      const prevWs = state.wsState;
       state.wsState = s.state;
-      updateStatusDot();
+      updateConnUi();
+      // The health poll in main only runs once a health check has failed. A
+      // socket that drops while health was last ok would otherwise leave the
+      // renderer waiting on nothing — probe so main starts (or clears) it.
+      if (s.state === 'closed' && state.appBooted) probeHealthSoon();
+      if (s.state === 'open' && prevWs === 'closed') onConnectionRestored().catch(() => {});
       const mode = state.auth && state.auth.mode;
       if (s.state === 'auth-failed') {
         if (mode === 'legacy' || mode === 'none') {
@@ -862,10 +875,6 @@
         showSignIn();
         return;
       }
-      if (auth.mode === 'session' && auth.reachable === false) {
-        showSignIn({ offline: true });
-        return;
-      }
       // Newly signed in (including deep-link) or back online
       clearSignInError();
       // Token / admin bit may have changed: restart the command log as the
@@ -873,7 +882,13 @@
       state.cmdLog.scope = null;
       if (state.appBooted) startCmdLog(); // else bootApp() starts it
       await bootApp();
+      updateConnUi();
     });
+    // Chromium flips these with the OS network state (and with CDP offline
+    // emulation). Main's own health poll can't see this — it uses Node's stack.
+    window.addEventListener('offline', () => updateConnUi());
+    window.addEventListener('online', onNetworkOnline);
+    $('#conn-notice-retry').addEventListener('click', retryConnectionNow);
     window.aanya.onAuthDeepLinkError((payload) => {
       showSignIn();
       showSignInError((payload && payload.message) || 'That sign-in link is invalid or has expired.');
@@ -1391,34 +1406,52 @@
     wtShow({ version: payload.version, title: payload.title, steps: payload.steps, source: 'menu' });
   }
 
+  // Bumped on every load so a slow, superseded response (retry + recovery can
+  // overlap) can never overwrite a newer one or leave state.loadingList stuck.
+  let listSeq = 0;
+
   async function loadConversations(reset) {
+    const seq = ++listSeq;
     state.loadingList = true;
-    if (reset) {
-      state.offset = 0;
-      state.conversations = [];
-      renderConvoListSkeleton();
-    }
+    // A refresh must not blank a list the user is already looking at: only
+    // show the skeleton when there is nothing on screen to keep.
+    if (reset && !state.conversations.length) renderConvoListSkeleton();
     try {
       const data = await api('GET', '/conversations', {
-        query: { limit: PAGE, offset: state.offset },
+        query: { limit: PAGE, offset: reset ? 0 : state.offset },
       });
+      if (seq !== listSeq) return;
       const rows = (data.conversations || []).filter((c) => c.kind === 'conversation' || !c.kind);
-      if (reset) state.conversations = rows;
-      else state.conversations = state.conversations.concat(rows);
+      state.conversations = reset ? rows : state.conversations.concat(rows);
       state.total = data.total || state.conversations.length;
       state.hasMore = !!data.has_more;
       state.offset = state.conversations.length;
-      hideListBanner();
-      renderConvoList();
+      state.listError = null;
+      state.moreError = false;
+      renderConvoList(); // also clears the stale-list banner
+      // A successful call proves the backend answers; don't leave a "can't
+      // reach" state up until main's next poll. The health edge that follows
+      // also refreshes whatever else went stale.
+      if (state.serverOk === false) window.aanya.serverHealth().then(handleHealth).catch(() => {});
     } catch (err) {
+      if (seq !== listSeq) return;
       if (reset) {
-        showListBanner(err.message || 'Failed to load');
-        renderConvoList();
+        // Keep whatever rows we have (renderConvoList shows the banner over
+        // them); with none, it renders the failure as the list's own state.
+        state.listError = {
+          kind: failureKind(err) || (err.status >= 500 ? 'unreachable' : 'error'),
+          message: err.message || '',
+        };
+      } else {
+        state.moreError = true;
       }
+      renderConvoList();
       if (err.kind === 'auth') showBanner('auth', err.message, 'OK');
-      if (err.kind === 'unreachable') showBanner('offline', unreachableMsg(), 'Retry');
+      // The list/notice already say so; make the health state catch up with
+      // the failure instead of stacking a second "can't reach" banner on top.
+      if (err.kind === 'unreachable') probeHealthSoon();
     } finally {
-      state.loadingList = false;
+      if (seq === listSeq) state.loadingList = false;
     }
   }
 
@@ -1432,8 +1465,47 @@
     }
   }
 
+  // Why the list is in its failed state right now. The live connection state
+  // wins over whatever the last request said, so the copy tracks reality
+  // (e.g. a failure that was 'unreachable' turns into 'offline' if the Mac
+  // then loses its network).
+  function listFailureKind() {
+    const cs = computeConnState();
+    return cs !== 'ok' ? cs : (state.listError && state.listError.kind) || 'error';
+  }
+
+  function listErrorBlock() {
+    const kind = listFailureKind();
+    const c = CONN_COPY[kind];
+    const empty = document.createElement('div');
+    empty.className = `convo-empty is-error kind-${kind}`;
+    empty.setAttribute('role', 'status');
+    const icon = c ? Icons[c.icon](18) : Icons.alert(18);
+    const title = c ? c.title : "Couldn't load conversations";
+    const body = c ? c.body : (state.listError && state.listError.message) || 'Something went wrong. Try again.';
+    empty.innerHTML =
+      `<span class="ce-icon">${icon}</span>` +
+      `<span class="ce-title">${escapeHtml(title)}</span>` +
+      `<span>${escapeHtml(body)}</span>` +
+      `<button type="button" class="ce-retry">${Icons.refresh(13)}Retry</button>`;
+    empty.querySelector('.ce-retry').addEventListener('click', () => loadConversations(true));
+    return empty;
+  }
+
+  // The banner is only for a list that is ALREADY loaded and failed to refresh:
+  // the rows stay, and the banner says they may be out of date.
+  function syncListBanner() {
+    if (state.listError && state.conversations.length) {
+      const c = CONN_COPY[listFailureKind()];
+      showListBanner(c ? c.stale : "Couldn't refresh — showing your last loaded chats.");
+    } else {
+      hideListBanner();
+    }
+  }
+
   function renderConvoList() {
     closeCtxMenu();
+    syncListBanner();
     const list = $('#convo-list');
     list.innerHTML = '';
     let rows = state.conversations;
@@ -1441,10 +1513,15 @@
       rows = rows.filter((c) => (c.title || '').toLowerCase().includes(state.filter));
     }
     if (!rows.length) {
+      // Empty BECAUSE the load failed is not "no conversations yet".
+      if (state.listError && !state.conversations.length) {
+        list.appendChild(listErrorBlock());
+        return;
+      }
       const empty = document.createElement('div');
       empty.className = 'convo-empty';
       empty.innerHTML = state.filter
-        ? `<span class="ce-icon">${Icons.search(18)}</span><span class="ce-title">No matches</span><span>Nothing here matches \u201c${escapeHtml(state.filter)}\u201d.</span>`
+        ? `<span class="ce-icon">${Icons.search(18)}</span><span class="ce-title">No matches</span><span>Nothing here matches “${escapeHtml(state.filter)}”.</span>`
         : `<span class="ce-icon">${Icons.sparkle(18)}</span><span class="ce-title">No conversations yet</span><span>Start one and it will show up here.</span>`;
       list.appendChild(empty);
       return;
@@ -1466,7 +1543,16 @@
     if (state.hasMore && !state.filter) {
       const s = document.createElement('div');
       s.className = 'convo-sentinel';
-      s.textContent = 'Loading more…';
+      if (state.moreError) {
+        s.innerHTML = `Couldn’t load more · <button type="button" class="sentinel-retry">Retry</button>`;
+        s.querySelector('.sentinel-retry').addEventListener('click', () => {
+          state.moreError = false;
+          renderConvoList();
+          loadConversations(false);
+        });
+      } else {
+        s.textContent = 'Loading more…';
+      }
       list.appendChild(s);
     }
   }
@@ -1664,7 +1750,7 @@
       // paste this conversation's history into whatever is on screen next.
       if (state.viewToken !== requestToken || state.currentId !== id) return;
       state.messages = data.messages || [];
-      state.processing = !!data.processing;
+      state.processing = !!data.processing && computeConnState() === 'ok';
       $('#processing-label').classList.toggle('show', state.processing);
       renderMessages();
       // Every task id this conversation's persisted history mentions belongs
@@ -1721,7 +1807,11 @@
       await reconcileProcessing();
     } catch (err) {
       if (state.viewToken !== requestToken || state.currentId !== id) return;
-      inner.innerHTML = errorBubbleHtml(err.message || "Couldn't load this conversation.", { retryAttrs: `data-retry-load="${escapeHtml(id)}"` });
+      const fk = failureKind(err);
+      inner.innerHTML = errorBubbleHtml(
+        fk ? connSentence(fk) : (err.message || "Couldn't load this conversation."),
+        { retryAttrs: `data-retry-load="${escapeHtml(id)}"` },
+      );
     } finally {
       if (state.viewToken === requestToken && state.currentId === id) {
         state.loadingMessages = false;
@@ -2470,8 +2560,8 @@
       startedAt: Date.now(),
     });
     if (onScreen) {
-      state.processing = true;
-      $('#processing-label').classList.add('show');
+      state.processing = computeConnState() === 'ok';
+      $('#processing-label').classList.toggle('show', state.processing);
     }
     updateSendEnabled();
 
@@ -3228,7 +3318,10 @@
   }
 
   function syncProcessingLabel() {
-    const busy = conversationIsBusy(state.currentId);
+    // Never claim aanya is working while we can't reach her: the label (and the
+    // 4s reconcile poll behind it) is forced off, and comes back through the
+    // normal reconcile the moment the connection state returns to 'ok'.
+    const busy = computeConnState() === 'ok' && conversationIsBusy(state.currentId);
     state.processing = busy;
     const el = $('#processing-label');
     if (el) el.classList.toggle('show', busy);
@@ -3698,27 +3791,220 @@
     });
   }
 
+  // ── Connection state ─────────────────────────────────────────
+  // ONE derived answer to "why can't I talk to aanya right now?", read by every
+  // surface (status dot, conversation list, message-area notice, processing
+  // label, sign-in notice). Never collapse these into a generic "error":
+  //   offline     — this Mac has no internet (navigator.onLine)
+  //   unreachable — internet is fine but the backend isn't answering
+  //   expired     — the server rejected our sign-in (401/403)
+  // Priority offline > unreachable > expired: an expiry can only be learned
+  // from a server response, but the server may have gone away since.
+  const CONN_COPY = {
+    offline: {
+      icon: 'wifiOff',
+      title: "You're offline",
+      body: 'aanya will reconnect when your internet comes back.',
+      stale: "You're offline — showing your last loaded chats.",
+    },
+    unreachable: {
+      icon: 'alert',
+      title: "Can't reach aanya",
+      body: 'The server may be down or restarting.',
+      stale: "Can't reach aanya — showing your last loaded chats.",
+    },
+    expired: {
+      icon: 'lock',
+      title: 'Your sign-in expired',
+      body: 'Sign in again to pick up where you left off.',
+      stale: 'Your sign-in expired — showing your last loaded chats.',
+    },
+  };
+
+  function computeConnState() {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
+    // /health is the authority on reachability; the socket is a secondary channel.
+    if (state.serverOk === false) return 'unreachable';
+    const a = state.auth || {};
+    if (a.mode === 'none' && a.reason === 'expired') return 'expired';
+    // A signed-in app whose socket was refused (legacy token rejected, etc.).
+    if ((a.mode === 'session' || a.mode === 'legacy') && state.wsState === 'auth-failed') return 'expired';
+    // Only when health has not answered ok yet does a closed socket count as unreachable.
+    if (state.serverOk !== true && state.wsState === 'closed') return 'unreachable';
+    return 'ok';
+  }
+
+  /** Classify a failed API call into a connection kind, or null if it is not one. */
+  function failureKind(err) {
+    if (navigator.onLine === false) return 'offline';
+    if (err && err.kind === 'unreachable') return 'unreachable';
+    if (err && err.kind === 'auth') return 'expired';
+    const cs = computeConnState();
+    return cs === 'ok' ? null : cs;
+  }
+
+  /** "Title. body" for a connection kind — used in message-area error bubbles. */
+  function connSentence(kind) {
+    const c = CONN_COPY[kind];
+    return `${c.title}. ${c.body}`;
+  }
+
+  /** Everything that derives from the connection state, refreshed in one place. */
+  function updateConnUi() {
+    const cs = computeConnState();
+    const changed = cs !== state.connState;
+    state.connState = cs;
+    updateStatusDot();
+    renderConnNotice();
+    if ($('#signin') && !$('#signin').hidden) renderSignInNotice();
+    // The offline banner above the chat says the same thing as the notice.
+    if (cs !== 'ok' && $('#top-banner').dataset.kind === 'offline') hideBanner();
+    if (state.listError) renderConvoList(); // copy follows the live state
+    if (changed) syncProcessingLabel();
+  }
+
+  function renderConnNotice() {
+    const el = $('#conn-notice');
+    if (!el) return;
+    const cs = computeConnState();
+    const shellVisible = !$('#app').hidden;
+    if (cs === 'ok' || !shellVisible) {
+      el.hidden = true;
+      return;
+    }
+    const c = CONN_COPY[cs];
+    el.className = `conn-notice kind-${cs}`;
+    $('#conn-notice-icon').innerHTML = Icons[c.icon](15);
+    $('#conn-notice-text').innerHTML = `<b>${escapeHtml(c.title)}</b> · ${escapeHtml(c.body)}`;
+    el.hidden = false;
+  }
+
+  // The sign-in screen's notice: same three copy sets. `hint` lets a caller
+  // force a kind main already knows (showSignIn({ offline: true })).
+  function renderSignInNotice(hint) {
+    const el = $('#signin-offline');
+    if (!el) return;
+    let kind = computeConnState();
+    if (kind === 'ok' && hint) kind = hint;
+    if (kind === 'ok') {
+      el.hidden = true;
+      return;
+    }
+    const c = CONN_COPY[kind];
+    $('#signin-offline-icon').innerHTML = Icons[c.icon](16);
+    $('#signin-offline-text').textContent = `${c.title}. ${c.body}`;
+    // Nothing to retry for an expired sign-in — the form below is the fix.
+    $('#signin-retry').hidden = kind === 'expired';
+    el.hidden = false;
+  }
+
+  // ── Recovery ─────────────────────────────────────────────────
+  // Re-fetch everything that may have gone stale while disconnected. bootApp()
+  // is NOT the way back — it returns early once booted — so this re-runs the
+  // data loads directly. Concurrent callers share one run; a second trigger
+  // within 2s of the last (health edge + socket edge for the same outage) is
+  // dropped unless forced.
+  let restorePromise = null;
+  let lastRestoreAt = 0;
+  function onConnectionRestored({ force = false } = {}) {
+    if (!state.appBooted) return Promise.resolve();
+    if (restorePromise) return restorePromise;
+    if (!force && Date.now() - lastRestoreAt < 2000) return Promise.resolve();
+    restorePromise = (async () => {
+      try {
+        try { window.aanya.wsReconnect(); } catch { /* best effort */ }
+        // Booted from a session main could not verify: re-resolve it so the
+        // socket and device link start (main pushes auth:changed too).
+        if (state.auth && state.auth.reachable === false) {
+          try {
+            const a = await window.aanya.authRetry();
+            if (a) {
+              state.auth = a;
+              renderProfile();
+              if (a.mode === 'none') return; // expired — auth:changed took over
+            }
+          } catch { /* fall through to the loads; they report their own errors */ }
+        }
+        await Promise.all([loadConversations(true), reloadOpenConversation()]);
+        reconcileProcessing().catch(() => {});
+      } finally {
+        lastRestoreAt = Date.now();
+        restorePromise = null;
+        updateConnUi();
+      }
+    })();
+    return restorePromise;
+  }
+
+  async function reloadOpenConversation() {
+    const id = state.currentId;
+    if (!id) return;
+    // Never rebuild the DOM under a turn that is still streaming in.
+    const streaming = [...state.streams.values()].some((x) => x.conversationId === id && !x.answered);
+    if (streaming) return;
+    await loadMessages(id);
+  }
+
+  async function onNetworkOnline() {
+    updateConnUi();
+    try {
+      const h = await window.aanya.serverHealth();
+      handleHealth(h);
+    } catch { /* main unreachable is handled by the health edge later */ }
+    await onConnectionRestored({ force: true });
+  }
+
+  async function retryConnectionNow() {
+    const btn = $('#conn-notice-retry');
+    btn.disabled = true;
+    try {
+      try { window.aanya.wsReconnect(); } catch { /* best effort */ }
+      const h = await window.aanya.serverHealth();
+      handleHealth(h);
+      if (h && h.ok && navigator.onLine !== false) await onConnectionRestored({ force: true });
+    } catch { /* stays in its current state; the notice remains */ } finally {
+      btn.disabled = false;
+    }
+  }
+
+  let lastHealthProbeAt = 0;
+  function probeHealthSoon() {
+    const now = Date.now();
+    if (now - lastHealthProbeAt < 5000) return;
+    lastHealthProbeAt = now;
+    window.aanya.serverHealth().then(handleHealth).catch(() => {});
+  }
+
   function handleHealth(h) {
+    const wasDown = state.serverOk === false;
     state.serverInfo = h;
     state.serverOk = !!(h && h.ok);
-    updateStatusDot();
+    updateConnUi();
     if (h && h.ok) {
       if ($('#top-banner').dataset.kind === 'offline') hideBanner();
-    } else {
+      // not-ok → ok edge: pull fresh data, no user action needed. The initial
+      // boot can't trip this (serverOk starts null, not false), so the same
+      // result arriving from bootApp() and from main's push fetches once.
+      if (wasDown) onConnectionRestored().catch(() => {});
+    } else if (computeConnState() === 'ok') {
       showBanner('offline', unreachableMsg(), 'Retry');
     }
   }
 
   function updateStatusDot() {
     const dot = $('#status-dot');
-    dot.classList.remove('ok', 'bad', 'auth');
-    if (state.wsState === 'auth-failed') {
-      dot.classList.add('auth');
-      dot.title = 'Auth failed';
-    } else if (state.serverOk === false || state.wsState === 'closed') {
+    dot.classList.remove('ok', 'bad', 'auth', 'off');
+    const cs = computeConnState();
+    if (cs === 'offline') {
+      dot.classList.add('off');
+      dot.title = 'No internet connection';
+    } else if (cs === 'unreachable') {
       dot.classList.add('bad');
-      dot.title = 'Server unreachable';
-    } else if (state.serverOk && (state.wsState === 'open' || state.wsState === 'connecting')) {
+      dot.title = "Can't reach aanya — the server may be down";
+    } else if (cs === 'expired') {
+      dot.classList.add('auth');
+      dot.title = 'Sign-in expired';
+    } else if (state.serverOk === true) {
       dot.classList.add('ok');
       const commit = (state.serverInfo && (state.serverInfo.commit || state.serverInfo.git_commit)) || '';
       dot.title = commit ? `Connected · build ${commit}` : 'Connected';
@@ -3732,6 +4018,8 @@
   }
 
   function showBanner(kind, text, actionLabel) {
+    // The connection notice + list state already say this, more quietly.
+    if (kind === 'offline' && computeConnState() !== 'ok') return;
     const b = $('#top-banner');
     b.dataset.kind = kind;
     b.classList.add('show');

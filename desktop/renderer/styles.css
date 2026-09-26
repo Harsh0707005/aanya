@@ -500,6 +500,39 @@ kbd {
   margin-bottom: 4px;
 }
 .convo-empty .ce-title { color: var(--text-dim); font-weight: 550; font-size: 13.5px; }
+/* Honest failure state for the list: same block as the empty state, warmer icon
+   chip + a Retry. Tokens only — no new colours. */
+.convo-empty.is-error .ce-icon {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+.convo-empty.is-error.kind-expired .ce-icon { color: var(--brand-ink); }
+.convo-empty .ce-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 5px 13px 5px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color var(--dur-fast, .12s), border-color var(--dur-fast, .12s);
+}
+.convo-empty .ce-retry:hover { background: var(--panel-2); border-color: var(--line-strong); }
+.convo-empty .ce-retry svg { width: 13px; height: 13px; }
+.convo-sentinel .sentinel-retry {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-dim);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.convo-sentinel .sentinel-retry:hover { color: var(--text); }
 .convo-item {
   position: relative;
   display: flex;
@@ -647,6 +680,8 @@ kbd {
 .status-dot.ok { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 20%, transparent); }
 .status-dot.bad { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
 .status-dot.auth { background: var(--warn); }
+/* No internet: a hollow ring — distinct from "server down" (solid --danger). */
+.status-dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-faint); }
 
 /* ── Update affordance (sidebar + sign-in footers) ── */
 .update-btn {
@@ -893,6 +928,40 @@ kbd {
 .banner button:hover { background: var(--panel-2); }
 .banner.auth { background: var(--brand-soft); border-bottom-color: var(--brand-line); }
 .banner.auth .banner-icon { color: var(--brand-ink); }
+
+/* Quiet connection notice above the message list: one icon, one line, one
+   text-button. Deliberately not a card or a toast — no fill loop, no motion
+   beyond a single short fade-in. */
+.conn-notice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: calc(100% - 56px);
+  max-width: 724px;
+  margin: 10px auto 0;
+  padding: 7px 4px 7px 2px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  border-bottom: 1px solid var(--line-soft);
+  animation: fade-in .25s var(--ease);
+}
+.conn-notice[hidden] { display: none; }
+.conn-notice .cn-icon { display: grid; flex-shrink: 0; color: var(--warn); }
+.conn-notice.kind-expired .cn-icon { color: var(--brand-ink); }
+.conn-notice .cn-text { flex: 1; min-width: 0; }
+.conn-notice .cn-text b { color: var(--text); font-weight: 550; }
+.conn-notice .cn-btn {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.conn-notice .cn-btn:hover { color: var(--text); background: var(--hover); }
+.conn-notice .cn-btn:disabled { opacity: .5; cursor: default; }
 
 #messages {
   flex: 1;
@@ -2325,6 +2394,7 @@ kbd {
   font-weight: 550;
 }
 .signin-notice .notice-btn:hover { background: var(--panel-2); }
+.signin-notice .notice-btn[hidden] { display: none; }
 
 /* Bottom dock on the signed-out screen: anonymous profile + update + tools */
 .signin-dock {

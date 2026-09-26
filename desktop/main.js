@@ -86,6 +86,15 @@ const authState = createAuthState();
 /** Buffered deep-link URL delivered before the window exists (macOS cold start). */
 let pendingDeepLink = null;
 let authManager = null;
+/**
+ * Why the user is signed out, when it was NOT their own doing: 'expired' when a
+ * stored/active session was rejected (401/403). lib/auth.js clears the session
+ * silently, so without this the renderer just lands on the sign-in screen with
+ * no explanation. Cleared by a successful sign-in, deep-link, a resolve() that
+ * finds a session/legacy, and a deliberate sign-out.
+ * @type {'expired'|null}
+ */
+let sessionEndedReason = null;
 
 // Explicit profile dirs BEFORE requestSingleInstanceLock — packaged and
 // dev must not share Application Support (SingletonLock collision).
@@ -262,11 +271,45 @@ function sendToRenderer(channel, payload) {
   }
 }
 
+/** Auth status as the renderer sees it: lib/auth's payload + why-signed-out. */
+function authPayload(status) {
+  const st = status || { mode: 'none' };
+  // The reason only means something while signed out; any signed-in payload
+  // (fresh login, deep link, resolved session/legacy) carries none.
+  return { ...st, reason: st.mode === 'none' ? sessionEndedReason : null };
+}
+
+/** The session token currently stored on disk (null if none / unreadable). */
+function storedSessionToken() {
+  try {
+    const stored = sessionStore.load(userDataPath());
+    return stored && stored.token ? stored.token : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * authManager.resolve() that also records WHY we ended up signed out. resolve()
+ * clears a stored session on a 401 and falls through to legacy/none, so "there
+ * was a stored session before, and now mode is none" is exactly "it expired".
+ */
+async function resolveAuthTracked() {
+  const hadStoredSession = !!storedSessionToken();
+  const st = await authManager.resolve();
+  if (st.mode === 'none') {
+    if (hadStoredSession) sessionEndedReason = 'expired';
+  } else {
+    sessionEndedReason = null;
+  }
+  return st;
+}
+
 function onAuthChanged(status) {
   // The token and/or admin bit may have changed: a running log stream is
   // now authenticated as the wrong person. The renderer restarts it.
   abortAllLogStreams();
-  sendToRenderer('auth:changed', status);
+  sendToRenderer('auth:changed', authPayload(status));
   buildMenu();
   syncWsForAuth(status);
   syncDeviceLinkForAuth(status);
@@ -394,6 +437,9 @@ function syncWsForAuth(status) {
 function handleSessionExpired() {
   if (!authManager) return;
   if (authManager.status().mode !== 'session') return;
+  // Set BEFORE clearing: clearSessionIfSession() emits auth:changed
+  // synchronously, and that payload must already carry the reason.
+  sessionEndedReason = 'expired';
   authManager.clearSessionIfSession();
   // clearSessionIfSession already emits via onChanged
 }
@@ -706,7 +752,7 @@ async function pushHealth() {
     if (!healthTimer) {
       healthTimer = setInterval(() => {
         pushHealth();
-      }, 30000);
+      }, 10000);
     }
   } else if (healthTimer) {
     clearInterval(healthTimer);
@@ -948,7 +994,7 @@ function registerIpc() {
 
   ipcMain.handle('auth:status', async () => {
     if (!authManager) return { mode: 'none', user: null, reachable: true, persisted: true, serverUrl: '' };
-    return authManager.status();
+    return authPayload(authManager.status());
   });
 
   ipcMain.handle('auth:login', async (_e, payload) => {
@@ -957,6 +1003,7 @@ function registerIpc() {
     const password = payload && payload.password;
     try {
       const result = await authManager.login(email, password);
+      sessionEndedReason = null;
       syncWsForAuth(authManager.status());
       return result;
     } catch (err) {
@@ -969,7 +1016,9 @@ function registerIpc() {
     if (!authManager) return { ok: true, mode: 'none' };
     abortAllStreams();
     abortAllLogStreams();
+    sessionEndedReason = null; // deliberate sign-out is not an expiry
     const result = await authManager.logout();
+    sessionEndedReason = null; // logout() re-resolves internally; keep it clear
     syncWsForAuth(authManager.status());
     buildMenu();
     return result;
@@ -982,9 +1031,9 @@ function registerIpc() {
 
   ipcMain.handle('auth:retry', async () => {
     if (!authManager) return { mode: 'none' };
-    const st = await authManager.resolve();
+    const st = await resolveAuthTracked();
     onAuthChanged(st);
-    return st;
+    return authPayload(st);
   });
 
   /**
@@ -1418,6 +1467,7 @@ async function handleDeepLink(urlString) {
 
   try {
     await authManager.applyToken(token, { source: 'deep-link' });
+    sessionEndedReason = null;
     syncWsForAuth(authManager.status());
     buildMenu();
     // applyToken already emitted auth:changed
@@ -1514,7 +1564,7 @@ app.whenReady().then(async () => {
   }
 
   try {
-    await authManager.resolve();
+    await resolveAuthTracked();
   } catch {
     /* resolve never throws in practice; belt-and-suspenders */
   }
