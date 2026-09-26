@@ -353,10 +353,11 @@ def test_logout_master_token_has_no_session_to_revoke(client):
 
 
 @requires_db
-def test_valid_session_token_is_not_locked_out_by_bad_tokens_from_same_ip(client, created_emails):
+def test_valid_session_token_is_not_locked_out_by_bad_tokens_from_same_ip(client, created_emails, monkeypatch):
     """The live bug: an IP that had accumulated bad/missing tokens locked a
     real admin out of their own panel. A valid session (and the master token)
     must still get 200 from an IP that is locked out for guessing."""
+    monkeypatch.setenv("AANYA_AUTH_LOCKOUT", "1")  # lockout is opt-in
     c, srv = client
     email = _fresh_email("nolockout")
     created_emails.append(email)
@@ -374,7 +375,8 @@ def test_valid_session_token_is_not_locked_out_by_bad_tokens_from_same_ip(client
 
 
 @requires_db
-def test_admin_panel_never_429s_an_authenticated_admin(client):
+def test_admin_panel_never_429s_an_authenticated_admin(client, monkeypatch):
+    monkeypatch.setenv("AANYA_AUTH_LOCKOUT", "1")  # lockout is opt-in
     c, srv = client
     ip = _ip(21)
     for _ in range(srv._MAX_AUTH_FAILURES * 2):
@@ -393,7 +395,8 @@ def test_anonymous_requests_do_not_lock_out_the_admin_panel(client):
 
 
 @requires_db
-def test_login_lockout_429_after_repeated_failures(client, created_emails):
+def test_login_lockout_429_after_repeated_failures(client, created_emails, monkeypatch):
+    monkeypatch.setenv("AANYA_AUTH_LOCKOUT", "1")  # lockout is opt-in
     c, srv = client
     email = _fresh_email("lockout")
     created_emails.append(email)
@@ -424,7 +427,8 @@ def test_login_lockout_429_after_repeated_failures(client, created_emails):
 
 
 @requires_db
-def test_signup_lockout_is_per_ip_and_distinct_from_login_lockout(client, created_emails):
+def test_signup_lockout_is_per_ip_and_distinct_from_login_lockout(client, created_emails, monkeypatch):
+    monkeypatch.setenv("AANYA_AUTH_LOCKOUT", "1")  # lockout is opt-in
     c, srv = client
     ip = _ip(10)
     email = _fresh_email("siglock")
@@ -438,6 +442,21 @@ def test_signup_lockout_is_per_ip_and_distinct_from_login_lockout(client, create
 
     locked = _signup(c, _fresh_email("siglock2"), headers=ip)
     assert locked.status_code == 429
+
+
+@requires_db
+def test_default_off_login_never_locks_out(client, monkeypatch):
+    """Lockout is opt-in (AANYA_AUTH_LOCKOUT): with it unset, wrong-password
+    logins are a plain 401 forever — no 429, no Retry-After, nothing recorded."""
+    monkeypatch.delenv("AANYA_AUTH_LOCKOUT", raising=False)
+    c, srv = client
+    email = _fresh_email("nolock")
+    for _ in range(srv._MAX_AUTH_FAILURES * 3):
+        r = c.post("/auth/login", json={"email": email, "password": "wrongwrong"}, headers=_ip(30))
+        assert r.status_code == 401
+        assert "Retry-After" not in r.headers
+    assert not srv._locked_until
+    assert not srv._auth_failures
 
 
 # ---------------------------------------------------------------------

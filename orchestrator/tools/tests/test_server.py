@@ -72,8 +72,9 @@ def test_unset_token_fails_closed(client, monkeypatch):
     assert r.status_code == 503
 
 
-def test_lockout_after_repeated_bad_tokens(client):
+def test_lockout_after_repeated_bad_tokens(client, monkeypatch):
     """Guessing wrong bearer tokens is still rate limited (429 + Retry-After)."""
+    monkeypatch.setenv("AANYA_AUTH_LOCKOUT", "1")  # lockout is opt-in
     c, srv = client
     ip = _ip(6)
     for _ in range(srv._MAX_AUTH_FAILURES):
@@ -85,9 +86,10 @@ def test_lockout_after_repeated_bad_tokens(client):
     assert 0 < int(r.headers["Retry-After"]) <= srv._AUTH_LOCKOUT_SECONDS
 
 
-def test_valid_master_token_is_never_locked_out(client):
+def test_valid_master_token_is_never_locked_out(client, monkeypatch):
     """A valid credential is validated BEFORE the lockout is consulted, so
     strangers guessing from the same IP cannot lock the real caller out."""
+    monkeypatch.setenv("AANYA_AUTH_LOCKOUT", "1")  # lockout is opt-in
     c, srv = client
     ip = _ip(8)
     for _ in range(srv._MAX_AUTH_FAILURES * 2):
@@ -112,7 +114,8 @@ def test_missing_token_never_counts_toward_lockout(client):
     assert c.get("/tasks", headers={**GOOD, **ip}).status_code == 200
 
 
-def test_missing_token_from_a_locked_ip_is_still_401(client):
+def test_missing_token_from_a_locked_ip_is_still_401(client, monkeypatch):
+    monkeypatch.setenv("AANYA_AUTH_LOCKOUT", "1")  # lockout is opt-in
     c, srv = client
     ip = _ip(10)
     for _ in range(srv._MAX_AUTH_FAILURES):
@@ -251,3 +254,68 @@ def test_ui_is_served_without_embedding_the_token(client):
     html = c.get("/").text
     assert "<title>aanya" in html
     assert TOKEN not in html  # token is entered client-side, never served
+
+
+# ---------------------------------------------------------------------
+# AANYA_AUTH_LOCKOUT — default OFF. These pin that default so the lockout
+# can't be silently re-enabled (see docs/auth_lockout.md).
+# ---------------------------------------------------------------------
+
+_BAD = {"Authorization": "Bearer wrong"}
+
+
+def _assert_never_locks(responses, srv):
+    assert [r.status_code for r in responses] == [401] * len(responses)
+    assert all("Retry-After" not in r.headers for r in responses)
+    assert not srv._locked_until
+    assert not srv._auth_failures
+
+
+def test_default_off_bad_tokens_never_429(client, monkeypatch):
+    monkeypatch.delenv("AANYA_AUTH_LOCKOUT", raising=False)
+    c, srv = client
+    ip = _ip(40)
+    n = srv._MAX_AUTH_FAILURES * 3
+    rs = [c.get("/tasks", headers={**_BAD, **ip}) for _ in range(n)]
+    rs += [c.post("/ask", json={"text": "x"}, headers={**_BAD, **ip}) for _ in range(n)]
+    _assert_never_locks(rs, srv)
+
+
+def test_default_off_device_endpoints_never_429(client, monkeypatch):
+    monkeypatch.delenv("AANYA_AUTH_LOCKOUT", raising=False)
+    c, srv = client
+    ip = _ip(41)
+    n = srv._MAX_AUTH_FAILURES * 3
+    rs = [
+        c.post(
+            "/device/register",
+            json={"device_id": "d1", "bridge_port": 43210, "name": "x"},
+            headers={**_BAD, **ip},
+        )
+        for _ in range(n)
+    ]
+    rs += [c.post("/device/unregister", json={"device_id": "d1"}, headers={**_BAD, **ip}) for _ in range(n)]
+    _assert_never_locks(rs, srv)
+
+
+def test_lockout_flag_default_and_parsing(client, monkeypatch):
+    _, srv = client
+    monkeypatch.delenv("AANYA_AUTH_LOCKOUT", raising=False)
+    importlib.reload(srv)
+    assert srv._auth_lockout_enabled() is False
+    for v in ("1", "true", "TRUE", "yes", "on", " 1 "):
+        monkeypatch.setenv("AANYA_AUTH_LOCKOUT", v)
+        assert srv._auth_lockout_enabled() is True, v
+    for v in ("0", "false", "no", "off", "", "  "):
+        monkeypatch.setenv("AANYA_AUTH_LOCKOUT", v)
+        assert srv._auth_lockout_enabled() is False, v
+
+
+def test_default_off_stale_session_token_is_clean_401(client, monkeypatch):
+    """A syntactically session-like but unknown/stale token: 401, no 429."""
+    monkeypatch.delenv("AANYA_AUTH_LOCKOUT", raising=False)
+    c, srv = client
+    ip = _ip(42)
+    stale = {"Authorization": "Bearer " + "a" * 56 + "deadbeef"}
+    rs = [c.get("/tasks", headers={**stale, **ip}) for _ in range(srv._MAX_AUTH_FAILURES * 3)]
+    _assert_never_locks(rs, srv)

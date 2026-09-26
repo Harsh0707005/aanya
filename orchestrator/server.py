@@ -32,8 +32,12 @@ Endpoints:
 
 Auth: a bearer token in `Authorization: Bearer <token>` — either the master
 token (AANYA_API_TOKEN, compared in constant time) or a live session token.
-This endpoint spends real money per call and can run shell commands, so
-guessing is rate limited — but only guessing. The credential is validated
+This endpoint spends real money per call and can run shell commands. The
+guess lockout described below is behind `AANYA_AUTH_LOCKOUT` and is OFF by
+default (see docs/auth_lockout.md): with it off nothing ever returns 429 or
+`Retry-After` — a wrong/stale token is a plain 401 — at the cost of having no
+brute-force protection at all. Set `AANYA_AUTH_LOCKOUT=1` to turn it on. When
+on, guessing is rate limited — but only guessing. The credential is validated
 FIRST: a valid master/session token is never blocked by, and never even reads,
 the lockout state, so an authenticated caller (admin or not) cannot be 429'd.
 Only a token that was actually PRESENTED and turned out to be wrong counts as
@@ -87,6 +91,14 @@ from .tasks.registry import TaskStatus
 # someone grinding through guesses against a public endpoint.
 _MAX_AUTH_FAILURES = 5
 _AUTH_LOCKOUT_SECONDS = 900
+
+
+def _auth_lockout_enabled() -> bool:
+    """Whether the auth-failure lockout is on. Read from `AANYA_AUTH_LOCKOUT`
+    at CALL time (so it can be flipped without a reload); default OFF. Truthy
+    values match device_bridge's `_truthy_env`: 1/true/yes/on."""
+    return (os.environ.get("AANYA_AUTH_LOCKOUT") or "").strip().lower() in {"1", "true", "yes", "on"}
+
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -205,7 +217,12 @@ def _check_lockout(key: str) -> None:
     be reused for /auth/login's per-IP and per-email lockout.
 
     The 429 says why and carries `Retry-After`, so a client (the admin panel)
-    can tell the person exactly how long to wait instead of guessing."""
+    can tell the person exactly how long to wait instead of guessing.
+
+    Gated by `AANYA_AUTH_LOCKOUT` (default off): when the flag is falsy this
+    returns immediately — no 429 and no `Retry-After`, ever."""
+    if not _auth_lockout_enabled():
+        return
     left = _lockout_remaining(key)
     if left:
         raise HTTPException(
@@ -216,6 +233,11 @@ def _check_lockout(key: str) -> None:
 
 
 def _record_auth_failure(key: str) -> None:
+    """Count a failed attempt for `key` and lock it once it hits
+    `_MAX_AUTH_FAILURES`. Gated by `AANYA_AUTH_LOCKOUT` (default off): when the
+    flag is falsy nothing is recorded and no key is ever locked."""
+    if not _auth_lockout_enabled():
+        return
     now = time.monotonic()
     with _lock:
         failures = [t for t in _auth_failures[key] if now - t < _AUTH_LOCKOUT_SECONDS]

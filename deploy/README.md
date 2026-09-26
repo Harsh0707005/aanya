@@ -119,6 +119,8 @@ AANYA_HOST=127.0.0.1     # bind loopback only; Caddy fronts it
 AANYA_PORT=8080
 ```
 
+Optional: `AANYA_AUTH_LOCKOUT=1` turns on the auth-failure lockout (429 + `Retry-After` after repeated bad tokens/logins). Default **off** — see `docs/auth_lockout.md` for the security tradeoff.
+
 The server **refuses to start** without `AANYA_API_TOKEN` — an unset token must
 never silently mean "no auth" on a public, shell-capable endpoint.
 
