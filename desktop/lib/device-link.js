@@ -41,6 +41,20 @@ const { createLocalTools } = require('./device-local');
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
+// Bounded reconnects. After this many CONSECUTIVE failed connects the link
+// PARKS: no fast retries, only one slow probe per PARKED_PROBE_MS. Tradeoff
+// (deliberate): a long outage costs at most 1 connect / 5 min instead of one
+// every <=15s forever, and the device still self-heals without user action
+// once the server is back — at the price of up to 5 min extra reconnect
+// latency after a very long outage. Any start()/reload() resets the budget;
+// a successful hello_ack does too. Auth failures never use this path — they
+// latch until the token changes (see isAuthStopStatus).
+const MAX_RECONNECT_ATTEMPTS = 30;
+const PARKED_PROBE_MS = 300_000;
+// HTTP statuses on a rejected WebSocket handshake (a reverse proxy can answer
+// these instead of the server's accept-then-close 4401) that mean "this token
+// is not getting through": 401/403 rejected session, 429 IP lockout.
+const AUTH_STOP_STATUSES = Object.freeze([401, 403, 429]);
 const CALL_GRACE_S = 5;
 const DEFAULT_CALL_TIMEOUT_S = 60;
 const MAC_NOTIFY_TIMEOUT_S = 10;
@@ -149,6 +163,11 @@ function backoffMs(attempt, randomFn) {
  */
 function isAuthStopCloseCode(code) {
   return code === 4401 || code === 4408;
+}
+
+/** True for a handshake-rejection HTTP status that must latch the link. */
+function isAuthStopStatus(status) {
+  return AUTH_STOP_STATUSES.includes(Number(status));
 }
 
 function buildHelloFrame({
@@ -572,6 +591,13 @@ function createDeviceLink(opts = {}) {
   let connectedAt = null;
   let deviceId = null;
   let authStop = null; // 'auth-failed' | 'locked' | null
+  // The token string the server rejected. While the current token still
+  // equals this, the link makes zero further attempts; a different token
+  // (fresh sign-in) re-arms — and if that one fails too it re-latches on its
+  // first rejection, so a bad token costs exactly one attempt.
+  let authToken = null;
+  let lastConnectToken = null; // token used by the most recent connect()
+  let parked = false; // gave up fast retries; only slow probes remain
   let enabled = true;
   let started = false;
 
@@ -598,7 +624,41 @@ function createDeviceLink(opts = {}) {
       lastError,
       connectedAt,
       attempt,
+      authStopped: isAuthLatched(),
+      parked,
     };
+  }
+
+  function currentToken() {
+    return String(
+      (typeof opts.getToken === 'function' ? opts.getToken() : '') || '',
+    ).trim();
+  }
+
+  /** True while the CURRENT token is the one the server rejected. */
+  function isAuthLatched() {
+    return Boolean(authStop) && currentToken() === authToken;
+  }
+
+  /**
+   * Clear a latch only if the token actually changed. Same token => the latch
+   * stays and no request may follow.
+   */
+  function rearmIfTokenChanged() {
+    if (authStop && currentToken() !== authToken) {
+      authStop = null;
+      authToken = null;
+    }
+  }
+
+  /** Latch an auth-class rejection for the token the socket was opened with. */
+  function latchAuth(kind, message) {
+    authStop = kind;
+    authToken = lastConnectToken != null ? lastConnectToken : currentToken();
+    phase = kind;
+    parked = false;
+    clearRetry();
+    if (message) lastError = message;
   }
 
   function clearRetry() {
@@ -635,6 +695,18 @@ function createDeviceLink(opts = {}) {
     return String(env.AANYA_DESKTOP_BRIDGE || '').trim() === '0';
   }
 
+  function scheduleParkedProbe() {
+    clearRetry();
+    phase = 'error';
+    lastError = `gave up after ${MAX_RECONNECT_ATTEMPTS} attempts — `
+      + 'will retry on next sign-in or app restart';
+    log(`[device-link] parked; next probe in ${PARKED_PROBE_MS}ms`);
+    retryTimer = timers.setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, PARKED_PROBE_MS);
+  }
+
   function scheduleReconnect() {
     if (!enabled || intentionalClose || !started) return;
     if (authStop === 'auth-failed' || authStop === 'locked') {
@@ -643,6 +715,21 @@ function createDeviceLink(opts = {}) {
     }
     if (typeof opts.isSignedIn === 'function' && !opts.isSignedIn()) {
       phase = 'idle';
+      return;
+    }
+    if (parked) {
+      scheduleParkedProbe();
+      return;
+    }
+    // `attempt` counts retries already scheduled, so this failure is connect
+    // number attempt+1. At the cap: park instead of another fast retry.
+    if (attempt + 1 >= MAX_RECONNECT_ATTEMPTS) {
+      parked = true;
+      logError(
+        `[device-link] gave up after ${MAX_RECONNECT_ATTEMPTS} consecutive failed `
+        + `connects; parked (one probe every ${Math.round(PARKED_PROBE_MS / 1000)}s)`,
+      );
+      scheduleParkedProbe();
       return;
     }
     attempt += 1;
@@ -689,8 +776,10 @@ function createDeviceLink(opts = {}) {
       phase = 'connected';
       connectedAt = Date.now();
       attempt = 0;
+      parked = false;
       lastError = null;
       authStop = null;
+      authToken = null;
       startHeartbeat();
       log(`[device-link] connected as ${deviceId}`);
       return;
@@ -714,8 +803,7 @@ function createDeviceLink(opts = {}) {
         || lower.includes('not authenticated')
         || lower.includes('locked')
       ) {
-        authStop = lower.includes('locked') ? 'locked' : 'auth-failed';
-        phase = authStop;
+        latchAuth(lower.includes('locked') ? 'locked' : 'auth-failed');
       }
       // Do not reconnect here — wait for the close event; authStop gates it.
       return;
@@ -750,6 +838,9 @@ function createDeviceLink(opts = {}) {
       lastError = 'AANYA_DESKTOP_BRIDGE=0';
       return;
     }
+    // A different token than the one that was rejected clears the latch and
+    // gets exactly one attempt; the same token makes no attempt at all.
+    rearmIfTokenChanged();
     if (authStop === 'auth-failed') {
       phase = 'auth-failed';
       return;
@@ -763,9 +854,7 @@ function createDeviceLink(opts = {}) {
       return;
     }
 
-    const token = String(
-      (typeof opts.getToken === 'function' ? opts.getToken() : '') || '',
-    ).trim();
+    const token = currentToken();
     const serverUrl = String(
       (typeof opts.getServerUrl === 'function' ? opts.getServerUrl() : '') || '',
     ).replace(/\/+$/, '');
@@ -787,6 +876,7 @@ function createDeviceLink(opts = {}) {
 
     intentionalClose = false;
     phase = 'connecting';
+    lastConnectToken = token;
     resolveDeviceId();
 
     try {
@@ -818,6 +908,32 @@ function createDeviceLink(opts = {}) {
       }
     });
 
+    // The HTTP upgrade itself was refused (a reverse proxy can answer
+    // 401/403/429 instead of the server's accept-then-close 4401). ws then
+    // reports close code 1006, which is indistinguishable from a network drop
+    // — so read the status here. With a listener attached ws does NOT abort
+    // the handshake itself, so we must destroy the request for every status.
+    socket.on('unexpected-response', (...args) => {
+      const res = args.find((a) => a && typeof a.statusCode === 'number');
+      const status = res ? res.statusCode : 0;
+      for (const a of args) {
+        try { if (a && typeof a.destroy === 'function') a.destroy(); } catch { /* ignore */ }
+        try { if (a && typeof a.abort === 'function') a.abort(); } catch { /* ignore */ }
+      }
+      if (isAuthStopStatus(status)) {
+        latchAuth(
+          status === 429 ? 'locked' : 'auth-failed',
+          status === 429
+            ? 'server is rate-limiting this device (handshake HTTP 429) — '
+              + 'stopped retrying; sign in again to retry'
+            : `authentication failed (handshake HTTP ${status}) — sign in again`,
+        );
+        logError(`[device-link] handshake rejected: ${lastError}`);
+      } else {
+        lastError = `handshake rejected: HTTP ${status || '?'}`;
+      }
+    });
+
     socket.on('close', (code) => {
       socket = null;
       clearHeartbeat();
@@ -827,9 +943,10 @@ function createDeviceLink(opts = {}) {
         return;
       }
       if (isAuthStopCloseCode(code) || authStop) {
-        if (code === 4408) authStop = 'locked';
-        else if (code === 4401 || !authStop) authStop = 'auth-failed';
-        phase = authStop;
+        const kind = code === 4408
+          ? 'locked'
+          : (code === 4401 || !authStop) ? 'auth-failed' : authStop;
+        latchAuth(kind);
         lastError = lastError || (
           authStop === 'locked'
             ? 'account locked'
@@ -901,11 +1018,15 @@ function createDeviceLink(opts = {}) {
       lastError = 'not signed in';
       return status();
     }
-    // Fresh start after sign-in clears a prior auth-stop so a new token can try.
-    authStop = null;
+    // A fresh start clears a prior auth-stop ONLY if the token changed (a new
+    // sign-in). The same rejected token stays latched: connect() then makes no
+    // request and just reports the honest phase.
+    rearmIfTokenChanged();
     intentionalClose = false;
     started = true;
     attempt = 0;
+    parked = false;
+    clearRetry();
     if (socket) {
       // Already connecting/connected — leave it.
       return status();
@@ -924,8 +1045,9 @@ function createDeviceLink(opts = {}) {
       socket = null;
     }
     intentionalClose = false;
-    authStop = null;
+    rearmIfTokenChanged();
     attempt = 0;
+    parked = false;
     connect();
     return status();
   }
@@ -952,7 +1074,10 @@ function createDeviceLink(opts = {}) {
       }),
       getSocket: () => socket,
       getPhase: () => phase,
-      setAuthStop: (v) => { authStop = v; },
+      setAuthStop: (v) => {
+        authStop = v;
+        authToken = v ? currentToken() : null;
+      },
       CAPABILITIES: caps,
     },
   };
@@ -968,11 +1093,15 @@ module.exports = {
   executeCall,
   executeCallWithWatchdog,
   isAuthStopCloseCode,
+  isAuthStopStatus,
   isToolSupported,
   CAPABILITIES,
   IMPLEMENTED_TOOLS,
   MIN_BACKOFF_MS,
   MAX_BACKOFF_MS,
   HEARTBEAT_INTERVAL_MS,
+  MAX_RECONNECT_ATTEMPTS,
+  PARKED_PROBE_MS,
+  AUTH_STOP_STATUSES,
   USE_SESSION_REFUSAL,
 };

@@ -50,6 +50,19 @@ const CANDIDATE_PORT_COUNT = 10;
 const TUNNEL_GRACE_MS = 4000;
 const TUNNEL_RETRY_BASE_MS = 10_000;
 const TUNNEL_RETRY_MAX_MS = 60_000;
+// Bounded transient retries. After this many CONSECUTIVE transient failures
+// (network error / 5xx / dead tunnel) the bridge PARKS: no fast retries at
+// all, only one slow probe per PARKED_PROBE_MS. Tradeoff (deliberate): a
+// long outage costs at most 1 request / 5 min instead of a retry storm, and
+// the device still self-heals without user action once the server is back —
+// at the price of up to 5 min extra reconnect latency after a very long
+// outage. Auth-class failures never park-and-probe; see AUTH_STOP_STATUSES.
+const MAX_TRANSIENT_RETRIES = 20;
+const PARKED_PROBE_MS = 300_000;
+// HTTP statuses that mean "this token is not getting through" — 401/403 are
+// a rejected session; 429 is the server's IP lockout / rate limit. Retrying
+// through any of them only deepens the lockout, so the bridge latches.
+const AUTH_STOP_STATUSES = Object.freeze([401, 403, 429]);
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const FORWARD_FAIL_RE =
@@ -395,6 +408,41 @@ function sshArgs({
     '-o',
     'StrictHostKeyChecking=accept-new',
   ];
+}
+
+/**
+ * Jittered delay for the tunnel retry loop. baseMs is the (already grown)
+ * un-jittered backoff, clamped to TUNNEL_RETRY_MAX_MS; jitter adds 0–30% on
+ * top so many clients that lost the server together do not retry in
+ * lockstep. randomFn()==0 returns exactly the clamped base. Transient
+ * failures ONLY — auth failures never use backoff, they latch.
+ */
+function jitteredBackoffMs(baseMs, randomFn) {
+  const rnd = typeof randomFn === 'function' ? randomFn : Math.random;
+  const n = Number(baseMs);
+  const base = Math.min(
+    TUNNEL_RETRY_MAX_MS,
+    Math.max(1, Number.isFinite(n) && n > 0 ? n : TUNNEL_RETRY_BASE_MS),
+  );
+  const r = Math.min(1, Math.max(0, Number(rnd()) || 0));
+  return base + Math.floor(r * base * 0.3);
+}
+
+/** True for HTTP statuses on which the bridge must stop and latch. */
+function isAuthStopStatus(status) {
+  return AUTH_STOP_STATUSES.includes(Number(status));
+}
+
+/** Honest, user-facing reason for an auth-class stop. */
+function authStopMessage(status, where) {
+  const s = Number(status);
+  if (s === 429) {
+    return (
+      `server is rate-limiting this device (${where} HTTP 429) — `
+      + 'stopped retrying; sign in again to retry'
+    );
+  }
+  return `session expired — sign in again (${where} HTTP ${s})`;
 }
 
 function buildRegisterBody({ deviceId, bridgePort, name, bridgeSecret, platform }) {
@@ -902,6 +950,22 @@ function createDeviceBridge(opts = {}) {
   let noKeyLogged = false;
   let backoffMs = TUNNEL_RETRY_BASE_MS;
   let cleanupRegistered = false;
+  // Auth latch: once the server rejects a token (401/403/429) the bridge
+  // remembers WHICH token failed and makes zero further requests with it.
+  // Only a different token (a fresh sign-in) re-arms — for exactly one
+  // attempt, since a failing new token re-latches on its first response.
+  let authLatch = null; // { token, status } | null
+  // Transient-failure budget (see MAX_TRANSIENT_RETRIES).
+  let transientFailures = 0;
+  let parked = false;
+  let parkTimer = null;
+  const randomFn = typeof opts.randomFn === 'function' ? opts.randomFn : Math.random;
+  const maxTransientRetries = Number.isFinite(opts.maxTransientRetries)
+    ? opts.maxTransientRetries
+    : MAX_TRANSIENT_RETRIES;
+  const parkedProbeMs = Number.isFinite(opts.parkedProbeMs)
+    ? opts.parkedProbeMs
+    : PARKED_PROBE_MS;
 
   function resolveDeviceName() {
     if (typeof opts.deviceName === 'function') {
@@ -923,7 +987,20 @@ function createDeviceBridge(opts = {}) {
       lastRegisterAt,
       tunnelAttempts,
       watchdog: Boolean(watchdogProc),
+      authStopped: isAuthLatched(),
+      parked,
     };
+  }
+
+  function currentToken() {
+    return String(
+      (typeof opts.getToken === 'function' ? opts.getToken() : '') || '',
+    ).trim();
+  }
+
+  /** True while the CURRENT token is the one the server rejected. */
+  function isAuthLatched() {
+    return Boolean(authLatch) && currentToken() === authLatch.token;
   }
 
   function setPhase(p, errMsg) {
@@ -943,6 +1020,103 @@ function createDeviceBridge(opts = {}) {
       clearTimeout(tunnelRetryTimer);
       tunnelRetryTimer = null;
     }
+  }
+
+  function clearParkTimer() {
+    if (parkTimer) {
+      clearTimeout(parkTimer);
+      parkTimer = null;
+    }
+  }
+
+  function resetTransient() {
+    transientFailures = 0;
+    parked = false;
+    clearParkTimer();
+  }
+
+  /** Re-assert the honest parked status (probes can overwrite phase/lastError). */
+  function applyParkedStatus() {
+    setPhase(
+      'error',
+      `gave up after ${maxTransientRetries} attempts — `
+      + 'will retry on next sign-in or app restart',
+    );
+  }
+
+  /**
+   * One slow probe while parked: a single register (tunnel already up) or a
+   * single tunnel attempt + register. Success un-parks; failure stays parked.
+   */
+  async function parkedProbe() {
+    if (stopRequested || isAuthLatched()) return;
+    registered = false;
+    let ok = false;
+    if (tunnelUp || opts.assumeTunnelUp) {
+      ok = await registerNow();
+    } else if (!opts.skipTunnel && localPort != null) {
+      if (await tryTunnelOnce(localPort)) ok = await registerNow();
+    }
+    if (ok) {
+      resetTransient();
+      startHeartbeat();
+      return;
+    }
+    if (parked) applyParkedStatus();
+  }
+
+  function scheduleParkedProbe() {
+    clearParkTimer();
+    if (stopRequested || !parked || isAuthLatched()) return;
+    parkTimer = setTimeout(() => {
+      parkTimer = null;
+      parkedProbe()
+        .catch((err) => {
+          logError(`[device-bridge] parked probe error: ${err && err.message}`);
+        })
+        .finally(() => {
+          if (parked && !stopRequested) scheduleParkedProbe();
+        });
+    }, parkedProbeMs);
+    if (typeof parkTimer.unref === 'function') parkTimer.unref();
+  }
+
+  function park() {
+    parked = true;
+    clearHeartbeat();
+    clearTunnelRetry();
+    applyParkedStatus();
+    logError(
+      `[device-bridge] gave up after ${maxTransientRetries} consecutive failures; `
+      + `parked (one probe every ${Math.round(parkedProbeMs / 1000)}s)`,
+    );
+    scheduleParkedProbe();
+  }
+
+  /**
+   * Count one transient failure. Returns true if this failure parked the
+   * bridge (caller must then NOT schedule its own fast retry).
+   */
+  function noteTransientFailure() {
+    if (parked) return true;
+    if (isAuthLatched()) return true;
+    transientFailures += 1;
+    if (transientFailures >= maxTransientRetries) {
+      park();
+      return true;
+    }
+    return false;
+  }
+
+  /** Latch an auth-class rejection for `token`: stop everything, permanently. */
+  function latchAuth(token, status, where) {
+    authLatch = { token, status };
+    registered = false;
+    clearHeartbeat();
+    clearTunnelRetry();
+    resetTransient();
+    setPhase('unauthorized', authStopMessage(status, where));
+    logError(`[device-bridge] ${lastError} — no further requests until the token changes`);
   }
 
   function killWatchdogNow() {
@@ -1011,19 +1185,33 @@ function createDeviceBridge(opts = {}) {
     const base = String(
       (typeof opts.getServerUrl === 'function' ? opts.getServerUrl() : '') || '',
     ).replace(/\/+$/, '');
-    const token = String(
-      (typeof opts.getToken === 'function' ? opts.getToken() : '') || '',
-    ).trim();
+    const token = currentToken();
     if (!base || !token) {
       return { status: 0, body: null, error: 'missing serverUrl or token' };
     }
-    return httpRequest({
+    // The ONE choke point for every device HTTP call. Same token that was
+    // rejected before => no network call at all. A different token clears the
+    // latch and is allowed through; if it also fails it re-latches below.
+    if (authLatch) {
+      if (authLatch.token === token) {
+        return {
+          status: 0, body: null, error: 'auth-stopped', skipped: true, latched: true,
+        };
+      }
+      authLatch = null;
+    }
+    const res = await httpRequest({
       method: 'POST',
       url: `${base}${pathSuffix}`,
       headers: buildAuthHeaders(token),
       body,
       env,
     });
+    if (res && isAuthStopStatus(res.status)) {
+      latchAuth(token, res.status, pathSuffix.replace(/^\/device\//, ''));
+      return { ...res, latched: true };
+    }
+    return res;
   }
 
   async function registerNow() {
@@ -1041,6 +1229,7 @@ function createDeviceBridge(opts = {}) {
     if (res.status === 200) {
       registered = true;
       lastRegisterAt = Date.now();
+      resetTransient();
       setPhase('registered', null);
       lastError = null;
       log(`[device-bridge] registered device ${deviceId} on bridge port ${remotePort}`);
@@ -1049,13 +1238,14 @@ function createDeviceBridge(opts = {}) {
       }
       return true;
     }
-    if (res.status === 401 || res.status === 403) {
-      setPhase('unauthorized', `register HTTP ${res.status}`);
+    if (res.latched || isAuthStopStatus(res.status)) {
+      // postDevice already latched (message + timers cleared) — never retry.
+      if (phase !== 'unauthorized') setPhase('unauthorized');
       clearHeartbeat();
       return false;
     }
     const detail = res.error || `HTTP ${res.status}`;
-    setPhase(tunnelUp ? 'tunnel-up' : 'error', `register failed: ${detail}`);
+    if (!parked) setPhase(tunnelUp ? 'tunnel-up' : 'error', `register failed: ${detail}`);
     logError(`[device-bridge] register failed: ${detail}`);
     return false;
   }
@@ -1073,23 +1263,27 @@ function createDeviceBridge(opts = {}) {
     const res = await postDevice('/device/heartbeat', body);
     if (res.status === 200) {
       lastRegisterAt = Date.now();
+      resetTransient();
       if (phase !== 'registered') setPhase('registered', null);
+      return;
+    }
+    if (res.latched || isAuthStopStatus(res.status)) {
+      // Latched in postDevice: heartbeat timer cleared, phase 'unauthorized'.
+      if (phase !== 'unauthorized') setPhase('unauthorized');
+      registered = false;
+      clearHeartbeat();
       return;
     }
     if (res.status === 404) {
       log('[device-bridge] heartbeat 404 — re-registering');
       registered = false;
-      await registerNow();
+      if (!(await registerNow()) && !isAuthLatched()) noteTransientFailure();
       return;
     }
-    if (res.status === 401 || res.status === 403) {
-      setPhase('unauthorized', `heartbeat HTTP ${res.status}`);
-      registered = false;
-      clearHeartbeat();
-      return;
-    }
-    // Network / other — keep tunnel, retry next tick.
+    // Network / 5xx — keep tunnel, retry next tick, but only up to the
+    // consecutive-failure budget; then park (one slow probe per PARKED_PROBE_MS).
     logError(`[device-bridge] heartbeat failed: ${res.error || `HTTP ${res.status}`}`);
+    noteTransientFailure();
   }
 
   function startHeartbeat() {
@@ -1272,7 +1466,7 @@ function createDeviceBridge(opts = {}) {
             if (!stopRequested) {
               setPhase('error', `SSH tunnel exited (code ${code})`);
               logError(`[device-bridge] SSH tunnel exited (code ${code}); will retry`);
-              scheduleTunnelRetry(local);
+              retryTunnelOrPark(local);
             }
             return;
           }
@@ -1298,20 +1492,31 @@ function createDeviceBridge(opts = {}) {
     });
   }
 
+  /** Count a failed tunnel/register cycle; retry with jitter unless that parked us. */
+  function retryTunnelOrPark(local) {
+    if (stopRequested || opts.skipTunnel) return;
+    if (noteTransientFailure()) return;
+    scheduleTunnelRetry(local);
+  }
+
   function scheduleTunnelRetry(local) {
     clearTunnelRetry();
-    if (stopRequested || opts.skipTunnel) return;
-    const wait = backoffMs;
+    if (stopRequested || opts.skipTunnel || parked || isAuthLatched()) return;
+    const wait = jitteredBackoffMs(backoffMs, randomFn);
     backoffMs = Math.min(TUNNEL_RETRY_MAX_MS, Math.floor(backoffMs * 1.5));
     tunnelRetryTimer = setTimeout(() => {
       tunnelRetryTimer = null;
-      if (stopRequested) return;
+      if (stopRequested || isAuthLatched()) return;
       tryTunnelOnce(local)
         .then(async (up) => {
           if (up) {
             await registerNow();
-            if (registered) startHeartbeat();
+            if (registered) {
+              startHeartbeat();
+              return;
+            }
           }
+          if (!isAuthLatched()) retryTunnelOrPark(local);
         })
         .catch((err) => {
           logError(`[device-bridge] tunnel retry error: ${err && err.message}`);
@@ -1363,11 +1568,34 @@ function createDeviceBridge(opts = {}) {
         return status();
       }
 
-      if (running) return status();
+      if (running) {
+        // Token changed since an auth latch (fresh sign-in while the bridge
+        // stayed up): exactly one fresh register attempt with the new token.
+        if (authLatch && !isAuthLatched() && !startInFlight) {
+          startInFlight = (async () => {
+            resetTransient();
+            registered = false;
+            if (await registerNow()) startHeartbeat();
+            return status();
+          })()
+            .catch(() => status())
+            .finally(() => { startInFlight = null; });
+          return startInFlight;
+        }
+        return status();
+      }
       if (startInFlight) return startInFlight;
+
+      // Same token the server already rejected: make no request at all (and do
+      // not even bind the local port) — surface the honest state and stop.
+      if (isAuthLatched()) {
+        if (phase !== 'unauthorized') setPhase('unauthorized');
+        return status();
+      }
 
       startInFlight = (async () => {
         stopRequested = false;
+        resetTransient();
         registerDeathCleanup();
         setPhase('starting', null);
         deviceId = loadOrCreateDeviceId(homeDir);
@@ -1425,8 +1653,17 @@ function createDeviceBridge(opts = {}) {
       stopRequested = true;
       clearHeartbeat();
       clearTunnelRetry();
+      clearParkTimer();
 
-      if (unregister && deviceId && (registered || tunnelUp || opts.assumeTunnelUp)) {
+      // No unregister once an auth latch exists: the server already refused
+      // this session, so the POST could only be another doomed 401 (and each
+      // one counts toward the server's IP lockout). postDevice would skip it
+      // anyway for the same token; skipping here also covers a token that
+      // changed since the latch, so a sign-in transition sends nothing extra.
+      if (
+        unregister && deviceId && !authLatch && phase !== 'unauthorized'
+        && (registered || tunnelUp || opts.assumeTunnelUp)
+      ) {
         try {
           await postDevice('/device/unregister', { device_id: deviceId });
         } catch {
@@ -1518,6 +1755,14 @@ module.exports = {
   _testing_removeDeathHandlers,
   _testing_deathHandlersInstalled,
   DEATH_SIGNALS,
+  jitteredBackoffMs,
+  isAuthStopStatus,
+  authStopMessage,
   DEFAULT_SERVER_BRIDGE_PORT,
   DEFAULT_HEARTBEAT_S,
+  TUNNEL_RETRY_BASE_MS,
+  TUNNEL_RETRY_MAX_MS,
+  MAX_TRANSIENT_RETRIES,
+  PARKED_PROBE_MS,
+  AUTH_STOP_STATUSES,
 };

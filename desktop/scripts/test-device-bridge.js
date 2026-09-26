@@ -30,6 +30,12 @@ const {
   parentWatchdogArgs,
   spawnParentWatchdog,
   _testing_removeDeathHandlers,
+  jitteredBackoffMs,
+  TUNNEL_RETRY_BASE_MS,
+  TUNNEL_RETRY_MAX_MS,
+  MAX_TRANSIENT_RETRIES,
+  PARKED_PROBE_MS,
+  AUTH_STOP_STATUSES,
   DEATH_SIGNALS,
   DEFAULT_SERVER_BRIDGE_PORT,
 } = bridge;
@@ -573,6 +579,271 @@ function assertWatchdogArgsAndStopReaps() {
   });
 }
 
+// ── Auth-stop / bounded-retry tests ───────────────────────────────
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Fake aanya-server whose status is switchable at runtime; records requests. */
+async function startStatusServer(initialStatus) {
+  const state = { status: initialStatus };
+  const recorded = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      recorded.push({
+        method: req.method,
+        url: req.url,
+        auth: req.headers.authorization || '',
+        status: state.status,
+      });
+      const ok = state.status === 200;
+      const payload = Buffer.from(JSON.stringify(ok ? { ok: true } : { detail: 'nope' }), 'utf8');
+      res.writeHead(state.status, {
+        'Content-Type': 'application/json',
+        'Content-Length': payload.length,
+      });
+      res.end(payload);
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return {
+    state,
+    recorded,
+    port: server.address().port,
+    close: () => new Promise((r) => server.close(r)),
+  };
+}
+
+function authBridge(port, home, getToken, extra = {}) {
+  return createDeviceBridge({
+    getServerUrl: () => `http://127.0.0.1:${port}`,
+    getToken,
+    isSignedIn: () => true,
+    skipTunnel: true,
+    assumeTunnelUp: true,
+    skipHostKeyCheck: true,
+    bridgeSecret: crypto.randomBytes(16).toString('hex'),
+    homeDir: home,
+    log: () => {},
+    logError: () => {},
+    env: { AANYA_DESKTOP_BRIDGE: '1' },
+    ...extra,
+  });
+}
+
+async function cycles(b, n) {
+  for (let i = 0; i < n; i += 1) {
+    await b.start();
+    await sleep(15);
+    await b.stop({ unregister: true });
+    await sleep(15);
+  }
+}
+
+async function assertAuthStopStaleToken() {
+  const home = tmpDir('aanya-bridge-auth401-');
+  const srv = await startStatusServer(401);
+  try {
+    const b = authBridge(srv.port, home, () => 'stale-token');
+    await cycles(b, 6);
+    assert.strictEqual(
+      srv.recorded.length, 1,
+      `expected exactly 1 request, got ${JSON.stringify(srv.recorded.map((r) => r.url))}`,
+    );
+    assert.strictEqual(srv.recorded[0].url, '/device/register');
+    assert.strictEqual(
+      srv.recorded.filter((r) => r.url === '/device/unregister').length, 0,
+    );
+    const st = b.status();
+    assert.strictEqual(st.phase, 'unauthorized');
+    assert.strictEqual(st.authStopped, true);
+    assert.match(String(st.lastError), /session expired — sign in again/);
+  } finally {
+    await srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  pass('auth-stop: stale token -> exactly ONE request, then latched');
+}
+
+async function assertAuthStop429NeverRetried() {
+  const home = tmpDir('aanya-bridge-auth429-');
+  const srv = await startStatusServer(429);
+  try {
+    const b = authBridge(srv.port, home, () => 'locked-out-token');
+    await cycles(b, 6);
+    assert.strictEqual(srv.recorded.length, 1, `got ${srv.recorded.length} requests`);
+    assert.strictEqual(srv.recorded[0].status, 429);
+    const st = b.status();
+    assert.ok(['unauthorized', 'locked'].includes(st.phase), `phase=${st.phase}`);
+    assert.strictEqual(st.authStopped, true);
+    assert.match(String(st.lastError), /429/);
+    await sleep(100);
+    assert.strictEqual(srv.recorded.length, 1, 'a request followed the 429');
+  } finally {
+    await srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  pass('auth-stop: 429 is never retried');
+}
+
+async function assertNewTokenReArmsOnce() {
+  const home = tmpDir('aanya-bridge-rearm-');
+  const srv = await startStatusServer(401);
+  let token = 'stale-token';
+  try {
+    const b = authBridge(srv.port, home, () => token);
+    await cycles(b, 3);
+    assert.strictEqual(srv.recorded.length, 1);
+    assert.strictEqual(b.status().authStopped, true);
+
+    // User signs in again: new token + server now accepts it.
+    token = 'fresh-token';
+    srv.state.status = 200;
+    await b.start();
+    assert.strictEqual(srv.recorded.length, 2, 'new token must make exactly one attempt');
+    assert.strictEqual(srv.recorded[1].url, '/device/register');
+    assert.strictEqual(srv.recorded[1].auth, 'Bearer fresh-token');
+    let st = b.status();
+    assert.strictEqual(st.phase, 'registered');
+    assert.strictEqual(st.authStopped, false);
+
+    // Server turns against the (now-valid-before) session: the unregister is
+    // the first request to see it, re-latches, and nothing follows it.
+    srv.state.status = 401;
+    await b.stop({ unregister: true });
+    assert.strictEqual(srv.recorded.length, 3);
+    assert.strictEqual(srv.recorded[2].url, '/device/unregister');
+    assert.strictEqual(b.status().authStopped, true);
+    await cycles(b, 3);
+    assert.strictEqual(srv.recorded.length, 3, 'latched token made another request');
+
+    // A third token that ALSO fails re-latches after exactly one request.
+    token = 'third-token';
+    await b.start();
+    assert.strictEqual(srv.recorded.length, 4);
+    assert.strictEqual(srv.recorded[3].auth, 'Bearer third-token');
+    st = b.status();
+    assert.strictEqual(st.phase, 'unauthorized');
+    assert.strictEqual(st.authStopped, true);
+    await cycles(b, 3);
+    assert.strictEqual(srv.recorded.length, 4, 'failed new token was not re-latched');
+  } finally {
+    await srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  pass('auth-stop: a NEW token re-arms exactly once; a failing new token re-latches');
+}
+
+async function assertNoUnregisterOnceAuthStopped() {
+  const home = tmpDir('aanya-bridge-nounreg-');
+  const srv = await startStatusServer(401);
+  try {
+    const b = authBridge(srv.port, home, () => 'stale-token');
+    await b.start();
+    await sleep(15);
+    assert.strictEqual(b.status().authStopped, true);
+    const before = srv.recorded.length;
+    for (let i = 0; i < 5; i += 1) {
+      await b.stop({ unregister: true });
+    }
+    assert.strictEqual(
+      srv.recorded.filter((r) => r.url === '/device/unregister').length, 0,
+    );
+    assert.strictEqual(srv.recorded.length, before, 'stop() sent a request while latched');
+  } finally {
+    await srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  pass('stop({unregister:true}) issues no request once auth-stopped');
+}
+
+function assertJitteredBackoff() {
+  assert.strictEqual(jitteredBackoffMs(TUNNEL_RETRY_BASE_MS, () => 0), TUNNEL_RETRY_BASE_MS);
+  const j = jitteredBackoffMs(TUNNEL_RETRY_BASE_MS, () => 0.999);
+  assert.ok(j > TUNNEL_RETRY_BASE_MS, `jitter must add time, got ${j}`);
+  assert.ok(j <= TUNNEL_RETRY_BASE_MS * 1.3, `jitter must stay <=30%, got ${j}`);
+  // Base is clamped to the cap before jitter is added.
+  assert.strictEqual(jitteredBackoffMs(10 * TUNNEL_RETRY_MAX_MS, () => 0), TUNNEL_RETRY_MAX_MS);
+  assert.ok(jitteredBackoffMs(10 * TUNNEL_RETRY_MAX_MS, () => 0.999) <= TUNNEL_RETRY_MAX_MS * 1.3);
+  assert.strictEqual(TUNNEL_RETRY_MAX_MS, 60_000);
+  assert.strictEqual(MAX_TRANSIENT_RETRIES, 20);
+  assert.strictEqual(PARKED_PROBE_MS, 300_000);
+  assert.deepStrictEqual([...AUTH_STOP_STATUSES], [401, 403, 429]);
+  pass('transient retry backoff is jittered and capped (constants exported)');
+}
+
+/** Real heartbeat timer (min 5s) — run the two slow heartbeat tests in parallel. */
+async function assertHeartbeat429Latches() {
+  const home = tmpDir('aanya-bridge-hb429-');
+  const srv = await startStatusServer(200);
+  try {
+    const b = authBridge(srv.port, home, () => 'good-then-locked', {
+      env: { AANYA_DESKTOP_BRIDGE: '1', AANYA_BRIDGE_HEARTBEAT: '5' },
+    });
+    await b.start();
+    assert.strictEqual(b.status().phase, 'registered');
+    srv.state.status = 429;
+    await sleep(5400); // first heartbeat tick -> 429 -> latch
+    const hb = srv.recorded.filter((r) => r.url === '/device/heartbeat');
+    assert.strictEqual(hb.length, 1, `expected 1 heartbeat, got ${hb.length}`);
+    assert.strictEqual(b.status().phase, 'unauthorized');
+    assert.strictEqual(b.status().authStopped, true);
+    await sleep(5400); // would-be second tick: heartbeat timer must be gone
+    assert.strictEqual(
+      srv.recorded.filter((r) => r.url === '/device/heartbeat').length, 1,
+      'heartbeat kept firing through a 429',
+    );
+    await b.stop({ unregister: true });
+    assert.strictEqual(
+      srv.recorded.filter((r) => r.url === '/device/unregister').length, 0,
+    );
+  } finally {
+    await srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  pass('heartbeat 429 latches: no further heartbeat, no unregister');
+}
+
+async function assertTransientFailuresParkThenProbe() {
+  const home = tmpDir('aanya-bridge-park-');
+  const srv = await startStatusServer(200);
+  try {
+    const b = authBridge(srv.port, home, () => 'valid-token', {
+      env: { AANYA_DESKTOP_BRIDGE: '1', AANYA_BRIDGE_HEARTBEAT: '5' },
+      maxTransientRetries: 2,
+      parkedProbeMs: 400,
+    });
+    await b.start();
+    assert.strictEqual(b.status().phase, 'registered');
+    srv.state.status = 503; // transient, NOT auth
+    await sleep(10_400); // two heartbeat ticks -> 2 consecutive failures -> park
+    let st = b.status();
+    assert.strictEqual(st.parked, true, `expected parked, phase=${st.phase}`);
+    assert.strictEqual(st.phase, 'error');
+    assert.match(String(st.lastError), /gave up after 2 attempts/);
+    assert.strictEqual(st.authStopped, false, '5xx must not latch auth');
+    // While parked only the slow probe runs; server still 503 => stays parked.
+    const n = srv.recorded.length;
+    await sleep(1300);
+    const probes = srv.recorded.length - n;
+    assert.ok(probes >= 1 && probes <= 4, `probe count ${probes}`);
+    assert.strictEqual(b.status().parked, true);
+    assert.strictEqual(b.status().phase, 'error');
+    // Server recovers: the next probe re-registers and un-parks.
+    srv.state.status = 200;
+    await sleep(1000);
+    st = b.status();
+    assert.strictEqual(st.parked, false);
+    assert.strictEqual(st.phase, 'registered');
+    await b.stop({ unregister: true });
+  } finally {
+    await srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  pass('transient failures park after the cap; slow probe self-heals');
+}
+
 async function main() {
   assertAuthHelperAndSshArgs();
   assertKillTunnelNow();
@@ -584,6 +855,12 @@ async function main() {
   await assertUnregisterAndClose();
   await assertDeathHandlersRegisteredOnce();
   await assertWatchdogArgsAndStopReaps();
+  await assertAuthStopStaleToken();
+  await assertAuthStop429NeverRetried();
+  await assertNewTokenReArmsOnce();
+  await assertNoUnregisterOnceAuthStopped();
+  assertJitteredBackoff();
+  await Promise.all([assertHeartbeat429Latches(), assertTransientFailuresParkThenProbe()]);
 
   console.log(`\n${passed} passed`);
 }

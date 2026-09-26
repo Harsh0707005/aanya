@@ -25,6 +25,10 @@ const {
   CAPABILITIES,
   MIN_BACKOFF_MS,
   MAX_BACKOFF_MS,
+  MAX_RECONNECT_ATTEMPTS,
+  PARKED_PROBE_MS,
+  AUTH_STOP_STATUSES,
+  isAuthStopStatus,
   USE_SESSION_REFUSAL,
 } = link;
 
@@ -459,6 +463,240 @@ function assertHelloOnOpen() {
   });
 }
 
+// ── Handshake rejection / bounded reconnect tests ─────────────────
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+/** Deterministic fake timers: nothing fires until the test runs it. */
+function makeManualTimers() {
+  const pending = new Map();
+  let nextId = 1;
+  return {
+    pending,
+    setTimeout: (fn, ms) => {
+      const id = nextId++;
+      pending.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => { pending.delete(id); },
+    setInterval: () => nextId++,
+    clearInterval: () => {},
+    /** Run the oldest pending timer; returns its ms, or null if none. */
+    async runNext() {
+      const first = pending.entries().next();
+      if (first.done) return null;
+      const [id, { fn, ms }] = first.value;
+      pending.delete(id);
+      fn();
+      await tick();
+      await tick();
+      return ms;
+    },
+  };
+}
+
+function makeFactory(behavior) {
+  const made = [];
+  class FakeWs extends EventEmitter {
+    constructor(url, o) {
+      super();
+      this.readyState = 0;
+      this.headers = (o && o.headers) || {};
+      made.push(this);
+      process.nextTick(() => behavior(this));
+    }
+    send() {}
+    close() { this.readyState = 3; }
+    terminate() { this.readyState = 3; }
+  }
+  FakeWs.made = made;
+  return FakeWs;
+}
+
+async function assertHandshakeRejectionStopsReconnect() {
+  const userData = tmpDir('aanya-link-hs-');
+  try {
+    for (const [code, phase] of [[401, 'auth-failed'], [403, 'auth-failed'], [429, 'locked']]) {
+      const timers = makeManualTimers();
+      const destroyed = [];
+      const Ws = makeFactory((ws) => {
+        // Proxy answers the upgrade with an HTTP error: ws emits
+        // 'unexpected-response' then closes with 1006.
+        ws.emit(
+          'unexpected-response',
+          { destroy: () => destroyed.push('req'), abort: () => {} },
+          { statusCode: code, destroy: () => destroyed.push('res') },
+        );
+        ws.readyState = 3;
+        ws.emit('close', 1006);
+      });
+      const dl = createDeviceLink({
+        getServerUrl: () => 'https://example.com',
+        getToken: () => 'dead-token',
+        isSignedIn: () => true,
+        userDataDir: userData,
+        wsFactory: Ws,
+        timers,
+        randomFn: () => 0,
+        logError: () => {},
+      });
+      dl.start();
+      await tick();
+      await tick();
+      const st = dl.status();
+      assert.strictEqual(st.phase, phase, `HTTP ${code}: phase=${st.phase}`);
+      assert.strictEqual(st.authStopped, true, `HTTP ${code}: authStopped`);
+      assert.match(String(st.lastError), new RegExp(String(code)));
+      assert.strictEqual(Ws.made.length, 1, `HTTP ${code}: wsFactory called ${Ws.made.length}x`);
+      assert.strictEqual(timers.pending.size, 0, `HTTP ${code}: a retry was scheduled`);
+      assert.ok(destroyed.length >= 1, 'rejected handshake request must be torn down');
+
+      // Same token again (start/reload): zero new connects, ever.
+      dl.start();
+      dl.reload();
+      await tick();
+      assert.strictEqual(Ws.made.length, 1, `HTTP ${code}: same token reconnected`);
+      assert.strictEqual(dl.status().authStopped, true);
+      dl.stopNow();
+    }
+  } finally {
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+  pass('WS handshake rejected with 401/403/429 stops reconnect (token latched)');
+}
+
+async function assertLinkNewTokenReArmsOnce() {
+  const userData = tmpDir('aanya-link-rearm-');
+  try {
+    let token = 'dead-token';
+    const timers = makeManualTimers();
+    const Ws = makeFactory((ws) => {
+      ws.emit('unexpected-response', {}, { statusCode: 401 });
+      ws.readyState = 3;
+      ws.emit('close', 1006);
+    });
+    const dl = createDeviceLink({
+      getServerUrl: () => 'https://example.com',
+      getToken: () => token,
+      isSignedIn: () => true,
+      userDataDir: userData,
+      wsFactory: Ws,
+      timers,
+      randomFn: () => 0,
+      logError: () => {},
+    });
+    dl.start();
+    await tick();
+    assert.strictEqual(Ws.made.length, 1);
+    assert.strictEqual(dl.status().authStopped, true);
+
+    token = 'fresh-but-also-bad';
+    dl.start();
+    await tick();
+    await tick();
+    assert.strictEqual(Ws.made.length, 2, 'new token gets exactly one attempt');
+    assert.strictEqual(Ws.made[1].headers.Authorization, 'Bearer fresh-but-also-bad');
+    assert.strictEqual(dl.status().authStopped, true, 'failing new token must re-latch');
+    assert.strictEqual(timers.pending.size, 0);
+    dl.reload();
+    dl.start();
+    await tick();
+    assert.strictEqual(Ws.made.length, 2, 're-latched token reconnected');
+    dl.stopNow();
+  } finally {
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+  pass('link: new token re-arms exactly once, a failing new token re-latches');
+}
+
+async function assertReconnectBoundedThenParked() {
+  const userData = tmpDir('aanya-link-park-');
+  try {
+    const timers = makeManualTimers();
+    const Ws = makeFactory((ws) => {
+      ws.readyState = 3;
+      ws.emit('close', 1006); // never opens
+    });
+    const dl = createDeviceLink({
+      getServerUrl: () => 'https://example.com',
+      getToken: () => 'valid-token',
+      isSignedIn: () => true,
+      userDataDir: userData,
+      wsFactory: Ws,
+      timers,
+      randomFn: () => 0,
+      logError: () => {},
+    });
+    dl.start();
+    await tick();
+    await tick();
+    let guard = 0;
+    while (timers.pending.size && guard < 200) {
+      const only = [...timers.pending.values()];
+      if (only.length === 1 && only[0].ms === PARKED_PROBE_MS) break;
+      await timers.runNext();
+      guard += 1;
+    }
+    assert.strictEqual(
+      Ws.made.length, MAX_RECONNECT_ATTEMPTS,
+      `expected ${MAX_RECONNECT_ATTEMPTS} connects before parking, got ${Ws.made.length}`,
+    );
+    let st = dl.status();
+    assert.strictEqual(st.phase, 'error');
+    assert.strictEqual(st.parked, true);
+    assert.strictEqual(st.authStopped, false, 'network failure must not latch auth');
+    assert.match(
+      String(st.lastError),
+      new RegExp(`gave up after ${MAX_RECONNECT_ATTEMPTS} attempts — will retry on next sign-in or app restart`),
+    );
+    // Exactly one pending timer, and it is the slow probe — no fast retries.
+    assert.strictEqual(timers.pending.size, 1);
+    assert.strictEqual([...timers.pending.values()][0].ms, PARKED_PROBE_MS);
+
+    // Each slow probe is one connect and re-parks; never a fast retry.
+    for (let i = 1; i <= 3; i += 1) {
+      assert.strictEqual(await timers.runNext(), PARKED_PROBE_MS);
+      assert.strictEqual(Ws.made.length, MAX_RECONNECT_ATTEMPTS + i);
+      assert.strictEqual(timers.pending.size, 1);
+      assert.strictEqual([...timers.pending.values()][0].ms, PARKED_PROBE_MS);
+    }
+
+    // start() resets the budget: fast (<= cap) backoff again, un-parked.
+    dl.start();
+    await tick();
+    await tick();
+    st = dl.status();
+    assert.strictEqual(st.parked, false);
+    const ms = [...timers.pending.values()].map((t) => t.ms);
+    assert.deepStrictEqual(ms.length, 1);
+    assert.ok(ms[0] <= MAX_BACKOFF_MS, `expected fast retry after reset, got ${ms[0]}`);
+    dl.stopNow();
+  } finally {
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+  pass('reconnect attempts are bounded (cap), then parked on one slow probe');
+}
+
+function assertLinkAuthStopStatusHelper() {
+  assert.deepStrictEqual([...AUTH_STOP_STATUSES], [401, 403, 429]);
+  assert.strictEqual(isAuthStopStatus(401), true);
+  assert.strictEqual(isAuthStopStatus(429), true);
+  assert.strictEqual(isAuthStopStatus(502), false);
+  assert.strictEqual(MAX_RECONNECT_ATTEMPTS, 30);
+  assert.strictEqual(PARKED_PROBE_MS, 300_000);
+  const dl = createDeviceLink({
+    getServerUrl: () => 'https://example.com',
+    getToken: () => 't',
+    isSignedIn: () => false,
+    userDataDir: os.tmpdir(),
+    logError: () => {},
+  });
+  const st = dl.status();
+  assert.strictEqual(st.authStopped, false);
+  assert.strictEqual(st.parked, false);
+  pass('status() reports authStopped/parked; auth-status helper + constants exported');
+}
+
 async function main() {
   assertCapabilities();
   assertWsUrl();
@@ -470,6 +708,10 @@ async function main() {
   await assertAuthFailureStopsReconnect();
   await assertErrorFrameStopsReconnect();
   await assertHelloOnOpen();
+  await assertHandshakeRejectionStopsReconnect();
+  await assertLinkNewTokenReArmsOnce();
+  await assertReconnectBoundedThenParked();
+  assertLinkAuthStopStatusHelper();
 
   console.log(`\n${passed} passed`);
 }
