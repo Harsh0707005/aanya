@@ -122,7 +122,8 @@ That is discard point 1 (`onUtteranceEnd`, the early return).
     "max_speed_pt_per_s": 0,
     "dwells": [{ "x": 0, "y": 0, "ms": 0, "weight": 0, "display_id": 1 }],
     "visited": [],
-    "clicks": 0
+    "clicks": 0,
+    "samples": [{ "x": 0, "y": 0, "t_ms": -1200, "display_id": 1, "click": false }]
   },
   "windows": [],
   "frames": [],
@@ -203,9 +204,18 @@ function returns.
 | 1 | `onUtteranceEnd`, when the gate is false | Return `NO_SCREEN_DATA_CARD`. Do not enumerate, capture, or OCR. |
 | 2 | `discard()` | Zero-fill every held frame `Buffer`, drop the card and the pre-wake ring. Idempotent. |
 
-`release()` is the only call that base64-encodes frames. Stage 1 has no
-caller that uploads. Stage 3 calls `release()` only after the brain asks,
-and `discard()` when the brain says the turn was not about the screen.
+`release()` is the only call that base64-encodes frames. `release()` with
+no arguments encodes every held buffer (including a crop). `release(windowIds)`
+encodes only those window ids, so a `need_frames` resubmit sends the windows
+the brain named and not the rest. Voice mode calls `release(windowIds)` only
+after `need_frames`, then `discard()` on every path.
+
+Held frames are capped at one buffer per window plus at most one crop, and
+at `MAX_HELD_BYTES` (64 MiB). That is about sixty full-window Retina PNGs,
+above the ~7 windows measured here. RAM pressure downscales along `CAP_EDGES`
+and never drops a window from the card. A sampler tick zero-fills anything
+still held after `HELD_TTL_MS` (120s), which covers a wake word with no
+command.
 
 ## Trimmed example (this Mac, 2026-09-27)
 
@@ -282,7 +292,8 @@ the brain must not treat it as that app's own words. If the text is enough
 it answers without asking for bytes. If it is unsure which window, it asks
 from the ranked list. It does not receive a card the gate already refused.
 
-Stage 3 (voice) calls `startPreWake` / `samplePointer` / `onWake` /
-`onUtteranceEnd`. On a positive card it may call `release()` and upload.
-If the brain says the turn was not about the screen, it calls `discard()`
-and the request stays the transcript alone.
+Stage 3 (voice only, `desktop/lib/screen-turn.js` + `voice-engine.js`) calls
+`startPreWake` / `samplePointer` / `onWake` / `onUtteranceEnd`. A positive
+card is attached to that same `/ask` body via `peek()` (no image bytes).
+`release(windowIds)` runs only for `need_frames`, then the same text and
+the same card are resubmitted once. `discard()` runs on every path.
