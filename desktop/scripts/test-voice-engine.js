@@ -14,9 +14,30 @@ const {
   createVoiceEngine,
   encodeWav,
   stripWakeWord,
+  saveConversationId,
   SAMPLE_RATE,
 } = require('../lib/voice-engine');
+const { createScreenTurn } = require('../lib/screen-turn');
+const Screen = require('../lib/screen-context');
 const { _setCacheForTest } = require('../lib/system-volume');
+
+function hermeticScreenTurn() {
+  // Fixed cursor, no deictic in these tests' transcripts → the gate stays
+  // shut and nothing enumerates. Keeps the suite off the real screen.
+  const collector = Screen.createScreenContextCollector({
+    now: () => 1_000_000,
+    cursor: async () => ({ x: 1, y: 1, display_id: 1 }),
+    listWindows: async () => [],
+    displays: async () => [],
+    ax: async () => [],
+    capture: async () => null,
+  });
+  return createScreenTurn({
+    collector,
+    setInterval: () => ({ unref() {} }),
+    clearInterval() {},
+  });
+}
 
 let passed = 0;
 function pass(label) {
@@ -52,6 +73,7 @@ async function testVolumeFields() {
   _setCacheForTest({ system_volume: 42, volume_muted: false });
   const events = [];
   const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(),
     onEvent: (kind, data) => events.push({ kind, data }),
     createCapture: () => ({
       play() {},
@@ -79,6 +101,7 @@ async function testVolumeFields() {
 async function testNoToken() {
   const statuses = [];
   const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(),
     onStatus: (s) => statuses.push({ ...s }),
     createCapture: () => ({
       play() {}, stopPlayback() {}, startMic() {}, stopMic() {}, destroy() {},
@@ -95,6 +118,7 @@ async function testNoToken() {
 async function testStopCleans() {
   const destroyed = { cap: false };
   const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(),
     createCapture: () => ({
       play() {},
       stopPlayback() {},
@@ -187,6 +211,7 @@ async function testPhaseSequence() {
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ve-'));
   const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(),
     userDataPath: tmp,
     onEvent: (kind, data) => events.push({ kind, data }),
     fetchImpl,
@@ -334,6 +359,7 @@ async function bootScripted(plan) {
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ve-'));
   const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(),
     userDataPath: tmp,
     onEvent: (kind, data) => events.push({ kind, data }),
     fetchImpl,
@@ -816,6 +842,254 @@ async function testDisplayPublishedAlongsideFullAnswer() {
   }
 }
 
+function oneChunkSse(obj) {
+  const body = `data: ${JSON.stringify(obj)}\n\n`;
+  let sent = false;
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: Buffer.from(body) };
+          },
+        };
+      },
+    },
+    async text() { return body; },
+    async json() { return {}; },
+  };
+}
+
+/**
+ * Drive one processUtterance against a scripted brain. `mode` is 'sse' or
+ * 'json' (the /ask fallback). `responses` is the sequence of answer payloads.
+ */
+async function driveScreenTurn({ mode, responses, transcript, card, onRelease }) {
+  const bodies = [];
+  const discards = { n: 0 };
+  let releases = 0;
+  let responseIndex = 0;
+  const screenTurn = createScreenTurn({
+    collector: {
+      startPreWake() {},
+      samplePointer() { return Promise.resolve(null); },
+      onWake() {},
+      async onUtteranceEnd() { return { card }; },
+      peek() { return card; },
+      async release(ids) {
+        releases += 1;
+        if (onRelease) onRelease(ids);
+        return {
+          ...card,
+          frames: (ids || []).map((id) => ({
+            window_id: id, bytes: 4, kind: 'window', data: 'aaaa',
+          })),
+        };
+      },
+      discard() { discards.n += 1; },
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval() {},
+  });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ve-screen-'));
+  saveConversationId(tmp, 'conv-baseline');
+  const speaks = [];
+  const tinyWav = tinySpeakWav();
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/transcribe')) {
+      return {
+        ok: true, status: 200,
+        async json() { return { text: transcript }; },
+        async text() { return ''; },
+      };
+    }
+    if (u.endsWith('/speak')) {
+      let text = '';
+      try { text = JSON.parse(init.body).text; } catch { text = ''; }
+      speaks.push(text);
+      return {
+        ok: true, status: 200,
+        async arrayBuffer() {
+          return tinyWav.buffer.slice(tinyWav.byteOffset, tinyWav.byteOffset + tinyWav.byteLength);
+        },
+        async text() { return ''; },
+        async json() { return {}; },
+      };
+    }
+    const isStream = u.includes('/ask/stream');
+    const isAsk = u.endsWith('/ask');
+    if (mode === 'json' && isStream) {
+      return { ok: false, status: 404, async text() { return 'no stream'; }, async json() { return {}; } };
+    }
+    if ((mode === 'sse' && isStream) || (mode === 'json' && isAsk)) {
+      bodies.push(String(init.body));
+      const payload = responses[Math.min(responseIndex, responses.length - 1)];
+      responseIndex += 1;
+      if (mode === 'json') {
+        return {
+          ok: true, status: 200,
+          async json() { return payload; },
+          async text() { return JSON.stringify(payload); },
+        };
+      }
+      return oneChunkSse({ type: 'answer', ...payload });
+    }
+    return { ok: false, status: 404, async text() { return 'nope'; }, async json() { return {}; } };
+  };
+  const engine = createVoiceEngine({
+    screenTurn,
+    userDataPath: tmp,
+    fetchImpl,
+    onEvent() {},
+    createCapture: (handlers) => ({
+      play() { setTimeout(() => handlers.onPlaybackEnded({ ok: true }), 15); },
+      stopPlayback() {},
+      startMic() {},
+      stopMic() {},
+      destroy() {},
+    }),
+  });
+  const st = await engine.start({
+    serverUrl: 'http://127.0.0.1:9',
+    token: 'tok',
+    userDataPath: tmp,
+  });
+  if (st.state !== 'connected') throw new Error(`expected connected, got ${JSON.stringify(st)}`);
+  await engine.processUtterance(oneSecondPcm());
+  await until(() => speaks.length >= 1, 3000, 'spoken answer');
+  await sleep(40);
+  const turns = engine._turnCount;
+  await engine.stop();
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+  return { bodies, speaks, turns, releases, discards: discards.n };
+}
+
+const PEEK_CARD = {
+  v: 1,
+  kind: 'screen_context',
+  screen_related: true,
+  windows: [{ window_id: 7, app: 'Notes', title: 'Hi', pixels_needed: true }],
+  frames: [{ window_id: 7, bytes: 4, kind: 'window' }],
+};
+
+async function testScreenSignals() {
+  const transcript = 'aanya what does this say';
+  const notRelated = await driveScreenTurn({
+    mode: 'sse',
+    transcript,
+    card: PEEK_CARD,
+    responses: [{
+      answer: 'Four.',
+      spoken: 'Four.',
+      screen_context_signal: 'not_screen_related',
+    }],
+  });
+  assert.strictEqual(notRelated.bodies.length, 1);
+  assert.strictEqual(notRelated.speaks[0], 'Four.');
+  assert.ok(!notRelated.bodies[0].includes('"data"'), 'not_screen_related sends no image bytes');
+  assert.ok(notRelated.discards >= 1);
+  assert.strictEqual(notRelated.releases, 0);
+
+  const resolved = await driveScreenTurn({
+    mode: 'sse',
+    transcript,
+    card: PEEK_CARD,
+    responses: [{
+      answer: 'It says hello.',
+      spoken: 'It says hello.',
+      screen_context_signal: 'resolved',
+    }],
+  });
+  assert.strictEqual(resolved.bodies.length, 1);
+  assert.strictEqual(resolved.speaks.length, 1);
+  assert.strictEqual(resolved.speaks[0], 'It says hello.');
+  assert.strictEqual(resolved.releases, 0);
+  const resolvedBody = JSON.parse(resolved.bodies[0]);
+  assert.strictEqual(resolvedBody.frames ? resolvedBody.frames.length : resolvedBody.screen_context.frames.length, 1);
+  assert.strictEqual(resolvedBody.screen_context.frames[0].data, undefined);
+
+  const ambiguous = await driveScreenTurn({
+    mode: 'sse',
+    transcript,
+    card: PEEK_CARD,
+    responses: [{
+      answer: 'Which window — Notes or Safari?',
+      spoken: 'Which window, Notes or Safari?',
+      screen_context_signal: 'ambiguous',
+      screen_context_candidates: [
+        { window_id: 7, app: 'Notes', title: 'Hi' },
+        { window_id: 8, app: 'Safari', title: 'Inbox' },
+      ],
+    }],
+  });
+  assert.strictEqual(ambiguous.bodies.length, 1);
+  assert.strictEqual(ambiguous.speaks[0], 'Which window, Notes or Safari?');
+  assert.strictEqual(ambiguous.releases, 0);
+  assert.ok(ambiguous.discards >= 1);
+
+  let releasedIds = null;
+  const frames = await driveScreenTurn({
+    mode: 'sse',
+    transcript,
+    card: PEEK_CARD,
+    onRelease(ids) { releasedIds = ids; },
+    responses: [
+      {
+        answer: 'I need a closer look.',
+        spoken: 'I need a closer look.',
+        screen_context_signal: 'need_frames',
+        screen_context_candidates: [{ window_id: 7, app: 'Notes', title: 'Hi' }],
+      },
+      {
+        answer: 'The note says hello.',
+        spoken: 'The note says hello.',
+        screen_context_signal: 'resolved',
+      },
+    ],
+  });
+  assert.strictEqual(frames.bodies.length, 2, 'need_frames resubmits exactly once');
+  assert.strictEqual(frames.turns, 1, 'the resubmit reuses the same turn');
+  assert.deepStrictEqual(releasedIds, [7]);
+  assert.strictEqual(frames.releases, 1);
+  assert.strictEqual(frames.speaks.length, 1);
+  assert.strictEqual(frames.speaks[0], 'The note says hello.');
+  const first = JSON.parse(frames.bodies[0]);
+  const second = JSON.parse(frames.bodies[1]);
+  assert.strictEqual(first.text, second.text);
+  assert.strictEqual(first.screen_context.frames[0].data, undefined);
+  assert.strictEqual(second.screen_context.frames[0].data, 'aaaa');
+  assert.strictEqual(second.screen_context.frames[0].window_id, 7);
+
+  const viaJson = await driveScreenTurn({
+    mode: 'json',
+    transcript,
+    card: PEEK_CARD,
+    responses: [
+      {
+        answer: 'I need a closer look.',
+        spoken: 'I need a closer look.',
+        screen_context_signal: 'need_frames',
+        screen_context_candidates: [{ window_id: 7, app: 'Notes', title: 'Hi' }],
+      },
+      {
+        answer: 'The note says hello.',
+        spoken: 'The note says hello.',
+        screen_context_signal: 'resolved',
+      },
+    ],
+  });
+  assert.strictEqual(viaJson.bodies.length, 2);
+  assert.strictEqual(viaJson.turns, 1);
+  assert.strictEqual(viaJson.speaks[0], 'The note says hello.');
+  assert.strictEqual(JSON.parse(viaJson.bodies[1]).screen_context.frames[0].data, 'aaaa');
+  pass('voice ask handles all four screen signals on SSE and the /ask fallback, one retry, one turn');
+}
+
 (async () => {
   try {
     testWavHeader();
@@ -838,6 +1112,7 @@ async function testDisplayPublishedAlongsideFullAnswer() {
     await testIdleSettleAfterCompletion();
     await testIdleSettleCancelledByNewPhase();
     await testDisplayPublishedAlongsideFullAnswer();
+    await testScreenSignals();
     console.log(`\n${passed} passed`);
   } catch (err) {
     console.error('FAIL', err && err.stack ? err.stack : err);

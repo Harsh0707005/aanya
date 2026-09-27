@@ -20,6 +20,7 @@ const {
   allTerminal: turnAllTerminal,
   speechForAnswer,
 } = require('./voice-announcements');
+const { createScreenTurn } = require('./screen-turn');
 
 const BLOCK_SAMPLES = 480; // 30 ms @ 16 kHz
 const ASK_TIMEOUT_MS = 15 * 60 * 1000;
@@ -184,6 +185,7 @@ function createVoiceEngine(opts = {}) {
   let speechChain = Promise.resolve();
   let turnEpoch = 0;
   const turns = createTurnBook();
+  const screenTurn = opts.screenTurn || createScreenTurn();
   const IDLE_SETTLE_MS = Number.isFinite(opts.idleSettleMs)
     ? Math.max(0, opts.idleSettleMs)
     : DEFAULT_IDLE_SETTLE_MS;
@@ -535,14 +537,23 @@ function createVoiceEngine(opts = {}) {
     return run;
   }
 
-  async function askStream(text) {
-    if (!fetchImpl) throw new Error('fetch unavailable');
-    const cid = await ensureConversation(text);
-    // Open the turn BEFORE the request so a /ws "started" that races the
-    // SSE tail still belongs to this question.
-    const turn = turns.open(cid, turnEpoch);
-    const body = { text, voice: true };
-    if (cid) body.conversation_id = cid;
+  function screenMetaFrom(obj) {
+    const signal = obj && typeof obj.screen_context_signal === 'string'
+      ? obj.screen_context_signal
+      : null;
+    const candidates = obj && Array.isArray(obj.screen_context_candidates)
+      ? obj.screen_context_candidates
+      : null;
+    return { signal: signal || null, candidates };
+  }
+
+  /**
+   * One POST of the voice ask. `turn` is the book entry already opened for
+   * this utterance — a need_frames resubmit reuses it so the notch does not
+   * show two turns. Returns { promise, abort }.
+   */
+  function postVoiceAsk(text, cid, card, turn) {
+    const body = screenTurn.bodyFor(text, { conversationId: cid || null, card: card || null });
 
     const ac = newAbort();
     const timer = setTimeout(() => {
@@ -556,11 +567,24 @@ function createVoiceEngine(opts = {}) {
       resolveAnswer = resolve;
       rejectAnswer = reject;
     });
+    const screenMeta = { signal: null, candidates: null };
+    const attachScreen = (obj) => {
+      const meta = screenMetaFrom(obj);
+      if (meta.signal) screenMeta.signal = meta.signal;
+      if (meta.candidates) screenMeta.candidates = meta.candidates;
+    };
+    const pack = (value) => ({
+      text: value.text,
+      spoken: value.spoken || null,
+      display: value.display || null,
+      signal: screenMeta.signal,
+      candidates: screenMeta.candidates,
+    });
 
     const deliver = (value) => {
       if (settled) return;
       settled = true;
-      resolveAnswer(value);
+      resolveAnswer(pack(value));
     };
     const fail = (err) => {
       if (settled) return;
@@ -604,6 +628,7 @@ function createVoiceEngine(opts = {}) {
             throw new Error(`/ask ${res.status}: ${t.slice(0, 200)}`);
           }
           const j = await res.json();
+          attachScreen(j);
           const full = String((j && (j.answer || j.text || j.response)) || '');
           const spoken = j && typeof j.spoken === 'string' ? j.spoken : null;
           const display = j && typeof j.display === 'string' ? j.display : null;
@@ -652,6 +677,7 @@ function createVoiceEngine(opts = {}) {
             const display = typeof ev.display === 'string' && ev.display.trim()
               ? ev.display.trim()
               : null;
+            attachScreen(ev);
             deliver({ text: full, spoken, display });
             return;
           }
@@ -670,6 +696,7 @@ function createVoiceEngine(opts = {}) {
             const display = typeof ev.display === 'string' && ev.display.trim()
               ? ev.display.trim()
               : null;
+            attachScreen(ev);
             deliver({ text: answer, spoken, display });
           }
         };
@@ -720,7 +747,46 @@ function createVoiceEngine(opts = {}) {
       }
     })();
     void pump;
-    return answerReady;
+    return {
+      promise: answerReady,
+      abort() {
+        try { ac.abort(); } catch { /* ignore */ }
+      },
+    };
+  }
+
+  async function askStream(text, askOpts) {
+    if (!fetchImpl) throw new Error('fetch unavailable');
+    const cid = await ensureConversation(text);
+    // Open the turn BEFORE the request so a /ws "started" that races the
+    // SSE tail still belongs to this question. A need_frames resubmit
+    // reuses this same entry.
+    const turn = turns.open(cid, turnEpoch);
+    let card = askOpts && askOpts.screenContext ? askOpts.screenContext : null;
+
+    const first = postVoiceAsk(text, cid, card, turn);
+    let got = await first.promise;
+    const retry = got
+      && got.signal === 'need_frames'
+      && card
+      && card.screen_related === true;
+    if (!retry) return got;
+
+    // One resubmit only. releaseFor encodes buffers the collector already
+    // holds — it does not capture again.
+    first.abort();
+    let released = null;
+    try {
+      const ids = (got.candidates || [])
+        .map((c) => (c && c.window_id != null ? c.window_id : null))
+        .filter((id) => id != null);
+      released = await screenTurn.releaseFor(ids);
+    } catch {
+      released = null;
+    }
+    if (!released || released.screen_related !== true) return got;
+    const second = postVoiceAsk(text, cid, released, turn);
+    return second.promise;
   }
 
   async function speak(text) {
@@ -920,6 +986,10 @@ function createVoiceEngine(opts = {}) {
       if (d === Endpointer.WAITING) return;
       if (d === Endpointer.GAVE_UP) {
         utterance = null;
+        try { screenTurn.discard(); } catch { /* ignore */ }
+        if (running && !destroyed) {
+          try { screenTurn.arm(); } catch { /* ignore */ }
+        }
         await publish('notice', { text: 'heard the wake word but no command' });
         await setPhase('listening');
         scheduleIdleSettle();
@@ -947,6 +1017,7 @@ function createVoiceEngine(opts = {}) {
     if (!result || !result.fired) return;
 
     await setPhase('capturing');
+    try { screenTurn.onWake(); } catch { /* ignore */ }
     beginUtterance(result.leadIn, result.peak);
   }
 
@@ -959,6 +1030,7 @@ function createVoiceEngine(opts = {}) {
   }
 
   async function processUtterance(pcm) {
+    try {
     if (!pcm || pcm.length < Math.floor(SAMPLE_RATE * MIN_UTTERANCE_S) * 2) {
       await publish('notice', { text: 'heard the wake word but no command' });
       await setPhase('listening');
@@ -989,13 +1061,16 @@ function createVoiceEngine(opts = {}) {
     }
     await publish('transcript', { text: command });
 
+    let card = null;
+    try { card = await screenTurn.onUtteranceEnd(command); } catch { card = null; }
+
     turnEpoch += 1;
     const epoch = turnEpoch;
     let answer = '';
     let spoken = null;
     let display = null;
     try {
-      const got = await askStream(command);
+      const got = await askStream(command, { screenContext: card });
       if (got && typeof got === 'object') {
         answer = String(got.text || '');
         spoken = got.spoken || null;
@@ -1035,6 +1110,15 @@ function createVoiceEngine(opts = {}) {
     } else if (running && (!turn || !turn.sawTask) && phase !== 'speaking') {
       await setPhase('listening');
       scheduleIdleSettle();
+    }
+    } finally {
+      // Every path, including transcription failure, empty audio, "no
+      // command", and a throw. Frames are zero-filled here; the next wake
+      // gets a fresh pre-wake ring.
+      try { screenTurn.discard(); } catch { /* ignore */ }
+      if (running && !destroyed) {
+        try { screenTurn.arm(); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -1124,6 +1208,7 @@ function createVoiceEngine(opts = {}) {
     }
 
     running = true;
+    try { screenTurn.arm(); } catch { /* ignore */ }
     setStatus('connected', 'built-in voice engine');
     await setPhase('listening');
     if (capture && typeof capture.startMic === 'function') {
@@ -1135,6 +1220,7 @@ function createVoiceEngine(opts = {}) {
   async function stop() {
     running = false;
     speaking = false;
+    try { screenTurn.stop(); } catch { /* ignore */ }
     utterance = null;
     cancelIdleSettle();
     abortAll();
@@ -1190,6 +1276,7 @@ function createVoiceEngine(opts = {}) {
       if (scorer) scorer.setSpeaking(speaking);
     },
     get phase() { return phase; },
+    get _turnCount() { return turns.turns.length; },
     get scorer() { return scorer; },
     get conversationId() { return conversationId; },
     on: bus.on.bind(bus),
