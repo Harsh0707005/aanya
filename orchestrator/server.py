@@ -455,12 +455,15 @@ class _NoScreenContextOutcome:
     """Stand-in for `screen_context.ScreenContextOutcome` used only when a
     request carries no screen_context card, so the no-card path (the
     overwhelming majority of /ask calls) never imports that module. Mirrors
-    the two attributes callers in this file actually read (`signal`,
-    `candidates`); both are always None here since there's no card."""
+    the attributes callers in this file actually read (`signal`,
+    `candidates`, `exclude_tools`). `signal` and `candidates` are always
+    None here since there's no card; `exclude_tools` stays None so a
+    card-less request adds nothing to the tool exclusion set."""
 
     augmented_text: str
     signal: str | None = None
     candidates: list[dict] | None = None
+    exclude_tools: set[str] | None = None
 
 
 def _augmented_query_and_screen_outcome(payload: AskRequest):
@@ -789,7 +792,7 @@ def ask(payload: AskRequest) -> AskResponse:
                 manager=True,
                 voice=payload.voice,
                 source="api",
-                exclude_tools=headless_excluded_tools(),
+                exclude_tools=headless_excluded_tools() | (getattr(screen_outcome, "exclude_tools", None) or set()),
                 conversation_id=payload.conversation_id,
             )
         except Exception as exc:
@@ -1040,7 +1043,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                             manager=True,
                             voice=payload.voice,
                             source="api",
-                            exclude_tools=headless_excluded_tools(),
+                            exclude_tools=headless_excluded_tools() | (getattr(screen_outcome_holder["outcome"], "exclude_tools", None) or set()),
                             conversation_id=payload.conversation_id,
                         )
                     except Exception as exc:

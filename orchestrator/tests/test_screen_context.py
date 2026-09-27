@@ -276,6 +276,179 @@ def test_resolve_referent_uses_pointer_when_no_locator():
     assert "Tab Overview" in result.evidence
 
 
+def test_last_dwell_wins_over_an_earlier_one():
+    """The pointer rests on the LAST dwell. An earlier dwell must not be
+    what nearest_item_at_pointer (and therefore the target) lands on."""
+    window = _window(
+        1, "Notes", "Scratch", {"x": 0, "y": 0, "w": 1200, "h": 400},
+        frontmost=True, score=900,
+        ocr=[
+            _box("FIRST DWELL ITEM", 80, 80, 40, 20),
+            _box("LAST DWELL ITEM", 780, 80, 40, 20),
+        ],
+    )
+    card = _base_card(
+        windows=[window],
+        cursor={"x": 800, "y": 90, "display_id": 1},
+        pointer={
+            "moved": True,
+            "dwells": [
+                {"x": 100, "y": 90, "ms": 800, "weight": 0.5},
+                {"x": 800, "y": 90, "ms": 900, "weight": 0.7},
+            ],
+            "clicks": 0,
+            "visited": [],
+            "samples": [],
+        },
+    )
+    assert sc._pointer_target(card) == (800.0, 90.0)
+    nearest = sc.nearest_item_at_pointer(card, window)
+    assert nearest is not None
+    assert nearest["kind"] == "ocr"
+    assert nearest["item"]["text"] == "LAST DWELL ITEM"
+    assert set(nearest) == {"kind", "item", "distance"}
+    result = sc.resolve_referent(card, "what does this say")
+    assert "LAST DWELL ITEM" in result.evidence
+
+
+def test_pointer_set_lists_every_swept_item_in_path_order():
+    boxes = []
+    dwells = []
+    for i in range(6):
+        y = 40 + i * 200
+        boxes.append(_box(f"row-{i + 1}", 40, y, 80, 20))
+        dwells.append({"x": 80, "y": y + 10, "ms": 400, "weight": 0.4})
+    window = _window(
+        1, "Notes", "List", {"x": 0, "y": 0, "w": 400, "h": 1400},
+        frontmost=True, score=900, ocr=boxes,
+    )
+    card = _base_card(
+        windows=[window],
+        cursor={"x": 80, "y": dwells[-1]["y"], "display_id": 1},
+        pointer={"moved": True, "dwells": dwells, "clicks": 0, "visited": [], "samples": []},
+    )
+    result = sc.resolve_referent(card, "what are these")
+    line = next(ln for ln in result.evidence.splitlines() if "at the pointer (" in ln)
+    assert "6 items" in line
+    positions = [line.index(f'"row-{i}"') for i in range(1, 7)]
+    assert positions == sorted(positions)
+
+
+def _timesheet_rows():
+    return [
+        "Sep 15 TASKBOARD onboarding 6h 05m",
+        "Sep 16 Transporter calibration 7h 10m",
+        "Sep 17 Phaser drill 8h 00m",
+        "Sep 18 Bridge inventory 5h 45m",
+        "Sep 19 Dilithium assay 6h 20m",
+        "Sep 20 Holodeck bug bash 6h 35m",
+        "Sep 21 Shuttle inspection 7h 15m",
+        "Sep 22 Warp core alignment 8h 05m",
+        "Sep 23 Sensor sweep 6h 50m",
+        "Sep 24 Away team briefing 5h 30m",
+        "Sep 25 Cargo audit 7h 40m",
+        "Sep 26 Nebula charting 6h 25m",
+        "Total Hours 87h 40m",
+    ]
+
+
+def _timesheet_card():
+    """S1: 12 data rows + a total, pointer swept the last ten data rows.
+    The title contains "Time", so a transcript that says "time" names the
+    window — the bug was that naming used to drop the pointer entirely."""
+    rows = _timesheet_rows()
+    boxes = [_box("Date Task Hours", 40, 20, 200, 16)]
+    dwells = []
+    for i, text in enumerate(rows):
+        y = 50 + i * 36
+        boxes.append(_box(text, 40, y, 420, 18))
+        if 2 <= i < 12:
+            dwells.append({"x": 250, "y": y + 9, "ms": 300, "weight": 0.4})
+    window = _window(
+        1, "Taskboard", "Taskboard — Time Tracking",
+        {"x": 0, "y": 0, "w": 800, "h": 900},
+        frontmost=True, score=900, ocr=boxes,
+    )
+    return _base_card(
+        windows=[window],
+        cursor={"x": dwells[-1]["x"], "y": dwells[-1]["y"], "display_id": 1},
+        pointer={"moved": True, "dwells": dwells, "clicks": 0, "visited": [], "samples": []},
+        reason="pointer_motion",
+    ), boxes
+
+
+def test_hovered_timesheet_rows_are_not_truncated():
+    card, boxes = _timesheet_card()
+    transcript = "Read the time entries I'm hovering over and tell me the TOTAL time."
+    assert sc.parse_locator(transcript) is None
+    result = sc.resolve_referent(card, transcript)
+    hovered = _timesheet_rows()[2:12]
+    assert sum(1 for row in hovered if row in result.evidence) >= 8
+    joined = " ".join(b["text"] for b in boxes)
+    late = "Sep 26 Nebula charting 6h 25m"
+    assert late not in joined[:220]
+    assert late in result.evidence
+    assert "Total Hours 87h 40m" in result.evidence
+    assert "at the pointer (" in result.evidence
+
+
+def test_locator_suppresses_an_existing_pointer_set():
+    window = _window(
+        1, "Safari", "Article", {"x": 0, "y": 0, "w": 1000, "h": 1000},
+        frontmost=True, score=900,
+        ocr=[
+            _box("top sweep one", 40, 40, 80, 16),
+            _box("top sweep two", 40, 80, 80, 16),
+            _box("top sweep three", 40, 120, 80, 16),
+            _box("bottom left content the user actually wants", 40, 800, 300, 16),
+        ],
+    )
+    dwells = [
+        {"x": 80, "y": 48, "ms": 400, "weight": 0.4},
+        {"x": 80, "y": 88, "ms": 400, "weight": 0.4},
+        {"x": 80, "y": 128, "ms": 400, "weight": 0.4},
+    ]
+    card = _base_card(
+        windows=[window],
+        cursor={"x": 80, "y": 128, "display_id": 1},
+        pointer={"moved": True, "dwells": dwells, "clicks": 0, "visited": [], "samples": []},
+    )
+    bare = sc.resolve_referent(card, "what does this say")
+    assert "at the pointer (" in bare.evidence
+    result = sc.resolve_referent(card, "what does it say at the bottom left?")
+    assert "bottom left content the user actually wants" in result.evidence
+    assert "at the pointer" not in result.evidence
+
+
+def test_resolved_question_excludes_screen_tools_but_a_click_keeps_desktop_control():
+    window = _window(
+        1, "Notes", "Note", {"x": 0, "y": 0, "w": 400, "h": 300},
+        frontmost=True, score=800, ocr=[_box("hello there friend", 20, 20, 80, 16)],
+    )
+    card = _base_card(windows=[window], reason="pointer_motion")
+    question = sc.handle_screen_context("what does this say", card)
+    assert question.signal == sc.SIGNAL_RESOLVED
+    assert "screen_capture" in question.exclude_tools
+    assert "desktop_control" in question.exclude_tools
+    assert "Do NOT call screen_capture" in question.augmented_text
+
+    click = sc.handle_screen_context("please click the save button", card)
+    assert "screen_capture" in click.exclude_tools
+    assert "desktop_control" not in click.exclude_tools
+
+
+def test_need_frames_forbids_a_fresh_capture():
+    w = _window(
+        1, "Photos", "IMG_0001", {"x": 0, "y": 0, "w": 100, "h": 100},
+        frontmost=True, pixels_needed=True, ocr=[],
+    )
+    card = _base_card(windows=[w], resolution="native", frames=[], reason="pointer_motion")
+    outcome = sc.handle_screen_context("what does this chart show", card)
+    assert outcome.signal == sc.SIGNAL_NEED_FRAMES
+    assert "Do NOT capture the screen yourself" in outcome.augmented_text
+    assert "screen_capture" in outcome.exclude_tools
+
+
 # --------------------------------------------------------------------------
 # 4. Window count preservation — no cap, ever.
 # --------------------------------------------------------------------------

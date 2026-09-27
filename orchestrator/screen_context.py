@@ -44,6 +44,7 @@ Design, in one pass:
 
 from __future__ import annotations
 
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -61,9 +62,23 @@ SIGNAL_AMBIGUOUS = "ambiguous"
 SIGNAL_NEED_FRAMES = "need_frames"
 
 DEFAULT_LLM_TIMEOUT_SECONDS = 20.0
-_MAX_EVIDENCE_CHARS = 4000
-_MAX_OCR_EXCERPT_CHARS = 220
+_MAX_EVIDENCE_CHARS = 12000
+_MAX_OCR_EXCERPT_CHARS = 1200
 _MAX_AMBIGUOUS_CANDIDATES = 5
+
+# The pointer is a scope (where it rested, plus the path it swept), not a
+# single forced match. A locator phrase still outranks every one of these.
+_POINTER_SCOPE_MAX_POINTS = 64
+_POINTER_HIT_MAX = 24
+_POINTER_MAX_DISTANCE = 120.0
+_POINTER_DEDUPE_PT = 2.0
+
+# Question turns already have the screen. Action turns still need
+# desktop_control so a requested click/type can run.
+_ACTION_VERBS = re.compile(
+    r"\b(click|tap|press|select|choose|type|enter|drag|drop|scroll|open|close|quit|toggle|check|uncheck|tick|submit|fill|pick|hover|button|checkbox|dropdown|menu item)\b",
+    re.I,
+)
 
 # Device rank-score units (see desktop/lib/screen-context.js RANK_WEIGHTS).
 # frontmost alone is 120; a dwell can add up to 300. Two windows within this
@@ -221,23 +236,186 @@ def rank_ax_for_locator(window: dict, locator: dict | None) -> list[dict]:
 # --------------------------------------------------------------------------
 
 
+def _finite_point(obj: object) -> tuple[float, float] | None:
+    if not isinstance(obj, dict):
+        return None
+    try:
+        x = float(obj["x"])
+        y = float(obj["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return x, y
+
+
+def _opt_float(obj: dict, key: str) -> float | None:
+    if key not in obj or obj[key] is None:
+        return None
+    try:
+        value = float(obj[key])
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def pointer_scope(card: dict) -> list[dict]:
+    """Points the pointer occupied, most-recent-first.
+
+    Priority: the live cursor, then clicks, then dwells / visited / samples
+    each reversed (those lists are chronological, oldest first). A point
+    within ``_POINTER_DEDUPE_PT`` of one already kept is dropped so the
+    higher-priority copy wins.
+    """
+    pointer = card.get("pointer") or {}
+    raw: list[tuple[str, dict]] = []
+    cursor = card.get("cursor")
+    if isinstance(cursor, dict):
+        raw.append(("cursor", cursor))
+    clicks = pointer.get("clicks")
+    if isinstance(clicks, list):
+        for click in clicks:
+            if isinstance(click, dict):
+                raw.append(("click", click))
+    for dwell in reversed(list(pointer.get("dwells") or [])):
+        if isinstance(dwell, dict):
+            raw.append(("dwell", dwell))
+    for visit in reversed(list(pointer.get("visited") or [])):
+        if isinstance(visit, dict):
+            raw.append(("visited", visit))
+    for sample in reversed(list(pointer.get("samples") or [])):
+        if isinstance(sample, dict):
+            raw.append(("sample", sample))
+
+    out: list[dict] = []
+    for source, obj in raw:
+        xy = _finite_point(obj)
+        if xy is None:
+            continue
+        x, y = xy
+        if any(_dist((x, y), (p["x"], p["y"])) <= _POINTER_DEDUPE_PT for p in out):
+            continue
+        out.append({
+            "x": x,
+            "y": y,
+            "source": source,
+            "order": len(out),
+            "t_ms": _opt_float(obj, "t_ms"),
+            "weight": _opt_float(obj, "weight"),
+        })
+        if len(out) >= _POINTER_SCOPE_MAX_POINTS:
+            break
+    return out
+
+
 def _pointer_target(card: dict) -> tuple[float, float] | None:
     pointer = card.get("pointer") or {}
     dwells = pointer.get("dwells") or []
     if dwells:
-        d = dwells[0]
+        # Last dwell: where the pointer came to rest, i.e. what the user was on when they spoke.
+        d = dwells[-1]
         return float(d.get("x", 0) or 0), float(d.get("y", 0) or 0)
+    clicks = pointer.get("clicks")
+    if isinstance(clicks, list):
+        for click in reversed(clicks):
+            if isinstance(click, dict) and click.get("x") is not None and click.get("y") is not None:
+                return float(click.get("x", 0) or 0), float(click.get("y", 0) or 0)
     cursor = card.get("cursor") or {}
-    if cursor.get("x") is not None and cursor.get("y") is not None:
+    if isinstance(cursor, dict) and cursor.get("x") is not None and cursor.get("y") is not None:
         return float(cursor["x"]), float(cursor["y"])
     return None
 
 
+def _ax_center(node: dict) -> tuple[float, float]:
+    b = node.get("bounds") or {}
+    return (
+        float(b.get("x", 0) or 0) + float(b.get("w", 0) or 0) / 2.0,
+        float(b.get("y", 0) or 0) + float(b.get("h", 0) or 0) / 2.0,
+    )
+
+
+def _closest_scope_point(center: tuple[float, float], scope: list[dict]) -> tuple[dict | None, float]:
+    best: dict | None = None
+    best_d = 0.0
+    for point in scope:
+        d = _dist(center, (point["x"], point["y"]))
+        if best is None or d < best_d:
+            best = point
+            best_d = d
+    return best, best_d
+
+
+def _rendered_label(kind: str, item: dict) -> str:
+    if kind == "ocr":
+        return str(item.get("text") or "").strip().lower()
+    return str(item.get("title") or item.get("value") or item.get("description") or "").strip().lower()
+
+
+def _hit_sort_key(hit: dict) -> tuple[float, float]:
+    # Scope ``order`` is most-recent-first, so a descending sort is the
+    # order the pointer swept the items.
+    return (-float(hit["point"].get("order", 0)), float(hit["distance"]))
+
+
+def items_at_pointer(
+    card: dict,
+    window: dict,
+    max_distance: float = _POINTER_MAX_DISTANCE,
+    limit: int = _POINTER_HIT_MAX,
+) -> list[dict]:
+    """OCR boxes and labelled AX nodes the pointer's scope passed near.
+
+    A hit is kept when its centre is within ``max_distance`` of ANY scope
+    point. Same rendered label collapses to one hit, preferring OCR. The
+    list is the sweep order (oldest visited first), then closer first.
+    """
+    scope = pointer_scope(card)
+    if not scope:
+        return []
+    hits: list[dict] = []
+    for box in window.get("ocr") or []:
+        point, dist = _closest_scope_point(_box_center(box), scope)
+        if point is not None and dist <= max_distance:
+            hits.append({"kind": "ocr", "item": box, "distance": dist, "point": point})
+    for node in window.get("ax") or []:
+        if not node.get("bounds"):
+            continue
+        if not str(node.get("title") or node.get("value") or node.get("description") or "").strip():
+            continue
+        point, dist = _closest_scope_point(_ax_center(node), scope)
+        if point is not None and dist <= max_distance:
+            hits.append({"kind": "ax", "item": node, "distance": dist, "point": point})
+
+    best_by_label: dict[str, dict] = {}
+    unlabeled: list[dict] = []
+    for hit in hits:
+        label = _rendered_label(hit["kind"], hit["item"])
+        if not label:
+            unlabeled.append(hit)
+            continue
+        prev = best_by_label.get(label)
+        if prev is None:
+            best_by_label[label] = hit
+            continue
+        if prev["kind"] != "ocr" and hit["kind"] == "ocr":
+            best_by_label[label] = hit
+            continue
+        if prev["kind"] == "ocr" and hit["kind"] != "ocr":
+            continue
+        if hit["distance"] < prev["distance"] or (
+            hit["distance"] == prev["distance"] and _hit_sort_key(hit) < _hit_sort_key(prev)
+        ):
+            best_by_label[label] = hit
+    merged = list(best_by_label.values()) + unlabeled
+    merged.sort(key=_hit_sort_key)
+    return merged[:limit]
+
+
 def nearest_item_at_pointer(card: dict, window: dict, max_distance: float = 120.0) -> dict | None:
-    """The AX node or OCR box nearest the pointer's last dwell (or plain
-    cursor position, if no dwell), within ``max_distance`` screen points and
-    within this one window. ``None`` if nothing is close enough — the
-    pointer is a hint, not something to force a match onto."""
+    """The AX node or OCR box nearest the pointer's last dwell (or last
+    click, or the cursor), within ``max_distance`` screen points and within
+    this one window. ``None`` if nothing is close enough — the pointer is a
+    hint, not something to force a match onto."""
     target = _pointer_target(card)
     if target is None:
         return None
@@ -252,9 +430,7 @@ def nearest_item_at_pointer(card: dict, window: dict, max_distance: float = 120.
         b = node.get("bounds")
         if not b:
             continue
-        cx = float(b.get("x", 0) or 0) + float(b.get("w", 0) or 0) / 2.0
-        cy = float(b.get("y", 0) or 0) + float(b.get("h", 0) or 0) / 2.0
-        d = _dist((cx, cy), target)
+        d = _dist(_ax_center(node), target)
         if d < best_d:
             best_d = d
             best = {"kind": "ax", "item": node, "distance": d}
@@ -317,6 +493,7 @@ class ResolutionResult:
     evidence: str = ""
     candidates: list[dict] = field(default_factory=list)
     locator: dict | None = None
+    pointed: bool = False
 
 
 def _candidate_desc(window: dict) -> dict:
@@ -327,24 +504,71 @@ def _candidate_desc(window: dict) -> dict:
     }
 
 
-def _ocr_excerpt(window: dict, locator: dict | None, limit: int = _MAX_OCR_EXCERPT_CHARS) -> str:
+def _as_hits(hits: list[dict] | dict | None) -> list[dict]:
+    if hits is None:
+        return []
+    if isinstance(hits, dict):
+        return [hits]
+    return [h for h in hits if isinstance(h, dict)]
+
+
+def _hit_text(hit: dict) -> str:
+    item = hit.get("item") or {}
+    if hit.get("kind") == "ocr":
+        return str(item.get("text", ""))
+    return str(item.get("title") or item.get("value") or item.get("description") or item.get("role") or "")
+
+
+def _ocr_excerpt(
+    window: dict,
+    locator: dict | None,
+    limit: int = _MAX_OCR_EXCERPT_CHARS,
+    hits: list[dict] | dict | None = None,
+) -> str:
     boxes = rank_ocr_for_locator(window, locator)
+    hit_list = _as_hits(hits)
+    if hit_list:
+        # Pointer-visited OCR first (sweep order), then the rest in the
+        # existing locator-ranked order. No hits -> identical to before.
+        front: list[dict] = []
+        seen: set[int] = set()
+        for hit in hit_list:
+            if hit.get("kind") != "ocr":
+                continue
+            item = hit.get("item")
+            if not isinstance(item, dict) or id(item) in seen:
+                continue
+            seen.add(id(item))
+            front.append(item)
+        boxes = front + [b for b in boxes if id(b) not in seen]
     text = " ".join(str(b.get("text", "")) for b in boxes).strip()
     if len(text) > limit:
         text = text[:limit] + "…"
     return text
 
 
-def _format_window_text(window: dict, locator: dict | None, hit: dict | None = None) -> str:
+def _format_window_text(
+    window: dict,
+    locator: dict | None,
+    hits: list[dict] | dict | None = None,
+) -> str:
     lines = [f"[{window.get('window_id')}] {window.get('app')} — \"{window.get('title')}\""]
-    if hit is not None:
+    shown = _as_hits(hits)[:_POINTER_HIT_MAX]
+    if len(shown) == 1:
+        hit = shown[0]
         item = hit["item"]
         if hit["kind"] == "ocr":
             lines.append(f"  at the pointer: \"{item.get('text', '')}\"")
         else:
             label = item.get("title") or item.get("value") or item.get("description") or item.get("role")
             lines.append(f"  at the pointer ({item.get('role')}): \"{label}\"")
-    excerpt = _ocr_excerpt(window, locator)
+    elif len(shown) > 1:
+        quoted = " | ".join(f'"{_hit_text(h)}"' for h in shown)
+        lines.append(
+            f"  at the pointer ({len(shown)} items the user's pointer moved over, "
+            f"in the order they were swept): {quoted}"
+        )
+    excerpt = _ocr_excerpt(window, locator, hits=shown or None)
     if excerpt:
         lines.append(f"  text: \"{excerpt}\"")
     ax_ranked = rank_ax_for_locator(window, locator)
@@ -370,18 +594,31 @@ def _frames_index(card: dict) -> dict:
     return out
 
 
-def _resolve_windows(card: dict, windows: list[dict], locator: dict | None, hit: dict | None = None) -> ResolutionResult:
-    """Given the final target window(s), decide text vs pixels vs need_frames."""
+def _resolve_windows(
+    card: dict,
+    windows: list[dict],
+    locator: dict | None,
+    hits: list[dict] | dict | None = None,
+) -> ResolutionResult:
+    """Given the final target window(s), decide text vs pixels vs need_frames.
+
+    ``hits`` (the pointer scope, when there is no locator) is rendered on
+    the first target window only.
+    """
     window_ids = [w.get("window_id") for w in windows]
     needs_pixels = [w for w in windows if w.get("pixels_needed")]
     text_ok = [w for w in windows if not w.get("pixels_needed")]
+    hit_list = _as_hits(hits)
+    pointed = bool(hit_list) and bool(windows) and not windows[0].get("pixels_needed")
 
     evidence = "\n\n".join(
-        _format_window_text(w, locator, hit if w is windows[0] else None) for w in text_ok
+        _format_window_text(w, locator, hit_list if w is windows[0] else None) for w in text_ok
     )
 
     if not needs_pixels:
-        return ResolutionResult(kind="text", window_ids=window_ids, evidence=evidence, locator=locator)
+        return ResolutionResult(
+            kind="text", window_ids=window_ids, evidence=evidence, locator=locator, pointed=pointed,
+        )
 
     frames = _frames_index(card)
     missing = [w for w in needs_pixels if w.get("window_id") not in frames]
@@ -392,12 +629,14 @@ def _resolve_windows(card: dict, windows: list[dict], locator: dict | None, hit:
             evidence=evidence,
             candidates=[_candidate_desc(w) for w in missing],
             locator=locator,
+            pointed=pointed,
         )
     return ResolutionResult(
         kind="pixels",
         window_ids=[w.get("window_id") for w in needs_pixels],
         evidence=evidence,
         locator=locator,
+        pointed=pointed,
     )
 
 
@@ -411,52 +650,48 @@ def resolve_referent(card: dict, transcript: str) -> ResolutionResult:
 
     locator = parse_locator(transcript)
     named = named_windows(windows, transcript)
-
-    # Explicitly named window(s) — including the legitimate multi-window
-    # comparison case ("was that in Slack or Safari?"): naming two windows
-    # IS the disambiguation, so use both rather than asking.
-    if named:
-        return _resolve_windows(card, named, locator)
-
-    # A locator phrase ("bottom left") always outranks pointer position —
-    # it's checked before nearest-at-pointer so a dwell in the wrong corner
-    # can never pull the answer away from what was actually asked about.
-    if locator:
-        return _resolve_windows(card, [windows[0]], locator)
-
-    # No naming, no locator: try the AX/OCR item nearest the pointer's last
-    # dwell/click, WITHIN THE TOP-RANKED WINDOW ONLY. Deliberately not a scan
-    # across every window on the card — that would let an unrelated, lower-
-    # ranked window's text "steal" the answer just because it happens to have
-    # something near the pointer, while the actual top candidate (e.g. a
-    # photo with no OCR/AX content at all) gets silently skipped. If the top
-    # window has nothing near the pointer, fall through to its own
-    # whole-window resolution below (text, or pixels if it needs them) —
-    # never to a different window found this way.
     pointer = card.get("pointer") or {}
     has_dwell_or_click = bool(pointer.get("dwells")) or bool(pointer.get("clicks"))
-    if has_dwell_or_click:
-        hit = nearest_item_at_pointer(card, windows[0])
-        if hit is not None:
-            return _resolve_windows(card, [windows[0]], None, hit=hit)
 
-    # Nothing named, no locator, no pointer hit — fall back to the
-    # top-ranked window, UNLESS the top two are genuinely too close to call
-    # (ambiguous) and nothing here (naming, locator, a real pointer signal)
-    # disambiguates them.
-    top = windows[0]
-    second = windows[1] if len(windows) > 1 else None
-    strong_signal = bool(top.get("frontmost")) or has_dwell_or_click
-    if not strong_signal and second is not None:
-        top_score = float(top.get("score", 0) or 0)
-        second_score = float(second.get("score", 0) or 0)
-        if (top_score - second_score) < _CLOSE_SCORE_MARGIN:
-            return ResolutionResult(
-                kind="ambiguous",
-                candidates=[_candidate_desc(w) for w in windows[:_MAX_AMBIGUOUS_CANDIDATES]],
-            )
+    # Target selection is unchanged: a named window, else a locator's
+    # top-ranked window, else the window under the pointer's last dwell
+    # when something is actually near it, else the top window — or
+    # ambiguous when the top two are too close and nothing disambiguates.
+    # A locator always outranks the pointer, so a dwell in the wrong
+    # corner cannot pull the answer off an explicit region.
+    targets: list[dict] | None = None
+    if named:
+        targets = named
+    elif locator:
+        targets = [windows[0]]
+    elif has_dwell_or_click and nearest_item_at_pointer(card, windows[0]) is not None:
+        # WITHIN THE TOP-RANKED WINDOW ONLY. Not a scan across every window
+        # on the card — a lower-ranked window must not steal the answer just
+        # because something in it sits near the pointer.
+        targets = [windows[0]]
+    else:
+        top = windows[0]
+        second = windows[1] if len(windows) > 1 else None
+        strong_signal = bool(top.get("frontmost")) or has_dwell_or_click
+        if not strong_signal and second is not None:
+            top_score = float(top.get("score", 0) or 0)
+            second_score = float(second.get("score", 0) or 0)
+            if (top_score - second_score) < _CLOSE_SCORE_MARGIN:
+                return ResolutionResult(
+                    kind="ambiguous",
+                    candidates=[_candidate_desc(w) for w in windows[:_MAX_AMBIGUOUS_CANDIDATES]],
+                )
+        targets = [top]
 
-    return _resolve_windows(card, [top], None)
+    # The pointer scope still rides along when a window was named — naming
+    # picked the window, it does not describe which rows inside it. A
+    # locator phrase suppresses this: the words already say where to look.
+    hits = None
+    if not locator and targets and has_dwell_or_click:
+        found = items_at_pointer(card, targets[0])
+        if found:
+            hits = found
+    return _resolve_windows(card, targets, locator, hits=hits)
 
 
 # --------------------------------------------------------------------------
@@ -477,7 +712,7 @@ def build_evidence_summary(card: dict, locator: dict | None = None) -> str:
             f"(why={why}, ocr_chars={cov.get('ocr_chars', 0)}, "
             f"pixels_needed={bool(w.get('pixels_needed'))})"
         )
-        excerpt = _ocr_excerpt(w, locator, limit=180)
+        excerpt = _ocr_excerpt(w, locator, limit=400)
         if excerpt:
             line += f'\n    text: "{excerpt}"'
         lines.append(line)
@@ -640,6 +875,7 @@ class ScreenContextOutcome:
     candidates: list[dict] | None = None
     relevance_reason: str | None = None
     used_images: bool = False
+    exclude_tools: set[str] = field(default_factory=set)
 
 
 def _format_ambiguous_block(candidates: list[dict]) -> str:
@@ -650,6 +886,21 @@ def _format_ambiguous_block(candidates: list[dict]) -> str:
         "ask the user to clarify before proceeding; if it doesn't matter, "
         "answer directly.]"
     )
+
+
+def _wants_screen_action(text: str) -> bool:
+    return bool(_ACTION_VERBS.search(text or ""))
+
+
+def _screen_turn_excludes(text: str) -> set[str]:
+    # screen_capture: the card IS the screen read — a fresh capture repeats it.
+    # desktop_control: the card already carries the window AX map, so a second
+    # big read_ui_tree is pure cost. Kept on action turns, where the user
+    # actually asked for a click or a type.
+    out = {"screen_capture"}
+    if not _wants_screen_action(text):
+        out.add("desktop_control")
+    return out
 
 
 def _format_need_frames_block(resolution: ResolutionResult) -> str:
@@ -663,16 +914,31 @@ def _format_need_frames_block(resolution: ResolutionResult) -> str:
         "this request yet. Other evidence gathered so far:\n"
         f"{body}\n"
         "Answer using what's available if you can; otherwise say a closer "
-        "look at the screen is needed.]"
+        "look at the screen is needed. "
+        "Do NOT capture the screen yourself: the pixels for these windows are already buffered and are attached on the next pass. Answer from the text above if you can; otherwise say a closer look is needed.]"
     )
 
 
-def _format_resolved_block(evidence: str, image_description: str | None) -> str:
+_RESOLVED_DIRECTIVE = (
+    "The on-screen text above was already read for you this turn (window text plus accessibility labels). "
+    "Answer the question from it directly. Do NOT call screen_capture and do NOT re-read the accessibility tree — "
+    "the screen has already been read for you. Only say you need a closer look if the answer genuinely is not in the evidence above."
+)
+_POINTED_DIRECTIVE = (
+    'The items listed "at the pointer" are the rows/fields the user was pointing at — treat them as what "this"/"these" refers to. '
+    "If they disagree with a page summary or total row, use the pointed items and say which rows you used."
+)
+
+
+def _format_resolved_block(evidence: str, image_description: str | None, pointed: bool = False) -> str:
     parts = ["[Screen context — what's on the user's screen, relevant to this request:"]
     if evidence:
         parts.append(evidence)
     if image_description:
         parts.append(f"Visual description (from a screenshot): {image_description}")
+    parts.append(_RESOLVED_DIRECTIVE)
+    if pointed:
+        parts.append(_POINTED_DIRECTIVE)
     parts.append("]")
     return "\n".join(parts)
 
@@ -771,12 +1037,15 @@ def handle_screen_context(
     if resolution.kind == "empty":
         return ScreenContextOutcome(augmented_text=text, signal=None)
 
+    excludes = _screen_turn_excludes(text)
+
     if resolution.kind == "ambiguous":
         block = _format_ambiguous_block(resolution.candidates)
         return ScreenContextOutcome(
             augmented_text=f"{block}\n\n{text}",
             signal=SIGNAL_AMBIGUOUS,
             candidates=resolution.candidates,
+            exclude_tools=excludes,
         )
 
     if resolution.kind == "need_frames":
@@ -785,17 +1054,23 @@ def handle_screen_context(
             augmented_text=f"{block}\n\n{text}",
             signal=SIGNAL_NEED_FRAMES,
             candidates=resolution.candidates,
+            exclude_tools=excludes,
         )
 
     if resolution.kind == "pixels":
         image_description = _describe_via_vision(card, resolution.window_ids, text)
-        block = _format_resolved_block(resolution.evidence, image_description)
+        block = _format_resolved_block(resolution.evidence, image_description, pointed=resolution.pointed)
         return ScreenContextOutcome(
             augmented_text=f"{block}\n\n{text}",
             signal=SIGNAL_RESOLVED,
             used_images=image_description is not None,
+            exclude_tools=excludes,
         )
 
     # kind == "text"
-    block = _format_resolved_block(resolution.evidence, None)
-    return ScreenContextOutcome(augmented_text=f"{block}\n\n{text}", signal=SIGNAL_RESOLVED)
+    block = _format_resolved_block(resolution.evidence, None, pointed=resolution.pointed)
+    return ScreenContextOutcome(
+        augmented_text=f"{block}\n\n{text}",
+        signal=SIGNAL_RESOLVED,
+        exclude_tools=excludes,
+    )
