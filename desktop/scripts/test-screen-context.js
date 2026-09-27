@@ -764,8 +764,54 @@ async function testHeldTtlOnSamplerTick() {
   pass('sampler tick frees held frames after the TTL, including wake-then-no-command');
 }
 
+function testTaskNeedsPixels() {
+  assert.strictEqual(S.taskNeedsPixels('what colour is this'), true);
+  assert.strictEqual(S.taskNeedsPixels('describe the chart'), true);
+  assert.strictEqual(S.taskNeedsPixels('is that row highlighted'), true);
+  assert.strictEqual(S.taskNeedsPixels('what does this say'), false);
+  assert.strictEqual(S.taskNeedsPixels('sum the hours'), false);
+  assert.strictEqual(S.taskNeedsPixels('what is the total'), false);
+  pass('taskNeedsPixels: visual questions true, text and totals false');
+}
+
+function testCoveragePointerRegion() {
+  const bounds = { x: 0, y: 0, w: 1000, h: 1000 };
+  const row = 'Sep 15 TASKBOARD onboarding 6h 05m';
+  const dense = [];
+  for (let i = 0; i < 8; i += 1) {
+    dense.push({
+      text: row, x: 40, y: 40 + i * 30, w: 400, h: 16, cx: 240, cy: 48 + i * 30,
+    });
+  }
+  const plain = S.coverageFor(dense, [], bounds);
+  assert.strictEqual(plain.pixels_needed, false);
+  assert.ok(plain.ocr_chars >= S.TEXT_ENOUGH_CHARS);
+  assert.strictEqual(plain.ax_labeled, 0);
+  assert.strictEqual(plain.local_ocr_chars, 0);
+  assert.strictEqual(plain.local_area_ratio, 0);
+  assert.strictEqual(plain.task_pixels, false);
+
+  const chart = S.coverageFor(dense, [], bounds, {
+    pointerPoints: [{ x: 860, y: 860 }, { x: 940, y: 940 }],
+    taskPixels: false,
+  });
+  assert.strictEqual(chart.pixels_needed, true);
+  assert.ok(chart.local_area_ratio >= 0.02 && chart.local_area_ratio <= 0.60);
+  assert.ok(chart.local_ocr_chars < S.TEXT_ENOUGH_LOCAL);
+
+  const overText = S.coverageFor(dense, [], bounds, {
+    pointerPoints: [{ x: 200, y: 50 }, { x: 280, y: 120 }],
+    taskPixels: false,
+  });
+  assert.strictEqual(overText.pixels_needed, false);
+  assert.ok(overText.local_ocr_chars >= S.TEXT_ENOUGH_LOCAL);
+  pass('coverageFor: no opts unchanged; textless pointer region needs pixels; pointer over text does not');
+}
+
 (async () => {
   testGateNone();
+  testTaskNeedsPixels();
+  testCoveragePointerRegion();
   testDeicticWords();
   testMotionOnly();
   testDwellWeight();

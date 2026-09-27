@@ -161,6 +161,21 @@ const RANK_WEIGHTS = Object.freeze({
 // so the whole frame is the evidence. Either one is enough to skip pixels.
 const TEXT_ENOUGH_CHARS = 40;
 const TEXT_ENOUGH_AX = 3;
+// A pointer-sized region inside an otherwise text-dense window. Below this
+// many characters the region itself has no readable text.
+const TEXT_ENOUGH_LOCAL = 12;
+const VISUAL_TASK_PATTERNS = [
+  /\bcolou?r/, /\b(red|orange|yellow|green|blue|purple|pink|brown|grey|gray|black|white)\b/,
+  /\b(image|photo|picture|thumbnail|screenshot|icon|logo|graphic|chart|graph|diagram|map|illustration|spinner|progress bar)\b/,
+  /\b(look like|looks like|describe|what does it look like)\b/,
+  /\b(highlighted|tick|ticked|check mark|checkmark|selected|greyed|grayed)\b/,
+  /\b(layout|design|styling|font|bold|italic|underlined|strikethrough)\b/,
+];
+
+function taskNeedsPixels(transcript) {
+  const t = String(transcript || '').toLowerCase();
+  return VISUAL_TASK_PATTERNS.some((re) => re.test(t));
+}
 
 const STOPWORDS = new Set([
   'the', 'a', 'an', 'of', 'to', 'and', 'in', 'on', 'for', 'my', 'is', 'it',
@@ -612,7 +627,50 @@ function estimateVisionTokens(width, height) {
   };
 }
 
-function coverageFor(ocr, ax, bounds) {
+function _boxCenter(box) {
+  if (!box) return null;
+  const cx = Number(box.cx);
+  const cy = Number(box.cy);
+  if (Number.isFinite(cx) && Number.isFinite(cy)) return { x: cx, y: cy };
+  const x = Number(box.x);
+  const y = Number(box.y);
+  const w = Number(box.w);
+  const h = Number(box.h);
+  if (![x, y, w, h].every(Number.isFinite)) return null;
+  return { x: x + w / 2, y: y + h / 2 };
+}
+
+function _axCenter(node) {
+  const b = node && node.bounds;
+  if (!b) return null;
+  const x = Number(b.x);
+  const y = Number(b.y);
+  const w = Number(b.w);
+  const h = Number(b.h);
+  if (![x, y, w, h].every(Number.isFinite)) return null;
+  return { x: x + w / 2, y: y + h / 2 };
+}
+
+function _intersectBounds(a, b) {
+  if (!a || !b) return null;
+  const ax = Number(a.x);
+  const ay = Number(a.y);
+  const aw = Number(a.w);
+  const ah = Number(a.h);
+  const bx = Number(b.x);
+  const by = Number(b.y);
+  const bw = Number(b.w);
+  const bh = Number(b.h);
+  if (![ax, ay, aw, ah, bx, by, bw, bh].every(Number.isFinite)) return null;
+  const x0 = Math.max(ax, bx);
+  const y0 = Math.max(ay, by);
+  const x1 = Math.min(ax + aw, bx + bw);
+  const y1 = Math.min(ay + ah, by + bh);
+  if (!(x1 > x0) || !(y1 > y0)) return null;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+function coverageFor(ocr, ax, bounds, opts = {}) {
   const boxes = Array.isArray(ocr) ? ocr : [];
   const nodes = Array.isArray(ax) ? ax : [];
   const ocrChars = boxes.reduce((n, b) => n + String((b && b.text) || '').trim().length, 0);
@@ -622,13 +680,61 @@ function coverageFor(ocr, ax, bounds) {
     (n, b) => n + Math.max(0, Number(b && b.w) || 0) * Math.max(0, Number(b && b.h) || 0),
     0,
   );
-  const pixelsNeeded = ocrChars < TEXT_ENOUGH_CHARS && axLabeled < TEXT_ENOUGH_AX;
+  const taskPixels = Boolean(opts && opts.taskPixels);
+  let localOcrChars = 0;
+  let localAreaRatio = 0;
+  let localPixelsNeeded = false;
+  const pointerPoints = Array.isArray(opts && opts.pointerPoints) ? opts.pointerPoints : [];
+  const pts = pointerPoints
+    .map((p) => ({ x: Number(p && p.x), y: Number(p && p.y) }))
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  // Whole-window coverage misses a chart sitting in a text-dense page.
+  // The pointer's own bbox (expanded 40pt, clipped to the window) is that
+  // region: textless, and not so small it's blank margin or so large it's
+  // the whole window again.
+  if (pts.length >= 2 && bounds) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const p of pts) {
+      minX = Math.min(minX, p.x);
+      minY = Math.min(minY, p.y);
+      maxX = Math.max(maxX, p.x);
+      maxY = Math.max(maxY, p.y);
+    }
+    const expanded = { x: minX - 40, y: minY - 40, w: (maxX - minX) + 80, h: (maxY - minY) + 80 };
+    const region = _intersectBounds(expanded, bounds);
+    const windowArea = Math.max(0, Number(bounds.w) || 0) * Math.max(0, Number(bounds.h) || 0);
+    if (region && windowArea > 0) {
+      localAreaRatio = (region.w * region.h) / windowArea;
+      localOcrChars = boxes.reduce((n, b) => {
+        const c = _boxCenter(b);
+        if (!c || !pointInBounds(c, region)) return n;
+        return n + String((b && b.text) || '').trim().length;
+      }, 0);
+      const localAxLabeled = nodes.filter((n) => {
+        if (!n || !(n.title || n.value || n.description)) return false;
+        const c = _axCenter(n);
+        return Boolean(c && pointInBounds(c, region));
+      }).length;
+      localPixelsNeeded = localAreaRatio >= 0.02 && localAreaRatio <= 0.60
+        && localOcrChars < TEXT_ENOUGH_LOCAL && localAxLabeled < 1
+        && ocrChars >= TEXT_ENOUGH_CHARS;
+    }
+  }
+  const pixelsNeeded = (ocrChars < TEXT_ENOUGH_CHARS && axLabeled < TEXT_ENOUGH_AX)
+    || taskPixels
+    || localPixelsNeeded;
   return {
     ocr_chars: ocrChars,
     ax_nodes: nodes.length,
     ax_labeled: axLabeled,
     ocr_area_ratio: Math.min(1, ocrArea / area),
     pixels_needed: pixelsNeeded,
+    local_ocr_chars: localOcrChars,
+    local_area_ratio: localAreaRatio,
+    task_pixels: taskPixels,
   };
 }
 
@@ -1331,6 +1437,10 @@ function createScreenContextCollector(opts = {}) {
     const annotated = [];
     const shots = [];
     let captureOcrMs = 0;
+    const pointerPoints = (pointer.dwells && pointer.dwells.length)
+      ? pointer.dwells
+      : samples.map((s) => ({ x: s.x, y: s.y }));
+    const taskPixels = taskNeedsPixels(transcript);
     for (const win of ranked) {
       const bounds = win.bounds || { x: 0, y: 0, w: 0, h: 0 };
       let boxes = [];
@@ -1363,7 +1473,7 @@ function createScreenContextCollector(opts = {}) {
       }
       const axAll = await axFor(win.pid);
       const ax = axAll.filter((n) => n && n.bounds && _rectsIntersect(n.bounds, bounds));
-      const coverage = coverageFor(boxes, ax, bounds);
+      const coverage = coverageFor(boxes, ax, bounds, { pointerPoints, taskPixels });
       annotated.push({
         ...win,
         ocr: boxes,
@@ -1672,6 +1782,8 @@ module.exports = {
   RANK_WEIGHTS,
   TEXT_ENOUGH_CHARS,
   TEXT_ENOUGH_AX,
+  TEXT_ENOUGH_LOCAL,
+  taskNeedsPixels,
   NO_SCREEN_DATA_CARD,
   ZERO_BUDGET,
   isDeictic,
