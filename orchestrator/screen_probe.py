@@ -4,9 +4,15 @@ The desktop collector (``desktop/lib/screen-context.js``) spawns::
 
     python -m orchestrator.screen_probe
 
-writes ONE JSON request to STDIN and reads ONE JSON value from STDOUT.
-Exit code is always 0; a failure this module can describe is
-``{"error": "..."}`` on stdout (same contract as ``local_tool_exec``).
+and speaks line-delimited JSON on stdin/stdout: one request line in, one
+JSON line out, and the process stays up for the next line. Exit code is
+always 0; a failure this module can describe is ``{"error": "..."}`` on
+stdout (same contract as ``local_tool_exec``).
+
+A caller that writes exactly one request line and closes stdin still gets
+exactly one response, then this process exits (the original one-shot
+contract). EOF, a dead parent, an idle gap, or the absolute lifetime cap
+also exit, so a reused child cannot outlive the app or sit forever.
 
 Ops:
 
@@ -17,6 +23,11 @@ Ops:
     {"op":"ocr","region":{"x","y","w","h"}}
     {"op":"ocr_png","path":"/path/to.png"}
     {"op":"selftest"}
+    {"op":"batch","ops":[<op>, <op>, ...]}
+
+``batch`` returns ``{"results":[...]}`` in the same order. Each element is
+exactly what that op would have returned alone, including its own
+``{"error": ...}``. One failing op does not fail the batch.
 
 Coordinates are global screen points, top-left origin, the same space
 ``screencapture -R`` and ``ocr_screen(region)`` use. ``screencapture -R``
@@ -39,11 +50,38 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import select
 import sys
+import threading
 import time
+
+# No request for this long, or this much wall time since start, and the
+# process exits. A third net behind stdin EOF and the parent-death watch:
+# an orphaned probe cannot live forever even if its pipe stays open.
+_IDLE_SECONDS = 45.0
+_ABSOLUTE_SECONDS = 900.0
+_PARENT_POLL_SECONDS = 0.5
 
 try:
     import AppKit
+
+    # NSApplicationActivationPolicyProhibited is the documented AppKit route
+    # for a process that uses AppKit and must never appear in the Dock — the
+    # same mechanism LSUIElement gives any bundled agent. The python.org
+    # framework interpreter is itself a GUI bundle, so the first AppKit call
+    # otherwise checks in as a Foreground "Python" Dock tile. Setting the
+    # policy as that first call makes Launch Services record BackgroundOnly.
+    # Editing the framework interpreter's Info.plist, or wrapping it in a
+    # fake bundle, would be the hack; this is the API those mechanisms exist
+    # to invoke.
+    try:
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(
+            AppKit.NSApplicationActivationPolicyProhibited
+        )
+    except Exception:
+        pass
+
     import ApplicationServices
     import Quartz
 
@@ -710,22 +748,137 @@ def _run_request(request: object) -> list | dict:
         return ocr_png(request.get("path"))
     if op == "selftest":
         return op_selftest()
+    if op == "batch":
+        ops = request.get("ops")
+        if not isinstance(ops, list):
+            return {"error": "batch requires an ops list"}
+        # run_request, not _run_request: one op's exception stays inside
+        # that element's {"error": ...} and the rest of the batch still runs.
+        return {"results": [run_request(item) for item in ops]}
     return {"error": f"unknown op: {op!r}"}
 
 
-def main() -> int:
+def _parent_gone(parent_pid: int) -> bool:
+    """True when the process that spawned us has exited or reparented us."""
     try:
-        raw = sys.stdin.read()
+        if os.getppid() != int(parent_pid):
+            return True
+    except (TypeError, ValueError):
+        return True
+    try:
+        os.kill(int(parent_pid), 0)
+    except OSError:
+        return True
+    return False
+
+
+def _watch_parent(parent_pid: int, stop: threading.Event) -> None:
+    """Exit immediately if the parent dies while we are blocked in an op.
+
+    Stdin EOF covers the normal case (the pipe closes with the parent).
+    This covers the gap where we are inside OCR or an AppKit call and not
+    blocked on readline, so we would otherwise finish the op and only then
+    notice. ``os._exit`` so a daemon thread can actually end the process.
+    """
+    while not stop.wait(_PARENT_POLL_SECONDS):
+        if _parent_gone(parent_pid):
+            os._exit(0)
+
+
+def _emit(response: list | dict) -> None:
+    try:
+        sys.stdout.write(json.dumps(response))
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        raise SystemExit(0) from None
+
+
+def _response_for_text(raw: str) -> list | dict:
+    try:
         request = json.loads(raw) if raw.strip() else {}
-    except (ValueError, OSError) as exc:
-        response: list | dict = {"error": f"could not read a JSON request from stdin: {exc}"}
-    else:
-        # Framework / OCR chatter must not corrupt the one JSON document.
-        with contextlib.redirect_stdout(sys.stderr):
-            response = run_request(request)
-    sys.stdout.write(json.dumps(response))
-    sys.stdout.flush()
+    except ValueError as exc:
+        return {"error": f"could not read a JSON request from stdin: {exc}"}
+    # Framework / OCR chatter must not corrupt the one JSON line.
+    with contextlib.redirect_stdout(sys.stderr):
+        return run_request(request)
+
+
+def _serve_buffer(raw: str) -> int:
+    """One-shot / non-fd stdin (tests). Still one response per request line."""
+    if not raw.strip():
+        _emit(run_request({}))
+        return 0
+    lines = raw.splitlines() or [raw]
+    for line in lines:
+        if line.strip():
+            _emit(_response_for_text(line))
     return 0
+
+
+def _serve_fd(idle_seconds: float, absolute_seconds: float, watch_parent: bool) -> int:
+    parent = os.getppid()
+    stop = threading.Event()
+    if watch_parent:
+        threading.Thread(
+            target=_watch_parent,
+            args=(parent, stop),
+            name="screen-probe-parent",
+            daemon=True,
+        ).start()
+    try:
+        deadline = time.monotonic() + max(0.0, absolute_seconds)
+        fd = sys.stdin.fileno()
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if watch_parent and _parent_gone(parent):
+                break
+            timeout = min(max(0.0, idle_seconds), deadline - now)
+            try:
+                ready, _, _ = select.select([fd], [], [], timeout)
+            except (ValueError, OSError):
+                break
+            if not ready:
+                break
+            line = sys.stdin.readline()
+            if line == "":
+                break
+            if not line.strip():
+                continue
+            _emit(_response_for_text(line))
+    finally:
+        stop.set()
+    return 0
+
+
+def main(
+    idle_seconds: float | None = None,
+    absolute_seconds: float | None = None,
+    watch_parent: bool | None = None,
+) -> int:
+    """Read request lines until EOF, idle, absolute cap, or a dead parent.
+
+    ``watch_parent`` defaults to on for a real stdin pipe and off when stdin
+    has no fd (the in-process test harness).
+    """
+    idle = _IDLE_SECONDS if idle_seconds is None else float(idle_seconds)
+    absolute = _ABSOLUTE_SECONDS if absolute_seconds is None else float(absolute_seconds)
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is None:
+        try:
+            raw = sys.stdin.read()
+        except OSError as exc:
+            _emit({"error": f"could not read a JSON request from stdin: {exc}"})
+            return 0
+        return _serve_buffer(raw)
+    if watch_parent is None:
+        watch_parent = True
+    return _serve_fd(idle, absolute, watch_parent)
 
 
 if __name__ == "__main__":

@@ -155,12 +155,37 @@ async function testThrowsStayInside() {
   pass('a throwing collector cannot escape, and the log carries no transcript');
 }
 
+function testStopAndDisarmReapTheProbe() {
+  let closed = 0;
+  let discarded = 0;
+  const collector = {
+    startPreWake() {},
+    samplePointer() { return Promise.resolve(null); },
+    onWake() { return {}; },
+    discard() { discarded += 1; },
+    closeProbe() { closed += 1; },
+  };
+  const turn = createScreenTurn({
+    collector,
+    setInterval: () => ({ unref() {} }),
+    clearInterval() {},
+  });
+  turn.stop();
+  assert.ok(discarded >= 1);
+  assert.ok(closed >= 1);
+  const before = closed;
+  turn.disarm();
+  assert.ok(closed > before);
+  pass('stop and disarm reap the probe child');
+}
+
 (async () => {
   testBodyByteIdenticalWithoutCard();
   testArmSamplesAndUnrefs();
   await testNegativeGateDoesNotCapture();
   await testPositivePeekHasNoBytes();
   await testThrowsStayInside();
+  testStopAndDisarmReapTheProbe();
   console.log(`\n${passed} passed`);
 })().catch((err) => {
   console.error(err);

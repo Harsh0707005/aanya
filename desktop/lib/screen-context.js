@@ -667,7 +667,13 @@ function buildCard({ gate, windows, displays, cursor, pointer_path, capture, bud
   };
 }
 
-// ── Probe client (same spawn contract as device-local.js) ────────
+// ── Probe client (one child per turn, line-delimited JSON) ────────
+//
+// Lazily spawns `python -m orchestrator.screen_probe` once and reuses it.
+// Each call writes one JSON line and reads one JSON line. `close()` ends
+// stdin so the child exits on EOF; a grace SIGKILL reaps it if it is stuck
+// inside an op. The child is unref'd so a forgotten close cannot pin the
+// process, and the probe's own idle/parent watch is the backstop.
 
 function createProbeClient(opts = {}) {
   const spawn = opts.spawn || defaultSpawn;
@@ -676,79 +682,178 @@ function createProbeClient(opts = {}) {
   const baseDir = opts.baseDir || __dirname;
   const timeoutMs = opts.timeoutMs || 30_000;
   const stdoutCap = opts.stdoutCap || 8 * 1024 * 1024;
+  const killGraceMs = opts.killGraceMs != null ? opts.killGraceMs : 1500;
 
-  return function probe(request) {
+  let child = null;
+  let buf = '';
+  let waiter = null;
+  let chain = Promise.resolve();
+  let generation = 0;
+
+  function failWaiter(value) {
+    const w = waiter;
+    waiter = null;
+    if (w) w(value);
+  }
+
+  function killChild(c) {
+    if (!c) return;
+    try { if (c.stdin) c.stdin.end(); } catch { /* already closed */ }
+    const timer = setTimeout(() => {
+      try { c.kill('SIGKILL'); } catch { /* already gone */ }
+    }, killGraceMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    const clear = () => { clearTimeout(timer); };
+    if (typeof c.once === 'function') c.once('exit', clear);
+    else if (typeof c.on === 'function') c.on('exit', clear);
+  }
+
+  function dropChild(reason) {
+    const c = child;
+    child = null;
+    buf = '';
+    generation += 1;
+    failWaiter(reason || { error: 'error: screen probe exited' });
+    if (c) {
+      try { c.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }
+
+  function onStdout(spawned, gen, chunk) {
+    if (child !== spawned || gen !== generation) return;
+    buf += String(chunk);
+    if (buf.length > stdoutCap) buf = buf.slice(buf.length - stdoutCap);
+    if (!waiter) return;
+    const nl = buf.indexOf('\n');
+    if (nl < 0) return;
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    let obj = null;
+    try { obj = JSON.parse(line); } catch { obj = null; }
+    const w = waiter;
+    waiter = null;
+    if (obj == null || typeof obj !== 'object') {
+      w({ error: `error: screen probe unparsable output: ${line.slice(0, 400)}` });
+    } else {
+      w(obj);
+    }
+  }
+
+  function ensureChild() {
+    if (child && child.exitCode == null && child.signalCode == null && !child.killed) {
+      return child;
+    }
+    child = null;
+    buf = '';
     const repo = resolveRepoRoot({ env, existsSync, baseDir });
     if (!repo) {
-      return Promise.resolve({ error: 'error: cannot locate the aanya repo (set AANYA_LOCAL_REPO)' });
+      const err = new Error('error: cannot locate the aanya repo (set AANYA_LOCAL_REPO)');
+      throw err;
     }
     const python = resolvePython(repo, { env, existsSync });
-    const input = JSON.stringify(request == null ? {} : request);
+    const gen = generation;
+    const spawned = spawn(python, ['-m', 'orchestrator.screen_probe'], {
+      cwd: repo,
+      env: {
+        ...childEnv(env),
+        PYTHONPATH: repo,
+        PYTHONUNBUFFERED: '1',
+        PYTHONWARNINGS: 'ignore',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    if (typeof spawned.unref === 'function') spawned.unref();
+    child = spawned;
+    if (spawned.stdin && typeof spawned.stdin.on === 'function') {
+      spawned.stdin.on('error', () => {});
+    }
+    if (spawned.stdout && typeof spawned.stdout.on === 'function') {
+      spawned.stdout.on('data', (chunk) => onStdout(spawned, gen, chunk));
+    }
+    if (spawned.stderr && typeof spawned.stderr.on === 'function') {
+      // Drain so a chatty framework cannot fill the pipe and stall the op.
+      spawned.stderr.on('data', () => {});
+    }
+    if (typeof spawned.on === 'function') {
+      spawned.on('error', (err) => {
+        if (child !== spawned) return;
+        child = null;
+        buf = '';
+        generation += 1;
+        failWaiter({ error: `error: screen probe failed: ${(err && err.message) || err}` });
+      });
+      spawned.on('close', (code, signal) => {
+        if (child !== spawned) return;
+        child = null;
+        buf = '';
+        generation += 1;
+        const why = code == null ? 'failed' : `exit ${code}`;
+        failWaiter({
+          error: `error: screen probe ${why}${signal ? ` (${signal})` : ''}`,
+        });
+      });
+    }
+    return spawned;
+  }
+
+  function roundTrip(request) {
     return new Promise((resolve) => {
-      let stdout = '';
-      let stderr = '';
       let settled = false;
       let timer = null;
-      let child;
-      const done = (value) => {
+      const finish = (value) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (waiter === finish) waiter = null;
         resolve(value);
       };
+      let spawned;
       try {
-        child = spawn(python, ['-m', 'orchestrator.screen_probe'], {
-          cwd: repo,
-          env: {
-            ...childEnv(env),
-            PYTHONPATH: repo,
-            PYTHONUNBUFFERED: '1',
-            PYTHONWARNINGS: 'ignore',
-          },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        spawned = ensureChild();
       } catch (err) {
-        done({ error: `error: could not start screen probe: ${(err && err.message) || err}` });
+        const msg = (err && err.message) || String(err);
+        finish({ error: msg.startsWith('error:') ? msg : `error: could not start screen probe: ${msg}` });
         return;
       }
+      waiter = finish;
       timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
-        done({ error: `error: screen probe timed out after ${timeoutMs}ms` });
+        dropChild({ error: `error: screen probe timed out after ${timeoutMs}ms` });
+        finish({ error: `error: screen probe timed out after ${timeoutMs}ms` });
       }, timeoutMs);
-      if (child.stdout) {
-        child.stdout.on('data', (c) => {
-          if (stdout.length < stdoutCap) stdout += String(c);
-        });
+      if (typeof timer.unref === 'function') timer.unref();
+      if (!spawned.stdin || typeof spawned.stdin.write !== 'function') {
+        dropChild({ error: 'error: screen probe has no stdin' });
+        finish({ error: 'error: screen probe has no stdin' });
+        return;
       }
-      if (child.stderr) {
-        child.stderr.on('data', (c) => {
-          if (stderr.length < 64 * 1024) stderr += String(c);
-        });
-      }
-      child.on('error', (err) => {
-        done({ error: `error: screen probe failed: ${(err && err.message) || err}` });
-      });
-      child.on('close', (code) => {
-        let obj = null;
-        try { obj = JSON.parse(stdout.trim()); } catch { obj = null; }
-        if (obj == null || (typeof obj !== 'object')) {
-          done({
-            error: `error: screen probe ${code == null ? 'failed' : `exit ${code}`}: `
-              + (stderr.trim() || stdout.trim() || 'unparsable output').slice(0, 400),
-          });
-          return;
-        }
-        done(obj);
-      });
-      if (child.stdin) {
-        if (typeof child.stdin.on === 'function') child.stdin.on('error', () => {});
-        try {
-          child.stdin.write(input);
-          child.stdin.end();
-        } catch { /* close handler reports it */ }
+      try {
+        const line = `${JSON.stringify(request == null ? {} : request)}\n`;
+        spawned.stdin.write(line);
+      } catch (err) {
+        const error = { error: `error: screen probe failed: ${(err && err.message) || err}` };
+        dropChild(error);
+        finish(error);
       }
     });
-  };
+  }
+
+  function probe(request) {
+    const run = chain.then(() => roundTrip(request), () => roundTrip(request));
+    chain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  function close() {
+    const c = child;
+    child = null;
+    buf = '';
+    generation += 1;
+    failWaiter({ error: 'error: screen probe closed' });
+    killChild(c);
+  }
+
+  probe.close = close;
+  return probe;
 }
 
 function _asFn(value, fallback) {
@@ -1489,12 +1594,23 @@ function createScreenContextCollector(opts = {}) {
     return { ...peek(), frames, crops, resolution: state.card.resolution };
   }
 
+  function closeProbe() {
+    // Reap the reused probe child. Idempotent: close() on an already-closed
+    // client is a no-op, and a probe injected by tests may not have close.
+    if (probe && typeof probe.close === 'function') {
+      try { probe.close(); } catch { /* already gone */ }
+    }
+  }
+
   function discard() {
     // DISCARD POINT #2 — discard().
     // The brain decided this card was not screen-related (or the turn
     // ended). Zero-fill every frame Buffer still held, then drop the card
-    // and the pre-wake ring. Idempotent: a second call finds nothing to
-    // zero and does not throw. Nothing was written to disk by the collector.
+    // and the pre-wake ring. Also reap the probe child so an abandoned
+    // turn cannot leave it running. Idempotent: a second call finds
+    // nothing to zero and does not throw. Nothing was written to disk
+    // by the collector.
+    closeProbe();
     const had = state.buffers.length > 0 || state.samples.length > 0 || state.card != null;
     zeroBuffers(state.buffers);
     state.buffers = [];
@@ -1535,6 +1651,7 @@ function createScreenContextCollector(opts = {}) {
     peek,
     release,
     discard,
+    closeProbe,
     stats,
     heldBuffers,
   };

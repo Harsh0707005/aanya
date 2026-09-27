@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
+import threading
+import time
 
 from orchestrator import screen_probe as sp
 
@@ -195,6 +198,150 @@ def test_run_request_contract(monkeypatch):
     assert "error" in sp.run_request({"op": "nope"})
     assert "error" in sp.run_request(["not", "an", "object"])
     assert "error" in sp.run_request(None)
+
+
+def test_batch_results_match_single_ops_and_isolate_failures(monkeypatch):
+    monkeypatch.setattr(sp, "read_displays", lambda: [dict(MAIN)])
+    monkeypatch.setattr(sp, "read_cursor", lambda: {"x": 1.0, "y": 2.0, "display_id": 1})
+    alone_d = sp.run_request({"op": "displays"})
+    alone_c = sp.run_request({"op": "cursor"})
+    calls = {"n": 0}
+
+    def displays_then_raise():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("display read failed")
+        return [dict(MAIN)]
+
+    monkeypatch.setattr(sp, "read_displays", displays_then_raise)
+    out = sp.run_request({
+        "op": "batch",
+        "ops": [
+            {"op": "displays"},
+            {"op": "cursor"},
+            {"op": "nope"},
+            {"op": "displays"},
+        ],
+    })
+    assert list(out) == ["results"]
+    assert "display read failed" in out["results"][0]["error"]
+    assert out["results"][1] == alone_c
+    assert "unknown op" in out["results"][2]["error"]
+    assert out["results"][3][0]["name"] == "Main"
+    assert out["results"][3][0]["id"] == alone_d[0]["id"]
+    assert "error" in sp.run_request({"op": "batch"})
+    assert "error" in sp.run_request({"op": "batch", "ops": "nope"})
+    assert sp.run_request({"op": "batch", "ops": []}) == {"results": []}
+
+
+def test_oneshot_request_line_then_eof_is_one_response(monkeypatch, capsys):
+    """A caller that writes one request and closes stdin gets one response
+    and main() returns. No trailing second document, no idle wait."""
+    monkeypatch.setattr(sp, "read_displays", lambda: [MAIN])
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b'{"op":"displays"}')  # no newline, matching the old client
+    os.close(write_fd)
+    monkeypatch.setattr(sys, "stdin", os.fdopen(read_fd, "r"))
+    started = time.monotonic()
+    assert sp.main(idle_seconds=5, absolute_seconds=5, watch_parent=False) == 0
+    assert time.monotonic() - started < 2
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert json.loads(lines[0])[0]["name"] == "Main"
+
+
+def test_persistent_lines_then_eof(monkeypatch, capsys):
+    monkeypatch.setattr(sp, "read_cursor", lambda: {"x": 3.0, "y": 4.0, "display_id": 1})
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b'{"op":"cursor"}\n{"op":"nope"}\n')
+    os.close(write_fd)
+    monkeypatch.setattr(sys, "stdin", os.fdopen(read_fd, "r"))
+    assert sp.main(idle_seconds=5, absolute_seconds=5, watch_parent=False) == 0
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert json.loads(lines[0])["x"] == 3.0
+    assert "unknown op" in json.loads(lines[1])["error"]
+
+
+def test_idle_timeout_exits_without_a_request(monkeypatch):
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(sys, "stdin", os.fdopen(read_fd, "r"))
+    started = time.monotonic()
+    try:
+        assert sp.main(idle_seconds=0.3, absolute_seconds=5, watch_parent=False) == 0
+        assert time.monotonic() - started < 2
+    finally:
+        os.close(write_fd)
+
+
+def test_parent_watch_exits_when_the_parent_is_gone(monkeypatch):
+    assert sp._parent_gone(os.getppid()) is False
+    exited = []
+    stop = threading.Event()
+
+    def fake_exit(code):
+        exited.append(code)
+        stop.set()
+
+    def fake_kill(pid, _sig):
+        raise OSError(f"dead {pid}")
+
+    monkeypatch.setattr(sp.os, "getppid", lambda: 424242)
+    monkeypatch.setattr(sp.os, "kill", fake_kill)
+    monkeypatch.setattr(sp.os, "_exit", fake_exit)
+    thread = threading.Thread(target=sp._watch_parent, args=(424242, stop))
+    thread.start()
+    thread.join(2)
+    assert exited == [0]
+
+
+def test_subprocess_oneshot_and_reuse_then_eof():
+    """Real process: one compact request with stdin closed, then a second
+    process that answers two lines and exits on EOF. No display required."""
+    import subprocess
+
+    cmd = [sys.executable, "-m", "orchestrator.screen_probe"]
+    one = subprocess.run(
+        cmd,
+        input='{"op":"nope"}',
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert one.returncode == 0
+    one_lines = [ln for ln in one.stdout.splitlines() if ln.strip()]
+    assert len(one_lines) == 1
+    assert "unknown op" in json.loads(one_lines[0])["error"]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write('{"op":"nope"}\n')
+        proc.stdin.flush()
+        first = proc.stdout.readline()
+        proc.stdin.write(
+            '{"op":"batch","ops":[{"op":"nope"},{"op":"also-nope"}]}\n'
+        )
+        proc.stdin.flush()
+        second = proc.stdout.readline()
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert "unknown op" in json.loads(first)["error"]
+    batch = json.loads(second)
+    assert len(batch["results"]) == 2
+    assert "error" in batch["results"][0]
+    assert "error" in batch["results"][1]
+    assert "error" not in batch or batch.get("error") is None
+    assert "results" in batch
 
 
 def test_ocr_png_is_pixel_space_and_does_not_invent_a_scale(monkeypatch, tmp_path):

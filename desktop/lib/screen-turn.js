@@ -112,12 +112,23 @@ function createScreenTurn(opts = {}) {
     }
   }
 
+  function reapProbe() {
+    // Explicit teardown. discard() also closes the probe; calling both is
+    // safe (close is idempotent) and covers a collector that splits them.
+    try {
+      if (typeof collector.closeProbe === 'function') collector.closeProbe();
+    } catch {
+      note();
+    }
+  }
+
   function discard() {
     try {
       collector.discard();
     } catch {
       note();
     }
+    reapProbe();
   }
 
   function stop() {
@@ -127,10 +138,12 @@ function createScreenTurn(opts = {}) {
     }
     sampling = false;
     discard();
+    reapProbe();
   }
 
   function disarm() {
     stop();
+    reapProbe();
   }
 
   return {
