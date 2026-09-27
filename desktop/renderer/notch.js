@@ -257,10 +257,21 @@
       toolName = '';
       answer = '';
       transcript = '';
+      if (answerEl) answerEl.textContent = '';
       stopDecay();
       bars = new Array(N_BARS).fill(0);
       hideAllScenes();
       paintVolumeWarning();
+      // Snap the height immediately rather than trusting the rAF spring to
+      // finish: 'idle' also orders the panel out (main process), and once
+      // the window is hidden Electron stops servicing requestAnimationFrame
+      // for it — a spring left mid-flight would never reach 32 and the DOM
+      // would keep measuring whatever height it was at the instant it went
+      // hidden. Mirrors orchestrator/hud/notch/surface.py::_collapse_out(),
+      // which applies the collapsed height immediately and only then orders
+      // the panel out.
+      stopSpring();
+      setHeightImmediate(H_COLLAPSED);
       setTargetHeight(H_COLLAPSED);
       return;
     }
@@ -279,6 +290,7 @@
       toolName = '';
       answer = '';
       transcript = '';
+      if (answerEl) answerEl.textContent = '';
       showScene('capturing');
       paintVolumeWarning();
       setTargetHeight(H_COMPACT);
