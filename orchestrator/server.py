@@ -61,6 +61,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -449,19 +450,34 @@ def _query_from_payload(payload: AskRequest) -> str:
     return augment_query(payload.text, metas)
 
 
+@dataclass
+class _NoScreenContextOutcome:
+    """Stand-in for `screen_context.ScreenContextOutcome` used only when a
+    request carries no screen_context card, so the no-card path (the
+    overwhelming majority of /ask calls) never imports that module. Mirrors
+    the two attributes callers in this file actually read (`signal`,
+    `candidates`); both are always None here since there's no card."""
+
+    augmented_text: str
+    signal: str | None = None
+    candidates: list[dict] | None = None
+
+
 def _augmented_query_and_screen_outcome(payload: AskRequest):
     """(query, ScreenContextOutcome) — the ONLY place /ask and /ask/stream
     touch screen_context, so both endpoints share one behaviour. When
     ``payload.screen_context`` is None this does the exact same thing
     ``_query_from_payload`` alone would: no import, no extra work, no
     behaviour change for the overwhelming majority of turns that carry no
-    card at all.
+    card at all. ``orchestrator.screen_context`` is only ever imported below
+    when a card is actually present — never for a plain /ask call.
     """
-    from .screen_context import ScreenContextOutcome, handle_screen_context
-
     text = _query_from_payload(payload)
     if payload.screen_context is None:
-        return text, ScreenContextOutcome(augmented_text=text, signal=None)
+        return text, _NoScreenContextOutcome(augmented_text=text)
+
+    from .screen_context import handle_screen_context
+
     outcome = handle_screen_context(text, payload.screen_context, conversation_id=payload.conversation_id)
     return outcome.augmented_text, outcome
 

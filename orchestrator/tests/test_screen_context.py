@@ -604,6 +604,31 @@ def test_ask_with_negative_card_is_also_unaugmented(client, monkeypatch):
     assert "screen_context_signal" not in r.json()
 
 
+def test_ask_without_screen_context_never_imports_screen_context(client, monkeypatch):
+    """The no-card path must never import orchestrator.screen_context at all
+    — that's the "no added latency for a request without a card" guarantee
+    docs/screen-context-brain.md and docs/screen-context-brain-evidence.md
+    both document. Regression guard: this used to be an unconditional
+    module-level import inside _augmented_query_and_screen_outcome."""
+    import sys
+
+    c, srv = client
+
+    def fake_core_run(query, **kwargs):
+        return "ok"
+
+    monkeypatch.setattr(srv, "core_run", fake_core_run)
+
+    saved = sys.modules.pop("orchestrator.screen_context", None)
+    try:
+        r = c.post("/ask", json={"text": "hello"}, headers={**GOOD, **_ip(4)})
+        assert r.status_code == 200
+        assert "orchestrator.screen_context" not in sys.modules
+    finally:
+        if saved is not None:
+            sys.modules["orchestrator.screen_context"] = saved
+
+
 def test_ask_stream_with_screen_context_reaches_answer_event(client, monkeypatch):
     c, srv = client
     seen = {}
