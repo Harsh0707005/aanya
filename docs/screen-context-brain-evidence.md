@@ -24,25 +24,38 @@ resolver_never_invents_or_escapes_window_ids: true
 
 ## 2. Fraction of pointing turns answered with zero images
 
-24 realistic utterances, spanning deictic pointing, short follow-ups,
+25 realistic utterances, spanning deictic pointing, short follow-ups,
 multi-window comparison, visual-only asks, and non-screen control
 utterances, run through `handle_screen_context` against the real card (the
 visual-only cases use a copy of the real card with one added photo-like
 window — the real capture's own 7 windows all had enough OCR/AX text, so
 none of them needed pixels on their own; that itself is a real data point).
 
-**Counts:**
+**Counts** — a complete partition of the 25-utterance sample
+(20 + 3 + 2 = 25, matching `len(results)` in the raw report):
 
 ```
-text_only:     20   (resolved from OCR/AX text alone — zero image bytes sent)
-needs_pixels:   1   (a photo window whose frame was already attached)
-need_frames:    3   (a photo window whose frame was NOT yet attached —
-                     correctly asked for it rather than guessing)
-not_screen:     2   (confidently judged unrelated by the real LLM call)
-ambiguous:      0
+resolved, zero images: 20   (resolved from OCR/AX text alone; every one has
+                             `images_used: false` in the raw report)
+need_frames:            3   (a photo window whose frame was NOT attached —
+                             correctly asked for it rather than guessing)
+not_screen_related:     2   (confidently judged unrelated by the real LLM call)
+ambiguous:              0
+needs_pixels:           0   (no utterance in this sample had a frame attached)
 ```
 
-So **20/24 (83%) resolved with zero images**, and every one of the 3
+Two corrections to an earlier draft of this section, since the numbers are
+load-bearing: the sample is **25** utterances, not 24 (`SAMPLE` has 25
+entries and the raw report says `total_utterances: 25`); and the counts dict
+in `/tmp/screen_context_evidence_report.json` shows a spurious sixth
+`needs_pixels: 1`, because the separate follow-up probe below
+(`evidence_pixels_when_frame_attached` — the same photo question re-run with
+the frame supplied) incremented the *same* accumulator the sample loop used,
+which is why a five-bucket reading of that dict summed to 26. It is a
+bookkeeping leak in the throwaway evidence script, not a fifth category of
+utterance; the 25-sample partition is the four buckets above.
+
+So **20/25 (80%) resolved with zero images**, and every one of the 3
 genuinely-visual asks correctly triggered `need_frames` (not a guess, not a
 silent skip) when no image was attached, then correctly resolved via
 `vision.analyze_multi` the moment a frame *was* attached (see the
@@ -86,7 +99,7 @@ default to RELATED rather than being discarded:
   => RELATED: "'this' most plausibly refers to visible on-screen content."
 ```
 
-Directly tested against four hand-picked prompts (not part of the 24-sample
+Directly tested against four hand-picked prompts (not part of the 25-sample
 run) to confirm both directions work, not just the permissive one:
 
 ```
