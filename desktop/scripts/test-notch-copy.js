@@ -166,6 +166,74 @@ function testVolumeCombining() {
   pass('volume: combine keeps last known, honours explicit null, clamps 0..100, null-safe');
 }
 
+function testBrainProvidedDisplayPassesThroughOrIsCapped() {
+  // A short, already-fitting label from the brain survives unchanged — this
+  // is exactly what notch.js hands to summarize() when a display field is
+  // present on the 'answer' payload.
+  assert.strictEqual(C.summarize('Server healthy'), 'Server healthy');
+  assert.strictEqual(C.summarize('3 unread'), '3 unread');
+  assert.strictEqual(C.summarize('Done'), 'Done');
+  // A brain-provided label that ignored the budget still gets capped here —
+  // notch.js always re-runs it through summarize() as a backstop.
+  const long = C.summarize('Deploy finished with every health check passing cleanly');
+  assert.ok(long.length <= C.MAX_CHARS, `<= ${C.MAX_CHARS} chars, got ${long.length}: ${long}`);
+  assert.ok(words(long) <= C.MAX_WORDS, `<= ${C.MAX_WORDS} words: ${long}`);
+  pass('summarize: a brain-provided display label passes through or is capped, same as any other text');
+}
+
+function testUnsanitisedDisplayPayloadNeverOverflowsOrDoubleEllipsises() {
+  const samples = [
+    'The deployment finished successfully and every single health check passed including the database cache and background worker pool',
+    '**Deploy** succeeded — [see details](https://example.com/run/12345) for the full report',
+    'Supercalifragilisticexpialidociousandthensomemorelettershereokreallylong',
+  ];
+  for (const s of samples) {
+    const out = C.summarize(s);
+    assert.ok(out.length <= C.MAX_CHARS, `"${s.slice(0, 24)}..." -> ${out.length} chars: "${out}"`);
+    assert.ok((out.match(/…/g) || []).length <= 1, `at most one ellipsis: "${out}"`);
+    assert.equal(out.split('\n').length, 1, 'single line');
+    // Never a mid-word clip: whatever precedes a trailing ellipsis is a
+    // clean word boundary (no trailing partial token glued to it), and the
+    // ellipsis itself is never left dangling with nothing before it beyond
+    // the cap already tested.
+    if (out.endsWith('…')) {
+      const body = out.slice(0, -1);
+      assert.strictEqual(body, body.trimEnd(), `no trailing space before ellipsis: "${out}"`);
+    }
+  }
+  pass('summarize: a long/unsanitised display payload never overflows and never double-ellipsises');
+}
+
+function testWordCapAloneNeverClipsMidWord() {
+  // Regression: a body that fits MAX_WORDS but overflows MAX_CHARS used to
+  // skip the word-drop loop (gated on `truncated`) and fall straight to the
+  // hard slice() backstop, clipping mid-word. It must now drop whole words
+  // first, and a body that already fits must never be ellipsised at all.
+  assert.strictEqual(C.summarize('The deployment finished successfully'), 'The deployment…');
+  assert.strictEqual(C.summarize('The server is healthy.'), 'The server is healthy.');
+  assert.ok(!C.summarize('The server is healthy.').includes('…'), 'already fits: never ellipsised');
+
+  const samples = [
+    'The deployment finished successfully',
+    'Deploy finished with every health check passing cleanly',
+    'The migration completed and every table was verified against the backup',
+    'Your flight has been rebooked for tomorrow morning at nine fifteen',
+    'The background task failed while installing the graphics driver',
+  ];
+  for (const s of samples) {
+    const out = C.summarize(s);
+    assert.ok(out.length <= C.MAX_CHARS, `"${s}" -> "${out}" (${out.length} chars)`);
+    if (out.endsWith('…')) {
+      const body = out.slice(0, -1);
+      const lastToken = body.length ? body.split(' ').slice(-1)[0] : '';
+      const sourceTokens = s.split(' ');
+      assert.ok(sourceTokens.includes(lastToken),
+        `token before ellipsis must be a whole source word: "${out}" from "${s}"`);
+    }
+  }
+  pass('summarize: word-cap-only overflow drops whole words, never clips mid-word; already-fitting text is kept verbatim');
+}
+
 testConstants();
 testEmptyish();
 testLongAnswerIsShortSingleLine();
@@ -176,4 +244,7 @@ testSentenceSplittingEdgeCases();
 testVolumeUnknown();
 testVolumeThresholds();
 testVolumeCombining();
+testBrainProvidedDisplayPassesThroughOrIsCapped();
+testUnsanitisedDisplayPayloadNeverOverflowsOrDoubleEllipsises();
+testWordCapAloneNeverClipsMidWord();
 console.log(`\n${passed} passed`);

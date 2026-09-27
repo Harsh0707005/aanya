@@ -177,9 +177,9 @@ def test_ask_stream_forwards_voice_flag(client, monkeypatch):
         return "ok"
 
     monkeypatch.setattr(srv, "core_run", fake_run)
-    # Voice turns now take a second spoken pass. Keep this test on the
-    # agent flag only — the spoken pass has its own tests.
-    monkeypatch.setattr("orchestrator.spoken.spoken_summary", lambda *a, **k: None)
+    # Voice turns now take a second spoken+display pass. Keep this test on
+    # the agent flag only — the spoken/display pass has its own tests.
+    monkeypatch.setattr("orchestrator.spoken.spoken_and_display", lambda *a, **k: (None, None))
     with c.stream(
         "POST",
         "/ask/stream",

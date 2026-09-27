@@ -461,6 +461,10 @@ class AskResponse(BaseModel):
     # Voice only. The spoken form of `answer`. Omitted when unset so a
     # text caller sees the same JSON as before.
     spoken: str | None = None
+    # Voice only. A few-words label for a small on-screen indicator (the
+    # desktop notch), from the same second pass that produces `spoken`.
+    # Omitted when unset so a text caller sees the same JSON as before.
+    display: str | None = None
 
 
 class CodingConcurrencyRequest(BaseModel):
@@ -697,13 +701,14 @@ class SpeakRequest(BaseModel):
     instructions: str | None = None
 
 
-def _spoken_for_voice(payload: AskRequest, answer: str) -> str | None:
-    """Second pass for the spoken channel. Text callers skip it entirely."""
+def _spoken_and_display_for_voice(payload: AskRequest, answer: str) -> tuple[str | None, str | None]:
+    """Second pass for the spoken + display channels. Text callers skip it
+    entirely. One completion produces both — see spoken.spoken_and_display."""
     if not payload.voice:
-        return None
-    from .spoken import spoken_summary
+        return None, None
+    from .spoken import spoken_and_display
 
-    return spoken_summary(answer, kind="answer")
+    return spoken_and_display(answer, kind="answer")
 
 
 @app.post(
@@ -754,10 +759,12 @@ def ask(payload: AskRequest) -> AskResponse:
             exchange_id = latest_user_exchange_id(payload.conversation_id)
             _persist_user_attachments(exchange_id, payload)
             files = get_exchange_trace(exchange_id).get("attachments") or []
+        spoken, display = _spoken_and_display_for_voice(payload, answer)
         return AskResponse(
             answer=answer,
             attachments=files,
-            spoken=_spoken_for_voice(payload, answer),
+            spoken=spoken,
+            display=display,
         )
     finally:
         pending_turns.end(pending_id)
@@ -816,27 +823,31 @@ class SummarizeRequest(BaseModel):
 
 class SummarizeResponse(BaseModel):
     spoken: str | None = None
+    # A few-words label for a small on-screen indicator, from the same
+    # completion that produces `spoken`. Omitted when unset (exclude_none).
+    display: str | None = None
 
 
 @app.post("/summarize", dependencies=[Depends(_require_auth)])
 def summarize_for_speech(payload: SummarizeRequest) -> SummarizeResponse:
-    """Short spoken form of text the client already has in full.
+    """Short spoken form + display label of text the client already has in full.
 
     Used when the desktop consolidates a finished background task and needs
-    something to say. Same `spoken_summary` as the voice answer event. This
-    does not run the agent, dispatch a worker, or write the conversation.
-    An unavailable summary is ``{"spoken": null}`` so the client can fall
+    something to say (and a short label to show). Same `spoken_and_display`
+    as the voice answer event — one completion, both forms. This does not run
+    the agent, dispatch a worker, or write the conversation. An unavailable
+    summary is ``{"spoken": null, "display": null}`` so the client can fall
     back to its deterministic announcement.
     """
-    from .spoken import spoken_summary
+    from .spoken import spoken_and_display
 
     kind = payload.kind if payload.kind in ("answer", "completion") else "answer"
-    spoken = spoken_summary(
+    spoken, display = spoken_and_display(
         payload.text or "",
         kind=kind,
         context=payload.title or "",
     )
-    return SummarizeResponse(spoken=spoken)
+    return SummarizeResponse(spoken=spoken, display=display)
 
 
 # How long after the answer we keep the SSE connection open so background
@@ -893,10 +904,11 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
         {"type":"task","task_id":"t1","status":"done","title":"...","result":"..."}
             — structured background-task lifecycle (started/done/failed/…)
             so the PWA can update the chat bubble with the real result
-        {"type":"answer","answer":"...","spoken":"..."?}
-            — final reply (once). `answer` is the full text. `spoken` is
-              present only when the request set voice=true and a short
-              spoken form was produced. Text callers get no `spoken` key.
+        {"type":"answer","answer":"...","spoken":"..."?,"display":"..."?}
+            — final reply (once). `answer` is the full text. `spoken` and
+              `display` are present only when the request set voice=true and
+              the second pass produced them (one call producing both — see
+              spoken.spoken_and_display). Text callers get neither key.
         {"type":"error","error":"..."}                — agent failure
         {"type":"done"}                               — stream is finished
 
@@ -1039,14 +1051,17 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         answer_text = result.get("answer", "")
                         # Computed once, before the event is emitted, so a
                         # voice turn has exactly one speech decision. `spoken`
-                        # is None (and then dropped by _sse) when this is not
-                        # a voice request or the second pass produced nothing.
-                        # `answer` is the agent text, unchanged.
+                        # and `display` are None (and then dropped by _sse)
+                        # when this is not a voice request or the second pass
+                        # produced nothing. `answer` is the agent text,
+                        # unchanged.
+                        spoken, display = _spoken_and_display_for_voice(payload, answer_text)
                         yield _sse({
                             "type": "answer",
                             "answer": answer_text,
                             "attachments": answer_files or None,
-                            "spoken": _spoken_for_voice(payload, answer_text),
+                            "spoken": spoken,
+                            "display": display,
                         })
                         _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request

@@ -127,9 +127,13 @@
 
     let body = kept.join(' ').replace(TRAILING_SOFT, '');
 
+    // Nothing was dropped by the word cap and it already fits: keep it verbatim.
+    if (!truncated && body.length <= maxChars) return body;
+
     // Too wide for the line box: drop whole words, always leaving room for the
     // ellipsis so the ellipsised result itself still fits.
-    if (truncated && body.length + ellipsis.length > maxChars) {
+    if (body.length + ellipsis.length > maxChars) {
+      truncated = true;
       const budget = Math.max(1, maxChars - ellipsis.length);
       while (kept.length > 1 && kept.join(' ').replace(TRAILING_SOFT, '').length > budget) {
         kept.pop();
@@ -138,7 +142,8 @@
     }
 
     let out = truncated ? body + ellipsis : body;
-    // Hard guarantee: one very long unbroken token can still blow the budget.
+    // Last resort: a single unbroken token can still blow the budget — this is
+    // the only case allowed to clip mid-word.
     if (out.length > maxChars) {
       out = out.slice(0, Math.max(1, maxChars - ellipsis.length)) + ellipsis;
     }

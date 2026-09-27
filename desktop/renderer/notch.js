@@ -275,6 +275,10 @@
     }
 
     if (next === 'capturing') {
+      // A re-wake after idle must never flash the previous turn's answer.
+      toolName = '';
+      answer = '';
+      transcript = '';
       showScene('capturing');
       paintVolumeWarning();
       setTargetHeight(H_COMPACT);
@@ -408,7 +412,11 @@
       return;
     }
     if (kind === 'answer') {
-      answer = String(data.text || '');
+      // The brain's short display form wins when present — a few words sized
+      // for this surface. Fall back to the full text (still capped below by
+      // NotchCopy.summarize) for an older or unsanitised payload.
+      const display = typeof data.display === 'string' && data.display.trim() ? data.display : '';
+      answer = display || String(data.text || '');
       if (phase === 'speaking' && answerEl) {
         paintSpeaking();
       }

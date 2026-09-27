@@ -147,8 +147,8 @@ def test_voice_stream_adds_spoken_without_changing_answer(client, monkeypatch):
     full = "The server is healthy and serving traffic on port eighty ten."
     monkeypatch.setattr(srv, "core_run", lambda text, **kw: full)
     monkeypatch.setattr(
-        "orchestrator.spoken.spoken_summary",
-        lambda text, **kw: "The server is healthy.",
+        "orchestrator.spoken.spoken_and_display",
+        lambda text, **kw: ("The server is healthy.", "Server healthy"),
     )
     with c.stream(
         "POST", "/ask/stream",
@@ -161,13 +161,14 @@ def test_voice_stream_adds_spoken_without_changing_answer(client, monkeypatch):
     assert len(answers) == 1
     assert answers[0]["answer"] == full
     assert answers[0]["spoken"] == "The server is healthy."
+    assert answers[0]["display"] == "Server healthy"
 
 
 def test_voice_stream_omits_spoken_when_summary_is_none(client, monkeypatch):
     c, srv = client
     full = "The server is healthy and serving traffic on port eighty ten."
     monkeypatch.setattr(srv, "core_run", lambda text, **kw: full)
-    monkeypatch.setattr("orchestrator.spoken.spoken_summary", lambda text, **kw: None)
+    monkeypatch.setattr("orchestrator.spoken.spoken_and_display", lambda text, **kw: (None, None))
     with c.stream(
         "POST", "/ask/stream",
         json={"text": "status", "voice": True},
@@ -177,6 +178,7 @@ def test_voice_stream_omits_spoken_when_summary_is_none(client, monkeypatch):
     answer = next(e for e in _parse_sse(body) if e.get("type") == "answer")
     assert answer["answer"] == full
     assert "spoken" not in answer
+    assert "display" not in answer
 
 
 def test_text_stream_does_not_summarize(client, monkeypatch):
@@ -187,9 +189,9 @@ def test_text_stream_does_not_summarize(client, monkeypatch):
 
     def boom(text, **kw):
         calls.append(text)
-        return "should not be used"
+        return ("should not be used", "nope")
 
-    monkeypatch.setattr("orchestrator.spoken.spoken_summary", boom)
+    monkeypatch.setattr("orchestrator.spoken.spoken_and_display", boom)
     with c.stream(
         "POST", "/ask/stream",
         json={"text": "status"},
@@ -199,6 +201,7 @@ def test_text_stream_does_not_summarize(client, monkeypatch):
     answer = next(e for e in _parse_sse(body) if e.get("type") == "answer")
     assert answer["answer"] == full
     assert "spoken" not in answer
+    assert "display" not in answer
     assert calls == []
 
 
@@ -206,8 +209,8 @@ def test_ask_voice_includes_spoken_and_plain_ask_stays_the_same(client, monkeypa
     c, srv = client
     monkeypatch.setattr(srv, "core_run", lambda text, **kw: f"answered:{text}")
     monkeypatch.setattr(
-        "orchestrator.spoken.spoken_summary",
-        lambda text, **kw: "short",
+        "orchestrator.spoken.spoken_and_display",
+        lambda text, **kw: ("short", "disp"),
     )
     plain = c.post("/ask", json={"text": "hi"}, headers={**GOOD, **_ip(4)})
     assert plain.status_code == 200
@@ -222,6 +225,7 @@ def test_ask_voice_includes_spoken_and_plain_ask_stays_the_same(client, monkeypa
     body = voiced.json()
     assert body["answer"] == "answered:hi"
     assert body["spoken"] == "short"
+    assert body["display"] == "disp"
     assert body["attachments"] == []
 
 
@@ -233,9 +237,12 @@ def test_summarize_returns_spoken_and_does_not_run_the_agent(client, monkeypatch
         seen["text"] = text
         seen["kind"] = kind
         seen["context"] = context
-        return "Both checks finished. One is ready and the other ran out of disk."
+        return (
+            "Both checks finished. One is ready and the other ran out of disk.",
+            "1 ready, 1 failed",
+        )
 
-    monkeypatch.setattr("orchestrator.spoken.spoken_summary", fake)
+    monkeypatch.setattr("orchestrator.spoken.spoken_and_display", fake)
 
     def explode(*a, **k):
         raise AssertionError("core_run must not run for /summarize")
@@ -253,6 +260,7 @@ def test_summarize_returns_spoken_and_does_not_run_the_agent(client, monkeypatch
     assert r.status_code == 200
     assert r.json() == {
         "spoken": "Both checks finished. One is ready and the other ran out of disk.",
+        "display": "1 ready, 1 failed",
     }
     assert seen["kind"] == "completion"
     assert seen["context"] == "check the two servers"
@@ -261,7 +269,7 @@ def test_summarize_returns_spoken_and_does_not_run_the_agent(client, monkeypatch
 
 def test_summarize_null_is_not_an_error(client, monkeypatch):
     c, srv = client
-    monkeypatch.setattr("orchestrator.spoken.spoken_summary", lambda *a, **k: None)
+    monkeypatch.setattr("orchestrator.spoken.spoken_and_display", lambda *a, **k: (None, None))
     monkeypatch.setattr(srv, "core_run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no")))
     r = c.post(
         "/summarize",
@@ -269,7 +277,7 @@ def test_summarize_null_is_not_an_error(client, monkeypatch):
         headers={**GOOD, **_ip(7)},
     )
     assert r.status_code == 200
-    assert r.json() == {"spoken": None}
+    assert r.json() == {"spoken": None, "display": None}
 
 
 def test_summarize_requires_auth(client):

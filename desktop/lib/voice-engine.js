@@ -27,6 +27,14 @@ const TRANSCRIBE_TIMEOUT_MS = 60 * 1000;
 const SPEAK_TIMEOUT_MS = 120 * 1000;
 const SUMMARIZE_TIMEOUT_MS = 20 * 1000;
 
+// How long the notch lingers after speech ends / an event resolves before it
+// collapses to idle when nothing else is happening. Mirrors
+// orchestrator/voice/loop.py's POST_SPEECH_SETTLE_SECONDS (0.8s) — a short,
+// deliberate pause so the answer does not vanish the instant audio stops,
+// with a little slack for the notch's own visual settle. Overridable for
+// tests via opts.idleSettleMs.
+const DEFAULT_IDLE_SETTLE_MS = 900;
+
 const DESKTOP_DIR = path.join(__dirname, '..');
 const VOICE_CONV_FILE = 'voice_conversation_id.json';
 
@@ -176,6 +184,10 @@ function createVoiceEngine(opts = {}) {
   let speechChain = Promise.resolve();
   let turnEpoch = 0;
   const turns = createTurnBook();
+  const IDLE_SETTLE_MS = Number.isFinite(opts.idleSettleMs)
+    ? Math.max(0, opts.idleSettleMs)
+    : DEFAULT_IDLE_SETTLE_MS;
+  let idleSettleTimer = null;
 
   async function enrich(data) {
     const vol = await getSystemVolume().catch(() => lastKnown());
@@ -212,7 +224,54 @@ function createVoiceEngine(opts = {}) {
     abortControllers.clear();
   }
 
+  function cancelIdleSettle() {
+    if (idleSettleTimer != null) {
+      clearTimeout(idleSettleTimer);
+      idleSettleTimer = null;
+    }
+  }
+
+  /**
+   * True while the engine is doing something a collapse-to-idle must not
+   * interrupt: an utterance is being captured, audio is playing, the phase
+   * itself is one of the active ones, or the newest turn still has
+   * unfinished background work.
+   */
+  function isBusy() {
+    if (utterance !== null || speaking === true) return true;
+    if (phase === 'capturing' || phase === 'processing' || phase === 'speaking') return true;
+    const last = turns.turns[turns.turns.length - 1];
+    if (last && last.sawTask && !turnAllTerminal(last)) return true;
+    return false;
+  }
+
+  /**
+   * Schedule the notch's collapse to idle after a short, bounded linger.
+   * Re-checks busy state both here (before scheduling) and inside the timer
+   * (state can change during the linger) — a new capture/processing/speaking
+   * turn started in between must leave the collapse cancelled, not firing
+   * into a busy engine.
+   */
+  function scheduleIdleSettle() {
+    cancelIdleSettle();
+    if (isBusy()) return;
+    idleSettleTimer = setTimeout(() => {
+      idleSettleTimer = null;
+      if (destroyed || !running) return;
+      if (isBusy()) return;
+      setPhase('idle').catch(() => {});
+    }, IDLE_SETTLE_MS);
+  }
+
+  /**
+   * Every phase transition cancels any pending idle-settle timer — the
+   * single, central place this happens, rather than sprinkling cancels at
+   * each call site. A caller that wants to re-arm the collapse (e.g. after
+   * settling into 'listening' with nothing else going on) calls
+   * scheduleIdleSettle() explicitly right after.
+   */
   async function setPhase(p, extra) {
+    cancelIdleSettle();
     phase = p;
     await publish('state', { phase: p, ...(extra || {}) });
   }
@@ -342,7 +401,7 @@ function createVoiceEngine(opts = {}) {
     if (scorer) scorer.setSpeaking(true);
     if (completion) {
       const shown = (meta && meta.displayText) || text;
-      await publish('answer', { text: shown });
+      await publish('answer', { text: shown, ...(meta && meta.display ? { display: meta.display } : {}) });
     }
     await setPhase('speaking');
     await new Promise((resolve) => {
@@ -368,11 +427,13 @@ function createVoiceEngine(opts = {}) {
       setTimeout(done, Math.max(5000, Math.ceil(wavOut.length / 32)));
     });
     if (!running || destroyed) return;
-    if (completion) {
-      const stillWorking = turns.turns.some((t) => t.sawTask && !turnAllTerminal(t) && !t.completionQueued);
-      if (phase !== 'capturing' && phase !== 'processing') {
-        await setPhase(stillWorking ? 'working' : 'listening');
-      }
+    // Applies after ANY speech (ack, progress, or completion) — previously
+    // this only ran for completions, so a plain immediate answer left the
+    // notch parked on 'speaking' forever once its audio finished.
+    const stillWorking = turns.turns.some((t) => t.sawTask && !turnAllTerminal(t) && !t.completionQueued);
+    if (phase !== 'capturing' && phase !== 'processing') {
+      await setPhase(stillWorking ? 'working' : 'listening');
+      if (!stillWorking) scheduleIdleSettle();
     }
   }
 
@@ -415,14 +476,14 @@ function createVoiceEngine(opts = {}) {
       } else {
         publish('notice', { text: 'Could not speak the result' }).catch(() => {});
         if (phase !== 'capturing' && phase !== 'processing') {
-          setPhase('listening').catch(() => {});
+          setPhase('listening').then(scheduleIdleSettle).catch(() => {});
         }
       }
     }
   }
 
   async function summarizeCompletion(fullText) {
-    if (!fetchImpl || !fullText) return null;
+    if (!fetchImpl || !fullText) return { spoken: null, display: null };
     const ac = newAbort();
     const timer = setTimeout(() => {
       try { ac.abort(); } catch { /* ignore */ }
@@ -438,12 +499,13 @@ function createVoiceEngine(opts = {}) {
         body: JSON.stringify({ text: fullText, kind: 'completion' }),
         signal: ac.signal,
       });
-      if (!res.ok) return null;
+      if (!res.ok) return { spoken: null, display: null };
       const j = await res.json();
       const spoken = j && typeof j.spoken === 'string' ? j.spoken.trim() : '';
-      return spoken || null;
+      const display = j && typeof j.display === 'string' ? j.display.trim() : '';
+      return { spoken: spoken || null, display: display || null };
     } catch {
-      return null;
+      return { spoken: null, display: null };
     } finally {
       clearTimeout(timer);
       abortControllers.delete(ac);
@@ -456,13 +518,18 @@ function createVoiceEngine(opts = {}) {
       if (destroyed) return;
       if (phase !== 'capturing') await setPhase('working');
       let short = null;
-      try { short = await summarizeCompletion(fullText); } catch { short = null; }
+      let display = null;
+      try {
+        const out = await summarizeCompletion(fullText);
+        short = out.spoken;
+        display = out.display;
+      } catch { short = null; display = null; }
       const say = short || fullText;
       if (!say) {
         await publish('notice', { text: 'Could not speak the result' });
         return;
       }
-      await playSpeech(say, { ...meta, completion: true, displayText: fullText });
+      await playSpeech(say, { ...meta, completion: true, displayText: fullText, display });
     });
     speechChain = run.then(() => {}, () => {});
     return run;
@@ -539,7 +606,12 @@ function createVoiceEngine(opts = {}) {
           const j = await res.json();
           const full = String((j && (j.answer || j.text || j.response)) || '');
           const spoken = j && typeof j.spoken === 'string' ? j.spoken : null;
-          deliver({ text: full, spoken: spoken && spoken.trim() ? spoken.trim() : null });
+          const display = j && typeof j.display === 'string' ? j.display : null;
+          deliver({
+            text: full,
+            spoken: spoken && spoken.trim() ? spoken.trim() : null,
+            display: display && display.trim() ? display.trim() : null,
+          });
           handleTurnDecision(turns.markStreamClosed(turn));
           return;
         }
@@ -577,7 +649,10 @@ function createVoiceEngine(opts = {}) {
             const spoken = typeof ev.spoken === 'string' && ev.spoken.trim()
               ? ev.spoken.trim()
               : null;
-            deliver({ text: full, spoken });
+            const display = typeof ev.display === 'string' && ev.display.trim()
+              ? ev.display.trim()
+              : null;
+            deliver({ text: full, spoken, display });
             return;
           }
           if (typ === 'error') {
@@ -592,7 +667,10 @@ function createVoiceEngine(opts = {}) {
             const spoken = typeof ev.spoken === 'string' && ev.spoken.trim()
               ? ev.spoken.trim()
               : null;
-            deliver({ text: answer, spoken });
+            const display = typeof ev.display === 'string' && ev.display.trim()
+              ? ev.display.trim()
+              : null;
+            deliver({ text: answer, spoken, display });
           }
         };
 
@@ -844,6 +922,7 @@ function createVoiceEngine(opts = {}) {
         utterance = null;
         await publish('notice', { text: 'heard the wake word but no command' });
         await setPhase('listening');
+        scheduleIdleSettle();
         return;
       }
       utterance.frames.push(Buffer.from(
@@ -883,6 +962,7 @@ function createVoiceEngine(opts = {}) {
     if (!pcm || pcm.length < Math.floor(SAMPLE_RATE * MIN_UTTERANCE_S) * 2) {
       await publish('notice', { text: 'heard the wake word but no command' });
       await setPhase('listening');
+      scheduleIdleSettle();
       return;
     }
     await setPhase('processing');
@@ -896,6 +976,7 @@ function createVoiceEngine(opts = {}) {
         : `Transcription failed: ${err && err.message ? err.message : err}`;
       await publish('notice', { text: msg });
       await setPhase('listening');
+      scheduleIdleSettle();
       return;
     }
     const stripped = stripWakeWord(text);
@@ -903,6 +984,7 @@ function createVoiceEngine(opts = {}) {
     if (!command) {
       await publish('notice', { text: 'heard the wake word but no command' });
       await setPhase('listening');
+      scheduleIdleSettle();
       return;
     }
     await publish('transcript', { text: command });
@@ -911,11 +993,13 @@ function createVoiceEngine(opts = {}) {
     const epoch = turnEpoch;
     let answer = '';
     let spoken = null;
+    let display = null;
     try {
       const got = await askStream(command);
       if (got && typeof got === 'object') {
         answer = String(got.text || '');
         spoken = got.spoken || null;
+        display = got.display || null;
       } else {
         answer = String(got || '');
       }
@@ -926,6 +1010,7 @@ function createVoiceEngine(opts = {}) {
       await publish('notice', { text: msg });
       answer = 'Sorry, something went wrong.';
       spoken = null;
+      display = null;
     }
 
     // The turn askStream opened is the newest one. Queue the acknowledgment
@@ -937,7 +1022,7 @@ function createVoiceEngine(opts = {}) {
     const early = turn ? turns.markAckQueued(turn) : null;
 
     if (answer) {
-      await publish('answer', { text: answer });
+      await publish('answer', { text: answer, ...(display ? { display } : {}) });
       const ackJob = enqueueSpeech(speechForAnswer(answer, spoken), { ack: true, epoch });
       if (early && early.action === 'complete') handleTurnDecision(early);
       await ackJob;
@@ -949,6 +1034,7 @@ function createVoiceEngine(opts = {}) {
       if (phase !== 'speaking' && phase !== 'capturing') await setPhase('working');
     } else if (running && (!turn || !turn.sawTask) && phase !== 'speaking') {
       await setPhase('listening');
+      scheduleIdleSettle();
     }
   }
 
@@ -1050,6 +1136,7 @@ function createVoiceEngine(opts = {}) {
     running = false;
     speaking = false;
     utterance = null;
+    cancelIdleSettle();
     abortAll();
     try {
       if (capture) {
@@ -1097,6 +1184,7 @@ function createVoiceEngine(opts = {}) {
     finishUtterance,
     processUtterance,
     ingestWsEvent,
+    setPhase,
     _setSpeaking(v) {
       speaking = !!v;
       if (scorer) scorer.setSpeaking(speaking);
