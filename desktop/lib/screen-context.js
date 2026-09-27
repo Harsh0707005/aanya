@@ -688,11 +688,18 @@ function coverageFor(ocr, ax, bounds, opts = {}) {
   const pts = pointerPoints
     .map((p) => ({ x: Number(p && p.x), y: Number(p && p.y) }))
     .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
-  // Whole-window coverage misses a chart sitting in a text-dense page.
-  // The pointer's own bbox (expanded 40pt, clipped to the window) is that
-  // region: textless, and not so small it's blank margin or so large it's
-  // the whole window again.
-  if (pts.length >= 2 && bounds) {
+  // Whole-window coverage misses a chart (or a hand-drawn canvas label)
+  // sitting in a text-dense page. The pointer's own bbox (expanded 40pt,
+  // clipped to the window) is that region. A stationary hover is exactly
+  // ONE dwell point, so the region can't be gated on having several
+  // points — one point still defines a region once expanded. And because
+  // a pointer-sized region is inherently a tiny fraction of a full window,
+  // the discriminator can't be "the region is big enough" (that rejects
+  // the case where the user pointed right at the thing); it has to be
+  // "there's no text or labelled AX node at the pointer" on a window that
+  // otherwise looks readable. Only the upper bound is kept, so a region
+  // that's effectively the whole window still doesn't count as "local".
+  if (pts.length >= 1 && bounds) {
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -718,7 +725,7 @@ function coverageFor(ocr, ax, bounds, opts = {}) {
         const c = _axCenter(n);
         return Boolean(c && pointInBounds(c, region));
       }).length;
-      localPixelsNeeded = localAreaRatio >= 0.02 && localAreaRatio <= 0.60
+      localPixelsNeeded = localAreaRatio <= 0.60
         && localOcrChars < TEXT_ENOUGH_LOCAL && localAxLabeled < 1
         && ocrChars >= TEXT_ENOUGH_CHARS;
     }

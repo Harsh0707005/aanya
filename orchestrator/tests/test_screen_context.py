@@ -571,6 +571,96 @@ def test_handle_screen_context_pixels_uses_vision_analyze_multi(monkeypatch):
     assert "golden retriever" in outcome.augmented_text
 
 
+def test_handle_screen_context_pixels_frames_question_around_pointer_when_no_crop(monkeypatch):
+    # Same fixture shape as test_handle_screen_context_pixels_uses_vision_analyze_multi:
+    # _base_card's defaults carry a dwell + cursor (a pointer target) and no
+    # crop was attached. No locator phrase in the transcript, so the
+    # pointer framing must be applied — but it must not claim a close-up
+    # crop exists when one was never attached.
+    w = _window(1, "Photos", "IMG_0001", {"x": 0, "y": 0, "w": 100, "h": 100}, frontmost=True, pixels_needed=True, ocr=[])
+    card = _base_card(
+        windows=[w],
+        resolution="native",
+        reason="pointer_motion",
+        frames=[{"window_id": 1, "mime": "image/png", "width": 100, "height": 100, "bytes": 10, "kind": "window", "data": "ZmFrZQ=="}],
+    )
+    calls = {}
+
+    def fake_analyze_multi(images, question, context=None):
+        calls["images"] = images
+        calls["question"] = question
+        calls["context"] = context
+        return "a golden retriever sitting on a couch"
+
+    monkeypatch.setattr("orchestrator.vision.analyze_multi", fake_analyze_multi)
+    outcome = sc.handle_screen_context("what is this a photo of", card)
+    assert outcome.signal == sc.SIGNAL_RESOLVED
+    assert calls["question"].startswith(sc._POINTER_VISION_PREFIX)
+    assert sc._POINTER_VISION_VERBATIM in calls["question"]
+    assert sc._POINTER_VISION_CROP_NOTE not in calls["question"]
+    assert calls["question"].endswith("what is this a photo of")
+    assert "Full window frame(s):" in calls["context"]
+    assert "close-up" not in calls["context"]
+
+
+def test_handle_screen_context_pixels_frames_question_with_crop_when_attached(monkeypatch):
+    # Same as above, but a close-up crop WAS attached (the canvas-label
+    # fix's actual path) — the framing must name the last image as the
+    # native-resolution close-up, and the crop must ride along additively.
+    w = _window(1, "Safari", "Excalidraw Whiteboard", {"x": 0, "y": 0, "w": 1470, "h": 841}, frontmost=True, pixels_needed=True, ocr=[])
+    card = _base_card(
+        windows=[w],
+        resolution="native",
+        reason="deictic+pointer_motion",
+        frames=[{"window_id": 1, "mime": "image/png", "width": 1470, "height": 841, "bytes": 10, "kind": "window", "data": "ZmFrZQ=="}],
+        crops=[{"kind": "crop", "mime": "image/png", "width": 160, "height": 120, "bytes": 5, "additive": True, "pixels_source": "composite", "data": "Y3JvcA=="}],
+    )
+    calls = {}
+
+    def fake_analyze_multi(images, question, context=None):
+        calls["images"] = images
+        calls["question"] = question
+        calls["context"] = context
+        return "the label says GitHub"
+
+    monkeypatch.setattr("orchestrator.vision.analyze_multi", fake_analyze_multi)
+    outcome = sc.handle_screen_context("what does that mean", card)
+    assert outcome.signal == sc.SIGNAL_RESOLVED
+    assert calls["images"] == ["ZmFrZQ==", "Y3JvcA=="], "the full frame stays first; the crop only rides along additively"
+    assert calls["question"].startswith(sc._POINTER_VISION_PREFIX)
+    assert sc._POINTER_VISION_CROP_NOTE in calls["question"]
+    assert sc._POINTER_VISION_VERBATIM in calls["question"]
+    assert calls["question"].endswith("what does that mean")
+    assert "close-up crop" in calls["context"]
+    assert "GitHub" in outcome.augmented_text
+
+
+def test_handle_screen_context_pixels_locator_suppresses_pointer_framing(monkeypatch):
+    # A locator phrase always outranks the pointer (hard constraint) — even
+    # though this card's default pointer/cursor gives it a pointer target,
+    # naming an explicit region must not pull the vision question toward
+    # "where you're pointing".
+    w = _window(1, "Safari", "Excalidraw Whiteboard", {"x": 0, "y": 0, "w": 1470, "h": 841}, frontmost=True, pixels_needed=True, ocr=[])
+    card = _base_card(
+        windows=[w],
+        resolution="native",
+        reason="deictic+pointer_motion",
+        frames=[{"window_id": 1, "mime": "image/png", "width": 1470, "height": 841, "bytes": 10, "kind": "window", "data": "ZmFrZQ=="}],
+        crops=[{"kind": "crop", "mime": "image/png", "width": 160, "height": 120, "bytes": 5, "additive": True, "pixels_source": "composite", "data": "Y3JvcA=="}],
+    )
+    calls = {}
+
+    def fake_analyze_multi(images, question, context=None):
+        calls["question"] = question
+        return "bottom-left text description"
+
+    monkeypatch.setattr("orchestrator.vision.analyze_multi", fake_analyze_multi)
+    outcome = sc.handle_screen_context("what does it say at the bottom left", card)
+    assert outcome.signal == sc.SIGNAL_RESOLVED
+    assert calls["question"] == "what does it say at the bottom left"
+    assert not calls["question"].startswith(sc._POINTER_VISION_PREFIX)
+
+
 def test_handle_screen_context_need_frames_signal(monkeypatch):
     w = _window(1, "Photos", "IMG_0001", {"x": 0, "y": 0, "w": 100, "h": 100}, frontmost=True, pixels_needed=True, ocr=[])
     card = _base_card(windows=[w], resolution="native", frames=[], reason="pointer_motion")

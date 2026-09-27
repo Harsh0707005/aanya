@@ -943,11 +943,38 @@ def _format_resolved_block(evidence: str, image_description: str | None, pointed
     return "\n".join(parts)
 
 
-def _describe_via_vision(card: dict, window_ids: list[int], question: str) -> str | None:
+_POINTER_VISION_PREFIX = "The user is pointing at one specific spot on the screen right now. "
+_POINTER_VISION_CROP_NOTE = (
+    "The LAST image is a native-resolution close-up crop of exactly that spot. "
+)
+_POINTER_VISION_VERBATIM = (
+    'Read any text at that spot VERBATIM, character-for-character — do NOT '
+    'autocorrect, "fix", or guess at unusual spelling. '
+)
+
+
+def _describe_via_vision(
+    card: dict,
+    window_ids: list[int],
+    question: str,
+    pointer_hint: bool = False,
+) -> str | None:
     """Whole-window frame(s) already attached to the card -> a vision
     description, via the SAME model-agnostic vision path the screen_capture
     tool uses. Never a crop as the sole image; any crop for these windows
-    rides along additively."""
+    rides along additively.
+
+    ``pointer_hint`` is set by the caller only when the card has a pointer
+    target (a dwell/click/cursor) AND the transcript has no locator phrase
+    — a locator always outranks the pointer (see handle_screen_context).
+    When set, the question sent to the vision model is framed around the
+    pointer: the user is pointing at one spot, and (only when a close-up
+    crop was actually attached — never claimed otherwise) the LAST image is
+    a native-resolution close-up of exactly that spot, to be read verbatim
+    rather than autocorrected. This is the fix for a canvas-rendered label
+    (e.g. a hand-drawn word in a whiteboard app) that OCR misreads at
+    whole-window resolution but a native-resolution crop reads correctly.
+    """
     frames = _frames_index(card)
     images: list[str] = []
     descriptions = []
@@ -960,15 +987,33 @@ def _describe_via_vision(card: dict, window_ids: list[int], question: str) -> st
             descriptions.append(f"{w.get('app', '?')} (\"{w.get('title', '')}\")")
     # Additive crops for the same windows (never the sole evidence — full
     # frames above are already in `images`).
+    crop_added = False
     for crop in card.get("crops") or []:
         if crop.get("data"):
             images.append(crop["data"])
+            crop_added = True
     if not images:
         return None
     from .vision import analyze_multi
 
-    context = "On-screen window(s): " + "; ".join(descriptions) if descriptions else None
-    return analyze_multi(images, question, context)
+    context_parts = []
+    if descriptions:
+        context_parts.append("Full window frame(s): " + "; ".join(descriptions))
+    if crop_added:
+        context_parts.append(
+            "The LAST image is a native-resolution close-up crop of exactly "
+            "where the user is pointing, not a separate window."
+        )
+    context = "\n".join(context_parts) if context_parts else None
+
+    asked = question
+    if pointer_hint:
+        prefix = _POINTER_VISION_PREFIX
+        if crop_added:
+            prefix += _POINTER_VISION_CROP_NOTE
+        prefix += _POINTER_VISION_VERBATIM
+        asked = f"{prefix}Now answer this question about it: {question}"
+    return analyze_multi(images, asked, context)
 
 
 def _fetch_prior_turn(conversation_id: str | None) -> str:
@@ -1058,7 +1103,13 @@ def handle_screen_context(
         )
 
     if resolution.kind == "pixels":
-        image_description = _describe_via_vision(card, resolution.window_ids, text)
+        # A locator phrase always outranks the pointer — never frame the
+        # question around "where you're pointing" when the user named an
+        # explicit region instead.
+        pointer_hint = _pointer_target(card) is not None and not resolution.locator
+        image_description = _describe_via_vision(
+            card, resolution.window_ids, text, pointer_hint=pointer_hint,
+        )
         block = _format_resolved_block(resolution.evidence, image_description, pointed=resolution.pointed)
         return ScreenContextOutcome(
             augmented_text=f"{block}\n\n{text}",

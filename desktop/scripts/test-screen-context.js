@@ -808,10 +808,64 @@ function testCoveragePointerRegion() {
   pass('coverageFor: no opts unchanged; textless pointer region needs pixels; pointer over text does not');
 }
 
+// Regression for the Excalidraw-canvas case: a browser window with
+// text-dense chrome (enough OCR chars AND enough labelled AX nodes to look
+// "readable" as a whole) but a canvas-rendered label under the pointer that
+// neither OCR nor AX ever sees. The user hovers (does not click) — that is
+// exactly ONE dwell point, not a drag or a multi-sample motion — and the
+// pointer region is a tiny sliver of the window, nowhere near the old 0.02
+// area-ratio floor. Both of those must still trigger pixels.
+function testCoverageCanvasPointer() {
+  const bounds = { x: 0, y: 0, w: 1000, h: 1000 };
+  const row = 'Sep 15 TASKBOARD onboarding 6h 05m';
+  const dense = [];
+  for (let i = 0; i < 8; i += 1) {
+    dense.push({
+      text: row, x: 40, y: 40 + i * 30, w: 400, h: 16, cx: 240, cy: 48 + i * 30,
+    });
+  }
+  const totalChars = dense.reduce((n, b) => n + b.text.trim().length, 0);
+  assert.ok(totalChars >= S.TEXT_ENOUGH_CHARS, 'fixture must look text-dense window-wide');
+
+  const chromeAx = [];
+  for (let i = 0; i < 3; i += 1) {
+    chromeAx.push({
+      title: `Toolbar button ${i}`,
+      bounds: { x: 10 + i * 20, y: 5, w: 15, h: 15 },
+    });
+  }
+  assert.ok(chromeAx.length >= S.TEXT_ENOUGH_AX, 'fixture must have enough labelled AX chrome');
+
+  // Exactly one dwell point (a stationary hover), landing on blank canvas —
+  // no OCR box, no AX node anywhere near it. Region area ratio is ~0.0064,
+  // well under the old 0.02 floor.
+  const hover = S.coverageFor(dense, chromeAx, bounds, {
+    pointerPoints: [{ x: 900, y: 800 }],
+  });
+  assert.strictEqual(hover.local_ocr_chars, 0);
+  assert.ok(hover.local_area_ratio > 0 && hover.local_area_ratio < 0.02,
+    'the region is deliberately far below the old floor');
+  assert.strictEqual(hover.pixels_needed, true,
+    'a single stationary dwell over a textless canvas region must still request pixels');
+
+  // Negative control, same fixture: the identical single-point shape, but
+  // the dwell lands on real text this time. Must stay false — the fix must
+  // not turn every hover into a pixels request.
+  const overText = S.coverageFor(dense, chromeAx, bounds, {
+    pointerPoints: [{ x: 240, y: 48 }],
+  });
+  assert.ok(overText.local_ocr_chars >= S.TEXT_ENOUGH_LOCAL);
+  assert.strictEqual(overText.pixels_needed, false,
+    'a single dwell over readable text must not request pixels');
+
+  pass('coverageFor: canvas case — one stationary dwell below the old area floor still needs pixels; the same shape over real text does not');
+}
+
 (async () => {
   testGateNone();
   testTaskNeedsPixels();
   testCoveragePointerRegion();
+  testCoverageCanvasPointer();
   testDeicticWords();
   testMotionOnly();
   testDwellWeight();
