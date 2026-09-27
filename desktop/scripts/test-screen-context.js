@@ -1,0 +1,664 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Unit tests for desktop/lib/screen-context.js.
+ * No screen, no clock of its own — every impure seam is injected.
+ * Run: node desktop/scripts/test-screen-context.js
+ */
+
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { EventEmitter } = require('events');
+const S = require('../lib/screen-context');
+
+let passed = 0;
+function pass(label) {
+  console.log(`PASS  ${label}`);
+  passed += 1;
+}
+
+function testGateNone() {
+  const g = S.assessRelevance({
+    transcript: 'what is 12 times 12',
+    pointer: S.analyzePointerPath([
+      { x: 10, y: 10, t_ms: 0, display_id: 1 },
+      { x: 10, y: 10, t_ms: 500, display_id: 1 },
+      { x: 11, y: 10, t_ms: 900, display_id: 1 },
+    ]),
+  });
+  assert.strictEqual(g.screen_related, false);
+  assert.strictEqual(g.reason, 'none');
+  assert.strictEqual(g.deictic, false);
+  assert.strictEqual(g.pointer_moved, false);
+  const card = S.buildCard({ gate: g });
+  assert.strictEqual(card, S.NO_SCREEN_DATA_CARD);
+  assert.strictEqual(card.v, 1);
+  assert.strictEqual(card.screen_related, false);
+  assert.strictEqual(card.resolution, 'none');
+  assert.strictEqual(card.windows.length, 0);
+  assert.strictEqual(card.frames.length, 0);
+  assert.strictEqual(card.budget.images, 0);
+  assert.strictEqual(card.budget.total_b64_chars, 0);
+  assert.strictEqual(card.budget.dropped, 0);
+  pass('gate: no motion + no deictic → screen_related false, NO_SCREEN_DATA_CARD');
+}
+
+function testDeicticWords() {
+  for (const word of S.DEICTIC_WORDS) {
+    const hit = S.isDeictic(`please ${word} now`);
+    assert.strictEqual(hit.deictic, true, word);
+    assert.ok(hit.matches.includes(word), `${word} in ${hit.matches}`);
+    const upper = S.isDeictic(`  ${word.toUpperCase()}! `);
+    assert.strictEqual(upper.deictic, true, `case ${word}`);
+    assert.ok(upper.matches.includes(word), `case match ${word}`);
+  }
+  assert.strictEqual(S.isDeictic('therefore the clicking selection').deictic, false);
+  assert.deepStrictEqual(S.isDeictic('').matches, []);
+  assert.deepStrictEqual(S.isDeictic(null).matches, []);
+  const page = S.isDeictic('look at this page');
+  assert.ok(page.matches.includes('this page'));
+  assert.ok(page.matches.includes('look'));
+  assert.ok(!page.matches.includes('this'), 'phrase consumes the bare word');
+  const onScreen = S.isDeictic('what is that on-screen');
+  assert.ok(onScreen.matches.includes('on screen'));
+  assert.ok(onScreen.matches.includes('that'));
+  pass('deictic: every listed word, case, punctuation, phrases, no substring false friends');
+}
+
+function testMotionOnly() {
+  const pointer = S.analyzePointerPath([
+    { x: 0, y: 0, t_ms: 0, display_id: 1 },
+    { x: 40, y: 0, t_ms: 30, display_id: 1 },
+    { x: 80, y: 0, t_ms: 60, display_id: 1 },
+  ]);
+  assert.strictEqual(pointer.moved, true);
+  assert.strictEqual(pointer.dwells.length, 0);
+  const g = S.assessRelevance({ transcript: 'how many files', pointer });
+  assert.strictEqual(g.screen_related, true);
+  assert.strictEqual(g.reason, 'pointer_motion');
+  assert.strictEqual(g.deictic, false);
+  assert.strictEqual(g.pointer_dwelled, false);
+  pass('gate: pointer motion alone is screen-related, reason pointer_motion');
+}
+
+function testDwellWeight() {
+  const min = 400;
+  const opts = { dwell_radius_px: 24, dwell_min_ms: min, dwell_saturate_mult: 4, move_threshold_pt: 8 };
+
+  const boundary = S.analyzePointerPath([
+    { x: 10, y: 10, t_ms: 0, display_id: 1 },
+    { x: 10, y: 10, t_ms: min, display_id: 1 },
+  ], opts);
+  assert.strictEqual(boundary.dwells.length, 1);
+  assert.ok(Math.abs(boundary.dwells[0].weight - 0.25) < 1e-9, 'exactly dwell_min → 0.25');
+
+  const saturated = S.analyzePointerPath([
+    { x: 10, y: 10, t_ms: 0, display_id: 1 },
+    { x: 12, y: 11, t_ms: min * 4, display_id: 1 },
+  ], opts);
+  assert.strictEqual(saturated.dwells[0].weight, 1, '4× dwell_min saturates at 1');
+
+  const over = S.analyzePointerPath([
+    { x: 10, y: 10, t_ms: 0, display_id: 1 },
+    { x: 10, y: 10, t_ms: min * 6, display_id: 1 },
+  ], opts);
+  assert.strictEqual(over.dwells[0].weight, 1, 'above 4× stays 1');
+
+  const passThrough = S.analyzePointerPath([
+    { x: 0, y: 0, t_ms: 0, display_id: 1 },
+    { x: 100, y: 0, t_ms: 40, display_id: 1 },
+    { x: 200, y: 0, t_ms: 80, display_id: 1 },
+    { x: 300, y: 0, t_ms: 120, display_id: 1 },
+  ], opts);
+  assert.strictEqual(passThrough.dwells.length, 0, 'fast pass-through is not a dwell');
+  assert.strictEqual(passThrough.moved, true);
+  assert.ok(passThrough.path_length > 8);
+  assert.ok(passThrough.max_speed_pt_per_s > 1000);
+
+  const still = S.analyzePointerPath([
+    { x: 5, y: 5, t_ms: 0, display_id: 1 },
+    { x: 5, y: 5, t_ms: 200, display_id: 1 },
+    { x: 6, y: 5, t_ms: 800, display_id: 1 },
+  ], opts);
+  assert.strictEqual(still.moved, false, 'stationary path under the threshold');
+  assert.ok(still.path_length <= 8);
+  assert.ok(still.dwells.length >= 1, 'a sit-still cluster is still a dwell geometrically');
+  const gate = S.assessRelevance({ transcript: 'what time is it', pointer: still });
+  assert.strictEqual(gate.screen_related, false);
+  assert.strictEqual(gate.pointer_dwelled, false, 'dwell does not open the gate without motion');
+  pass('dwell weight: 0.25 at threshold, 1 at 4×, pass-through none, stationary does not open the gate');
+}
+
+function testRanking() {
+  const now = 10_000;
+  const safari = {
+    window_id: 1, app: 'Safari', title: 'Start Page', pid: 1,
+    bounds: { x: 0, y: 0, w: 800, h: 600 }, layer: 0, display_id: 1,
+    focused_at: now, frontmost: true,
+  };
+  const slack = {
+    window_id: 2, app: 'Slack', title: 'general', pid: 2,
+    bounds: { x: 900, y: 100, w: 400, h: 400 }, layer: 0, display_id: 1,
+    focused_at: now - 5000, frontmost: false,
+  };
+
+  const named = S.rankCandidates([safari, slack], {
+    transcript: 'what does slack say',
+    now,
+  });
+  assert.strictEqual(named.length, 2);
+  assert.strictEqual(named[0].app, 'Slack');
+  assert.ok(named[0].why.some((w) => w.startsWith('named:')));
+  assert.ok(named[0].score > named[1].score);
+
+  const samples = [
+    { x: 950, y: 150, t_ms: 0, display_id: 1 },
+    { x: 960, y: 160, t_ms: 100, display_id: 1 },
+  ];
+  const visited = S.rankCandidates([safari, slack], {
+    transcript: 'anything new',
+    samples,
+    pointer: { dwells: [], moved: true },
+    now,
+  });
+  assert.strictEqual(visited[0].app, 'Slack', 'cursor-visited beats mere frontmost');
+  assert.ok(visited[0].pointer_visits >= 1);
+  assert.ok(visited[0].why.includes('visited'));
+  assert.ok(visited[1].why.includes('frontmost'));
+
+  const both = S.rankCandidates([safari, slack], {
+    transcript: 'is it safari or slack',
+    now,
+  });
+  assert.ok(both.length >= 2);
+  const apps = both.map((w) => w.app).sort();
+  assert.deepStrictEqual(apps, ['Safari', 'Slack']);
+
+  const wide = {
+    window_id: 9, app: 'Notes', title: 'a', pid: 3,
+    bounds: { x: 0, y: 0, w: 400, h: 400 }, layer: 0, display_id: 1,
+    focused_at: null, frontmost: false,
+  };
+  const narrow = {
+    window_id: 4, app: 'Notes', title: 'b', pid: 4,
+    bounds: { x: 0, y: 0, w: 50, h: 50 }, layer: 0, display_id: 1,
+    focused_at: null, frontmost: false,
+  };
+  const same = {
+    window_id: 8, app: 'Notes', title: 'c', pid: 5,
+    bounds: { x: 0, y: 0, w: 50, h: 50 }, layer: 0, display_id: 1,
+    focused_at: null, frontmost: false,
+  };
+  const tied = S.rankCandidates([narrow, wide, same], { transcript: 'hello', now });
+  assert.strictEqual(tied[0].window_id, 9, 'larger area wins a score tie');
+  assert.strictEqual(tied[1].window_id, 4, 'then smaller window_id');
+  assert.strictEqual(tied[2].window_id, 8);
+  const again = S.rankCandidates([same, narrow, wide], { transcript: 'hello', now });
+  assert.deepStrictEqual(again.map((w) => w.window_id), tied.map((w) => w.window_id));
+
+  // "ios" must not match a window named something that merely contains those letters.
+  const cadsynq = {
+    window_id: 3, app: 'cadsynq', title: 'editor', pid: 6,
+    bounds: { x: 0, y: 0, w: 100, h: 100 }, layer: 0, display_id: 1,
+    focused_at: null, frontmost: false,
+  };
+  const noSub = S.rankCandidates([cadsynq], { transcript: 'open ios settings', now });
+  assert.ok(!noSub[0].why.some((w) => w.startsWith('named:')), 'no substring false friend');
+  pass('ranking: named > visited > frontmost, both apps kept, stable tie-break');
+}
+
+function testCoordinates() {
+  const main = { id: '1', bounds: { x: 0, y: 0, w: 1470, h: 956 }, scale: 2 };
+  const right = { id: '2', bounds: { x: 1470, y: 0, w: 1920, h: 1080 }, scale: 2 };
+  const left = { id: '3', bounds: { x: -1920, y: -40, w: 1920, h: 1080 }, scale: 1 };
+  const displays = [main, right, left];
+
+  assert.strictEqual(S.displayForPoint({ x: 1500, y: 10 }, displays).id, '2');
+  assert.strictEqual(S.displayForPoint({ x: -100, y: 10 }, displays).id, '3');
+  assert.strictEqual(S.displayForPoint({ x: 10, y: 10 }, displays).id, '1');
+  assert.strictEqual(S.displayForPoint({ x: 9000, y: 10 }, displays), null);
+  // Shared edge belongs to the display on the right (half-open).
+  assert.strictEqual(S.displayForPoint({ x: 1470, y: 10 }, displays).id, '2');
+
+  const pt = { x: 1500, y: 40 };
+  const local = S.toDisplayLocal(pt, right);
+  assert.deepStrictEqual(local, { x: 30, y: 40 });
+  assert.deepStrictEqual(S.toGlobal(local, right), pt);
+
+  const neg = { x: -1900, y: 20 };
+  const negLocal = S.toDisplayLocal(neg, left);
+  assert.deepStrictEqual(negLocal, { x: 20, y: 60 });
+  assert.deepStrictEqual(S.toGlobal(negLocal, left), neg);
+
+  const doubled = S.pointsToPixels({ x: 10, y: 20, w: 100, h: 50 }, main);
+  assert.deepStrictEqual(
+    { x: doubled.x, y: doubled.y, w: doubled.w, h: doubled.h, scale: doubled.scale },
+    { x: 20, y: 40, w: 200, h: 100, scale: 2 },
+  );
+  const oneX = { ...main, scale: 1 };
+  const ident = S.pointsToPixels({ x: 10, y: 20, w: 100, h: 50 }, oneX);
+  assert.deepStrictEqual(
+    { x: ident.x, y: ident.y, w: ident.w, h: ident.h },
+    { x: 10, y: 20, w: 100, h: 50 },
+  );
+  // Secondary origin maps to pixel (0, 0), not global*scale.
+  const origin = S.pointsToPixels({ x: 1470, y: 0, w: 10, h: 10 }, right);
+  assert.strictEqual(origin.x, 0);
+  assert.strictEqual(origin.y, 0);
+  assert.strictEqual(origin.w, 20);
+  assert.strictEqual(origin.h, 20);
+  pass('coordinates: non-zero and negative origins, off-screen null, 2× vs 1× pixels');
+}
+
+function testBudget() {
+  const windows = [];
+  const bytes = {};
+  for (let i = 1; i <= 25; i += 1) {
+    windows.push({ window_id: i, width_px: 4000, height_px: 3000 });
+    bytes[i] = 20_000_000;
+  }
+  const plan = S.planBudget({
+    windows,
+    max_b64_chars: S.MAX_B64_CHARS,
+    edges: S.CAP_EDGES,
+    frame_bytes_by_window: bytes,
+  });
+  assert.strictEqual(plan.dropped, 0, 'no window is dropped');
+  assert.strictEqual(plan.windows.length, 25);
+  assert.strictEqual(plan.images, 25);
+  assert.strictEqual(plan.fits, false);
+  assert.strictEqual(plan.resolution, 'over_budget');
+  const edges = plan.degrade_steps.filter((s) => s.edge != null).map((s) => s.edge);
+  assert.deepStrictEqual(edges, S.CAP_EDGES.slice());
+  assert.ok(plan.total_b64_chars > S.MAX_B64_CHARS);
+
+  const text = S.planBudget({
+    windows,
+    max_b64_chars: S.MAX_B64_CHARS,
+    edges: S.CAP_EDGES,
+    frame_bytes_by_window: bytes,
+    text_only: true,
+  });
+  assert.strictEqual(text.resolution, 'text_only');
+  assert.strictEqual(text.images, 0);
+  assert.strictEqual(text.total_b64_chars, 0);
+  assert.strictEqual(text.dropped, 0);
+  assert.strictEqual(text.fits, true);
+
+  // A single small frame fits native and does not walk the ladder past the native step.
+  const small = S.planBudget({
+    windows: [{ window_id: 1, width_px: 800, height_px: 600 }],
+    frame_bytes_by_window: { 1: 1000 },
+    max_b64_chars: S.MAX_B64_CHARS,
+    edges: S.CAP_EDGES,
+  });
+  assert.strictEqual(small.resolution, 'native');
+  assert.strictEqual(small.fits, true);
+  assert.strictEqual(small.dropped, 0);
+  assert.strictEqual(small.images, 1);
+  pass('budget: 25 windows dropped===0, honest fits:false, text_only sends 0 images');
+}
+
+function testBuildCardShape() {
+  const gate = S.assessRelevance({
+    transcript: 'what is this',
+    pointer: { moved: false, dwells: [] },
+  });
+  assert.strictEqual(gate.reason, 'deictic');
+  const budget = S.planBudget({ text_only: true, windows: [{ window_id: 1 }] });
+  const card = S.buildCard({
+    gate,
+    windows: [{ window_id: 1, app: 'Preview', pixels_needed: false }],
+    displays: [],
+    cursor: { x: 1, y: 2, display_id: 1 },
+    pointer_path: { moved: false, dwells: [], clicks: 0 },
+    capture: { frames: [{ window_id: 1 }], crops: [{ kind: 'crop' }] },
+    budget,
+    now: 42,
+  });
+  assert.strictEqual(card.v, 1);
+  assert.strictEqual(card.kind, 'screen_context');
+  assert.strictEqual(card.resolution, 'text_only');
+  assert.strictEqual(card.frames.length, 0, 'text path attaches no frames');
+  assert.strictEqual(card.crops.length, 0, 'a crop is not sent without a full frame');
+  assert.strictEqual(card.captured_at_ms, 42);
+
+  const tokens = S.estimateVisionTokens(2940, 1912);
+  assert.ok(tokens.openai_tokens > 85);
+  assert.ok(tokens.width <= 2048 && tokens.height <= 2048);
+  assert.strictEqual(tokens.patch_tokens, Math.ceil(tokens.width / 28) * Math.ceil(tokens.height / 28));
+  pass('buildCard: v=1, text_only has no frames/crops; vision-token estimate resizes the long edge');
+}
+
+function stubPng(w, h) {
+  const b = Buffer.alloc(32);
+  b[0] = 0x89; b[1] = 0x50; b[2] = 0x4e; b[3] = 0x47;
+  b[4] = 0x0d; b[5] = 0x0a; b[6] = 0x1a; b[7] = 0x0a;
+  b.writeUInt32BE(w, 16);
+  b.writeUInt32BE(h, 20);
+  return b;
+}
+
+/** Fake child_process.spawn. `handler` decides the exit and may write the output file. */
+function fakeSpawn(handler) {
+  const calls = [];
+  const spawn = (cmd, args) => {
+    calls.push({ cmd, args: [...args] });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    Promise.resolve().then(async () => {
+      let r = {};
+      try {
+        r = (await handler(cmd, [...args])) || {};
+      } catch (err) {
+        child.emit('error', err);
+        return;
+      }
+      if (r.stdout) child.stdout.emit('data', r.stdout);
+      if (r.stderr) child.stderr.emit('data', r.stderr);
+      child.emit('close', r.code == null ? 0 : r.code);
+    });
+    return child;
+  };
+  spawn.calls = calls;
+  return spawn;
+}
+
+function testPixelScaleIsNotRetina() {
+  // 250 px / 100 pt = 2.5. A hardcoded Retina 2 would map x=25 to 12.5, not 10.
+  const scale = S.captureScale(250, 100);
+  assert.strictEqual(scale, 2.5);
+  const boxes = S.pixelBoxesToGlobal(
+    [{ text: 'Slack', x: 25, y: 50, w: 10, h: 5, conf: 0.8 }],
+    { x: 100, y: 200, w: 100, h: 50 },
+    scale,
+  );
+  assert.strictEqual(boxes[0].x, 110);
+  assert.strictEqual(boxes[0].y, 220);
+  assert.strictEqual(boxes[0].w, 4);
+  assert.strictEqual(boxes[0].h, 2);
+  assert.strictEqual(boxes[0].text, 'Slack');
+  assert.strictEqual(S.captureMatchesBounds(160, 80, { w: 80, h: 40 }), true);
+  assert.strictEqual(S.captureMatchesBounds(2940, 1682, { w: 209, h: 20 }), false);
+  assert.strictEqual(S.captureMatchesBounds(100, 400, { w: 100, h: 40 }), false);
+  pass('own-window scale is png_width/bounds.width, not a Retina factor');
+}
+
+async function testCollectorDiscardPoint1() {
+  let enumerated = 0;
+  let ocrCalls = 0;
+  let captures = 0;
+  const spawn = fakeSpawn(() => { captures += 1; return { code: 1 }; });
+  const c = S.createScreenContextCollector({
+    now: () => 5000,
+    preWakeMs: 3000,
+    cursor: async () => ({ x: 3, y: 4, display_id: 1 }),
+    listWindows: async () => { enumerated += 1; return []; },
+    ocrImage: async () => { ocrCalls += 1; return { boxes: [] }; },
+    spawn,
+    displays: async () => [],
+  });
+  c.startPreWake();
+  await c.samplePointer();
+  c.onWake();
+  const { gate, card } = await c.onUtteranceEnd('what is 12 times 12');
+  assert.strictEqual(gate.screen_related, false);
+  assert.strictEqual(card, S.NO_SCREEN_DATA_CARD);
+  assert.strictEqual(enumerated, 0);
+  assert.strictEqual(ocrCalls, 0);
+  assert.strictEqual(captures, 0);
+  assert.ok(c.stats().discards >= 1);
+  pass('collector: unrelated utterance never enumerates, OCRs, or captures (discard point 1)');
+}
+
+async function testCollectorTextAndPixels() {
+  const win = {
+    window_id: 7, app: 'Preview', title: 'notes', pid: 4,
+    bounds: { x: 100, y: 200, w: 100, h: 50 }, layer: 0, display_id: 1,
+    focused_at: 9000, frontmost: true,
+  };
+  const longText = 'hello from the bottom left of the page, readable without pixels';
+  assert.ok(longText.length >= S.TEXT_ENOUGH_CHARS);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-sc-test-'));
+  const spawn = fakeSpawn((cmd, args) => {
+    assert.strictEqual(cmd, 'screencapture');
+    const file = args[args.length - 1];
+    if (args.includes('-l')) {
+      fs.writeFileSync(file, stubPng(250, 125));
+      return { code: 0 };
+    }
+    return { code: 1, stderr: 'region should not run when -l works' };
+  });
+  const c = S.createScreenContextCollector({
+    now: () => 10_000,
+    tmpdir: tmp,
+    spawn,
+    displays: async () => [{ id: 1, name: 'Main', main: true, bounds: { x: 0, y: 0, w: 200, h: 200 }, scale: 2 }],
+    cursor: async () => ({ x: 1, y: 1, display_id: 1 }),
+    listWindows: async () => [win],
+    ocrImage: async (info) => {
+      assert.strictEqual(info.source, 'window');
+      assert.strictEqual(info.width_px, 250);
+      return {
+        width_px: 250,
+        height_px: 125,
+        boxes: [{ text: longText, x: 25, y: 50, w: 10, h: 5, conf: 0.9 }],
+      };
+    },
+    capture: async () => { throw new Error('text-only must not hold a frame'); },
+    ax: async () => [],
+  });
+  c.onWake();
+  const { card } = await c.onUtteranceEnd('what does this say');
+  assert.strictEqual(card.resolution, 'text_only');
+  assert.strictEqual(card.budget.images, 0);
+  assert.strictEqual(card.frames.length, 0);
+  assert.strictEqual(c.stats().bytes_captured, 0);
+  assert.strictEqual(card.windows[0].ocr_source, 'window');
+  assert.strictEqual(card.windows[0].pixels_needed, false);
+  // 250/100 = 2.5, not the display scale of 2. Origin is the window, not the display.
+  assert.strictEqual(card.windows[0].ocr[0].x, 110);
+  assert.strictEqual(card.windows[0].ocr[0].y, 220);
+  assert.ok(card.windows[0].ocr[0].text.includes('bottom left'));
+  const own = spawn.calls.filter((c) => c.args.includes('-l'));
+  assert.strictEqual(own.length, 1);
+  assert.ok(own[0].args.includes('-o'));
+  assert.ok(own[0].args.includes('7'));
+  assert.strictEqual(spawn.calls.filter((c) => c.args.includes('-R')).length, 0);
+  assert.strictEqual(fs.readdirSync(tmp).length, 0, 'capture temp file is unlinked');
+  fs.rmSync(tmp, { recursive: true, force: true });
+
+  // Move, then dwell, so a crop is additive — and is never the only frame.
+  // The window frame itself comes from -l, not from this crop capture.
+  const crops = [];
+  let tick = 19_000;
+  const cursors = [
+    { x: 0, y: 0, display_id: 1 },
+    { x: 300, y: 20, display_id: 1 },
+    { x: 301, y: 20, display_id: 1 },
+  ];
+  let n = 0;
+  const spawnPx = fakeSpawn((cmd, args) => {
+    assert.strictEqual(cmd, 'screencapture');
+    fs.writeFileSync(args[args.length - 1], stubPng(250, 125));
+    return { code: 0 };
+  });
+  const c3 = S.createScreenContextCollector({
+    now: () => tick,
+    spawn: spawnPx,
+    displays: async () => [{ id: 1, name: 'Main', main: true, bounds: { x: 0, y: 0, w: 400, h: 300 }, scale: 2 }],
+    cursor: async () => cursors[Math.min(n, cursors.length - 1)],
+    listWindows: async () => [win],
+    ocrImage: async () => ({ width_px: 250, height_px: 125, boxes: [] }),
+    ax: async () => [],
+    capture: async (rect) => {
+      crops.push({ ...rect });
+      return { buffer: stubPng(40, 30) };
+    },
+  });
+  c3.startPreWake();
+  await c3.samplePointer();
+  n = 1;
+  tick = 19_200;
+  await c3.samplePointer();
+  n = 2;
+  tick = 19_700;
+  await c3.samplePointer();
+  tick = 20_000;
+  c3.onWake();
+  const out = await c3.onUtteranceEnd('what does this say');
+  assert.strictEqual(out.gate.screen_related, true);
+  assert.notStrictEqual(out.card.resolution, 'text_only');
+  assert.strictEqual(out.card.windows[0].ocr_source, 'window');
+  assert.ok(out.card.frames.length >= 1);
+  assert.ok(out.card.frames.every((f) => f.kind === 'window'));
+  assert.strictEqual(out.card.frames[0].pixels_source, 'window');
+  assert.ok(!out.card.frames.some((f) => f.kind === 'crop'));
+  assert.ok(spawnPx.calls.some((call) => call.args.includes('-l') && call.args.includes('-o')));
+  if (out.card.crops.length) {
+    assert.ok(out.card.frames.length >= 1, 'crop is never the only image');
+    assert.ok(out.card.crops.every((c) => c.additive === true && c.pixels_source === 'composite'));
+    assert.ok(crops.length >= 1);
+    assert.notDeepStrictEqual(crops[0], win.bounds, 'the crop capture is not a second copy of the window');
+  }
+  const released = await c3.release();
+  assert.strictEqual(released.frames[0].pixels_source, 'window');
+  assert.ok(released.frames[0].data, 'release is what produces base64');
+  assert.strictEqual(Buffer.from(released.frames[0].data, 'base64').length, released.frames[0].bytes);
+  c3.discard();
+  c3.discard();
+  assert.strictEqual(c3.peek(), null);
+  pass('collector: own-window OCR; text-only holds no frame; pixels_source window; release base64; discard idempotent');
+}
+
+async function testWindowCaptureFallback() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-sc-fb-'));
+  const windows = [
+    {
+      window_id: 11, app: 'Safari', title: 'a', pid: 1,
+      bounds: { x: 0, y: 0, w: 80, h: 40 }, layer: 0, display_id: 1,
+      focused_at: 9_000, frontmost: true,
+    },
+    {
+      window_id: 22, app: 'Slack', title: 'b', pid: 2,
+      bounds: { x: 0, y: 0, w: 80, h: 40 }, layer: 0, display_id: 1,
+      focused_at: 8_000, frontmost: false,
+    },
+    {
+      window_id: 33, app: 'Notes', title: 'c', pid: 3,
+      bounds: { x: 0, y: 0, w: 80, h: 40 }, layer: 0, display_id: 1,
+      focused_at: 7_000, frontmost: false,
+    },
+  ];
+  const spawn = fakeSpawn((cmd, args) => {
+    const file = args[args.length - 1];
+    const id = args[args.indexOf('-l') + 1];
+    if (args.includes('-l') && id === '11') {
+      fs.writeFileSync(file, stubPng(160, 80));
+      return { code: 0 };
+    }
+    if (args.includes('-l')) {
+      fs.writeFileSync(file, Buffer.alloc(0));
+      return { code: 0 };
+    }
+    if (args.includes('-R') && args.some((a) => String(a).startsWith('0,0,80'))) {
+      // Slack falls back. Notes' region capture fails too.
+      const calls = spawn.calls.filter((c) => c.args.includes('-R'));
+      if (calls.length <= 1) {
+        fs.writeFileSync(file, stubPng(160, 80));
+        return { code: 0 };
+      }
+      return { code: 1, stderr: 'region capture failed' };
+    }
+    return { code: 1, stderr: 'unexpected screencapture' };
+  });
+  const seen = [];
+  const c = S.createScreenContextCollector({
+    now: () => 10_000,
+    tmpdir: tmp,
+    spawn,
+    displays: async () => [{ id: 1, scale: 2, bounds: { x: 0, y: 0, w: 200, h: 200 } }],
+    cursor: async () => ({ x: 1, y: 1, display_id: 1 }),
+    listWindows: async () => windows,
+    ocrImage: async (info) => {
+      seen.push(info.source);
+      const text = info.source === 'window'
+        ? 'safari own pixels enough text to skip a frame entirely here'
+        : 'slack composite pixels enough text to skip a frame entirely here';
+      return {
+        width_px: 160,
+        height_px: 80,
+        boxes: [{ text, x: 0, y: 0, w: 40, h: 10, conf: 1 }],
+      };
+    },
+    ax: async () => [],
+  });
+  c.onWake();
+  const { card } = await c.onUtteranceEnd('what does this say');
+  assert.strictEqual(card.windows.length, 3, 'one failed window does not drop the card');
+  const byApp = Object.fromEntries(card.windows.map((w) => [w.app, w]));
+  assert.strictEqual(byApp.Safari.ocr_source, 'window');
+  assert.strictEqual(byApp.Slack.ocr_source, 'composite');
+  assert.strictEqual(byApp.Notes.ocr_source, null);
+  assert.ok(String(byApp.Notes.ocr_error || '').length > 0);
+  assert.ok(byApp.Safari.ocr[0].text.includes('safari'));
+  assert.ok(byApp.Slack.ocr[0].text.includes('slack'));
+  assert.notStrictEqual(byApp.Safari.ocr[0].text, byApp.Slack.ocr[0].text);
+  assert.deepStrictEqual(seen, ['window', 'composite']);
+  const lFor = (id) => spawn.calls.filter((call) => call.args.includes('-l') && call.args.includes(String(id)));
+  assert.strictEqual(lFor(11).length, 1);
+  assert.ok(lFor(11)[0].args.includes('-o'));
+  assert.strictEqual(lFor(22).length, 1, 'Slack tried -l before -R');
+  assert.strictEqual(lFor(33).length, 1, 'Notes tried -l before giving up');
+  assert.strictEqual(fs.readdirSync(tmp).length, 0);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('collector: -l own pixels, empty -l falls back to -R, a double failure degrades that window only');
+}
+
+async function testPreWakeTail() {
+  let t = 0;
+  const c = S.createScreenContextCollector({
+    now: () => t,
+    preWakeMs: 3000,
+    cursor: async () => ({ x: t, y: 1, display_id: 1 }),
+    listWindows: async () => { throw new Error('should not enumerate'); },
+  });
+  c.startPreWake();
+  t = 0;
+  await c.samplePointer();
+  t = 1000;
+  await c.samplePointer();
+  t = 4000;
+  await c.samplePointer();
+  t = 5000;
+  const wake = c.onWake();
+  assert.strictEqual(wake.samples, 1, 'only the sample inside the 3s pre-wake tail is kept');
+  const { card } = await c.onUtteranceEnd('capital of france');
+  assert.strictEqual(card, S.NO_SCREEN_DATA_CARD);
+  pass('pre-wake ring keeps the tail and drops older samples');
+}
+
+(async () => {
+  testGateNone();
+  testDeicticWords();
+  testMotionOnly();
+  testDwellWeight();
+  testRanking();
+  testCoordinates();
+  testBudget();
+  testBuildCardShape();
+  testPixelScaleIsNotRetina();
+  await testCollectorDiscardPoint1();
+  await testCollectorTextAndPixels();
+  await testWindowCaptureFallback();
+  await testPreWakeTail();
+  console.log(`\n${passed} passed`);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

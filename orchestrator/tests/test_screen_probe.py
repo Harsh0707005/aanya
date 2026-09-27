@@ -1,0 +1,234 @@
+"""Pure geometry + the screen_probe CLI contract. No real display."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+
+from orchestrator import screen_probe as sp
+
+
+MAIN = {
+    "id": 1,
+    "name": "Main",
+    "main": True,
+    "bounds": {"x": 0, "y": 0, "w": 1470, "h": 956},
+    "scale": 2,
+}
+RIGHT = {
+    "id": 2,
+    "name": "Right",
+    "main": False,
+    "bounds": {"x": 1470, "y": 0, "w": 1920, "h": 1080},
+    "scale": 2,
+}
+LEFT = {
+    "id": 3,
+    "name": "Left",
+    "main": False,
+    "bounds": {"x": -1920, "y": 0, "w": 1920, "h": 1080},
+    "scale": 1,
+}
+DISPLAYS = [MAIN, RIGHT, LEFT]
+
+
+def _raw(window_id, pid, app, title, layer, bounds):
+    return {
+        "window_id": window_id,
+        "pid": pid,
+        "app": app,
+        "title": title,
+        "layer": layer,
+        "bounds": bounds,
+    }
+
+
+def test_normalise_bounds_cg_dict_and_zero_area():
+    assert sp.normalise_bounds({"X": 10, "Y": -20, "Width": 30, "Height": 40}) == {
+        "x": 10.0, "y": -20.0, "w": 30.0, "h": 40.0,
+    }
+    assert sp.normalise_bounds({"x": 1, "y": 2, "w": 3, "h": 4})["w"] == 3.0
+    assert sp.normalise_bounds({"X": 0, "Y": 0, "Width": 0, "Height": 10}) is None
+    assert sp.normalise_bounds({"x": 0, "y": 0, "w": 5, "h": 0}) is None
+    assert sp.normalise_bounds(None) is None
+
+
+def test_layer_and_chrome_filter():
+    ok = {"x": 0, "y": 0, "w": 10, "h": 10}
+    assert sp.is_layer0_window(0, ok, "Safari") is True
+    assert sp.is_layer0_window(25, ok, "Window Server") is False
+    assert sp.is_layer0_window(20, ok, "Dock") is False
+    assert sp.is_layer0_window(0, ok, "Window Server") is False
+    assert sp.is_layer0_window(0, ok, "Dock") is False
+    assert sp.is_layer0_window(0, {"x": 0, "y": 0, "w": 0, "h": 10}, "Notes") is False
+    assert sp.is_layer0_window(0, None, "Notes") is False
+
+
+def test_display_assignment_secondary_and_negative():
+    right_win = {"x": 1470, "y": 10, "w": 200, "h": 100}
+    assert sp.display_id_for_centre(right_win, DISPLAYS) == 2
+    left_win = {"x": -1800, "y": 10, "w": 200, "h": 100}
+    assert sp.display_id_for_centre(left_win, DISPLAYS) == 3
+    assert sp.display_id_for_centre({"x": 10, "y": 10, "w": 100, "h": 80}, DISPLAYS) == 1
+    assert sp.display_id_for_centre({"x": 8000, "y": 10, "w": 50, "h": 50}, DISPLAYS) is None
+    assert sp.display_id_for_point(1470, 10, DISPLAYS) == 2
+    assert sp.display_id_for_point(-0.1, 10, DISPLAYS) == 3
+
+
+def test_backing_scale_wins_when_cg_pixels_equal_points():
+    # Measured on this Mac: CGDisplayPixelsWide == point width (1470),
+    # while screencapture of that region is 2940 px (backingScaleFactor 2).
+    geo = sp.display_pixel_geometry(1470, 956, 1470, 956, 2.0)
+    assert geo["scale"] == 2.0
+    assert geo["scale_from_cg_pixels"] == 1.0
+    assert geo["pixels"] == {"w": 2940, "h": 1912}
+    assert geo["cg_pixels"] == {"w": 1470, "h": 956}
+    fallback = sp.display_pixel_geometry(1920, 1080, 1920, 1080, None)
+    assert fallback["scale"] == 1.0
+    assert fallback["pixels"]["w"] == 1920
+
+
+def test_points_to_pixels_scale_and_negative_origin():
+    local = {"x": 10, "y": 20, "w": 100, "h": 50}
+    pix = sp.points_to_pixels(local, MAIN)
+    assert pix == {"x": 20, "y": 40, "w": 200, "h": 100, "scale": 2.0}
+    one = dict(MAIN, scale=1)
+    assert sp.points_to_pixels(local, one) == {"x": 10, "y": 20, "w": 100, "h": 50, "scale": 1.0}
+    at_origin = {"x": -1920, "y": 0, "w": 10, "h": 8}
+    origin_px = sp.points_to_pixels(at_origin, LEFT)
+    assert origin_px["x"] == 0
+    assert origin_px["y"] == 0
+    assert origin_px["w"] == 10
+    assert origin_px["h"] == 8
+    assert origin_px["scale"] == 1.0
+    right_origin = sp.points_to_pixels({"x": 1470, "y": 0, "w": 10, "h": 10}, RIGHT)
+    assert right_origin["x"] == 0 and right_origin["w"] == 20
+
+
+def test_build_window_records_filters_and_does_not_cap():
+    raw = [
+        _raw(1, 10, "Safari", "Tab", 0, {"X": 0, "Y": 0, "Width": 800, "Height": 600}),
+        _raw(2, 11, "Dock", "Dock", 0, {"X": 0, "Y": 900, "Width": 1470, "Height": 56}),
+        _raw(3, 12, "Window Server", "Menubar", 25, {"X": 0, "Y": 0, "Width": 1470, "Height": 24}),
+        _raw(4, 13, "Ghost", "", 0, {"X": 0, "Y": 0, "Width": 0, "Height": 10}),
+        _raw(5, 14, "Slack", "general", 0, {"X": 1600, "Y": 40, "Width": 400, "Height": 300}),
+    ]
+    for i in range(30):
+        raw.append(_raw(
+            100 + i, 50, "Notes", f"n{i}", 0,
+            {"x": 10, "y": 10, "w": 40, "h": 40},
+        ))
+    out = sp.build_window_records(raw, DISPLAYS, frontmost_pid=10, now_ms=5_000_000, focused_bounds=None)
+    ids = [w["window_id"] for w in out]
+    assert 2 not in ids and 3 not in ids and 4 not in ids
+    assert 1 in ids and 5 in ids
+    assert sum(1 for w in out if w["app"] == "Notes") == 30
+    front = [w for w in out if w["frontmost"]]
+    assert len(front) == 1 and front[0]["window_id"] == 1
+    assert front[0]["focused_at"] == 5_000_000
+    slack = next(w for w in out if w["window_id"] == 5)
+    assert slack["display_id"] == 2
+    assert slack["layer"] == 0
+    assert out[0]["focused_at"] == 5_000_000
+    assert out[1]["focused_at"] == 5_000_000 - 1000
+
+
+def test_focused_at_ax_override():
+    windows = sp.build_window_records(
+        [
+            _raw(1, 10, "Safari", "a", 0, {"x": 0, "y": 0, "w": 100, "h": 100}),
+            _raw(2, 11, "Slack", "b", 0, {"x": 200, "y": 0, "w": 100, "h": 100}),
+        ],
+        [MAIN],
+        frontmost_pid=10,
+        now_ms=9_000,
+        focused_bounds={"x": 200, "y": 0, "w": 100, "h": 100},
+    )
+    by_id = {w["window_id"]: w for w in windows}
+    assert by_id[2]["focused_at"] == 9_000
+    assert by_id[1]["focused_at"] == 8_000
+    assert by_id[1]["frontmost"] is True
+
+
+def test_run_request_contract(monkeypatch):
+    monkeypatch.setattr(sp, "read_displays", lambda: [MAIN, LEFT])
+    monkeypatch.setattr(sp, "read_cursor", lambda: {"x": -100.0, "y": 10.0, "display_id": 3})
+    monkeypatch.setattr(sp, "read_raw_windows", lambda: [
+        _raw(1, 10, "Safari", "Tab", 0, {"X": 0, "Y": 0, "Width": 200, "Height": 100}),
+        _raw(9, 1, "Dock", "Dock", 20, {"X": 0, "Y": 0, "Width": 100, "Height": 40}),
+    ])
+    monkeypatch.setattr(sp, "read_frontmost_pid", lambda: 10)
+    monkeypatch.setattr(sp, "read_focused_bounds", lambda pid: None)
+    monkeypatch.setattr(sp.time, "time", lambda: 1000.0)
+
+    displays = sp.run_request({"op": "displays"})
+    assert displays[0]["id"] == 1
+    assert displays[1]["bounds"]["x"] == -1920
+
+    cursor = sp.run_request({"op": "cursor"})
+    assert cursor["display_id"] == 3
+
+    windows = sp.run_request({"op": "windows"})
+    assert isinstance(windows, list)
+    assert [w["window_id"] for w in windows] == [1]
+    assert windows[0]["frontmost"] is True
+    assert windows[0]["focused_at"] == 1_000_000
+    assert "bounds" in windows[0] and set(windows[0]["bounds"]) == {"x", "y", "w", "h"}
+
+    monkeypatch.setattr(sp, "read_ax", lambda pid, depth=4: {"trusted": False})
+    assert sp.run_request({"op": "ax", "pid": 10, "depth": 3}) == {"trusted": False}
+
+    monkeypatch.setattr(sp, "ocr_region", lambda region: [{"text": "Hi", "x": region["x"]}])
+    boxes = sp.run_request({"op": "ocr", "region": {"x": 5, "y": 6, "w": 7, "h": 8}})
+    assert boxes == [{"text": "Hi", "x": 5}]
+    err = sp.run_request({"op": "ocr"})
+    assert "error" in err
+
+    monkeypatch.setattr(sp, "read_displays", lambda: [MAIN])
+    info = sp.run_request({"op": "selftest"})
+    assert info["scale"] == 2
+    assert info["point_size"]["w"] == 1470
+    assert info["display_count"] == 1
+    assert "region" in info["ocr_fullscreen_note"]
+
+    assert "error" in sp.run_request({"op": "nope"})
+    assert "error" in sp.run_request(["not", "an", "object"])
+    assert "error" in sp.run_request(None)
+
+
+def test_ocr_png_is_pixel_space_and_does_not_invent_a_scale(monkeypatch, tmp_path):
+    missing = sp.run_request({"op": "ocr_png"})
+    assert "error" in missing
+    empty = tmp_path / "empty.png"
+    empty.write_bytes(b"")
+    assert "error" in sp.ocr_png(str(empty))
+    garbage = tmp_path / "nope.png"
+    garbage.write_bytes(b"not a png")
+    failed = sp.ocr_png(str(garbage))
+    assert "error" in failed
+
+    monkeypatch.setattr(sp, "ocr_png", lambda path: {
+        "width_px": 200,
+        "height_px": 100,
+        "boxes": [{"text": "Slack", "x": 10.0, "y": 20.0, "w": 30.0, "h": 8.0}],
+    })
+    out = sp.run_request({"op": "ocr_png", "path": str(garbage)})
+    assert out["width_px"] == 200
+    assert out["boxes"][0]["x"] == 10.0
+    assert "scale" not in out
+
+
+def test_main_reports_bad_json_in_band(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("not json"))
+    assert sp.main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "error" in payload
+
+
+def test_main_round_trip(monkeypatch, capsys):
+    monkeypatch.setattr(sp, "read_displays", lambda: [MAIN])
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"op":"displays"}'))
+    assert sp.main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload[0]["name"] == "Main"
