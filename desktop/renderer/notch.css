@@ -139,6 +139,17 @@ body:focus, *:focus {
   50% { opacity: 0.95; }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .listen-pill,
+  .dot,
+  .vol-warn {
+    animation: none;
+  }
+  .listen-pill { opacity: 0.7; }
+  .dot { opacity: 0.9; }
+  .vol-warn { opacity: 1; }
+}
+
 .tool-label {
   font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
   font-size: 8px;

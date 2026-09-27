@@ -49,6 +49,7 @@
     'notice',
     'notice_done',
     'unavailable',
+    'working',
   ]);
 
   // Shared pure logic (loaded as a plain <script> before this file). The
@@ -250,6 +251,7 @@
     if (!KNOWN_PHASES.has(next)) return;
     const prev = phase;
     phase = next;
+    if (notchEl) notchEl.dataset.phase = phase;
 
     if (next === 'idle' || next === 'notice_done') {
       toolName = '';
@@ -281,18 +283,17 @@
       return;
     }
 
-    if (next === 'processing') {
+    if (next === 'processing' || next === 'working') {
+      // Dots only. Never a worker title, tool name, or "working — …" line —
+      // that text is internal and it overflowed the notch.
       stopDecay();
       bars = new Array(N_BARS).fill(0);
+      toolName = '';
       showScene('processing');
       paintVolumeWarning();
       if (toolLabel) {
-        if (toolName) {
-          toolLabel.textContent = ('working — ' + toolName).slice(0, 42);
-          toolLabel.hidden = false;
-        } else {
-          toolLabel.hidden = true;
-        }
+        toolLabel.textContent = '';
+        toolLabel.hidden = true;
       }
       setTargetHeight(H_COMPACT);
       return;
@@ -338,7 +339,7 @@
   function onNotice(text) {
     noticeToken += 1;
     const token = noticeToken;
-    if (noticeLabel) noticeLabel.textContent = String(text || '').slice(0, 40);
+    if (noticeLabel) noticeLabel.textContent = NotchCopy.summarize(String(text || ''));
     renderPhase('notice');
     clearNoticeTimer();
     noticeTimer = setTimeout(() => {
@@ -402,11 +403,8 @@
       return;
     }
     if (kind === 'tool') {
-      toolName = String(data.name || '').replace(/_/g, ' ');
-      if (phase === 'processing' && toolLabel) {
-        toolLabel.textContent = ('working — ' + toolName).slice(0, 42);
-        toolLabel.hidden = !toolName;
-      }
+      // Ignored on purpose. Tool names and raw streamed lines are not for
+      // the notch. Work-in-flight is the dots indicator (processing / working).
       return;
     }
     if (kind === 'answer') {
@@ -421,14 +419,8 @@
       return;
     }
     if (kind === 'task') {
-      const detail = String(data.title || data.detail || '');
-      if (detail && phase === 'processing') {
-        toolName = detail.slice(0, 40);
-        if (toolLabel) {
-          toolLabel.textContent = ('working — ' + toolName).slice(0, 42);
-          toolLabel.hidden = false;
-        }
-      }
+      // Task titles are internal. The engine drives a `working` phase for
+      // as long as background work is in flight; this surface only shows dots.
       return;
     }
     // Unknown kinds — ignore silently.

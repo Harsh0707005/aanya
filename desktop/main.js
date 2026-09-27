@@ -1387,7 +1387,18 @@ function startWs() {
         handleSessionExpired();
       }
     },
-    onEvent: (ev) => sendToRenderer('ws:event', ev),
+    onEvent: (ev) => {
+      sendToRenderer('ws:event', ev);
+      // The notch is a separate renderer. /ws task lifecycle has to reach
+      // the voice engine (which owns /speak), not only the chat window.
+      try {
+        if (notchController && typeof notchController.ingestWs === 'function') {
+          notchController.ingestWs(ev);
+        }
+      } catch {
+        /* ignore */
+      }
+    },
   });
   const st = authManager ? authManager.status() : { mode: 'none' };
   if (st.mode !== 'none' && st.reachable !== false) {

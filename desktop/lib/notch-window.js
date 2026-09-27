@@ -32,6 +32,7 @@ const ACTIVE_PHASES = new Set([
   'muted',
   'keyboard',
   'notice',
+  'working',
 ]);
 
 /**
@@ -41,6 +42,7 @@ function createNotchController(opts = {}) {
   const getEnabled = typeof opts.getEnabled === 'function' ? opts.getEnabled : () => false;
   const isQuitting = typeof opts.isQuitting === 'function' ? opts.isQuitting : () => false;
   const onStatusChange = typeof opts.onStatusChange === 'function' ? opts.onStatusChange : () => {};
+  const startEngine = opts.startEngine !== false;
 
   let win = null;
   let relay = null;
@@ -315,7 +317,7 @@ function createNotchController(opts = {}) {
 
     win.webContents.on('did-finish-load', () => {
       sendStatusToSurface();
-      if (engineState === 'unavailable' && getEnabled()) {
+      if (startEngine && engineState === 'unavailable' && getEnabled()) {
         showInactive();
         try {
           win.webContents.send('notch:voice', {
@@ -389,8 +391,10 @@ function createNotchController(opts = {}) {
       }
       ensureRelay();
       ensureWindow();
-      // Fire-and-forget — never throw into the app.
-      ensureEngine().catch(() => {});
+      if (startEngine) {
+        // Fire-and-forget — never throw into the app.
+        ensureEngine().catch(() => {});
+      }
     } catch {
       /* never throw */
     }
@@ -514,7 +518,22 @@ function createNotchController(opts = {}) {
     }
   }
 
-  return { ensure, destroy, refresh, status };
+  function ingestWs(ev) {
+    if (!engine || typeof engine.ingestWsEvent !== 'function') return;
+    try {
+      const ret = engine.ingestWsEvent(ev);
+      if (ret && typeof ret.then === 'function') ret.catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** Drive the real surface from a test harness. Production uses voice events. */
+  function pushEvent(kind, data) {
+    handleVoiceEvent(kind, data);
+  }
+
+  return { ensure, destroy, refresh, status, ingestWs, pushEvent };
 }
 
 module.exports = { createNotchController };

@@ -15,6 +15,10 @@ const { createWakeScorer, modelsPresent, wakeModelsDir, SAMPLE_RATE } = require(
 const { Endpointer, rms, MAX_UTTERANCE_S, MIN_UTTERANCE_S } = require('./voice-endpointer');
 const { getSystemVolume, lastKnown } = require('./system-volume');
 const settingsLib = require('./settings');
+const {
+  createTurnBook,
+  allTerminal: turnAllTerminal,
+} = require('./voice-announcements');
 
 const BLOCK_SAMPLES = 480; // 30 ms @ 16 kHz
 const ASK_TIMEOUT_MS = 15 * 60 * 1000;
@@ -167,6 +171,9 @@ function createVoiceEngine(opts = {}) {
   let conversationId = null;
   let userDataPath = opts.userDataPath || null;
   let pcmChain = Promise.resolve();
+  let speechChain = Promise.resolve();
+  let turnEpoch = 0;
+  const turns = createTurnBook();
 
   async function enrich(data) {
     const vol = await getSystemVolume().catch(() => lastKnown());
@@ -287,9 +294,129 @@ function createVoiceEngine(opts = {}) {
     return null;
   }
 
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Completion and progress lines wait out an active capture and any audio
+   * already playing. A newer spoken question (higher epoch, still being
+   * captured / answered) is not interrupted or upstaged.
+   */
+  async function waitUntilCanSpeak(meta) {
+    while (!destroyed) {
+      if (utterance || speaking) {
+        await sleep(40);
+        continue;
+      }
+      const mine = meta && meta.epoch ? meta.epoch : 0;
+      const newer = mine && turnEpoch > mine;
+      if (newer && (phase === 'capturing' || phase === 'processing' || phase === 'speaking')) {
+        await sleep(40);
+        continue;
+      }
+      return;
+    }
+  }
+
+  async function playSpeech(text, meta) {
+    const completion = !!(meta && meta.completion);
+    await waitUntilCanSpeak(meta);
+    if (destroyed) return;
+    if (!text) {
+      if (completion) await publish('notice', { text: 'Could not speak the result' });
+      return;
+    }
+    const wavOut = await speak(text);
+    if (!wavOut) {
+      // speak() already published a notice for the HTTP / audio failure.
+      return;
+    }
+    if (!capture) {
+      if (completion) await publish('notice', { text: 'Could not speak the result' });
+      return;
+    }
+    speaking = true;
+    if (scorer) scorer.setSpeaking(true);
+    if (completion) await publish('answer', { text });
+    await setPhase('speaking');
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        speaking = false;
+        if (scorer) scorer.setSpeaking(false);
+        resolve();
+      };
+      const prev = capture._onPlaybackEnded;
+      capture._onPlaybackEnded = () => {
+        if (typeof prev === 'function') prev();
+        done();
+      };
+      try {
+        capture.play(wavOut);
+      } catch {
+        done();
+        return;
+      }
+      setTimeout(done, Math.max(5000, Math.ceil(wavOut.length / 32)));
+    });
+    if (!running || destroyed) return;
+    if (completion) {
+      const stillWorking = turns.turns.some((t) => t.sawTask && !turnAllTerminal(t) && !t.completionQueued);
+      if (phase !== 'capturing' && phase !== 'processing') {
+        await setPhase(stillWorking ? 'working' : 'listening');
+      }
+    }
+  }
+
+  function enqueueSpeech(text, meta) {
+    const run = speechChain.then(() => playSpeech(text, meta));
+    speechChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  function handleTurnDecision(decision) {
+    if (!decision || decision.action === 'ignore' || decision.action === 'tracked'
+      || decision.action === 'ack' || decision.action === 'closed') {
+      return;
+    }
+    if (decision.action === 'progress') {
+      if (decision.text) {
+        enqueueSpeech(decision.text, { progress: true, epoch: decision.turn && decision.turn.epoch });
+      }
+      if (decision.follow) handleTurnDecision(decision.follow);
+      return;
+    }
+    if (decision.action === 'working') {
+      const turn = decision.turn;
+      if (turn) turn.wantWorking = true;
+      if (turn && turn.ackQueued && !speaking
+        && phase !== 'processing' && phase !== 'capturing' && phase !== 'speaking') {
+        setPhase('working').catch(() => {});
+      }
+      return;
+    }
+    if (decision.action === 'complete') {
+      const epoch = decision.turn && decision.turn.epoch;
+      if (decision.text) {
+        enqueueSpeech(decision.text, { completion: true, epoch });
+      } else {
+        publish('notice', { text: 'Could not speak the result' }).catch(() => {});
+        if (phase !== 'capturing' && phase !== 'processing') {
+          setPhase('listening').catch(() => {});
+        }
+      }
+    }
+  }
+
   async function askStream(text) {
     if (!fetchImpl) throw new Error('fetch unavailable');
     const cid = await ensureConversation(text);
+    // Open the turn BEFORE the request so a /ws "started" that races the
+    // SSE tail still belongs to this question.
+    const turn = turns.open(cid, turnEpoch);
     const body = { text, voice: true };
     if (cid) body.conversation_id = cid;
 
@@ -298,113 +425,156 @@ function createVoiceEngine(opts = {}) {
       try { ac.abort(); } catch { /* ignore */ }
     }, ASK_TIMEOUT_MS);
 
-    try {
-      let res = await fetchImpl(`${serverUrl}/ask/stream`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-        },
-        body: JSON.stringify(body),
-        signal: ac.signal,
-      });
+    let settled = false;
+    let resolveAnswer;
+    let rejectAnswer;
+    const answerReady = new Promise((resolve, reject) => {
+      resolveAnswer = resolve;
+      rejectAnswer = reject;
+    });
 
-      if (res.status === 404) {
-        // Fall back to plain /ask
-        res = await fetchImpl(`${serverUrl}/ask`, {
+    const deliver = (value) => {
+      if (settled) return;
+      settled = true;
+      resolveAnswer(value);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      rejectAnswer(err);
+    };
+
+    // The brain keeps /ask/stream open for the whole background-task tail
+    // (server.py _STREAM_TAIL_SECONDS). Speaking must happen on the answer
+    // event itself — awaiting stream close is what made the acknowledgment
+    // arrive only after the worker had already finished. The pump keeps
+    // reading so task events on this stream still update the turn; the
+    // caller is released as soon as the answer is known. Completion speech
+    // comes from those task events and from /ws, not from stream close.
+    const pump = (async () => {
+      try {
+        let res = await fetchImpl(`${serverUrl}/ask/stream`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
-            Accept: 'application/json',
+            Accept: 'text/event-stream',
           },
           body: JSON.stringify(body),
           signal: ac.signal,
         });
+
+        if (res.status === 404) {
+          res = await fetchImpl(`${serverUrl}/ask`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(body),
+            signal: ac.signal,
+          });
+          if (!res.ok) {
+            const t = await res.text().catch(() => '');
+            throw new Error(`/ask ${res.status}: ${t.slice(0, 200)}`);
+          }
+          const j = await res.json();
+          deliver(String((j && (j.answer || j.text || j.response)) || ''));
+          handleTurnDecision(turns.markStreamClosed(turn));
+          return;
+        }
+
+        if (res.status === 401) {
+          const e = new Error('not signed in (brain returned 401)');
+          e.code = 'AUTH';
+          throw e;
+        }
         if (!res.ok) {
           const t = await res.text().catch(() => '');
-          throw new Error(`/ask ${res.status}: ${t.slice(0, 200)}`);
+          throw new Error(`/ask/stream ${res.status}: ${t.slice(0, 200)}`);
         }
-        const j = await res.json();
-        return String((j && (j.answer || j.text || j.response)) || '');
-      }
 
-      if (res.status === 401) {
-        const e = new Error('not signed in (brain returned 401)');
-        e.code = 'AUTH';
-        throw e;
-      }
-      if (!res.ok) {
-        const t = await res.text().catch(() => '');
-        throw new Error(`/ask/stream ${res.status}: ${t.slice(0, 200)}`);
-      }
+        const reader = res.body && res.body.getReader ? res.body.getReader() : null;
+        let answer = '';
 
-      // Parse SSE
-      const reader = res.body && res.body.getReader ? res.body.getReader() : null;
-      let answer = '';
-      let buf = '';
-      if (!reader) {
-        const textBody = await res.text();
-        for (const line of textBody.split('\n')) {
-          if (!line.startsWith('data:')) continue;
-          const raw = line.slice(5).trim();
-          if (!raw || raw === '[DONE]') continue;
-          try {
-            const ev = JSON.parse(raw);
-            if (ev.type === 'activity' || ev.kind === 'activity') {
-              /* keep processing */
-            } else if (ev.type === 'answer' || ev.kind === 'answer') {
-              answer = String(ev.text || ev.answer || '');
-            } else if (ev.type === 'error' || ev.kind === 'error') {
-              throw new Error(ev.message || ev.text || 'brain error');
-            } else if (ev.answer) {
-              answer = String(ev.answer);
-            }
-          } catch (err) {
-            if (err && err.message && !err.message.includes('JSON')) throw err;
+        const takeEvent = (ev) => {
+          const typ = ev.type || ev.kind;
+          if (typ === 'activity') {
+            // Raw worker/tool lines are internal. They used to be published
+            // as the notch's "working — …" label and clipped. The working
+            // surface is a dots indicator; it does not name tools.
+            return;
           }
-        }
-        return answer;
-      }
+          if (typ === 'task') {
+            handleTurnDecision(turns.note(turn, ev, { fromStream: true }));
+            return;
+          }
+          if (typ === 'answer') {
+            answer = String(ev.text || ev.answer || '');
+            deliver(answer);
+            return;
+          }
+          if (typ === 'error') {
+            throw new Error(ev.message || ev.text || ev.error || 'brain error');
+          }
+          if (typ === 'done') {
+            handleTurnDecision(turns.markStreamClosed(turn));
+            return;
+          }
+          if (ev.answer && !answer) {
+            answer = String(ev.answer);
+            deliver(answer);
+          }
+        };
 
-      const dec = new TextDecoder();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) !== -1) {
-          const chunk = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          for (const line of chunk.split('\n')) {
+        if (!reader) {
+          const textBody = await res.text();
+          for (const line of textBody.split('\n')) {
             if (!line.startsWith('data:')) continue;
             const raw = line.slice(5).trim();
-            if (!raw || raw === '[DONE]' || raw.startsWith(':')) continue;
+            if (!raw || raw === '[DONE]') continue;
             let ev;
             try { ev = JSON.parse(raw); } catch { continue; }
-            const typ = ev.type || ev.kind;
-            if (typ === 'activity') {
-              if (ev.text || ev.line) {
-                await publish('tool', { name: String(ev.text || ev.line).slice(0, 120) });
-              }
-            } else if (typ === 'answer') {
-              answer = String(ev.text || ev.answer || '');
-            } else if (typ === 'error') {
-              throw new Error(ev.message || ev.text || 'brain error');
-            } else if (typ === 'done') {
-              /* end */
-            } else if (ev.answer && !answer) {
-              answer = String(ev.answer);
+            takeEvent(ev);
+          }
+          if (!settled) deliver(answer);
+          handleTurnDecision(turns.markStreamClosed(turn));
+          return;
+        }
+
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) !== -1) {
+            const chunk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            for (const line of chunk.split('\n')) {
+              if (!line.startsWith('data:')) continue;
+              const raw = line.slice(5).trim();
+              if (!raw || raw === '[DONE]' || raw.startsWith(':')) continue;
+              let ev;
+              try { ev = JSON.parse(raw); } catch { continue; }
+              takeEvent(ev);
             }
           }
         }
+        if (!settled) deliver(answer);
+        handleTurnDecision(turns.markStreamClosed(turn));
+      } catch (err) {
+        if (!settled) fail(err);
+        handleTurnDecision(turns.markStreamClosed(turn));
+      } finally {
+        clearTimeout(timer);
+        abortControllers.delete(ac);
       }
-      return answer;
-    } finally {
-      clearTimeout(timer);
-      abortControllers.delete(ac);
-    }
+    })();
+    void pump;
+    return answerReady;
   }
 
   async function speak(text) {
@@ -633,6 +803,14 @@ function createVoiceEngine(opts = {}) {
     beginUtterance(result.leadIn, result.peak);
   }
 
+  async function ingestWsEvent(ev) {
+    try {
+      handleTurnDecision(turns.noteWs(ev));
+    } catch {
+      /* a bad frame must not break the socket */
+    }
+  }
+
   async function processUtterance(pcm) {
     if (!pcm || pcm.length < Math.floor(SAMPLE_RATE * MIN_UTTERANCE_S) * 2) {
       await publish('notice', { text: 'heard the wake word but no command' });
@@ -661,6 +839,8 @@ function createVoiceEngine(opts = {}) {
     }
     await publish('transcript', { text: command });
 
+    turnEpoch += 1;
+    const epoch = turnEpoch;
     let answer = '';
     try {
       answer = await askStream(command);
@@ -669,41 +849,30 @@ function createVoiceEngine(opts = {}) {
         ? 'Not signed in — sign in to talk to aanya.'
         : (err && err.message ? err.message : 'Something went wrong');
       await publish('notice', { text: msg });
-      // Spoken apology fallback
-      answer = "Sorry, something went wrong.";
+      answer = 'Sorry, something went wrong.';
     }
+
+    // The turn askStream opened is the newest one. Queue the acknowledgment
+    // BEFORE any completion so a worker that already finished cannot speak
+    // over "On it".
+    const turn = turns.turns[turns.turns.length - 1];
+    if (turn) turn.epoch = epoch;
+    const early = turn ? turns.markAckQueued(turn) : null;
 
     if (answer) {
       await publish('answer', { text: answer });
-      const wavOut = await speak(answer);
-      if (wavOut && capture) {
-        speaking = true;
-        if (scorer) scorer.setSpeaking(true);
-        await setPhase('speaking');
-        await new Promise((resolve) => {
-          const done = () => {
-            speaking = false;
-            if (scorer) scorer.setSpeaking(false);
-            resolve();
-          };
-          // capture reports playback-ended
-          const prev = capture._onPlaybackEnded;
-          capture._onPlaybackEnded = () => {
-            if (typeof prev === 'function') prev();
-            done();
-          };
-          try {
-            capture.play(wavOut);
-          } catch {
-            done();
-            return;
-          }
-          // Safety timeout
-          setTimeout(done, Math.max(5000, Math.ceil(wavOut.length / 32)));
-        });
-      }
+      const ackJob = enqueueSpeech(answer, { ack: true, epoch });
+      if (early && early.action === 'complete') handleTurnDecision(early);
+      await ackJob;
+    } else if (early && early.action === 'complete') {
+      handleTurnDecision(early);
     }
-    if (running) await setPhase('listening');
+
+    if (running && turn && turn.sawTask && !turnAllTerminal(turn)) {
+      await setPhase('working');
+    } else if (running && (!turn || !turn.sawTask) && phase !== 'speaking') {
+      await setPhase('listening');
+    }
   }
 
   // ---- public API ------------------------------------------------------
@@ -850,6 +1019,7 @@ function createVoiceEngine(opts = {}) {
     beginUtterance,
     finishUtterance,
     processUtterance,
+    ingestWsEvent,
     _setSpeaking(v) {
       speaking = !!v;
       if (scorer) scorer.setSpeaking(speaking);
