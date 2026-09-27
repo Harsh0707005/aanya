@@ -18,12 +18,14 @@ const settingsLib = require('./settings');
 const {
   createTurnBook,
   allTerminal: turnAllTerminal,
+  speechForAnswer,
 } = require('./voice-announcements');
 
 const BLOCK_SAMPLES = 480; // 30 ms @ 16 kHz
 const ASK_TIMEOUT_MS = 15 * 60 * 1000;
 const TRANSCRIBE_TIMEOUT_MS = 60 * 1000;
 const SPEAK_TIMEOUT_MS = 120 * 1000;
+const SUMMARIZE_TIMEOUT_MS = 20 * 1000;
 
 const DESKTOP_DIR = path.join(__dirname, '..');
 const VOICE_CONV_FILE = 'voice_conversation_id.json';
@@ -338,7 +340,10 @@ function createVoiceEngine(opts = {}) {
     }
     speaking = true;
     if (scorer) scorer.setSpeaking(true);
-    if (completion) await publish('answer', { text });
+    if (completion) {
+      const shown = (meta && meta.displayText) || text;
+      await publish('answer', { text: shown });
+    }
     await setPhase('speaking');
     await new Promise((resolve) => {
       let settled = false;
@@ -401,7 +406,12 @@ function createVoiceEngine(opts = {}) {
     if (decision.action === 'complete') {
       const epoch = decision.turn && decision.turn.epoch;
       if (decision.text) {
-        enqueueSpeech(decision.text, { completion: true, epoch });
+        const turn = decision.turn;
+        if (turn) turn.wantWorking = true;
+        if (phase !== 'capturing' && phase !== 'speaking') {
+          setPhase('working').catch(() => {});
+        }
+        enqueueCompletion(decision.text, { completion: true, epoch, displayText: decision.text });
       } else {
         publish('notice', { text: 'Could not speak the result' }).catch(() => {});
         if (phase !== 'capturing' && phase !== 'processing') {
@@ -409,6 +419,53 @@ function createVoiceEngine(opts = {}) {
         }
       }
     }
+  }
+
+  async function summarizeCompletion(fullText) {
+    if (!fetchImpl || !fullText) return null;
+    const ac = newAbort();
+    const timer = setTimeout(() => {
+      try { ac.abort(); } catch { /* ignore */ }
+    }, SUMMARIZE_TIMEOUT_MS);
+    try {
+      const res = await fetchImpl(`${serverUrl}/summarize`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ text: fullText, kind: 'completion' }),
+        signal: ac.signal,
+      });
+      if (!res.ok) return null;
+      const j = await res.json();
+      const spoken = j && typeof j.spoken === 'string' ? j.spoken.trim() : '';
+      return spoken || null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      abortControllers.delete(ac);
+    }
+  }
+
+  function enqueueCompletion(fullText, meta) {
+    const run = speechChain.then(async () => {
+      await waitUntilCanSpeak(meta);
+      if (destroyed) return;
+      if (phase !== 'capturing') await setPhase('working');
+      let short = null;
+      try { short = await summarizeCompletion(fullText); } catch { short = null; }
+      const say = short || fullText;
+      if (!say) {
+        await publish('notice', { text: 'Could not speak the result' });
+        return;
+      }
+      await playSpeech(say, { ...meta, completion: true, displayText: fullText });
+    });
+    speechChain = run.then(() => {}, () => {});
+    return run;
   }
 
   async function askStream(text) {
@@ -480,7 +537,9 @@ function createVoiceEngine(opts = {}) {
             throw new Error(`/ask ${res.status}: ${t.slice(0, 200)}`);
           }
           const j = await res.json();
-          deliver(String((j && (j.answer || j.text || j.response)) || ''));
+          const full = String((j && (j.answer || j.text || j.response)) || '');
+          const spoken = j && typeof j.spoken === 'string' ? j.spoken : null;
+          deliver({ text: full, spoken: spoken && spoken.trim() ? spoken.trim() : null });
           handleTurnDecision(turns.markStreamClosed(turn));
           return;
         }
@@ -511,8 +570,14 @@ function createVoiceEngine(opts = {}) {
             return;
           }
           if (typ === 'answer') {
-            answer = String(ev.text || ev.answer || '');
-            deliver(answer);
+            const full = ev.answer != null && String(ev.answer) !== ''
+              ? String(ev.answer)
+              : String(ev.text || '');
+            answer = full;
+            const spoken = typeof ev.spoken === 'string' && ev.spoken.trim()
+              ? ev.spoken.trim()
+              : null;
+            deliver({ text: full, spoken });
             return;
           }
           if (typ === 'error') {
@@ -524,7 +589,10 @@ function createVoiceEngine(opts = {}) {
           }
           if (ev.answer && !answer) {
             answer = String(ev.answer);
-            deliver(answer);
+            const spoken = typeof ev.spoken === 'string' && ev.spoken.trim()
+              ? ev.spoken.trim()
+              : null;
+            deliver({ text: answer, spoken });
           }
         };
 
@@ -538,7 +606,7 @@ function createVoiceEngine(opts = {}) {
             try { ev = JSON.parse(raw); } catch { continue; }
             takeEvent(ev);
           }
-          if (!settled) deliver(answer);
+          if (!settled) deliver({ text: answer, spoken: null });
           handleTurnDecision(turns.markStreamClosed(turn));
           return;
         }
@@ -563,7 +631,7 @@ function createVoiceEngine(opts = {}) {
             }
           }
         }
-        if (!settled) deliver(answer);
+        if (!settled) deliver({ text: answer, spoken: null });
         handleTurnDecision(turns.markStreamClosed(turn));
       } catch (err) {
         if (!settled) fail(err);
@@ -842,34 +910,43 @@ function createVoiceEngine(opts = {}) {
     turnEpoch += 1;
     const epoch = turnEpoch;
     let answer = '';
+    let spoken = null;
     try {
-      answer = await askStream(command);
+      const got = await askStream(command);
+      if (got && typeof got === 'object') {
+        answer = String(got.text || '');
+        spoken = got.spoken || null;
+      } else {
+        answer = String(got || '');
+      }
     } catch (err) {
       const msg = err && err.code === 'AUTH'
         ? 'Not signed in — sign in to talk to aanya.'
         : (err && err.message ? err.message : 'Something went wrong');
       await publish('notice', { text: msg });
       answer = 'Sorry, something went wrong.';
+      spoken = null;
     }
 
     // The turn askStream opened is the newest one. Queue the acknowledgment
     // BEFORE any completion so a worker that already finished cannot speak
-    // over "On it".
+    // over "On it". The published answer is the full text. TTS gets the
+    // brain's spoken form when it produced one.
     const turn = turns.turns[turns.turns.length - 1];
     if (turn) turn.epoch = epoch;
     const early = turn ? turns.markAckQueued(turn) : null;
 
     if (answer) {
       await publish('answer', { text: answer });
-      const ackJob = enqueueSpeech(answer, { ack: true, epoch });
+      const ackJob = enqueueSpeech(speechForAnswer(answer, spoken), { ack: true, epoch });
       if (early && early.action === 'complete') handleTurnDecision(early);
       await ackJob;
     } else if (early && early.action === 'complete') {
       handleTurnDecision(early);
     }
 
-    if (running && turn && turn.sawTask && !turnAllTerminal(turn)) {
-      await setPhase('working');
+    if (running && turn && turn.sawTask && (!turnAllTerminal(turn) || turn.completionQueued)) {
+      if (phase !== 'speaking' && phase !== 'capturing') await setPhase('working');
     } else if (running && (!turn || !turn.sawTask) && phase !== 'speaking') {
       await setPhase('listening');
     }

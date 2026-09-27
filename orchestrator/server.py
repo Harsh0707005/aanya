@@ -26,6 +26,8 @@ Endpoints:
     POST /transcribe       — push-to-talk: one audio clip in, text out
     POST /speak            — text in, spoken audio (WAV) out; the voice
                              the desktop app's built-in engine plays
+    POST /summarize        — full answer text in, short spoken form out.
+                             One plain completion. Does not run the agent.
     POST /device/register — thin-client registers its reverse-tunnel bridge
     POST /device/heartbeat — keep the device marked live (~every 20s)
     GET  /device/list     — currently connected devices
@@ -456,6 +458,9 @@ def _persist_user_attachments(exchange_id: int | None, payload: AskRequest) -> N
 class AskResponse(BaseModel):
     answer: str
     attachments: list[dict] = Field(default_factory=list)
+    # Voice only. The spoken form of `answer`. Omitted when unset so a
+    # text caller sees the same JSON as before.
+    spoken: str | None = None
 
 
 class CodingConcurrencyRequest(BaseModel):
@@ -692,7 +697,21 @@ class SpeakRequest(BaseModel):
     instructions: str | None = None
 
 
-@app.post("/ask", response_model=AskResponse, dependencies=[Depends(_require_auth)])
+def _spoken_for_voice(payload: AskRequest, answer: str) -> str | None:
+    """Second pass for the spoken channel. Text callers skip it entirely."""
+    if not payload.voice:
+        return None
+    from .spoken import spoken_summary
+
+    return spoken_summary(answer, kind="answer")
+
+
+@app.post(
+    "/ask",
+    response_model=AskResponse,
+    response_model_exclude_none=True,
+    dependencies=[Depends(_require_auth)],
+)
 def ask(payload: AskRequest) -> AskResponse:
     """Run one request through the normal agent loop.
 
@@ -735,7 +754,11 @@ def ask(payload: AskRequest) -> AskResponse:
             exchange_id = latest_user_exchange_id(payload.conversation_id)
             _persist_user_attachments(exchange_id, payload)
             files = get_exchange_trace(exchange_id).get("attachments") or []
-        return AskResponse(answer=answer, attachments=files)
+        return AskResponse(
+            answer=answer,
+            attachments=files,
+            spoken=_spoken_for_voice(payload, answer),
+        )
     finally:
         pending_turns.end(pending_id)
         inflight.end(payload.conversation_id)
@@ -783,6 +806,37 @@ def speak(payload: SpeakRequest) -> Response:
         media_type="audio/wav",
         headers={"Cache-Control": "no-store"},
     )
+
+
+class SummarizeRequest(BaseModel):
+    text: str = ""
+    kind: str = "answer"
+    title: str = ""
+
+
+class SummarizeResponse(BaseModel):
+    spoken: str | None = None
+
+
+@app.post("/summarize", dependencies=[Depends(_require_auth)])
+def summarize_for_speech(payload: SummarizeRequest) -> SummarizeResponse:
+    """Short spoken form of text the client already has in full.
+
+    Used when the desktop consolidates a finished background task and needs
+    something to say. Same `spoken_summary` as the voice answer event. This
+    does not run the agent, dispatch a worker, or write the conversation.
+    An unavailable summary is ``{"spoken": null}`` so the client can fall
+    back to its deterministic announcement.
+    """
+    from .spoken import spoken_summary
+
+    kind = payload.kind if payload.kind in ("answer", "completion") else "answer"
+    spoken = spoken_summary(
+        payload.text or "",
+        kind=kind,
+        context=payload.title or "",
+    )
+    return SummarizeResponse(spoken=spoken)
 
 
 # How long after the answer we keep the SSE connection open so background
@@ -839,7 +893,10 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
         {"type":"task","task_id":"t1","status":"done","title":"...","result":"..."}
             — structured background-task lifecycle (started/done/failed/…)
             so the PWA can update the chat bubble with the real result
-        {"type":"answer","answer":"..."}              — final reply (once)
+        {"type":"answer","answer":"...","spoken":"..."?}
+            — final reply (once). `answer` is the full text. `spoken` is
+              present only when the request set voice=true and a short
+              spoken form was produced. Text callers get no `spoken` key.
         {"type":"error","error":"..."}                — agent failure
         {"type":"done"}                               — stream is finished
 
@@ -979,10 +1036,17 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         # conversation reload instead) — surface it here too so
                         # the PWA doesn't need to reload to see it.
                         answer_files = get_exchange_trace(exchange_id).get("attachments") or []
+                        answer_text = result.get("answer", "")
+                        # Computed once, before the event is emitted, so a
+                        # voice turn has exactly one speech decision. `spoken`
+                        # is None (and then dropped by _sse) when this is not
+                        # a voice request or the second pass produced nothing.
+                        # `answer` is the agent text, unchanged.
                         yield _sse({
                             "type": "answer",
-                            "answer": result.get("answer", ""),
+                            "answer": answer_text,
                             "attachments": answer_files or None,
+                            "spoken": _spoken_for_voice(payload, answer_text),
                         })
                         _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request

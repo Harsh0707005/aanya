@@ -24,7 +24,7 @@ aanya.example.com {
 		# admin/* is for the admin approval API (users list / approve / decline).
 		# logs/* is the command-log API (/logs/events, /logs/stream) — it MUST be
 		# listed or it falls through to file_server and returns an empty HTTP 200.
-		@api path /health /ask /ask/stream /conversations* /upload* /transcribe* /speak* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/* /admin/* /logs/*
+		@api path /health /ask /ask/stream /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/* /admin/* /logs/*
 		handle @api {
 			reverse_proxy 127.0.0.1:8080 {
 				header_up X-Forwarded-For {remote_host}
@@ -88,7 +88,7 @@ api.doitaanya.com {
 	# API-only — no static site, no /pwa. Same path matcher as the primary
 	# host's @api block so routes behave identically (auth + admin included
 	# on both).
-	@api path /health /auth/* /admin/* /ask /ask/stream /conversations* /upload* /transcribe* /speak* /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /logs/*
+	@api path /health /auth/* /admin/* /ask /ask/stream /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /logs/*
 	handle @api {
 		reverse_proxy 127.0.0.1:8080 {
 			header_up X-Forwarded-For {remote_host}

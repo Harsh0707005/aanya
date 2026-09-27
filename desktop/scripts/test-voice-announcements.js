@@ -10,6 +10,7 @@ const assert = require('assert');
 const {
   formatAnnouncement,
   cleanForSpeech,
+  speechForAnswer,
   consolidatedSpeech,
   createTurnBook,
   isTerminalStatus,
@@ -85,6 +86,20 @@ function testCleanForSpeech() {
   const full = cleanForSpeech('The server is healthy and serving traffic on port eighty ten.');
   assert.strictEqual(full, 'The server is healthy and serving traffic on port eighty ten.');
   pass('cleanForSpeech drops markdown, paths, ids, and raw JSON but keeps the full answer');
+}
+
+function testSpeechForAnswer() {
+  assert.strictEqual(
+    speechForAnswer('The server is healthy and serving traffic on port eighty ten.', 'The server is healthy.'),
+    'The server is healthy.',
+  );
+  assert.strictEqual(speechForAnswer('Four.', null), 'Four.');
+  assert.strictEqual(speechForAnswer('Four.', ''), 'Four.');
+  assert.strictEqual(speechForAnswer('Four.', '   '), 'Four.');
+  const long = `detail ${'x'.repeat(2000)}`;
+  assert.strictEqual(speechForAnswer(long, null), long);
+  assert.ok(speechForAnswer(long, null).length > 600);
+  pass('spoken form is preferred; a missing one is the full answer with no character cap');
 }
 
 function testConsolidatedOnce() {
@@ -199,6 +214,7 @@ function testSlowOnce() {
   try {
     testMirrorsManager();
     testCleanForSpeech();
+    testSpeechForAnswer();
     testConsolidatedOnce();
     testBookSyncStaysSilent();
     testBookWaitsForEveryWorker();

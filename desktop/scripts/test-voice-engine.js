@@ -265,6 +265,9 @@ async function bootScripted(plan) {
   let reads = 0;
   const fetchImpl = async (url, init) => {
     const u = String(url);
+    if (typeof plan.onRequest === 'function') {
+      try { plan.onRequest(u, init); } catch { /* ignore */ }
+    }
     if (u.endsWith('/transcribe')) {
       return {
         ok: true, status: 200,
@@ -298,6 +301,20 @@ async function bootScripted(plan) {
         async text() { return ''; },
         async json() { return {}; },
       };
+    }
+    if (u.endsWith('/summarize')) {
+      if (typeof plan.summarize === 'function') {
+        const out = await plan.summarize(init);
+        const status = out && out.status ? out.status : 200;
+        const body = out && Object.prototype.hasOwnProperty.call(out, 'body') ? out.body : out;
+        return {
+          ok: status >= 200 && status < 300,
+          status,
+          async json() { return body || {}; },
+          async text() { return JSON.stringify(body || {}); },
+        };
+      }
+      return { ok: false, status: 404, async text() { return 'nope'; }, async json() { return {}; } };
     }
     if (u.endsWith('/speak')) {
       let text = '';
@@ -516,6 +533,187 @@ async function testUnspeakableCompletionNotices() {
   }
 }
 
+async function testSpokenPreferredAndFullAnswerPublished() {
+  const full = 'The server is healthy and serving traffic on port eighty ten. Logs are attached in the desktop transcript for you to read.';
+  const asks = [];
+  const ctx = await bootScripted({
+    onRequest(u, init) {
+      if (String(u).includes('/ask/stream')) asks.push(JSON.parse(init.body));
+    },
+    reads: [
+      `data: ${JSON.stringify({
+        type: 'answer',
+        answer: full,
+        spoken: 'The server is healthy.',
+      })}\n\ndata: {"type":"done"}\n\n`,
+    ],
+  });
+  try {
+    await ctx.engine.processUtterance(oneSecondPcm());
+    await until(() => ctx.speaks.length >= 1, 3000, 'spoken /speak');
+    await sleep(200);
+    assert.strictEqual(ctx.speaks.length, 1);
+    assert.strictEqual(ctx.speaks[0].text, 'The server is healthy.');
+    const published = ctx.events.filter((e) => e.kind === 'answer').map((e) => e.data.text);
+    assert.ok(published.includes(full), JSON.stringify(published));
+    assert.strictEqual(asks.length, 1);
+    assert.strictEqual(asks[0].voice, true);
+    pass('spoken is what /speak gets; the published answer stays the full text; voice:true is sent');
+  } finally {
+    await ctx.stop();
+  }
+}
+
+async function testSpokenNullFallsBackToFullAnswer() {
+  const full = 'Four.';
+  const ctx = await bootScripted({
+    reads: [
+      `data: ${JSON.stringify({ type: 'answer', answer: full, spoken: null })}\n\ndata: {"type":"done"}\n\n`,
+    ],
+  });
+  try {
+    await ctx.engine.processUtterance(oneSecondPcm());
+    await until(() => ctx.speaks.length >= 1, 3000, 'fallback /speak');
+    await sleep(150);
+    assert.strictEqual(ctx.speaks.length, 1);
+    assert.strictEqual(ctx.speaks[0].text, full);
+    const published = ctx.events.filter((e) => e.kind === 'answer').map((e) => e.data.text);
+    assert.ok(published.includes(full));
+    pass('a null spoken field falls back to the full answer, still spoken once');
+  } finally {
+    await ctx.stop();
+  }
+}
+
+async function testSummarizeSuccessSpeaksOutcome() {
+  const outcome = 'Both checks finished. One is ready, and the other ran out of disk.';
+  const bodies = [];
+  let release;
+  const hold = new Promise((r) => { release = r; });
+  let workingAtSummarize = false;
+  const ctx = await bootScripted({
+    reads: [
+      'data: {"type":"answer","answer":"On it."}\n\n',
+      async () => { await hold; return 'data: {"type":"done"}\n\n'; },
+    ],
+    summarize: async (init) => {
+      bodies.push(JSON.parse(init.body));
+      workingAtSummarize = ctx.engine.phase === 'working' && ctx.speaks.length === 1;
+      await sleep(120);
+      workingAtSummarize = workingAtSummarize && ctx.engine.phase === 'working' && ctx.speaks.length === 1;
+      return { spoken: outcome };
+    },
+  });
+  try {
+    const pending = ctx.engine.processUtterance(oneSecondPcm());
+    await until(() => ctx.speaks.length >= 1, 3000, 'ack');
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't1', status: 'started', title: 'alpha-worker-title',
+      conversation_id: 'conv-test-1',
+    });
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't2', status: 'started', title: 'beta-worker-title',
+      conversation_id: 'conv-test-1',
+    });
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't1', status: 'done', title: 'alpha-worker-title',
+      result: 'Alpha is ready.', conversation_id: 'conv-test-1',
+    });
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't2', status: 'failed', title: 'beta-worker-title',
+      error: 'disk full', conversation_id: 'conv-test-1',
+    });
+    await until(() => ctx.speaks.length >= 2, 3000, 'outcome /speak');
+    await sleep(150);
+    assert.strictEqual(ctx.speaks.length, 2);
+    assert.strictEqual(ctx.speaks[1].text, outcome);
+    assert.ok(!/t1|t2|alpha-worker-title|beta-worker-title|working —/.test(ctx.speaks[1].text));
+    assert.strictEqual(bodies.length, 1);
+    assert.strictEqual(bodies[0].kind, 'completion');
+    assert.ok(bodies[0].text.includes('Alpha is ready.'), bodies[0].text);
+    assert.ok(bodies[0].text.includes('disk full'), bodies[0].text);
+    assert.ok(workingAtSummarize, `notch working state must cover /summarize, phase=${ctx.engine.phase}`);
+    const shown = ctx.events.filter((e) => e.kind === 'answer').map((e) => e.data.text);
+    assert.ok(shown.some((t) => t && t.includes('Alpha is ready.') && t.includes('disk full')), JSON.stringify(shown));
+    assert.ok(!shown.includes(outcome));
+    release();
+    await pending;
+    pass('completion /speak is the outcome; the published text stays the full result; dots cover /summarize');
+  } finally {
+    release();
+    await ctx.stop();
+  }
+}
+
+async function testSummarizeFailureFallsBack() {
+  let release;
+  const hold = new Promise((r) => { release = r; });
+  const ctx = await bootScripted({
+    reads: [
+      'data: {"type":"answer","answer":"On it."}\n\n',
+      async () => { await hold; return 'data: {"type":"done"}\n\n'; },
+    ],
+    summarize: async () => ({ status: 500, body: { error: 'down' } }),
+  });
+  try {
+    const pending = ctx.engine.processUtterance(oneSecondPcm());
+    await until(() => ctx.speaks.length >= 1, 3000, 'ack');
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't1', status: 'started', title: 'check the server',
+      conversation_id: 'conv-test-1',
+    });
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't1', status: 'done', title: 'check the server',
+      result: 'The server is healthy.', conversation_id: 'conv-test-1',
+    });
+    await until(() => ctx.speaks.length >= 2, 3000, 'fallback completion');
+    await sleep(100);
+    assert.strictEqual(ctx.speaks.length, 2);
+    assert.ok(ctx.speaks[1].text.includes('Your task, check the server, is done.'), ctx.speaks[1].text);
+    assert.ok(ctx.speaks[1].text.includes('The server is healthy.'), ctx.speaks[1].text);
+    assert.ok(ctx.speaks[1].text.length > 0);
+    release();
+    await pending;
+    pass('/summarize failure speaks the deterministic announcement, not silence');
+  } finally {
+    release();
+    await ctx.stop();
+  }
+}
+
+async function testSummarizeNullFallsBack() {
+  let release;
+  const hold = new Promise((r) => { release = r; });
+  const ctx = await bootScripted({
+    reads: [
+      'data: {"type":"answer","answer":"On it."}\n\n',
+      async () => { await hold; return 'data: {"type":"done"}\n\n'; },
+    ],
+    summarize: async () => ({ spoken: null }),
+  });
+  try {
+    const pending = ctx.engine.processUtterance(oneSecondPcm());
+    await until(() => ctx.speaks.length >= 1, 3000, 'ack');
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't9', status: 'started', title: 'check mail',
+      conversation_id: 'conv-test-1',
+    });
+    ctx.engine.ingestWsEvent({
+      type: 'task', task_id: 't9', status: 'done', title: 'check mail',
+      result: 'Three unread.', conversation_id: 'conv-test-1',
+    });
+    await until(() => ctx.speaks.length >= 2, 3000, 'null fallback');
+    assert.ok(ctx.speaks[1].text.includes('Your task, check mail, is done.'), ctx.speaks[1].text);
+    assert.ok(ctx.speaks[1].text.includes('Three unread.'), ctx.speaks[1].text);
+    release();
+    await pending;
+    pass('a null spoken summary falls back to the deterministic announcement');
+  } finally {
+    release();
+    await ctx.stop();
+  }
+}
+
 (async () => {
   try {
     testWavHeader();
@@ -529,6 +727,11 @@ async function testUnspeakableCompletionNotices() {
     await testTwoWorkersOneSummaryViaWs();
     await testDoesNotSpeakOverCapture();
     await testUnspeakableCompletionNotices();
+    await testSpokenPreferredAndFullAnswerPublished();
+    await testSpokenNullFallsBackToFullAnswer();
+    await testSummarizeSuccessSpeaksOutcome();
+    await testSummarizeFailureFallsBack();
+    await testSummarizeNullFallsBack();
     console.log(`\n${passed} passed`);
   } catch (err) {
     console.error('FAIL', err && err.stack ? err.stack : err);

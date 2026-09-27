@@ -7,7 +7,9 @@
  * sentences for done / failed / cancelled / slow / reviewing / tool_failed.
  * The Python module is the source of the wording; this file does not invent
  * a second phrasing. Speech cleanup (markdown, JSON, paths, identifiers)
- * happens here so the notch and TTS share one cleaned string.
+ * happens here so a fallback announcement is speakable. The short spoken
+ * form comes from the brain. This file does not shorten a full answer to
+ * fit a character budget.
  *
  * No Electron, no network. The voice engine owns when to speak.
  */
@@ -135,6 +137,17 @@ function cleanForSpeech(text) {
   s = s.replace(/\bt\d+\b/g, ' ');
   s = s.replace(/\s+/g, ' ').trim();
   return s;
+}
+
+/**
+ * What to hand to TTS for an immediate reply.
+ * `spoken` wins when the brain produced one. Otherwise the full answer,
+ * cleaned, with no length cap.
+ */
+function speechForAnswer(full, spoken) {
+  const short = typeof spoken === 'string' ? spoken.trim() : '';
+  if (short) return short;
+  return cleanForSpeech(full);
 }
 
 function allTerminal(turn) {
@@ -333,6 +346,7 @@ module.exports = {
   announcementKind,
   formatAnnouncement,
   cleanForSpeech,
+  speechForAnswer,
   consolidatedSpeech,
   allTerminal,
   createTurnBook,
