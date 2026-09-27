@@ -161,6 +161,35 @@ def analyze(image_b64: str, question: str, context: str | None = None) -> str:
         )
 
 
+def analyze_multi(images_b64: list[str], question: str, context: str | None = None) -> str | None:
+    """Like ``analyze``, but for several already-captured images at once (a
+    window frame plus an additive crop, or several window frames for a
+    multi-window comparison). Used by ``screen_context.py`` — the images
+    there are already held on the device/card, never a fresh capture.
+
+    Returns ``None`` (not an error string) when there is nothing to send or
+    the call fails, since the caller treats "no visual description" as a
+    normal, expected outcome (fall back to text-only evidence) rather than a
+    hard failure.
+    """
+    from .config import load_vision_provider
+    from .providers.base import Message
+
+    imgs = [i for i in (images_b64 or []) if i]
+    if not imgs:
+        return None
+    question = (question or "").strip() or "What is shown here? Briefly describe it."
+    prompt = f"On-screen context: {context}\n\nMy question: {question}" if context else question
+    try:
+        resp = load_vision_provider().complete(
+            [Message(role="user", content=prompt, images=imgs)],
+            system=_VISION_SYSTEM,
+        )
+        return (resp.content or "").strip() or None
+    except Exception:
+        return None
+
+
 def capture_and_analyze(question: str, region: str = "full") -> str:
     """Full flow: capture -> gather context -> ask the vision model. Returns the
     answer, or an error/cancelled string."""

@@ -428,6 +428,12 @@ class AskRequest(BaseModel):
     # Uploaded file metadata from POST /upload — injected into the prompt by
     # attachments.augment_query() before core.run(). Omitted/empty = unchanged.
     attachments: list[AttachmentMeta] = Field(default_factory=list)
+    # The device-side screen_context card (docs/screen-context-card.md),
+    # attached only when the device's own gate decided the utterance might be
+    # about the screen. Optional and additive — a caller that never sends it
+    # (every existing client, today) behaves byte-for-byte as before; see
+    # orchestrator/screen_context.py + docs/screen-context-brain.md.
+    screen_context: dict | None = None
 
     @model_validator(mode="after")
     def _text_or_attachments(self) -> "AskRequest":
@@ -441,6 +447,23 @@ def _query_from_payload(payload: AskRequest) -> str:
 
     metas = [a.model_dump() for a in payload.attachments]
     return augment_query(payload.text, metas)
+
+
+def _augmented_query_and_screen_outcome(payload: AskRequest):
+    """(query, ScreenContextOutcome) — the ONLY place /ask and /ask/stream
+    touch screen_context, so both endpoints share one behaviour. When
+    ``payload.screen_context`` is None this does the exact same thing
+    ``_query_from_payload`` alone would: no import, no extra work, no
+    behaviour change for the overwhelming majority of turns that carry no
+    card at all.
+    """
+    from .screen_context import ScreenContextOutcome, handle_screen_context
+
+    text = _query_from_payload(payload)
+    if payload.screen_context is None:
+        return text, ScreenContextOutcome(augmented_text=text, signal=None)
+    outcome = handle_screen_context(text, payload.screen_context, conversation_id=payload.conversation_id)
+    return outcome.augmented_text, outcome
 
 
 def _persist_user_attachments(exchange_id: int | None, payload: AskRequest) -> None:
@@ -465,6 +488,14 @@ class AskResponse(BaseModel):
     # desktop notch), from the same second pass that produces `spoken`.
     # Omitted when unset so a text caller sees the same JSON as before.
     display: str | None = None
+    # Screen-context signal (orchestrator/screen_context.py), present only
+    # when the request carried a screen_context card: "not_screen_related",
+    # "resolved", "ambiguous", or "need_frames" — see
+    # docs/screen-context-brain.md. Omitted (None) whenever no card was sent,
+    # so a request with no card gets byte-identical JSON to before this field
+    # existed.
+    screen_context_signal: str | None = None
+    screen_context_candidates: list[dict] | None = None
 
 
 class CodingConcurrencyRequest(BaseModel):
@@ -735,9 +766,10 @@ def ask(payload: AskRequest) -> AskResponse:
     pending_turns.clear_stale(payload.conversation_id)
     pending_id = pending_turns.begin(payload.conversation_id, payload.text)
     try:
+        query, screen_outcome = _augmented_query_and_screen_outcome(payload)
         try:
             answer = core_run(
-                _query_from_payload(payload),
+                query,
                 manager=True,
                 voice=payload.voice,
                 source="api",
@@ -765,6 +797,8 @@ def ask(payload: AskRequest) -> AskResponse:
             attachments=files,
             spoken=spoken,
             display=display,
+            screen_context_signal=screen_outcome.signal,
+            screen_context_candidates=screen_outcome.candidates,
         )
     finally:
         pending_turns.end(pending_id)
@@ -904,11 +938,15 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
         {"type":"task","task_id":"t1","status":"done","title":"...","result":"..."}
             — structured background-task lifecycle (started/done/failed/…)
             so the PWA can update the chat bubble with the real result
-        {"type":"answer","answer":"...","spoken":"..."?,"display":"..."?}
+        {"type":"answer","answer":"...","spoken":"..."?,"display":"..."?,
+         "screen_context_signal":"..."?,"screen_context_candidates":[...]?}
             — final reply (once). `answer` is the full text. `spoken` and
               `display` are present only when the request set voice=true and
               the second pass produced them (one call producing both — see
               spoken.spoken_and_display). Text callers get neither key.
+              `screen_context_signal`/`screen_context_candidates` are present
+              only when the request carried a `screen_context` card — see
+              orchestrator/screen_context.py + docs/screen-context-brain.md.
         {"type":"error","error":"..."}                — agent failure
         {"type":"done"}                               — stream is finished
 
@@ -954,6 +992,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
 
                 result: dict = {}
                 exchange_id: int | None = None
+                screen_outcome_holder: dict = {}
 
                 def _forward(event: dict) -> str | None:
                     kind = event.get("type")
@@ -979,8 +1018,9 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     _token = activity.bind_current(session)
                     _user_token = user_scope.set_current_user_id(caller_user_id)
                     try:
+                        query, screen_outcome_holder["outcome"] = _augmented_query_and_screen_outcome(payload)
                         result["answer"] = core_run(
-                            _query_from_payload(payload),
+                            query,
                             manager=True,
                             voice=payload.voice,
                             source="api",
@@ -1056,12 +1096,15 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         # produced nothing. `answer` is the agent text,
                         # unchanged.
                         spoken, display = _spoken_and_display_for_voice(payload, answer_text)
+                        screen_outcome = screen_outcome_holder.get("outcome")
                         yield _sse({
                             "type": "answer",
                             "answer": answer_text,
                             "attachments": answer_files or None,
                             "spoken": spoken,
                             "display": display,
+                            "screen_context_signal": screen_outcome.signal if screen_outcome else None,
+                            "screen_context_candidates": screen_outcome.candidates if screen_outcome else None,
                         })
                         _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request
