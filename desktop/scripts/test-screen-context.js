@@ -643,6 +643,127 @@ async function testPreWakeTail() {
   pass('pre-wake ring keeps the tail and drops older samples');
 }
 
+async function testReleaseFilterAndHeldBound() {
+  const windows = [
+    {
+      window_id: 11, app: 'Safari', title: 'Inbox', pid: 1,
+      bounds: { x: 0, y: 0, w: 80, h: 40 }, layer: 0, display_id: 1,
+      focused_at: 9_000, frontmost: true,
+    },
+    {
+      window_id: 22, app: 'Notes', title: 'Scratch', pid: 2,
+      bounds: { x: 90, y: 0, w: 80, h: 40 }, layer: 0, display_id: 1,
+      focused_at: 8_000, frontmost: false,
+    },
+  ];
+  let tick = 10_000;
+  const png = stubPng(4000, 2000);
+  const spawn = fakeSpawn((cmd, args) => {
+    const file = args[args.length - 1];
+    if (cmd === 'screencapture') {
+      fs.writeFileSync(file, png);
+      return { code: 0 };
+    }
+    if (cmd === 'sips') {
+      // Non-zero so the discard proof can tell a live buffer from a zero-fill.
+      fs.writeFileSync(file, Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
+      return { code: 0 };
+    }
+    return { code: 1, stderr: 'unexpected' };
+  });
+  const c = S.createScreenContextCollector({
+    now: () => tick,
+    spawn,
+    maxHeldBytes: 20,
+    displays: async () => [{ id: 1, scale: 2, bounds: { x: 0, y: 0, w: 400, h: 300 } }],
+    cursor: async () => ({ x: 1, y: 1, display_id: 1 }),
+    listWindows: async () => windows,
+    ocrImage: async () => ({ width_px: 4000, height_px: 2000, boxes: [] }),
+    ax: async () => [],
+  });
+  c.startPreWake();
+  tick = 10_000;
+  await c.samplePointer();
+  tick = 12_000;
+  await c.samplePointer();
+  c.onWake();
+  const out = await c.onUtteranceEnd('what does this say');
+  assert.strictEqual(out.card.windows.length, 2, 'downscale must not drop a window');
+  assert.ok(out.card.windows.every((w) => w.window_id === 11 || w.window_id === 22));
+  assert.ok(spawn.calls.some((call) => call.cmd === 'sips'), 'over-cap frames are downscaled');
+  assert.ok(c.stats().bytes_held <= 20, `held ${c.stats().bytes_held}`);
+  assert.strictEqual(c.stats().buffers_held, 2);
+
+  const all = await c.release();
+  assert.strictEqual(all.frames.length, 2);
+  assert.ok(all.frames.every((f) => f.data));
+  const one = await c.release([22]);
+  assert.strictEqual(one.frames.length, 1);
+  assert.strictEqual(one.frames[0].window_id, 22);
+  assert.ok(one.frames[0].data);
+  assert.strictEqual(one.windows.length, 2, 'filter does not remove windows from the card');
+  const none = await c.release([]);
+  assert.strictEqual(none.frames.length, 0);
+
+  const refs = c.heldBuffers();
+  assert.ok(refs.length >= 1);
+  assert.ok(refs[0].some((b) => b !== 0), 'buffer is live before discard');
+  c.discard();
+  assert.ok(refs.every((buf) => buf.every((b) => b === 0)), 'discard zero-fills');
+  assert.strictEqual(c.stats().buffers_held, 0);
+  assert.strictEqual(c.stats().bytes_held, 0);
+  assert.strictEqual(c.peek(), null);
+  pass('release(windowIds) filters frames; RAM pressure downscales and never drops a window; discard zero-fills');
+}
+
+async function testHeldTtlOnSamplerTick() {
+  let tick = 0;
+  const png = stubPng(40, 20);
+  const spawn = fakeSpawn((cmd, args) => {
+    if (cmd === 'screencapture') {
+      fs.writeFileSync(args[args.length - 1], png);
+      return { code: 0 };
+    }
+    return { code: 0 };
+  });
+  const c = S.createScreenContextCollector({
+    now: () => tick,
+    spawn,
+    heldTtlMs: 120_000,
+    displays: async () => [{ id: 1, scale: 1, bounds: { x: 0, y: 0, w: 200, h: 200 } }],
+    cursor: async () => ({ x: 4, y: 4, display_id: 1 }),
+    listWindows: async () => [{
+      window_id: 5, app: 'Safari', title: 'x', pid: 1,
+      bounds: { x: 0, y: 0, w: 40, h: 20 }, layer: 0, display_id: 1,
+      focused_at: 0, frontmost: true,
+    }],
+    ocrImage: async () => ({ width_px: 40, height_px: 20, boxes: [] }),
+    ax: async () => [],
+  });
+  c.startPreWake();
+  c.onWake();
+  tick = 1_000;
+  await c.samplePointer();
+  assert.strictEqual(c.stats().buffers_held, 0, 'wake with no command holds nothing');
+  tick = 1_000 + S.HELD_TTL_MS + 1;
+  await c.samplePointer();
+  assert.strictEqual(c.stats().bytes_held, 0);
+
+  tick = 5_000;
+  c.startPreWake();
+  await c.samplePointer();
+  c.onWake();
+  await c.onUtteranceEnd('look at this');
+  const ref = c.heldBuffers()[0];
+  assert.ok(ref && ref.length > 0);
+  tick = 5_000 + S.HELD_TTL_MS + 5;
+  await c.samplePointer();
+  assert.ok(ref.every((b) => b === 0), 'TTL tick zero-fills a buffer nobody discarded');
+  assert.strictEqual(c.stats().buffers_held, 0);
+  assert.strictEqual(c.peek(), null);
+  pass('sampler tick frees held frames after the TTL, including wake-then-no-command');
+}
+
 (async () => {
   testGateNone();
   testDeicticWords();
@@ -657,6 +778,8 @@ async function testPreWakeTail() {
   await testCollectorTextAndPixels();
   await testWindowCaptureFallback();
   await testPreWakeTail();
+  await testReleaseFilterAndHeldBound();
+  await testHeldTtlOnSamplerTick();
   console.log(`\n${passed} passed`);
 })().catch((err) => {
   console.error(err);

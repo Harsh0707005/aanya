@@ -1,8 +1,9 @@
 'use strict';
 
 /**
- * Device-side screen-context collector (stage 1). NOT wired into voice or
- * /ask. Nothing here runs unless a caller constructs a collector.
+ * Device-side screen-context collector (stage 1). Voice mode is the only
+ * caller, via desktop/lib/screen-turn.js. Text mode and /ask do not
+ * construct a collector. Nothing here runs unless a caller does.
  *
  * Aanya should read the screen the way a person does: cheap peripheral
  * awareness, one targeted look, and no screen data at all when the
@@ -128,6 +129,24 @@ const DWELL_MIN_MS = 400;
 const DWELL_SATURATE_MULT = 4;
 const PRE_WAKE_MS = 3000;
 const SAMPLE_CAP = 480;
+
+// Held frames are the PNG buffers already captured for OCR, kept only so a
+// later release() can base64 them without a second screencapture.
+//
+// Bound, and why this size: at most one buffer per window (plus at most one
+// dwell crop). MAX_HELD_BYTES is 64 MiB. A full-window Retina PNG on this
+// Mac is on the order of 1 MiB compressed, so 64 MiB is ~60 of those — well
+// above the ~7 windows stage 1 measured — while still a hard ceiling if a
+// display configuration is much larger. Pressure is resolved by walking
+// CAP_EDGES and downscaling in place. A window is never removed from the
+// card to save RAM; if the smallest edge still does not fit, every window
+// stays listed (same rule as the upload budget's over_budget).
+//
+// HELD_TTL_MS (120s): samplePointer() is the armed sampler tick. Anything
+// still held past the TTL is zero-filled. That covers a wake word followed
+// by no command, and a turn whose discard() never ran.
+const MAX_HELD_BYTES = 64 * 1024 * 1024;
+const HELD_TTL_MS = 120_000;
 
 const RANK_WEIGHTS = Object.freeze({
   named_per_token: 1000,
@@ -991,7 +1010,8 @@ async function downscalePng(buf, edge, opts = {}) {
  *   onWake()                  T0; keep the pre-wake tail (default 3000ms)
  *   onUtteranceEnd(transcript) gate, then (only if related) enumerate + OCR
  *   peek()                    annotations, no bytes
- *   release()                 the only base64 producer
+ *   release()                 the only base64 producer (every held buffer)
+ *   release(windowIds)        same, restricted to those window ids
  *   discard()                 zero-fill and drop  (DISCARD POINT #2)
  *   stats()
  */
@@ -1024,6 +1044,8 @@ function createScreenContextCollector(opts = {}) {
   };
   const preWakeMs = opts.preWakeMs != null ? opts.preWakeMs : PRE_WAKE_MS;
   const sampleCap = opts.sampleCap != null ? opts.sampleCap : SAMPLE_CAP;
+  const maxHeldBytes = opts.maxHeldBytes != null ? opts.maxHeldBytes : MAX_HELD_BYTES;
+  const heldTtlMs = opts.heldTtlMs != null ? opts.heldTtlMs : HELD_TTL_MS;
 
   const state = {
     samples: [],
@@ -1031,6 +1053,7 @@ function createScreenContextCollector(opts = {}) {
     t0: null,
     card: null,
     buffers: [],
+    heldAt: null,
     stats: {
       windows_seen: 0,
       ocr_passes: 0,
@@ -1040,7 +1063,77 @@ function createScreenContextCollector(opts = {}) {
     },
   };
 
+  function zeroBuffers(list) {
+    for (const held of list) {
+      if (held && held.buffer && Buffer.isBuffer(held.buffer)) held.buffer.fill(0);
+      if (held) held.buffer = null;
+    }
+  }
+
+  function expireHeld() {
+    if (state.heldAt == null) return;
+    if (now() - state.heldAt < heldTtlMs) return;
+    zeroBuffers(state.buffers);
+    state.buffers = [];
+    state.heldAt = null;
+    // The metadata card described pixels that no longer exist.
+    state.card = null;
+  }
+
+  function heldBytes(list) {
+    let total = 0;
+    for (const h of list) {
+      if (h && Buffer.isBuffer(h.buffer)) total += h.buffer.length;
+    }
+    return total;
+  }
+
+  // One buffer per window_id (last wins; earlier copies are zero-filled),
+  // at most one crop, then downscale along CAP_EDGES until under
+  // maxHeldBytes. Never drops a window that still has a buffer.
+  async function enforceHeldBound(held) {
+    const byId = new Map();
+    const crops = [];
+    for (const h of held) {
+      if (!h || !Buffer.isBuffer(h.buffer)) continue;
+      if (h.kind === 'crop' || h.window_id == null) {
+        crops.push(h);
+        continue;
+      }
+      const prev = byId.get(h.window_id);
+      if (prev && prev !== h) {
+        if (Buffer.isBuffer(prev.buffer)) prev.buffer.fill(0);
+        prev.buffer = null;
+      }
+      byId.set(h.window_id, h);
+    }
+    while (crops.length > 1) {
+      const old = crops.shift();
+      if (old && Buffer.isBuffer(old.buffer)) old.buffer.fill(0);
+      if (old) old.buffer = null;
+    }
+    const next = [...byId.values(), ...crops];
+    if (heldBytes(next) > maxHeldBytes) {
+      for (const edge of CAP_EDGES) {
+        for (const h of next) {
+          if (!Buffer.isBuffer(h.buffer)) continue;
+          const scaled = await downscalePng(h.buffer, edge, opts);
+          if (scaled && scaled !== h.buffer && Buffer.isBuffer(scaled)) {
+            h.buffer.fill(0);
+            h.buffer = scaled;
+            const info = sniffImage(scaled);
+            if (info.width) h.width = info.width;
+            if (info.height) h.height = info.height;
+          }
+        }
+        if (heldBytes(next) <= maxHeldBytes) break;
+      }
+    }
+    return next.filter((h) => h && Buffer.isBuffer(h.buffer));
+  }
+
   function samplePointer() {
+    expireHeld();
     return Promise.resolve(cursorFn()).then((c) => {
       if (!c || c.error) return null;
       const sample = {
@@ -1090,8 +1183,10 @@ function createScreenContextCollector(opts = {}) {
       // The brain never receives pixels it did not ask for, because
       // none were taken. discard() is DISCARD POINT #2, for a card
       // that WAS built and then rejected.
+      zeroBuffers(state.buffers);
       state.card = null;
       state.buffers = [];
+      state.heldAt = null;
       state.stats.discards += 1;
       return { gate, card: NO_SCREEN_DATA_CARD };
     }
@@ -1280,6 +1375,25 @@ function createScreenContextCollector(opts = {}) {
       }
     }
 
+    const bounded = await enforceHeldBound(held);
+    for (const h of bounded) {
+      if (!Buffer.isBuffer(h.buffer)) continue;
+      if (h.kind === 'crop') {
+        if (cropMeta[0]) {
+          cropMeta[0].bytes = h.buffer.length;
+          cropMeta[0].width = h.width;
+          cropMeta[0].height = h.height;
+        }
+        continue;
+      }
+      const meta = frameMeta.find((f) => f.window_id === h.window_id);
+      if (meta) {
+        meta.bytes = h.buffer.length;
+        meta.width = h.width;
+        meta.height = h.height;
+      }
+    }
+
     const card = buildCard({
       gate,
       windows: annotated,
@@ -1293,13 +1407,16 @@ function createScreenContextCollector(opts = {}) {
         dwells: pointer.dwells,
         visited: pointer.visited,
         clicks: pointer.clicks,
+        // Relative to wake (t0). Negative t_ms is the pre-wake tail.
+        samples: pointer.samples || [],
       },
       capture: { frames: frameMeta, crops: cropMeta },
       budget,
       now: now(),
     });
     state.card = card;
-    state.buffers = held;
+    state.buffers = bounded;
+    state.heldAt = bounded.length ? now() : null;
     return { gate, card: peek() };
   }
 
@@ -1321,15 +1438,37 @@ function createScreenContextCollector(opts = {}) {
     };
   }
 
-  async function release() {
+  function releaseFilter(windowIds) {
+    // null = no filter (encode everything held). An array, including an
+    // empty one, restricts to those window ids. Crops have no window id
+    // and are included only on the unfiltered call.
+    if (windowIds == null) return null;
+    const list = Array.isArray(windowIds) ? windowIds : [windowIds];
+    const set = new Set();
+    for (const id of list) {
+      const n = Number(id);
+      if (Number.isFinite(n)) set.add(n);
+    }
+    return set;
+  }
+
+  function heldSelected(held, filter) {
+    if (!filter) return true;
+    if (!held || held.kind === 'crop' || held.window_id == null) return false;
+    return filter.has(Number(held.window_id));
+  }
+
+  async function release(windowIds) {
     if (!state.card) return NO_SCREEN_DATA_CARD;
     if (state.card.resolution === 'text_only' || state.card.resolution === 'none') {
       return peek();
     }
+    const filter = releaseFilter(windowIds);
     const edge = state.card.budget && state.card.budget.edge;
     const frames = [];
     const crops = [];
     for (const held of state.buffers) {
+      if (!heldSelected(held, filter)) continue;
       let buf = held.buffer;
       if (!Buffer.isBuffer(buf)) continue;
       if (held.kind !== 'crop' && edge) buf = await downscalePng(buf, edge, opts);
@@ -1357,16 +1496,22 @@ function createScreenContextCollector(opts = {}) {
     // and the pre-wake ring. Idempotent: a second call finds nothing to
     // zero and does not throw. Nothing was written to disk by the collector.
     const had = state.buffers.length > 0 || state.samples.length > 0 || state.card != null;
-    for (const held of state.buffers) {
-      if (held.buffer && Buffer.isBuffer(held.buffer)) held.buffer.fill(0);
-      held.buffer = null;
-    }
+    zeroBuffers(state.buffers);
     state.buffers = [];
+    state.heldAt = null;
     state.card = null;
     state.samples = [];
     state.recording = false;
     state.t0 = null;
     if (had) state.stats.discards += 1;
+  }
+
+  function heldBuffers() {
+    // The live Buffer objects, not copies. Inspection for the RAM proof
+    // (zero-fill is visible on these references). Not an upload path.
+    return state.buffers
+      .map((h) => (h && Buffer.isBuffer(h.buffer) ? h.buffer : null))
+      .filter(Boolean);
   }
 
   function stats() {
@@ -1377,6 +1522,8 @@ function createScreenContextCollector(opts = {}) {
       bytes_captured: state.stats.bytes_captured,
       capture_ocr_ms: state.stats.capture_ocr_ms,
       discards: state.stats.discards,
+      buffers_held: heldBuffers().length,
+      bytes_held: heldBytes(state.buffers),
     };
   }
 
@@ -1389,6 +1536,7 @@ function createScreenContextCollector(opts = {}) {
     release,
     discard,
     stats,
+    heldBuffers,
   };
 }
 
@@ -1401,6 +1549,9 @@ module.exports = {
   DWELL_MIN_MS,
   DWELL_SATURATE_MULT,
   PRE_WAKE_MS,
+  SAMPLE_CAP,
+  MAX_HELD_BYTES,
+  HELD_TTL_MS,
   RANK_WEIGHTS,
   TEXT_ENOUGH_CHARS,
   TEXT_ENOUGH_AX,
