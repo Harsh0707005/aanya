@@ -1,0 +1,153 @@
+'use strict';
+
+/**
+ * Voice-only glue between the device screen collector and the voice engine.
+ *
+ * One collector, one ask-body builder. A throw in here must never escape
+ * into the voice loop, and nothing content-bearing (transcript, card text,
+ * image bytes) is logged.
+ *
+ * The ambiguous follow-up arm is intentionally not built. The engine frees
+ * frames on every path, including a clarifying answer, so there is no
+ * buffered card left to reuse. A follow-up that needed the screen takes a
+ * fresh wake and a fresh capture.
+ */
+
+const {
+  createScreenContextCollector,
+  createProbeClient,
+} = require('./screen-context');
+
+const DEFAULT_SAMPLE_MS = 100;
+
+/**
+ * The only ask-body builder. No card → the historical voice body, key for
+ * key. `screen_context` is added only for a positive card, and is omitted
+ * (not null) otherwise.
+ */
+function buildAskBody(text, extra) {
+  const opts = extra || {};
+  const body = { text, voice: true };
+  if (opts.conversationId) body.conversation_id = opts.conversationId;
+  const card = opts.card;
+  if (card && typeof card === 'object' && card.screen_related === true) {
+    body.screen_context = card;
+  }
+  return body;
+}
+
+function createScreenTurn(opts = {}) {
+  const collector = opts.collector || createScreenContextCollector({
+    probe: opts.probe !== undefined ? opts.probe : createProbeClient({ env: opts.env }),
+    env: opts.env,
+    now: opts.now,
+    spawn: opts.spawn,
+  });
+  const sampleMs = opts.sampleMs != null ? opts.sampleMs : DEFAULT_SAMPLE_MS;
+  const setIntervalFn = opts.setInterval || setInterval;
+  const clearIntervalFn = opts.clearInterval || clearInterval;
+
+  let timer = null;
+  let sampling = false;
+
+  function note() {
+    // Static marker only. Never the transcript, the card, or a frame.
+    try {
+      if (typeof opts.onError === 'function') opts.onError('screen-turn');
+    } catch { /* ignore */ }
+  }
+
+  function arm() {
+    try {
+      collector.startPreWake();
+      if (timer) return;
+      timer = setIntervalFn(() => {
+        if (sampling) return;
+        sampling = true;
+        Promise.resolve()
+          .then(() => collector.samplePointer())
+          .catch(() => {})
+          .then(() => { sampling = false; });
+      }, sampleMs);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    } catch {
+      note();
+    }
+  }
+
+  function onWake() {
+    try {
+      return collector.onWake();
+    } catch {
+      note();
+      return null;
+    }
+  }
+
+  async function onUtteranceEnd(transcript) {
+    try {
+      const out = await collector.onUtteranceEnd(transcript);
+      const card = out && out.card;
+      if (!card || card.screen_related !== true) return null;
+      const peeked = collector.peek();
+      if (!peeked || peeked.screen_related !== true) return null;
+      return peeked;
+    } catch {
+      note();
+      return null;
+    }
+  }
+
+  function bodyFor(text, extra) {
+    return buildAskBody(text, extra);
+  }
+
+  async function releaseFor(windowIds) {
+    try {
+      const ids = Array.isArray(windowIds) ? windowIds : [];
+      return await collector.release(ids);
+    } catch {
+      note();
+      return null;
+    }
+  }
+
+  function discard() {
+    try {
+      collector.discard();
+    } catch {
+      note();
+    }
+  }
+
+  function stop() {
+    if (timer) {
+      try { clearIntervalFn(timer); } catch { /* ignore */ }
+      timer = null;
+    }
+    sampling = false;
+    discard();
+  }
+
+  function disarm() {
+    stop();
+  }
+
+  return {
+    arm,
+    onWake,
+    onUtteranceEnd,
+    bodyFor,
+    releaseFor,
+    discard,
+    disarm,
+    stop,
+    get collector() { return collector; },
+  };
+}
+
+module.exports = {
+  DEFAULT_SAMPLE_MS,
+  buildAskBody,
+  createScreenTurn,
+};
