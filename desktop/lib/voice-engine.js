@@ -4,15 +4,18 @@
  * Built-in Electron voice engine: mic + wake + endpointing in main,
  * STT / brain / TTS via the remote aanya-server.
  *
- * See VOICE_IN_DMG.md. Barge-in / AEC deliberately NOT ported — we just
- * never score the mic while the answer is playing.
+ * See VOICE_IN_DMG.md. The wake scorer hears the raw mic and is muted while
+ * she speaks (it would otherwise fire on her own voice). The echo-cancelled
+ * mic stays open during playback so a real interruption can barge in.
  */
 
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { createWakeScorer, modelsPresent, wakeModelsDir, SAMPLE_RATE } = require('./wake-onnx');
-const { Endpointer, rms, MAX_UTTERANCE_S, MIN_UTTERANCE_S } = require('./voice-endpointer');
+const {
+  Endpointer, rms, looksLikeSpeech, percentile, MAX_UTTERANCE_S, MIN_UTTERANCE_S,
+} = require('./voice-endpointer');
 const { getSystemVolume, lastKnown } = require('./system-volume');
 const settingsLib = require('./settings');
 const {
@@ -23,6 +26,20 @@ const {
 const { createScreenTurn } = require('./screen-turn');
 
 const BLOCK_SAMPLES = 480; // 30 ms @ 16 kHz
+// ~2.0s of processed audio. 2000/30 = 66.67, so 67 blocks.
+const PRE_ROLL_BLOCKS = 67;
+// Ignore the start of playback: AGC and the echo canceller are still settling,
+// and that transient is not the user.
+const BARGE_ARM_MS = 150;
+// Absolute floor so a quiet room cannot barge on a whisper of residual noise.
+// Tuned against the endpointer's own silence floor (300): a deliberate voice
+// on the AGC'd stream sits well above this, leaked echo after AEC does not.
+const BARGE_MIN_RMS = 350;
+const BARGE_RESIDUAL_WINDOW = 100; // ~3s of processed blocks
+const BARGE_RESIDUAL_PERCENTILE = 75;
+const BARGE_RESIDUAL_MULT = 1.6;
+// Two 30ms blocks (~60ms). One spike is a transient; two is a voice onset.
+const BARGE_MIN_BLOCKS = 2;
 const ASK_TIMEOUT_MS = 15 * 60 * 1000;
 const TRANSCRIBE_TIMEOUT_MS = 60 * 1000;
 const SPEAK_TIMEOUT_MS = 120 * 1000;
@@ -144,6 +161,31 @@ function resolveCredentials(opts = {}) {
 }
 
 /**
+ * IPC payload is either a legacy bare PCM buffer (treated as raw) or
+ * {channel, data} from the dual-capture preload.
+ */
+function decodePcmPayload(payload) {
+  if (payload == null) return null;
+  let channel = 'raw';
+  let buf = payload;
+  const bare = Buffer.isBuffer(payload)
+    || payload instanceof ArrayBuffer
+    || ArrayBuffer.isView(payload);
+  if (!bare && typeof payload === 'object' && payload.data != null) {
+    const ch = payload.channel;
+    channel = (ch === 'proc' || ch === 'processed') ? 'proc' : 'raw';
+    buf = payload.data;
+  }
+  if (buf == null) return null;
+  const u8 = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  const n = Math.floor(u8.byteLength / 2);
+  if (n <= 0) return null;
+  const samples = new Int16Array(n);
+  for (let i = 0; i < n; i++) samples[i] = u8.readInt16LE(i * 2);
+  return { samples, channel };
+}
+
+/**
  * @param {{
  *   onEvent?: (kind:string, data:object) => void,
  *   onStatus?: (s:{state:string, detail:string}) => void,
@@ -173,8 +215,16 @@ function createVoiceEngine(opts = {}) {
   let destroyed = false;
   let conversationId = null;
   let userDataPath = opts.userDataPath || null;
-  let pcmChain = Promise.resolve();
+  // Separate chains so a slow wake-score on raw cannot stall the processed
+  // blocks that have to detect barge-in, and vice versa. Order WITHIN a
+  // channel stays serial: the samples are audio and must not splice.
+  let rawChain = Promise.resolve();
+  let procChain = Promise.resolve();
   let speechChain = Promise.resolve();
+  const preRoll = [];
+  let bargeRun = 0;
+  let bargeResiduals = [];
+  let bargeArmedAt = 0;
   let turnEpoch = 0;
   const turns = createTurnBook();
   const screenTurn = opts.screenTurn || createScreenTurn();
@@ -347,6 +397,7 @@ function createVoiceEngine(opts = {}) {
     }
     speaking = true;
     if (scorer) scorer.setSpeaking(true);
+    armBarge();
     if (completion) {
       const shown = (meta && meta.displayText) || text;
       await publish('answer', { text: shown, ...(meta && meta.display ? { display: meta.display } : {}) });
@@ -804,11 +855,11 @@ function createVoiceEngine(opts = {}) {
     });
     try { win.setMenuBarVisibility(false); } catch { /* ignore */ }
 
-    const onPcm = (_e, buf) => {
+    const onPcm = (_e, payload) => {
       try {
-        const u8 = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-        const samples = new Int16Array(u8.buffer, u8.byteOffset, Math.floor(u8.byteLength / 2));
-        handlers.onPcm(samples);
+        const decoded = decodePcmPayload(payload);
+        if (!decoded) return;
+        handlers.onPcm(decoded.samples, decoded.channel);
       } catch { /* ignore */ }
     };
     const onErr = (_e, payload) => {
@@ -901,57 +952,132 @@ function createVoiceEngine(opts = {}) {
     return Buffer.concat(u.frames);
   }
 
-  /**
-   * Serialize the per-block pipeline. handlePcm awaits (level publishing, a
-   * scoring pass), and the capture renderer keeps delivering blocks on a fixed
-   * 30 ms cadence regardless — so without this chain two blocks can interleave
-   * at an await point and be fed to the scorer/endpointer OUT OF ORDER, which
-   * would splice the captured utterance's samples in the wrong order and hand
-   * the brain garbled audio. Order here is correctness: the samples are audio.
-   */
-  function enqueuePcm(samples) {
-    pcmChain = pcmChain.then(() => handlePcm(samples)).catch(() => {});
+  function resetBarge() {
+    bargeRun = 0;
+    bargeResiduals = [];
+    bargeArmedAt = 0;
   }
 
-  async function handlePcm(samples) {
-    if (!running || destroyed) return;
-    if (speaking) {
-      // Drain — scorer also zeros, but keep utterance from growing on echo.
+  function armBarge() {
+    bargeRun = 0;
+    bargeResiduals = [];
+    bargeArmedAt = Date.now();
+  }
+
+  function pushPreRoll(samples) {
+    const copy = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
+    preRoll.push(copy);
+    while (preRoll.length > PRE_ROLL_BLOCKS) preRoll.shift();
+  }
+
+  function procPreRollBuffer() {
+    if (!preRoll.length) return Buffer.alloc(0);
+    return Buffer.concat(preRoll);
+  }
+
+  function procSeedLevel() {
+    if (!preRoll.length) return 0;
+    const levels = [];
+    for (const buf of preRoll) {
+      const i16 = new Int16Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 2));
+      levels.push(rms(i16));
+    }
+    return percentile(levels, BARGE_RESIDUAL_PERCENTILE);
+  }
+
+  /**
+   * Residual floor is the echo that AEC did not remove, not the user's voice.
+   * Blocks that already clear the bar are left out so a real interruption
+   * cannot ratchet the floor up above itself.
+   */
+  function bargeBar() {
+    const floor = bargeResiduals.length
+      ? percentile(bargeResiduals, BARGE_RESIDUAL_PERCENTILE)
+      : 0;
+    return Math.max(BARGE_MIN_RMS, floor * BARGE_RESIDUAL_MULT);
+  }
+
+  function noteResidual(energy) {
+    bargeResiduals.push(energy);
+    if (bargeResiduals.length > BARGE_RESIDUAL_WINDOW) bargeResiduals.shift();
+  }
+
+  async function confirmBarge() {
+    // Phase is assigned synchronously inside setPhase, before any await, and
+    // we wait for it to finish BEFORE cutting playback — so the ended
+    // callback sees 'capturing' and cannot park the notch on 'listening'.
+    await setPhase('capturing');
+    speaking = false;
+    if (scorer) scorer.setSpeaking(false);
+    beginUtterance(procPreRollBuffer(), procSeedLevel());
+    try {
+      if (capture && typeof capture.stopPlayback === 'function') capture.stopPlayback();
+    } catch { /* ignore */ }
+    resetBarge();
+  }
+
+  /**
+   * While she is playing audio, decide from the AEC'd stream whether the
+   * user has started talking. One block above the bar is not enough.
+   */
+  async function maybeBarge(block) {
+    const energy = rms(block);
+    const bar = bargeBar();
+    const hot = looksLikeSpeech(block) && energy >= bar;
+    if (!hot) {
+      noteResidual(energy);
+      bargeRun = 0;
       return;
     }
+    const armed = bargeArmedAt && (Date.now() - bargeArmedAt) >= BARGE_ARM_MS;
+    if (!armed) {
+      bargeRun = 0;
+      return;
+    }
+    bargeRun += 1;
+    if (bargeRun < BARGE_MIN_BLOCKS) return;
+    await confirmBarge();
+  }
 
-    // Level for the notch waveform
+  /**
+   * Serialize each channel's pipeline separately. handleRaw / handleProc
+   * await (level publishing, scoring, transcription), and the capture
+   * renderer keeps delivering blocks on a fixed 30 ms cadence regardless —
+   * so without a chain two blocks of the SAME channel can interleave at an
+   * await and splice the utterance out of order. The two channels must NOT
+   * share a chain: a slow raw score would starve barge-in.
+   */
+  function enqueuePcm(samples, channel) {
+    const block = new Int16Array(samples);
+    const ch = (channel === 'proc' || channel === 'processed') ? 'proc' : 'raw';
+    if (ch === 'proc') {
+      const run = procChain.then(() => handleProc(block));
+      procChain = run.then(() => {}, () => {});
+      return run;
+    }
+    const run = rawChain.then(() => handleRaw(block));
+    rawChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async function handlePcm(samples, channel) {
+    if (channel === 'proc' || channel === 'processed') return handleProc(samples);
+    return handleRaw(samples);
+  }
+
+  async function handleRaw(samples) {
+    if (!running || destroyed) return;
+    // Primary self-trigger guard. wake-onnx also zeros its window while
+    // speaking; this returns before feed() so her voice never reaches it.
+    if (speaking) return;
+
     try {
       const energy = rms(samples);
       await publish('level', { rms: energy });
     } catch { /* ignore */ }
 
-    if (utterance) {
-      const energy = rms(samples);
-      const d = utterance.endpointer.feed(samples, energy);
-      if (d === Endpointer.WAITING) return;
-      if (d === Endpointer.GAVE_UP) {
-        utterance = null;
-        try { screenTurn.discard(); } catch { /* ignore */ }
-        if (running && !destroyed) {
-          try { screenTurn.arm(); } catch { /* ignore */ }
-        }
-        await publish('notice', { text: 'heard the wake word but no command' });
-        await setPhase('listening');
-        return;
-      }
-      utterance.frames.push(Buffer.from(
-        samples.buffer, samples.byteOffset, samples.byteLength
-      ));
-      const elapsed = Date.now() - utterance.startedAt;
-      if (d === Endpointer.STOP || elapsed >= utterance.maxMs) {
-        const pcm = finishUtterance();
-        await processUtterance(pcm);
-      }
-      return;
-    }
+    if (utterance) return;
 
-    // Wake scoring
     if (!scorer) return;
     let result;
     try {
@@ -963,7 +1089,45 @@ function createVoiceEngine(opts = {}) {
 
     await setPhase('capturing');
     try { screenTurn.onWake(); } catch { /* ignore */ }
-    beginUtterance(result.leadIn, result.peak);
+    // Lead-in is processed audio, not the raw scorer window, so the
+    // endpointer's seed and the command live in the same AGC'd domain.
+    beginUtterance(procPreRollBuffer(), procSeedLevel());
+  }
+
+  async function feedOpenUtterance(samples) {
+    const energy = rms(samples);
+    const d = utterance.endpointer.feed(samples, energy);
+    if (d === Endpointer.WAITING) return;
+    if (d === Endpointer.GAVE_UP) {
+      utterance = null;
+      try { screenTurn.discard(); } catch { /* ignore */ }
+      if (running && !destroyed) {
+        try { screenTurn.arm(); } catch { /* ignore */ }
+      }
+      await publish('notice', { text: 'heard the wake word but no command' });
+      await setPhase('listening');
+      return;
+    }
+    utterance.frames.push(Buffer.from(
+      samples.buffer, samples.byteOffset, samples.byteLength
+    ));
+    const elapsed = Date.now() - utterance.startedAt;
+    if (d === Endpointer.STOP || elapsed >= utterance.maxMs) {
+      const pcm = finishUtterance();
+      await processUtterance(pcm);
+    }
+  }
+
+  async function handleProc(samples) {
+    if (!running || destroyed) return;
+    pushPreRoll(samples);
+    if (utterance) {
+      await feedOpenUtterance(samples);
+      return;
+    }
+    if (speaking) {
+      await maybeBarge(samples);
+    }
   }
 
   async function ingestWsEvent(ev) {
@@ -1049,7 +1213,12 @@ function createVoiceEngine(opts = {}) {
 
     if (running && turn && turn.sawTask && (!turnAllTerminal(turn) || turn.completionQueued)) {
       if (phase !== 'speaking' && phase !== 'capturing') await setPhase('working');
-    } else if (running && (!turn || !turn.sawTask) && phase !== 'speaking') {
+    } else if (
+      running && (!turn || !turn.sawTask)
+      && phase !== 'speaking' && phase !== 'capturing' && phase !== 'processing'
+    ) {
+      // A barge-in during this answer has already moved the notch to
+      // 'capturing'. Don't pull it back to 'listening' when playback ends.
       await setPhase('listening');
     }
     } finally {
@@ -1116,10 +1285,15 @@ function createVoiceEngine(opts = {}) {
     }
 
     const handlers = {
-      onPcm: (samples) => { enqueuePcm(samples); },
+      onPcm: (samples, channel) => enqueuePcm(samples, channel),
       onError: async (payload) => {
         const code = payload && payload.code;
         let detail = (payload && payload.message) || 'microphone error';
+        if (code === 'AecFallback') {
+          // One of the two mic paths fell back. Capture is still up.
+          await publish('notice', { text: detail });
+          return;
+        }
         if (code === 'NotAllowedError') {
           detail = 'Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.';
         } else if (code === 'NotFoundError') {
@@ -1161,6 +1335,8 @@ function createVoiceEngine(opts = {}) {
   async function stop() {
     running = false;
     speaking = false;
+    resetBarge();
+    preRoll.length = 0;
     try { screenTurn.stop(); } catch { /* ignore */ }
     utterance = null;
     abortAll();
@@ -1214,13 +1390,48 @@ function createVoiceEngine(opts = {}) {
     _setSpeaking(v) {
       speaking = !!v;
       if (scorer) scorer.setSpeaking(speaking);
+      if (speaking) armBarge();
+      else resetBarge();
+    },
+    _debug() {
+      let utteranceBytes = 0;
+      let lastFrame = null;
+      if (utterance && utterance.frames.length) {
+        for (const f of utterance.frames) utteranceBytes += f.length;
+        lastFrame = utterance.frames[utterance.frames.length - 1];
+      }
+      return {
+        speaking,
+        bargeRun,
+        bargeBar: bargeBar(),
+        bargeAgeMs: bargeArmedAt ? (Date.now() - bargeArmedAt) : 0,
+        residualCount: bargeResiduals.length,
+        preRollBlocks: preRoll.length,
+        preRollBytes: preRoll.reduce((n, b) => n + b.length, 0),
+        lastPreRoll: preRoll.length ? preRoll[preRoll.length - 1] : null,
+        seed: procSeedLevel(),
+        utteranceFrames: utterance ? utterance.frames.length : 0,
+        utteranceBytes,
+        lastFrame,
+        hasUtterance: !!utterance,
+      };
     },
     get phase() { return phase; },
     get _turnCount() { return turns.turns.length; },
     get scorer() { return scorer; },
     get conversationId() { return conversationId; },
     on: bus.on.bind(bus),
-    constants: { SAMPLE_RATE, BLOCK_SAMPLES },
+    constants: {
+      SAMPLE_RATE,
+      BLOCK_SAMPLES,
+      PRE_ROLL_BLOCKS,
+      BARGE_ARM_MS,
+      BARGE_MIN_RMS,
+      BARGE_RESIDUAL_WINDOW,
+      BARGE_RESIDUAL_PERCENTILE,
+      BARGE_RESIDUAL_MULT,
+      BARGE_MIN_BLOCKS,
+    },
   };
 }
 
@@ -1231,6 +1442,14 @@ module.exports = {
   resolveCredentials,
   loadConversationId,
   saveConversationId,
+  decodePcmPayload,
   SAMPLE_RATE,
   BLOCK_SAMPLES,
+  PRE_ROLL_BLOCKS,
+  BARGE_ARM_MS,
+  BARGE_MIN_RMS,
+  BARGE_RESIDUAL_WINDOW,
+  BARGE_RESIDUAL_PERCENTILE,
+  BARGE_RESIDUAL_MULT,
+  BARGE_MIN_BLOCKS,
 };

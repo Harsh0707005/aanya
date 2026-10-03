@@ -14,15 +14,23 @@ contextBridge.exposeInMainWorld('aanyaVoice', {
     // goes through invoke so main gets ArrayBuffer.
     return () => {};
   },
-  /** Send one Int16 PCM block (ArrayBuffer / TypedArray) to main. */
-  sendPcm(samples) {
+  /**
+   * Send one Int16 PCM block (ArrayBuffer / TypedArray) to main.
+   * channel ('raw' | 'proc') tags which capture path produced it. Omitted
+   * channel keeps the legacy bare-buffer message.
+   */
+  sendPcm(samples, channel) {
     try {
       let buf;
       if (samples instanceof ArrayBuffer) buf = samples;
       else if (ArrayBuffer.isView(samples)) {
         buf = samples.buffer.slice(samples.byteOffset, samples.byteOffset + samples.byteLength);
       } else return;
-      ipcRenderer.send('voice-capture:pcm', buf);
+      if (channel) {
+        ipcRenderer.send('voice-capture:pcm', { channel: String(channel), data: buf });
+      } else {
+        ipcRenderer.send('voice-capture:pcm', buf);
+      }
     } catch {
       /* ignore */
     }

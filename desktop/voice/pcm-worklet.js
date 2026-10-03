@@ -1,10 +1,17 @@
 /**
  * AudioWorklet: post 30 ms (480-sample) Int16 mono blocks to the renderer.
  * Input is already at the AudioContext sample rate (we request 16000).
+ *
+ * processorOptions.channel tags the block ('raw' or 'proc') so main can
+ * route the unprocessed mic to the wake scorer and the AEC'd mic to the
+ * endpointer / barge-in detector. Default 'raw' keeps an old caller working.
  */
 class PcmCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
+    const opts = options && options.processorOptions;
+    const ch = opts && opts.channel;
+    this._channel = (ch === 'proc' || ch === 'processed') ? 'proc' : (ch || 'raw');
     this._pending = [];
     this._pendingLen = 0;
     this._blockSize = 480; // 30 ms @ 16 kHz
@@ -42,7 +49,10 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
         }
       }
       this._pendingLen -= this._blockSize;
-      this.port.postMessage(out.buffer, [out.buffer]);
+      this.port.postMessage(
+        { channel: this._channel, data: out.buffer },
+        [out.buffer]
+      );
     }
     return true;
   }
