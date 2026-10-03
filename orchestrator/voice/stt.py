@@ -50,17 +50,15 @@ _DEFAULT_LANGUAGE = "en"
 # GUARD CALIBRATION DOES NOT TRANSFER TO SHORT WINDOWS (measured 2026-10-04).
 # The 0.6 no_speech threshold is load-bearing and was calibrated on FULL
 # utterances, where the bands are wide: real speech 0.001-0.014, room noise
-# / digital silence 0.921-0.943. On 2.0s windows those bands collapse and
-# overlap: genuine speech scored no_speech_prob 0.53-0.97, while a
-# hallucinated chunk scored 0.23-0.31. avg_logprob overlaps too — genuine
-# speech measured -0.44 to -0.89, the prompt-echo hallucination -0.89 to
-# -1.75. No threshold on either signal separates them at this window size,
-# which is why the batch path's separation cannot be reproduced here.
-# _chunk_decode_is_unreliable() is therefore a mitigation, not a guarantee:
-# it stops the measured leak (a low-no_speech_prob hallucination at
-# avg_logprob -1.75), at the cost of occasionally dropping a real chunk
-# whose decode falls at or below the floor. Prefer the batch path
-# (transcribe_pcm16) for anything that must not hallucinate or lose words.
+# / digital silence 0.921-0.943. On 2.0s windows the signal inverts: a
+# genuine chunk scored no_speech_prob up to 0.97 (ABOVE the 0.6 threshold,
+# so 0.6 would discard real speech), while a hallucinated chunk scored
+# 0.23-0.31 (BELOW it, so 0.6 would keep the invention). The two bands do
+# not overlap each other, but both sit on the wrong side of the threshold,
+# so no threshold on this signal separates them at 2.0s. avg_logprob does
+# separate the measured cases — genuine speech -0.44..-0.89 vs the
+# prompt-echo hallucination -0.89..-1.75 — but the bands touch at -0.89, so
+# _chunk_decode_is_unreliable() is a mitigation, not a guarantee.
 CHUNK_SECONDS = 2.0
 OVERLAP_SECONDS = 0.5
 HOP_SECONDS = CHUNK_SECONDS - OVERLAP_SECONDS  # 1.5

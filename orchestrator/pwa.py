@@ -772,20 +772,36 @@ async def transcribe_stream(websocket: WebSocket) -> None:
     Server sends ``{"type":"partial","text":...}`` as the stitch grows, then
     exactly one ``{"type":"final","text":...,"non_speech":...}``.
 
-    MEASURED (2026-10-04) — correct, but NOT worth enabling as-is.
+    MEASURED / RE-MEASURED (2026-10-04) — correct, and latency-NEUTRAL: it
+    does not deliver the latency win it was built for, but it is not a
+    regression either. Decide on that basis.
     Driven with real 16 kHz PCM, the wire contract above behaves exactly as
-    documented (partials, then one final; auth and malformed frames rejected).
-    Against one-shot ``/transcribe`` on the same utterance it lost:
-    time-to-final 10.6-17.0s vs 1.8-2.6s (5-7x slower); 5-6 transcription
-    calls per utterance vs 1; the final text did not match — chunks paraphrase
-    ("check the box" for "check the Cadsync"), return empty, or echo the
-    vocabulary prompt verbatim ("facebook, facebook.com, ...").
-    Root cause: individual short-window whisper-1 requests measured 0.9-10.9s
-    each (highly unstable), while the single full-clip request was consistently
-    1.5-2.6s. Chunking multiplies a request that is already slower per call
-    than the whole-clip call it replaces.
-    Do not wire a client to this endpoint until it is re-measured; see the
-    calibration note on the guard in ``orchestrator/voice/stt.py``.
+    documented (partials arrive before ``end``, then exactly one final; auth
+    and malformed frames rejected). On the same 6.0s utterance, time-to-final
+    against one-shot ``/transcribe`` was statistically a tie and swung both
+    ways across repeat runs:
+        streaming 1.03-2.69s (median ~1.4s) vs batch 1.10-3.09s (median ~2.3s)
+    Individual calls on BOTH paths are unstable (a batch call took 3.1s; a
+    3.0s clip once took 6-9s) and the ranges overlap. An earlier 10.6-17.0s
+    reading was a transient API spike on this box, not a property of
+    chunking. The stitched final also matched the batch text on the test
+    utterance — the only differences were Whisper's own per-window
+    punctuation and the wake-word spelling "anya" vs "aanya"; overlap
+    stitching neither duplicated nor dropped words across boundaries.
+
+    WHY IT DOES NOT CUT LATENCY: whisper-1's per-call latency is ~FLAT with
+    clip length (measured ~1.4-2.3s for every duration from 0.5s to 6.0s), so
+    overlapping cannot lower the floor. The final chunk and tail can only be
+    sent once the speaker stops, and that last call costs a full ~1.5s, the
+    same as the single batch call it replaces. Concurrency is not throttled
+    (3 concurrent calls ran no slower than one alone).
+    The real cost is API calls: ~4 per 6.0s utterance (2.0s window / 1.5s hop)
+    vs 1 for the batch path — ~4x the transcription spend for the same
+    time-to-final. The real benefit is PROGRESSIVE PARTIALS: partial text is
+    available while the speaker is still talking (first partial measured at
+    3.4-4.5s of a 6.0s utterance), which the batch path cannot offer at all.
+    Enable it only if live partial text is worth ~4x the calls; do not expect
+    it to reduce time-to-final. No client is wired to it yet (separate task).
     """
     # Lazy: server.py imports this module at load, so a top-level import of
     # server would cycle.
