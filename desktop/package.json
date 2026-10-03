@@ -32,6 +32,7 @@
     "test:notch-relay": "node scripts/test-voice-relay.js",
     "test:notch-settings": "node scripts/test-notch-settings.js",
     "test:wake-parity": "node scripts/test-wake-parity.js",
+    "test:wake-guards": "node scripts/test-wake-guards.js",
     "test:voice-endpointer": "node scripts/test-voice-endpointer.js",
     "test:voice-announcements": "node scripts/test-voice-announcements.js",
     "test:voice-engine": "node scripts/test-voice-engine.js",

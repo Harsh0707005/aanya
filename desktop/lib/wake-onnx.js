@@ -28,6 +28,52 @@ const ENERGY_CHUNK_SECONDS = 0.2;
 const LEAD_IN_SECONDS = 2.0;
 const LEAD_IN_SAMPLES = Math.floor(LEAD_IN_SECONDS * SAMPLE_RATE); // 32000
 
+// Two confirming frames 0.25s apart share (3.0-0.25)/3.0 = 91.7% of their
+// samples, so "2 hits" is barely independent. Measured on all 30 real
+// "aanya" clips (1s lead + clip + 2.5s trail, 30ms blocks): every clip that
+// fires has a sustain run of EXACTLY 3 frames, span (3-1)*0.25 = 0.50s
+// (scores stay ~0.97 then cliff to ~0.006). 0.50s is therefore the largest
+// span that still fires on that third frame. 0.75s would need a 4th frame
+// and would miss every genuine wake in the set. At 0.50s the confirming
+// frames overlap by (3.0-0.5)/3.0 = 83.3%, down from 91.7%.
+const CONFIRM_SPAN_SECONDS = 0.5;
+
+// After a fire the same 3s window used to stay in `buffer` and keep sliding.
+// On these clips the run is only 3 frames and resetRun() on the 2nd leaves a
+// single leftover, so they do not actually double-fire — a 4th hot frame
+// would. A refractory period is the backstop: suppress scoring entirely for
+// 1.5s after a fire (the duplicate, if the run were longer, lands ~0.25-0.5s
+// later). Wall-clock, not sample-clock, so a test can inject `opts.now`.
+const REFRACTORY_SECONDS = 1.5;
+const REFRACTORY_MS = REFRACTORY_SECONDS * 1000;
+
+// Capture runs with noiseSuppression/autoGainControl OFF, so a loud room
+// must raise the energy bar or a distant TV at a fixed 500 still gets in.
+// 500 == 25 * the documented quiet-room ambient of ~20, so cold start matches
+// today's floor exactly. The estimate rises slowly and falls quickly, and is
+// capped at 1500 — under the measured normal-voice peak of 2672-3407 (and
+// under the loudest real clips here, which fired at 2450 and 2609) so a
+// normal voice still passes even if the estimate is wrong. It never drops
+// below MIN_PEAK_RMS, so a quiet room is unchanged and a distant voice
+// (measured ~267 at 10% volume) is still rejected. aanya_012 peaked at 494
+// and is rejected by this absolute floor, same as before.
+const AMBIENT_MULTIPLIER = 25.0;
+const AMBIENT_RISE_ALPHA = 0.1;
+const AMBIENT_FALL_ALPHA = 0.3;
+const MAX_PEAK_FLOOR = 1500.0;
+// A non-wake step is not automatically the room. The frames BEFORE the model
+// crosses 0.4 are still the talker — the word hasn't reached the end of the
+// window yet — and those steps are loud (measured step RMS 500–2300 on the
+// real clips). One such step at alpha 0.1 is enough for ×25 to peg the floor
+// at 1500, which then rejects every genuine wake that peaked under 1500
+// (aanya_003/005/007/008/010, and a soft clip scaled to ~600). A wake's
+// pre-alignment onset is only a few steps and then the score goes hot.
+// Sustained noise (the case the floor exists for) stays loud and low-scoring
+// for seconds. Hold a loud excursion this many steps (~1.5s) before it is
+// allowed to move the estimate; quieter steps, near the current ambient,
+// still use the EMA immediately so a quiet room falls straight back to 500.
+const AMBIENT_LOUD_HOLD_STEPS = 6;
+
 function wakeModelsDir() {
   try {
     const electron = require('electron');
@@ -204,6 +250,19 @@ function createWakeScorer(opts = {}) {
   let runBest = 0;
   let lastWakePeak = 0;
   let speaking = false;
+  // -Infinity so the first wake is never inside the refractory window.
+  // Not cleared by zeroBuffer: speaking/destroy must not re-arm a wake
+  // that just fired (her own voice, or a torn-down scorer, could otherwise
+  // immediately re-trigger on audio still in the pipeline).
+  let lastFireAt = -Infinity;
+  // Quiet-room ambient (~20). effective floor = max(500, ambient * 25).
+  let ambient = MIN_PEAK_RMS / AMBIENT_MULTIPLIER;
+  let loudHold = 0;
+  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+
+  function minPeak() {
+    return Math.min(MAX_PEAK_FLOOR, Math.max(MIN_PEAK_RMS, ambient * AMBIENT_MULTIPLIER));
+  }
 
   async function ensureSessions() {
     if (sessions) return sessions;
@@ -229,6 +288,22 @@ function createWakeScorer(opts = {}) {
     buffer.fill(0);
     pending = new Int16Array(0);
     resetRun();
+    loudHold = 0;
+  }
+
+  function noteAmbient(stepRms) {
+    // Louder than the room we've already accepted: could be the wake word
+    // arriving. Don't fold it in until it has held long enough to be the
+    // new room rather than one utterance.
+    const loud = stepRms > Math.max(ambient * 3, 40);
+    if (loud) {
+      loudHold += 1;
+      if (loudHold < AMBIENT_LOUD_HOLD_STEPS) return;
+    } else {
+      loudHold = 0;
+    }
+    const alpha = stepRms > ambient ? AMBIENT_RISE_ALPHA : AMBIENT_FALL_ALPHA;
+    ambient += alpha * (stepRms - ambient);
   }
 
   function setSpeaking(on) {
@@ -283,6 +358,12 @@ function createWakeScorer(opts = {}) {
     pending = pending.subarray(STEP_SAMPLES);
     pushSamples(step);
 
+    // Refractory: the buffer has already slid (audio continuity), but do not
+    // spend a model pass — and do not fire — until the window has elapsed.
+    if (now() - lastFireAt < REFRACTORY_MS) {
+      return { fired: false, leadIn: null, peak: 0, score: 0 };
+    }
+
     scoring = true;
     try {
       const s = await ensureSessions();
@@ -291,31 +372,47 @@ function createWakeScorer(opts = {}) {
       if (destroyed || speaking) return null;
 
       if (score < SUSTAIN_THRESHOLD) {
+        // Noise floor tracks steps that are NOT the wake word. Updating
+        // before the return means a rejected frame still teaches the room.
+        noteAmbient(_rms(step));
         resetRun();
         return { fired: false, leadIn: null, peak: 0, score };
       }
+      loudHold = 0;
       run += 1;
       runBest = Math.max(runBest, score);
-      if (run < CONSECUTIVE_HITS || runBest < THRESHOLD) {
+      // Span is the time from the first sustain frame of this run to now.
+      // run >= CONSECUTIVE_HITS is kept (a 1-frame spike still cannot fire);
+      // the span is what makes the two hits actually separated in time.
+      const span = (run - 1) * STEP_SECONDS;
+      if (run < CONSECUTIVE_HITS || runBest < THRESHOLD || span < CONFIRM_SPAN_SECONDS) {
         return { fired: false, leadIn: null, peak: 0, score };
       }
 
       const peak = peakEnergy(buffer);
-      if (peak < MIN_PEAK_RMS) {
+      const floor = minPeak();
+      if (peak < floor) {
         resetRun();
         return { fired: false, leadIn: null, peak, score };
       }
       lastWakePeak = peak;
-      resetRun();
-      const leadIn = Buffer.from(
+      // Same 2.0s tail voice-engine hands to beginUtterance. Copy BEFORE
+      // zeroBuffer — the view shares the Int16Array's memory, and clearing
+      // the buffer would zero the lead-in.
+      const leadIn = Buffer.from(Buffer.from(
         buffer.buffer,
         buffer.byteOffset + (WINDOW_SAMPLES - LEAD_IN_SAMPLES) * 2,
         LEAD_IN_SAMPLES * 2
-      );
-      // Copy so later buffer mutations don't corrupt the lead-in.
+      ));
+      // Drop the window that just fired. resetRun() alone left those samples
+      // in place, so the next 0.25s step re-scored the same word (measured
+      // decay 0.975 → 0.948 → 0.516; on this set the run is 3 frames and the
+      // leftover is a single frame, but a longer run double-fires).
+      zeroBuffer();
+      lastFireAt = now();
       return {
         fired: true,
-        leadIn: Buffer.from(leadIn),
+        leadIn,
         peak,
         score,
       };
@@ -352,6 +449,9 @@ function createWakeScorer(opts = {}) {
     destroy,
     ensureSessions,
     get lastWakePeak() { return lastWakePeak; },
+    get lastFireAt() { return lastFireAt; },
+    get ambient() { return ambient; },
+    get minPeak() { return minPeak(); },
     get speaking() { return speaking; },
     get buffer() { return buffer; },
     constants: {
@@ -364,6 +464,14 @@ function createWakeScorer(opts = {}) {
       MIN_PEAK_RMS,
       LEAD_IN_SECONDS,
       LEAD_IN_SAMPLES,
+      CONFIRM_SPAN_SECONDS,
+      REFRACTORY_SECONDS,
+      REFRACTORY_MS,
+      AMBIENT_MULTIPLIER,
+      AMBIENT_RISE_ALPHA,
+      AMBIENT_FALL_ALPHA,
+      MAX_PEAK_FLOOR,
+      AMBIENT_LOUD_HOLD_STEPS,
     },
   };
 }
@@ -378,6 +486,14 @@ module.exports = {
   MIN_PEAK_RMS,
   LEAD_IN_SECONDS,
   LEAD_IN_SAMPLES,
+  CONFIRM_SPAN_SECONDS,
+  REFRACTORY_SECONDS,
+  REFRACTORY_MS,
+  AMBIENT_MULTIPLIER,
+  AMBIENT_RISE_ALPHA,
+  AMBIENT_FALL_ALPHA,
+  MAX_PEAK_FLOOR,
+  AMBIENT_LOUD_HOLD_STEPS,
   wakeModelsDir,
   modelPaths,
   modelsPresent,
