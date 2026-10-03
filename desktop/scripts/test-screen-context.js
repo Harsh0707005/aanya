@@ -424,6 +424,7 @@ async function testCollectorTextAndPixels() {
   };
   const longText = 'hello from the bottom left of the page, readable without pixels';
   assert.ok(longText.length >= S.TEXT_ENOUGH_CHARS);
+  const cropRects = [];
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-sc-test-'));
   const spawn = fakeSpawn((cmd, args) => {
     assert.strictEqual(cmd, 'screencapture');
@@ -450,17 +451,21 @@ async function testCollectorTextAndPixels() {
         boxes: [{ text: longText, x: 25, y: 50, w: 10, h: 5, conf: 0.9 }],
       };
     },
-    capture: async () => { throw new Error('text-only must not hold a frame'); },
+    capture: async (rect) => { cropRects.push({ ...rect }); return { buffer: stubPng(320, 240) }; },
     ax: async () => [],
   });
   c.onWake();
   const { card } = await c.onUtteranceEnd('what does this say');
-  assert.strictEqual(card.resolution, 'text_only');
-  assert.strictEqual(card.budget.images, 0);
-  assert.strictEqual(card.frames.length, 0);
-  assert.strictEqual(c.stats().bytes_captured, 0);
+  // ARCHITECTURE (deliberate): a deictic word IS a pointing turn, so even a
+  // text-dense window now ships its frame — the text is context, not a
+  // substitute for the pixels the user pointed at. What used to be
+  // `text_only` here is now `native` + a frame + the trailed-region crop.
+  assert.notStrictEqual(card.resolution, 'text_only');
+  assert.ok(card.budget.images >= 1);
+  assert.ok(card.frames.length >= 1);
+  assert.ok(c.stats().bytes_captured > 0);
   assert.strictEqual(card.windows[0].ocr_source, 'window');
-  assert.strictEqual(card.windows[0].pixels_needed, false);
+  assert.strictEqual(card.windows[0].pixels_needed, true);
   // 250/100 = 2.5, not the display scale of 2. Origin is the window, not the display.
   assert.strictEqual(card.windows[0].ocr[0].x, 110);
   assert.strictEqual(card.windows[0].ocr[0].y, 220);
@@ -970,6 +975,105 @@ async function testTrailOnTheCardAndNoProbe() {
   pass('card carries enclosure and trail_bbox; the crop rect is that bbox');
 }
 
+function testPointingTurnAlwaysAttachesTheFrame() {
+  // The window is text-dense (long OCR line, three labelled AX nodes) AND the
+  // pointer rests on a labelled AX node. Both of those used to be reasons to
+  // send no pixels at all. On a pointing turn neither may suppress the frame.
+  const longText = 'hello from the bottom left of the page, readable without pixels at all';
+  const ocr = [{ text: longText, x: 20, y: 20, w: 100, h: 12, conf: 0.9 }];
+  const ax = [
+    { role: 'AXImage', description: 'a photo of something', bounds: { x: 295, y: 295, w: 10, h: 10 } },
+    { role: 'AXButton', title: 'Reload', bounds: { x: 20, y: 20, w: 10, h: 10 } },
+    { role: 'AXStaticText', title: 'header', bounds: { x: 40, y: 20, w: 10, h: 10 } },
+  ];
+  const bounds = { x: 0, y: 0, w: 1000, h: 800 };
+  const onNode = [{ x: 300, y: 300 }];
+
+  const before = S.coverageFor(ocr, ax, bounds, { pointerPoints: onNode });
+  assert.ok(before.local_ax_labeled >= 1, 'the pointer really is on a labelled AX node');
+  // ...and with the collector's `pointed` flag it is pixels regardless.
+  const pointed = S.coverageFor(ocr, ax, bounds, { pointerPoints: onNode, pointed: true });
+  assert.strictEqual(pointed.pixels_needed, true);
+  assert.strictEqual(pointed.pointed, true);
+  // A non-pointing turn on the same window still resolves from text alone.
+  assert.strictEqual(S.coverageFor(ocr, ax, bounds, {}).pixels_needed, false);
+  pass('a labelled AX node at the pointer no longer suppresses pixels; text-only stays text-only');
+}
+
+function testLargePointerBboxDoesNotSuppressPixels() {
+  const ocr = [{ text: 'a fairly long line of readable window text here', x: 0, y: 0, w: 400, h: 20, cx: 200, cy: 10 }];
+  const ax = [
+    { role: 'AXStaticText', title: 'a', bounds: { x: 0, y: 0, w: 10, h: 10 } },
+    { role: 'AXStaticText', title: 'b', bounds: { x: 20, y: 0, w: 10, h: 10 } },
+    { role: 'AXStaticText', title: 'c', bounds: { x: 40, y: 0, w: 10, h: 10 } },
+  ];
+  const bounds = { x: 0, y: 0, w: 1000, h: 800 };
+  // A sweep across most of the window: its bbox is over 60% of the window.
+  const swept = [{ x: 80, y: 60 }, { x: 920, y: 740 }, { x: 920, y: 60 }, { x: 80, y: 740 }];
+  const cov = S.coverageFor(ocr, ax, bounds, { pointerPoints: swept });
+  assert.ok(cov.local_area_ratio > 0.6, 'the swept bbox really is over 60% of the window');
+  assert.strictEqual(cov.pixels_needed, true, 'a wide sweep must not disable pixels');
+  pass('a pointer bbox larger than 60% of the window no longer suppresses pixels');
+}
+
+async function testCollectorPointingTurnCarriesFrameAndCrop() {
+  const longText = 'hello from the bottom left of the page, readable without pixels at all';
+  const win = {
+    window_id: 7, app: 'Safari', title: 'page', pid: 4,
+    bounds: { x: 100, y: 200, w: 400, h: 300 }, layer: 0, display_id: 1,
+    focused_at: 9000, frontmost: true,
+  };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-sc-point-'));
+  let t = 1000;
+  const pts = [
+    { x: 0, y: 0, display_id: 1 },
+    { x: 300, y: 300, display_id: 1 },
+    { x: 300, y: 300, display_id: 1 },
+    { x: 300, y: 300, display_id: 1 },
+    { x: 300, y: 300, display_id: 1 },
+  ];
+  let n = 0;
+  const spawn = fakeSpawn((cmd, args) => {
+    fs.writeFileSync(args[args.length - 1], stubPng(800, 600));
+    return { code: 0 };
+  });
+  const cropRects = [];
+  const c = S.createScreenContextCollector({
+    now: () => t,
+    tmpdir: tmp,
+    spawn,
+    displays: async () => [{ id: 1, name: 'Main', main: true, bounds: { x: 0, y: 0, w: 1000, h: 800 }, scale: 2 }],
+    cursor: async () => { const p = pts[Math.min(n, pts.length - 1)]; n += 1; t += 150; return p; },
+    listWindows: async () => [win],
+    ocrImage: async () => ({
+      width_px: 800, height_px: 600,
+      boxes: [{ text: longText, x: 20, y: 20, w: 100, h: 12, conf: 0.9 }],
+    }),
+    ax: async () => [
+      { role: 'AXImage', description: 'a photo of something', bounds: { x: 295, y: 295, w: 10, h: 10 } },
+      { role: 'AXButton', title: 'Reload', bounds: { x: 20, y: 20, w: 10, h: 10 } },
+      { role: 'AXStaticText', title: 'header', bounds: { x: 40, y: 20, w: 10, h: 10 } },
+    ],
+    capture: async (rect) => { cropRects.push({ ...rect }); return { buffer: stubPng(320, 240) }; },
+  });
+  c.startPreWake();
+  for (let i = 0; i < pts.length; i += 1) await c.samplePointer();
+  c.onWake();
+  const { gate, card } = await c.onUtteranceEnd('what is this');
+  assert.strictEqual(gate.screen_related, true);
+  assert.strictEqual(card.windows[0].pixels_needed, true, 'the pointed-at window must need pixels');
+  assert.notStrictEqual(card.resolution, 'text_only');
+  assert.ok(card.frames.length >= 1, 'the pointed-at window frame is attached');
+  assert.ok(card.crops.length >= 1, 'a close-up of the trailed region rides along');
+  assert.ok(cropRects.length >= 1);
+  const held = await c.release();
+  assert.ok((held.frames || []).length >= 1);
+  assert.ok((held.crops || []).length >= 1);
+  c.discard();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('collector: a pointing turn attaches the frame and the native crop');
+}
+
 (async () => {
   testGateNone();
   testTaskNeedsPixels();
@@ -989,6 +1093,9 @@ async function testTrailOnTheCardAndNoProbe() {
   await testPreWakeTail();
   await testReleaseFilterAndHeldBound();
   await testHeldTtlOnSamplerTick();
+  testPointingTurnAlwaysAttachesTheFrame();
+  testLargePointerBboxDoesNotSuppressPixels();
+  await testCollectorPointingTurnCarriesFrameAndCrop();
   testTrailGeometryAndCropRect();
   await testTrailOnTheCardAndNoProbe();
   console.log(`\n${passed} passed`);

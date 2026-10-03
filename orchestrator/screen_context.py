@@ -778,7 +778,34 @@ def _resolve_windows(
     needs_pixels = [w for w in windows if w.get("pixels_needed")]
     text_ok = [w for w in windows if not w.get("pixels_needed")]
     hit_list = _as_hits(hits)
-    pointed = bool(hit_list or enclosure_items) and bool(windows) and not windows[0].get("pixels_needed")
+    # Pointing is not a property of the text test any more — the pointer
+    # scope is the pointer scope, whether or not the window passed the
+    # cheap "was there enough text?" check.
+    pointed = bool(hit_list or enclosure_items) and bool(windows)
+
+    frames = _frames_index(card)
+    # A pointing turn ships the pixels of the pointed-at window(s) with the
+    # request. Text is supporting context here, never a substitute: when the
+    # frame is already attached, answer from the pixels, and render every
+    # target window's OCR/AX lines as the surrounding evidence.
+    with_frames = [w for w in windows if w.get("window_id") in frames]
+    if with_frames:
+        evidence = "\n\n".join(
+            _format_window_text(
+                w, locator,
+                hit_list if w is windows[0] else None,
+                card=card,
+                enclosure_items=enclosure_items if w is windows[0] else None,
+            )
+            for w in windows
+        )
+        return ResolutionResult(
+            kind="pixels",
+            window_ids=[w.get("window_id") for w in with_frames],
+            evidence=evidence,
+            locator=locator,
+            pointed=pointed,
+        )
 
     evidence = "\n\n".join(
         _format_window_text(
@@ -795,7 +822,6 @@ def _resolve_windows(
             kind="text", window_ids=window_ids, evidence=evidence, locator=locator, pointed=pointed,
         )
 
-    frames = _frames_index(card)
     missing = [w for w in needs_pixels if w.get("window_id") not in frames]
     if missing:
         return ResolutionResult(
@@ -888,14 +914,22 @@ def resolve_referent(card: dict, transcript: str) -> ResolutionResult:
 
 def build_evidence_summary(card: dict, locator: dict | None = None) -> str:
     windows = card.get("windows") or []
+    frames = _frames_index(card)
     lines: list[str] = []
+    if frames:
+        lines.append(
+            "NOTE: a full screenshot of the pointed-at window is attached to "
+            "this request, so the on-screen evidence is NOT limited to the "
+            "text listed below.",
+        )
     for w in windows:
         why = ",".join(w.get("why") or []) or "none"
         cov = w.get("coverage") or {}
         line = (
             f"- [{w.get('window_id')}] {w.get('app')} — \"{w.get('title')}\" "
             f"(why={why}, ocr_chars={cov.get('ocr_chars', 0)}, "
-            f"pixels_needed={bool(w.get('pixels_needed'))})"
+            f"pixels_needed={bool(w.get('pixels_needed'))}"
+            f"{', screenshot=attached' if w.get('window_id') in frames else ''})"
         )
         excerpt = _ocr_excerpt(w, locator, limit=400)
         if excerpt:

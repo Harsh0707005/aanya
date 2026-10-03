@@ -806,6 +806,7 @@ function coverageFor(ocr, ax, bounds, opts = {}) {
   const taskPixels = Boolean(opts && opts.taskPixels);
   let localOcrChars = 0;
   let localAreaRatio = 0;
+  let localAxLabeled = 0;
   let localPixelsNeeded = false;
   const pointerPoints = Array.isArray(opts && opts.pointerPoints) ? opts.pointerPoints : [];
   const pts = pointerPoints
@@ -843,17 +844,30 @@ function coverageFor(ocr, ax, bounds, opts = {}) {
         if (!c || !pointInBounds(c, region)) return n;
         return n + String((b && b.text) || '').trim().length;
       }, 0);
-      const localAxLabeled = nodes.filter((n) => {
+      localAxLabeled = nodes.filter((n) => {
         if (!n || !(n.title || n.value || n.description)) return false;
         const c = _axCenter(n);
         return Boolean(c && pointInBounds(c, region));
       }).length;
-      localPixelsNeeded = localAreaRatio <= 0.60
-        && localOcrChars < TEXT_ENOUGH_LOCAL && localAxLabeled < 1
+      // Nothing about the pointer's own region may disqualify it. Not its
+      // size — a fast SWEEP is a region too, and a sweep wider than the
+      // window simply means the user dragged across the whole thing. And
+      // not a labelled AX node inside it — an image with alt text, or a
+      // titled element, is a *name* for the thing, never a description of
+      // what it looks like. What is left is the genuinely cheap case: the
+      // pointed-at region already carries plenty of readable text AND the
+      // window as a whole is text-dense, so the text really is the answer.
+      localPixelsNeeded = localOcrChars < TEXT_ENOUGH_LOCAL
         && ocrChars >= TEXT_ENOUGH_CHARS;
     }
   }
-  const pixelsNeeded = (ocrChars < TEXT_ENOUGH_CHARS && axLabeled < TEXT_ENOUGH_AX)
+  // `pointed` is set by the collector for the window the pointer is
+  // actually on, on a turn the gate opened (a deictic word, or real pointer
+  // motion). On a pointing turn the frame is not optional: the on-screen
+  // text is supporting context, never a substitute for seeing the pixels
+  // the user pointed at. Every other window keeps the cheap text test.
+  const pixelsNeeded = Boolean(opts && opts.pointed)
+    || (ocrChars < TEXT_ENOUGH_CHARS && axLabeled < TEXT_ENOUGH_AX)
     || taskPixels
     || localPixelsNeeded;
   return {
@@ -864,6 +878,8 @@ function coverageFor(ocr, ax, bounds, opts = {}) {
     pixels_needed: pixelsNeeded,
     local_ocr_chars: localOcrChars,
     local_area_ratio: localAreaRatio,
+    local_ax_labeled: localAxLabeled,
+    pointed: Boolean(opts && opts.pointed),
     task_pixels: taskPixels,
   };
 }
@@ -883,7 +899,11 @@ function buildCard({ gate, windows, displays, cursor, pointer_path, capture, bud
   const resolution = (budget && budget.resolution) || 'text_only';
   const textOnly = resolution === 'text_only';
   const frames = textOnly ? [] : ((capture && capture.frames) || []);
-  const allowCrops = !textOnly && (gate.pointer_dwelled && gate.deictic || (pointer_path && pointer_path.clicks > 0));
+  // Every card that reaches here is a pointing turn (the collector returns
+  // the frozen transcript-only card for anything else), so the close-up of
+  // the trailed region rides along on all of them.
+  const allowCrops = !textOnly
+    && Boolean(gate.deictic || gate.pointer_moved || (pointer_path && pointer_path.clicks > 0));
   // A crop is additive. No full frames → no crops, even if the pointer dwelled.
   const crops = allowCrops && frames.length > 0 ? ((capture && capture.crops) || []) : [];
   return {
@@ -1614,6 +1634,21 @@ function createScreenContextCollector(opts = {}) {
       ? pointer.dwells
       : samples.map((s) => ({ x: s.x, y: s.y }));
     const taskPixels = taskNeedsPixels(transcript);
+    // Which window is the pointer actually on? On a pointing turn that
+    // window's frame is not optional, so it is forced to pixels below —
+    // regardless of how much text its own OCR found. With no pointer
+    // evidence at all (a deictic word and a stationary cursor nowhere near
+    // a dwell) it falls back to the top-ranked window, which is the one the
+    // rest of the pipeline would have answered from anyway.
+    const pointing = Boolean(gate.deictic || gate.pointer_moved);
+    const pointerWindowIds = new Set();
+    for (const win of ranked) {
+      if (!win.bounds) continue;
+      if (pointerPoints.some((p) => pointInBounds(p, win.bounds))) {
+        pointerWindowIds.add(win.window_id);
+      }
+    }
+    if (!pointerWindowIds.size && ranked.length) pointerWindowIds.add(ranked[0].window_id);
     for (const win of ranked) {
       const bounds = win.bounds || { x: 0, y: 0, w: 0, h: 0 };
       let boxes = [];
@@ -1646,7 +1681,11 @@ function createScreenContextCollector(opts = {}) {
       }
       const axAll = await axFor(win.pid);
       const ax = axAll.filter((n) => n && n.bounds && _rectsIntersect(n.bounds, bounds));
-      const coverage = coverageFor(boxes, ax, bounds, { pointerPoints, taskPixels });
+      const coverage = coverageFor(boxes, ax, bounds, {
+        pointerPoints,
+        taskPixels,
+        pointed: pointing && pointerWindowIds.has(win.window_id),
+      });
       annotated.push({
         ...win,
         ocr: boxes,
@@ -1731,7 +1770,10 @@ function createScreenContextCollector(opts = {}) {
     // Crops are computed only as an addition to full frames. The rect is
     // the trail's bounding box when there is one, otherwise the first dwell.
     const cropMeta = [];
-    const wantCrop = anyPixels && (gate.pointer_dwelled && gate.deictic || pointer.clicks > 0);
+    // The close-up is of the TRAILED region, so it needs a trail: a deictic
+    // turn with a pointer that never moved gets the frame but has no region
+    // to crop. A click counts too (the pointer was placed on purpose).
+    const wantCrop = anyPixels && (gate.pointer_moved || pointer.clicks > 0);
     if (wantCrop && held.length) {
       const cropRect = cropRectForPointer(pointer);
       if (cropRect) {

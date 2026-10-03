@@ -1006,3 +1006,64 @@ def test_ask_stream_with_screen_context_reaches_answer_event(client, monkeypatch
     assert "404 Not Found" in seen["query"]
     assert '"type": "answer"' in body or '"type":"answer"' in body
     assert "screen_context_signal" in body
+
+
+# --------------------------------------------------------------------------
+# Architecture (deliberate): on a pointing turn the attached frame IS the
+# evidence. The window's own text is supporting context, never a substitute.
+# --------------------------------------------------------------------------
+
+
+def _attached_frame(window_id):
+    return {
+        "window_id": window_id,
+        "mime": "image/png",
+        "width": 100,
+        "height": 100,
+        "bytes": 10,
+        "kind": "window",
+        "data": "ZmFrZQ==",
+    }
+
+
+def test_attached_frame_beats_the_text_test():
+    """A text-dense window that the cheap test called 'text enough' still has
+    to be answered from its pixels once the frame is on the card (the frame
+    is only there because the device decided this was a pointing turn)."""
+    w = _window(
+        1, "Safari", "Personal — x", {"x": 0, "y": 0, "w": 100, "h": 100},
+        frontmost=True, pixels_needed=False,
+        ocr=[_box("a long line of perfectly readable window text", 0, 0, 80, 10)],
+    )
+    card = _base_card(windows=[w], resolution="native", frames=[_attached_frame(1)])
+    result = sc.resolve_referent(card, "what is this?")
+    assert result.kind == "pixels"
+    assert result.window_ids == [1]
+    # The OCR text still rides along as context.
+    assert "readable window text" in result.evidence
+
+
+def test_attached_frame_is_used_when_the_page_has_no_text_at_all():
+    """Harsh's actual failure: Safari showing an image with nothing
+    extractable, the pointer on it. There is no text to fall back on, so the
+    frame has to be the answer."""
+    w = _window(
+        1, "Safari", "Personal — x", {"x": 0, "y": 0, "w": 100, "h": 100},
+        frontmost=True, pixels_needed=True, ocr=[],
+        ax=[{"role": "AXImage", "description": "a picture", "bounds": {"x": 0, "y": 0, "w": 100, "h": 100}}],
+    )
+    card = _base_card(windows=[w], resolution="native", frames=[_attached_frame(1)])
+    result = sc.resolve_referent(card, "what is this?")
+    assert result.kind == "pixels"
+
+
+def test_text_only_card_is_unchanged_when_no_frame_is_attached():
+    w = _window(
+        1, "Notes", "Note", {"x": 0, "y": 0, "w": 100, "h": 100},
+        frontmost=True, pixels_needed=False,
+        ocr=[_box("plenty of readable text here", 0, 0, 50, 10)],
+    )
+    card = _base_card(windows=[w], resolution="text_only", frames=[])
+    result = sc.resolve_referent(card, "what does this say")
+    assert result.kind == "text"
+    assert result.window_ids == [1]
