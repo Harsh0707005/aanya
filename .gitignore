@@ -10,3 +10,6 @@ orchestrator/voice/models/*.onnx.data
 orchestrator/voice/wakeword_training/positive_samples/
 orchestrator/voice/wakeword_training/training_data/
 .playwright-mcp/
+
+# macOS
+**/.DS_Store
