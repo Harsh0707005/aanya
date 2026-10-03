@@ -2,14 +2,12 @@
 'use strict';
 
 /**
- * Deterministic offline barge-in / self-trigger tests. No microphone.
+ * Deterministic offline barge-in / quiet-command tests. No microphone.
  * Run: node desktop/scripts/test-voice-bargein.js
  *
- * The wake scorer is stubbed after the real engine starts, so a "wake burst"
- * is a feed() that returns fired:true. What is under test is the routing:
- * raw audio is not scored while she speaks, processed audio can open one
- * utterance and cut playback, and a quiet command in the processed domain
- * is not endpointed as silence.
+ * One PCM stream. While she speaks the wake scorer stays muted and barge-in
+ * watches that same stream. A quiet command after a loud wake is endpointed
+ * with seed 0, not the wake peak.
  */
 
 const assert = require('assert');
@@ -29,7 +27,7 @@ const {
 } = require('../lib/voice-engine');
 const { createScreenTurn } = require('../lib/screen-turn');
 const Screen = require('../lib/screen-context');
-const { rms, looksLikeSpeech, percentile } = require('../lib/voice-endpointer');
+const { Endpointer, rms, looksLikeSpeech, percentile } = require('../lib/voice-endpointer');
 const { _setCacheForTest } = require('../lib/system-volume');
 
 function hermeticScreenTurn() {
@@ -83,25 +81,19 @@ function blockBuf(i16) {
   return Buffer.from(i16.buffer, i16.byteOffset, i16.byteLength);
 }
 
+function ampForRms(target) {
+  return target * Math.SQRT2;
+}
+
 function testDecodePayload() {
   const bare = Buffer.from(Int16Array.from([1, -2, 3]).buffer);
-  const raw = decodePcmPayload(bare);
-  assert.strictEqual(raw.channel, 'raw');
-  assert.strictEqual(raw.samples[0], 1);
-  assert.strictEqual(raw.samples[1], -2);
-  const proc = decodePcmPayload({
-    channel: 'proc',
-    data: Buffer.from(Int16Array.from([9, 8]).buffer),
-  });
-  assert.strictEqual(proc.channel, 'proc');
-  assert.strictEqual(proc.samples[0], 9);
-  const alias = decodePcmPayload({
-    channel: 'processed',
-    data: Buffer.from(Int16Array.from([4]).buffer),
-  });
-  assert.strictEqual(alias.channel, 'proc');
-  assert.strictEqual(alias.samples[0], 4);
-  pass('IPC payload: bare buffer is raw, {channel,data} routes proc');
+  const samples = decodePcmPayload(bare);
+  assert.ok(samples instanceof Int16Array);
+  assert.strictEqual(samples.length, 3);
+  assert.strictEqual(samples[0], 1);
+  assert.strictEqual(samples[1], -2);
+  assert.strictEqual(samples[2], 3);
+  pass('IPC payload: bare buffer decodes to Int16 samples');
 }
 
 function testSpeechShape() {
@@ -117,6 +109,50 @@ function testSpeechShape() {
   pass('1 kHz sine is speech-shaped; constant and silence are not');
 }
 
+/**
+ * Replay one sequence through the real Endpointer. `parts` is
+ * [{tag, n, block}]. Returns where it stopped and how the command was classed.
+ */
+function replayEndpointer(seed, parts) {
+  const ep = new Endpointer(30, seed);
+  let cmdTotal = 0;
+  let cmdUser = 0;
+  let threshAtCmd = null;
+  let i = 0;
+  for (const part of parts) {
+    for (let n = 0; n < part.n; n++) {
+      const block = part.block();
+      const energy = rms(block);
+      const before = ep.threshold();
+      const d = ep.feed(block, energy);
+      if (part.tag === 'cmd') {
+        cmdTotal += 1;
+        if (threshAtCmd == null) threshAtCmd = before;
+        if (energy >= before && looksLikeSpeech(block)) cmdUser += 1;
+      }
+      if (d === 'stop' || d === 'gave_up') {
+        return {
+          seed,
+          stop: { i, tag: part.tag, d, cmdIndex: part.tag === 'cmd' ? cmdTotal : null },
+          cmdTotal,
+          cmdUser,
+          threshAtCmd,
+          threshold: ep.threshold(),
+        };
+      }
+      i += 1;
+    }
+  }
+  return {
+    seed,
+    stop: null,
+    cmdTotal,
+    cmdUser,
+    threshAtCmd,
+    threshold: ep.threshold(),
+  };
+}
+
 function tinyWav() {
   return encodeWav(Buffer.alloc(3200));
 }
@@ -128,7 +164,6 @@ async function main() {
 
   const events = [];
   const transcripts = [];
-  let pcmHandler = null;
   let playbackStops = 0;
   const phaseLog = [];
 
@@ -209,23 +244,20 @@ async function main() {
       if (kind === 'state' && data && data.phase) phaseLog.push(data.phase);
     },
     fetchImpl,
-    createCapture: (handlers) => {
-      pcmHandler = handlers.onPcm;
-      return {
-        play() {
-          setTimeout(() => {
-            try { handlers.onPlaybackEnded({ ok: true }); } catch { /* ignore */ }
-          }, 15);
-        },
-        stopPlayback() {
-          playbackStops += 1;
+    createCapture: (handlers) => ({
+      play() {
+        setTimeout(() => {
           try { handlers.onPlaybackEnded({ ok: true }); } catch { /* ignore */ }
-        },
-        startMic() {},
-        stopMic() {},
-        destroy() {},
-      };
-    },
+        }, 15);
+      },
+      stopPlayback() {
+        playbackStops += 1;
+        try { handlers.onPlaybackEnded({ ok: true }); } catch { /* ignore */ }
+      },
+      startMic() {},
+      stopMic() {},
+      destroy() {},
+    }),
   });
 
   const st = await engine.start({
@@ -236,22 +268,22 @@ async function main() {
   if (st.state !== 'connected') {
     throw new Error(`expected connected, got ${JSON.stringify(st)}`);
   }
-  assert.strictEqual(typeof pcmHandler, 'function');
 
+  const OLD_WAKE_PEAK = 8000;
   let feedCalls = 0;
   let fireNext = false;
   engine.scorer.feed = async () => {
     feedCalls += 1;
     if (fireNext) {
       fireNext = false;
-      return { fired: true, leadIn: null, peak: 8000, score: 0.99 };
+      return { fired: true, leadIn: null, peak: OLD_WAKE_PEAK, score: 0.99 };
     }
     return { fired: false, leadIn: null, peak: 0, score: 0 };
   };
 
-  async function feed(block, channel) {
+  async function feed(block) {
     _setCacheForTest({ system_volume: 40, volume_muted: false });
-    return pcmHandler(block, channel);
+    return engine.handlePcm(block);
   }
 
   async function waitArmed() {
@@ -267,24 +299,24 @@ async function main() {
       && e.data && /no command/i.test(String(e.data.text || ''))).length;
   }
 
-  // ---- (e) normal wake on the raw path ---------------------------------
+  // ---- (e) normal wake on the single stream ----------------------------
   const capturingBeforeWake = phaseLog.filter((p) => p === 'capturing').length;
   const feedsBeforeWake = feedCalls;
   fireNext = true;
-  const wakeBurst = sineBlock(12000, 1000, { p: 0.2 });
+  const wakeBurst = sineBlock(Math.round(ampForRms(6000)), 1000, { p: 0.2 });
   console.log(`MEASURE (e) wake_burst_rms=${rms(wakeBurst).toFixed(1)}`);
-  await feed(wakeBurst, 'raw');
+  await feed(wakeBurst);
   const dbgWake = engine._debug();
   console.log(
-    `MEASURE (e) NORMAL WAKE feeds=${feedCalls - feedsBeforeWake} phase=${engine.phase} utterance=${dbgWake.hasUtterance ? 1 : 0} capturing_events=${phaseLog.filter((p) => p === 'capturing').length - capturingBeforeWake}`
+    `MEASURE (e) NORMAL WAKE feeds=${feedCalls - feedsBeforeWake} phase=${engine.phase} utterance=${dbgWake.hasUtterance ? 1 : 0} seed=${dbgWake.seed} capturing_events=${phaseLog.filter((p) => p === 'capturing').length - capturingBeforeWake}`
   );
   assert.strictEqual(feedCalls - feedsBeforeWake, 1);
   assert.strictEqual(engine.phase, 'capturing');
   assert.strictEqual(dbgWake.hasUtterance, true);
+  assert.strictEqual(dbgWake.seed, 0);
   assert.strictEqual(phaseLog.filter((p) => p === 'capturing').length - capturingBeforeWake, 1);
-  pass('(e) raw wake burst opens one utterance');
+  pass('(e) wake burst opens one utterance, seeded at 0 not the wake peak');
 
-  // Close that utterance without transcribing. She then starts speaking.
   engine.finishUtterance();
   await engine.setPhase('listening');
   const feedsAtSpeech = feedCalls;
@@ -292,12 +324,16 @@ async function main() {
   engine._setSpeaking(true);
   assert.strictEqual(engine._debug().speaking, true);
 
-  // ---- (a) self-trigger: raw audio while speaking must not score --------
+  // ---- (a) scorer stays muted while speaking ---------------------------
+  // Isolated speech blocks (never two in a row) would barge if the detector
+  // required only one, and would re-fire the scorer if it were not muted.
   const loud = sineBlock(20000, 1000, { p: 1 });
-  console.log(`MEASURE (a) raw_burst_rms=${rms(loud).toFixed(1)} blocks=5`);
-  for (let i = 0; i < 5; i++) {
-    fireNext = true; // would open another utterance if feed() ran
-    await feed(loud, 'raw');
+  console.log(`MEASURE (a) wake_burst_rms=${rms(loud).toFixed(1)} speech_blocks=3 isolated`);
+  for (let i = 0; i < 3; i++) {
+    fireNext = true;
+    await feed(loud);
+    fireNext = true;
+    await feed(constBlock(4000));
   }
   const dbgA = engine._debug();
   const feedsDuringSpeech = feedCalls - feedsAtSpeech;
@@ -305,16 +341,13 @@ async function main() {
   console.log(
     `MEASURE (a) SELF-TRIGGER feeds_during_speech=${feedsDuringSpeech} new_capturing=${capturingDuringSpeech} utterance=${dbgA.hasUtterance ? 1 : 0} speaking=${dbgA.speaking ? 1 : 0}`
   );
-  console.log(
-    'MEASURE (a) BEFORE old and new both mute the raw scorer while speaking; BEFORE also dropped the processed mic (barge utterances=0)'
-  );
   assert.strictEqual(feedsDuringSpeech, 0);
   assert.strictEqual(capturingDuringSpeech, 0);
   assert.strictEqual(dbgA.hasUtterance, false);
   assert.strictEqual(dbgA.speaking, true);
-  pass('(a) raw wake burst while speaking does not score or open an utterance');
+  pass('(a) wake burst while speaking does not reach the scorer');
 
-  // ---- (b) barge-in on the processed stream -----------------------------
+  // ---- (b) barge-in on the same stream ---------------------------------
   engine._setSpeaking(false);
   engine._setSpeaking(true);
   const armedAge = await waitArmed();
@@ -328,7 +361,7 @@ async function main() {
     `MEASURE (b) arm_age_ms=${armedAge} hot_rms=${hotRms.toFixed(1)} min_rms=${BARGE_MIN_RMS} min_blocks=${BARGE_MIN_BLOCKS}`
   );
 
-  await feed(sineBlock(4000, 1000, phaseState), 'proc');
+  await feed(sineBlock(4000, 1000, phaseState));
   const afterOne = engine._debug();
   console.log(
     `MEASURE (b) after_1_block barge_run=${afterOne.bargeRun} utterance=${afterOne.hasUtterance ? 1 : 0} bar=${afterOne.bargeBar.toFixed(1)}`
@@ -339,34 +372,29 @@ async function main() {
 
   const second = sineBlock(4000, 1000, phaseState);
   const secondBytes = blockBuf(second);
-  await feed(second, 'proc');
+  await feed(second);
   const afterTwo = engine._debug();
   const included = afterTwo.lastFrame
     && afterTwo.lastPreRoll
     && afterTwo.lastFrame.equals(afterTwo.lastPreRoll)
     && afterTwo.lastFrame.equals(secondBytes);
   console.log(
-    `MEASURE (b) BARGE-IN utterances=${afterTwo.hasUtterance ? 1 : 0} stopPlayback=${playbackStops - stopsBefore} utterance_bytes=${afterTwo.utteranceBytes} pre_roll_bytes=${afterTwo.preRollBytes} last_bytes_match=${included ? 1 : 0} phase=${engine.phase} new_capturing=${phaseLog.filter((p) => p === 'capturing').length - capturingBeforeBarge}`
-  );
-  console.log(
-    'MEASURE (b) BEFORE speaking-return dropped every proc block: barge_utterances=0 stopPlayback=0 pre_roll_bytes_kept=0'
+    `MEASURE (b) BARGE-IN utterances=${afterTwo.hasUtterance ? 1 : 0} stopPlayback=${playbackStops - stopsBefore} utterance_bytes=${afterTwo.utteranceBytes} pre_roll_bytes=${afterTwo.preRollBytes} last_bytes_match=${included ? 1 : 0} phase=${engine.phase} seed=${afterTwo.seed} new_capturing=${phaseLog.filter((p) => p === 'capturing').length - capturingBeforeBarge}`
   );
   assert.strictEqual(afterTwo.hasUtterance, true);
   assert.strictEqual(playbackStops - stopsBefore, 1);
-  assert.ok(afterTwo.utteranceBytes >= afterTwo.preRollBytes,
-    `utterance ${afterTwo.utteranceBytes} < pre-roll ${afterTwo.preRollBytes}`);
   assert.ok(included, 'pre-roll tail bytes missing from the utterance');
   assert.strictEqual(engine.phase, 'capturing');
+  assert.strictEqual(afterTwo.seed, 0);
   assert.strictEqual(phaseLog.filter((p) => p === 'capturing').length - capturingBeforeBarge, 1);
   assert.strictEqual(engine._debug().speaking, false);
 
-  // Rest of the sentence, then silence long enough for STOP.
   for (let i = 0; i < 12; i++) {
-    await feed(sineBlock(4000, 1000, phaseState), 'proc');
+    await feed(sineBlock(4000, 1000, phaseState));
   }
   const silence = zeros();
   for (let i = 0; i < 105; i++) {
-    await feed(silence, 'proc');
+    await feed(silence);
   }
   assert.strictEqual(transcripts.length, transcriptsBefore + 1);
   const bargePcm = transcripts[transcripts.length - 1];
@@ -374,10 +402,9 @@ async function main() {
   console.log(
     `MEASURE (b) transcribe_calls=${transcripts.length - transcriptsBefore} barge_pcm_bytes=${bargePcm.pcmBytes} pre_roll_bytes_in_wav=${hasSecond ? 1 : 0}`
   );
-  assert.ok(bargePcm.pcmBytes >= afterTwo.preRollBytes);
   assert.ok(hasSecond, 'transcribe wav is missing the pre-roll block');
   assert.strictEqual(playbackStops - stopsBefore, 1);
-  pass('(b) processed speech above the bar barges once and keeps the pre-roll');
+  pass('(b) speech above the bar barges once and keeps the pre-roll');
 
   // ---- (c) residual below the adaptive bar does not barge ---------------
   if (engine._debug().hasUtterance) engine.finishUtterance();
@@ -388,7 +415,7 @@ async function main() {
   const floorBlocks = [];
   for (let i = 0; i < 24; i++) floorBlocks.push(1000);
   for (const v of floorBlocks) {
-    await feed(constBlock(v), 'proc');
+    await feed(constBlock(v));
   }
   const primed = engine._debug();
   const expectedFloor = percentile(floorBlocks, 75);
@@ -404,77 +431,106 @@ async function main() {
   const capturingBeforeResidual = phaseLog.filter((p) => p === 'capturing').length;
   const stopsBeforeResidual = playbackStops;
   for (let i = 0; i < 8; i++) {
-    await feed(sineBlock(800, 1000, { p: 0.4 }), 'proc');
+    await feed(sineBlock(800, 1000, { p: 0.4 }));
   }
   const dbgC = engine._debug();
   console.log(
     `MEASURE (c) RESIDUAL utterance=${dbgC.hasUtterance ? 1 : 0} stopPlayback_delta=${playbackStops - stopsBeforeResidual} new_capturing=${phaseLog.filter((p) => p === 'capturing').length - capturingBeforeResidual} fed_rms=${belowRms.toFixed(1)} bar=${primed.bargeBar.toFixed(1)}`
-  );
-  console.log(
-    'MEASURE (c) BEFORE any proc energy while speaking was discarded (false barge=0). AFTER a below-bar speech-shaped signal still does not barge.'
   );
   assert.strictEqual(dbgC.hasUtterance, false);
   assert.strictEqual(playbackStops, stopsBeforeResidual);
   assert.strictEqual(phaseLog.filter((p) => p === 'capturing').length, capturingBeforeResidual);
   pass('(c) speech under the adaptive residual bar does not barge');
 
-  // ---- (d) quiet command in the same processed domain survives ----------
+  // ---- (d) loud wake then quiet command, seed 0 ------------------------
   engine._setSpeaking(false);
   if (engine._debug().hasUtterance) engine.finishUtterance();
   await engine.setPhase('listening');
+
+  // Flush the ring so earlier barge audio cannot set the speaker level.
+  for (let i = 0; i < 70; i++) await feed(constBlock(60));
+
   const wakePhase = { p: 0.1 };
-  const wakeLevel = [];
-  for (let i = 0; i < 40; i++) {
-    const b = sineBlock(2800, 1000, wakePhase);
-    wakeLevel.push(rms(b));
-    await feed(b, 'proc');
-  }
-  const seedExpected = percentile(wakeLevel, 75);
-  fireNext = true;
+  const wakeBlock = () => sineBlock(Math.round(ampForRms(6000)), 1000, wakePhase);
+  for (let i = 0; i < 4; i++) await feed(wakeBlock());
+
   const feedsBeforeQuietWake = feedCalls;
-  await feed(sineBlock(12000, 1000, { p: 0 }), 'raw');
+  fireNext = true;
+  await feed(wakeBlock());
   assert.strictEqual(feedCalls, feedsBeforeQuietWake + 1);
-  const seed = engine._debug().seed;
-  const room = 300;
-  const openThreshold = Math.min(
-    Math.max(room, seed * 0.25),
-    seed * 0.55
-  );
+  const opened = engine._debug();
+  assert.strictEqual(opened.hasUtterance, true);
+  assert.strictEqual(opened.seed, 0);
+
   const commandPhase = { p: 0.3 };
-  const commandBlock = sineBlock(2600, 900, commandPhase);
+  const commandBlock = sineBlock(Math.round(ampForRms(1800)), 900, commandPhase);
   const commandRms = rms(commandBlock);
+  const commandBytes = blockBuf(commandBlock);
   console.log(
-    `MEASURE (d) seed=${seed.toFixed(1)} expected_seed=${seedExpected.toFixed(1)} open_threshold=${openThreshold.toFixed(1)} command_rms=${commandRms.toFixed(1)}`
+    `MEASURE (d) seed=${opened.seed} threshold=${opened.threshold.toFixed(1)} command_rms=${commandRms.toFixed(1)} wake_peak_ignored=${OLD_WAKE_PEAK}`
+  );
+  assert.ok(commandRms > opened.threshold, 'command must clear the room-seeded threshold');
+  assert.ok(commandRms < OLD_WAKE_PEAK * 0.25, 'command must sit under the old wake-peak floor');
+
+  const room = constBlock(60);
+  const wakeAmp = Math.round(ampForRms(6000));
+  const cmdAmp = Math.round(ampForRms(1800));
+  let seqPhase = { p: 0.15 };
+  const sequence = [
+    { tag: 'room', n: 40, block: () => constBlock(60) },
+    { tag: 'wake', n: 6, block: () => sineBlock(wakeAmp, 1000, seqPhase) },
+    { tag: 'gap', n: 8, block: () => zeros() },
+    { tag: 'cmd', n: 130, block: () => sineBlock(cmdAmp, 900, seqPhase) },
+    { tag: 'silence', n: 40, block: () => zeros() },
+  ];
+  // Room energy of the constant block, for the log.
+  console.log(`MEASURE (d) sequence room_rms=${rms(room).toFixed(1)} wake_rms=${rms(sineBlock(wakeAmp, 1000, { p: 0 })).toFixed(1)}`);
+  const oldPeak = replayEndpointer(OLD_WAKE_PEAK, sequence);
+  const oldSix = replayEndpointer(6000, sequence);
+  const neu = replayEndpointer(0, sequence);
+  const roomSeed = replayEndpointer(60, sequence);
+  console.log(
+    `MEASURE (d) OLD wake-peak seed=${OLD_WAKE_PEAK} threshold_at_cmd=${oldPeak.threshAtCmd.toFixed(1)} stop=${oldPeak.stop ? oldPeak.stop.tag + '@' + oldPeak.stop.cmdIndex : 'none'} cmd_user=${oldPeak.cmdUser}/${oldPeak.cmdTotal}`
   );
   console.log(
-    `MEASURE (d) BEFORE a raw-domain seed of 8000 would set threshold=${Math.min(Math.max(room, 8000 * 0.25), 8000 * 0.55).toFixed(1)} which is above command_rms=${commandRms.toFixed(1)} (command counted as silence)`
+    `MEASURE (d) peak_6000 threshold_at_cmd=${oldSix.threshAtCmd.toFixed(1)} stop=${oldSix.stop ? oldSix.stop.tag + '@' + oldSix.stop.cmdIndex : 'none'} cmd_user=${oldSix.cmdUser}/${oldSix.cmdTotal}`
   );
-  assert.ok(Math.abs(seed - seedExpected) < 5, `seed ${seed} vs ${seedExpected}`);
-  assert.ok(commandRms > openThreshold, 'command must clear the processed-domain threshold');
-  assert.ok(commandRms < 8000 * 0.25, 'command must be under the old raw-peak threshold');
+  console.log(
+    `MEASURE (d) seed_0 threshold_at_cmd=${neu.threshAtCmd.toFixed(1)} stop=${neu.stop ? neu.stop.tag + '@' + neu.stop.cmdIndex : 'none'} cmd_user=${neu.cmdUser}/${neu.cmdTotal}`
+  );
+  console.log(
+    `MEASURE (d) room_seed_60 threshold_at_cmd=${roomSeed.threshAtCmd.toFixed(1)} stop=${roomSeed.stop ? roomSeed.stop.tag + '@' + roomSeed.stop.cmdIndex : 'none'} cmd_user=${roomSeed.cmdUser}/${roomSeed.cmdTotal}`
+  );
+  assert.strictEqual(oldPeak.stop && oldPeak.stop.tag, 'cmd', 'old wake-peak seed should STOP during the quiet command');
+  assert.ok(oldPeak.cmdTotal < 130, 'old wake-peak seed should cut the command short');
+  assert.strictEqual(oldPeak.cmdUser, 0);
+  assert.strictEqual(neu.cmdTotal, 130, 'seed 0 should feed every command frame');
+  assert.ok(!neu.stop || neu.stop.tag !== 'cmd', 'seed 0 should not STOP during the command');
+  assert.strictEqual(roomSeed.cmdTotal, 130, 'room seed should feed every command frame');
+  assert.ok(!roomSeed.stop || roomSeed.stop.tag !== 'cmd');
 
   const transcriptsAtCommand = transcripts.length;
   const noticesAtCommand = gaveUpNotices();
-  for (let i = 0; i < 110; i++) {
-    await feed(sineBlock(2600, 900, commandPhase), 'proc');
-  }
+  for (let i = 0; i < 8; i++) await feed(zeros());
+  for (let i = 0; i < 40; i++) await feed(sineBlock(cmdAmp, 900, commandPhase));
   console.log(
-    `MEASURE (d) after_command_blocks=110 transcribe=${transcripts.length - transcriptsAtCommand} gave_up=${gaveUpNotices() - noticesAtCommand} phase=${engine.phase}`
+    `MEASURE (d) after_command_blocks=40 transcribe=${transcripts.length - transcriptsAtCommand} gave_up=${gaveUpNotices() - noticesAtCommand} phase=${engine.phase} threshold=${engine._debug().threshold.toFixed(1)}`
   );
   assert.strictEqual(transcripts.length, transcriptsAtCommand);
   assert.strictEqual(gaveUpNotices(), noticesAtCommand);
   assert.strictEqual(engine._debug().hasUtterance, true);
 
-  for (let i = 0; i < 105; i++) {
-    await feed(zeros(), 'proc');
-  }
+  for (let i = 0; i < 110; i++) await feed(zeros());
+  const quietPcm = transcripts[transcripts.length - 1];
+  const keptCommand = quietPcm && quietPcm.pcm.includes(commandBytes);
   console.log(
-    `MEASURE (d) QUIET COMMAND after_silence transcribe=${transcripts.length - transcriptsAtCommand} gave_up=${gaveUpNotices() - noticesAtCommand} pcm_bytes=${transcripts.length ? transcripts[transcripts.length - 1].pcmBytes : 0}`
+    `MEASURE (d) QUIET COMMAND after_silence transcribe=${transcripts.length - transcriptsAtCommand} gave_up=${gaveUpNotices() - noticesAtCommand} pcm_bytes=${quietPcm ? quietPcm.pcmBytes : 0} command_bytes_kept=${keptCommand ? 1 : 0}`
   );
   assert.strictEqual(transcripts.length, transcriptsAtCommand + 1);
   assert.strictEqual(gaveUpNotices(), noticesAtCommand);
-  assert.ok(transcripts[transcripts.length - 1].pcmBytes > 40 * BLOCK_SAMPLES * 2);
-  pass('(d) quiet command in the processed domain is kept until real silence');
+  assert.ok(keptCommand, 'transcribed wav is missing the quiet command');
+  assert.ok(quietPcm.pcmBytes > 40 * BLOCK_SAMPLES * 2);
+  pass('(d) quiet command after a loud wake is kept; the old wake-peak seed would have cut it');
 
   await engine.stop();
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }

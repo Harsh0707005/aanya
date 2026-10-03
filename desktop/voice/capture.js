@@ -1,37 +1,34 @@
 'use strict';
 
 /**
- * Hidden capture renderer: mic @16 kHz → Int16 PCM blocks to main,
+ * Hidden capture renderer: one mic @16 kHz → Int16 PCM blocks to main,
  * and WAV playback from main.
  *
- * Two concurrent captures of the same mic:
- *   raw       — Chromium DSP off. Wake scorer only (trained on raw audio).
- *   processed — echoCancellation + noiseSuppression + autoGainControl.
- *               Endpointer, transcription, and barge-in. Playback is an
- *               HTMLAudioElement in this same page, so Chromium AEC can
- *               cancel it. The mic is never muted during playback.
+ * A single getUserMedia stream, with echo cancellation and noise
+ * suppression on and auto gain OFF. AGC is deliberately off because it
+ * re-amplifies the AEC residual (measured: early residual stayed tiny,
+ * then the late window climbed back to raw level). The wake scorer reads
+ * this same echo-cancelled stream — Chromium's echo canceller only removes
+ * aanya's OWN playback, leaving Harsh's near-end speech and the level
+ * intact (AGC off), so wake is not degraded. Opening a second raw stream
+ * was measured to break echo cancellation entirely: macOS/Chromium shares
+ * one input pipeline, and two concurrent captures left no reliable
+ * cancellation on the processed stream.
  */
 
 const SAMPLE_RATE = 16000;
 
-const RAW_CONSTRAINTS = {
-  channelCount: 1,
-  echoCancellation: false,
-  noiseSuppression: false,
-  autoGainControl: false,
-};
-
-const PROCESSED_CONSTRAINTS = {
+const MIC_CONSTRAINTS = {
   channelCount: 1,
   echoCancellation: true,
   noiseSuppression: true,
-  autoGainControl: true,
+  autoGainControl: false,
 };
 
 let audioCtx = null;
 let mediaStream = null;
-let streams = [];
-let graphNodes = [];
+let workletNode = null;
+let sourceNode = null;
 let playingAudio = null;
 let playUrl = null;
 let micStarting = false;
@@ -53,44 +50,6 @@ function reportError(err) {
   }
 }
 
-function reportFallback(human) {
-  if (window.aanyaVoice && typeof window.aanyaVoice.reportError === 'function') {
-    window.aanyaVoice.reportError(human, 'AecFallback');
-  }
-}
-
-function errText(err) {
-  if (!err) return 'unknown error';
-  return (err.message || err.name || String(err));
-}
-
-function wireStream(stream, channel) {
-  const sourceNode = audioCtx.createMediaStreamSource(stream);
-  const workletNode = new AudioWorkletNode(audioCtx, 'pcm-capture', {
-    processorOptions: { channel },
-  });
-  workletNode.port.onmessage = (ev) => {
-    try {
-      if (!window.aanyaVoice || typeof window.aanyaVoice.sendPcm !== 'function') return;
-      const msg = ev.data;
-      if (msg && typeof msg === 'object' && msg.data) {
-        window.aanyaVoice.sendPcm(msg.data, msg.channel || channel);
-      } else {
-        window.aanyaVoice.sendPcm(msg, channel);
-      }
-    } catch {
-      /* ignore */
-    }
-  };
-  // Keep the graph alive without audible output.
-  const mute = audioCtx.createGain();
-  mute.gain.value = 0;
-  sourceNode.connect(workletNode);
-  workletNode.connect(mute);
-  mute.connect(audioCtx.destination);
-  graphNodes.push({ sourceNode, workletNode });
-}
-
 async function startMic() {
   if (micStarting || mediaStream) return;
   micStarting = true;
@@ -98,53 +57,29 @@ async function startMic() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw Object.assign(new Error('getUserMedia unavailable'), { name: 'NotFoundError' });
     }
-    let rawStream = null;
-    let procStream = null;
-    let rawErr = null;
-    let procErr = null;
-    try {
-      rawStream = await navigator.mediaDevices.getUserMedia({ audio: RAW_CONSTRAINTS });
-    } catch (err) {
-      rawErr = err;
-    }
-    try {
-      procStream = await navigator.mediaDevices.getUserMedia({ audio: PROCESSED_CONSTRAINTS });
-    } catch (err) {
-      procErr = err;
-    }
-    if (!rawStream && !procStream) {
-      throw rawErr || procErr || Object.assign(new Error('getUserMedia failed'), { name: 'NotFoundError' });
-    }
-
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: MIC_CONSTRAINTS });
     audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
     if (audioCtx.state === 'suspended') {
       try { await audioCtx.resume(); } catch { /* ignore */ }
     }
     await audioCtx.audioWorklet.addModule('./pcm-worklet.js');
-
-    if (rawStream && procStream) {
-      wireStream(rawStream, 'raw');
-      wireStream(procStream, 'proc');
-      streams = [rawStream, procStream];
-    } else if (rawStream) {
-      // Processed open failed: raw feeds both paths. Never silent about it.
-      wireStream(rawStream, 'raw');
-      wireStream(rawStream, 'proc');
-      streams = [rawStream];
-      reportFallback(
-        'Echo-cancelled microphone unavailable (' + errText(procErr)
-        + '). Using the raw mic for both wake and barge-in.'
-      );
-    } else {
-      wireStream(procStream, 'raw');
-      wireStream(procStream, 'proc');
-      streams = [procStream];
-      reportFallback(
-        'Raw microphone unavailable (' + errText(rawErr)
-        + '). Using the processed mic for both wake and barge-in.'
-      );
-    }
-    mediaStream = streams[0];
+    sourceNode = audioCtx.createMediaStreamSource(mediaStream);
+    workletNode = new AudioWorkletNode(audioCtx, 'pcm-capture');
+    workletNode.port.onmessage = (ev) => {
+      try {
+        if (window.aanyaVoice && typeof window.aanyaVoice.sendPcm === 'function') {
+          window.aanyaVoice.sendPcm(ev.data);
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+    // Keep the graph alive without audible output.
+    const mute = audioCtx.createGain();
+    mute.gain.value = 0;
+    sourceNode.connect(workletNode);
+    workletNode.connect(mute);
+    mute.connect(audioCtx.destination);
     if (window.aanyaVoice && typeof window.aanyaVoice.reportReady === 'function') {
       try { await window.aanyaVoice.reportReady(); } catch { /* ignore */ }
     }
@@ -158,19 +93,21 @@ async function startMic() {
 
 async function stopMic() {
   try {
-    for (const node of graphNodes) {
-      try { if (node.workletNode) node.workletNode.port.onmessage = null; } catch { /* ignore */ }
-      try { if (node.workletNode) node.workletNode.disconnect(); } catch { /* ignore */ }
-      try { if (node.sourceNode) node.sourceNode.disconnect(); } catch { /* ignore */ }
+    if (workletNode) {
+      try { workletNode.port.onmessage = null; } catch { /* ignore */ }
+      try { workletNode.disconnect(); } catch { /* ignore */ }
+      workletNode = null;
     }
-    graphNodes = [];
-    for (const stream of streams) {
-      for (const t of stream.getTracks()) {
+    if (sourceNode) {
+      try { sourceNode.disconnect(); } catch { /* ignore */ }
+      sourceNode = null;
+    }
+    if (mediaStream) {
+      for (const t of mediaStream.getTracks()) {
         try { t.stop(); } catch { /* ignore */ }
       }
+      mediaStream = null;
     }
-    streams = [];
-    mediaStream = null;
     if (audioCtx) {
       try { await audioCtx.close(); } catch { /* ignore */ }
       audioCtx = null;
