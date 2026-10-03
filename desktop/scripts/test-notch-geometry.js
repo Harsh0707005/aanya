@@ -18,6 +18,7 @@ function pass(label) {
 function testConstants() {
   assert.strictEqual(G.NOTCH_X0, 646);
   assert.strictEqual(G.NOTCH_W, 179);
+  assert.strictEqual(G.NOTCH_WIDE_W, 321);
   assert.strictEqual(G.BAND_H, 32);
   assert.strictEqual(G.SCREEN_H, 956);
   assert.strictEqual(G.NOTCH_X1, 825);
@@ -42,7 +43,13 @@ function testWindowBounds() {
     // Centre of the band.
     assert.strictEqual(b.x + b.width / 2, 735.5);
   }
-  pass('windowBounds: y=0, x=646, w=179 for 32/46/94; centre 735.5');
+  const wide = G.windowBounds(null, 94, 321);
+  assert.strictEqual(wide.x, 575);
+  assert.strictEqual(wide.y, 0);
+  assert.strictEqual(wide.width, 321);
+  assert.strictEqual(wide.height, 94);
+  assert.strictEqual(wide.x + wide.width / 2, 735.5);
+  pass('windowBounds: y=0, x=646, w=179 for 32/46/94; wide 321 centres at x=575');
 }
 
 function testRmsToLevel() {

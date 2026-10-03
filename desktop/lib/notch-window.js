@@ -3,7 +3,10 @@
 /**
  * Main-process controller for the Electron notch surface window.
  * Creates a BrowserWindow only when the voice-notch setting is enabled.
- * Idle = hidden; content animates inside a fixed H_EXPANDED frame.
+ * Listening is the resting state and stays visible. Idle means the engine
+ * is stopped and hides the window. The window is a wide transparent canvas
+ * centred on the notch; the silhouette inside grows sideways. The window
+ * itself is not resized per phase.
  *
  * When enabled, starts the built-in voice engine (mic + wake + brain).
  * The Python socket relay stays as a secondary event source for users who
@@ -14,8 +17,9 @@ const path = require('path');
 const {
   H_EXPANDED,
   NOTCH_W,
+  NOTCH_WIDE_W,
+  NOTCH_X0,
   BAND_H,
-  windowBounds,
   notchRect,
 } = require('./notch-geometry');
 const { createVoiceRelay } = require('./voice-relay');
@@ -122,16 +126,14 @@ function createNotchController(opts = {}) {
 
   function boundsForWindow() {
     const info = probeDisplay();
-    if (info.notched && info.x != null && info.width != null) {
-      if (info.x === 646 && info.width === 179) {
-        return windowBounds(null, H_EXPANDED);
-      }
-      return { x: info.x, y: 0, width: info.width, height: H_EXPANDED };
-    }
+    const hasBand = info.x != null && info.width != null;
+    const notchWidth = hasBand ? info.width : NOTCH_W;
+    const w = Math.max(NOTCH_WIDE_W, notchWidth);
+    const center = hasBand ? (info.x + info.width / 2) : (NOTCH_X0 + NOTCH_W / 2);
     return {
-      x: info.x != null ? info.x : 646,
+      x: Math.round(center - w / 2),
       y: 0,
-      width: info.width != null ? info.width : NOTCH_W,
+      width: w,
       height: H_EXPANDED,
     };
   }

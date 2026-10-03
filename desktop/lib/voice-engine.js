@@ -28,14 +28,6 @@ const TRANSCRIBE_TIMEOUT_MS = 60 * 1000;
 const SPEAK_TIMEOUT_MS = 120 * 1000;
 const SUMMARIZE_TIMEOUT_MS = 20 * 1000;
 
-// How long the notch lingers after speech ends / an event resolves before it
-// collapses to idle when nothing else is happening. Mirrors
-// orchestrator/voice/loop.py's POST_SPEECH_SETTLE_SECONDS (0.8s) — a short,
-// deliberate pause so the answer does not vanish the instant audio stops,
-// with a little slack for the notch's own visual settle. Overridable for
-// tests via opts.idleSettleMs.
-const DEFAULT_IDLE_SETTLE_MS = 900;
-
 const DESKTOP_DIR = path.join(__dirname, '..');
 const VOICE_CONV_FILE = 'voice_conversation_id.json';
 
@@ -186,10 +178,6 @@ function createVoiceEngine(opts = {}) {
   let turnEpoch = 0;
   const turns = createTurnBook();
   const screenTurn = opts.screenTurn || createScreenTurn();
-  const IDLE_SETTLE_MS = Number.isFinite(opts.idleSettleMs)
-    ? Math.max(0, opts.idleSettleMs)
-    : DEFAULT_IDLE_SETTLE_MS;
-  let idleSettleTimer = null;
 
   async function enrich(data) {
     const vol = await getSystemVolume().catch(() => lastKnown());
@@ -226,54 +214,12 @@ function createVoiceEngine(opts = {}) {
     abortControllers.clear();
   }
 
-  function cancelIdleSettle() {
-    if (idleSettleTimer != null) {
-      clearTimeout(idleSettleTimer);
-      idleSettleTimer = null;
-    }
-  }
-
   /**
-   * True while the engine is doing something a collapse-to-idle must not
-   * interrupt: an utterance is being captured, audio is playing, the phase
-   * itself is one of the active ones, or the newest turn still has
-   * unfinished background work.
-   */
-  function isBusy() {
-    if (utterance !== null || speaking === true) return true;
-    if (phase === 'capturing' || phase === 'processing' || phase === 'speaking') return true;
-    const last = turns.turns[turns.turns.length - 1];
-    if (last && last.sawTask && !turnAllTerminal(last)) return true;
-    return false;
-  }
-
-  /**
-   * Schedule the notch's collapse to idle after a short, bounded linger.
-   * Re-checks busy state both here (before scheduling) and inside the timer
-   * (state can change during the linger) — a new capture/processing/speaking
-   * turn started in between must leave the collapse cancelled, not firing
-   * into a busy engine.
-   */
-  function scheduleIdleSettle() {
-    cancelIdleSettle();
-    if (isBusy()) return;
-    idleSettleTimer = setTimeout(() => {
-      idleSettleTimer = null;
-      if (destroyed || !running) return;
-      if (isBusy()) return;
-      setPhase('idle').catch(() => {});
-    }, IDLE_SETTLE_MS);
-  }
-
-  /**
-   * Every phase transition cancels any pending idle-settle timer — the
-   * single, central place this happens, rather than sprinkling cancels at
-   * each call site. A caller that wants to re-arm the collapse (e.g. after
-   * settling into 'listening' with nothing else going on) calls
-   * scheduleIdleSettle() explicitly right after.
+   * 'listening' is the resting state of a running engine and stays there.
+   * 'idle' means the engine is stopped (see stop()) and is the only phase
+   * that hides the notch.
    */
   async function setPhase(p, extra) {
-    cancelIdleSettle();
     phase = p;
     await publish('state', { phase: p, ...(extra || {}) });
   }
@@ -431,11 +377,11 @@ function createVoiceEngine(opts = {}) {
     if (!running || destroyed) return;
     // Applies after ANY speech (ack, progress, or completion) — previously
     // this only ran for completions, so a plain immediate answer left the
-    // notch parked on 'speaking' forever once its audio finished.
+    // notch parked on 'speaking' forever once its audio finished. A finished
+    // turn rests on 'listening' and stays there; the engine is still running.
     const stillWorking = turns.turns.some((t) => t.sawTask && !turnAllTerminal(t) && !t.completionQueued);
     if (phase !== 'capturing' && phase !== 'processing') {
       await setPhase(stillWorking ? 'working' : 'listening');
-      if (!stillWorking) scheduleIdleSettle();
     }
   }
 
@@ -478,7 +424,7 @@ function createVoiceEngine(opts = {}) {
       } else {
         publish('notice', { text: 'Could not speak the result' }).catch(() => {});
         if (phase !== 'capturing' && phase !== 'processing') {
-          setPhase('listening').then(scheduleIdleSettle).catch(() => {});
+          setPhase('listening').catch(() => {});
         }
       }
     }
@@ -992,7 +938,6 @@ function createVoiceEngine(opts = {}) {
         }
         await publish('notice', { text: 'heard the wake word but no command' });
         await setPhase('listening');
-        scheduleIdleSettle();
         return;
       }
       utterance.frames.push(Buffer.from(
@@ -1034,7 +979,6 @@ function createVoiceEngine(opts = {}) {
     if (!pcm || pcm.length < Math.floor(SAMPLE_RATE * MIN_UTTERANCE_S) * 2) {
       await publish('notice', { text: 'heard the wake word but no command' });
       await setPhase('listening');
-      scheduleIdleSettle();
       return;
     }
     await setPhase('processing');
@@ -1048,7 +992,6 @@ function createVoiceEngine(opts = {}) {
         : `Transcription failed: ${err && err.message ? err.message : err}`;
       await publish('notice', { text: msg });
       await setPhase('listening');
-      scheduleIdleSettle();
       return;
     }
     const stripped = stripWakeWord(text);
@@ -1056,7 +999,6 @@ function createVoiceEngine(opts = {}) {
     if (!command) {
       await publish('notice', { text: 'heard the wake word but no command' });
       await setPhase('listening');
-      scheduleIdleSettle();
       return;
     }
     await publish('transcript', { text: command });
@@ -1109,7 +1051,6 @@ function createVoiceEngine(opts = {}) {
       if (phase !== 'speaking' && phase !== 'capturing') await setPhase('working');
     } else if (running && (!turn || !turn.sawTask) && phase !== 'speaking') {
       await setPhase('listening');
-      scheduleIdleSettle();
     }
     } finally {
       // Every path, including transcription failure, empty audio, "no
@@ -1222,7 +1163,6 @@ function createVoiceEngine(opts = {}) {
     speaking = false;
     try { screenTurn.stop(); } catch { /* ignore */ }
     utterance = null;
-    cancelIdleSettle();
     abortAll();
     try {
       if (capture) {

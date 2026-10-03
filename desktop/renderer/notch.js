@@ -6,10 +6,10 @@
  *
  * The notch is a GLANCEABLE INDICATOR, not a reader. While speaking it shows a
  * few words (a short leading phrase), never the full answer: the answer is
- * spoken by TTS and listed in the main conversation view, and the expanded
- * content area here is only 179 x ~62pt. Text shortening and the device-volume
- * decision live in ../lib/notch-copy.js so they are unit-testable; this file
- * only moves pixels and states.
+ * spoken by TTS and listed in the main conversation view. Phases that show
+ * text use a 321px-wide silhouette; the speaking panel is 72px tall. Text
+ * shortening and the device-volume decision live in ../lib/notch-copy.js so
+ * they are unit-testable; this file only moves pixels and states.
  *
  * Device volume arrives on the relay event as `system_volume` (0-100, or
  * null/absent when unknown) and `volume_muted` (boolean). Absent/null means
@@ -21,8 +21,13 @@
   const H_COLLAPSED = 32;
   const H_COMPACT = 46;
   const H_EXPANDED = 94;
+  const H_WIDE = 72;
+  const NOTCH_W = 179;
+  const NOTCH_WIDE_W = 321;
   const CONTENT_H_COMPACT = 14;
   const CONTENT_H_EXPANDED = 62;
+
+  const WIDE_PHASES = new Set(['speaking', 'notice', 'unavailable', 'muted', 'keyboard']);
 
   const LEVEL_FS = 32768;
   const LEVEL_DB_FLOOR = -60;
@@ -61,7 +66,7 @@
     && typeof window.NotchCopy.summarize === 'function')
     ? window.NotchCopy
     : {
-      summarize: (t) => String(t == null ? '' : t).replace(/\s+/g, ' ').trim().slice(0, 26),
+      summarize: (t) => String(t == null ? '' : t).replace(/\s+/g, ' ').trim().slice(0, 40),
       readVolume: () => ({}),
       combineVolume: (prev) => prev || { system_volume: null, volume_muted: null },
       volumeWarning: () => null,
@@ -116,6 +121,10 @@
   // Last known device output volume. Fields are null until the engine reports
   // them; null means "unknown" everywhere downstream.
   let volume = { system_volume: null, volume_muted: null };
+
+  function setNotchWidth(px) {
+    if (notchEl) notchEl.style.width = px + 'px';
+  }
 
   function setHeightImmediate(h) {
     height = h;
@@ -252,6 +261,7 @@
     const prev = phase;
     phase = next;
     if (notchEl) notchEl.dataset.phase = phase;
+    setNotchWidth(WIDE_PHASES.has(next) ? NOTCH_WIDE_W : NOTCH_W);
 
     if (next === 'idle' || next === 'notice_done') {
       toolName = '';
@@ -277,6 +287,10 @@
     }
 
     if (next === 'listening') {
+      toolName = '';
+      answer = '';
+      transcript = '';
+      if (answerEl) answerEl.textContent = '';
       stopDecay();
       bars = new Array(N_BARS).fill(0);
       showScene('listening');
@@ -319,7 +333,7 @@
       stopDecay();
       showScene('speaking');
       paintSpeaking();
-      setTargetHeight(H_EXPANDED);
+      setTargetHeight(H_WIDE);
       return;
     }
 

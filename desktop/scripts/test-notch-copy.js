@@ -25,12 +25,12 @@ function words(s) {
 }
 
 function testConstants() {
-  assert.strictEqual(C.MAX_WORDS, 6);
-  assert.strictEqual(C.MAX_CHARS, 22);
+  assert.strictEqual(C.MAX_WORDS, 8);
+  assert.strictEqual(C.MAX_CHARS, 40);
   assert.strictEqual(C.ELLIPSIS, '\u2026');
   assert.strictEqual(C.LOW_VOLUME_THRESHOLD, 30);
   assert.ok(C.LOW_VOLUME_THRESHOLD > 0 && C.LOW_VOLUME_THRESHOLD < 100);
-  pass('constants documented and in range (max 6 words / 22 chars, low <= 30)');
+  pass('constants documented and in range (max 8 words / 40 chars, low <= 30)');
 }
 
 function testEmptyish() {
@@ -209,7 +209,12 @@ function testWordCapAloneNeverClipsMidWord() {
   // skip the word-drop loop (gated on `truncated`) and fall straight to the
   // hard slice() backstop, clipping mid-word. It must now drop whole words
   // first, and a body that already fits must never be ellipsised at all.
-  assert.strictEqual(C.summarize('The deployment finished successfully'), 'The deployment…');
+  // Six words, 48 chars: fits the word cap, overflows the character cap, so
+  // whole words drop until the ellipsis fits. Must not clip mid-word.
+  assert.strictEqual(
+    C.summarize('The deployment finished successfully and cleanly'),
+    'The deployment finished successfully…'
+  );
   assert.strictEqual(C.summarize('The server is healthy.'), 'The server is healthy.');
   assert.ok(!C.summarize('The server is healthy.').includes('…'), 'already fits: never ellipsised');
 

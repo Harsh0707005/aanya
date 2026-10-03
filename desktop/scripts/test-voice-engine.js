@@ -363,7 +363,6 @@ async function bootScripted(plan) {
     userDataPath: tmp,
     onEvent: (kind, data) => events.push({ kind, data }),
     fetchImpl,
-    idleSettleMs: plan.idleSettleMs,
     createCapture: (handlers) => ({
       play() { setTimeout(() => handlers.onPlaybackEnded({ ok: true }), 20); },
       stopPlayback() {},
@@ -741,25 +740,30 @@ async function testSummarizeNullFallsBack() {
   }
 }
 
-async function testIdleSettleAfterImmediateAnswer() {
+function idleStateEvents(ctx) {
+  return ctx.events.filter((e) => e.kind === 'state' && e.data && e.data.phase === 'idle');
+}
+
+async function testRestingListeningAfterImmediateAnswer() {
   const ctx = await bootScripted({
     reads: [
       'data: {"type":"answer","answer":"Four."}\n\ndata: {"type":"done"}\n\n',
     ],
-    idleSettleMs: 120,
   });
   try {
     await ctx.engine.processUtterance(oneSecondPcm());
     await until(() => ctx.speaks.length >= 1, 3000, 'answer spoken');
-    assert.notStrictEqual(ctx.engine.phase, 'idle', 'not idle the instant audio stops');
-    await until(() => ctx.engine.phase === 'idle', 2000, 'settle to idle');
-    pass('an immediate answer settles the notch to idle after the linger');
+    assert.strictEqual(ctx.engine.phase, 'listening', 'resting state is listening');
+    await sleep(1200);
+    assert.strictEqual(ctx.engine.phase, 'listening', 'still listening well after the old 900ms linger');
+    assert.strictEqual(idleStateEvents(ctx).length, 0, 'a running engine never publishes idle');
+    pass('an immediate answer rests on listening and stays there');
   } finally {
     await ctx.stop();
   }
 }
 
-async function testIdleSettleAfterCompletion() {
+async function testRestingListeningAfterCompletion() {
   let release;
   const hold = new Promise((r) => { release = r; });
   const ctx = await bootScripted({
@@ -767,7 +771,6 @@ async function testIdleSettleAfterCompletion() {
       'data: {"type":"answer","answer":"On it."}\n\n',
       async () => { await hold; return 'data: {"type":"done"}\n\n'; },
     ],
-    idleSettleMs: 120,
     summarize: async () => ({ spoken: 'Done.', display: 'Done' }),
   });
   try {
@@ -782,35 +785,38 @@ async function testIdleSettleAfterCompletion() {
       result: 'The server is healthy.', conversation_id: 'conv-test-1',
     });
     await until(() => ctx.speaks.length >= 2, 3000, 'completion spoken');
-    await until(() => ctx.engine.phase === 'idle', 2000, 'settle to idle after completion');
+    await until(() => ctx.engine.phase === 'listening', 2000, 'rest on listening');
+    await sleep(1200);
+    assert.strictEqual(ctx.engine.phase, 'listening', 'still listening well after the old 900ms linger');
+    assert.strictEqual(idleStateEvents(ctx).length, 0, 'a running engine never publishes idle');
     release();
     await pending;
-    pass('a worker completion settles the notch to idle after the linger');
+    pass('a worker completion rests on listening and stays there');
   } finally {
     release();
     await ctx.stop();
   }
 }
 
-async function testIdleSettleCancelledByNewPhase() {
+async function testNewPhaseDuringLingerWins() {
   const ctx = await bootScripted({
     reads: [
       'data: {"type":"answer","answer":"Four."}\n\ndata: {"type":"done"}\n\n',
     ],
-    idleSettleMs: 150,
   });
   try {
     await ctx.engine.processUtterance(oneSecondPcm());
     await until(() => ctx.speaks.length >= 1, 3000, 'answer spoken');
-    // A new capture begins well before the scheduled 150ms settle fires.
+    // A new capture begins during what used to be the idle-settle linger.
     await sleep(50);
     await ctx.engine.setPhase('capturing');
-    await sleep(250); // well past the original linger
+    await sleep(1200);
     assert.strictEqual(
       ctx.engine.phase, 'capturing',
-      'a pending settle must not fire once a new turn began',
+      'a new capture during the old linger still wins',
     );
-    pass('a pending idle settle is cancelled by a new capture/phase');
+    assert.strictEqual(idleStateEvents(ctx).length, 0, 'nothing later collapses the engine to idle');
+    pass('a new capture/phase during the linger still wins');
   } finally {
     await ctx.stop();
   }
@@ -1108,9 +1114,9 @@ async function testScreenSignals() {
     await testSummarizeSuccessSpeaksOutcome();
     await testSummarizeFailureFallsBack();
     await testSummarizeNullFallsBack();
-    await testIdleSettleAfterImmediateAnswer();
-    await testIdleSettleAfterCompletion();
-    await testIdleSettleCancelledByNewPhase();
+    await testRestingListeningAfterImmediateAnswer();
+    await testRestingListeningAfterCompletion();
+    await testNewPhaseDuringLingerWins();
     await testDisplayPublishedAlongsideFullAnswer();
     await testScreenSignals();
     console.log(`\n${passed} passed`);

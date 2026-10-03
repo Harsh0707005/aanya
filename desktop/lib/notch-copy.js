@@ -9,30 +9,30 @@
  * No DOM, no Electron, no timers — every function here is deterministic.
  *
  * WHY THE NOTCH SHOWS ONLY A FEW WORDS
- * The expanded content area under the hardware notch is 179 x ~62 pt. At a size
- * that is actually legible in that box (12.5px / 600) roughly five short words
- * fit on one line. The notch is a glanceable indicator, not a reader: the answer
- * is spoken by TTS and listed in the main conversation view, so the surface shows
- * a short leading phrase and hard-caps it. Never a paragraph, never a second
- * line, never a scroll or a marquee. Both caps below are enforced here so the DOM
+ * When the surface shows text the silhouette is 321px wide (~307px line box
+ * after scene padding). At a size that is actually legible (12.5px / 600) a
+ * conservative 6.9px/char means a short phrase still fits on one line. The
+ * notch is a glanceable indicator, not a reader: the answer is spoken by TTS
+ * and listed in the main conversation view, so the surface shows a short
+ * leading phrase and hard-caps it. Never a paragraph, never a second line,
+ * never a scroll or a marquee. Both caps below are enforced here so the DOM
  * is never handed long text; the CSS ellipsis in notch.css is the backstop.
  */
 
 (function () {
-  /** Words kept at most. "roughly 3-6 words" — a glanceable summary. */
-  const MAX_WORDS = 6;
+  /** Words kept at most. A glanceable summary on the wide panel. */
+  const MAX_WORDS = 8;
 
   /**
-   * Characters kept at most. Measured, not guessed: the 179pt window gives a
-   * 165px line box (7px scene padding each side) and real summaries set at
-   * 12.5px/600 SF Pro measured 6.0-6.9 px/char in the live renderer, so 165/6.9
-   * is about 24 characters. 22 leaves ~13px of margin, which matters because a
-   * summary that overflows would get ellipsised a SECOND time by CSS — a
-   * visible double-ellipsis. (Deliberately wide glyph runs, e.g. all-caps, can
-   * still exceed any character budget; those are caught by the CSS ellipsis and
-   * never overflow the surface.)
+   * Characters kept at most. Measured, not guessed: the 321px panel gives a
+   * ~307px line box and real summaries set at 12.5px/600 SF Pro measured up to
+   * a conservative 6.9 px/char, so 307/6.9 is about 44 characters. 40 leaves
+   * margin, which matters because a summary that overflows would get
+   * ellipsised a SECOND time by CSS — a visible double-ellipsis. (Deliberately
+   * wide glyph runs, e.g. all-caps, can still exceed any character budget;
+   * those are caught by the CSS ellipsis and never overflow the surface.)
    */
-  const MAX_CHARS = 22;
+  const MAX_CHARS = 40;
 
   const ELLIPSIS = '\u2026';
 

@@ -10,6 +10,7 @@
 
 const NOTCH_X0 = 646;
 const NOTCH_W = 179;
+const NOTCH_WIDE_W = 321;
 const BAND_H = 32;
 const SCREEN_H = 956;
 const NOTCH_X1 = 825;
@@ -30,14 +31,17 @@ const _LEVEL_DB_CEIL = -12;
 /**
  * Electron screen-coord bounds for a notch window of the given height.
  * y is ALWAYS 0 (top of screen); the window grows downward.
+ * `width` defaults to the hardware notch (179) and is centred on it, so a
+ * wider canvas stays aligned with the physical notch.
  */
-function windowBounds(display, height) {
+function windowBounds(display, height, width) {
   void display;
   const h = Math.max(0, Number(height) || 0);
+  const w = width == null ? NOTCH_W : Number(width);
   return {
-    x: NOTCH_X0,
+    x: Math.round(NOTCH_CENTER_X - w / 2),
     y: 0,
-    width: NOTCH_W,
+    width: w,
     height: h,
   };
 }
@@ -118,6 +122,7 @@ function rmsToLevel(rms) {
 module.exports = {
   NOTCH_X0,
   NOTCH_W,
+  NOTCH_WIDE_W,
   BAND_H,
   SCREEN_H,
   NOTCH_X1,

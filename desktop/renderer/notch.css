@@ -21,14 +21,16 @@ body:focus, *:focus {
 #notch {
   position: absolute;
   top: 0;
-  left: 0;
+  left: 50%;
+  transform: translateX(-50%);
   width: 179px;
   height: 32px;
   background: #000000;
   border-radius: 0 0 14px 14px;
   overflow: hidden;
   box-sizing: border-box;
-  will-change: height;
+  transition: width 200ms cubic-bezier(.22,.61,.36,1);
+  will-change: width, height;
 }
 
 #band {
@@ -140,6 +142,7 @@ body:focus, *:focus {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  #notch { transition: none; }
   .listen-pill,
   .dot,
   .vol-warn {
@@ -168,8 +171,8 @@ body:focus, *:focus {
 /* speaking — a FEW WORDS, one line, readable at notch scale.
    Harsh explicitly rejected a scrolling/auto-scrolling notch: this is a
    glanceable indicator, the answer itself is spoken and lives in the main
-   conversation view. Text is hard-capped in lib/notch-copy.js (6 words /
-   26 chars) and ellipsised by the browser as a backstop, so it can never
+   conversation view. Text is hard-capped in lib/notch-copy.js (8 words /
+   40 chars) and ellipsised by the browser as a backstop, so it can never
    wrap to a second row or overflow the surface. */
 #scene-speaking {
   gap: 3px;
