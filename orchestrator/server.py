@@ -24,6 +24,7 @@ Endpoints:
     POST /conversations           — start a new one
     GET  /conversations/{id}/messages — its exchange history
     POST /transcribe       — push-to-talk: one audio clip in, text out
+    WS   /transcribe/stream — progressive PCM16 transcription (partials, then final)
     POST /speak            — text in, spoken audio (WAV) out; the voice
                              the desktop app's built-in engine plays
     POST /summarize        — full answer text in, short spoken form out.
@@ -87,7 +88,7 @@ from .logging_store import (
 from .auth import router as auth_router
 from .admin import router as admin_router
 from .logs import router as logs_router
-from .pwa import router as pwa_router
+from .pwa import router as pwa_router, ws_router as pwa_ws_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
 from .tasks.registry import TaskStatus
@@ -597,6 +598,8 @@ async def _user_scope_middleware(request: Request, call_next):
 
 
 app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
+# WebSocket routes can't take the HTTP bearer dependency (no Request).
+app.include_router(pwa_ws_router)
 
 # No blanket auth dependency here, unlike pwa_router above — signup/login
 # must be reachable with no token at all, and logout/whoami need the
