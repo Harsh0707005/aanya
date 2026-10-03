@@ -24,6 +24,14 @@ Ops:
     {"op":"ocr_png","path":"/path/to.png"}
     {"op":"selftest"}
     {"op":"batch","ops":[<op>, <op>, ...]}
+    {"op":"trail_begin"}
+    {"op":"trail_wake","t0":<ms>}
+    {"op":"trail_end"}
+    {"op":"trail_status"}
+    {"op":"burn","png_b64":"...","bounds":{x,y,w,h},"width_px":N,"height_px":N}
+
+The live contrail rides the existing ``cursor`` op while a trail is armed.
+No second per-sample op. ``AANYA_SCREEN_TRAIL=0`` makes begin/draw/burn no-ops.
 
 ``batch`` returns ``{"results":[...]}`` in the same order. Each element is
 exactly what that op would have returned alone, including its own
@@ -48,13 +56,17 @@ Nothing in this module writes a context card to disk.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
+import math
 import os
 import select
 import sys
 import threading
 import time
+
+from orchestrator.screen_trail import TrailModel, burn_into_png, trail_wanted
 
 # No request for this long, or this much wall time since start, and the
 # process exits. A third net behind stdin EOF and the parent-death watch:
@@ -710,6 +722,425 @@ def op_selftest() -> dict:
     }
 
 
+# Live contrail. One borderless window per display, drawn in points.
+# Created only while a trail is armed, and only when the flag is on.
+_LIVE_FADE_MS = 1600.0
+_LEVEL_STATUS = 25
+_BEHAVIOR_JOIN_SPACES = 1 << 0
+_BEHAVIOR_FULLSCREEN_AUX = 1 << 8
+
+TrailWindow = None  # type: ignore
+TrailView = None  # type: ignore
+
+if _FRAMEWORKS_AVAILABLE:
+    import objc
+
+    class TrailWindow(AppKit.NSWindow):  # type: ignore
+        """Never key, never main. The overlay must not take focus."""
+
+        def canBecomeKeyWindow(self):
+            return False
+
+        def canBecomeMainWindow(self):
+            return False
+
+    class TrailView(AppKit.NSView):  # type: ignore
+        def initWithFrame_owner_(self, frame, owner):
+            self = objc.super(TrailView, self).initWithFrame_(frame)
+            if self is None:
+                return None
+            self._owner = owner
+            self._qbounds = None
+            self._display_id = None
+            return self
+
+        def isFlipped(self):
+            # Top-left origin, same as Quartz / screencapture, so y is not flipped twice.
+            return True
+
+        def isOpaque(self):
+            return False
+
+        def drawRect_(self, dirty):
+            try:
+                self._owner.paint_view(self)
+            except Exception:
+                return
+
+
+def _quartz_bounds(screen) -> dict:
+    frame = screen.frame()
+    fallback = {
+        "x": float(frame.origin.x),
+        "y": float(frame.origin.y),
+        "w": float(frame.size.width),
+        "h": float(frame.size.height),
+    }
+    try:
+        num = int(screen.deviceDescription()["NSScreenNumber"])
+        b = Quartz.CGDisplayBounds(num)
+        return {
+            "x": float(b.origin.x),
+            "y": float(b.origin.y),
+            "w": float(b.size.width),
+            "h": float(b.size.height),
+            "id": num,
+        }
+    except Exception:
+        return fallback
+
+
+class TrailOverlay:
+    """Status-level windows that draw the live contrail. Mouse-transparent."""
+
+    def __init__(self, model: TrailModel) -> None:
+        self.model = model
+        self._windows: list = []
+        self._views: list = []
+
+    def attach(self, model: TrailModel) -> None:
+        self.model = model
+
+    def ensure(self) -> bool:
+        if self._windows:
+            return True
+        if not _FRAMEWORKS_AVAILABLE or TrailWindow is None:
+            return False
+        try:
+            app = AppKit.NSApplication.sharedApplication()
+            # Prohibited cannot show a window. Accessory matches flash.py and
+            # still has no Dock icon. Reverted to Prohibited on teardown.
+            app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+            for screen in list(AppKit.NSScreen.screens() or []):
+                frame = screen.frame()
+                win = TrailWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                    frame, 0, 2, False,
+                )
+                win.setLevel_(_LEVEL_STATUS)
+                win.setOpaque_(False)
+                win.setBackgroundColor_(AppKit.NSColor.clearColor())
+                win.setIgnoresMouseEvents_(True)
+                win.setHasShadow_(False)
+                win.setHidesOnDeactivate_(False)
+                win.setCollectionBehavior_(_BEHAVIOR_JOIN_SPACES | _BEHAVIOR_FULLSCREEN_AUX)
+                local = AppKit.NSMakeRect(0, 0, float(frame.size.width), float(frame.size.height))
+                view = TrailView.alloc().initWithFrame_owner_(local, self)
+                qb = _quartz_bounds(screen)
+                view._qbounds = qb
+                view._display_id = qb.get("id")
+                win.setContentView_(view)
+                win.orderFrontRegardless()
+                self._windows.append(win)
+                self._views.append(view)
+            return bool(self._windows)
+        except Exception:
+            self.teardown()
+            return False
+
+    def redraw(self) -> None:
+        """Synchronous. The probe stdin loop is the main thread."""
+        try:
+            for view in self._views:
+                view.setNeedsDisplay_(True)
+                view.display()
+            if not self._views:
+                return
+            from Foundation import NSDate, NSRunLoop
+
+            NSRunLoop.currentRunLoop().runUntilDate_(
+                NSDate.dateWithTimeIntervalSinceNow_(0.004)
+            )
+        except Exception:
+            return
+
+    def teardown(self) -> None:
+        for win in list(self._windows):
+            try:
+                win.orderOut_(None)
+            except Exception:
+                pass
+            try:
+                win.close()
+            except Exception:
+                pass
+        self._windows = []
+        self._views = []
+        if _FRAMEWORKS_AVAILABLE:
+            try:
+                AppKit.NSApplication.sharedApplication().setActivationPolicy_(
+                    AppKit.NSApplicationActivationPolicyProhibited
+                )
+            except Exception:
+                pass
+
+    def paint_view(self, view) -> None:
+        q = getattr(view, "_qbounds", None) or {}
+        if not q or not self.model or len(self.model) == 0:
+            return
+        did = getattr(view, "_display_id", None)
+        pts = [
+            p for p in self.model.points()
+            if _point_on_display(p, q, did)
+        ]
+        if len(pts) < 1:
+            return
+        now = time.time() * 1000.0
+        origin = self.model.t0
+        AppKit.NSColor.clearColor().set()
+
+        def abs_t(p) -> float:
+            return p.t_ms if origin is None else p.t_ms + origin
+
+        def fade(p) -> float:
+            age = max(0.0, now - abs_t(p))
+            f = max(0.0, 1.0 - age / _LIVE_FADE_MS)
+            if p.weight >= 0.25 and age < 2400:
+                f = max(f, 0.35)
+            return f
+
+        def xy(p):
+            return (p.x - q["x"], p.y - q["y"])
+
+        # Enclosure, if the gesture has already closed, as a faint tint.
+        poly = self.model.detect_enclosure() or []
+        mapped = []
+        for item in poly:
+            px, py = float(item["x"]), float(item["y"])
+            if q["x"] <= px < q["x"] + q["w"] and q["y"] <= py < q["y"] + q["h"]:
+                mapped.append((px - q["x"], py - q["y"]))
+        if len(mapped) >= 3:
+            path = AppKit.NSBezierPath.bezierPath()
+            path.moveToPoint_(mapped[0])
+            for pt in mapped[1:]:
+                path.lineToPoint_(pt)
+            path.closePath()
+            AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                232 / 255, 148 / 255, 42 / 255, 0.12,
+            ).set()
+            path.fill()
+
+        def stroke(a, b, rgb, alpha, width, dashed):
+            if alpha < 0.02:
+                return
+            color = AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(*rgb, alpha)
+            color.set()
+            if not dashed:
+                path = AppKit.NSBezierPath.bezierPath()
+                path.moveToPoint_(a)
+                path.lineToPoint_(b)
+                path.setLineWidth_(width)
+                path.setLineCapStyle_(1)
+                path.stroke()
+                return
+            # Dashes in points so pre-wake reads as a different stroke, not just a paler line.
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            dist = math.hypot(dx, dy) or 1.0
+            dash, gap, t = 8.0, 6.0, 0.0
+            while t < dist:
+                t1 = min(dist, t + dash)
+                path = AppKit.NSBezierPath.bezierPath()
+                path.moveToPoint_((a[0] + dx * t / dist, a[1] + dy * t / dist))
+                path.lineToPoint_((a[0] + dx * t1 / dist, a[1] + dy * t1 / dist))
+                path.setLineWidth_(width)
+                path.stroke()
+                t += dash + gap
+
+        pre_rgb = (64 / 255, 128 / 255, 210 / 255)
+        during_rgb = (232 / 255, 148 / 255, 42 / 255)
+        for i, p in enumerate(pts):
+            f = fade(p)
+            if f < 0.02:
+                continue
+            x, y = xy(p)
+            bold = p.weight >= 0.25
+            r = 7.0 if bold else 3.0
+            rgb = pre_rgb if (origin is None or p.t_ms < 0) else during_rgb
+            halo_a = (0.55 if bold else 0.28) * f
+            AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(*rgb, halo_a).set()
+            AppKit.NSBezierPath.bezierPathWithOvalInRect_(
+                AppKit.NSMakeRect(x - r, y - r, r * 2, r * 2)
+            ).fill()
+            if i == 0:
+                continue
+            prev = pts[i - 1]
+            pf = fade(prev)
+            if pf < 0.02:
+                continue
+            dashed = origin is None or p.t_ms < 0
+            stroke(xy(prev), (x, y), rgb, (0.7 if not dashed else 0.45) * min(f, pf), 3.5 if bold else 1.6, dashed)
+
+
+def _point_on_display(p, q, did) -> bool:
+    try:
+        if p.display_id is not None and did is not None and int(p.display_id) != int(did):
+            return False
+    except (TypeError, ValueError):
+        pass
+    try:
+        return q["x"] <= p.x < q["x"] + q["w"] and q["y"] <= p.y < q["y"] + q["h"]
+    except Exception:
+        return False
+
+
+class _TrailSession:
+    def __init__(self) -> None:
+        self.model = TrailModel()
+        self.armed = False
+        self.overlay: TrailOverlay | None = None
+
+
+_session = _TrailSession()
+
+
+def _new_overlay(model: TrailModel) -> TrailOverlay:
+    return TrailOverlay(model)
+
+
+def reset_trail_session() -> None:
+    """Tests call this so a trail armed in one case cannot leak into the next."""
+    try:
+        if _session.overlay is not None:
+            _session.overlay.teardown()
+    except Exception:
+        pass
+    _session.model = TrailModel()
+    _session.armed = False
+    _session.overlay = None
+
+
+def _note_cursor(cur: dict) -> None:
+    """Append the sample the cursor op just read, and redraw. Never raises."""
+    try:
+        if not _session.armed or not trail_wanted():
+            return
+        if not isinstance(cur, dict) or "x" not in cur:
+            return
+        _session.model.add(
+            cur.get("x"), cur.get("y"), time.time() * 1000.0,
+            cur.get("display_id"), bool(cur.get("click")),
+        )
+        if _session.overlay is not None:
+            _session.overlay.redraw()
+    except Exception:
+        return
+
+
+def _drop_probe_windows(raw):
+    """Drop only this process's windows (the overlay). Every other window stays."""
+    if not isinstance(raw, list):
+        return raw
+    me = os.getpid()
+    kept = []
+    for w in raw:
+        try:
+            pid = int(w.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid == me:
+            continue
+        kept.append(w)
+    return kept
+
+
+def _model_for_burn(request: dict) -> TrailModel:
+    samples = request.get("samples")
+    if isinstance(samples, list) and samples:
+        model = TrailModel()
+        # The collector already stored these relative to wake.
+        model.set_wake(0)
+        for s in samples:
+            if not isinstance(s, dict):
+                continue
+            model.add(s.get("x"), s.get("y"), s.get("t_ms"), s.get("display_id"), bool(s.get("click")))
+        return model
+    return _session.model
+
+
+def _op_trail_begin() -> dict:
+    if not trail_wanted():
+        _session.armed = False
+        return {"armed": False, "disabled": True}
+    _session.model = TrailModel()
+    _session.armed = True
+    try:
+        if _session.overlay is None:
+            _session.overlay = _new_overlay(_session.model)
+        else:
+            _session.overlay.attach(_session.model)
+        up = bool(_session.overlay.ensure())
+    except Exception:
+        up = False
+    return {"armed": True, "overlay": up}
+
+
+def _op_trail_wake(request: dict) -> dict:
+    t0 = request.get("t0")
+    if t0 is None:
+        t0 = time.time() * 1000.0
+    _session.model.set_wake(t0)
+    try:
+        if _session.armed and _session.overlay is not None:
+            _session.overlay.redraw()
+    except Exception:
+        pass
+    return {"t0": _session.model.t0, "armed": _session.armed}
+
+
+def _op_trail_end() -> dict:
+    _session.armed = False
+    try:
+        if _session.overlay is not None:
+            _session.overlay.teardown()
+    except Exception:
+        pass
+    _session.overlay = None
+    return {"armed": False, "samples": len(_session.model)}
+
+
+def _op_trail_status() -> dict:
+    try:
+        box = _session.model.bbox()
+        enc = _session.model.detect_enclosure()
+    except Exception:
+        box, enc = None, None
+    return {
+        "armed": _session.armed,
+        "disabled": not trail_wanted(),
+        "samples": len(_session.model),
+        "bbox": box,
+        "enclosure": enc,
+    }
+
+
+def _op_burn(request: dict) -> dict:
+    try:
+        if not trail_wanted():
+            return {"unchanged": True}
+        raw = b""
+        if request.get("png_b64"):
+            raw = base64.b64decode(request["png_b64"])
+        elif request.get("path"):
+            with open(request["path"], "rb") as fh:
+                raw = fh.read()
+        else:
+            return {"error": "burn requires png_b64 or path"}
+        model = _model_for_burn(request)
+        out = burn_into_png(
+            raw,
+            model,
+            bounds_pt=request.get("bounds") or request.get("bounds_pt"),
+            width_px=int(request.get("width_px") or 0),
+            height_px=int(request.get("height_px") or 0),
+            scale=request.get("scale"),
+            display_id=request.get("display_id"),
+        )
+        if out == raw:
+            return {"unchanged": True}
+        return {"unchanged": False, "png_b64": base64.b64encode(out).decode("ascii")}
+    except Exception as exc:
+        return {"error": f"burn failed: {exc}", "unchanged": True}
+
+
 def run_request(request: object) -> list | dict:
     """Dispatch one op. Always returns a JSON value and never raises."""
     try:
@@ -725,7 +1156,9 @@ def _run_request(request: object) -> list | dict:
     if op == "displays":
         return read_displays()
     if op == "cursor":
-        return read_cursor()
+        cur = read_cursor()
+        _note_cursor(cur if isinstance(cur, dict) else {})
+        return cur
     if op == "windows":
         displays = read_displays()
         if isinstance(displays, dict) and displays.get("error"):
@@ -733,11 +1166,32 @@ def _run_request(request: object) -> list | dict:
         raw = read_raw_windows()
         if isinstance(raw, dict) and raw.get("error"):
             return raw
+        # The overlay is our own NSWindow. Drop only that pid — never a real window.
+        raw = _drop_probe_windows(raw)
         pid = read_frontmost_pid()
-        focused = read_focused_bounds(pid)
+        if pid == os.getpid():
+            pid = None
+            focused = None
+        else:
+            focused = read_focused_bounds(pid)
         return build_window_records(raw, displays, pid, int(time.time() * 1000), focused)
     if op == "ax":
+        try:
+            if int(request.get("pid")) == os.getpid():
+                return []
+        except (TypeError, ValueError):
+            pass
         return read_ax(request.get("pid"), request.get("depth", 4))
+    if op == "trail_begin":
+        return _op_trail_begin()
+    if op == "trail_wake":
+        return _op_trail_wake(request)
+    if op == "trail_end":
+        return _op_trail_end()
+    if op == "trail_status":
+        return _op_trail_status()
+    if op == "burn":
+        return _op_burn(request)
     if op == "ocr":
         region = request.get("region")
         if not isinstance(region, dict):

@@ -57,9 +57,21 @@ function createScreenTurn(opts = {}) {
     } catch { /* ignore */ }
   }
 
+  function callTrail(name) {
+    const fn = collector[name];
+    if (typeof fn !== 'function') return;
+    try {
+      fn.call(collector);
+    } catch {
+      note();
+    }
+  }
+
   function arm() {
     try {
       collector.startPreWake();
+      // A throwing trailBegin must not skip the sample timer.
+      callTrail('trailBegin');
       if (timer) return;
       timer = setIntervalFn(() => {
         if (sampling) return;
@@ -76,12 +88,16 @@ function createScreenTurn(opts = {}) {
   }
 
   function onWake() {
+    let result = null;
     try {
-      return collector.onWake();
+      result = collector.onWake();
     } catch {
       note();
       return null;
     }
+    // A throwing trailWake must not discard a wake that already succeeded.
+    callTrail('trailWake');
+    return result;
   }
 
   async function onUtteranceEnd(transcript) {
@@ -95,6 +111,10 @@ function createScreenTurn(opts = {}) {
     } catch {
       note();
       return null;
+    } finally {
+      // After the utterance's burn, so the overlay is still up while frames
+      // are captured, then gone.
+      callTrail('trailEnd');
     }
   }
 
@@ -123,6 +143,7 @@ function createScreenTurn(opts = {}) {
   }
 
   function discard() {
+    callTrail('trailEnd');
     try {
       collector.discard();
     } catch {

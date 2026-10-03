@@ -123,7 +123,9 @@ That is discard point 1 (`onUtteranceEnd`, the early return).
     "dwells": [{ "x": 0, "y": 0, "ms": 0, "weight": 0, "display_id": 1 }],
     "visited": [],
     "clicks": 0,
-    "samples": [{ "x": 0, "y": 0, "t_ms": -1200, "display_id": 1, "click": false }]
+    "samples": [{ "x": 0, "y": 0, "t_ms": -1200, "display_id": 1, "click": false }],
+    "trail_bbox": { "x": 0, "y": 0, "w": 0, "h": 0 },
+    "enclosure": [{ "x": 0, "y": 0 }, { "x": 10, "y": 0 }, { "x": 0, "y": 10 }]
   },
   "windows": [],
   "frames": [],
@@ -172,12 +174,22 @@ greater than 8 points and at least two samples.
 Then `frames` is `[]`, `crops` is `[]`, and `budget.images` is 0. No image
 bytes are produced.
 
-If any window needs pixels, the collector keeps the PNG it already captured for OCR (it does not take a second shot) and then runs the budget. Each held frame has `pixels_source`: `"window"` or `"composite"`, the same value as that window's `ocr_source`. A crop is
+If any window needs pixels, the collector keeps the PNG it already captured for OCR (it does not take a second shot) and then runs the budget. Each held frame has `pixels_source`: `"window"` or `"composite"`, the same value as that window's `ocr_source`. When a pointer trail was sampled, that PNG is burned with the trail before it is stored (the same stroke the live overlay drew). A crop is
 added only when full frames exist **and** either the pointer dwelled and
 the transcript is deictic, or a click was sampled. The crop rect is the
-dwell expanded by 80×60 points. It is marked `kind: "crop"`, `additive: true`,
-`pixels_source: "composite"` (a crop is always `-R` of a dwell rectangle).
+trail's bounding box (`pointer.trail_bbox`), padded by 24 points and at
+least 160×120, centred on that box. With no trail, it falls back to the
+first dwell expanded to 160×120 (80 points left of the dwell, 60 above).
+It is marked `kind: "crop"`, `additive: true`,
+`pixels_source: "composite"` (a crop is always `-R`).
 An empty `frames` array never carries a crop.
+
+`pointer.trail_bbox` is `{x, y, w, h}` in screen points covering every
+sample, or the key is omitted when there are no samples. `pointer.enclosure`
+is an ordered polygon of the interior the path closed around (the user
+came back near the start of a gesture that encloses a real area), or the
+key is omitted. `v` stays 1. The frozen no-screen card is unchanged and
+has neither field.
 
 ## Budget
 

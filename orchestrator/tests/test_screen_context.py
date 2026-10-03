@@ -420,6 +420,97 @@ def test_locator_suppresses_an_existing_pointer_set():
     assert "at the pointer" not in result.evidence
 
 
+def test_many_hits_still_name_the_last_rest():
+    """More than one swept item still gets a precise target line.
+
+    The target is the last rest (here the last dwell), not the first item
+    in sweep order.
+    """
+    boxes = []
+    dwells = []
+    for i in range(6):
+        y = 40 + i * 200
+        boxes.append(_box(f"row-{i + 1}", 40, y, 80, 20))
+        dwells.append({"x": 80, "y": y + 10, "ms": 400, "weight": 0.4})
+    window = _window(
+        1, "Notes", "List", {"x": 0, "y": 0, "w": 400, "h": 1400},
+        frontmost=True, score=900, ocr=boxes,
+    )
+    card = _base_card(
+        windows=[window],
+        cursor={"x": 80, "y": dwells[-1]["y"], "display_id": 1},
+        pointer={
+            "moved": True,
+            "dwells": dwells,
+            "clicks": 0,
+            "visited": [],
+            "samples": [],
+            "trail_bbox": {"x": 40, "y": 40, "w": 80, "h": 1000},
+        },
+    )
+    result = sc.resolve_referent(card, "what are these")
+    precise = next(
+        ln for ln in result.evidence.splitlines()
+        if ln.strip().startswith("at the pointer:")
+    )
+    assert "row-6" in precise
+    assert "row-1" not in precise
+    sweep = next(ln for ln in result.evidence.splitlines() if "at the pointer (" in ln)
+    assert "6 items" in sweep
+    assert "pointer trail bounds:" in result.evidence
+    assert "text (pointed at):" in result.evidence
+
+
+def test_circled_region_hides_a_page_total_outside_the_polygon():
+    """A summary row outside the enclosure is not the target."""
+    rows = [
+        "Sep 17 Phaser drill 8h 00m",
+        "Sep 26 Nebula charting 6h 25m",
+    ]
+    boxes = [
+        _box(rows[0], 40, 80, 420, 18),
+        _box(rows[1], 40, 200, 420, 18),
+        _box("Total Hours: 87h 40m", 40, 700, 420, 18),
+    ]
+    enclosure = [
+        {"x": 10, "y": 40},
+        {"x": 500, "y": 40},
+        {"x": 500, "y": 280},
+        {"x": 10, "y": 280},
+    ]
+    window = _window(
+        1, "Safari", "Timesheet", {"x": 0, "y": 0, "w": 800, "h": 900},
+        frontmost=True, score=900, ocr=boxes,
+        ax=[{"role": "AXStaticText", "title": "Total Hours: 87h 40m",
+             "bounds": {"x": 40, "y": 700, "w": 420, "h": 18}}],
+    )
+    card = _base_card(
+        windows=[window],
+        cursor={"x": 250, "y": 209, "display_id": 1},
+        pointer={
+            "moved": True,
+            "dwells": [{"x": 250, "y": 209, "ms": 600, "weight": 0.4}],
+            "clicks": 0,
+            "visited": [],
+            "samples": [],
+            "enclosure": enclosure,
+        },
+    )
+    result = sc.resolve_referent(card, "what are these hours")
+    assert "the user circled this region" in result.evidence
+    assert "Sep 26 Nebula charting 6h 25m" in result.evidence
+    assert "Total Hours" not in result.evidence
+    precise = next(
+        ln for ln in result.evidence.splitlines()
+        if ln.strip().startswith("at the pointer:")
+    )
+    assert "Sep 26" in precise
+    assert "87h 40m" not in precise
+    # A locator still outranks the circle.
+    located = sc.resolve_referent(card, "what does it say at the bottom?")
+    assert "the user circled this region" not in located.evidence
+
+
 def test_resolved_question_excludes_screen_tools_but_a_click_keeps_desktop_control():
     window = _window(
         1, "Notes", "Note", {"x": 0, "y": 0, "w": 400, "h": 300},

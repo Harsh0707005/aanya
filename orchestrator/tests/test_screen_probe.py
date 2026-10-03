@@ -373,6 +373,87 @@ def test_main_reports_bad_json_in_band(monkeypatch, capsys):
     assert "error" in payload
 
 
+def test_windows_op_drops_only_the_probe_process(monkeypatch):
+    me = os.getpid()
+    monkeypatch.setattr(sp, "read_displays", lambda: [MAIN])
+    monkeypatch.setattr(sp, "read_raw_windows", lambda: [
+        _raw(1, 10, "Safari", "Tab", 0, {"X": 0, "Y": 0, "Width": 200, "Height": 100}),
+        _raw(2, me, "Python", "trail", 0, {"X": 0, "Y": 0, "Width": 1470, "Height": 956}),
+        _raw(3, 11, "Notes", "n", 0, {"X": 20, "Y": 20, "Width": 100, "Height": 80}),
+    ])
+    monkeypatch.setattr(sp, "read_frontmost_pid", lambda: me)
+    focused = {"called": False}
+
+    def _focused(pid):
+        focused["called"] = True
+        return {"x": 0, "y": 0, "w": 10, "h": 10}
+
+    monkeypatch.setattr(sp, "read_focused_bounds", _focused)
+    windows = sp.run_request({"op": "windows"})
+    assert [w["window_id"] for w in windows] == [1, 3]
+    assert all(w["frontmost"] is False for w in windows)
+    assert focused["called"] is False
+    assert sp.run_request({"op": "ax", "pid": me}) == []
+
+
+def test_trail_ops_ride_the_cursor_and_honor_the_flag(monkeypatch):
+    created = []
+
+    class FakeOverlay:
+        def __init__(self, model):
+            self.model = model
+            self.redraws = 0
+            self.up = False
+
+        def attach(self, model):
+            self.model = model
+
+        def ensure(self):
+            self.up = True
+            return True
+
+        def redraw(self):
+            self.redraws += 1
+
+        def teardown(self):
+            self.up = False
+
+    def factory(model):
+        ov = FakeOverlay(model)
+        created.append(ov)
+        return ov
+
+    monkeypatch.setattr(sp, "_new_overlay", factory)
+    monkeypatch.setattr(sp, "read_cursor", lambda: {"x": 12.0, "y": 34.0, "display_id": 1})
+    monkeypatch.delenv("AANYA_SCREEN_TRAIL", raising=False)
+    sp.reset_trail_session()
+    try:
+        begin = sp.run_request({"op": "trail_begin"})
+        assert begin["armed"] is True
+        assert created and created[0].up is True
+        cur = sp.run_request({"op": "cursor"})
+        assert cur["x"] == 12.0
+        status = sp.run_request({"op": "trail_status"})
+        assert status["samples"] == 1
+        assert created[0].redraws == 1
+        sp.run_request({"op": "trail_wake", "t0": 0})
+        ended = sp.run_request({"op": "trail_end"})
+        assert ended["armed"] is False
+        assert created[0].up is False
+        assert sp.run_request({"op": "trail_status"})["armed"] is False
+
+        monkeypatch.setenv("AANYA_SCREEN_TRAIL", "off")
+        sp.reset_trail_session()
+        disabled = sp.run_request({"op": "trail_begin"})
+        assert disabled["armed"] is False
+        assert disabled["disabled"] is True
+        sp.run_request({"op": "cursor"})
+        assert sp.run_request({"op": "trail_status"})["samples"] == 0
+    finally:
+        monkeypatch.delenv("AANYA_SCREEN_TRAIL", raising=False)
+        sp.reset_trail_session()
+
+
 def test_main_round_trip(monkeypatch, capsys):
     monkeypatch.setattr(sp, "read_displays", lambda: [MAIN])
     monkeypatch.setattr(sys, "stdin", io.StringIO('{"op":"displays"}'))

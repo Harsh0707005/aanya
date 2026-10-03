@@ -179,6 +179,65 @@ function testStopAndDisarmReapTheProbe() {
   pass('stop and disarm reap the probe child');
 }
 
+function testTrailLifecycleOrder() {
+  const order = [];
+  const collector = {
+    startPreWake() { order.push('pre'); },
+    trailBegin() { order.push('begin'); },
+    samplePointer() { return Promise.resolve(null); },
+    onWake() { order.push('wake-collector'); return { t0: 5 }; },
+    trailWake() { order.push('wake'); },
+    async onUtteranceEnd() { order.push('utterance'); return { card: null }; },
+    trailEnd() { order.push('end'); },
+    peek() { return null; },
+    discard() { order.push('discard'); },
+    closeProbe() {},
+  };
+  const turn = createScreenTurn({
+    collector,
+    setInterval: () => { order.push('timer'); return { unref() {} }; },
+    clearInterval() {},
+  });
+  turn.arm();
+  assert.deepStrictEqual(order, ['pre', 'begin', 'timer']);
+  assert.deepStrictEqual(turn.onWake(), { t0: 5 });
+  assert.deepStrictEqual(order.slice(3), ['wake-collector', 'wake']);
+  return turn.onUtteranceEnd('hi').then(() => {
+    const u = order.indexOf('utterance');
+    const e = order.indexOf('end');
+    assert.ok(u >= 0 && e > u);
+    pass('arm begins the trail, wake marks it, utterance end tears it down after the card');
+  });
+}
+
+async function testTrailThrowsAreSwallowed() {
+  let timers = 0;
+  const turn = createScreenTurn({
+    collector: {
+      startPreWake() {},
+      trailBegin() { throw new Error('begin boom'); },
+      samplePointer() { return Promise.resolve(null); },
+      onWake() { return { ok: 1 }; },
+      trailWake() { throw new Error('wake boom'); },
+      async onUtteranceEnd() { return { card: null }; },
+      trailEnd() { throw new Error('end boom'); },
+      discard() {},
+      peek() { return null; },
+      closeProbe() {},
+    },
+    setInterval: () => { timers += 1; return { unref() {} }; },
+    clearInterval() {},
+    onError() {},
+  });
+  turn.arm();
+  assert.strictEqual(timers, 1);
+  assert.deepStrictEqual(turn.onWake(), { ok: 1 });
+  assert.strictEqual(await turn.onUtteranceEnd('x'), null);
+  turn.discard();
+  turn.stop();
+  pass('a throwing trail hook is swallowed and does not skip the sample timer or the wake result');
+}
+
 (async () => {
   testBodyByteIdenticalWithoutCard();
   testArmSamplesAndUnrefs();
@@ -186,6 +245,8 @@ function testStopAndDisarmReapTheProbe() {
   await testPositivePeekHasNoBytes();
   await testThrowsStayInside();
   testStopAndDisarmReapTheProbe();
+  await testTrailLifecycleOrder();
+  await testTrailThrowsAreSwallowed();
   console.log(`\n${passed} passed`);
 })().catch((err) => {
   console.error(err);

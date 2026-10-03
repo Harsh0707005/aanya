@@ -127,6 +127,16 @@ const MOVE_THRESHOLD_PT = 8;
 const DWELL_RADIUS_PX = 24;
 const DWELL_MIN_MS = 400;
 const DWELL_SATURATE_MULT = 4;
+// Shared with orchestrator/screen_trail.py. A closed gesture that comes
+// back near its start and encloses a real area is the region the user means.
+const ENCLOSE_CLOSE_PT = 40;
+const ENCLOSE_MIN_PATH_PT = 100;
+const ENCLOSE_MIN_AREA = 1800;
+const ENCLOSE_MIN_POINTS = 8;
+const ENCLOSE_MAX_VERTS = 64;
+const CROP_PAD_PT = 24;
+const CROP_MIN_W = 160;
+const CROP_MIN_H = 120;
 const PRE_WAKE_MS = 3000;
 const SAMPLE_CAP = 480;
 
@@ -335,7 +345,120 @@ function analyzePointerPath(samples, opts = {}) {
     dwells,
     visited,
     clicks,
+    trail_bbox: trailBBox(pts),
+    enclosure: detectEnclosure(pts),
   };
+}
+
+function trailBBox(pts) {
+  if (!pts || !pts.length) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+function _shoelace(pts) {
+  let area = 0;
+  for (let i = 0; i < pts.length; i += 1) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    area += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(area) / 2;
+}
+
+function _pathLength(pts) {
+  let total = 0;
+  for (let i = 1; i < pts.length; i += 1) total += _dist(pts[i], pts[i - 1]);
+  return total;
+}
+
+function detectEnclosure(pts) {
+  try {
+    if (!pts || pts.length < ENCLOSE_MIN_POINTS) return null;
+    let best = null;
+    const n = pts.length;
+    for (let j = 0; j < n; j += 1) {
+      for (let i = 0; i < j; i += 1) {
+        if ((j - i + 1) < ENCLOSE_MIN_POINTS) continue;
+        if (_dist(pts[i], pts[j]) > ENCLOSE_CLOSE_PT) continue;
+        const loop = pts.slice(i, j + 1);
+        if (_pathLength(loop) < ENCLOSE_MIN_PATH_PT) continue;
+        const area = _shoelace(loop);
+        if (area < ENCLOSE_MIN_AREA) continue;
+        if (!best || area > best.area) best = { area, loop };
+      }
+    }
+    if (!best) return null;
+    const loop = best.loop;
+    let simple = loop;
+    if (loop.length > ENCLOSE_MAX_VERTS) {
+      const step = (loop.length - 1) / (ENCLOSE_MAX_VERTS - 1);
+      const seen = new Set();
+      simple = [];
+      for (let k = 0; k < ENCLOSE_MAX_VERTS; k += 1) {
+        let idx = Math.round(k * step);
+        idx = Math.max(0, Math.min(loop.length - 1, idx));
+        if (seen.has(idx)) continue;
+        seen.add(idx);
+        simple.push(loop[idx]);
+      }
+      const last = loop[loop.length - 1];
+      if (simple[simple.length - 1] !== last) simple.push(last);
+    }
+    return simple.map((p) => ({ x: p.x, y: p.y }));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Crop rect in screen points. The trail's bounding box when there is one
+ * (padded, and at least 160×120), otherwise today's dwell rectangle.
+ */
+function pointerCardFields(pointer) {
+  const path = {
+    moved: pointer.moved,
+    path_length: pointer.path_length,
+    sample_count: pointer.sample_count,
+    max_speed_pt_per_s: pointer.max_speed_pt_per_s,
+    dwells: pointer.dwells,
+    visited: pointer.visited,
+    clicks: pointer.clicks,
+    // Relative to wake (t0). Negative t_ms is the pre-wake tail.
+    samples: pointer.samples || [],
+  };
+  // Absent, not null, when the path has no box or no closed gesture.
+  if (pointer.enclosure) path.enclosure = pointer.enclosure;
+  if (pointer.trail_bbox) path.trail_bbox = pointer.trail_bbox;
+  return path;
+}
+
+function cropRectForPointer(pointer) {
+  if (!pointer) return null;
+  const box = pointer.trail_bbox;
+  if (box && [box.x, box.y, box.w, box.h].every((n) => Number.isFinite(Number(n)))) {
+    const cx = Number(box.x) + Number(box.w) / 2;
+    const cy = Number(box.y) + Number(box.h) / 2;
+    let w = Number(box.w) + 2 * CROP_PAD_PT;
+    let h = Number(box.h) + 2 * CROP_PAD_PT;
+    if (w < CROP_MIN_W) w = CROP_MIN_W;
+    if (h < CROP_MIN_H) h = CROP_MIN_H;
+    return { x: cx - w / 2, y: cy - h / 2, w, h };
+  }
+  const dwell = (pointer.dwells || [])[0];
+  if (dwell && Number.isFinite(Number(dwell.x)) && Number.isFinite(Number(dwell.y))) {
+    return { x: dwell.x - 80, y: dwell.y - 60, w: 160, h: 120 };
+  }
+  return null;
 }
 
 function assessRelevance({ transcript, pointer } = {}) {
@@ -794,7 +917,9 @@ function createProbeClient(opts = {}) {
   const existsSync = opts.existsSync || fs.existsSync;
   const baseDir = opts.baseDir || __dirname;
   const timeoutMs = opts.timeoutMs || 30_000;
-  const stdoutCap = opts.stdoutCap || 8 * 1024 * 1024;
+  // A burned Retina PNG is several MB of base64 on one JSON line. 8MB
+  // truncated that line and corrupted the response.
+  const stdoutCap = opts.stdoutCap || 32 * 1024 * 1024;
   const killGraceMs = opts.killGraceMs != null ? opts.killGraceMs : 1500;
 
   let child = null;
@@ -1368,6 +1493,47 @@ function createScreenContextCollector(opts = {}) {
     });
   }
 
+  function fireProbe(op, extra) {
+    // Fire-and-forget. No probe, or a probe that throws, must not escape.
+    if (!probe) return;
+    try {
+      Promise.resolve(probe({ op, ...(extra || {}) })).catch(() => {});
+    } catch { /* never throw */ }
+  }
+
+  function trailBegin() {
+    fireProbe('trail_begin');
+  }
+
+  function trailWake() {
+    fireProbe('trail_wake', state.t0 != null ? { t0: state.t0 } : {});
+  }
+
+  function trailEnd() {
+    fireProbe('trail_end');
+  }
+
+  async function burnTrailPng(buf, bounds, width, height, scale, displayId, relSamples) {
+    if (!probe || !buf || !relSamples || !relSamples.length) return buf;
+    try {
+      const res = await probe({
+        op: 'burn',
+        png_b64: Buffer.isBuffer(buf) ? buf.toString('base64') : null,
+        bounds,
+        width_px: width,
+        height_px: height,
+        scale: scale != null ? scale : null,
+        display_id: displayId != null ? displayId : null,
+        samples: relSamples,
+      });
+      if (!res || res.error || res.unchanged !== false || !res.png_b64) return buf;
+      const next = Buffer.from(String(res.png_b64), 'base64');
+      return next.length ? next : buf;
+    } catch {
+      return buf;
+    }
+  }
+
   function startPreWake() {
     state.recording = true;
     state.samples = [];
@@ -1510,9 +1676,8 @@ function createScreenContextCollector(opts = {}) {
       for (let i = 0; i < annotated.length; i += 1) {
         const win = annotated[i];
         const shot = shots[i];
-        const buf = shot && shot.buffer ? shot.buffer : null;
+        let buf = shot && shot.buffer ? shot.buffer : null;
         if (!buf) continue;
-        state.stats.bytes_captured += buf.length;
         const info = sniffImage(buf);
         let width = shot.width_px || info.width || 0;
         let height = shot.height_px || info.height || 0;
@@ -1525,6 +1690,11 @@ function createScreenContextCollector(opts = {}) {
           width = width || Math.round((win.bounds.w || 0) * scale);
           height = height || Math.round((win.bounds.h || 0) * scale);
         }
+        buf = await burnTrailPng(buf, win.bounds, width, height, shot.scale, win.display_id, samples);
+        const burned = sniffImage(buf);
+        if (burned.width) width = burned.width;
+        if (burned.height) height = burned.height;
+        state.stats.bytes_captured += buf.length;
         held.push({
           window_id: win.window_id, buffer: buf, width, height, mime: 'image/png',
           kind: 'window',
@@ -1559,25 +1729,23 @@ function createScreenContextCollector(opts = {}) {
     });
 
     // Crops are computed only as an addition to full frames. The rect is
-    // the dwell (or the click) expanded, never a replacement for the window.
+    // the trail's bounding box when there is one, otherwise the first dwell.
     const cropMeta = [];
     const wantCrop = anyPixels && (gate.pointer_dwelled && gate.deictic || pointer.clicks > 0);
     if (wantCrop && held.length) {
-      const dwell = (pointer.dwells || [])[0];
-      if (dwell) {
-        const cropRect = {
-          x: dwell.x - 80,
-          y: dwell.y - 60,
-          w: 160,
-          h: 120,
-        };
+      const cropRect = cropRectForPointer(pointer);
+      if (cropRect) {
         const shot = await capture(cropRect);
         if (shot && shot.buffer) {
-          state.stats.bytes_captured += shot.buffer.length;
-          const info = sniffImage(shot.buffer);
+          const sniffed = sniffImage(shot.buffer);
+          let cropBuf = await burnTrailPng(
+            shot.buffer, cropRect, sniffed.width || 0, sniffed.height || 0, null, null, samples,
+          );
+          const info = sniffImage(cropBuf);
+          state.stats.bytes_captured += cropBuf.length;
           held.push({
             window_id: null,
-            buffer: shot.buffer,
+            buffer: cropBuf,
             width: info.width || 0,
             height: info.height || 0,
             mime: 'image/png',
@@ -1588,7 +1756,7 @@ function createScreenContextCollector(opts = {}) {
             mime: 'image/png',
             width: info.width || 0,
             height: info.height || 0,
-            bytes: shot.buffer.length,
+            bytes: cropBuf.length,
             bounds: cropRect,
             additive: true,
             pixels_source: 'composite',
@@ -1621,17 +1789,7 @@ function createScreenContextCollector(opts = {}) {
       windows: annotated,
       displays: displayList,
       cursor,
-      pointer_path: {
-        moved: pointer.moved,
-        path_length: pointer.path_length,
-        sample_count: pointer.sample_count,
-        max_speed_pt_per_s: pointer.max_speed_pt_per_s,
-        dwells: pointer.dwells,
-        visited: pointer.visited,
-        clicks: pointer.clicks,
-        // Relative to wake (t0). Negative t_ms is the pre-wake tail.
-        samples: pointer.samples || [],
-      },
+      pointer_path: pointerCardFields(pointer),
       capture: { frames: frameMeta, crops: cropMeta },
       budget,
       now: now(),
@@ -1764,6 +1922,9 @@ function createScreenContextCollector(opts = {}) {
     startPreWake,
     samplePointer,
     onWake,
+    trailBegin,
+    trailWake,
+    trailEnd,
     onUtteranceEnd,
     peek,
     release,
@@ -1795,6 +1956,8 @@ module.exports = {
   ZERO_BUDGET,
   isDeictic,
   analyzePointerPath,
+  cropRectForPointer,
+  detectEnclosure,
   assessRelevance,
   pointInBounds,
   displayForPoint,

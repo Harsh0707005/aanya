@@ -102,10 +102,22 @@ since `release()` encodes every held buffer).
       pointer position** — this is what makes "cursor parked top-right, but
       the question is about the bottom-left" resolve correctly instead of
       being pulled toward wherever the mouse happened to be.
-   c. **Pointer proximity** — with no naming and no locator, the AX
-      node/OCR box nearest the last pointer dwell (or plain cursor
-      position), searched window-by-window in the card's own rank order.
-   d. **Top-ranked window's own text** — the fallback. If the top two
+   c. **Enclosure** — when `pointer.enclosure` is present, the closed
+      polygon is the region the user means (stronger than a plain trail,
+      weaker than a locator or a named window). OCR boxes and AX nodes
+      whose centre lies inside it are the only evidence shown for that
+      window, under an explicit `the user circled this region:` line.
+      A page summary outside the polygon is not presented as the target.
+   d. **Pointer proximity** — with no naming, no locator, and no
+      enclosure, the AX node/OCR box nearest the last pointer dwell (or
+      last click, or the cursor). When the pointer swept more than one
+      item, the evidence still names that single rest as
+      `at the pointer: "..."` and keeps the sweep line as the trail of
+      what else was passed over. Pointed text is labelled
+      `text (pointed at)` and the rest of the page
+      `text (page, not pointed at)`. `pointer.trail_bbox` is the crop
+      hint the vision note uses when a crop was attached.
+   e. **Top-ranked window's own text** — the fallback. If the top two
       windows are within `_CLOSE_SCORE_MARGIN` of each other and nothing
       above disambiguated them, the result is `ambiguous` instead of a
       guess.

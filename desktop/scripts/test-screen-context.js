@@ -861,6 +861,115 @@ function testCoverageCanvasPointer() {
   pass('coverageFor: canvas case — one stationary dwell below the old area floor still needs pixels; the same shape over real text does not');
 }
 
+function testTrailGeometryAndCropRect() {
+  const open = [];
+  for (let i = 0; i < 12; i += 1) {
+    open.push({ x: 100 + i * 20, y: 200, t_ms: i * 50, display_id: 1, click: false });
+  }
+  const analyzed = S.analyzePointerPath(open);
+  assert.strictEqual(analyzed.enclosure, null);
+  assert.deepStrictEqual(analyzed.trail_bbox, { x: 100, y: 200, w: 220, h: 0 });
+  const fromTrail = S.cropRectForPointer({
+    trail_bbox: analyzed.trail_bbox,
+    dwells: [{ x: 1, y: 1 }],
+  });
+  // Centre of the box (210, 200), padded, height raised to the 120 minimum.
+  assert.strictEqual(fromTrail.w, 268);
+  assert.strictEqual(fromTrail.h, 120);
+  assert.ok(Math.abs(fromTrail.x + fromTrail.w / 2 - 210) < 0.01);
+  assert.ok(Math.abs(fromTrail.y + fromTrail.h / 2 - 200) < 0.01);
+  const dwellOnly = S.cropRectForPointer({ dwells: [{ x: 50, y: 60 }] });
+  assert.deepStrictEqual(dwellOnly, { x: -30, y: 0, w: 160, h: 120 });
+
+  const loop = [
+    { x: 0, y: 0, t_ms: 0 }, { x: 80, y: 0, t_ms: 20 }, { x: 160, y: 0, t_ms: 40 },
+    { x: 240, y: 0, t_ms: 60 }, { x: 240, y: 80, t_ms: 80 }, { x: 240, y: 160, t_ms: 100 },
+    { x: 240, y: 240, t_ms: 120 }, { x: 160, y: 240, t_ms: 140 }, { x: 80, y: 240, t_ms: 160 },
+    { x: 0, y: 240, t_ms: 180 }, { x: 0, y: 160, t_ms: 200 }, { x: 0, y: 80, t_ms: 220 },
+    { x: 3, y: 3, t_ms: 240 },
+  ];
+  const closed = S.analyzePointerPath(loop);
+  assert.ok(closed.enclosure && closed.enclosure.length >= 4);
+  pass('trail bbox drives the crop; an open path has no enclosure; a loop does');
+}
+
+async function testTrailOnTheCardAndNoProbe() {
+  const bare = S.createScreenContextCollector({
+    now: () => 1000,
+    displays: async () => [],
+    cursor: async () => null,
+    listWindows: async () => [],
+  });
+  bare.trailBegin();
+  bare.trailWake();
+  bare.trailEnd();
+  pass('no probe: trail begin/wake/end do not throw');
+
+  const win = {
+    window_id: 7, app: 'Safari', title: 'loop', pid: 4,
+    bounds: { x: 0, y: 0, w: 400, h: 400 }, layer: 0, display_id: 1,
+    focused_at: 9000, frontmost: true,
+  };
+  const pts = [
+    { x: 40, y: 40 }, { x: 200, y: 40 }, { x: 360, y: 40 },
+    { x: 360, y: 200 }, { x: 360, y: 360 }, { x: 200, y: 360 },
+    { x: 40, y: 360 }, { x: 40, y: 200 }, { x: 42, y: 42 },
+  ];
+  let i = 0;
+  let t = 0;
+  const crops = [];
+  const burns = [];
+  const probe = async (req) => {
+    if (req.op === 'burn') {
+      burns.push(req);
+      return { unchanged: true };
+    }
+    return {};
+  };
+  const spawn = fakeSpawn((cmd, args) => {
+    fs.writeFileSync(args[args.length - 1], stubPng(80, 80));
+    return { code: 0 };
+  });
+  const c = S.createScreenContextCollector({
+    now: () => t,
+    probe,
+    spawn,
+    displays: async () => [{ id: 1, name: 'Main', main: true, bounds: { x: 0, y: 0, w: 800, h: 600 }, scale: 2 }],
+    cursor: async () => ({
+      x: pts[Math.min(i, pts.length - 1)].x,
+      y: pts[Math.min(i, pts.length - 1)].y,
+      display_id: 1,
+      click: i === pts.length - 1,
+    }),
+    listWindows: async () => [win],
+    ocrImage: async () => ({ width_px: 80, height_px: 80, boxes: [] }),
+    ax: async () => [],
+    capture: async (rect) => {
+      crops.push({ ...rect });
+      return { buffer: stubPng(40, 30) };
+    },
+  });
+  c.startPreWake();
+  for (; i < pts.length; i += 1) {
+    t = i * 80;
+    await c.samplePointer();
+  }
+  t = pts.length * 80;
+  c.onWake();
+  const out = await c.onUtteranceEnd('what is this');
+  assert.ok(out.card && out.card.pointer);
+  assert.ok(out.card.pointer.trail_bbox);
+  assert.ok(out.card.pointer.enclosure && out.card.pointer.enclosure.length >= 4);
+  assert.strictEqual(out.card.v, 1);
+  assert.ok(crops.length >= 1);
+  const expected = S.cropRectForPointer(out.card.pointer);
+  assert.deepStrictEqual(crops[0], expected);
+  assert.ok(burns.length >= 1);
+  assert.ok(burns[0].samples && burns[0].samples.length >= 4);
+  c.trailEnd();
+  pass('card carries enclosure and trail_bbox; the crop rect is that bbox');
+}
+
 (async () => {
   testGateNone();
   testTaskNeedsPixels();
@@ -880,6 +989,8 @@ function testCoverageCanvasPointer() {
   await testPreWakeTail();
   await testReleaseFilterAndHeldBound();
   await testHeldTtlOnSamplerTick();
+  testTrailGeometryAndCropRect();
+  await testTrailOnTheCardAndNoProbe();
   console.log(`\n${passed} passed`);
 })().catch((err) => {
   console.error(err);

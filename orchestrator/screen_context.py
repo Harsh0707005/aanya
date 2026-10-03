@@ -44,6 +44,8 @@ Design, in one pass:
 
 from __future__ import annotations
 
+from orchestrator.screen_trail import point_in_polygon
+
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -320,10 +322,52 @@ def _pointer_target(card: dict) -> tuple[float, float] | None:
         for click in reversed(clicks):
             if isinstance(click, dict) and click.get("x") is not None and click.get("y") is not None:
                 return float(click.get("x", 0) or 0), float(click.get("y", 0) or 0)
+    # The card's `clicks` field is a count. A click still lives on the samples.
+    for sample in reversed(list(pointer.get("samples") or [])):
+        if isinstance(sample, dict) and sample.get("click"):
+            xy = _finite_point(sample)
+            if xy is not None:
+                return xy
     cursor = card.get("cursor") or {}
     if isinstance(cursor, dict) and cursor.get("x") is not None and cursor.get("y") is not None:
         return float(cursor["x"]), float(cursor["y"])
     return None
+
+
+def _enclosure_polygon(card: dict) -> list | None:
+    enc = (card.get("pointer") or {}).get("enclosure")
+    if isinstance(enc, list) and len(enc) >= 3:
+        return enc
+    return None
+
+
+def _hit_center(hit: dict) -> tuple[float, float]:
+    item = hit.get("item") or {}
+    if hit.get("kind") == "ocr":
+        return _box_center(item)
+    return _ax_center(item)
+
+
+def _precise_hit(shown: list[dict], card: dict) -> dict | None:
+    """The one item the precise line names.
+
+    Nearest the pointer's last rest (last dwell, else last click, else the
+    cursor). With no rest point at all, the last item in sweep order — not
+    the first.
+    """
+    if not shown:
+        return None
+    target = _pointer_target(card)
+    if target is None:
+        return shown[-1]
+    best = shown[0]
+    best_d = _dist(_hit_center(shown[0]), target)
+    for hit in shown[1:]:
+        d = _dist(_hit_center(hit), target)
+        if d < best_d:
+            best = hit
+            best_d = d
+    return best
 
 
 def _ax_center(node: dict) -> tuple[float, float]:
@@ -437,6 +481,32 @@ def nearest_item_at_pointer(card: dict, window: dict, max_distance: float = 120.
     return best
 
 
+def items_in_enclosure(card: dict, window: dict) -> list[dict]:
+    """OCR boxes and labelled AX nodes whose centre lies inside the polygon.
+
+    Reading order (top to bottom, then left to right). Empty when the card
+    has no enclosure.
+    """
+    poly = _enclosure_polygon(card)
+    if not poly:
+        return []
+    hits: list[dict] = []
+    for box in window.get("ocr") or []:
+        cx, cy = _box_center(box)
+        if point_in_polygon(cx, cy, poly):
+            hits.append({"kind": "ocr", "item": box, "distance": 0.0, "point": {"order": 0}})
+    for node in window.get("ax") or []:
+        if not node.get("bounds"):
+            continue
+        if not str(node.get("title") or node.get("value") or node.get("description") or "").strip():
+            continue
+        cx, cy = _ax_center(node)
+        if point_in_polygon(cx, cy, poly):
+            hits.append({"kind": "ax", "item": node, "distance": 0.0, "point": {"order": 0}})
+    hits.sort(key=lambda h: (_hit_center(h)[1], _hit_center(h)[0]))
+    return hits[:_POINTER_HIT_MAX]
+
+
 def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
     return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
 
@@ -547,38 +617,136 @@ def _ocr_excerpt(
     return text
 
 
+def _precise_line(hit: dict) -> str:
+    item = hit["item"]
+    if hit["kind"] == "ocr":
+        return f"  at the pointer: \"{item.get('text', '')}\""
+    label = item.get("title") or item.get("value") or item.get("description") or item.get("role")
+    return f"  at the pointer ({item.get('role')}): \"{label}\""
+
+
+def _join_box_text(boxes: list[dict], limit: int) -> str:
+    text = " ".join(str(b.get("text", "")) for b in boxes).strip()
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return text
+
+
+def _append_text_lines(
+    lines: list[str],
+    window: dict,
+    locator: dict | None,
+    hits: list[dict] | None,
+    *,
+    enclosure_only: bool,
+) -> None:
+    """No hits: the old single ``text:`` line, unchanged.
+
+    Hits: pointed text and the rest of the page are labelled separately, so
+    a summary row the pointer never touched cannot read as the target.
+    An enclosure drops the page text entirely — only the interior is shown.
+    """
+    hit_list = hits or []
+    if not hit_list and not enclosure_only:
+        excerpt = _ocr_excerpt(window, locator, hits=None)
+        if excerpt:
+            lines.append(f"  text: \"{excerpt}\"")
+        return
+    boxes = rank_ocr_for_locator(window, locator)
+    front: list[dict] = []
+    seen: set[int] = set()
+    for hit in hit_list:
+        if hit.get("kind") != "ocr":
+            continue
+        item = hit.get("item")
+        if not isinstance(item, dict) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        front.append(item)
+    pointed = _join_box_text(front, _MAX_OCR_EXCERPT_CHARS)
+    if pointed:
+        lines.append(f"  text (pointed at): \"{pointed}\"")
+    if enclosure_only:
+        return
+    rest = [b for b in boxes if id(b) not in seen]
+    page = _join_box_text(rest, _MAX_OCR_EXCERPT_CHARS)
+    if page:
+        lines.append(f"  text (page, not pointed at): \"{page}\"")
+
+
+def _append_controls(lines: list[str], window: dict, locator: dict | None, polygon) -> None:
+    ax_ranked = rank_ax_for_locator(window, locator)
+    labeled = [n for n in ax_ranked if n.get("title") or n.get("value") or n.get("description")]
+    if polygon:
+        kept = []
+        for n in labeled:
+            if not n.get("bounds"):
+                continue
+            cx, cy = _ax_center(n)
+            if point_in_polygon(cx, cy, polygon):
+                kept.append(n)
+        labeled = kept
+    if not labeled:
+        return
+    ax_bits = "; ".join(
+        f"{n.get('role')}: {n.get('title') or n.get('value') or n.get('description')}"
+        for n in labeled[:8]
+    )
+    lines.append(f"  controls: {ax_bits}")
+
+
+def _append_trail_bbox(lines: list[str], card: dict | None) -> None:
+    bbox = (card or {}).get("pointer", {}).get("trail_bbox") if isinstance(card, dict) else None
+    if not isinstance(bbox, dict):
+        return
+    try:
+        lines.append(
+            "  pointer trail bounds: "
+            f"x={float(bbox.get('x', 0)):.0f} y={float(bbox.get('y', 0)):.0f} "
+            f"w={float(bbox.get('w', 0)):.0f} h={float(bbox.get('h', 0)):.0f}"
+        )
+    except (TypeError, ValueError):
+        return
+
+
 def _format_window_text(
     window: dict,
     locator: dict | None,
     hits: list[dict] | dict | None = None,
+    card: dict | None = None,
+    enclosure_items: list[dict] | None = None,
 ) -> str:
     lines = [f"[{window.get('window_id')}] {window.get('app')} — \"{window.get('title')}\""]
+    if enclosure_items is not None:
+        shown_enc = enclosure_items[:_POINTER_HIT_MAX]
+        lines.append("  the user circled this region:")
+        if shown_enc:
+            quoted = " | ".join(f'"{_hit_text(h)}"' for h in shown_enc)
+            lines.append(f"  {quoted}")
+            precise = _precise_hit(shown_enc, card or {})
+            if precise is not None:
+                lines.append(_precise_line(precise))
+        _append_text_lines(lines, window, locator, shown_enc, enclosure_only=True)
+        _append_controls(lines, window, locator, _enclosure_polygon(card or {}))
+        _append_trail_bbox(lines, card)
+        return "\n".join(lines)
     shown = _as_hits(hits)[:_POINTER_HIT_MAX]
     if len(shown) == 1:
-        hit = shown[0]
-        item = hit["item"]
-        if hit["kind"] == "ocr":
-            lines.append(f"  at the pointer: \"{item.get('text', '')}\"")
-        else:
-            label = item.get("title") or item.get("value") or item.get("description") or item.get("role")
-            lines.append(f"  at the pointer ({item.get('role')}): \"{label}\"")
+        lines.append(_precise_line(shown[0]))
     elif len(shown) > 1:
+        # The sweep is the evidence. The precise line is still the one rest.
+        precise = _precise_hit(shown, card or {})
+        if precise is not None:
+            lines.append(_precise_line(precise))
         quoted = " | ".join(f'"{_hit_text(h)}"' for h in shown)
         lines.append(
             f"  at the pointer ({len(shown)} items the user's pointer moved over, "
             f"in the order they were swept): {quoted}"
         )
-    excerpt = _ocr_excerpt(window, locator, hits=shown or None)
-    if excerpt:
-        lines.append(f"  text: \"{excerpt}\"")
-    ax_ranked = rank_ax_for_locator(window, locator)
-    labeled = [n for n in ax_ranked if n.get("title") or n.get("value") or n.get("description")]
-    if labeled:
-        ax_bits = "; ".join(
-            f"{n.get('role')}: {n.get('title') or n.get('value') or n.get('description')}"
-            for n in labeled[:8]
-        )
-        lines.append(f"  controls: {ax_bits}")
+    _append_text_lines(lines, window, locator, shown or None, enclosure_only=False)
+    _append_controls(lines, window, locator, None)
+    if shown:
+        _append_trail_bbox(lines, card)
     return "\n".join(lines)
 
 
@@ -599,6 +767,7 @@ def _resolve_windows(
     windows: list[dict],
     locator: dict | None,
     hits: list[dict] | dict | None = None,
+    enclosure_items: list[dict] | None = None,
 ) -> ResolutionResult:
     """Given the final target window(s), decide text vs pixels vs need_frames.
 
@@ -609,10 +778,16 @@ def _resolve_windows(
     needs_pixels = [w for w in windows if w.get("pixels_needed")]
     text_ok = [w for w in windows if not w.get("pixels_needed")]
     hit_list = _as_hits(hits)
-    pointed = bool(hit_list) and bool(windows) and not windows[0].get("pixels_needed")
+    pointed = bool(hit_list or enclosure_items) and bool(windows) and not windows[0].get("pixels_needed")
 
     evidence = "\n\n".join(
-        _format_window_text(w, locator, hit_list if w is windows[0] else None) for w in text_ok
+        _format_window_text(
+            w, locator,
+            hit_list if w is windows[0] else None,
+            card=card,
+            enclosure_items=enclosure_items if w is windows[0] else None,
+        )
+        for w in text_ok
     )
 
     if not needs_pixels:
@@ -664,6 +839,10 @@ def resolve_referent(card: dict, transcript: str) -> ResolutionResult:
         targets = named
     elif locator:
         targets = [windows[0]]
+    elif _enclosure_polygon(card) and items_in_enclosure(card, windows[0]):
+        # A closed loop is the region the user means. Stronger than a trail
+        # of dwells, weaker than a locator (handled above) or a named window.
+        targets = [windows[0]]
     elif has_dwell_or_click and nearest_item_at_pointer(card, windows[0]) is not None:
         # WITHIN THE TOP-RANKED WINDOW ONLY. Not a scan across every window
         # on the card — a lower-ranked window must not steal the answer just
@@ -687,11 +866,17 @@ def resolve_referent(card: dict, transcript: str) -> ResolutionResult:
     # picked the window, it does not describe which rows inside it. A
     # locator phrase suppresses this: the words already say where to look.
     hits = None
-    if not locator and targets and has_dwell_or_click:
+    enclosure_items = None
+    if not locator and targets and _enclosure_polygon(card):
+        found_enc = items_in_enclosure(card, targets[0])
+        # An empty interior still counts as "we looked at the circle" so the
+        # page's own summary is not presented in its place.
+        enclosure_items = found_enc
+    elif not locator and targets and has_dwell_or_click:
         found = items_at_pointer(card, targets[0])
         if found:
             hits = found
-    return _resolve_windows(card, targets, locator, hits=hits)
+    return _resolve_windows(card, targets, locator, hits=hits, enclosure_items=enclosure_items)
 
 
 # --------------------------------------------------------------------------
@@ -926,7 +1111,9 @@ _RESOLVED_DIRECTIVE = (
 )
 _POINTED_DIRECTIVE = (
     'The items listed "at the pointer" are the rows/fields the user was pointing at — treat them as what "this"/"these" refers to. '
-    "If they disagree with a page summary or total row, use the pointed items and say which rows you used."
+    "If they disagree with a page summary or total row, use the pointed items and say which rows you used. "
+    'Text labelled "page, not pointed at" is the page\'s own content and is not the target. '
+    'If a line says "the user circled this region", that enclosed interior is what they mean.'
 )
 
 
@@ -999,18 +1186,36 @@ def _describe_via_vision(
     context_parts = []
     if descriptions:
         context_parts.append("Full window frame(s): " + "; ".join(descriptions))
+    trail_box = None
+    pointer = card.get("pointer") if isinstance(card.get("pointer"), dict) else None
+    if pointer and isinstance(pointer.get("trail_bbox"), dict):
+        trail_box = pointer["trail_bbox"]
     if crop_added:
-        context_parts.append(
-            "The LAST image is a native-resolution close-up crop of exactly "
-            "where the user is pointing, not a separate window."
-        )
+        if trail_box is not None:
+            context_parts.append(
+                "The LAST image is a native-resolution crop of the pointer trail's "
+                f"bounding box (x={trail_box.get('x')}, y={trail_box.get('y')}, "
+                f"w={trail_box.get('w')}, h={trail_box.get('h')}), not a separate window."
+            )
+        else:
+            context_parts.append(
+                "The LAST image is a native-resolution close-up crop of exactly "
+                "where the user is pointing, not a separate window."
+            )
     context = "\n".join(context_parts) if context_parts else None
 
     asked = question
     if pointer_hint:
         prefix = _POINTER_VISION_PREFIX
         if crop_added:
-            prefix += _POINTER_VISION_CROP_NOTE
+            if trail_box is not None:
+                prefix += (
+                    "The LAST image is a native-resolution crop of the region the pointer trail covered "
+                    f"(x={trail_box.get('x')}, y={trail_box.get('y')}, "
+                    f"w={trail_box.get('w')}, h={trail_box.get('h')}). "
+                )
+            else:
+                prefix += _POINTER_VISION_CROP_NOTE
         prefix += _POINTER_VISION_VERBATIM
         asked = f"{prefix}Now answer this question about it: {question}"
     return analyze_multi(images, asked, context)
