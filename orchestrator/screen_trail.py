@@ -12,8 +12,9 @@ before speaking).
 Dwell weight mirrors ``desktop/lib/screen-context.js`` ``analyzePointerPath``:
 a run that stays within ``DWELL_RADIUS_PT`` for at least ``DWELL_MIN_MS``
 has ``weight = min(1, duration / (4 * dwell_min))``. A fast pass is only
-the faint transit weight. The picture uses that: dwell = bold halo, transit
-= thin stroke.
+the faint transit weight. The picture uses that: one continuous smoothed
+stroke whose WEIGHT is the dwell — a bolder segment where the user
+lingered, never a blob or a separate marker.
 
 ``AANYA_SCREEN_TRAIL=0`` (or false/no/off) disables the burn. Default is on,
 matching ``flash.flash_wanted``.
@@ -42,13 +43,12 @@ ENCLOSE_MIN_POINTS = 8
 ENCLOSE_MAX_VERTS = 64
 
 # Stroke alpha sits in the 55–70% band so text underneath stays readable.
-# Pre-wake is a different hue AND a dashed stroke; speech is solid.
+# Pre-wake is a different HUE of the same solid stroke — never dashes, never
+# a dotted colour change; speech is amber.
 _DURING_RGB = (232, 148, 42)
 _PRE_RGB = (64, 128, 210)
 _DURING_ALPHA = 168  # ~66%
 _PRE_ALPHA = 150  # ~59%
-_HALO_ALPHA_DWELL = 150
-_HALO_ALPHA_TRANSIT = 100
 _INTERIOR_ALPHA = 38
 
 
@@ -418,13 +418,300 @@ def _on_display(point: TrailPoint, display_id) -> bool:
         return True
 
 
+# ── The pen stroke ───────────────────────────────────────────────
+# ONE continuous, smoothed path. Dwell is expressed as stroke WEIGHT
+# along that single path — never as a blob, a halo, or a marker of its
+# own, and never as a colour that alternates point by point.
+STROKE_MIN_PT = 1.8
+STROKE_MAX_PT = 5.0
+SMOOTH_STEP_PT = 2.2
+SMOOTH_MAX_PER_SPAN = 24
+SMOOTH_WEIGHT_RADIUS = 2
+SMOOTH_MIN_STEP_PT = 1.2
+SMOOTH_CLUSTER_PT = 4.0
+CAP_STEPS = 5
+_MAX_SUPERSAMPLE_PX = 4_000_000
+
+
+def _clamp01(v: float) -> float:
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+
+
+def stroke_t(weight) -> float:
+    """Normalise a sample weight: 0 = fast transit, 1 = saturated dwell."""
+    w = _finite(weight, TRANSIT_WEIGHT)
+    if w is None:
+        w = TRANSIT_WEIGHT
+    span = 1.0 - TRANSIT_WEIGHT
+    if span <= 0:
+        return 0.0
+    return _clamp01((w - TRANSIT_WEIGHT) / span)
+
+
+def stroke_width_pt(weight) -> float:
+    """Stroke width in points for a sample: transit thin, dwell bold."""
+    return STROKE_MIN_PT + (STROKE_MAX_PT - STROKE_MIN_PT) * stroke_t(weight)
+
+
+def smooth_weights(weights, radius: int = SMOOTH_WEIGHT_RADIUS) -> list[float]:
+    """Moving average so the transit↔dwell width change eases in and out."""
+    try:
+        vals = [float(w) for w in weights]
+    except (TypeError, ValueError):
+        return [TRANSIT_WEIGHT for _ in weights]
+    n = len(vals)
+    if n == 0 or radius <= 0:
+        return vals
+    out = []
+    for i in range(n):
+        lo = max(0, i - radius)
+        hi = min(n - 1, i + radius)
+        out.append(sum(vals[lo:hi + 1]) / float(hi - lo + 1))
+    return out
+
+
+def _collapse_holds(raw, radius: float = SMOOTH_CLUSTER_PT):
+    """Fold a held cursor's jitter into one point.
+
+    A hand resting on a mouse never holds still: it jitters by a pixel or two
+    for a second. Splined literally, that reads as a zigzag of beads. Any run
+    of samples that all stay within ``radius`` of the run's centroid IS a hold,
+    so it becomes that centroid — one point, carrying the biggest weight the
+    hold reached. The stroke then gets heavier exactly where the user
+    lingered, instead of wiggling. A genuine transit moves farther than
+    ``radius`` per step, so it is untouched.
+    """
+    out = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        j = i
+        sx = sy = 0.0
+        while j < n:
+            nx = (sx + raw[j][0]) / (j - i + 1)
+            ny = (sy + raw[j][1]) / (j - i + 1)
+            if j > i and math.hypot(raw[j][0] - nx, raw[j][1] - ny) > radius:
+                break
+            # every point so far must stay inside the growing cluster
+            if any(math.hypot(q[0] - nx, q[1] - ny) > radius for q in raw[i:j + 1]):
+                break
+            sx += raw[j][0]
+            sy += raw[j][1]
+            j += 1
+        span = raw[i:j]
+        cx = sum(q[0] for q in span) / len(span)
+        cy = sum(q[1] for q in span) / len(span)
+        out.append((cx, cy, max(q[2] for q in span), span[0][3]))
+        i = j
+    return out
+
+
+def _catmull(p0, p1, p2, p3, t: float) -> tuple[float, float]:
+    """Catmull-Rom point between p1 and p2 (uniform, tension 0.5)."""
+    t2 = t * t
+    t3 = t2 * t
+    x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t
+               + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+               + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+    y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t
+               + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+               + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+    return x, y
+
+
+def _unit(dx: float, dy: float) -> tuple[float, float]:
+    length = math.hypot(dx, dy) or 1.0
+    return dx / length, dy / length
+
+
+def _arc(center, normal, tangent, r: float, steps: int) -> list[tuple[float, float]]:
+    """Interior points of a round cap: +normal → -normal, through +tangent."""
+    out = []
+    steps = max(2, int(steps))
+    for k in range(1, steps):
+        a = math.pi * k / float(steps)
+        ca, sa = math.cos(a), math.sin(a)
+        out.append((
+            center[0] + r * (ca * normal[0] + sa * tangent[0]),
+            center[1] + r * (ca * normal[1] + sa * tangent[1]),
+        ))
+    return out
+
+
+def smooth_polyline(points, *, step_pt: float = SMOOTH_STEP_PT,
+                    max_per_span: int = SMOOTH_MAX_PER_SPAN):
+    """One dense, smoothed polyline through the samples.
+
+    ``points`` items are ``(x, y, weight)`` or ``(x, y, weight, payload)``.
+    Returns ``(x, y, weight, payload)`` tuples. A Catmull-Rom spline runs
+    through the samples, so the corner between two samples becomes a curve —
+    the result reads as one drawn stroke, not a polyline that kinks at every
+    sample. Weights are smoothed and interpolated along the way, so a dwell
+    reads as the stroke getting heavier where the user lingered. Never raises;
+    on any failure the input points are returned unchanged.
+    """
+    try:
+        raw = []
+        for p in points:
+            x = _finite(p[0])
+            y = _finite(p[1])
+            if x is None or y is None:
+                continue
+            w = _finite(p[2], TRANSIT_WEIGHT)
+            raw.append((x, y, TRANSIT_WEIGHT if w is None else w,
+                        p[3] if len(p) > 3 else None))
+        dedup = []
+        for q in raw:
+            if dedup and _dist((q[0], q[1]), (dedup[-1][0], dedup[-1][1])) < SMOOTH_MIN_STEP_PT:
+                continue  # idle jitter: a still cursor must not wiggle the pen
+            dedup.append(q)
+        if len(dedup) < 2:
+            return [(q[0], q[1], q[2], q[3]) for q in dedup]
+        dedup = _collapse_holds(dedup)
+        if len(dedup) < 2:
+            return [(q[0], q[1], q[2], q[3]) for q in dedup]
+        ws = [q[2] for q in dedup]
+        pts = [(q[0], q[1]) for q in dedup]
+        pay = [q[3] for q in dedup]
+        n = len(pts)
+        out = []
+        for i in range(n - 1):
+            p0 = pts[i - 1] if i > 0 else pts[0]
+            p1 = pts[i]
+            p2 = pts[i + 1]
+            p3 = pts[i + 2] if i + 2 < n else pts[n - 1]
+            span = _dist(p1, p2)
+            steps = max(1, min(int(max_per_span), int(math.ceil(span / max(step_pt, 0.5)))) )
+            for s in range(steps):
+                t = s / float(steps)
+                x, y = _catmull(p0, p1, p2, p3, t)
+                out.append((x, y, ws[i] + (ws[i + 1] - ws[i]) * t, pay[i]))
+        out.append((pts[-1][0], pts[-1][1], ws[-1], pay[-1]))
+        # Ease the width in DENSE space (~SMOOTH_STEP_PT per step), not in
+        # sample space. Samples can be tens of points apart, so averaging
+        # there would drag a short hold's weight down over a long stretch of
+        # transit — a 1.4s hold has to stay bold.
+        eased = smooth_weights([q[2] for q in out])
+        return [(out[i][0], out[i][1], eased[i], out[i][3]) for i in range(len(out))]
+    except Exception:
+        try:
+            return [
+                (float(p[0]), float(p[1]), float(p[2]), p[3] if len(p) > 3 else None)
+                for p in points
+            ]
+        except Exception:
+            return []
+
+
+def group_runs(densified, key_of):
+    """Split a densified polyline into consecutive runs of equal key.
+
+    Every run after the first starts at the previous run's last point, so a
+    key change (colour, weight) never leaves a gap in the stroke. Runs with
+    fewer than two points are dropped — there is nothing to draw.
+    """
+    runs = []
+    for q in densified:
+        try:
+            k = key_of(q)
+        except Exception:
+            k = None
+        if runs and runs[-1][0] == k:
+            runs[-1][1].append(q)
+        elif runs:
+            runs.append((k, [runs[-1][1][-1], q]))
+        else:
+            runs.append((k, [q]))
+    return [(k, pts) for k, pts in runs if len(pts) >= 2]
+
+
+def _limit_half_widths(pts, half_w, margin: float = 0.7) -> list[float]:
+    """Thin the stroke through a hairpin so its pieces cannot fold."""
+    out = [max(0.2, float(v)) for v in half_w]
+    n = len(pts)
+    if n < 3:
+        return out
+    for i in range(1, n - 1):
+        ax, ay = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+        bx, by = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+        la = math.hypot(ax, ay)
+        lb = math.hypot(bx, by)
+        if la < 1e-6 or lb < 1e-6:
+            continue
+        cos_t = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+        theta = math.acos(cos_t)
+        if theta <= 1e-3:
+            continue
+        limit = margin * min(la, lb) / theta
+        if out[i] > limit:
+            out[i] = max(0.2, limit)
+    return out
+
+
+def _disc_poly(center, r: float, steps: int) -> list[tuple[float, float]]:
+    """A round cap. Two per stroke — never one per sample."""
+    steps = max(4, int(steps) * 2)
+    out = []
+    for k in range(steps):
+        a = 2.0 * math.pi * k / float(steps)
+        out.append((center[0] + r * math.cos(a), center[1] + r * math.sin(a)))
+    return out
+
+
+def stroke_quads(pts, half_w, cap_steps: int = CAP_STEPS):
+    """A stroke as convex pieces: one quad per sub-segment, plus two caps.
+
+    Convex pieces cannot self-intersect, so a tight hand-drawn corner cannot
+    punch a hole in the line (an offset outline can). Filling every piece at
+    ONE alpha — an L mask for the burn, a single compound path for the live
+    overlay — gives one smooth line with no seams and no per-sample disc.
+    Only the two true ends carry a round cap.
+    """
+    n = len(pts)
+    if n < 2:
+        return []
+    if isinstance(half_w, (int, float)):
+        half_w = [float(half_w)] * n
+    if len(half_w) != n:
+        return []
+    hw = _limit_half_widths(pts, half_w)
+    normals = []
+    for i in range(n):
+        if i == 0:
+            dx, dy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+        elif i == n - 1:
+            dx, dy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+        else:
+            dx, dy = pts[i + 1][0] - pts[i - 1][0], pts[i + 1][1] - pts[i - 1][1]
+        nx, ny = _unit(dx, dy)
+        normals.append((-ny, nx))
+    out = []
+    for i in range(n - 1):
+        ax, ay = pts[i]
+        bx, by = pts[i + 1]
+        nx, ny = normals[i]
+        mx, my = normals[i + 1]
+        ha, hb = hw[i], hw[i + 1]
+        out.append([
+            (ax + nx * ha, ay + ny * ha),
+            (bx + mx * hb, by + my * hb),
+            (bx - mx * hb, by - my * hb),
+            (ax - nx * ha, ay - ny * ha),
+        ])
+    out.append(_disc_poly(pts[0], hw[0], cap_steps))
+    out.append(_disc_poly(pts[-1], hw[-1], cap_steps))
+    return out
+
+
 def render_trail(base_rgb_image, trail: TrailModel, mapping, *, display_id=None):
     """Draw ``trail`` into a copy of a PIL RGB (or RGBA) image.
 
-    The stroke is a translucent layer composited over the page — never an
-    opaque fill. Pre-wake is dashed and blue; speech is solid and amber.
-    Dwell samples get a brighter, larger halo. An enclosure gets a closed
-    loop plus a faint interior tint. Returns the original image object
+    ONE continuous smoothed stroke through the samples, composited as a
+    translucent layer over the page — never an opaque fill. Dwell is stroke
+    WEIGHT along that path; there is no per-sample circle, halo or marker.
+    Pre-wake and speech keep different hues, changing once at the wake instant
+    so the colour never alternates point by point. An enclosure gets its
+    closed loop plus a faint interior tint. Returns the original image object
     unchanged when there is nothing to draw.
     """
     try:
@@ -440,123 +727,100 @@ def render_trail(base_rgb_image, trail: TrailModel, mapping, *, display_id=None)
         did = display_id if display_id is not None else spec.get("display_id")
 
         base = base_rgb_image.convert("RGBA")
-        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
+        w0, h0 = base.size
+        # Supersample the stroke and average down: an anti-aliased pen line.
+        ss = 2 if (w0 * h0) <= _MAX_SUPERSAMPLE_PX else 1
+        size = (w0 * ss, h0 * ss)
+        masks = {0: Image.new("L", size, 0), 1: Image.new("L", size, 0)}
+        draws = {0: ImageDraw.Draw(masks[0]), 1: ImageDraw.Draw(masks[1])}
         drew = False
+
+        bw_pt = float(bounds.get("w") or 0) or 1.0
+        ratio = min(3.0, max(1.0, float(width_px) / bw_pt))
+
+        def map_xy(x, y):
+            px, py = _pixel_of(x, y, spec, bounds, width_px)
+            return px * ss, py * ss
 
         def to_px(p: TrailPoint):
             if not _on_display(p, did):
                 return None
-            return _pixel_of(p.x, p.y, spec, bounds, width_px)
+            return map_xy(p.x, p.y)
 
         enclosure = trail.detect_enclosure()
         if enclosure:
-            poly = []
-            for item in enclosure:
-                # Enclosure vertices have no display id; map them all.
-                px, py = _pixel_of(item["x"], item["y"], spec, bounds, width_px)
-                poly.append((px, py))
+            # Enclosure vertices have no display id; map them all.
+            poly = [map_xy(item["x"], item["y"]) for item in enclosure]
             if len(poly) >= 3:
-                draw.polygon(poly, fill=(*_DURING_RGB, _INTERIOR_ALPHA))
-                closed = poly + [poly[0]]
-                draw.line(closed, fill=(*_DURING_RGB, _DURING_ALPHA), width=_stroke_px(width_px, bounds, bold=True))
+                draws[1].polygon(poly, fill=_INTERIOR_ALPHA)
+                for quad in stroke_quads(
+                    poly + [poly[0]], stroke_width_pt(1.0) * ratio * ss / 2.0
+                ):
+                    draws[1].polygon(quad, fill=_DURING_ALPHA)
                 drew = True
 
-        pre, during = trail.split_segments()
-        if _paint_run(draw, pre, to_px, _PRE_RGB, _PRE_ALPHA, dashed=True, width_px=width_px, bounds=bounds):
-            drew = True
-        if _paint_run(draw, during, to_px, _DURING_RGB, _DURING_ALPHA, dashed=False, width_px=width_px, bounds=bounds):
-            drew = True
+        origin = trail.t0
+        runs: list[list] = []
+        cur: list = []
+        for p in trail.points():
+            xy = to_px(p)
+            if xy is None:
+                # A gap (another display) must not streak across.
+                if cur:
+                    runs.append(cur)
+                cur = []
+                continue
+            phase = 0 if (origin is not None and p.t_ms < 0) else 1
+            cur.append((xy, p.weight, phase))
+        if cur:
+            runs.append(cur)
+
+        for run in runs:
+            if _paint_path(draws, run, ratio=ratio, ss=ss):
+                drew = True
+
         if not drew:
             return base_rgb_image
-        return Image.alpha_composite(base, overlay).convert(base_rgb_image.mode if base_rgb_image.mode in ("RGB", "RGBA") else "RGB")
+        overlay = Image.new("RGBA", (w0, h0), (0, 0, 0, 0))
+        for phase in (0, 1):
+            mask = masks[phase]
+            if mask.getbbox() is None:
+                continue
+            if ss != 1:
+                mask = mask.resize((w0, h0), Image.BOX)
+            rgb = _PRE_RGB if phase == 0 else _DURING_RGB
+            layer = Image.new("RGBA", (w0, h0), (rgb[0], rgb[1], rgb[2], 0))
+            layer.putalpha(mask)
+            overlay = Image.alpha_composite(overlay, layer)
+        out = Image.alpha_composite(base, overlay)
+        mode = base_rgb_image.mode if base_rgb_image.mode in ("RGB", "RGBA") else "RGB"
+        return out.convert(mode)
     except Exception:
         return base_rgb_image
 
 
-def _stroke_px(width_px, bounds, bold: bool) -> int:
-    bw = float(bounds.get("w") or 0) or 1.0
-    ratio = max(1.0, float(width_px) / bw)
-    base = 4.5 if bold else 2.2
-    return max(2, int(round(base * min(ratio, 3.0))))
+def _paint_path(draws, run, *, ratio: float, ss: int) -> bool:
+    """One continuous smoothed stroke through a display-contiguous run.
 
-
-def _halo_radius(width_px, bounds, bold: bool) -> int:
-    bw = float(bounds.get("w") or 0) or 1.0
-    ratio = max(1.0, float(width_px) / bw)
-    base = 8.0 if bold else 3.5
-    return max(2, int(round(base * min(ratio, 3.0))))
-
-
-def _paint_run(draw, points, to_px, rgb, alpha, *, dashed: bool, width_px, bounds) -> bool:
-    mapped = []
-    for p in points:
-        xy = to_px(p)
-        if xy is None:
-            if mapped:
-                mapped.append(None)
-            continue
-        mapped.append((xy, p))
-    # Split on display gaps so a line doesn't streak across a missing point.
-    runs: list[list] = []
-    cur: list = []
-    for item in mapped:
-        if item is None:
-            if len(cur) >= 1:
-                runs.append(cur)
-            cur = []
-        else:
-            cur.append(item)
-    if cur:
-        runs.append(cur)
+    ``run`` is ``[((x, y), weight, phase), ...]`` in image pixels, pre-scale.
+    """
+    if len(run) < 2:
+        return False
+    dens = smooth_polyline(
+        [(xy[0], xy[1], weight, phase) for (xy, weight, phase) in run]
+    )
+    if len(dens) < 2:
+        return False
     drew = False
-    for run in runs:
-        halos_first = []
-        stroke_pts = []
-        for (xy, p) in run:
-            bold = p.weight >= 0.25
-            r = _halo_radius(width_px, bounds, bold)
-            halo_a = _HALO_ALPHA_DWELL if bold else _HALO_ALPHA_TRANSIT
-            # Dwell halo is brighter (higher alpha, larger) but still translucent.
-            halos_first.append((xy, r, (*rgb, halo_a if bold else max(70, halo_a))))
-            stroke_pts.append(xy)
-        for (x, y), r, fill in halos_first:
-            draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
-            drew = True
-        width = _stroke_px(width_px, bounds, any(p.weight >= 0.25 for _, p in run))
-        fill = (*rgb, alpha)
-        if len(stroke_pts) == 1:
-            continue
-        if dashed:
-            for i in range(len(stroke_pts) - 1):
-                _dashed_line(draw, stroke_pts[i], stroke_pts[i + 1], fill, max(2, width - 1))
-                drew = True
-        else:
-            draw.line(stroke_pts, fill=fill, width=width)
+    for phase, poly in group_runs(dens, lambda q: q[3]):
+        pts = [(q[0], q[1]) for q in poly]
+        half = [stroke_width_pt(q[2]) * ratio * ss / 2.0 for q in poly]
+        fill = _PRE_ALPHA if phase == 0 else _DURING_ALPHA
+        for quad in stroke_quads(pts, half):
+            draws[phase].polygon(quad, fill=fill)
             drew = True
     return drew
 
-
-def _dashed_line(draw, a, b, fill, width) -> None:
-    """Dash in pixel space so a long segment is visibly broken, not one solid stroke."""
-    x0, y0 = a
-    x1, y1 = b
-    dist = math.hypot(x1 - x0, y1 - y0)
-    if dist < 1:
-        return
-    dash, gap = 14.0, 10.0
-    t = 0.0
-    while t < dist:
-        t1 = min(dist, t + dash)
-        draw.line(
-            [
-                (x0 + (x1 - x0) * t / dist, y0 + (y1 - y0) * t / dist),
-                (x0 + (x1 - x0) * t1 / dist, y0 + (y1 - y0) * t1 / dist),
-            ],
-            fill=fill,
-            width=width,
-        )
-        t += dash + gap
 
 
 def burn_into_png(

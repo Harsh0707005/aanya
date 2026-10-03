@@ -31,7 +31,11 @@ Ops:
     {"op":"burn","png_b64":"...","bounds":{x,y,w,h},"width_px":N,"height_px":N}
 
 The live contrail rides the existing ``cursor`` op while a trail is armed.
-No second per-sample op. ``AANYA_SCREEN_TRAIL=0`` makes begin/draw/burn no-ops.
+No second per-sample op. Sampling runs from ``trail_begin`` to ``trail_end``,
+but the overlay window is created at ``trail_wake`` and torn down at
+``trail_end`` — nothing is drawn before the wake, and nothing is left on
+screen after listening ends. ``AANYA_SCREEN_TRAIL=0`` makes begin/draw/burn
+no-ops.
 
 ``batch`` returns ``{"results":[...]}`` in the same order. Each element is
 exactly what that op would have returned alone, including its own
@@ -66,7 +70,14 @@ import sys
 import threading
 import time
 
-from orchestrator.screen_trail import TrailModel, burn_into_png, trail_wanted
+from orchestrator.screen_trail import (
+    TrailModel,
+    burn_into_png,
+    smooth_polyline,
+    stroke_quads,
+    stroke_width_pt,
+    trail_wanted,
+)
 
 # No request for this long, or this much wall time since start, and the
 # process exits. A third net behind stdin EOF and the parent-death watch:
@@ -724,7 +735,9 @@ def op_selftest() -> dict:
 
 # Live contrail. One borderless window per display, drawn in points.
 # Created only while a trail is armed, and only when the flag is on.
-_LIVE_FADE_MS = 1600.0
+_LIVE_FADE_OUT_MS = 220.0
+_LIVE_ALPHA = 0.72
+_DURING_RGB_F = (232 / 255, 148 / 255, 42 / 255)
 _LEVEL_STATUS = 25
 _BEHAVIOR_JOIN_SPACES = 1 << 0
 _BEHAVIOR_FULLSCREEN_AUX = 1 << 8
@@ -797,6 +810,7 @@ class TrailOverlay:
         self.model = model
         self._windows: list = []
         self._views: list = []
+        self._alpha = 1.0
 
     def attach(self, model: TrailModel) -> None:
         self.model = model
@@ -807,6 +821,7 @@ class TrailOverlay:
         if not _FRAMEWORKS_AVAILABLE or TrailWindow is None:
             return False
         try:
+            self._alpha = 1.0
             app = AppKit.NSApplication.sharedApplication()
             # Prohibited cannot show a window. Accessory matches flash.py and
             # still has no Dock icon. Reverted to Prohibited on teardown.
@@ -865,6 +880,7 @@ class TrailOverlay:
                 pass
         self._windows = []
         self._views = []
+        self._alpha = 1.0
         if _FRAMEWORKS_AVAILABLE:
             try:
                 AppKit.NSApplication.sharedApplication().setActivationPolicy_(
@@ -873,35 +889,54 @@ class TrailOverlay:
             except Exception:
                 pass
 
+    @property
+    def visible(self) -> bool:
+        return bool(self._windows)
+
+    def fade_out(self, ms: float = _LIVE_FADE_OUT_MS, steps: int = 6) -> None:
+        """A short fade before the window goes away — never a lingering tail."""
+        if not self._windows:
+            return
+        steps = max(1, int(steps))
+        try:
+            for i in range(steps, -1, -1):
+                self._alpha = i / float(steps)
+                self.redraw()
+                time.sleep(max(0.0, (ms / 1000.0) / steps))
+        except Exception:
+            pass
+        finally:
+            self._alpha = 1.0
+
     def paint_view(self, view) -> None:
         q = getattr(view, "_qbounds", None) or {}
         if not q or not self.model or len(self.model) == 0:
             return
-        did = getattr(view, "_display_id", None)
-        pts = [
-            p for p in self.model.points()
-            if _point_on_display(p, q, did)
-        ]
-        if len(pts) < 1:
-            return
-        now = time.time() * 1000.0
         origin = self.model.t0
-        AppKit.NSColor.clearColor().set()
+        if origin is None:
+            # Before the wake there is nothing to show: the overlay is born
+            # with the turn, it never follows an idle cursor around.
+            return
+        alpha = max(0.0, min(1.0, self._alpha)) * _LIVE_ALPHA
+        if alpha < 0.02:
+            return
+        did = getattr(view, "_display_id", None)
+        # One ordered walk, split where a sample is off this display or before
+        # the wake. Only the spoken turn is drawn live: the pre-wake lineup
+        # stays in the model (and in the burn) but never on screen.
+        runs: list[list] = []
+        cur: list = []
+        for p in self.model.points():
+            if p.t_ms < 0 or not _point_on_display(p, q, did):
+                if len(cur) >= 1:
+                    runs.append(cur)
+                cur = []
+                continue
+            cur.append(p)
+        if cur:
+            runs.append(cur)
 
-        def abs_t(p) -> float:
-            return p.t_ms if origin is None else p.t_ms + origin
-
-        def fade(p) -> float:
-            age = max(0.0, now - abs_t(p))
-            f = max(0.0, 1.0 - age / _LIVE_FADE_MS)
-            if p.weight >= 0.25 and age < 2400:
-                f = max(f, 0.35)
-            return f
-
-        def xy(p):
-            return (p.x - q["x"], p.y - q["y"])
-
-        # Enclosure, if the gesture has already closed, as a faint tint.
+        # Enclosure tint first; the stroke draws over it.
         poly = self.model.detect_enclosure() or []
         mapped = []
         for item in poly:
@@ -915,59 +950,44 @@ class TrailOverlay:
                 path.lineToPoint_(pt)
             path.closePath()
             AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                232 / 255, 148 / 255, 42 / 255, 0.12,
+                232 / 255, 148 / 255, 42 / 255, 0.12 * (alpha / _LIVE_ALPHA),
             ).set()
             path.fill()
 
-        def stroke(a, b, rgb, alpha, width, dashed):
-            if alpha < 0.02:
-                return
-            color = AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(*rgb, alpha)
-            color.set()
-            if not dashed:
-                path = AppKit.NSBezierPath.bezierPath()
-                path.moveToPoint_(a)
-                path.lineToPoint_(b)
-                path.setLineWidth_(width)
-                path.setLineCapStyle_(1)
-                path.stroke()
-                return
-            # Dashes in points so pre-wake reads as a different stroke, not just a paler line.
-            dx, dy = b[0] - a[0], b[1] - a[1]
-            dist = math.hypot(dx, dy) or 1.0
-            dash, gap, t = 8.0, 6.0, 0.0
-            while t < dist:
-                t1 = min(dist, t + dash)
-                path = AppKit.NSBezierPath.bezierPath()
-                path.moveToPoint_((a[0] + dx * t / dist, a[1] + dy * t / dist))
-                path.lineToPoint_((a[0] + dx * t1 / dist, a[1] + dy * t1 / dist))
-                path.setLineWidth_(width)
-                path.stroke()
-                t += dash + gap
+        for run in runs:
+            self._stroke_run(run, q, alpha)
 
-        pre_rgb = (64 / 255, 128 / 255, 210 / 255)
-        during_rgb = (232 / 255, 148 / 255, 42 / 255)
-        for i, p in enumerate(pts):
-            f = fade(p)
-            if f < 0.02:
-                continue
-            x, y = xy(p)
-            bold = p.weight >= 0.25
-            r = 7.0 if bold else 3.0
-            rgb = pre_rgb if (origin is None or p.t_ms < 0) else during_rgb
-            halo_a = (0.55 if bold else 0.28) * f
-            AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(*rgb, halo_a).set()
-            AppKit.NSBezierPath.bezierPathWithOvalInRect_(
-                AppKit.NSMakeRect(x - r, y - r, r * 2, r * 2)
-            ).fill()
-            if i == 0:
-                continue
-            prev = pts[i - 1]
-            pf = fade(prev)
-            if pf < 0.02:
-                continue
-            dashed = origin is None or p.t_ms < 0
-            stroke(xy(prev), (x, y), rgb, (0.7 if not dashed else 0.45) * min(f, pf), 3.5 if bold else 1.6, dashed)
+    def _stroke_run(self, run, q, alpha) -> None:
+        """ONE smoothed stroke through a display-contiguous run.
+
+        Dwell is stroke WEIGHT along the single path — no per-sample circle,
+        no halo, no dashes. Filled as one compound path, so no piece of it can
+        overlap another into a darker bead.
+        """
+        if len(run) < 2:
+            return
+        dens = smooth_polyline(
+            [(p.x - q["x"], p.y - q["y"], p.weight, None) for p in run]
+        )
+        if len(dens) < 2:
+            return
+        pts = [(d[0], d[1]) for d in dens]
+        # Half widths, in points: the same curve the burned frame uses.
+        half = [max(0.5, stroke_width_pt(d[2]) / 2.0) for d in dens]
+        pieces = stroke_quads(pts, half)
+        if not pieces:
+            return
+        path = AppKit.NSBezierPath.bezierPath()
+        for piece in pieces:
+            path.moveToPoint_(piece[0])
+            for pt in piece[1:]:
+                path.lineToPoint_(pt)
+            path.closePath()
+        path.setWindingRule_(0)  # non-zero: overlapping pieces never hole out
+        AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+            _DURING_RGB_F[0], _DURING_RGB_F[1], _DURING_RGB_F[2], alpha,
+        ).set()
+        path.fill()
 
 
 def _point_on_display(p, q, did) -> bool:
@@ -1056,45 +1076,76 @@ def _model_for_burn(request: dict) -> TrailModel:
     return _session.model
 
 
+def _hide_overlay() -> None:
+    """Drop the live overlay window, if any. Never raises."""
+    ov = _session.overlay
+    if ov is None:
+        return
+    try:
+        ov.teardown()
+    except Exception:
+        pass
+    _session.overlay = None
+
+
 def _op_trail_begin() -> dict:
+    """Start sampling. Deliberately does NOT create the overlay window.
+
+    The pointer path is collected from here on (the ~3s before the wake word
+    is how people line the cursor up, and it is real evidence), but nothing is
+    drawn until ``trail_wake`` — so the trail can never be visible while aanya
+    is not awake.
+    """
     if not trail_wanted():
         _session.armed = False
+        _hide_overlay()
         return {"armed": False, "disabled": True}
+    _hide_overlay()
     _session.model = TrailModel()
     _session.armed = True
-    try:
-        if _session.overlay is None:
-            _session.overlay = _new_overlay(_session.model)
-        else:
-            _session.overlay.attach(_session.model)
-        up = bool(_session.overlay.ensure())
-    except Exception:
-        up = False
-    return {"armed": True, "overlay": up}
+    return {"armed": True, "overlay": False, "visible": False}
 
 
 def _op_trail_wake(request: dict) -> dict:
+    """The wake instant. The overlay window appears here and not before."""
     t0 = request.get("t0")
     if t0 is None:
         t0 = time.time() * 1000.0
     _session.model.set_wake(t0)
+    visible = False
     try:
-        if _session.armed and _session.overlay is not None:
-            _session.overlay.redraw()
+        if _session.armed:
+            if _session.overlay is None:
+                _session.overlay = _new_overlay(_session.model)
+            else:
+                _session.overlay.attach(_session.model)
+            visible = bool(_session.overlay.ensure())
+            if visible:
+                _session.overlay.redraw()
     except Exception:
-        pass
-    return {"t0": _session.model.t0, "armed": _session.armed}
+        visible = False
+    return {
+        "t0": _session.model.t0,
+        "armed": _session.armed,
+        "overlay": visible,
+        "visible": visible,
+    }
 
 
 def _op_trail_end() -> dict:
+    """Listening is over: a short fade, then the window is gone for good."""
     _session.armed = False
-    try:
-        if _session.overlay is not None:
-            _session.overlay.teardown()
-    except Exception:
-        pass
+    ov = _session.overlay
+    if ov is not None:
+        try:
+            fade = getattr(ov, "fade_out", None)
+            if callable(fade):
+                fade()
+            ov.teardown()
+        except Exception:
+            pass
     _session.overlay = None
-    return {"armed": False, "samples": len(_session.model)}
+    return {"armed": False, "samples": len(_session.model), "overlay": False}
 
 
 def _op_trail_status() -> dict:
@@ -1109,6 +1160,7 @@ def _op_trail_status() -> dict:
         "samples": len(_session.model),
         "bbox": box,
         "enclosure": enc,
+        "overlay_visible": bool(getattr(_session.overlay, "visible", False)),
     }
 
 

@@ -174,7 +174,7 @@ greater than 8 points and at least two samples.
 Then `frames` is `[]`, `crops` is `[]`, and `budget.images` is 0. No image
 bytes are produced.
 
-If any window needs pixels, the collector keeps the PNG it already captured for OCR (it does not take a second shot) and then runs the budget. Each held frame has `pixels_source`: `"window"` or `"composite"`, the same value as that window's `ocr_source`. When a pointer trail was sampled, that PNG is burned with the trail before it is stored (the same stroke the live overlay drew). A crop is
+If any window needs pixels, the collector keeps the PNG it already captured for OCR (it does not take a second shot) and then runs the budget. Each held frame has `pixels_source`: `"window"` or `"composite"`, the same value as that window's `ocr_source`. When a pointer trail was sampled, that PNG is burned with the trail before it is stored (the same one continuous smoothed stroke the live overlay draws, so the two always match). The burn includes the pre-wake lineup, which the live overlay deliberately never shows. A crop is
 added only when full frames exist **and** either the pointer dwelled and
 the transcript is deictic, or a click was sampled. The crop rect is the
 trail's bounding box (`pointer.trail_bbox`), padded by 24 points and at

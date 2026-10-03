@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 
 from PIL import Image, ImageDraw
 
@@ -10,6 +11,9 @@ from orchestrator.screen_trail import (
     TrailModel,
     burn_into_png,
     render_trail,
+    smooth_polyline,
+    stroke_quads,
+    stroke_width_pt,
     trail_wanted,
 )
 
@@ -182,13 +186,150 @@ def test_retina_mark_lands_at_twice_the_point():
     raw = _png(img)
     trail = TrailModel()
     trail.set_wake(0)
+    # Two samples: a single isolated sample is a point, and a point is not a
+    # stroke — the trail never draws a per-sample dot.
     trail.add(10, 20, 0, display_id=1)
+    trail.add(14, 20, 30, display_id=1)
     out = _open(burn_into_png(
         raw, trail,
         bounds_pt={"x": 0, "y": 0, "w": 50, "h": 40},
         width_px=100, height_px=80, scale=2, display_id=1,
     ))
-    # width_px / bounds.w = 2, so the point (10, 20) is pixel (20, 40).
-    assert out.getpixel((20, 40)) != (255, 255, 255)
+    # width_px / bounds.w = 2, so points 10..14 map to pixels 20..28.
+    ink = [x for x in range(100)
+           if any(out.getpixel((x, y)) != (255, 255, 255) for y in range(80))]
+    assert ink, "the mark is missing entirely"
+    assert 18 <= min(ink) <= 20 and 28 <= max(ink) <= 30, (min(ink), max(ink))
+    assert out.getpixel((24, 40)) != (255, 255, 255)
     assert out.getpixel((0, 0)) == (255, 255, 255)
     assert out.getpixel((99, 79)) == (255, 255, 255)
+
+
+def _ink_columns(im, x0, x1, y0, y1):
+    """{x: vertical extent of non-white pixels} for every column with ink."""
+    out = {}
+    for x in range(x0, x1):
+        ys = [y for y in range(y0, y1) if im.getpixel((x, y)) != (255, 255, 255)]
+        if ys:
+            out[x] = max(ys) - min(ys) + 1
+    return out
+
+
+def _flat(points, w, h):
+    return render_trail(
+        Image.new("RGB", (w, h), (255, 255, 255)),
+        points,
+        {"bounds_pt": {"x": 0, "y": 0, "w": w, "h": h}, "width_px": w, "height_px": h},
+    )
+
+
+def test_one_smoothed_stroke_not_a_kinked_polyline():
+    """The drawn path curves through the samples; it is not a polyline."""
+    raw = [(0, 0, 0.18), (100, 0, 0.18), (100, 100, 0.18), (200, 100, 0.18)]
+    dens = smooth_polyline(raw)
+    assert len(dens) > len(raw) * 3, "the samples must be densified into a path"
+
+    def turn(a, b, c):
+        v1 = (b[0] - a[0], b[1] - a[1])
+        v2 = (c[0] - b[0], c[1] - b[1])
+        n1 = math.hypot(*v1) or 1.0
+        n2 = math.hypot(*v2) or 1.0
+        cos = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+        return math.degrees(math.acos(cos))
+
+    turns = [turn(dens[i - 1], dens[i], dens[i + 1]) for i in range(1, len(dens) - 1)]
+    raw_turn = turn(raw[1], raw[2], raw[3])
+    assert raw_turn == 90.0, "the fixture must actually contain a hard corner"
+    assert max(turns) < 30.0, f"the stroke still kinks: {max(turns):.1f} deg"
+    # ...and it still goes through the corner it was given
+    assert min(math.hypot(q[0] - 100, q[1]) for q in dens) < 12.0
+
+
+def test_transit_stroke_width_is_uniform_along_the_run():
+    """A fast pass is one line of one width — no per-sample lumps."""
+    t = TrailModel()
+    t.set_wake(0)
+    for i in range(16):  # 30pt apart, 60ms apart: too fast to dwell
+        t.add(20 + i * 30, 45, i * 60)
+    out = _flat(t, 560, 120)
+    cols = _ink_columns(out, 40, 420, 20, 90)
+    assert sorted(cols) == list(range(40, 420)), "the stroke must be unbroken"
+    widths = set(cols.values())
+    assert len(widths) == 1, f"width varies along a transit run: {sorted(widths)}"
+    assert 1 <= widths.pop() <= 4
+
+
+def test_dwell_is_a_bolder_stroke_never_a_blob():
+    """Dwell is weight along the one path — not blobs and not dashes."""
+    t = TrailModel()
+    t.set_wake(0)
+    for i in range(14):  # fast transit out to x = 410
+        t.add(20 + i * 30, 50, i * 60)
+    base = 13 * 60
+    for k in range(8):  # lingering travel: 6pt per 200ms, ~1.4s
+        t.add(410 + 6 * (k + 1), 50, base + 200 * (k + 1))
+    out = _flat(t, 560, 140)
+    cols = _ink_columns(out, 0, 560, 20, 110)
+    xs = sorted(cols)
+    assert xs == list(range(xs[0], xs[-1] + 1)), "the stroke must be unbroken"
+
+    transit = {cols[x] for x in range(80, 300)}
+    dwell = {cols[x] for x in range(430, 445)}
+    assert len(transit) == 1, f"a transit run must not vary: {sorted(transit)}"
+    assert len(dwell) == 1, f"the dwell segment is lumpy: {sorted(dwell)}"
+    w_transit = transit.pop()
+    w_dwell = dwell.pop()
+    assert w_dwell > w_transit, "the dwell must read as a heavier stroke"
+    # A bold SEGMENT, not a blob: the heavy stretch spans many columns.
+    heavy = [x for x in xs if cols[x] >= w_dwell - 1]
+    assert len(heavy) >= 10, f"the dwell is a blob, not a segment: {heavy}"
+    # A bolder stroke, not a chain of beads: no isolated spike anywhere.
+    for x in xs:
+        left = cols.get(x - 1, 0)
+        right = cols.get(x + 1, 0)
+        if left and right:
+            assert cols[x] <= max(left, right) + 1, f"lump at x={x}"
+    # ...and nothing wider than the boldest stroke we ever ask for.
+    assert max(cols.values()) <= int(math.ceil(stroke_width_pt(1.0))) + 2
+
+
+def test_stroke_is_continuous_across_widely_spaced_samples():
+    """Samples 90pt apart still draw one line, not a dotted line."""
+    t = TrailModel()
+    t.set_wake(0)
+    for i in range(7):
+        t.add(30 + i * 90, 45, i * 120)
+    out = _flat(t, 620, 120)
+    cols = _ink_columns(out, 0, 620, 20, 90)
+    xs = sorted(cols)
+    assert xs[0] <= 33 and xs[-1] >= 567
+    assert xs == list(range(xs[0], xs[-1] + 1)), "there is a gap between samples"
+
+
+def test_pre_wake_stroke_is_solid_blue_not_dashed():
+    """Pre-wake keeps its hue but is one solid stroke, never dashes."""
+    t = TrailModel()
+    for i in range(8):
+        t.add(20 + i * 30, 30, i * 100)
+    t.set_wake(1200)  # everything sampled so far is the lineup
+    out = _flat(t, 300, 60)
+    cols = _ink_columns(out, 0, 300, 10, 50)
+    xs = sorted(cols)
+    assert xs == list(range(xs[0], xs[-1] + 1)), "the pre-wake stroke is dashed"
+    px = out.getpixel((xs[len(xs) // 2], 30))
+    assert px[2] > px[0] + 8, f"pre-wake must stay the blue hue: {px}"
+
+
+def test_no_per_sample_circles_in_the_geometry():
+    """The stroke is convex pieces: one quad per step plus two end caps."""
+    pts = [(0, 0), (10, 0), (20, 0)]
+    quads = stroke_quads(pts, 2.0, cap_steps=5)
+    assert len(quads) == (len(pts) - 1) + 2
+    for quad in quads[:-2]:
+        assert len(quad) == 4
+    # the two caps are the only round pieces, and they sit at the two ends
+    for cap, end in ((quads[-2], (0, 0)), (quads[-1], (20, 0))):
+        assert len(cap) >= 8
+        cx = sum(p[0] for p in cap) / len(cap)
+        cy = sum(p[1] for p in cap) / len(cap)
+        assert abs(cx - end[0]) < 1e-6 and abs(cy - end[1]) < 1e-6

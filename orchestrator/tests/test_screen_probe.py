@@ -396,13 +396,15 @@ def test_windows_op_drops_only_the_probe_process(monkeypatch):
     assert sp.run_request({"op": "ax", "pid": me}) == []
 
 
-def test_trail_ops_ride_the_cursor_and_honor_the_flag(monkeypatch):
+def test_trail_overlay_is_hidden_until_wake_and_gone_after_end(monkeypatch):
+    """The live overlay exists only between the wake and the end of listening."""
     created = []
 
     class FakeOverlay:
         def __init__(self, model):
             self.model = model
             self.redraws = 0
+            self.fades = 0
             self.up = False
 
         def attach(self, model):
@@ -415,8 +417,15 @@ def test_trail_ops_ride_the_cursor_and_honor_the_flag(monkeypatch):
         def redraw(self):
             self.redraws += 1
 
+        def fade_out(self, *args, **kwargs):
+            self.fades += 1
+
         def teardown(self):
             self.up = False
+
+        @property
+        def visible(self):
+            return self.up
 
     def factory(model):
         ov = FakeOverlay(model)
@@ -428,19 +437,39 @@ def test_trail_ops_ride_the_cursor_and_honor_the_flag(monkeypatch):
     monkeypatch.delenv("AANYA_SCREEN_TRAIL", raising=False)
     sp.reset_trail_session()
     try:
+        # Armed, but nothing is on screen yet: aanya is not awake.
         begin = sp.run_request({"op": "trail_begin"})
         assert begin["armed"] is True
-        assert created and created[0].up is True
+        assert begin["overlay"] is False
+        assert created == [], "the overlay must not exist before the wake"
+        assert sp.run_request({"op": "trail_status"})["overlay_visible"] is False
+
+        # Sampling still happens before the wake — that path is the lineup.
         cur = sp.run_request({"op": "cursor"})
         assert cur["x"] == 12.0
         status = sp.run_request({"op": "trail_status"})
         assert status["samples"] == 1
-        assert created[0].redraws == 1
-        sp.run_request({"op": "trail_wake", "t0": 0})
+        assert status["overlay_visible"] is False
+        assert created == [], "no window, and so nothing is drawn, pre-wake"
+
+        # The wake creates and shows it.
+        woke = sp.run_request({"op": "trail_wake", "t0": 0})
+        assert woke["visible"] is True
+        assert created and created[0].up is True
+        assert sp.run_request({"op": "trail_status"})["overlay_visible"] is True
+        sp.run_request({"op": "cursor"})
+        assert created[0].redraws == 2  # one at the wake, one on the new sample
+
+        # Listening ends: it fades out and is torn down for good.
         ended = sp.run_request({"op": "trail_end"})
         assert ended["armed"] is False
+        assert created[0].fades == 1
         assert created[0].up is False
-        assert sp.run_request({"op": "trail_status"})["armed"] is False
+        assert sp.run_request({"op": "trail_status"})["overlay_visible"] is False
+
+        # A fresh arm while a stale overlay is somehow up still hides it.
+        sp.run_request({"op": "trail_begin"})
+        assert sp.run_request({"op": "trail_status"})["overlay_visible"] is False
 
         monkeypatch.setenv("AANYA_SCREEN_TRAIL", "off")
         sp.reset_trail_session()
