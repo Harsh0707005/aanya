@@ -284,8 +284,8 @@
 
   var CSS = [
     /* ── sidebar entry ── */
-    '.cx-nav{padding:2px 8px 8px;flex-shrink:0;}',
-    '.cx-nav-item{position:relative;display:flex;align-items:center;gap:9px;width:100%;height:38px;',
+    '.cx-nav{padding:0 8px 8px;flex-shrink:0;}',
+    '.cx-nav-item{position:relative;display:flex;align-items:center;gap:8px;width:100%;height:36px;',
     'text-align:left;padding:0 8px 0 12px;border-radius:10px;overflow:hidden;color:var(--text-dim);}',
     '.cx-nav-item::before{content:"";position:absolute;left:0;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;',
     'background:var(--brand);transform:scaleY(0);transition:transform .2s var(--ease);}',
@@ -318,6 +318,9 @@
     '.cx-head-sub[hidden]{display:none;}',
     '.cx-iconbtn{width:30px;height:30px;flex-shrink:0;border-radius:9px;display:grid;place-items:center;',
     'color:var(--text-dim);}',
+    '#aanya-cx-back{display:inline-flex;align-items:center;width:auto;height:30px;padding:0 10px 0 6px;gap:2px;',
+    'font-size:12.5px;font-weight:550;}',
+    '#aanya-cx-back[hidden]{display:none !important;}',
     '.cx-iconbtn:hover{background:var(--panel-2);color:var(--text);}',
     '.cx-iconbtn:disabled{opacity:.5;}',
     '.cx-iconbtn.is-spinning svg{animation:cx-spin .9s linear infinite;}',
@@ -365,10 +368,6 @@
     '.cx-dot.is-off{background:transparent;box-shadow:inset 0 0 0 1.5px var(--line-strong);}',
 
     /* ── detail: card aside + the working column ── */
-    '.cx-back{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px 0 4px;margin:0 0 14px -4px;',
-    'border-radius:8px;font-size:12px;color:var(--text-dim);}',
-    '.cx-back:hover{background:var(--hover);color:var(--text);}',
-    '.cx-back:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;}',
     '.cx-detail{display:grid;grid-template-columns:minmax(260px,320px) minmax(0,1fr);gap:26px;align-items:start;}',
     '.cx-aside{position:sticky;top:0;}',
     '@media (max-width:1120px){.cx-detail{grid-template-columns:minmax(0,1fr);gap:18px;}',
@@ -733,7 +732,7 @@
     surface.innerHTML =
       '<header class="cx-head">' +
         '<button type="button" class="cx-iconbtn cx-sidebar-toggle" id="aanya-cx-sidebar" title="Show sidebar" aria-label="Show sidebar">' + icon('sidebar', 17) + '</button>' +
-        '<button type="button" class="cx-iconbtn" id="aanya-cx-back" title="Back to connectors" aria-label="Back to connectors" hidden>' + icon('chevronLeft', 17) + '</button>' +
+        '<button type="button" class="cx-iconbtn" id="aanya-cx-back" title="All connectors" aria-label="All connectors" hidden>' + icon('chevronLeft', 16) + '<span class="cx-back-word">All connectors</span></button>' +
         '<span class="cx-row-icon" id="aanya-cx-head-icon">' + icon('plug', 17) + '</span>' +
         '<div class="cx-head-titles">' +
           '<div class="cx-head-title" id="aanya-cx-head-title">Connectors</div>' +
@@ -1329,7 +1328,6 @@
     });
 
     els.inner.innerHTML =
-      '<button type="button" class="cx-back" id="aanya-cx-back2">' + icon('chevronLeft', 14) + 'All connectors</button>' +
       '<div class="cx-detail">' +
         '<aside class="cx-aside">' + detailCardHtml(c) + '</aside>' +
         '<div class="cx-detail-main">' +
@@ -1338,7 +1336,6 @@
         '</div>' +
       '</div>';
 
-    wireAction('#aanya-cx-back2', function () { showList(); });
     renderConnect();
     wireAccounts();
   }

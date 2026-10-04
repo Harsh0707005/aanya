@@ -1,11 +1,10 @@
 /* desktop/renderer/monitors.js — aanya's "Monitors" surface.
  *
- * aanya's scheduled monitors (internally: the WATCHERS system) used to leak
- * their results into normal conversations. This file gives them their own
- * surface: a sidebar entry above the conversation filter, a list of every
- * monitor styled like the conversation rows, and — on opening one — a
- * timeline of its runs, each with a friendly relative time AND an absolute
- * timestamp, and a quiet FOUND vs NOTHING NEW distinction.
+ * GET /monitors returns two lists on purpose: `monitors` (watchers — instant
+ * push: gmail_imap / browser_dom / web_page) and `scheduled` (the schedules
+ * system, a check every N minutes). Both are first-class rows here. A
+ * scheduled monitor opens via GET /monitors/scheduled/{id}; a watcher opens
+ * via GET /monitors/{id}. The id spaces are independent and can collide.
  *
  * Self-contained by design: it injects its own CSS and DOM, talks to the
  * server ONLY through window.aanya.apiRequest (so session/token handling is
@@ -53,7 +52,9 @@
     open: false,
     cssMode: 'none',
     monitorId: null,        // null => list view, otherwise the open monitor
-    monitors: null,         // last loaded list
+    monitorKind: null,      // 'watcher' | 'schedule' — which id space monitorId is in
+    monitors: null,         // last loaded watcher list
+    scheduled: null,        // last loaded scheduled-monitor list
     detail: null,           // last loaded { monitor, events }
     listStatus: 'idle',     // idle | loading | ready | error
     detailStatus: 'idle',
@@ -167,6 +168,8 @@
     starting: { label: 'Starting', cls: 'is-running' },
     stopped: { label: 'Stopped', cls: 'is-stopped' },
     error: { label: 'Error', cls: 'is-error' },
+    enabled: { label: 'Enabled', cls: 'is-running' },
+    disabled: { label: 'Disabled', cls: 'is-stopped' },
   };
 
   function statusOf(status) {
@@ -184,6 +187,24 @@
   function agoText(iso) {
     if (!iso) return 'never ran';
     return 'ran ' + relLong(iso);
+  }
+
+  // next_run_at is in the future. relLong clamps that to "just now".
+  function relFuture(iso) {
+    if (!iso) return '';
+    var t = new Date(iso).getTime();
+    if (!isFinite(t)) return '';
+    var sec = (t - Date.now()) / 1000;
+    if (sec < 45) return 'any moment';
+    var mins = Math.round(sec / 60);
+    if (mins < 60) return 'in ' + (mins <= 1 ? '1 minute' : mins + ' minutes');
+    var hours = Math.round(mins / 60);
+    if (hours < 48) return 'in ' + (hours === 1 ? '1 hour' : hours + ' hours');
+    return absDate(iso);
+  }
+
+  function isSchedule(m) {
+    return !!(m && m.kind === 'schedule');
   }
 
   // App.js wraps main-process failures as Error('AANYA_API_ERROR:{...}') —
@@ -235,8 +256,8 @@
 
   var CSS = [
     /* ── sidebar entry (sits above the conversation filter) ── */
-    '.mon-nav{padding:2px 8px 8px;flex-shrink:0;}',
-    '.mon-nav-item{position:relative;display:flex;align-items:center;gap:9px;width:100%;height:38px;',
+    '.mon-nav{padding:2px 8px 0;flex-shrink:0;}',
+    '.mon-nav-item{position:relative;display:flex;align-items:center;gap:8px;width:100%;height:36px;margin-bottom:1px;',
     'text-align:left;padding:0 8px 0 12px;border-radius:10px;overflow:hidden;color:var(--text-dim);}',
     '.mon-nav-item::before{content:"";position:absolute;left:0;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;',
     'background:var(--brand);transform:scaleY(0);transition:transform .2s var(--ease);}',
@@ -268,6 +289,13 @@
     '.mon-head-sub[hidden]{display:none;}',
     '.mon-iconbtn{width:30px;height:30px;flex-shrink:0;border-radius:9px;display:grid;place-items:center;',
     'color:var(--text-dim);}',
+    /* The header chevron is the only way back. A visible word sits with the
+       icon so it reads as a control, and [hidden] must beat display:grid —
+       the author display otherwise overrides the UA hidden rule and the
+       button stays on screen in the list. */
+    '#aanya-mon-back{display:inline-flex;align-items:center;width:auto;height:30px;padding:0 10px 0 6px;gap:2px;',
+    'font-size:12.5px;font-weight:550;}',
+    '#aanya-mon-back[hidden]{display:none !important;}',
     '.mon-iconbtn:hover{background:var(--panel-2);color:var(--text);}',
     '.mon-iconbtn:disabled{opacity:.5;}',
     '.mon-iconbtn.is-spinning svg{animation:mon-spin .9s linear infinite;}',
@@ -313,9 +341,6 @@
 
     /* ── detail: summary aside (left) + run timeline (right), so a wide
           window is used deliberately instead of a narrow centred column. ── */
-    '.mon-back{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px 0 4px;margin:0 0 14px -4px;',
-    'border-radius:8px;font-size:12px;color:var(--text-dim);}',
-    '.mon-back:hover{background:var(--hover);color:var(--text);}',
     '.mon-detail{display:grid;grid-template-columns:minmax(260px,320px) minmax(0,1fr);gap:26px;align-items:start;}',
     '.mon-aside{position:sticky;top:0;}',
     '@media (max-width:1120px){.mon-detail{grid-template-columns:minmax(0,1fr);gap:18px;}',
@@ -355,6 +380,8 @@
     '.mon-mark.is-none{background:transparent;box-shadow:inset 0 0 0 1.5px var(--line-strong);}',
     '.mon-verdict{font-size:11.5px;color:var(--text-faint);white-space:nowrap;}',
     '.mon-verdict.is-found{color:var(--text-dim);}',
+    '.mon-run-status{font-size:11px;color:var(--text-faint);border:1px solid var(--line);border-radius:20px;',
+    'padding:0 7px;line-height:16px;}',
     '.mon-group-when{margin-left:auto;display:flex;align-items:baseline;gap:7px;white-space:nowrap;}',
     '.mon-group-ago{font-size:11.5px;color:var(--text-dim);font-variant-numeric:tabular-nums;}',
     '.mon-group-abs{font-size:11px;color:var(--text-faint);font-variant-numeric:tabular-nums;}',
@@ -495,17 +522,23 @@
     return request('/monitors').then(function (data) {
       return {
         monitors: (data && Array.isArray(data.monitors)) ? data.monitors : [],
+        scheduled: (data && Array.isArray(data.scheduled)) ? data.scheduled : [],
         note: (data && data.note) || null,
         degraded: !!(data && data.degraded),
       };
     });
   }
 
-  function fetchMonitor(id) {
-    return request('/monitors/' + encodeURIComponent(String(id))).then(function (data) {
+  function fetchMonitor(id, kind) {
+    var path = kind === 'schedule'
+      ? '/monitors/scheduled/' + encodeURIComponent(String(id))
+      : '/monitors/' + encodeURIComponent(String(id));
+    return request(path).then(function (data) {
+      var events = (data && Array.isArray(data.events)) ? data.events
+        : (data && Array.isArray(data.runs)) ? data.runs : [];
       return {
         monitor: (data && data.monitor) || null,
-        events: (data && Array.isArray(data.events)) ? data.events : [],
+        events: events,
         note: (data && data.note) || null,
         degraded: !!(data && data.degraded),
       };
@@ -526,7 +559,7 @@
     btn.className = 'mon-nav-item';
     btn.id = NAV_ITEM_ID;
     btn.setAttribute('aria-pressed', 'false');
-    btn.title = 'Monitors \u2014 aanya\u2019s scheduled monitors';
+    btn.title = 'Monitors \u2014 watchers (instant push) and scheduled checks';
     btn.innerHTML =
       '<span class="mon-nav-icon">' + icon('activity', 16) + '</span>' +
       '<span class="mon-nav-label">Monitors</span>' +
@@ -562,7 +595,7 @@
     surface.innerHTML =
       '<header class="mon-head">' +
         '<button type="button" class="mon-iconbtn mon-sidebar-toggle" id="aanya-mon-sidebar" title="Show sidebar" aria-label="Show sidebar">' + icon('sidebar', 17) + '</button>' +
-        '<button type="button" class="mon-iconbtn" id="aanya-mon-back" title="Back to monitors" aria-label="Back to monitors" hidden>' + icon('chevronLeft', 17) + '</button>' +
+        '<button type="button" class="mon-iconbtn" id="aanya-mon-back" title="All monitors" aria-label="All monitors" hidden>' + icon('chevronLeft', 16) + '<span class="mon-back-word">All monitors</span></button>' +
         '<span class="mon-row-icon" id="aanya-mon-head-icon">' + icon('activity', 17) + '</span>' +
         '<div class="mon-head-titles">' +
           '<div class="mon-head-title" id="aanya-mon-head-title">Monitors</div>' +
@@ -677,13 +710,60 @@
       '<span>' + escapeHtml(txt) + '</span></div>';
   }
 
+  function listSub() {
+    if (state.listStatus !== 'ready' || !state.monitors) return '';
+    var w = state.monitors.length;
+    var s = (state.scheduled || []).length;
+    return w + ' watcher' + (w === 1 ? '' : 's') + ' \u00B7 ' + s + ' scheduled';
+  }
+
+  function monitorTotal() {
+    return (state.monitors ? state.monitors.length : 0) + (state.scheduled ? state.scheduled.length : 0);
+  }
+
+  function rowHtml(m, kind) {
+    var schedule = kind === 'schedule';
+    var st = statusOf(m.status);
+    var count = schedule
+      ? (typeof m.run_count === 'number' ? m.run_count : null)
+      : (typeof m.event_count === 'number' ? m.event_count : null);
+    var mechanism = schedule ? 'Scheduled' : 'Watcher \u00B7 instant push';
+    var cadence = schedule ? (m.cadence || '') : prettyType(m.type);
+    var whenIso = schedule ? (m.last_run_at || '') : (m.last_event_at || '');
+    var whenText = whenIso ? agoText(whenIso) : 'never ran';
+    var nextBit = (schedule && m.next_run_at)
+      ? '<span class="mon-sep">\u00B7</span>' +
+        '<span class="mon-next" data-mon-at="' + escapeHtml(m.next_run_at) + '" data-mon-future="1">' +
+        escapeHtml('next ' + relFuture(m.next_run_at)) + '</span>'
+      : '';
+    return '<button type="button" class="mon-row" data-mon-id="' + escapeHtml(String(m.id)) + '" data-mon-kind="' + kind + '"' +
+      ' title="' + escapeHtml((m.name || 'Monitor') + ' \u00B7 ' + st.label) + '">' +
+      '<span class="mon-row-icon">' + icon(schedule ? 'activity' : typeIcon(m.type), 17) + '</span>' +
+      '<span class="mon-row-main">' +
+        '<span class="mon-row-title">' + escapeHtml(m.name || 'Untitled monitor') + '</span>' +
+        '<span class="mon-row-meta">' +
+          '<span class="mon-dot ' + st.cls + '"></span>' +
+          '<span>' + escapeHtml(st.label) + '</span>' +
+          '<span class="mon-sep">\u00B7</span>' +
+          '<span>' + escapeHtml(mechanism) + '</span>' +
+          (cadence ? '<span class="mon-sep">\u00B7</span><span>' + escapeHtml(cadence) + '</span>' : '') +
+          nextBit +
+          '<span class="mon-sep">\u00B7</span>' +
+          '<span class="mon-ago" data-mon-at="' + escapeHtml(whenIso) + '">' + escapeHtml(whenText) + '</span>' +
+        '</span>' +
+      '</span>' +
+      '<span class="mon-row-right">' +
+        (count !== null ? '<span class="mon-row-count">' + count + (count === 1 ? ' run' : ' runs') + '</span>' : '') +
+        '<span class="mon-row-chev">' + icon('chevron', 15) + '</span>' +
+      '</span>' +
+    '</button>';
+  }
+
   function renderList() {
     if (!els.inner) return;
     setHeader({
       title: 'Monitors',
-      sub: state.listStatus === 'ready' && state.monitors
-        ? (state.monitors.length + (state.monitors.length === 1 ? ' monitor' : ' monitors'))
-        : '',
+      sub: listSub(),
       icon: 'activity',
       back: false,
     });
@@ -703,48 +783,28 @@
       return;
     }
 
-    var monitors = state.monitors || [];
-    if (!monitors.length) {
-      els.inner.innerHTML = stateBlock({
+    var watchers = state.monitors || [];
+    var scheduled = state.scheduled || [];
+    if (!watchers.length && !scheduled.length) {
+      els.inner.innerHTML = noticeHtml(state.note, state.degraded) + stateBlock({
         icon: 'sparkle',
         title: 'No monitors yet',
-        text: 'Monitors are aanya\u2019s scheduled watches \u2014 she checks something on a timer (your inbox, a web page, X DMs) and reports what she found, without interrupting a conversation.',
+        text: 'Watchers report the moment something happens. Scheduled monitors check on a timer and show up here too.',
         hint: '<span class="mon-hint">Ask aanya to set one up, e.g. <code>\u201Cwatch my inbox and tell me when a new email arrives\u201D</code> or <code>\u201Ccheck this page every hour\u201D</code>.</span>',
       });
       return;
     }
 
     var html = noticeHtml(state.note, state.degraded);
-    for (var i = 0; i < monitors.length; i++) {
-      var m = monitors[i] || {};
-      var st = statusOf(m.status);
-      var count = typeof m.event_count === 'number' ? m.event_count : null;
-      html += '<button type="button" class="mon-row" data-mon-id="' + escapeHtml(String(m.id)) + '"' +
-        ' title="' + escapeHtml(m.name || 'Monitor') + ' \u00B7 ' + escapeHtml(st.label) + '">' +
-        '<span class="mon-row-icon">' + icon(typeIcon(m.type), 17) + '</span>' +
-        '<span class="mon-row-main">' +
-          '<span class="mon-row-title">' + escapeHtml(m.name || 'Untitled monitor') + '</span>' +
-          '<span class="mon-row-meta">' +
-            '<span class="mon-dot ' + st.cls + '"></span>' +
-            '<span>' + escapeHtml(st.label) + '</span>' +
-            '<span class="mon-sep">\u00B7</span>' +
-            '<span>' + escapeHtml(prettyType(m.type)) + '</span>' +
-            '<span class="mon-sep">\u00B7</span>' +
-            '<span class="mon-ago" data-mon-at="' + escapeHtml(m.last_event_at || '') + '">' + escapeHtml(agoText(m.last_event_at)) + '</span>' +
-          '</span>' +
-        '</span>' +
-        '<span class="mon-row-right">' +
-          (count !== null ? '<span class="mon-row-count">' + count + (count === 1 ? ' run' : ' runs') + '</span>' : '') +
-          '<span class="mon-row-chev">' + icon('chevron', 15) + '</span>' +
-        '</span>' +
-      '</button>';
-    }
+    for (var i = 0; i < watchers.length; i++) html += rowHtml(watchers[i] || {}, 'watcher');
+    for (var k = 0; k < scheduled.length; k++) html += rowHtml(scheduled[k] || {}, 'schedule');
     els.inner.innerHTML = html;
 
     Array.prototype.forEach.call(els.inner.querySelectorAll('.mon-row'), function (row) {
       row.addEventListener('click', function () {
         var id = row.getAttribute('data-mon-id');
-        if (id !== null) showMonitor(id);
+        var kind = row.getAttribute('data-mon-kind');
+        if (id !== null) showMonitor(id, kind);
       });
     });
   }
@@ -758,7 +818,10 @@
   // still states how many runs it covers, the span they cover, and every exact
   // timestamp in its tooltip; it sits at the newest run's place in the list.
   function runSignature(ev) {
-    return [ev && ev.found ? '1' : '0', (ev && ev.kind) || '', (ev && ev.title) || '', (ev && ev.summary) || ''].join('\u0001');
+    var foundKey = (ev && ev.status)
+      ? (ev.found === true ? '1' : ev.found === false ? '0' : 'u')
+      : (ev && ev.found ? '1' : '0');
+    return [foundKey, (ev && ev.status) || '', (ev && ev.kind) || '', (ev && ev.title) || '', (ev && ev.summary) || ''].join('\u0001');
   }
 
   function groupRuns(sorted) {
@@ -768,7 +831,10 @@
       var ev = sorted[i] || {};
       var sig = runSignature(ev);
       if (seen[sig]) { seen[sig].runs.push(ev); continue; }
-      var g = { sig: sig, runs: [ev], newest: ev, found: !!ev.found };
+      var found = (ev && ev.status)
+        ? (ev.found === true ? true : ev.found === false ? false : null)
+        : !!ev.found;
+      var g = { sig: sig, runs: [ev], newest: ev, found: found, status: ev.status || '' };
       seen[sig] = g;
       groups.push(g);          // groups stay newest-first, like the runs
     }
@@ -779,7 +845,9 @@
     var n = g.runs.length;
     var newest = g.newest;
     var oldest = g.runs[n - 1];
-    var isFound = !!g.found;
+    var isFound = g.found === true;
+    var unknown = g.found !== true && g.found !== false;
+    var verdict = isFound ? 'Found something' : unknown ? 'Outcome unknown' : 'Nothing new';
     var allTimes = g.runs.map(function (r) { return absFull(r.at); }).join('\n');
 
     var when = newest.at
@@ -794,14 +862,18 @@
           '<span>' + escapeHtml(absDate(oldest.at)) + ' \u2192 ' + escapeHtml(absDate(newest.at)) + '</span>' +
         '</div>'
       : '';
-    var title = newest.title
+    var title = newest.title && newest.title !== newest.summary
       ? '<div class="mon-group-title">' + escapeHtml(prettyType(newest.kind)) + ' \u2014 ' + escapeHtml(newest.title) + '</div>'
+      : '';
+    var status = newest.status
+      ? '<span class="mon-run-status">' + escapeHtml(String(newest.status)) + '</span>'
       : '';
 
     return '<article class="mon-group" data-index="' + index + '">' +
       '<div class="mon-group-top">' +
         '<span class="mon-mark ' + (isFound ? 'is-found' : 'is-none') + '" aria-hidden="true"></span>' +
-        '<span class="mon-verdict ' + (isFound ? 'is-found' : '') + '">' + (isFound ? 'Found something' : 'Nothing new') + '</span>' +
+        '<span class="mon-verdict ' + (isFound ? 'is-found' : '') + '">' + verdict + '</span>' +
+        status +
         when +
       '</div>' +
       title +
@@ -816,10 +888,15 @@
     var m = d.monitor || {};
     var events = d.events || [];
 
+    var schedule = isSchedule(m) || state.monitorKind === 'schedule';
+    var mechanism = schedule
+      ? ('Scheduled' + (m.cadence ? ' \u00B7 ' + m.cadence : ''))
+      : ('Watcher \u00B7 instant push' + (m.type ? ' \u00B7 ' + prettyType(m.type) : ''));
+
     setHeader({
       title: m.name || 'Monitor',
-      sub: (m.status ? statusOf(m.status).label : '') + (m.type ? ' \u00B7 ' + prettyType(m.type) : ''),
-      icon: typeIcon(m.type),
+      sub: (m.status ? statusOf(m.status).label + ' \u00B7 ' : '') + mechanism,
+      icon: schedule ? 'activity' : typeIcon(m.type),
       back: true,
     });
 
@@ -848,27 +925,38 @@
         '</div>';
     };
 
+    var lastRan = schedule ? m.last_run_at : m.last_event_at;
+    var runTotal = schedule && typeof m.run_count === 'number' ? m.run_count : events.length;
+    var facts = fact(String(runTotal), runTotal === 1 ? 'run' : 'runs');
+    if (schedule) {
+      if (m.cadence) facts += fact(escapeHtml(String(m.cadence)), 'cadence');
+      if (m.next_run_at) {
+        facts += fact(escapeHtml(relFuture(m.next_run_at)), 'next run',
+          ' data-mon-at="' + escapeHtml(m.next_run_at) + '" data-mon-future="1"',
+          absFull(m.next_run_at));
+      }
+    } else {
+      facts += fact(String(foundRun), 'found');
+    }
+    facts += fact(escapeHtml((lastRan ? relLong(lastRan) : '') || '\u2014'), 'last ran',
+      lastRan ? ' data-mon-at="' + escapeHtml(lastRan) + '"' : '',
+      absFull(lastRan));
+
     var card = '<div class="mon-card">' +
       '<div class="mon-card-head">' +
-        '<span class="mon-row-icon">' + icon(typeIcon(m.type), 19) + '</span>' +
+        '<span class="mon-row-icon">' + icon(schedule ? 'activity' : typeIcon(m.type), 19) + '</span>' +
         '<div class="mon-card-titles">' +
           '<h2 class="mon-card-name" title="' + escapeHtml(m.name || 'Monitor') + '">' + escapeHtml(m.name || 'Untitled monitor') + '</h2>' +
           '<div class="mon-card-meta">' +
             '<span class="mon-dot ' + st.cls + '"></span>' +
             '<span>' + escapeHtml(st.label) + '</span>' +
             '<span class="mon-sep">\u00B7</span>' +
-            '<span>' + escapeHtml(prettyType(m.type)) + '</span>' +
+            '<span>' + escapeHtml(mechanism) + '</span>' +
             (m.created_at ? '<span class="mon-sep">\u00B7</span><span title="' + escapeHtml(absFull(m.created_at)) + '">created ' + escapeHtml(absDate(m.created_at)) + '</span>' : '') +
           '</div>' +
         '</div>' +
       '</div>' +
-      '<div class="mon-facts">' +
-        fact(String(events.length), events.length === 1 ? 'run' : 'runs') +
-        fact(String(foundRun), 'found') +
-        fact(escapeHtml(relLong(m.last_event_at) || '\u2014'), 'last ran',
-          m.last_event_at ? ' data-mon-at="' + escapeHtml(m.last_event_at) + '"' : '',
-          absFull(m.last_event_at)) +
-      '</div>' +
+      '<div class="mon-facts">' + facts + '</div>' +
       (m.last_error ? '<div class="mon-note">' + icon('alert', 15) + '<span>' + escapeHtml(m.last_error) + '</span></div>' : '') +
     '</div>';
 
@@ -898,17 +986,10 @@
     }
 
     els.inner.innerHTML =
-      '<button type="button" class="mon-back" id="aanya-mon-back2">' + icon('chevronLeft', 14) + 'All monitors</button>' +
       '<div class="mon-detail">' +
         '<aside class="mon-aside">' + card + '</aside>' +
         '<div class="mon-detail-main">' + noticeHtml(d.note, d.degraded) + main + '</div>' +
       '</div>';
-    wireDetailBack();
-  }
-
-  function wireDetailBack() {
-    var b = document.getElementById('aanya-mon-back2');
-    if (b) b.addEventListener('click', function () { showList(); });
   }
 
   function wireRetry(sel, fn) {
@@ -930,13 +1011,13 @@
     setRefreshSpinning(true);
 
     return fetchMonitors().then(function (res) {
-      var monitors = res.monitors;
-      state.monitors = monitors;
+      state.monitors = res.monitors;
+      state.scheduled = res.scheduled;
       state.note = res.note;
       state.degraded = res.degraded;
       state.listStatus = 'ready';
       state.listError = null;
-      setNavCount(monitors.length);
+      setNavCount(monitorTotal());
       setRefreshSpinning(false);
       if (state.monitorId === null) renderList();
     }).catch(function (err) {
@@ -954,7 +1035,7 @@
     if (!isRefresh) renderDetail();
     setRefreshSpinning(true);
 
-    return fetchMonitor(id).then(function (payload) {
+    return fetchMonitor(id, state.monitorKind).then(function (payload) {
       if (String(state.monitorId) !== String(id)) return; // user navigated away
       state.detail = payload;
       state.detailStatus = 'ready';
@@ -978,6 +1059,7 @@
 
   function showList() {
     state.monitorId = null;
+    state.monitorKind = null;
     state.detail = null;
     state.detailStatus = 'idle';
     if (!state.monitors) loadList();
@@ -986,8 +1068,9 @@
     positionSurface();
   }
 
-  function showMonitor(id) {
+  function showMonitor(id, kind) {
     state.monitorId = String(id);
+    state.monitorKind = kind === 'schedule' ? 'schedule' : 'watcher';
     state.detail = null;
     state.detailStatus = 'idle';
     renderDetail();
@@ -1038,7 +1121,13 @@
     Array.prototype.forEach.call(els.inner.querySelectorAll('[data-mon-at]'), function (el) {
       var iso = el.getAttribute('data-mon-at');
       if (!iso) return;
-      var next = el.className.indexOf('mon-ago') >= 0 ? agoText(iso) : relLong(iso);
+      var next;
+      if (el.getAttribute('data-mon-future') === '1') {
+        var fut = relFuture(iso);
+        next = el.className.indexOf('mon-next') >= 0 ? ('next ' + fut) : fut;
+      } else {
+        next = el.className.indexOf('mon-ago') >= 0 ? agoText(iso) : relLong(iso);
+      }
       if (el.textContent !== next) el.textContent = next;
     });
   }
@@ -1169,7 +1258,8 @@
     _debug: function () {
       return {
         ready: state.ready, open: state.open, cssMode: state.cssMode,
-        monitorId: state.monitorId, monitors: state.monitors,
+        monitorId: state.monitorId, monitorKind: state.monitorKind,
+        monitors: state.monitors, scheduled: state.scheduled,
         listStatus: state.listStatus, detailStatus: state.detailStatus,
       };
     },
