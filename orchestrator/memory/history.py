@@ -14,6 +14,42 @@ _MAX_MESSAGE_CHARS = 2000  # defensive cap so one long past answer can't bloat e
 # doesn't dump the entire history into every model call.
 _CONVERSATION_LIMIT = 40
 
+# ---- Cache-stable replay windows ---------------------------------------------
+# A "newest N" window slides by one exchange on EVERY run, so the first replayed
+# message changes each time and the provider's prompt cache breaks right after
+# the system prompt and tools (measured: 60.7k of 65.1k tokens cached across
+# runs instead of ~65k). Instead the window is ANCHORED: it starts at a fixed
+# exchange and only grows at the end (append-only, cache-friendly) until it
+# exceeds a high-water mark, then it is trimmed back to the normal size and
+# re-anchored — so the prefix breaks once every few runs, not every run.
+# Anchors are in-process state (the long-lived server / voice / desktop
+# processes are where this matters); a one-shot CLI call behaves as before.
+_ANCHORS: dict[str, int] = {}
+_HIGH_WATER_FACTOR = 2
+
+
+def _stable_window(key: str, exchanges: list[dict], keep: int) -> list[dict]:
+    """`exchanges` oldest→newest, each with an `id`; returns the slice to
+    replay. Without ids (hermetic callers), falls back to the plain tail."""
+    if not exchanges or any(e.get("id") is None for e in exchanges):
+        return exchanges[-keep:] if keep else exchanges
+    high_water = keep * _HIGH_WATER_FACTOR
+    anchor = _ANCHORS.get(key)
+    if anchor is not None:
+        window = [e for e in exchanges if e["id"] >= anchor]
+        # Only trust the anchor while the exchange it points at is still
+        # inside what was fetched; otherwise the fetch itself moved on.
+        if window and window[0]["id"] == anchor and len(window) <= high_water:
+            return window
+    window = exchanges[-keep:]
+    _ANCHORS[key] = window[0]["id"]
+    return window
+
+
+def reset_windows() -> None:
+    """Drop every replay anchor (tests)."""
+    _ANCHORS.clear()
+
 
 def _truncate(text: str) -> str:
     if len(text) <= _MAX_MESSAGE_CHARS:
@@ -65,8 +101,10 @@ def recent_turns() -> list[Message]:
     something to attach to — even though each `aanya` invocation is a fresh
     process with no in-memory state of its own. Empty if the DB is
     unavailable or there's no recent history within the window."""
-    exchanges = store.recent_exchanges(limit=_RECENT_LIMIT, within_minutes=_RECENT_WINDOW_MINUTES)
-    return _exchanges_to_messages(exchanges)
+    exchanges = store.recent_exchanges(
+        limit=_RECENT_LIMIT * _HIGH_WATER_FACTOR, within_minutes=_RECENT_WINDOW_MINUTES
+    )
+    return _exchanges_to_messages(_stable_window("recent", exchanges, _RECENT_LIMIT))
 
 
 def turns_for_conversation(conversation_id: str) -> list[Message]:
@@ -81,9 +119,9 @@ def turns_for_conversation(conversation_id: str) -> list[Message]:
     if not conversation_id:
         return []
     exchanges = conv.conversation_exchanges(conversation_id)
-    if len(exchanges) > _CONVERSATION_LIMIT:
-        exchanges = exchanges[-_CONVERSATION_LIMIT:]
-    return _exchanges_to_messages(exchanges)
+    return _exchanges_to_messages(
+        _stable_window(f"conv:{conversation_id}", exchanges, _CONVERSATION_LIMIT)
+    )
 
 
 _WORK_LOOKBACK_HOURS = 24

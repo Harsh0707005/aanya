@@ -232,8 +232,12 @@ def test_turns_for_conversation_shapes_messages_and_caps(clean_conv, monkeypatch
     assert messages[-1].role == "assistant"
     assert "Background task 'background job'" in messages[-1].content
 
-    # Cap: only the last N exchanges are kept.
+    # Cap: only the last N exchanges are kept. The replay window is anchored
+    # for prompt-cache stability and may grow to 2x the cap before trimming
+    # (see history._stable_window), so drop the anchor first to see the cap
+    # applied from a fresh start.
     monkeypatch.setattr(history, "_CONVERSATION_LIMIT", 2)
+    history.reset_windows()
     capped = history.turns_for_conversation(cid)
     # 2 exchanges → at most a handful of messages; the earliest q0 is gone.
     contents = [m.content for m in capped]

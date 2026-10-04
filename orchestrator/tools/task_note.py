@@ -3,8 +3,8 @@
 Use it mid-task to jot the things worth holding onto for the rest of THIS task
 but not forever: an approach that already failed (so you don't retry it), a
 value/finding you derived early and will need later, the plan you're following.
-The notes are re-shown at the top of your prompt every turn, so they stay in
-view even as tool output piles up — then they're wiped when the task ends.
+Each task_note call returns the full pad so far, so the notes stay in recent
+context even as tool output piles up — then they're wiped when the task ends.
 
 This is NOT long-term memory: durable facts about the user/project go through
 `remember`. This is throwaway working state for one task."""
@@ -20,7 +20,14 @@ def _task_note(note: str = "") -> str:
         return "error: note is empty."
     if not scratchpad.add_note(note):
         return "error: no active task to attach a note to."
-    return f"Noted (working memory, {len(scratchpad.notes())} note(s) so far)."
+    # Return the WHOLE pad, not just an ack. The notes used to be re-rendered
+    # into the system prompt on every turn, which rewrote the cached prefix
+    # each time a note was added. Now the latest task_note result always
+    # carries the full current pad, so the notes stay in recent context and
+    # the prompt prefix stays byte-identical.
+    ns = scratchpad.notes()
+    return (f"Noted ({len(ns)} working note(s) for this task). Your notes so far:\n"
+            + "\n".join(f"- {n}" for n in ns))
 
 
 register(Tool(
@@ -28,9 +35,9 @@ register(Tool(
     description=(
         "Jot a short working note for the CURRENT task — an approach that "
         "failed (so you won't re-try it), a finding/value you'll need again "
-        "later in this same task, or the plan you're working. Your notes are "
-        "shown back to you at the top of every turn until the task ends, then "
-        "discarded. Use this on longer multi-step tasks to avoid re-treading "
+        "later in this same task, or the plan you're working. Each call returns "
+        "your FULL list of notes so far, so they stay in recent context; they are "
+        "discarded when the task ends. Use this on longer multi-step tasks to avoid re-treading "
         "dead ends or losing track. For anything worth remembering beyond this "
         "task (facts about the user or project), use `remember` instead."
     ),

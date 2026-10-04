@@ -149,6 +149,7 @@ def test_no_tools_is_safe():
 
 def test_build_tool_list_sends_full_schema_only_for_selected(monkeypatch):
     from orchestrator import core
+    monkeypatch.setenv("AANYA_TOOL_DISCLOSURE", "lightweight")  # these test the budgeted path
 
     monkeypatch.setattr(core, "all_schemas", lambda: CATALOGUE)
     monkeypatch.setattr(core, "_LIGHTWEIGHT_DISCLOSURE_THRESHOLD", 2)
@@ -216,6 +217,7 @@ def test_without_families_behaviour_is_unchanged():
 
 def test_build_tool_list_honours_registered_families(monkeypatch):
     from orchestrator import core
+    monkeypatch.setenv("AANYA_TOOL_DISCLOSURE", "lightweight")  # these test the budgeted path
 
     monkeypatch.setattr(core, "all_schemas", lambda: FAMILY_CATALOGUE)
     monkeypatch.setattr(core, "tool_families", lambda: LOOM)

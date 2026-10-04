@@ -371,7 +371,7 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT query, response, actions, source FROM exchanges
+                SELECT id, query, response, actions, source FROM exchanges
                 WHERE created_at >= now() - (%s || ' minutes')::interval
                   AND (source IS NULL OR source NOT LIKE 'ephemeral:%%')
                   AND {scope_sql}
@@ -382,8 +382,8 @@ def recent_exchanges(limit: int, within_minutes: int) -> list[dict]:
             )
             rows = cur.fetchall()
         return [
-            {"query": q, "response": r, "actions": a, "source": s}
-            for q, r, a, s in reversed(rows)
+            {"id": i, "query": q, "response": r, "actions": a, "source": s}
+            for i, q, r, a, s in reversed(rows)
         ]
     except Exception as exc:
         print(f"[orchestrator] warning: failed to read recent exchanges: {exc}", file=sys.stderr)

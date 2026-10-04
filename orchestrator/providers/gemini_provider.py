@@ -3,7 +3,7 @@ import os
 from openai import OpenAI
 
 from .base import Message, ModelProvider, Response, ToolCall
-from .openai_provider import _to_openai_messages, _to_openai_tools, parse_tool_arguments
+from .openai_provider import _to_openai_messages, _to_openai_tools, parse_tool_arguments, usage_from_openai
 
 # Official OpenAI-compatible endpoint for the Gemini Developer API:
 # https://ai.google.dev/gemini-api/docs/openai
@@ -109,6 +109,7 @@ class GeminiProvider(ModelProvider):
             model=result.model,
             tool_calls=tool_calls,
             raw=result.model_dump(),
+            usage=usage_from_openai(result),
         )
 
     def complete_stream(

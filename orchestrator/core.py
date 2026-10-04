@@ -16,7 +16,7 @@ from .workflows import retrieval as saved_workflows
 from .memory.consolidate import should_consolidate, trigger_background_consolidation
 from .providers.base import Message
 from . import tool_selection
-from .system_prompt import load_system_prompt
+from .system_prompt import datetime_block, load_stable_system_prompt, load_system_prompt  # noqa: F401
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute, load_tools
 from .tools.registry import families as tool_families
@@ -96,6 +96,28 @@ def _looks_like_a_big_task(action_records: list[dict]) -> bool:
 # stays snappy well past the current count; only switch to fetch-on-demand
 # once the set is genuinely large.
 _LIGHTWEIGHT_DISCLOSURE_THRESHOLD = 25
+
+
+def _disclosure_mode() -> str:
+    """How tool schemas are disclosed to the model.
+
+    "full" (default): every registered tool is sent with its complete schema,
+    in registration order, on every turn. The list is therefore IDENTICAL
+    across turns and across runs, so it sits inside the provider's cached
+    prefix and costs cache-hit tokens (DeepSeek: 1/10th price) rather than
+    being re-billed in full. It also removes the get_tool_schema round trip —
+    a whole extra model call per unfamiliar tool. Measured: 92 tools ≈ 45k
+    tokens, vs ≈ 24k for the old query-dependent list — but the old list was
+    DIFFERENT for every query (and shifted mid-run as tools were unlocked), so
+    it was re-billed uncached on effectively every call.
+
+    "lightweight" (AANYA_TOOL_DISCLOSURE=lightweight): the earlier budgeted
+    list-then-fetch-schema path, kept for a model/context that cannot carry
+    the full catalogue. Even there the list is computed ONCE per run and only
+    rebuilt when a tool is unlocked or the registry itself changes.
+    """
+    mode = os.environ.get("AANYA_TOOL_DISCLOSURE", "full").strip().lower()
+    return "lightweight" if mode == "lightweight" else "full"
 
 # When a single model response requests several tool calls, they're independent
 # by construction (the model chose them without seeing each other's results), so
@@ -538,7 +560,7 @@ def _build_tool_list(
     meta = [s for s in full if s["name"] in _ALWAYS_FULL_TOOLS]
     content = [s for s in full if s["name"] not in _ALWAYS_FULL_TOOLS]
 
-    if len(content) <= _LIGHTWEIGHT_DISCLOSURE_THRESHOLD:
+    if _disclosure_mode() == "full" or len(content) <= _LIGHTWEIGHT_DISCLOSURE_THRESHOLD:
         return full
 
     # Past the threshold, spend a small budget of full schemas on the tools
@@ -566,6 +588,27 @@ def _build_tool_list(
             }
         )
     return result
+
+
+_CONTEXT_OPEN = "[Context assembled by aanya's own memory system for this request — background for you, NOT something the user typed]"
+_CONTEXT_CLOSE = "[End of context]"
+
+
+def _with_request_context(query: str, context_parts: list[str]) -> str:
+    """The current request with its per-request context attached IN the
+    message, clearly fenced off from the user's own words.
+
+    This is what keeps the system message (and therefore the cached prefix)
+    free of anything that changes per request. The replayed history is built
+    from the logged raw `query`, never from this wrapped text, so earlier
+    turns stay byte-stable from one run to the next as well."""
+    parts = [p for p in context_parts if p and p.strip()]
+    if not parts:
+        return query
+    return (
+        _CONTEXT_OPEN + "\n\n" + "\n\n".join(parts) + "\n\n" + _CONTEXT_CLOSE
+        + "\n\nThe user's request:\n" + query
+    )
 
 
 def run(
@@ -623,26 +666,52 @@ def run(
         query, tool_names, source=source, conversation_id=conversation_id
     )
 
-    messages = turns + [Message(role="user", content=query)]
-    system = load_system_prompt(voice=voice, manager=manager)
+    # ---- Prompt layout, built for prompt caching -------------------------
+    # Providers cache the longest request prefix that is byte-identical to a
+    # previous request (DeepSeek/OpenAI/Gemini automatically; Anthropic up to
+    # explicit breakpoints the adapter sets). So the request is laid out
+    # strictly from most- to least-stable:
+    #
+    #   system message : stable prompt text, then slow-changing blocks
+    #                    (projects, device, learned workflows, lessons) that
+    #                    are identical across most runs. NO clock, NO
+    #                    per-query memories, nothing that moves per turn.
+    #   tools          : the full catalogue in registration order (see
+    #                    _disclosure_mode) — identical across turns and runs.
+    #   messages       : replayed conversation turns (append-only), then the
+    #                    current request, which CARRIES the per-request
+    #                    context (date/time, memories, site maps, recent work)
+    #                    so that context never invalidates the system prefix.
+    #   per turn       : only appends — assistant turn, tool results, and an
+    #                    occasional short user note (budget milestone, loop
+    #                    warning). Nothing earlier is ever rewritten.
+    #
+    # Before this, the clock sat in the first line of the system prompt with
+    # microsecond precision, so every request started with a fresh byte and
+    # nothing — not the 13k-token prompt, not the tool schemas — ever hit.
+    system = load_stable_system_prompt(voice=voice, manager=manager)
+    system += (
+        f"\n\nTool-call budget: a run has {MAX_TOOL_TURNS} tool-call turns (more are "
+        "granted automatically while you are clearly making progress). You will be "
+        "told in the conversation when you are near the cap; until then, just work."
+    )
+    if project_block:
+        system += (
+            "\n\nKnown projects (registered code bases you work on — when a request "
+            "names one of these, even loosely or misspelled by voice transcription, "
+            "use its path as the `workspace` for cursor_agent/claude_code/run_shell; "
+            "never guess a different path):\n"
+            + project_block
+        )
     # Device bridge block — cheap in-memory registry read, "" when the brain
     # is local (so the prompt stays byte-identical on a Mac). Appended the
-    # same way memory/workflows blocks are, so the model actually sees that
-    # a Mac is (or isn't) connected and routes accordingly.
+    # same way the other blocks are, so the model actually sees that a Mac is
+    # (or isn't) connected and routes accordingly.
     from .device_routing import device_prompt_block
 
     _device_block = device_prompt_block()
     if _device_block:
         system += "\n\n" + _device_block
-    if memory_context:
-        system += (
-            "\n\nRelevant things you already know about the user/project, from past sessions:\n"
-            + memory_context
-            + "\n\nThese memories are background context only. For live integration "
-            "state (linked accounts, boards, auth status, current emails/events/"
-            "contents), always call the relevant tool's list/fetch action — do not "
-            "treat a remembered inventory as current."
-        )
     if workflows:
         system += (
             "\n\nTool-workflows you've repeated often before (use as a hint to "
@@ -658,20 +727,31 @@ def run(
             "already hit these errors before, so don't repeat them:\n"
             + lessons
         )
+
+    # ---- Per-request context: rides WITH the request, not in the system ---
+    context_parts: list[str] = [datetime_block()]
+    if memory_context:
+        context_parts.append(
+            "Relevant things you already know about the user/project, from past sessions:\n"
+            + memory_context
+            + "\n\nThese memories are background context only. For live integration "
+            "state (linked accounts, boards, auth status, current emails/events/"
+            "contents), always call the relevant tool's list/fetch action — do not "
+            "treat a remembered inventory as current."
+        )
     if saved_workflow_block:
-        system += (
-            "\n\nSaved workflow(s) that may apply to this request — captured automatically "
+        context_parts.append(
+            "Saved workflow(s) that may apply to this request — captured automatically "
             "from a past task. Use ONLY if it genuinely matches what's being asked now "
             "(picking one is a judgment call, not a formality); if it's a real match, "
             "call run_workflow(workflow_id=..., params={...}) with the actual values "
-            "this request needs instead of "
-            "re-deriving everything from scratch. If nothing here really fits, ignore "
-            "this and proceed normally:\n"
+            "this request needs instead of re-deriving everything from scratch. If "
+            "nothing here really fits, ignore this and proceed normally:\n"
             + saved_workflow_block
         )
     if work_block:
-        system += (
-            "\n\nWhat you have been working on lately, newest first — use this to "
+        context_parts.append(
+            "What you have been working on lately, newest first — use this to "
             "resolve which thing a bare reference means. A request like \"check the "
             "server\" or \"is it done\" almost always means the MOST RECENT one here, "
             "not whichever thing you happen to remember most about. If two candidates "
@@ -679,17 +759,9 @@ def run(
             "be corrected:\n"
             + work_block
         )
-    if project_block:
-        system += (
-            "\n\nKnown projects (registered code bases you work on — when a request "
-            "names one of these, even loosely or misspelled by voice transcription, "
-            "use its path as the `workspace` for cursor_agent/claude_code/run_shell; "
-            "never guess a different path):\n"
-            + project_block
-        )
     if sitemap_block:
-        system += (
-            "\n\nWhat you already know about the website(s) this request touches — "
+        context_parts.append(
+            "What you already know about the website(s) this request touches — "
             "your own map from past visits. Use it to go STRAIGHT to the right page and "
             "read things the way that worked before, instead of re-crawling the site "
             "from scratch. When you discover something new and reusable about a site "
@@ -698,8 +770,8 @@ def run(
             + sitemap_block
         )
     if appmap_block:
-        system += (
-            "\n\nWhat you already know about CONTROLLING the app(s) this request touches "
+        context_parts.append(
+            "What you already know about CONTROLLING the app(s) this request touches "
             "(from driving them before, via desktop_control). Use it to go straight to what "
             "works — if a note says a control isn't in the accessibility tree, don't waste "
             "calls on find_element, go to vision (look_at_screen / click_where_vision_says) "
@@ -707,6 +779,7 @@ def run(
             "you learn something new and reusable about an app, save it with app_note:\n"
             + appmap_block
         )
+    messages = turns + [Message(role="user", content=_with_request_context(query, context_parts))]
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later
     action_records: list[dict] = []  # structured, one per tool call, for the actions table
@@ -806,12 +879,9 @@ class _LoopBreaker:
 
 
 def _budget_note(turn: int, budget: int) -> str:
-    """One line the model sees every turn: how much of its tool-call budget
-    is used. The budget is a hard fact of the run, so hiding it just means
-    the model finds out by being killed. Near the cap the line also says what
-    to do about it — finish the current unit, leave state where the next run
-    can pick it up, stop cleanly — which is only ever relevant then."""
-    note = f"\n\nTool-call budget for this run: {turn} of {budget} turns used."
+    """The text of a budget milestone (see _budget_milestone). Kept as a
+    separate function so the wording is testable on its own."""
+    note = f"Tool-call budget check: {turn} of {budget} turns used."
     if budget > 0 and turn >= _BUDGET_WARN_FRACTION * budget:
         note += (
             " You are near the cap. If the work has several independent units, "
@@ -819,7 +889,81 @@ def _budget_note(turn: int, budget: int) -> str:
             "somewhere durable (the tracking file / task_progress), and stop with "
             "a clear handoff — do not start another unit you cannot finish."
         )
+    else:
+        note += (
+            " Keep going. If the work has several independent units, record progress "
+            "durably as you finish each one so a later run can pick up where you left off."
+        )
     return note
+
+
+# Past the warning fraction, repeat the milestone this often (in turns) so the
+# model keeps seeing it as the cap approaches, without a note on every turn.
+_BUDGET_REMIND_EVERY = 5
+
+
+def _budget_milestone(turn: int, budget: int, sent: set) -> str | None:
+    """The budget note to APPEND this turn, or None.
+
+    The budget used to be rewritten into the system prompt on every turn
+    ("3 of 60", "4 of 60", ...). That one moving number sat in front of the
+    whole conversation and invalidated the provider's cached prefix on EVERY
+    call — tens of thousands of tokens re-billed each turn to carry a counter.
+    Now the counter is a short user-role note appended only at milestones
+    (halfway, then from the warning fraction every few turns), which is
+    append-only and therefore cache-neutral. `sent` remembers which milestones
+    have fired for which budget, so an extension re-arms them."""
+    if budget <= 0:
+        return None
+    half = budget // 2
+    warn_at = int(_BUDGET_WARN_FRACTION * budget + 0.999)  # ceil
+    if turn >= warn_at:
+        key = ("warn", budget, (turn - warn_at) // _BUDGET_REMIND_EVERY)
+    elif half > 1 and turn == half:
+        key = ("half", budget)
+    else:
+        return None
+    if key in sent:
+        return None
+    sent.add(key)
+    return _budget_note(turn, budget)
+
+
+def _tools_for_turn(prev_tools, prev_key, unlocked: set[str], excluded: set[str], query: str):
+    """The tool list for this turn — reusing last turn's list whenever nothing
+    that feeds it has changed, so the tools block stays byte-identical across
+    turns (and therefore inside the cached prefix).
+
+    Rebuilt only when the registry itself changed (a tool built or edited
+    mid-run — load_tools() hot-reloads those) or, in lightweight disclosure
+    mode, when a new tool was unlocked. Never because of the clock, the
+    usage-weight cache expiring, or any other incidental drift."""
+    load_tools()
+    try:
+        catalogue = json.dumps(all_schemas(), sort_keys=True, default=str)
+    except Exception:
+        catalogue = ""
+    key = (hash(catalogue), frozenset(unlocked) if _disclosure_mode() == "lightweight" else None)
+    if prev_tools is not None and key == prev_key:
+        return prev_tools, key
+    return _build_tool_list(unlocked, excluded, query), key
+
+
+def _tally_usage(totals: dict, response) -> None:
+    usage = getattr(response, "usage", None) or {}
+    for k in ("input", "output", "cache_read", "cache_write"):
+        v = usage.get(k)
+        if isinstance(v, (int, float)):
+            totals[k] = totals.get(k, 0) + int(v)
+    totals["calls"] = totals.get("calls", 0) + 1
+
+
+def _usage_summary(totals: dict) -> str:
+    inp = totals.get("input", 0)
+    hit = totals.get("cache_read", 0)
+    pct = (100 * hit // inp) if inp else 0
+    return (f"tokens this run: {inp:,} in ({pct}% from cache), "
+            f"{totals.get('output', 0):,} out, {totals.get('calls', 0)} model calls")
 
 
 def _run_loop(
@@ -829,8 +973,6 @@ def _run_loop(
     conversation_id=None,
     thought_source: Callable[[], list[str]] | None = None,
 ) -> str:
-    from .memory import scratchpad
-
     last_model = None
     budget_report = ""
     budget = MAX_TOOL_TURNS
@@ -842,6 +984,10 @@ def _run_loop(
     looping = False
     empty_replies = 0
     failure_head = ""  # set when the run stops early for a reason other than the cap
+    tools = None
+    tools_key = None
+    milestones_sent: set = set()
+    usage_totals: dict = {}
     while turn < budget:
         turn += 1
         # Cooperative cancellation (workers only): a task the user cancelled
@@ -870,24 +1016,20 @@ def _run_loop(
                     "adjust your plan if needed, then continue."
                 )))
 
-        # Re-read each turn: a tool built by create_tool mid-run must appear here.
-        tools = _build_tool_list(unlocked_tools, excluded, query)
-        # Re-surface the working scratchpad at the top of every turn so the
-        # agent's own notes (failed approaches, findings) never scroll out of
-        # view as tool output accumulates.
-        turn_system = system
-        pad = scratchpad.render(scratch_key)
-        if pad:
-            turn_system = (
-                system
-                + "\n\nYour working notes for THIS task so far (things you chose to "
-                "remember while working — don't re-tread failed approaches):\n"
-                + pad
-            )
-        turn_system += _budget_note(turn, budget)
+        # The tool list is reused across turns unless the registry changed
+        # (a tool built/edited mid-run still appears on the very next turn).
+        tools, tools_key = _tools_for_turn(tools, tools_key, unlocked_tools, excluded, query)
+        # The system prompt is NEVER modified per turn: the working scratchpad
+        # is returned in full by task_note itself, and the budget counter is an
+        # occasional appended note. Both used to be rewritten into the system
+        # text every turn, which defeated prompt caching entirely.
+        milestone = _budget_milestone(turn, budget, milestones_sent)
+        if milestone:
+            messages.append(Message(role="user", content=milestone))
         _status(f"thinking ({provider_name})...")
-        response = provider.complete(messages, tools=tools, system=turn_system)
+        response = provider.complete(messages, tools=tools, system=system)
         last_model = response.model
+        _tally_usage(usage_totals, response)
 
         if not response.tool_calls and not (response.content or "").strip():
             empty_replies += 1
@@ -931,6 +1073,10 @@ def _run_loop(
                 source=_log_source(source),
                 conversation_id=conversation_id,
             )
+            if usage_totals.get("calls"):
+                _status(_usage_summary(usage_totals))
+                if exchange_id is not None:
+                    merge_exchange_trace(exchange_id, {"usage": usage_totals})
             # Any files a send_file call produced this run — merged onto the
             # exchange's trace (same column the PWA already reads
             # activity/tasks/outcome from) so they reach the chat regardless
@@ -1154,6 +1300,10 @@ def _run_loop(
         files = _outbound_files.pending(scratch_key)
         if files and exchange_id is not None:
             merge_exchange_trace(exchange_id, {"attachments": files})
+        if usage_totals.get("calls"):
+            _status(_usage_summary(usage_totals))
+            if exchange_id is not None:
+                merge_exchange_trace(exchange_id, {"usage": usage_totals})
         if action_records:
             from .memory import store as _mem_store
 

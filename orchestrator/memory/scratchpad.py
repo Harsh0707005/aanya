@@ -6,9 +6,10 @@ scraper, multi-source research) accumulates verbose tool output that buries the
 few things it actually needs to hold onto — which approaches it already tried
 and why they failed, a value it derived early and needs later, the plan it's
 working. Rather than hope those stay salient in a growing message history, the
-agent jots them as short notes; core.run re-surfaces the whole scratchpad at the
-top of the prompt every turn, so its own working state never scrolls out of
-sight. It's deliberately ephemeral: scoped to one run, wiped when the run ends —
+agent jots them as short notes; every task_note call returns the whole pad, so
+the latest notes are always in recent context. (They used to be re-rendered
+into the system prompt each turn — that rewrote the cached prompt prefix on
+every note, so it was moved out; see core.run's prompt-layout comment.) It's deliberately ephemeral: scoped to one run, wiped when the run ends —
 durable facts belong in long-term memory (the `remember` tool), not here.
 
 In-process only (a dict keyed by run), and thread-scoped via a ContextVar so a

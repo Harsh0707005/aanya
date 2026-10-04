@@ -8,10 +8,19 @@ _VOICE_ADDENDUM_PATH = _PROMPTS_DIR / "voice_addendum.md"
 _MANAGER_ADDENDUM_PATH = _PROMPTS_DIR / "manager_addendum.md"
 
 
-def load_system_prompt(voice: bool = False, manager: bool = False) -> str:
-    base = _BASE_PATH.read_text().strip()
-    datetime_context = format_current_datetime_for_prompt()
-    prompt = f"{datetime_context}\n\n{base}"
+def load_stable_system_prompt(voice: bool = False, manager: bool = False) -> str:
+    """The part of the system prompt that is byte-identical from one request
+    to the next for a given mode (voice / manager) — the base prompt and its
+    addenda, and NOTHING that changes per request (no clock, no memories).
+
+    Keeping this text stable, and FIRST, is what lets every provider's prompt
+    cache hit on it. DeepSeek/OpenAI/Gemini cache the longest identical
+    request prefix; Anthropic caches up to an explicit breakpoint. A single
+    changed byte near the front — the old microsecond timestamp — invalidated
+    ~15k tokens of prompt plus every tool schema on every single call. The
+    clock and the per-request context now travel in the request message
+    instead (see core.run / datetime_block)."""
+    prompt = _BASE_PATH.read_text().strip()
     if voice:
         prompt = f"{prompt}\n\n{_VOICE_ADDENDUM_PATH.read_text().strip()}"
     # The manager addendum comes LAST so its dispatch policy sits closest to the
@@ -19,3 +28,18 @@ def load_system_prompt(voice: bool = False, manager: bool = False) -> str:
     if manager:
         prompt = f"{prompt}\n\n{_MANAGER_ADDENDUM_PATH.read_text().strip()}"
     return prompt
+
+
+def datetime_block() -> str:
+    """The current local date/time line. Per request, so it belongs at the
+    END of whatever it is appended to — never at the front of a cached prefix."""
+    return format_current_datetime_for_prompt()
+
+
+def load_system_prompt(voice: bool = False, manager: bool = False) -> str:
+    """Stable prompt + the current date/time, clock LAST.
+
+    core.run does not use this (it keeps the clock out of the system message
+    entirely); it stays as the one-call convenience for tools, tests and any
+    caller that just wants "the prompt, with the time in it"."""
+    return f"{load_stable_system_prompt(voice=voice, manager=manager)}\n\n{datetime_block()}"

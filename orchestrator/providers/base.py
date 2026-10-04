@@ -46,6 +46,11 @@ class Response:
     model: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
+    # Normalized token accounting for this one call, when the provider
+    # reports it: {input, output, cache_read, cache_write} (ints). Lets
+    # core sum a run's cost and show how much of the prompt actually hit
+    # the provider's cache — the thing the prompt layout is tuned for.
+    usage: dict = field(default_factory=dict)
 
 
 class ModelProvider(ABC):

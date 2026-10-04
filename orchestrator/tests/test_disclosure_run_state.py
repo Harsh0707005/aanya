@@ -42,6 +42,7 @@ class _Provider:
     def complete(self, messages, tools=None, system=None):
         self.seen_tools.append(list(tools or []))
         self.seen_system.append(system or "")
+        self.messages = messages
         self.calls += 1
         if self.calls <= self.n:
             return Response(content="", model="fake",
@@ -54,6 +55,9 @@ def hermetic(monkeypatch):
     monkeypatch.setattr(core, "all_schemas", lambda: CATALOGUE)
     monkeypatch.setattr(core, "tool_families", lambda: {})
     monkeypatch.setattr(core, "_LIGHTWEIGHT_DISCLOSURE_THRESHOLD", 2)
+    # These tests exercise the budgeted list-then-fetch path; the default is
+    # now the stable full catalogue (see core._disclosure_mode).
+    monkeypatch.setenv("AANYA_TOOL_DISCLOSURE", "lightweight")
     monkeypatch.setattr(tool_selection, "_usage_weights", lambda: {})
     monkeypatch.setattr(core, "load_tools", lambda: None)
     monkeypatch.setattr(core, "execute", lambda name, args, cancel_event=None: "ok")
@@ -82,16 +86,20 @@ def test_a_tool_called_this_run_keeps_its_full_schema_afterwards(hermetic):
     assert second["kiln_monitor"]["parameters"]["properties"]
 
 
-def test_budget_note_is_present_every_turn_and_warns_near_the_cap(hermetic, monkeypatch):
+def test_budget_milestones_are_appended_notes_not_system_rewrites(hermetic, monkeypatch):
+    """The budget counter used to be rewritten into the system prompt every
+    turn, which invalidated the provider's prompt cache on every call. It is
+    now an occasional user-role note: the system text must stay identical
+    across turns, and the note appears at the warning fraction."""
     monkeypatch.setattr(core, "MAX_TOOL_TURNS", 5)
     provider = _Provider("tide_tables", n_tool_turns=4)
     assert _run(provider) == "done"
     assert len(provider.seen_system) == 5
-    assert "Tool-call budget for this run: 1 of 5 turns used." in provider.seen_system[0]
-    assert "near the cap" not in provider.seen_system[0]
-    assert "near the cap" not in provider.seen_system[2]  # turn 3 of 5 = 60%
-    assert "near the cap" in provider.seen_system[3]      # turn 4 of 5 = 80%
-    assert "finish ONLY the current one" in provider.seen_system[4]
+    assert len(set(provider.seen_system)) == 1, "system prompt must not change between turns"
+    assert "Tool-call budget" not in provider.seen_system[0]
+    notes = [m.content for m in provider.messages if m.role == "user" and "Tool-call budget check" in m.content]
+    assert any("4 of 5 turns used" in n and "near the cap" in n for n in notes)
+    assert not any("1 of 5" in n for n in notes)
 
 
 def test_budget_note_does_not_disturb_the_rest_of_the_system_prompt(hermetic):

@@ -81,6 +81,34 @@ def _tool_call_wire(tc: ToolCall) -> dict:
     }
 
 
+def usage_from_openai(result) -> dict:
+    """Normalize an OpenAI-shaped `usage` object. Shared by every adapter
+    that speaks this wire format (OpenAI, DeepSeek, Gemini-compat).
+
+    OpenAI reports cached input under prompt_tokens_details.cached_tokens;
+    DeepSeek reports prompt_cache_hit_tokens / prompt_cache_miss_tokens at
+    the top level of usage. Both are read; absent fields are simply omitted.
+    Never raises — accounting must not break a call."""
+    try:
+        u = getattr(result, "usage", None)
+        if u is None:
+            return {}
+        d = u.model_dump() if hasattr(u, "model_dump") else dict(u)
+        out: dict = {}
+        if d.get("prompt_tokens") is not None:
+            out["input"] = int(d["prompt_tokens"])
+        if d.get("completion_tokens") is not None:
+            out["output"] = int(d["completion_tokens"])
+        hit = d.get("prompt_cache_hit_tokens")
+        if hit is None:
+            hit = (d.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if hit is not None:
+            out["cache_read"] = int(hit)
+        return out
+    except Exception:
+        return {}
+
+
 def _to_openai_messages(messages: list[Message]) -> list[dict]:
     out = []
     for m in messages:
@@ -149,4 +177,5 @@ class OpenAIProvider(ModelProvider):
             model=result.model,
             tool_calls=tool_calls,
             raw=result.model_dump(),
+            usage=usage_from_openai(result),
         )

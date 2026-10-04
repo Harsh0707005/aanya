@@ -83,14 +83,20 @@ def test_worker_gets_only_its_brief_not_the_managers_conversation(run_harness):
     calls, captured = run_harness
     assert core.run("do the outreach", source="task:t8:LinkedIn outreach") == "done"
     assert calls == {"recent": 0, "conv": 0}, "a worker must not even query history"
-    assert [m.content for m in captured["messages"]] == ["do the outreach"]
+    # The brief travels with its per-request context (date/time, maps…) inside
+    # the same user message — the request itself is still the tail of it.
+    assert len(captured["messages"]) == 1
+    assert captured["messages"][0].content.rstrip().endswith("do the outreach")
 
 
 def test_worker_with_a_conversation_id_still_gets_no_replay(run_harness):
     calls, captured = run_harness
     core.run("do the outreach", source="task:t8:x", conversation_id="conv-1")
     assert calls == {"recent": 0, "conv": 0}
-    assert [m.content for m in captured["messages"]] == ["do the outreach"]
+    # The brief travels with its per-request context (date/time, maps…) inside
+    # the same user message — the request itself is still the tail of it.
+    assert len(captured["messages"]) == 1
+    assert captured["messages"][0].content.rstrip().endswith("do the outreach")
 
 
 def test_the_user_facing_loop_still_replays_recent_turns(run_harness):
@@ -98,7 +104,7 @@ def test_the_user_facing_loop_still_replays_recent_turns(run_harness):
     core.run("and what about that?", source=None)
     assert calls["recent"] == 1
     contents = [m.content for m in captured["messages"]]
-    assert contents[-1] == "and what about that?" and len(contents) == 3
+    assert contents[-1].rstrip().endswith("and what about that?") and len(contents) == 3
 
 
 # ----------------------------------- excluded tools are refused, not just hidden

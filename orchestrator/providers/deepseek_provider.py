@@ -4,7 +4,7 @@ import os
 from openai import OpenAI
 
 from .base import Message, ModelProvider, Response, ToolCall
-from .openai_provider import _to_openai_messages, _to_openai_tools, parse_tool_arguments
+from .openai_provider import _to_openai_messages, _to_openai_tools, parse_tool_arguments, usage_from_openai
 
 _DEFAULT_BASE_URL = "https://api.deepseek.com"
 _DEFAULT_MODEL = "deepseek-chat"
@@ -100,6 +100,7 @@ class DeepSeekProvider(ModelProvider):
             model=result.model,
             tool_calls=tool_calls,
             raw=result.model_dump(),
+            usage=usage_from_openai(result),
         )
 
     def complete_stream(
