@@ -279,3 +279,168 @@ def recent_events(watcher_id: int, limit: int = 20) -> list[dict]:
         return []
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------- monitors
+#
+# Read-only views behind the /monitors API in orchestrator/server.py (Harsh
+# calls the watchers system "monitors"). Shaped like every other reader in
+# this module — best-effort, degrade to empty, never raise — with ONE
+# deliberate difference: here an empty list and a broken store are not the
+# same answer, so these return an explicit ok/error pair alongside the rows.
+# A caller that only wants the data can ignore it; the API surfaces it so a
+# device showing zero monitors can say WHY (nothing configured vs. the store
+# is unreachable).
+
+
+def _one_line(exc: Exception) -> str:
+    """First line of an exception's message — the same summary
+    `_note_failure` prints, reused so the API's `error` and the stderr
+    warning can never disagree."""
+    return (str(exc).strip().splitlines() or [str(exc)])[0]
+
+
+def _store_unavailable_error() -> str:
+    """Why the store is unavailable, as one line, for the API's `note`. Read
+    at CALL time — `_last_failure` is only populated once a connect attempt
+    has actually failed."""
+    return _last_failure or "the watcher store is unavailable"
+
+
+def store_error() -> str | None:
+    """The most recent distinct store-failure message, or None when the last
+    connect attempt succeeded (or none has been made in this process)."""
+    return _last_failure
+
+
+def _empty_overview() -> dict:
+    """The empty shape GET /monitors degrades to. Deliberately does NOT read
+    `_last_failure`: callers build this BEFORE `_connect()` runs, so any
+    failure the upcoming attempt records would not be visible yet — they fill
+    `error` in afterwards instead."""
+    return {
+        "ok": False,
+        "error": None,
+        "watchers": [],
+        "event_counts": {},
+        "latest_events": {},
+    }
+
+
+def _empty_detail() -> dict:
+    """The empty shape GET /monitors/{id} degrades to — same reasoning as
+    `_empty_overview`."""
+    return {
+        "ok": False,
+        "error": None,
+        "found": False,
+        "watcher": None,
+        "events": [],
+        "event_count": 0,
+    }
+
+
+def monitors_snapshot() -> dict:
+    """Every watcher plus, per watcher, its event count and its most recent
+    event payload — the whole of GET /monitors in one connection.
+
+    Returns {"ok", "error", "watchers", "event_counts", "latest_events"}. On
+    an unreachable store everything is empty and `ok` is False, so the caller
+    can distinguish "no monitors" from "couldn't read them"."""
+    conn = _connect()
+    if conn is None:
+        return {**_empty_overview(), "error": _store_unavailable_error()}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {_COLUMNS} FROM watchers ORDER BY id ASC")
+            watchers = [_row_to_dict(r) for r in cur.fetchall()]
+
+            cur.execute("SELECT watcher_id, count(*) FROM watcher_events GROUP BY watcher_id")
+            event_counts = {int(wid): int(n) for wid, n in cur.fetchall()}
+
+            # DISTINCT ON: the newest event per watcher, in the same single
+            # pass — what the list view shows as "last found", without N
+            # round trips (or N queries) per watcher.
+            cur.execute(
+                "SELECT DISTINCT ON (watcher_id) watcher_id, payload FROM watcher_events "
+                "ORDER BY watcher_id ASC, created_at DESC, id DESC"
+            )
+            latest_events: dict[int, dict] = {}
+            for wid, payload in cur.fetchall():
+                try:
+                    latest_events[int(wid)] = json.loads(payload or "{}")
+                except (ValueError, TypeError):
+                    latest_events[int(wid)] = {}
+        return {
+            "ok": True,
+            "error": None,
+            "watchers": watchers,
+            "event_counts": event_counts,
+            "latest_events": latest_events,
+        }
+    except Exception as exc:  # noqa: BLE001 — degrade, never raise into a request
+        print(f"[watchers] warning: failed to read monitors: {exc}", file=sys.stderr)
+        return {**_empty_overview(), "error": _one_line(exc)}
+    finally:
+        conn.close()
+
+
+def monitor_detail(watcher_id: int, limit: int = 50) -> dict:
+    """One watcher plus its newest `limit` events (newest first) — the whole
+    of GET /monitors/{id} in one connection.
+
+    Returns {"ok", "error", "found", "watcher", "events", "event_count"}.
+    `found` False with `ok` True means the id isn't in the table (the API
+    turns that into a 404); `ok` False means the store itself is unreachable
+    and the id could not even be checked. Event rows carry their `id` because
+    the API has to hand one to the client — `recent_events` above is the
+    older, id-less view the daemon and the aanya tool already use."""
+    conn = _connect()
+    if conn is None:
+        return {**_empty_detail(), "error": _store_unavailable_error()}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {_COLUMNS} FROM watchers WHERE id = %s", (watcher_id,))
+            row = cur.fetchone()
+            if row is None:
+                return {
+                    "ok": True,
+                    "error": None,
+                    "found": False,
+                    "watcher": None,
+                    "events": [],
+                    "event_count": 0,
+                }
+            watcher = _row_to_dict(row)
+
+            cur.execute("SELECT count(*) FROM watcher_events WHERE watcher_id = %s", (watcher_id,))
+            event_count = int(cur.fetchone()[0])
+
+            # created_at DESC, id DESC: newest first, with the id breaking
+            # ties so two events in the same tick never come back in a
+            # different order on two consecutive reads.
+            cur.execute(
+                "SELECT id, payload, created_at FROM watcher_events WHERE watcher_id = %s "
+                "ORDER BY created_at DESC, id DESC LIMIT %s",
+                (watcher_id, int(limit)),
+            )
+            events = []
+            for eid, payload, created_at in cur.fetchall():
+                try:
+                    parsed = json.loads(payload or "{}")
+                except (ValueError, TypeError):
+                    parsed = {}
+                events.append({"id": int(eid), "payload": parsed, "created_at": created_at})
+        return {
+            "ok": True,
+            "error": None,
+            "found": True,
+            "watcher": watcher,
+            "events": events,
+            "event_count": event_count,
+        }
+    except Exception as exc:  # noqa: BLE001 — degrade, never raise into a request
+        print(f"[watchers] warning: failed to read monitor #{watcher_id}: {exc}", file=sys.stderr)
+        return {**_empty_detail(), "error": _one_line(exc)}
+    finally:
+        conn.close()

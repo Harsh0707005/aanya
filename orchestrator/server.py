@@ -18,6 +18,8 @@ Endpoints:
     WS   /ws              — live activity + task events (replaces PWA polling)
     WS   /device/ws       — app-native outbound device link (desktop Mac)
     GET  /schedules       — scheduled jobs
+    GET  /monitors        — aanya's monitors (the watchers system) + counts
+    GET  /monitors/{id}   — one monitor and its newest events
     GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
     POST /settings/coding-concurrency — update that limit
     GET  /conversations           — list durable chat threads (see pwa.py)
@@ -91,6 +93,11 @@ from .pwa import router as pwa_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
 from .tasks.registry import TaskStatus
+# The durable monitor/watcher store (Postgres) — read directly by GET
+# /monitors below rather than proxied through the watcher daemon. Only
+# this store module is imported here: orchestrator/watchers/__init__ and
+# manager.py are the daemon's heavier half and stay out of this process.
+from .watchers import store as watcher_store
 
 # After this many bad tokens from one IP, block it for the cooldown. Stops
 # someone grinding through guesses against a public endpoint.
@@ -1286,6 +1293,258 @@ def post_task_thought(task_id: str, payload: ThoughtRequest) -> dict:
     if not res.get("found"):
         raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
     return {"queued": True, "task_id": task_id, "terminal": bool(res.get("terminal"))}
+
+
+# ---------------------------------------------------------------- monitors
+#
+# "Monitors" is what Harsh calls the WATCHERS system (orchestrator/watchers/):
+# a separate always-on daemon holds a live connection to an external source
+# (Gmail IMAP IDLE, a DOM observer in the automation browser, a polling
+# page-diff) and, every time one fires, logs an event and dispatches a
+# background task to handle it. These two routes are how the desktop app
+# shows that: what each monitor is, and per run when it ran and what it found.
+#
+# Read-only, and it reads the DURABLE STORE directly rather than proxying the
+# daemon (orchestrator/watchers/daemon.py). The daemon is a loopback HTTP app
+# whose watcher routes would just re-serve these same Postgres rows, so going
+# to the store is one fewer process that has to be up: monitors still list
+# (with their full event history) while the daemon is stopped. The store
+# already degrades to empty on an unreachable DB — the `degraded`/`note`
+# fields below are how a client tells "nothing configured" apart from
+# "couldn't read it", and how it learns the daemon isn't running (a stored
+# `status` is the last state the daemon wrote, so it can read 'running' while
+# nothing is actually watching).
+#
+# Registered HERE, before the PwaStaticFiles mount at the bottom of this
+# module: that mount serves the PWA at "/" and swallows any unmatched path,
+# so a route registered after it would never be reached. Starlette matches in
+# registration order, so these win.
+
+_MONITORS_DEFAULT_EVENTS = 50
+_MONITORS_MAX_EVENTS = 200
+
+
+def _iso_or_none(value) -> str | None:
+    """Timestamps come back from psycopg as datetimes; a value that came out
+    of an event payload can already be a string. Accept both, never guess."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def _collapse(text, limit: int = 300) -> str:
+    """One whitespace-collapsed line, capped — event payloads carry email
+    subjects/snippets that can contain newlines and be arbitrarily long."""
+    return " ".join(str(text or "").split())[:limit]
+
+
+def _monitor_event_summary(payload: dict) -> str:
+    """A short human line for one run, from whatever the source actually put
+    in the payload. Each source in orchestrator/watchers/sources/ carries
+    different fields (gmail_imap: from/subject, web_page: snippet,
+    browser_dom: text) — this picks the most informative one that is really
+    there instead of assuming a single schema, and returns "" if none is."""
+    sender = _collapse(payload.get("from"), 120)
+    subject = _collapse(payload.get("subject"), 160)
+    if sender and subject:
+        return f"{sender}: {subject}"
+    if subject:
+        return subject
+    if sender:
+        return sender
+    for key in ("snippet", "text", "message", "summary", "title", "url"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return _collapse(value)
+    return ""
+
+
+def _monitor_event_title(payload: dict, fallback: str) -> str:
+    """A one-line title for one run. Source-specific so a Gmail monitor reads
+    as the mail it found rather than as a generic event."""
+    source = str(payload.get("source") or "").strip()
+    subject = _collapse(payload.get("subject"), 160)
+    url = _collapse(payload.get("url"), 200)
+    if source == "gmail_imap":
+        return subject or "New email"
+    if source == "web_page":
+        return f"Page changed: {url}" if url else "Page changed"
+    if source == "browser_dom":
+        return f"New item on {url}" if url else "New item"
+    return subject or source or fallback
+
+
+def _monitor_event_found(payload: dict) -> bool:
+    """Did this run surface something NEW?
+
+    A watcher_events row only ever exists because a source called emit(), and
+    every source emits ONLY on a real change — gmail_imap on a new message,
+    web_page when the page's text hash moved, browser_dom on a matching DOM
+    mutation. manager._on_event logs the event and dispatches the task in the
+    same breath, and nothing anywhere logs a "nothing happened" row, so for
+    the payloads this system actually writes TODAY the honest answer is
+    always True, and that is the documented best-effort default below.
+
+    This is not invented data, it is the store's own semantics read back: an
+    event in the table IS a run that found something. If a future source ever
+    writes a negative case it can say so explicitly — an explicit boolean
+    (found/new/changed) or a count/list wins over the default, so this keeps
+    working if the signal ever becomes explicit rather than implied.
+    """
+    for key in ("found", "new", "changed", "has_new", "is_new"):
+        value = payload.get(key)
+        if isinstance(value, bool):
+            return value
+    for key in ("new_count", "count", "new_items"):
+        value = payload.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            return value > 0
+        if isinstance(value, list):
+            return len(value) > 0
+    return True
+
+
+def _watcher_daemon_alive() -> bool:
+    """Whether the watcher daemon is listening on loopback (default port
+    8791; overridable via AANYA_WATCHER_PORT, the same variable the daemon
+    binds with). Used only to EXPLAIN the status field, never to read data —
+    and it can't do the reading anyway, since the store is the source of
+    truth. Never raises: a refused connection on loopback returns instantly,
+    and the timeout caps a hung daemon well under a second so it can never
+    turn a monitors read into a stall."""
+    import socket
+
+    host = "127.0.0.1"
+    try:
+        port = int(os.environ.get("AANYA_WATCHER_PORT", "8791"))
+    except ValueError:
+        port = 8791
+    try:
+        with socket.create_connection((host, port), timeout=0.5) as sock:
+            sock.settimeout(0.5)
+            sock.sendall(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            return b"200" in sock.recv(64)
+    except Exception:
+        return False
+
+
+def _monitor_view(row: dict, event_count: int, latest_payload: dict | None) -> dict:
+    """One monitor in the shape the desktop app consumes. `last_summary` is
+    the same human line as its newest event's `summary`, so the list and the
+    detail view can never disagree about what a monitor last found."""
+    return {
+        "id": int(row["id"]),
+        "name": row.get("name") or "",
+        "type": row.get("type") or "",
+        "status": row.get("status") or "",
+        "created_at": _iso_or_none(row.get("created_at")),
+        "last_event_at": _iso_or_none(row.get("last_event_at")),
+        "last_error": row.get("last_error") or None,
+        "event_count": int(event_count),
+        "last_summary": _monitor_event_summary(latest_payload or {}) or None,
+    }
+
+
+def _monitors_note(*, store_ok: bool, error: str | None, daemon_alive: bool) -> str | None:
+    """The explanatory field: None when everything is healthy, otherwise why
+    the answer may be empty or stale. A dead store wins over a dead daemon —
+    it is the more serious of the two."""
+    if not store_ok:
+        return (
+            "watcher store unreachable, so monitors could not be read: "
+            f"{error or 'unknown error'}"
+        )
+    if not daemon_alive:
+        port = os.environ.get("AANYA_WATCHER_PORT", "8791")
+        return (
+            f"watcher daemon is not reachable on 127.0.0.1:{port} — 'status' is the last "
+            "state it recorded and nothing is being watched until it is running again"
+        )
+    return None
+
+
+@app.get("/monitors", dependencies=[Depends(_require_auth)])
+def list_monitors() -> dict:
+    """aanya's monitors (the watchers system): what each one is and how much
+    it has found. Read-only, bearer-auth'd and user-scoped exactly like
+    GET /tasks, and never a 500 — an unreachable store or a stopped daemon
+    come back as an empty/complete list plus `degraded`/`note`."""
+    snapshot = watcher_store.monitors_snapshot()
+    daemon_alive = _watcher_daemon_alive()
+    monitors = [
+        _monitor_view(
+            row,
+            snapshot["event_counts"].get(int(row["id"]), 0),
+            snapshot["latest_events"].get(int(row["id"])),
+        )
+        for row in snapshot["watchers"]
+    ]
+    return {
+        "monitors": monitors,
+        "degraded": not snapshot["ok"],
+        "daemon": daemon_alive,
+        "note": _monitors_note(
+            store_ok=snapshot["ok"], error=snapshot.get("error"), daemon_alive=daemon_alive
+        ),
+    }
+
+
+@app.get("/monitors/{monitor_id}", dependencies=[Depends(_require_auth)])
+def get_monitor(monitor_id: int, limit: int = _MONITORS_DEFAULT_EVENTS) -> dict:
+    """One monitor plus its newest runs, newest first (`?limit=` overrides the
+    default 50, hard-capped at 200). An unknown id is a clean 404; an
+    unreachable store is still a 200 carrying an explanatory `note`, never a
+    500 and never a traceback."""
+    limit = max(1, min(int(limit), _MONITORS_MAX_EVENTS))
+    detail = watcher_store.monitor_detail(monitor_id, limit=limit)
+    if not detail["ok"]:
+        return {
+            "monitor": None,
+            "events": [],
+            "event_count": 0,
+            "degraded": True,
+            "daemon": _watcher_daemon_alive(),
+            "note": _monitors_note(store_ok=False, error=detail.get("error"), daemon_alive=True),
+        }
+    if not detail["found"]:
+        raise HTTPException(status_code=404, detail=f"no monitor '{monitor_id}'")
+
+    daemon_alive = _watcher_daemon_alive()
+    monitor = _monitor_view(
+        detail["watcher"],
+        detail["event_count"],
+        detail["events"][0]["payload"] if detail["events"] else None,
+    )
+    events = []
+    for ev in detail["events"]:
+        payload = ev.get("payload") or {}
+        events.append(
+            {
+                "id": int(ev["id"]),
+                "at": _iso_or_none(ev.get("created_at")),
+                "kind": str(payload.get("source") or detail["watcher"].get("type") or "event"),
+                "title": _monitor_event_title(payload, monitor["name"]),
+                "summary": _monitor_event_summary(payload),
+                "found": _monitor_event_found(payload),
+                # The payload the daemon writes today (see manager._on_event
+                # and the sources) records no task id — it logs the event and
+                # dispatches the task as two separate steps — so these stay
+                # null rather than being guessed from a title/timestamp match.
+                "task_id": None,
+                "task_status": None,
+            }
+        )
+    return {
+        "monitor": monitor,
+        "events": events,
+        "degraded": False,
+        "daemon": daemon_alive,
+        "note": _monitors_note(store_ok=True, error=None, daemon_alive=daemon_alive),
+    }
 
 
 def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
