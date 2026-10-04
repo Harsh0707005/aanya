@@ -253,7 +253,7 @@
     state.cmdLog.scope = null;
     state.cmdLog.ids.clear();
     setCmdNote('');
-    if (live) live.innerHTML = activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'activity');
+    if (live) live.innerHTML = activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'sparkle');
     const tasks = $('#activity-tasks');
     if (tasks) tasks.innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
     const title = $('#chat-title');
@@ -383,9 +383,14 @@
     $('#signin-create-arrow').innerHTML = Icons.chevron(15);
     $$('[data-chev]').forEach((el) => { el.innerHTML = Icons.chevronUp(14); });
     $('#top-banner-icon').innerHTML = Icons.alert(16);
-    $('#btn-activity').insertAdjacentHTML('afterbegin', Icons.activity());
+    // Same glyph family as #btn-sidebar-toggle (`Icons.sidebar`), mirrored by
+    // CSS for the right-hand panel — no analytics/chart glyph left in the chrome.
+    $('#btn-activity').insertAdjacentHTML('afterbegin', Icons.sidebar());
     $('#btn-sidebar-toggle').innerHTML = Icons.sidebar();
-    $('#btn-office').innerHTML = Icons.office();
+    // Harsh wants a visible label here, not an icon-only button.
+    const officeBtn = $('#btn-office');
+    officeBtn.textContent = 'Office';
+    officeBtn.setAttribute('aria-label', 'Office (⇧⌘O)');
     $('#office-send').innerHTML = Icons.send();
     $('#btn-send').innerHTML = Icons.send();
     $('#btn-stop').innerHTML = Icons.stop();
@@ -746,9 +751,7 @@
     $('#tab-tasks').addEventListener('click', () => setActivityTab('tasks'));
     $('#tab-files').addEventListener('click', () => setActivityTab('files'));
     $('#btn-sidebar-collapse').innerHTML = Icons.sidebar(16);
-    $('#btn-activity-collapse').innerHTML = Icons.sidebar(16);
     $('#btn-sidebar-collapse').addEventListener('click', () => toggleSidebar());
-    $('#btn-activity-collapse').addEventListener('click', () => toggleActivity());
 
     const input = $('#composer-input');
     input.addEventListener('input', () => {
@@ -1768,7 +1771,7 @@
     if (!opened) {
       const chips = document.createElement('div');
       chips.className = 'suggestion-chips';
-      const icons = [Icons.sparkle, Icons.activity, Icons.folder];
+      const icons = [Icons.sparkle, Icons.globe, Icons.folder];
       SUGGESTIONS.forEach((s, i) => {
         const b = document.createElement('button');
         b.type = 'button';
@@ -2980,11 +2983,11 @@
 
   function cmdEmptyHtml() {
     if (isDevLogs()) {
-      return activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'activity');
+      return activityEmpty('No activity yet', 'Steps aanya takes will stream in here.', 'sparkle');
     }
     return state.cmdLog.scope === 'server'
-      ? activityEmpty('Nothing yet', 'Server activity will appear here.', 'activity')
-      : activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'activity');
+      ? activityEmpty('Nothing yet', 'Server activity will appear here.', 'sparkle')
+      : activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'sparkle');
   }
 
   function renderScopeBar() {
@@ -3259,10 +3262,64 @@
     syncProcessingLabel();
   }
 
+  // ── Tasks panel ────────────────────────────────────────────────────────
+  // A running task can emit task_log several times a second. Every one of those
+  // used to re-append every card AND rebuild each card's body, which is what
+  // made this panel feel like it "refreshes harshly": identical DOM re-written
+  // dozens of times a second, plus node moves (which drop focus and :hover).
+  // Two guards fix that; the WebSocket stays the single source of truth:
+  //   1. taskSignals(t) is a signature of EXACTLY the fields a card displays.
+  //      An unchanged signature -> the card is not touched at all.
+  //   2. a card is only re-appended when the sort order actually changed —
+  //      appendChild() on a node already in place is still a remove+insert
+  //      (a mutation record, a lost :hover, and a blur if it held focus).
+  // Plus rAF coalescing, so a burst costs at most one render per frame.
+  function taskSignals(t) {
+    const dev = isDevMode();
+    const id = normalizeTaskId(t.id || t.task_id);
+    const status = (t.status || '').toLowerCase();
+    const sig = [
+      id,
+      t.title || id,
+      status,
+      t.fromHistory ? 'h' : '',
+      isTerminal(status) ? 'T' : 'n',
+      dev ? 'dev' : 'plain',
+    ];
+    if (dev) {
+      sig.push(stripAnsi(t.current_step || ''));
+      const acts = (t.recent_activity || []).slice(-20);
+      sig.push(String(acts.length));
+      for (const a of acts) {
+        const m = typeof a === 'string' ? a : (a.message || '');
+        sig.push(stripAnsi(m));
+      }
+    } else if (t.error) {
+      sig.push('e' + String(t.error));
+    } else if (isTerminal(status)) {
+      const text = String(t.result || '').trim();
+      sig.push('r' + (text.length > 500 ? text.slice(0, 500) + '…' : text));
+    } else {
+      // "Still working." + "Right now: <step>". recent_activity is NOT shown in
+      // the plain body, so a log-only event must leave the signature unchanged.
+      sig.push('w' + stripAnsi(t.current_step || ''));
+    }
+    return sig.join('\u0001');
+  }
+
+  let tasksRenderQueued = false;
+  function scheduleRenderTasks() {
+    if (tasksRenderQueued) return;
+    tasksRenderQueued = true;
+    requestAnimationFrame(() => {
+      tasksRenderQueued = false;
+      renderTasks();
+    });
+  }
+
   function renderTasks() {
     const box = $('#activity-tasks');
     if (!box) return;
-    const prevScroll = box.scrollTop;
     const list = [...state.tasks.values()].sort((a, b) => {
       const ae = a.elapsed_seconds || 0;
       const be = b.elapsed_seconds || 0;
@@ -3272,26 +3329,47 @@
       if (!box.querySelector('.activity-empty')) {
         box.innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
       }
+      box._order = [];
       return;
     }
     const empty = box.querySelector('.activity-empty');
+    let mutated = !!empty;
     if (empty) empty.remove();
+    const existing = new Map();
+    for (const card of box.querySelectorAll('.task-card')) existing.set(card.dataset.taskId, card);
+    const prevScroll = box.scrollTop;
     const keep = new Set();
+    const ids = [];
+    const nodes = [];
     for (const t of list) {
       const id = normalizeTaskId(t.id || t.task_id);
       if (!id) continue;
       keep.add(id);
-      let card = box.querySelector('.task-card[data-task-id="' + CSS.escape(id) + '"]');
-      if (card) updateTaskCard(card, t);
-      else card = taskCardEl(t);
-      // Appending an existing node moves it, so .open, scroll, and the
-      // head's click listener survive.
-      box.appendChild(card);
+      ids.push(id);
+      let card = existing.get(id);
+      if (card) {
+        if (updateTaskCard(card, t)) mutated = true;
+      } else {
+        card = taskCardEl(t);
+        existing.set(id, card);
+        mutated = true;
+      }
+      nodes.push(card);
     }
-    for (const card of [...box.querySelectorAll('.task-card')]) {
-      if (!keep.has(card.dataset.taskId)) card.remove();
+    for (const [id, card] of existing) {
+      if (!keep.has(id)) { card.remove(); mutated = true; }
     }
-    box.scrollTop = prevScroll;
+    // Reorder ONLY when the order genuinely changed. This preserves scroll, each
+    // card's expanded/collapsed state, focus, and the identity of the Cancel
+    // button (never destroyed or recreated under the pointer).
+    const prevOrder = box._order || [];
+    const sameOrder = prevOrder.length === ids.length && prevOrder.every((v, i) => v === ids[i]);
+    if (!sameOrder) {
+      for (const n of nodes) box.appendChild(n);
+      box._order = ids;
+      mutated = true;
+    }
+    if (mutated && box.scrollTop !== prevScroll) box.scrollTop = prevScroll;
   }
 
   function taskCardEl(t) {
@@ -3315,8 +3393,10 @@
   function updateTaskCard(card, t) {
     card._task = t;
     const id = card.dataset.taskId || normalizeTaskId(t.id || t.task_id);
+    let changed = false;
     const titleEl = card.querySelector('.tc-title');
-    if (titleEl) titleEl.textContent = t.title || id;
+    const wantTitle = t.title || id;
+    if (titleEl && titleEl.textContent !== wantTitle) { titleEl.textContent = wantTitle; changed = true; }
     const status = (t.status || '').toLowerCase();
     // A card seeded from persisted history (loadMessages) is only the last
     // status a conversation happened to record — the "t12" and "Create a new
@@ -3328,13 +3408,23 @@
     const provisional = !!t.fromHistory;
     const pill = card.querySelector('.status-pill');
     if (pill) {
-      pill.className = 'status-pill' + (status ? ' ' + status : '');
-      pill.textContent = (status || '?') + (provisional ? ' (last known)' : '');
+      const pillCls = 'status-pill' + (status ? ' ' + status : '');
+      const pillTxt = (status || '?') + (provisional ? ' (last known)' : '');
+      // Compare before writing: setting an attribute to its current value still
+      // emits a MutationRecord, and there is one pill per card.
+      if (pill.className !== pillCls) { pill.className = pillCls; changed = true; }
+      if (pill.textContent !== pillTxt) { pill.textContent = pillTxt; changed = true; }
     }
     const body = card.querySelector('.task-card-body');
-    if (!body) return;
-    if (isDevMode()) fillDevTaskBody(card, body, t);
-    else fillPlainTaskBody(body, t, id);
+    if (!body) return changed;
+    // Rebuild the body only when something it actually renders changed.
+    const sig = taskSignals(t);
+    if (card._sig !== sig) {
+      if (isDevMode()) fillDevTaskBody(card, body, t);
+      else fillPlainTaskBody(body, t, id);
+      card._sig = sig;
+      changed = true;
+    }
     const wantCancel = !isTerminal(status) && !provisional;
     let cancel = body.querySelector('.cancel-btn');
     if (wantCancel && !cancel) {
@@ -3344,9 +3434,12 @@
       cancel.textContent = 'Cancel';
       cancel.addEventListener('click', () => cancelTaskFromCard(card));
       body.appendChild(cancel);
+      changed = true;
     } else if (!wantCancel && cancel) {
       cancel.remove();
+      changed = true;
     }
+    return changed;
   }
 
   function fillDevTaskBody(card, body, t) {
@@ -3658,7 +3751,7 @@
       current_step: event.current_step || prev.current_step,
       recent_activity: prev.recent_activity || [],
     });
-    if (state.activityTab === 'tasks') renderTasks();
+    if (state.activityTab === 'tasks') scheduleRenderTasks();
   }
 
   // Local task ids (t1, t2, ...) are only unique within one server process
@@ -3730,7 +3823,7 @@
         t.recent_activity = t.recent_activity || [];
         t.recent_activity.push({ message: stripAnsi(ev.message || '') });
       }
-      if (state.activityTab === 'tasks') renderTasks();
+      if (state.activityTab === 'tasks') scheduleRenderTasks();
       return;
     }
     if (ev.type === 'task') {
@@ -4631,7 +4724,7 @@
   };
 
   // Init live empty state
-  $('#activity-live').innerHTML = activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'activity');
+  $('#activity-live').innerHTML = activityEmpty('Nothing yet', 'Commands aanya runs on your Mac will appear here.', 'sparkle');
   $('#activity-tasks').innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
 
   init().catch((err) => {

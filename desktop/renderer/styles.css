@@ -828,6 +828,9 @@ kbd {
   background: color-mix(in srgb, var(--bg) 86%, transparent);
   -webkit-app-region: drag;
   flex-shrink: 0;
+  /* Keep every header's own controls clear of #btn-activity, which floats
+     in this band whether or not the right panel is open. */
+  padding-right: 56px;
 }
 .chat-header > * { -webkit-app-region: no-drag; }
 /* The single reopen-sidebar control, shared by chat AND office mode: it is a
@@ -851,6 +854,28 @@ kbd {
 }
 #app > .sidebar-toggle:hover { background: var(--panel-2); color: var(--text); }
 #app.sidebar-collapsed > .sidebar-toggle { display: grid; }
+/* The ONE right-panel toggle (chat AND office mode). Unlike the sidebar control
+   it is always visible and pinned to the WINDOW's trailing edge, so it sits in
+   exactly the same place with the same face whether the panel is open or
+   collapsed — it never slides with the panel seam or swaps glyph. Same family,
+   size and hover treatment as the sidebar toggle; mirrored so the panel's
+   divider line reads on the right. z-index 5 mirrors the sidebar control and
+   stays under the monitors surface (z-index 30), which owns the same corner. */
+#app > .activity-toggle {
+  position: absolute;
+  top: 9px;
+  right: 16px;
+  z-index: 5;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  place-items: center;
+  color: var(--text-dim);
+  -webkit-app-region: no-drag;
+}
+#app > .activity-toggle:hover { background: var(--panel-2); color: var(--text); }
+#app > .activity-toggle svg { transform: scaleX(-1); }
 /* leave room for that control so both headers' titles start at the same x. */
 #app.sidebar-collapsed #chat .chat-header { padding-left: 124px; }
 .chat-title {
@@ -1706,6 +1731,7 @@ kbd {
   align-items: center;
   gap: 4px;
   padding: 0 10px;
+  padding-right: 56px;
   border-bottom: 1px solid var(--line-soft);
   flex-shrink: 0;
 }
@@ -2536,6 +2562,13 @@ kbd {
   font-size: 12px;
   border: 1px solid var(--line);
 }
+/* Chat-mode toggle reads "Office" instead of an icon (title/⇧⌘O kept). */
+#btn-office {
+  width: auto;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 550;
+}
 #btn-office.active { background: var(--panel-2); color: var(--text); }
 .office-body {
   flex: 1;
@@ -2891,8 +2924,6 @@ kbd {
   flex-shrink: 0;
 }
 .panel-collapse:hover { background: var(--panel-2); color: var(--text); }
-.panel-collapse.right svg { transform: scaleX(-1); }
-.activity-header .panel-collapse { margin-left: 2px; }
 
 .resize-handle {
   position: absolute;

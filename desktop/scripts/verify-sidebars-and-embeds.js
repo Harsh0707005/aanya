@@ -80,6 +80,9 @@ function seedProfile(env, stub, theme, win) {
     serverUrl: stub.url, token: L.STUB_TOKEN, theme, fontSize: 15,
     sidebarOpen: true, activityOpen: false, lastConversationId: null, mode: 'chat',
     layoutVersion: 1, window: { width: win.width, height: win.height },
+    // The Live tab is dev-mode gated (cccf523): the Clear-on-Live assertion below
+    // clicks #tab-live, so this harness has to seed the flag that makes it exist.
+    devMode: true,
   }, { replace: true });
   // Mark this version's walkthrough as already seen so its overlay can't sit on top of the UI.
   fs.writeFileSync(path.join(env.profile, 'walkthrough-state.json'),
@@ -105,24 +108,56 @@ async function startApp(env) {
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
     source: `(${function () {
       window.__paint = { shown: null, widths: [] };
-      document.addEventListener('DOMContentLoaded', () => {
-        const app = document.getElementById('app');
-        const snap = () => ({
-          sidebar: Math.round(document.getElementById('sidebar').getBoundingClientRect().width),
-          activity: Math.round(document.getElementById('activity').getBoundingClientRect().width),
-          cls: app.className,
-        });
-        const mo = new MutationObserver(() => {
-          if (!app.hidden && !window.__paint.shown) window.__paint.shown = snap();
-        });
-        mo.observe(app, { attributes: true, attributeFilter: ['hidden'] });
-        const t0 = performance.now();
-        const ro = new ResizeObserver(() => {
-          if (!app.hidden && performance.now() - t0 < 6000) window.__paint.widths.push(snap());
-        });
-        ro.observe(document.getElementById('sidebar'));
-        ro.observe(document.getElementById('activity'));
-      });
+      (function () {
+        var snap = function () {
+          var app = document.getElementById('app');
+          var sb = document.getElementById('sidebar');
+          var ac = document.getElementById('activity');
+          if (!app || !sb || !ac) return null;
+          return {
+            sidebar: Math.round(sb.getBoundingClientRect().width),
+            activity: Math.round(ac.getBoundingClientRect().width),
+            cls: app.className,
+          };
+        };
+        // Capture the FIRST state in which #app is visible. This used to be a
+        // MutationObserver attached at DOMContentLoaded watching the `hidden`
+        // attribute, but bootApp() reveals #app only after an awaited
+        // authStatus() IPC, so on a warm restart that reveal can land before
+        // DOMContentLoaded and the mutation was simply missed (`shown: null`,
+        // which is what these first-paint assertions were reporting). Polling
+        // per animation frame from document-start needs no documentElement and
+        // cannot miss the transition, however early it happens.
+        var done = false;
+        var t0 = performance.now();
+        var take = function () {
+          if (done) return true;
+          var app = document.getElementById('app');
+          if (app && !app.hidden) {
+            var st = snap();
+            if (st) { window.__paint.shown = st; done = true; return true; }
+          }
+          if (performance.now() - t0 > 20000) { done = true; return true; }
+          return false;
+        };
+        var tick = function () { if (!take()) requestAnimationFrame(tick); };
+        var startWidths = function () {
+          take();
+          var sb = document.getElementById('sidebar');
+          var ac = document.getElementById('activity');
+          if (!sb || !ac) return;
+          var t1 = performance.now();
+          var ro = new ResizeObserver(function () {
+            var app = document.getElementById('app');
+            if (app && !app.hidden && performance.now() - t1 < 6000) window.__paint.widths.push(snap());
+          });
+          ro.observe(sb);
+          ro.observe(ac);
+        };
+        requestAnimationFrame(tick);
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startWidths);
+        else startWidths();
+      })();
     }})()`,
   });
   await cdp.send('Page.reload', { ignoreCache: true });
@@ -678,7 +713,7 @@ async function scenarioLayout(env, stub, app, theme) {
   w = await widths();
   check(`[${T}] reopening restores the remembered width (${w.sidebar}px)`, w.sidebar === 268, w.sidebar);
   // ── collapse: right ──
-  await P.clickSel('#btn-activity-collapse');
+  await P.clickSel('#btn-activity');
   await settle();
   w = await widths();
   const hidR = await P.ev(() => getComputedStyle(document.getElementById('resize-activity')).display);
@@ -689,8 +724,46 @@ async function scenarioLayout(env, stub, app, theme) {
   w = await widths();
   const tabsLeft = await P.ev(() => document.querySelectorAll('.ftab').length);
   check(`[${T}] …and reopening it restores its width (${w.activity}px) with the open tab still there (${tabsLeft})`, w.activity === 330 && tabsLeft === 1, `${w.activity}px, ${tabsLeft} tabs`);
+  // ONE right-panel control that never moves or changes face (matching the left
+  // sidebar's single #btn-sidebar-toggle): the old in-panel #btn-activity-collapse
+  // is gone, and the surviving #btn-activity is a direct child of #app carrying the
+  // panel glyph, correctly mirrored, always visible.
+  const rpanel = await P.ev(() => {
+    const b = document.getElementById('btn-activity');
+    const r = b.getBoundingClientRect();
+    const svg = b.querySelector('svg');
+    return {
+      menuCount: document.querySelectorAll('.panel-collapse.right').length,
+      oldGone: !document.getElementById('btn-activity-collapse'),
+      parent: b.parentElement.id,
+      x: r.left, y: r.top, w: r.width, h: r.height,
+      display: getComputedStyle(b).display,
+      mirror: getComputedStyle(svg).transform,
+      paths: [...svg.querySelectorAll('path, rect')].map((q) => (q.tagName.toLowerCase() === 'rect' ? 'RECT' : q.getAttribute('d'))),
+      // The zigzag that Harsh objected to. monitors.js keeps one of its own (a
+      // different surface, not part of this change), so report both.
+      zigzagMine: [...document.querySelectorAll('#app svg path')].filter((q) => q.getAttribute('d') === 'M4 14h3l2-5 3 10 2-7h4' && !q.closest('.mon-nav-item') && !q.closest('#aanya-mon-surface') && !q.closest('.mon-head')).length,
+      zigzagOther: [...document.querySelectorAll('.mon-nav-item svg path, #aanya-mon-surface svg path')].filter((q) => q.getAttribute('d') === 'M4 14h3l2-5 3 10 2-7h4').length,
+    };
+  });
+  check(`[${T}] ONE right-panel toggle: #btn-activity-collapse removed, no .panel-collapse.right left`, rpanel.menuCount === 0 && rpanel.oldGone, JSON.stringify(rpanel));
+  check(`[${T}] it is a direct child of #app, so its slot is ${rpanel.x},${rpanel.y} in chat AND office mode`, rpanel.parent === 'app' && rpanel.display !== 'none', JSON.stringify(rpanel));
+  const sameGlyph = await P.ev(() => {
+    const sig = (el) => [...el.querySelectorAll('path, rect')].map((q) => q.tagName.toLowerCase() + ':' + (q.tagName.toLowerCase() === 'rect' ? 'divider' : q.getAttribute('d'))).sort().join('|');
+    return { activity: sig(document.querySelector('#btn-activity svg')), sidebar: sig(document.querySelector('#btn-sidebar-toggle svg')) };
+  });
+  check(`[${T}] it carries the sidebar/panel glyph (mirrored), not an analytics zigzag`, rpanel.mirror.indexOf('matrix(-1') === 0 && sameGlyph.activity === sameGlyph.sidebar && /path:M9 4v16/.test(sameGlyph.activity), JSON.stringify([rpanel.paths, sameGlyph]));
+  check(`[${T}] no analytics zigzag path left in the chrome this change owns (${rpanel.zigzagMine} hit(s))`, rpanel.zigzagMine === 0, rpanel.zigzagMine);
+  const rpanelOpen = { x: rpanel.x, y: rpanel.y, w: rpanel.w, h: rpanel.h };
+  await P.clickSel('#btn-activity');
+  await settle();
+  const rpanelShut = await P.ev(() => { const b = document.getElementById('btn-activity'); const r = b.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height, display: getComputedStyle(b).display }; });
+  check(`[${T}] …and it does NOT move when the panel collapses (${rpanelOpen.x},${rpanelOpen.y} -> ${rpanelShut.x},${rpanelShut.y})`,
+    rpanelShut.x === rpanelOpen.x && rpanelShut.y === rpanelOpen.y && rpanelShut.display !== 'none', JSON.stringify([rpanelOpen, rpanelShut]));
+  await P.clickSel('#btn-activity');
+  await settle();
   await P.clickSel('#btn-sidebar-collapse'); // both must not be needed together: collapse left again to test both-collapsed
-  await P.clickSel('#btn-activity-collapse');
+  await P.clickSel('#btn-activity');
   await settle();
   w = await widths();
   check(`[${T}] both sidebars can be collapsed at once (chat = ${w.chat}px of 1280)`, w.sidebar === 0 && w.activity === 0 && w.chat === 1280, JSON.stringify(w));
@@ -902,7 +975,7 @@ async function phaseSecondSize(env, stub, theme) {
   await shot(app.cdp, `sbx-23-collapsed-left-${SZ}-${T}`, `${SZ}: left sidebar collapsed`);
   await P.clickSel('#btn-sidebar-toggle');
   await L.sleep(450);
-  await P.clickSel('#btn-activity-collapse');
+  await P.clickSel('#btn-activity');
   await L.sleep(450);
   w = await widths(P);
   check(`[${T}] @${SZ}: right sidebar collapsed (${w.a}px), left back at its remembered ${w.s}px, persisted`, w.a === 0 && w.s === 300 && /activity-collapsed/.test(w.cls) && w.saved.activityOpen === false, JSON.stringify(w));
@@ -922,7 +995,7 @@ async function phaseSecondSize(env, stub, theme) {
   check(`[${T}] @${SZ}: AFTER RESTART both restored (${r.s}/${r.a}) and first paint already correct (widths seen: ${[...seen].join(', ')})`, r.s === 300 && r.a === 280 && r.paint && r.paint.shown && r.paint.shown.sidebar === 300 && r.paint.shown.activity === 280 && [...seen].every((k) => k === '300/280'), JSON.stringify(r));
   await openConversation(P, C1);
   await shot(app.cdp, `sbx-25-restored-${SZ}-${T}`, `${SZ}: restored after a real restart`);
-  await P.clickSel('#btn-activity-collapse');
+  await P.clickSel('#btn-activity');
   await L.sleep(450);
   await stopApp(env, app);
   app = await startApp(env);

@@ -80,6 +80,10 @@
   <div id="app" hidden>
     <button type="button" class="sidebar-toggle" id="btn-sidebar-toggle"
             title="Show sidebar" aria-label="Show sidebar"></button>
+    <button type="button" class="header-btn activity-toggle" id="btn-activity"
+            title="Activity (⇧⌘A)" aria-label="Toggle activity panel (⇧⌘A)">
+      <span id="activity-badge" class="badge" hidden>0</span>
+    </button>
     <aside id="sidebar">
       <div class="sidebar-header">
         <span class="wordmark">aanya</span>
@@ -117,10 +121,8 @@
       <div class="chat-header">
         <div class="chat-title" id="chat-title">aanya</div>
         <span class="processing-label" id="processing-label">aanya is working…</span>
-        <button type="button" class="header-btn" id="btn-office" title="Office (⇧⌘O)"></button>
-        <button type="button" class="header-btn" id="btn-activity" title="Activity (⇧⌘A)">
-          <span id="activity-badge" class="badge" hidden>0</span>
-        </button>
+        <button type="button" class="header-btn" id="btn-office" title="Office (⇧⌘O)"
+                aria-label="Office (⇧⌘O)">Office</button>
       </div>
       <div class="banner" id="top-banner" role="status">
         <span class="banner-icon" id="top-banner-icon" aria-hidden="true"></span>
@@ -189,7 +191,6 @@
           <button type="button" data-tab="files" id="tab-files" title="Files and images opened from the conversation">Opened<span class="tab-count" id="tab-files-count" hidden>0</span></button>
         </div>
         <button type="button" class="clear-btn" id="btn-clear-live">Clear</button>
-        <button type="button" class="panel-collapse right" id="btn-activity-collapse" title="Hide this panel (⇧⌘A)" aria-label="Hide this panel"></button>
       </div>
       <div class="scope-bar" id="scope-bar"></div>
       <div class="scope-note" id="scope-note" hidden></div>
