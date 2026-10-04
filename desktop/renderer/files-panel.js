@@ -8,10 +8,44 @@
  * only the DOM around them, wired to app.js through init() the same way
  * office.js is.
  *
- * Bytes come from the REAL path: window.aanya.filesFetch -> main.js files:fetch
- * -> GET /files/:id -> base64 data URL. Images and PDFs are turned into Blob
- * URLs (revoked on close); text is decoded and held as a string. The base64
- * string itself is dropped as soon as it has been converted.
+ * ── The two kinds of tab ─────────────────────────────────────────────────
+ *  • fileId mode — a SERVER attachment. Key: `${fileId}::${conversationId}`.
+ *    Bytes: window.aanya.filesFetch({fileId}) -> main.js files:fetch ->
+ *    GET /files/:id -> base64 data URL.
+ *  • path mode   — a LOCAL file opened by absolute path. Key:
+ *    AanyaViewer.pathTabKey(path) (NUL-prefixed, so it can never collide with a
+ *    fileId key). Bytes: window.aanya.filesFetch({path}) -> main.js files:fetch,
+ *    which stats and reads the real path.
+ *  Images/PDFs -> Blob URLs (revoked on close); text is decoded and held as a
+ *  string; the base64 itself is dropped as soon as it has been converted.
+ *
+ * ── PUBLIC API (window.AanyaFiles) ───────────────────────────────────────
+ * AanyaFiles.init(deps)                  wire the panel (app.js calls this once)
+ * AanyaFiles.open(item)         -> key|null
+ *     Open (or focus) a SERVER attachment. item: { fileId, conversationId,
+ *     filename, size, contentType, exchangeId, side, createdAt }.
+ * AanyaFiles.openPath(absPath, opts) -> key|null
+ *     Open (or focus) a LOCAL file in the panel and reveal it. `absPath` MUST
+ *     be absolute (POSIX "/…", or Windows "C:\…" / "\host\…"); anything else
+ *     is refused with null and nothing opens. Re-opening the same path focuses
+ *     the tab already open for it. opts (optional):
+ *        name   {string}  display name for the tab (default: the basename)
+ *        origin {string}  where it was referenced, shown in the origin row,
+ *                         e.g. "mentioned in aanya's reply"
+ *     Returns the tab key, or null on refusal. A missing / unreadable path, a
+ *     directory, or a file too big to preview all become a clear error or card
+ *     state — never a blank pane or an empty tab.
+ * AanyaFiles.closeAll() / reset()
+ *     closeAll and reset drop path tabs too. closeForConversation(id) only
+ *     closes SERVER tabs for that conversation: a path tab belongs to no
+ *     conversation, so it is deliberately left open.
+ * AanyaFiles.refresh() / openKeys() / count()
+ *     refresh() re-renders (call when the panel becomes visible). openKeys()
+ *     returns a Set of every open tab key, path keys included.
+ * AanyaFiles._debug { state, runtime, ensureActiveVisible }   test hooks
+ *
+ * The chat-message wiring that makes a path clickable lives in another file and
+ * only needs: AanyaFiles.openPath(absolutePath, { origin: '…' }).
  */
 (function (root) {
   'use strict';
@@ -28,6 +62,41 @@
   let ro = null;
 
   const $ = (id) => document.getElementById(id);
+
+  /** Basename of a local path, for a display name (keeps dotfiles intact). */
+  function pathName(p) {
+    const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : 'file';
+  }
+
+  /** The directory part of a local path, for the origin row / menu subtitle. */
+  function dirName(p) {
+    const s = String(p || '');
+    const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return i > 0 ? s.slice(0, i) : s;
+  }
+
+  /**
+   * main.js wraps an IPC failure as Error('AANYA_API_ERROR:{json}') (Electron
+   * keeps only `message` across invoke). Pull the human message back out so a
+   * path error reads plainly instead of dumping the encoded payload.
+   */
+  function decodeIpcError(err) {
+    const raw = err && typeof err.message === 'string' ? err.message : '';
+    // main.js may still hand back the JSON-encoded form (see serializeErr).
+    const m = raw.match(/AANYA_API_ERROR:([\s\S]+)$/);
+    if (m) {
+      try {
+        const p = JSON.parse(m[1]);
+        if (p && p.message) return String(p.message);
+      } catch { /* fall through to the wrapper strip */ }
+    }
+    // Electron wraps an invoke rejection as
+    //   Error invoking remote method '<channel>': <Name>: <message>
+    // — strip it so the panel shows only the human sentence main.js sent.
+    const stripped = raw.replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^[A-Za-z]+Error:\s*/, '');
+    return stripped || 'Could not load this file.';
+  }
 
   function icon(kind, size) {
     const fn = root.Icons[ICON_BY_KIND[kind] || 'fileGeneric'];
@@ -95,6 +164,30 @@
 
   // ── public API ────────────────────────────────────────────────────────
   /**
+   * Shared tail of open()/openPath(): adopt the reducer result, start the load
+   * (or re-point a reused tab), reveal the panel and return the key. `onReuse`
+   * runs only when an existing tab is being focused again.
+   */
+  function present(r, onReuse) {
+    ts = r.state;
+    for (const gone of r.evicted) {
+      disposeRuntime(gone.key);
+      deps.toast(`Closed “${gone.filename}” to keep the list short`);
+    }
+    if (r.created) {
+      runtime.set(r.key, freshRuntime());
+      load(r.key);
+    } else {
+      if (onReuse) onReuse();
+      const rt = runtime.get(r.key);
+      if (rt && rt.status === 'error') load(r.key);
+    }
+    deps.onNeedPanel();
+    renderAll();
+    return r.key;
+  }
+
+  /**
    * Open an item (or focus its existing tab).
    * item: { fileId, conversationId, filename, size, contentType, exchangeId, side, createdAt }
    */
@@ -110,15 +203,7 @@
       side: item.side || 'user',
       createdAt: item.createdAt || '',
     });
-    ts = r.state;
-    for (const gone of r.evicted) {
-      disposeRuntime(gone.key);
-      deps.toast(`Closed “${gone.filename}” to keep the list short`);
-    }
-    if (r.created) {
-      runtime.set(r.key, freshRuntime());
-      load(r.key);
-    } else {
+    return present(r, () => {
       // Same file, opened again from (possibly) a different message: keep the
       // tab, but point "Go to message" at where the user just clicked.
       patchTab(r.key, {
@@ -126,12 +211,27 @@
         side: item.side || tabByKey(r.key).side,
         createdAt: item.createdAt || tabByKey(r.key).createdAt,
       });
-      const rt = runtime.get(r.key);
-      if (rt && rt.status === 'error') load(r.key);
-    }
-    deps.onNeedPanel();
-    renderAll();
-    return r.key;
+    });
+  }
+
+  /**
+   * Open (or focus) a LOCAL file by ABSOLUTE path, previewed through the same
+   * viewer machinery as a server attachment. Returns the tab key, or null if the
+   * path is empty / not absolute (refused: we never guess at a relative path).
+   * See the API note at the top of this file.
+   */
+  function openPath(absPath, opts) {
+    const o = opts || {};
+    const p = typeof absPath === 'string' ? absPath.trim() : '';
+    if (!p || !V.isAbsolutePath(p)) return null;
+    const r = V.openPathTab(ts, {
+      path: p,
+      filename: (o.name && String(o.name).trim()) || pathName(p),
+      size: 0,
+      contentType: '',
+      origin: o.origin ? String(o.origin) : '',
+    });
+    return present(r);
   }
 
   function closeTabByKey(key) {
@@ -207,12 +307,15 @@
       rt.blobUrl = '';
     }
     try {
-      // A type that is a card from its name / declared type alone (a PDF, a zip,
-      // a HEIC…) needs no bytes to show one — don't download it (or, above the
-      // 25MB cap, pop main.js's Save dialog) just to draw a card. Only when
-      // there is nothing to go on (no extension, no type) do we look inside.
+      const isPath = tab.mode === 'path';
       const pre = V.resolveViewer({ filename: tab.filename, contentType: tab.contentType });
-      if (pre.kind === 'card' && (V.extOf(tab.filename) || tab.contentType)) {
+      // A SERVER file that is a card from its name / declared type alone (a PDF,
+      // a zip, a HEIC…) needs no bytes to show one — don't download it (or, above
+      // the 25MB cap, pop main.js's Save dialog) just to draw a card. A LOCAL path
+      // always fetches instead: that is what turns a missing / unreadable /
+      // directory path into an honest error rather than a card for a file that
+      // isn't there.
+      if (!isPath && pre.kind === 'card' && (V.extOf(tab.filename) || tab.contentType)) {
         rt.info = pre;
         rt.size = tab.size;
         rt.status = 'card';
@@ -220,7 +323,8 @@
         renderAll();
         return;
       }
-      const res = await root.aanya.filesFetch({ fileId: tab.fileId, filename: tab.filename });
+      const res = await root.aanya.filesFetch(
+        isPath ? { path: tab.path, filename: tab.filename } : { fileId: tab.fileId, filename: tab.filename });
       // The tab may have been closed (or re-loaded) while the bytes were in flight.
       if (runtime.get(key) !== rt || rt.token !== token) return;
       const filename = tab.filename && tab.filename !== 'file' ? tab.filename : (res.filename || 'file');
@@ -259,7 +363,7 @@
     } catch (err) {
       if (runtime.get(key) !== rt || rt.token !== token) return;
       rt.status = 'error';
-      rt.error = (err && err.message) || 'Could not load this file.';
+      rt.error = decodeIpcError(err);
     }
     renderAll();
   }
@@ -384,6 +488,11 @@
     els.listBtn.setAttribute('aria-expanded', 'false');
   }
 
+  /** The one-line subtitle for a tab: a conversation title, or a path's directory. */
+  function tabSubtitle(t) {
+    return t.mode === 'path' ? dirName(t.path) : deps.conversationTitle(t.conversationId);
+  }
+
   function renderMenu() {
     const frag = document.createDocumentFragment();
     for (const t of ts.tabs) {
@@ -396,7 +505,7 @@
       const ico = el('span', 'fmenu-ico');
       ico.innerHTML = icon(info.iconKind, 15);
       const txt = el('span', 'fmenu-txt');
-      txt.append(el('span', 'fmenu-name', t.filename), el('span', 'fmenu-sub', deps.conversationTitle(t.conversationId)));
+      txt.append(el('span', 'fmenu-name', t.filename), el('span', 'fmenu-sub', tabSubtitle(t)));
       b.append(ico, txt);
       b.addEventListener('click', () => { activate(t.key); closeMenu(); });
       const x = el('button', 'fmenu-x');
@@ -461,6 +570,7 @@
   }
 
   function renderOrigin(tab) {
+    if (tab.mode === 'path') return renderPathOrigin(tab);
     const row = el('div', 'fv-origin');
     const text = el('div', 'fv-origin-text');
     const title = deps.conversationTitle(tab.conversationId);
@@ -477,6 +587,25 @@
     jump.title = 'Switch to that conversation and highlight the message';
     jump.innerHTML = `${root.Icons.locate(13)}<span>Go to message</span>`;
     row.append(text, jump);
+    return row;
+  }
+
+  /**
+   * Origin row for a path tab: there is no conversation to jump back to, so show
+   * where the file lives (the full path is in the tooltip) plus the optional
+   * origin note the caller passed to openPath(). No "Go to message".
+   */
+  function renderPathOrigin(tab) {
+    const row = el('div', 'fv-origin');
+    const text = el('div', 'fv-origin-text');
+    const k = el('span', 'fv-origin-k', 'Path');
+    const name = el('span', 'fv-origin-conv', tab.filename);
+    name.title = tab.path;
+    const dir = dirName(tab.path);
+    const rest = el('span', 'fv-origin-rest', (tab.origin ? `${tab.origin} · ` : '') + dir);
+    rest.title = tab.path;
+    text.append(k, name, rest);
+    row.append(text);
     return row;
   }
 
@@ -515,7 +644,11 @@
       }
       left.append(tbButton('copy', 'Copy', root.Icons.copy(14), { title: 'Copy the whole file to the clipboard' }));
     }
-    right.append(tbButton('save', 'Save as…', root.Icons.download(14), { title: 'Save a copy of this file' }));
+    // A path tab IS the local file, so "Save as…" is meaningless there — it
+    // keeps only "Open".
+    if (tab.mode !== 'path') {
+      right.append(tbButton('save', 'Save as…', root.Icons.download(14), { title: 'Save a copy of this file' }));
+    }
     if (V.canOpenExternally(tab.filename)) {
       right.append(tbButton('open', 'Open', root.Icons.external(14), { title: 'Open in your default app' }));
     }
@@ -556,7 +689,8 @@
         const size = V.formatBytes(rt.size || tab.size);
         text = `At ${size} this is too large to preview here.`;
       }
-      const actions = [tbButton('save', 'Save as…', root.Icons.download(14), { primary: true })];
+      const actions = [];
+      if (tab.mode !== 'path') actions.push(tbButton('save', 'Save as…', root.Icons.download(14), { primary: true }));
       if (V.canOpenExternally(tab.filename)) actions.push(tbButton('open', 'Open in default app', root.Icons.external(14)));
       view.append(card({ iconKind: info.iconKind, title: info.label, text, actions }));
       return view;
@@ -612,9 +746,11 @@
     ico.innerHTML = icon(iconKind, 30);
     c.append(ico, el('div', 'fv-card-title', title));
     if (text) c.append(el('div', 'fv-card-text', text));
-    const row = el('div', 'fv-card-actions');
-    row.append(...actions);
-    c.append(row);
+    if (actions && actions.length) {
+      const row = el('div', 'fv-card-actions');
+      row.append(...actions);
+      c.append(row);
+    }
     return c;
   }
 
@@ -659,6 +795,7 @@
   }
 
   async function doSave(tab) {
+    if (tab.mode === 'path') return; // the file is already on disk (Save is hidden for path tabs)
     try {
       const r = await root.aanya.filesSave({ fileId: tab.fileId, filename: tab.filename });
       if (r && r.saved) deps.toast(`Saved ${V.safeFilename(tab.filename)}`);
@@ -669,7 +806,9 @@
 
   async function doOpen(tab) {
     try {
-      const r = await root.aanya.filesOpen({ fileId: tab.fileId, filename: tab.filename });
+      const r = tab.mode === 'path'
+        ? await root.aanya.filesOpen({ path: tab.path, filename: tab.filename })
+        : await root.aanya.filesOpen({ fileId: tab.fileId, filename: tab.filename });
       if (r && r.opened === false) {
         deps.toast(r.reason === 'not-allowed'
           ? 'That type of file can only be saved, not opened.'
@@ -681,7 +820,7 @@
   }
 
   root.AanyaFiles = {
-    init, open, closeAll, closeForConversation, reset, refresh, openKeys, count,
+    init, open, openPath, closeAll, closeForConversation, reset, refresh, openKeys, count,
     // Test/verification hooks (same idea as AanyaOffice._debug).
     _debug: {
       state: () => ts,

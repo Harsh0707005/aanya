@@ -343,6 +343,75 @@ function testImageMime() {
   pass('imageMime');
 }
 
+function testMimeForName() {
+  assert.strictEqual(V.mimeForName('a.txt'), 'text/plain');
+  assert.strictEqual(V.mimeForName('A.PDF'), 'application/pdf');
+  assert.strictEqual(V.mimeForName('x.png'), 'image/png');
+  assert.strictEqual(V.mimeForName('photo.JPEG'), 'image/jpeg');
+  assert.strictEqual(V.mimeForName('/tmp/dir/notes.md'), 'text/markdown');
+  assert.strictEqual(V.mimeForName('noext'), 'application/octet-stream');
+  assert.strictEqual(V.mimeForName(undefined), 'application/octet-stream');
+  pass('mimeForName: ext -> mime, path-aware, octet-stream fallback');
+}
+
+function testIsAbsolutePath() {
+  for (const p of ['/Users/x/a.txt', '/tmp/a', 'C:\\x\\a', 'C:/x/a', '\\\\srv\\share\\a']) {
+    assert.ok(V.isAbsolutePath(p), `${p} is absolute`);
+  }
+  for (const p of ['rel/a', './a', 'a.txt', '', null, undefined, '~', ' ']) {
+    assert.ok(!V.isAbsolutePath(p), `${JSON.stringify(p)} is not absolute`);
+  }
+  pass('isAbsolutePath: POSIX, drive-letter, UNC; rejects relative/empty/blank');
+}
+
+function testPathTabKeys() {
+  const k = V.pathTabKey('/Users/x/a.txt');
+  assert.ok(V.isPathKey(k));
+  assert.strictEqual(k, V.pathTabKey('/Users/x/a.txt'), 'stable per path');
+  assert.notStrictEqual(k, V.pathTabKey('/Users/x/a.txt '), 'distinct per path');
+  // Never collides with a fileId key — even an adversarial one containing '::'.
+  assert.ok(!V.isPathKey(V.tabKey('abc', 'c1')));
+  assert.ok(!V.isPathKey(V.tabKey('path:/x', 'a::b')));
+  assert.ok(!V.isPathKey(''));
+  assert.ok(!V.isPathKey(undefined));
+  pass('pathTabKey/isPathKey: namespaced, stable, can never equal a fileId key');
+}
+
+function testTabsOpenPath() {
+  let s = V.emptyTabs();
+  let r = V.openPathTab(s, { path: '/tmp/a.txt', filename: 'a.txt' });
+  assert.strictEqual(r.created, true);
+  assert.strictEqual(r.key, V.pathTabKey('/tmp/a.txt'));
+  assert.strictEqual(r.state.tabs[0].mode, 'path');
+  assert.strictEqual(r.state.tabs[0].conversationId, '');
+  s = r.state;
+  // Same path -> reuse; different path -> a new tab.
+  r = V.openPathTab(s, { path: '/tmp/a.txt' });
+  assert.strictEqual(r.created, false);
+  assert.strictEqual(r.state.tabs.length, 1);
+  r = V.openPathTab(r.state, { path: '/tmp/b.png', filename: 'b.png' });
+  assert.strictEqual(r.created, true);
+  assert.strictEqual(r.state.tabs.length, 2);
+  // A path tab and a fileId tab coexist without collision.
+  r = V.openTab(r.state, item('f1', 'c1'));
+  assert.strictEqual(r.state.tabs.length, 3);
+  // Closing a CONVERSATION must never close a path tab.
+  const closed = V.closeForConversation(r.state, 'c1');
+  assert.deepStrictEqual(closed.closed.map((t) => t.fileId), ['f1']);
+  assert.strictEqual(closed.state.tabs.length, 2);
+  assert.ok(closed.state.tabs.every((t) => t.mode === 'path'), 'path tabs survive closeForConversation');
+  // closeAll closes path tabs like any other.
+  assert.strictEqual(V.closeAll(closed.state).closed.length, 2);
+  // Cap eviction treats path tabs like any other tab.
+  let d = V.emptyTabs();
+  const max = 3;
+  for (let i = 0; i < max; i++) d = V.openPathTab(d, { path: `/tmp/f${i}.txt` }, { max }).state;
+  const e = V.openPathTab(d, { path: '/tmp/extra.txt' }, { max });
+  assert.strictEqual(e.state.tabs.length, max);
+  assert.deepStrictEqual(e.evicted.map((t) => t.path), ['/tmp/f0.txt'], 'LRU path tab evicted');
+  pass('openPathTab: reuse per path, coexists with fileId tabs, survives closeForConversation, cap + closeAll');
+}
+
 function testRendererUsesTheSameModule() {
   // No second copy of the logic: the renderer loads lib/viewer.js + lib/panel-layout.js directly.
   const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
@@ -359,7 +428,7 @@ function testRendererUsesTheSameModule() {
   assert.ok(srcs.length >= 6, 'found the script tags');
   const loaded = [];
   for (const src of srcs) {
-    if (/(^|\/)(office|app)\.js$/.test(src)) continue;
+    if (/(^|\/)(office|app|monitors)\.js$/.test(src)) continue; // these mount a DOM at load
     const file = path.join(__dirname, '..', 'renderer', src);
     vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: src });
     loaded.push(src);
@@ -397,6 +466,10 @@ try {
   testTabsCloseForConversation();
   testFileRef();
   testImageMime();
+  testMimeForName();
+  testIsAbsolutePath();
+  testPathTabKeys();
+  testTabsOpenPath();
   testRendererUsesTheSameModule();
   console.log(`\n${passed} passed`);
   process.exit(0);

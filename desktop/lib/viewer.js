@@ -217,6 +217,68 @@
     return OPEN_EXTERNALLY_EXTS.has(extOf(filename));
   }
 
+  // ── local-path tabs ─────────────────────────────────────────────────────
+  // A tab points either at a SERVER file (keyed by fileId + conversationId) or
+  // at a LOCAL absolute path (keyed by pathTabKey). The path key carries a NUL
+  // sentinel prefix so it can never collide with a `fileId::conversationId`
+  // key — a real server file id is never NUL-bearing.
+  const PATH_KEY_PREFIX = 'path\u0000';
+
+  /** The tab key for a local absolute path. */
+  function pathTabKey(absPath) {
+    return PATH_KEY_PREFIX + String(absPath == null ? '' : absPath);
+  }
+
+  /** True when a tab key came from pathTabKey (a local-path tab). */
+  function isPathKey(key) {
+    return typeof key === 'string' && key.slice(0, PATH_KEY_PREFIX.length) === PATH_KEY_PREFIX;
+  }
+
+  /** POSIX (/…), Windows drive (C:\ or C:/) or UNC (\\host) absolute path. */
+  function isAbsolutePath(p) {
+    const s = String(p == null ? '' : p);
+    return /^\//.test(s) || /^[a-zA-Z]:[\\/]/.test(s) || /^\\\\/.test(s);
+  }
+
+  // ext -> mime for a LOCAL file whose bytes we read ourselves (the server sends
+  // its own content-type; here there is nothing to ask). Only a fallback —
+  // resolveViewer decides the viewer from the extension first.
+  const MIME_BY_EXT = {
+    txt: 'text/plain', text: 'text/plain', log: 'text/plain', csv: 'text/csv',
+    tsv: 'text/tab-separated-values', md: 'text/markdown', markdown: 'text/markdown',
+    html: 'text/html', htm: 'text/html', css: 'text/css', xml: 'application/xml',
+    json: 'application/json', jsonc: 'application/json', yaml: 'application/x-yaml',
+    yml: 'application/x-yaml', toml: 'application/toml', ini: 'text/plain',
+    cfg: 'text/plain', env: 'text/plain',
+    js: 'text/javascript', mjs: 'text/javascript', cjs: 'text/javascript', jsx: 'text/jsx',
+    ts: 'text/typescript', tsx: 'text/tsx', py: 'text/x-python', rb: 'text/x-ruby',
+    go: 'text/x-go', rs: 'text/x-rust', java: 'text/x-java', c: 'text/x-c', h: 'text/x-c',
+    cpp: 'text/x-c++', cc: 'text/x-c++', cs: 'text/x-csharp', php: 'text/x-php',
+    swift: 'text/x-swift', kt: 'text/x-kotlin', sh: 'application/x-sh', bash: 'application/x-sh',
+    zsh: 'application/x-sh', sql: 'application/sql',
+    pdf: 'application/pdf',
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+    webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon',
+    avif: 'image/avif', apng: 'image/apng', tif: 'image/tiff', tiff: 'image/tiff',
+    heic: 'image/heic', heif: 'image/heif',
+    zip: 'application/zip', gz: 'application/gzip', tar: 'application/x-tar',
+    tgz: 'application/gzip', rar: 'application/vnd.rar', '7z': 'application/x-7z-compressed',
+    mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska',
+    mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', flac: 'audio/flac', ogg: 'audio/ogg',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    rtf: 'application/rtf', epub: 'application/epub+zip',
+  };
+
+  /** Best-effort mime for a filename — the fallback when there is no server content-type. */
+  function mimeForName(name) {
+    return MIME_BY_EXT[extOf(name)] || 'application/octet-stream';
+  }
+
   // ── bytes / text ────────────────────────────────────────────────────────
   /** 'data:<mime>[;params];base64,<payload>' -> { mime, base64 } (or null). */
   function parseDataUrl(dataUrl) {
@@ -280,8 +342,7 @@
    * tab is evicted so the strip and the memory held by previews stay bounded.
    * @returns {{state, key, created:boolean, evicted:Tab[]}}
    */
-  function openTab(state, item, { max = MAX_TABS } = {}) {
-    const key = tabKey(item.fileId, item.conversationId);
+  function insertTab(state, key, item, max) {
     const clock = state.clock + 1;
     const existing = state.tabs.find((t) => t.key === key);
     if (existing) {
@@ -306,6 +367,21 @@
       tabs = tabs.filter((t) => t.key !== oldest.key);
     }
     return { state: { tabs, activeKey: key, clock }, key, created: true, evicted };
+  }
+
+  /** Open (or re-activate) a SERVER file. Same file + conversation reuses its tab. */
+  function openTab(state, item, { max = MAX_TABS } = {}) {
+    return insertTab(state, tabKey(item.fileId, item.conversationId), { mode: 'file', ...item }, max);
+  }
+
+  /**
+   * Open (or re-activate) a LOCAL absolute path through the SAME reducer, keyed by
+   * pathTabKey(path): a path tab never collides with a fileId tab, and re-opening
+   * the same path focuses the tab already there. `item.path` is required;
+   * `item.filename` is the display name; it belongs to no conversation.
+   */
+  function openPathTab(state, item, { max = MAX_TABS } = {}) {
+    return insertTab(state, pathTabKey(item.path), { mode: 'path', conversationId: '', ...item }, max);
   }
 
   function activateTab(state, key) {
@@ -347,7 +423,9 @@
 
   /** Drop every tab belonging to a conversation (e.g. it was deleted). */
   function closeForConversation(state, conversationId) {
-    const doomed = state.tabs.filter((t) => t.conversationId === conversationId);
+    // A path tab belongs to no conversation: closing a conversation must never
+    // close a file the user opened straight from disk.
+    const doomed = state.tabs.filter((t) => t.mode !== 'path' && t.conversationId === conversationId);
     if (!doomed.length) return { state, closed: [] };
     let s = state;
     for (const t of doomed) s = closeTab(s, t.key).state;
@@ -361,6 +439,10 @@
     extOf,
     parseFileRef,
     imageMime,
+    mimeForName,
+    isAbsolutePath,
+    pathTabKey,
+    isPathKey,
     resolveViewer,
     isTextKind,
     formatBytes,
@@ -372,6 +454,7 @@
     emptyTabs,
     tabKey,
     openTab,
+    openPathTab,
     activateTab,
     closeTab,
     closeAll,

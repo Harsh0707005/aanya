@@ -1082,7 +1082,56 @@ function registerIpc() {
     return { buf, contentType, filename };
   }
 
+  /**
+   * Read a LOCAL file for a path-opened preview tab (renderer's
+   * AanyaFiles.openPath). Unlike downloadFile there is no server here: we stat
+   * and read the exact path the renderer asked for, so every failure mode gets a
+   * clear, human message the panel can show instead of a blank pane.
+   */
+  const LOCAL_PREVIEW_MAX = 25 * 1024 * 1024;
+
+  function localPathError(message, raw) {
+    return serializeErr(new ApiError({ kind: 'http', message, raw: raw || '' }));
+  }
+
+  /** Stat a path the renderer asked to open, refusing dirs/specials with a clear reason. */
+  function statLocalPath(absPath) {
+    if (typeof absPath !== 'string' || !absPath) throw localPathError('No file path was given.', 'bad-path');
+    if (absPath.indexOf('\u0000') !== -1) throw localPathError('That path isn\u2019t valid.', 'bad-path');
+    let st;
+    try {
+      st = fs.statSync(absPath);
+    } catch (err) {
+      const code = err && err.code;
+      if (code === 'ENOENT') throw localPathError('That file doesn\u2019t exist any more.', code);
+      if (code === 'ENOTDIR') throw localPathError('Part of that path isn\u2019t a folder.', code);
+      if (code === 'EACCES' || code === 'EPERM') throw localPathError('That file can\u2019t be read (permission denied).', code);
+      throw localPathError(`Couldn\u2019t open that path${code ? ` (${code})` : ''}.`, code || (err && err.message));
+    }
+    if (st.isDirectory()) throw localPathError('That path is a folder, not a file.', 'EISDIR');
+    if (!st.isFile()) throw localPathError('That path isn\u2019t a regular file.', 'not-a-file');
+    return st;
+  }
+
   ipcMain.handle('files:fetch', async (_e, payload) => {
+    if (payload && typeof payload.path === 'string' && payload.path) {
+      const st = await statLocalPath(payload.path);
+      const filename = path.basename(payload.path) || 'file';
+      // A big local file is never read into memory just to preview it.
+      if (st.size > LOCAL_PREVIEW_MAX) return { tooLarge: true, filename, size: st.size, local: true };
+      let buf;
+      try {
+        buf = fs.readFileSync(payload.path);
+      } catch (err) {
+        const code = err && err.code;
+        throw localPathError('That file can\u2019t be read (permission denied).', code || String(err && err.message));
+      }
+      const contentType = viewerLib.mimeForName(filename);
+      return {
+        dataUrl: `data:${contentType};base64,${buf.toString('base64')}`,
+        filename, contentType, size: buf.length, local: true,
+      };
+    }
     if (!payload || typeof payload.fileId !== 'string') throw new Error('fileId required');
     const MAX = 25 * 1024 * 1024;
     const { buf, contentType, filename } = await downloadFile(payload.fileId);
@@ -1117,6 +1166,14 @@ function registerIpc() {
   // OS maps its extension to can run code, so everything else stays Save-only.
   // The allowlist is enforced HERE, not trusted from the renderer.
   ipcMain.handle('files:open', async (_e, payload) => {
+    if (payload && typeof payload.path === 'string' && payload.path) {
+      await statLocalPath(payload.path);
+      const name = viewerLib.safeFilename(payload.filename || path.basename(payload.path));
+      if (!viewerLib.canOpenExternally(name)) return { opened: false, reason: 'not-allowed' };
+      const err = await shell.openPath(payload.path);
+      if (err) return { opened: false, reason: 'os-error', message: err };
+      return { opened: true, path: payload.path };
+    }
     if (!payload || typeof payload.fileId !== 'string') throw new Error('fileId required');
     const { buf, filename } = await downloadFile(payload.fileId);
     const name = viewerLib.safeFilename(payload.filename || filename);

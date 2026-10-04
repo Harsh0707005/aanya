@@ -1,0 +1,228 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Verifies AanyaFiles.openPath — previewing a LOCAL file in the right "Opened"
+ * panel — end to end against the REAL Electron app on an ISOLATED profile, plus
+ * a regression check that the existing fileId (server attachment) mode still
+ * works. Nothing about filesFetch is mocked: the app really calls main.js
+ * files:fetch, which really stats/reads the path on disk.
+ *
+ *   node scripts/verify-files-panel-paths.js [--port 9369] [--stub-port 8794] [--out DIR]
+ *
+ * Isolation: CFFIXED_USER_HOME = <absolute temp dir> (see verify-sidebars-and-embeds.js).
+ * Cases: text, png, pdf, missing path, a directory, a relative path (refused),
+ * tab reuse, and the close semantics for path tabs.
+ *
+ * scripts/** is excluded from the build, so this never ships.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const L = require('./lib-verify');
+
+const DESKTOP_DIR = path.join(__dirname, '..');
+const arg = (name, fallback) => {
+  const i = process.argv.indexOf(`--${name}`);
+  return i === -1 ? fallback : process.argv[i + 1];
+};
+const PORT = Number(arg('port', 9369));
+const STUB_PORT = Number(arg('stub-port', 8794));
+const OUT = path.resolve(arg('out', fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-pv-out-'))) );
+const ELECTRON = path.join(DESKTOP_DIR, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron');
+const PKG_VERSION = require('../package.json').version;
+const SETTLE = Number(arg('settle', 1000));
+
+const results = [];
+function check(name, cond, detail) {
+  const ok = !!cond;
+  results.push({ name, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${!ok && detail !== undefined ? `  -> ${detail}` : ''}`);
+  return ok;
+}
+const log = (m) => console.log(`  ${m}`);
+
+async function main() {
+  fs.mkdirSync(OUT, { recursive: true });
+  const stub = await L.startStub(STUB_PORT);
+
+  // Real files on disk. PNG/PDF bytes are the stub's own fixtures, so they are
+  // genuine files too — not just served bytes.
+  const filesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-pv-files-'));
+  const txtPath = path.join(filesDir, 'hello.txt');
+  const pngPath = path.join(filesDir, 'chart.png');
+  const pdfPath = path.join(filesDir, 'report.pdf');
+  const dirPath = fs.mkdtempSync(path.join(filesDir, 'a-folder-'));
+  const missingPath = path.join(filesDir, 'nope-missing.txt');
+  fs.writeFileSync(txtPath, 'Hello from a local file.\nSecond line here.\nThird.\n');
+  fs.writeFileSync(pngPath, stub.fx['f-chart'].body);
+  fs.writeFileSync(pdfPath, stub.fx['f-report'].body);
+  log(`fixtures: ${filesDir}`);
+
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-pv-home-')));
+  const profile = path.join(home, 'Library', 'Application Support', 'aanya-dev');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({
+    serverUrl: stub.url, token: L.STUB_TOKEN, theme: 'dark', fontSize: 15,
+    sidebarOpen: true, activityOpen: true, lastConversationId: null, mode: 'chat',
+    layoutVersion: 1, window: { width: 1280, height: 860 },
+  }, null, 2));
+  fs.writeFileSync(path.join(profile, 'walkthrough-state.json'),
+    JSON.stringify({ schema: 1, previousVersion: PKG_VERSION, seen: { [PKG_VERSION]: 'completed' } }));
+
+  const app = L.launchApp({ electronBin: ELECTRON, desktopDir: DESKTOP_DIR, home, port: PORT, logFile: path.join(home, 'app.log') });
+  let target;
+  try {
+    target = await L.waitForTarget(PORT);
+  } catch (err) { try { app.kill('SIGKILL'); } catch { /* ignore */ } await stub.close(); throw err; }
+  const ws = await L.connect(target.webSocketDebuggerUrl);
+  const cdp = L.makeCdp(ws);
+
+  const snap = () => cdp.evaluate(() => {
+    const pane = document.getElementById('files-pane');
+    const root = pane && pane.querySelector('.fv');
+    const img = pane && pane.querySelector('img.fv-img');
+    const st = window.AanyaFiles._debug.state();
+    const rt = window.AanyaFiles._debug.runtime();
+    const r = rt.get(st.activeKey) || {};
+    const q = (sel) => (pane && pane.querySelector(sel) ? pane.querySelector(sel).textContent.replace(/\s+/g, ' ').trim() : '');
+    return {
+      activeKey: st.activeKey,
+      tabs: st.tabs.map((t) => ({ mode: t.mode, path: t.path, filename: t.filename })),
+      count: window.AanyaFiles.count(),
+      kind: root ? root.dataset.kind : null,
+      text: pane ? pane.textContent.replace(/\s+/g, ' ').trim().slice(0, 240) : '',
+      hasImg: !!img,
+      imgW: img ? img.naturalWidth : 0,
+      imgH: img ? img.naturalHeight : 0,
+      imgSrc: img ? String(img.src).slice(0, 5) : '',
+      status: r.status, error: r.error, infoKind: r.info && r.info.kind, reason: r.reason,
+      origin: q('.fv-origin'),
+      head: q('.fv-name'),
+      save: pane ? pane.querySelectorAll('[data-act="save"]').length : -1,
+      openEx: pane ? pane.querySelectorAll('[data-act="open"]').length : -1,
+    };
+  });
+  const openPath = (p, o) => cdp.evaluate((a) => window.AanyaFiles.openPath(a.p, a.o), { p, o: o || {} });
+  const openFile = (payload) => cdp.evaluate((a) => window.AanyaFiles.open(a), payload);
+  const settle = () => L.sleep(SETTLE);
+  const shot = async (name) => {
+    try {
+      const r = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(OUT, name), Buffer.from(r.data, 'base64'));
+    } catch (e) { log(`screenshot ${name} failed: ${e.message}`); }
+  };
+  const waitImg = async () => {
+    for (let i = 0; i < 50; i++) { const q = await snap(); if (q.imgW > 0) return q; await L.sleep(100); }
+    return snap();
+  };
+
+  let ready = false;
+  for (let i = 0; i < 80 && !ready; i++) {
+    ready = await cdp.evaluate(() => !!(window.AanyaFiles && window.AanyaFiles.openPath && document.getElementById('files-pane')));
+    if (!ready) await L.sleep(250);
+  }
+  check('panel + AanyaFiles.openPath ready in the real renderer', ready);
+
+  // ── 1. text ──
+  const k1 = await openPath(txtPath, { origin: 'mentioned in a reply' });
+  await settle();
+  let s = await snap();
+  check('text: openPath returns the path key', typeof k1 === 'string' && k1.indexOf('path\u0000') === 0, String(k1));
+  check('text: rendered as a text view', s.status === 'ready' && s.infoKind === 'text' && s.kind === 'text', JSON.stringify({ status: s.status, kind: s.infoKind }));
+  check('text: shows the real file contents', /Hello from a local file/.test(s.text) && /Second line here/.test(s.text), s.text);
+  check('text: origin row marks a local path + the note (no jump)', /Path/.test(s.origin) && /mentioned in a reply/.test(s.origin), s.origin);
+  await shot('01-text.png');
+
+  // ── 2. png ──
+  await openPath(pngPath);
+  await settle();
+  s = await waitImg();
+  check('png: rendered as an image from a blob URL with real pixels', s.status === 'ready' && s.infoKind === 'image' && s.hasImg && s.imgSrc === 'blob:' && s.imgW > 0 && s.imgH > 0, JSON.stringify({ kind: s.infoKind, hasImg: s.hasImg, w: s.imgW, h: s.imgH, src: s.imgSrc }));
+  await shot('02-png.png');
+
+  // ── 3. pdf ──
+  await openPath(pdfPath);
+  await settle();
+  s = await snap();
+  check('pdf: no inline viewer -> a card, never a blank pane', s.status === 'card' && s.kind === 'card' && /PDF document/.test(s.text), JSON.stringify({ status: s.status, text: s.text.slice(0, 90) }));
+  check('pdf: card offers Open but not Save (it is already on disk)', s.openEx >= 1 && s.save === 0, JSON.stringify({ open: s.openEx, save: s.save }));
+  await shot('03-pdf.png');
+
+  // ── 4. missing ──
+  await openPath(missingPath);
+  await settle();
+  s = await snap();
+  check('missing: a clear error state, not an empty tab', s.status === 'error' && /exist/i.test(s.error || ''), JSON.stringify({ status: s.status, error: s.error }));
+  check('missing: message is the plain sentence, no Electron IPC wrapper', !/remote method/i.test(s.error || '') && !/AANYA_API_ERROR/.test(s.error || ''), s.error);
+  await shot('04-missing.png');
+
+  // ── 5. directory ──
+  await openPath(dirPath);
+  await settle();
+  s = await snap();
+  check('directory: refused with an honest message', s.status === 'error' && /folder/i.test(s.error || ''), JSON.stringify({ status: s.status, error: s.error }));
+
+  // ── 5b. unreadable (permission denied) ──
+  const noReadPath = path.join(filesDir, 'secret.txt');
+  fs.writeFileSync(noReadPath, 'top secret\n');
+  fs.chmodSync(noReadPath, 0o000);
+  await openPath(noReadPath);
+  await settle();
+  s = await snap();
+  check('unreadable: permission-denied error, not a blank pane', s.status === 'error' && /read|permission/i.test(s.error || ''), JSON.stringify({ status: s.status, error: s.error }));
+
+  // ── 5c. too large to preview (over the 25MB cap) ──
+  const bigPath = path.join(filesDir, 'big.txt');
+  fs.writeFileSync(bigPath, Buffer.alloc(26 * 1024 * 1024, 0x61));
+  await openPath(bigPath);
+  await settle();
+  s = await snap();
+  check('too large: a card, never read into memory and never a blank pane', s.status === 'card' && s.reason === 'too-large', JSON.stringify({ status: s.status, reason: s.reason }));
+  fs.chmodSync(noReadPath, 0o600);
+
+  // ── 6. relative path is refused outright ──
+  const kRel = await openPath('relative/foo.txt');
+  check('relative path: refused (null), nothing opened', kRel === null, String(kRel));
+
+  // ── 7. reuse ──
+  const before = (await snap()).count;
+  const kAgain = await openPath(txtPath);
+  await settle();
+  s = await snap();
+  check('re-opening the same path focuses its tab (no duplicate)', kAgain === k1 && s.count === before && s.activeKey === k1, JSON.stringify({ kAgain, before, now: s.count }));
+
+  // ── 8. existing fileId (server attachment) mode still works ──
+  const kFile = await openFile({ fileId: 'f-chart', conversationId: 'c1', filename: 'chart.png', size: 0 });
+  await settle();
+  s = await waitImg();
+  check('fileId mode: a server image still previews', s.activeKey === kFile && s.status === 'ready' && s.infoKind === 'image' && s.imgW > 0, JSON.stringify({ k: kFile, status: s.status, kind: s.infoKind, w: s.imgW }));
+  const kFileTxt = await openFile({ fileId: 'f-notes', conversationId: 'c1', filename: 'notes.md', size: 0 });
+  await settle();
+  s = await snap();
+  check('fileId mode: markdown still renders through the same machinery', s.activeKey === kFileTxt && s.status === 'ready' && s.infoKind === 'markdown', JSON.stringify({ status: s.status, kind: s.infoKind }));
+  await shot('05-fileid-regression.png');
+
+  // ── 9. close semantics ──
+  const closed = await cdp.evaluate(() => {
+    window.AanyaFiles.closeForConversation('c1');
+    return { after: window.AanyaFiles.count(), keys: [...window.AanyaFiles.openKeys()] };
+  });
+  const pathLeft = closed.keys.filter((k) => k.indexOf('path\u0000') === 0).length;
+  check('closeForConversation drops the conversation tab but KEEPS path tabs', pathLeft >= 1 && closed.keys.indexOf(kFile) === -1, JSON.stringify(closed).slice(0, 200));
+  const afterAll = await cdp.evaluate(() => { window.AanyaFiles.closeAll(); return window.AanyaFiles.count(); });
+  check('closeAll closes path tabs too', afterAll === 0, String(afterAll));
+
+  const how = await L.quitApp(app, PORT, profile);
+  await stub.close();
+  log(`app quit: ${how}`);
+  log(`screenshots: ${OUT}`);
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  try { ws.terminate(); } catch { /* ignore */ }
+  process.exit(failed.length ? 1 : 0);
+}
+
+main().catch((err) => { console.error('ERROR', err && err.stack ? err.stack : err); process.exit(1); });
