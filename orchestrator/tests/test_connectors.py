@@ -419,6 +419,110 @@ def test_one_failing_probe_does_not_sink_the_list(client, monkeypatch):
     assert "disk fell over" in trello["status_detail"]
 
 
+_FAKE_GOOGLE_CREDS = {
+    "client_id": "unit-test-client",
+    "client_secret": "unit-test-secret",
+    "redirect_uri": "http://localhost/callback",
+}
+
+
+def test_account_email_is_identity():
+    accounts = connectors._safe_accounts_from_list(
+        [{"account_name": "personal", "email": "ada@example.com", "authenticated": True}],
+        authed_key="authenticated",
+    )
+    assert accounts == [
+        {
+            "name": "personal",
+            "identity": "ada@example.com",
+            "state": "ok",
+            "detail": None,
+        }
+    ]
+
+
+def test_account_login_is_identity():
+    accounts = connectors._safe_accounts_from_list(
+        [{"account_name": "work", "login": "Harsh0707005"}]
+    )
+    assert accounts[0]["identity"] == "Harsh0707005"
+    assert accounts[0]["name"] == "work"
+
+
+def test_long_identity_fallbacks_are_dropped():
+    long = "x" * 81
+    for key in ("email", "login", "username"):
+        accounts = connectors._safe_accounts_from_list(
+            [{"account_name": "a", key: long}]
+        )
+        assert accounts[0]["identity"] is None, key
+
+
+def test_google_list_accounts_uses_cached_email_without_network(monkeypatch):
+    import orchestrator.tools.google_integration as gi
+
+    monkeypatch.setattr(gi, "_discover_logged_in_accounts", lambda: ["personal"])
+    monkeypatch.setattr(
+        gi,
+        "_load_cached_tokens",
+        lambda _name: {
+            "access_token": "tok",
+            "refresh_token": "ref",
+            "expires_at": time.time() + 3600,
+            "email": "ada@example.com",
+        },
+    )
+
+    def _network(*_a, **_k):
+        raise AssertionError("network call")
+
+    monkeypatch.setattr(gi, "_http_json", _network)
+    monkeypatch.setattr(gi, "_get_access_token", _network)
+    result = gi._list_accounts(_FAKE_GOOGLE_CREDS)
+    assert result["accounts"][0]["email"] == "ada@example.com"
+    assert result["accounts"][0]["account_name"] == "personal"
+
+
+def test_google_list_accounts_lookup_failure_leaves_email_none(monkeypatch):
+    import orchestrator.tools.google_integration as gi
+
+    monkeypatch.setattr(gi, "_discover_logged_in_accounts", lambda: ["personal"])
+    monkeypatch.setattr(
+        gi,
+        "_load_cached_tokens",
+        lambda _name: {
+            "access_token": "tok",
+            "expires_at": time.time() + 3600,
+        },
+    )
+
+    def _fail(*_a, **_k):
+        raise RuntimeError("lookup failed")
+
+    monkeypatch.setattr(gi, "_get_access_token", lambda *_a, **_k: "tok")
+    monkeypatch.setattr(gi, "_http_json", _fail)
+    result = gi._list_accounts(_FAKE_GOOGLE_CREDS)
+    assert result["count"] == 1
+    assert result["accounts"][0]["email"] is None
+
+
+def test_github_list_accounts_user_failure_omits_identity(monkeypatch):
+    import orchestrator.tools.github_integration as gh
+
+    monkeypatch.setattr(gh, "_discover_accounts", lambda environ=None: ["work"])
+    monkeypatch.setenv("GITHUB_WORK_TOKEN", "ghp_unit_test_token")
+
+    def _fail(*_a, **_k):
+        raise gh.requests.RequestException("down")
+
+    monkeypatch.setattr(gh.requests, "get", _fail)
+    result = gh._list_accounts()
+    assert result["count"] == 1
+    assert result["accounts"][0]["account_name"] == "work"
+    assert "identity" not in result["accounts"][0]
+    assert "ghp_unit_test_token" not in json.dumps(result)
+
+
 def test_slow_probe_is_bounded(client, monkeypatch):
     def slow(_spec):
         time.sleep(2)

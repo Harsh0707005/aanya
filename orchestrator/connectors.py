@@ -956,7 +956,14 @@ def _safe_accounts_from_list(items: Any, *, authed_key: str | None = None) -> li
         name = item.get("account_name") or item.get("name") or item.get("label")
         if not name:
             continue
-        identity = item.get("identity") or item.get("region") or item.get("user_id")
+        identity = (
+            item.get("identity")
+            or item.get("email")
+            or item.get("login")
+            or item.get("username")
+            or item.get("region")
+            or item.get("user_id")
+        )
         if authed_key and authed_key in item:
             authed = bool(item.get(authed_key))
             state = "ok" if authed else "expired"

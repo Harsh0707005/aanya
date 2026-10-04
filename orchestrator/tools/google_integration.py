@@ -330,6 +330,13 @@ def _store_token(account_name: str, token_payload: dict[str, Any]) -> str:
             entry["refresh_token"] = prior["refresh_token"]
     if token_payload.get("scope"):
         entry["scope"] = token_payload["scope"]
+    # Keep a previously resolved address across refreshes so list_accounts
+    # stays a cache read.
+    email = token_payload.get("email")
+    if not (isinstance(email, str) and email.strip()):
+        email = (_load_cached_tokens(account_name) or {}).get("email")
+    if isinstance(email, str) and email.strip():
+        entry["email"] = email.strip()
     _persist_tokens(account_name, entry)
     return entry["access_token"]
 
@@ -763,6 +770,11 @@ def _complete_headless_login(
     except Exception as exc:  # noqa: BLE001 — linking succeeded; profile is best-effort
         note = f"linked, but could not fetch profile: {exc}"
 
+    # This helper is shared with Classroom, whose tokens live in another
+    # directory. Only the Gmail/Calendar cache is this module's to write.
+    if token_dir == _TOKEN_DIR:
+        _persist_account_email(name, email)
+
     # After store(), the token file (or in-memory merge) holds the refresh token.
     # For google_integration/classroom, store writes under token_dir via their
     # own _store_token; we can't read that file generically, so prefer the
@@ -1109,6 +1121,16 @@ def _login(
 ) -> dict[str, Any]:
     payload = _run_auth_code_flow(creds, browser=browser)
     _store_token(account_name, payload)
+    email: str | None = None
+    try:
+        profile_info = _get_profile(account_name, creds)
+        profile = profile_info.get("profile") if isinstance(profile_info, dict) else None
+        if isinstance(profile, dict):
+            found = profile.get("email")
+            email = found if isinstance(found, str) else None
+    except Exception:  # noqa: BLE001 — sign-in already succeeded; email is best-effort
+        email = None
+    _persist_account_email(account_name, email)
     return {
         "account": account_name,
         "status": "authenticated",
@@ -2005,6 +2027,74 @@ def _is_authenticated(cached: dict[str, Any] | None) -> bool:
     )
 
 
+# Shared by every live userinfo lookup inside one list_accounts call.
+# Connectors give this probe 8s total, so the budget has to stay under that.
+_LIST_IDENTITY_BUDGET_S = 5.0
+_LIST_IDENTITY_REQUEST_S = 3.0
+
+
+def _persist_account_email(account_name: str, email: str | None) -> None:
+    if not isinstance(email, str) or not email.strip():
+        return
+    cached = _load_cached_tokens(account_name)
+    if not isinstance(cached, dict):
+        return
+    entry = dict(cached)
+    entry["email"] = email.strip()
+    _persist_tokens(account_name, entry)
+
+
+def _cached_account_email(cached: dict[str, Any] | None) -> str | None:
+    if not isinstance(cached, dict):
+        return None
+    email = cached.get("email")
+    if isinstance(email, str) and email.strip():
+        return email.strip()
+    return None
+
+
+def _lookup_account_email(
+    name: str,
+    creds: dict[str, str],
+    cached: dict[str, Any] | None,
+    deadline: float,
+) -> str | None:
+    """Cached address, else one non-interactive userinfo read within the budget."""
+    email = _cached_account_email(cached)
+    if email:
+        return email
+    # Only an already-valid access token is used for this read. A token refresh
+    # can outlive the whole connector probe budget, and refreshing is the job of
+    # a real API call, not of a status check — so never refresh from here.
+    if not (
+        isinstance(cached, dict)
+        and cached.get("access_token")
+        and cached.get("expires_at", 0) > time.time()
+    ):
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    timeout = min(_LIST_IDENTITY_REQUEST_S, remaining)
+    try:
+        token = _get_access_token(name, creds, interactive=False)
+        data = _http_json(
+            "GET",
+            _USERINFO_URL,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=timeout,
+        )
+    except Exception:  # noqa: BLE001 — a status probe must not raise
+        return None
+    if not isinstance(data, dict):
+        return None
+    live = data.get("email")
+    if not isinstance(live, str) or not live.strip():
+        return None
+    _persist_account_email(name, live)
+    return live.strip()
+
+
 def _list_accounts(creds: dict[str, str] | None) -> dict[str, Any]:
     """List logged-in Google accounts (token files), not OAuth client configs."""
     if creds is None:
@@ -2020,13 +2110,19 @@ def _list_accounts(creds: dict[str, str] | None) -> dict[str, Any]:
         }
 
     accounts = []
+    deadline = time.monotonic() + _LIST_IDENTITY_BUDGET_S
     for name in _discover_logged_in_accounts():
         cached = _load_cached_tokens(name)
+        try:
+            email = _lookup_account_email(name, creds, cached, deadline)
+        except Exception:  # noqa: BLE001 — listing must never raise
+            email = None
         accounts.append(
             {
                 "account_name": name,
                 "authenticated": _is_authenticated(cached),
                 "redirect_uri": creds["redirect_uri"],
+                "email": email,
             }
         )
     result: dict[str, Any] = {

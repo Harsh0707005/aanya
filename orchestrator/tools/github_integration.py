@@ -161,19 +161,48 @@ def _resolve_account(
     return label, token, api_base.rstrip("/")
 
 
+_USER_LOOKUP_TIMEOUT_S = 4.0
+
+
+def _github_account_identity(api_url: str, token: str) -> str | None:
+    """Best-effort GitHub login for a status label. Never raises."""
+    try:
+        resp = requests.get(
+            f"{api_url.rstrip('/')}/user",
+            headers=_auth_headers(token),
+            timeout=_USER_LOOKUP_TIMEOUT_S,
+        )
+        data = resp.json()
+    except Exception:  # noqa: BLE001 — listing must survive a network failure
+        return None
+    if resp.status_code != 200 or not isinstance(data, dict):
+        return None
+    login = data.get("login") or data.get("name")
+    if isinstance(login, str) and login.strip():
+        return login.strip()
+    return None
+
+
 def _list_accounts() -> dict:
     accounts = _discover_accounts()
     out = []
     for label in accounts:
         upper = label.upper()
-        out.append(
-            {
-                "account_name": label,
-                "token_env": f"GITHUB_{upper}_TOKEN",
-                "api_url_env": f"GITHUB_{upper}_API_URL",
-                "api_url": os.environ.get(f"GITHUB_{upper}_API_URL") or _DEFAULT_API_BASE,
-            }
-        )
+        entry = {
+            "account_name": label,
+            "token_env": f"GITHUB_{upper}_TOKEN",
+            "api_url_env": f"GITHUB_{upper}_API_URL",
+            "api_url": os.environ.get(f"GITHUB_{upper}_API_URL") or _DEFAULT_API_BASE,
+        }
+        token = _env_lookup(os.environ, f"GITHUB_{upper}_TOKEN")
+        if token:
+            try:
+                identity = _github_account_identity(entry["api_url"], token)
+            except Exception:  # noqa: BLE001 — listing must never raise
+                identity = None
+            if identity:
+                entry["identity"] = identity
+        out.append(entry)
     return {"accounts": out, "count": len(out)}
 
 
