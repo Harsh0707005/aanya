@@ -746,6 +746,21 @@
       box.scrollTop = box.scrollHeight;
       $('#new-msgs-pill').classList.remove('show');
     });
+    $('#live-jump').addEventListener('click', () => {
+      const box = $('#activity-live');
+      liveNewBelow = false;
+      setLiveJump(false);
+      if (!box) return;
+      // Reading layout from the scroll listener mid-animation can cancel the
+      // smooth jump. Ignore those events until this one finishes.
+      liveJumping = true;
+      box.addEventListener('scrollend', () => {
+        liveJumping = false;
+        liveNewBelow = false;
+        setLiveJump(false);
+      }, { once: true });
+      box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+    });
 
     $('#tab-live').addEventListener('click', () => setActivityTab('live'));
     $('#tab-tasks').addEventListener('click', () => setActivityTab('tasks'));
@@ -780,6 +795,18 @@
 
     $('#messages').addEventListener('scroll', () => {
       if (nearBottom()) $('#new-msgs-pill').classList.remove('show');
+    });
+    // Only ever HIDES the Live jump button. Showing it from a scroll event
+    // flickers: a stick-to-bottom assignment fires scroll before layout has
+    // settled, and a smooth jump fires it many times on the way down.
+    $('#activity-live').addEventListener('scroll', () => {
+      if (liveJumping) return;
+      // A hidden pane reports clientHeight 0, which looks like "at the bottom"
+      // and would clear the jump flag while the user is on another tab.
+      if (!liveWatching()) return;
+      if (!isNearBottom($('#activity-live'))) return;
+      liveNewBelow = false;
+      setLiveJump(false);
     });
 
     $('#messages-inner').addEventListener('click', onMessagesClick);
@@ -3236,12 +3263,59 @@
     if (id) { try { window.aanya.logsStop({ streamId: id }); } catch { /* ignore */ } }
   }
 
+  // True once a Live row arrived while the reader was not at the tail.
+  // The jump button is this flag, not "the user has scrolled".
+  let liveNewBelow = false;
+  let liveJumping = false;
+
+  function liveWatching() {
+    return !!(state.settings && state.settings.activityOpen && state.activityTab === 'live');
+  }
+
+  function setLiveJump(show) {
+    const btn = $('#live-jump');
+    if (!btn) return;
+    const on = !!show && liveWatching();
+    btn.classList.toggle('show', on);
+    btn.hidden = !on;
+  }
+
+  function refreshLiveJump() {
+    const box = $('#activity-live');
+    const empty = !box || !state.liveLines.length || !!box.querySelector('.activity-empty');
+    if (!liveWatching() || !liveNewBelow || empty || isNearBottom(box)) {
+      if (liveWatching() && box && isNearBottom(box)) liveNewBelow = false;
+      setLiveJump(false);
+      return;
+    }
+    setLiveJump(true);
+  }
+
+  // stick was measured BEFORE the append. Apply it after the DOM mutation.
+  function finishLiveAppend(box, stick, countUnread) {
+    if (stick) {
+      box.scrollTop = box.scrollHeight;
+      liveNewBelow = false;
+      setLiveJump(false);
+      return;
+    }
+    liveNewBelow = true;
+    const empty = !state.liveLines.length || !!box.querySelector('.activity-empty');
+    setLiveJump(liveWatching() && !empty);
+    if (!liveWatching() && countUnread) {
+      state.activityUnread += 1;
+      updateActivityBadge();
+    }
+  }
+
   function resetCmdRows() {
     state.liveLines = [];
     state.cmdLog.ids.clear();
     state.cmdLog.gotRows = false;
+    liveNewBelow = false;
     const box = $('#activity-live');
     if (box) box.innerHTML = cmdEmptyHtml();
+    setLiveJump(false);
   }
 
   async function startCmdLog() {
@@ -3286,6 +3360,9 @@
     if (state.liveLines.length > 500) state.liveLines.shift();
 
     const box = $('#activity-live');
+    // Decide stick before any mutation. After append, scrollHeight has grown,
+    // so a post-append "near the bottom?" test is wrong by exactly that delta.
+    const stick = liveWatching() && isNearBottom(box);
     if (box.querySelector('.activity-empty')) box.innerHTML = '';
     const line = document.createElement('div');
     const level = classifyLine(clean);
@@ -3299,13 +3376,7 @@
     }
     box.appendChild(line);
     while (box.children.length > 500) box.removeChild(box.firstChild);
-
-    if (state.settings && state.settings.activityOpen && state.activityTab === 'live') {
-      box.scrollTop = box.scrollHeight;
-    } else {
-      state.activityUnread += 1;
-      updateActivityBadge();
-    }
+    finishLiveAppend(box, stick, true);
   }
 
   function fmtClock(iso) {
@@ -3328,6 +3399,7 @@
     if (state.liveLines.length > 500) state.liveLines.shift();
 
     const box = $('#activity-live');
+    const stick = liveWatching() && isNearBottom(box);
     if (box.querySelector('.activity-empty')) box.innerHTML = '';
     const status = String(row.status || 'ok');
     const line = document.createElement('div');
@@ -3355,13 +3427,7 @@
     if (meta.length) line.appendChild(mk('cmd-meta', meta.join(' · ')));
     box.appendChild(line);
     while (box.children.length > 500) box.removeChild(box.firstChild);
-
-    if (state.settings && state.settings.activityOpen && state.activityTab === 'live') {
-      box.scrollTop = box.scrollHeight;
-    } else if (live) {
-      state.activityUnread += 1;
-      updateActivityBadge();
-    }
+    finishLiveAppend(box, stick, live);
   }
 
   function handleLogsEvent(payload) {
@@ -3398,7 +3464,9 @@
     // Clears what is shown. The ids stay remembered so a reconnect that
     // re-sends recent rows cannot bring cleared rows back.
     state.liveLines = [];
+    liveNewBelow = false;
     $('#activity-live').innerHTML = cmdEmptyHtml();
+    setLiveJump(false);
   }
 
   function setActivityTab(tab) {
@@ -3419,6 +3487,9 @@
     if (tab === 'live') {
       state.activityUnread = 0;
       updateActivityBadge();
+      refreshLiveJump();
+    } else {
+      setLiveJump(false);
     }
     if (tab === 'tasks') ensureTasksHydrated();
     if (tab === 'files') AanyaFiles.refresh();
@@ -4377,6 +4448,9 @@
         state.activityUnread = 0;
         updateActivityBadge();
         if (state.activityTab === 'tasks') ensureTasksHydrated();
+        if (state.activityTab === 'live') requestAnimationFrame(() => refreshLiveJump());
+      } else {
+        setLiveJump(false);
       }
     });
   }
@@ -4803,9 +4877,14 @@
     ta.style.height = Math.min(ta.scrollHeight, parseFloat(getComputedStyle(ta).lineHeight) * 8) + 'px';
   }
 
+  // Shared by the chat transcript and the Live feed. Callers pass the
+  // scroll container; the chat path still asks about #messages only.
+  function isNearBottom(box, slack = 80) {
+    return box.scrollHeight - box.scrollTop - box.clientHeight < slack;
+  }
+
   function nearBottom() {
-    const box = $('#messages');
-    return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    return isNearBottom($('#messages'));
   }
 
   function scrollToBottom(force) {

@@ -1744,6 +1744,7 @@ kbd {
   border-left: 1px solid var(--line);
   transition: width .2s var(--ease);
   overflow: hidden;
+  position: relative; /* anchors .live-jump over the feed */
 }
 #app.activity-collapsed #activity { width: 0; border-left: none; }
 .activity-header {
@@ -1810,6 +1811,35 @@ kbd {
 }
 .activity-header .clear-btn:hover { background: var(--panel-2); color: var(--text); }
 .activity-body { flex: 1; overflow-y: auto; padding: 10px; }
+/* The Live feed decides stick-to-bottom itself. Browser scroll anchoring
+   would move the viewport on append and fight that decision. */
+#activity-live { overflow-anchor: none; }
+.live-jump {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  z-index: 6;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-md);
+  color: var(--text-dim);
+  font-size: 16px;
+  line-height: 1;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(6px);
+  transition: opacity .2s var(--ease), transform .2s var(--ease), color .2s var(--ease), border-color .2s var(--ease);
+}
+.live-jump.show { opacity: 1; pointer-events: auto; transform: translateX(-50%); }
+.live-jump:hover { color: var(--text); border-color: var(--brand-line); }
+.live-jump:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.live-jump[hidden] { display: none !important; }
 .activity-empty {
   display: flex;
   flex-direction: column;
