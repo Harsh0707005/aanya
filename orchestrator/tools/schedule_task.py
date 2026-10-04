@@ -2,8 +2,30 @@ import re
 
 from ..schedules import spec as _spec
 from ..schedules import store
+from . import registry as _registry
 from .base import Tool
 from .registry import register
+
+
+def _validate_check_args(tool_name: str, args: dict):
+    tool = _registry._REGISTRY.get(tool_name)
+    if tool is None:
+        return f"'{tool_name}' is not a registered tool"
+    return _registry._validate_arguments(tool_name, tool, args)
+
+
+def build_precheck_or_error(check_tool, check_args, fire_when, check_expect,
+                            check_fingerprint_regex, fire_on_first):
+    """Shared by schedule_task and update_schedule: returns (precheck|None, error|None)."""
+    try:
+        pre = _spec.build_precheck(
+            check_tool, check_args, fire_when, check_expect, check_fingerprint_regex, fire_on_first,
+            registered_names=_registry.registered_names(),
+            validate_args=_validate_check_args,
+        )
+    except ValueError as exc:
+        return None, f"error: {exc}"
+    return pre, None
 
 # If `request` STARTS with scheduling/recurrence language, the timing was
 # wrongly baked into the action — when the job fires and re-runs that text, the
@@ -33,6 +55,12 @@ def _schedule_task(
     time: str = "",
     weekday: str = "",
     day=None,
+    check_tool: str = "",
+    check_args=None,
+    fire_when: str = "",
+    check_expect: str = "",
+    check_fingerprint_regex: str = "",
+    fire_on_first=False,
 ) -> str:
     title = (title or "").strip()
     request = (request or "").strip()
@@ -58,14 +86,31 @@ def _schedule_task(
     except ValueError as exc:
         return f"error: {exc}"
 
+    precheck, err = build_precheck_or_error(
+        check_tool, check_args, fire_when, check_expect, check_fingerprint_regex, fire_on_first
+    )
+    if err:
+        return err
+    if precheck:
+        schedule_spec = dict(schedule_spec, precheck=precheck)
+
     sid = store.create(title, request, kind.strip().lower(), schedule_spec, next_run)
     if sid is None:
         return "error: couldn't save the schedule (the schedule store is unavailable)."
     cadence = _spec.describe(kind.strip().lower(), schedule_spec)
-    return (
+    text = (
         f"Scheduled '{title}' (#{sid}) — {cadence}. First run at "
         f"{next_run.strftime('%A %d %b %Y, %H:%M %Z')}. I'll run it automatically then."
     )
+    if precheck:
+        text += (
+            f" It has a zero-cost {_spec.describe_precheck(precheck)}; the worker only runs when "
+            "that fires"
+            + (" (the first run just records the baseline)."
+               if precheck["fire_when"] in ("changed", "new_items") and not precheck.get("fire_on_first")
+               else ".")
+        )
+    return text
 
 
 register(
@@ -89,6 +134,24 @@ register(
             "schedule forever. Example — user says 'after three minutes check my last email': "
             "kind='once', at=<now + 3 minutes>, request='Check the most recent email on my personal "
             "Gmail and report the sender and subject.' (NOT 'After three minutes, check...'). "
+            "\n\nPRECHECK (strongly preferred for any recurring MONITOR): if the job's purpose is to "
+            "notice new or changed state — new mail from someone, a page/file/API/queue changing, a "
+            "status flipping, something appearing — ALWAYS attach a precheck: `check_tool` (a "
+            "registered tool, e.g. google_integration / run_shell / web_api_call / read_file) + "
+            "`check_args` (its exact arguments, same names as calling it directly) + `fire_when`. "
+            "The scheduler runs that ONE tool call itself with no model involved, and only "
+            "dispatches the full worker when the condition holds, handing it the check output "
+            "inside the brief so it needn't repeat the read. Without a precheck every tick costs a "
+            "full worker (7-11 model calls) just to conclude 'nothing new'. Modes: "
+            "'new_items' — fire when a new item appears (set `check_fingerprint_regex` to extract "
+            "item ids, e.g. '\"id\":\\s*\"([0-9a-f]+)\"' for Gmail results; items dropping out of "
+            "a time window do NOT fire — use this for inboxes, feeds, lists); 'changed' — fire when "
+            "the output differs from last time (a page, a file, a status); 'nonempty' — fire when "
+            "the output has any content; 'matches' — fire when `check_expect` (substring or regex) "
+            "is found. For new_items/changed the first run only records a baseline unless "
+            "`fire_on_first` is true. The check's time window belongs in `check_args` (e.g. a Gmail "
+            "query with newer_than:2d), NOT in `request`. Later, add/replace a precheck on an "
+            "existing schedule with update_schedule."
             "\n\nTo change/stop one, use cancel_schedule; to see them, list_schedules."
         ),
         parameters={
@@ -102,6 +165,12 @@ register(
                 "time": {"type": "string", "description": "For daily/weekly/monthly: 24-hour time HH:MM, e.g. '09:00'."},
                 "weekday": {"type": "string", "description": "For kind='weekly': day name like 'monday' (or 0-6, 0=Monday)."},
                 "day": {"type": "integer", "description": "For kind='monthly': day of month 1-31 (clamped to the month's length)."},
+                "check_tool": {"type": "string", "description": "Optional precheck: the registered tool to run WITHOUT a model each tick (e.g. 'google_integration', 'run_shell', 'web_api_call', 'read_file'). The worker is dispatched only when fire_when holds on its output."},
+                "check_args": {"type": "object", "description": "Arguments for check_tool, exactly as you would call it directly (validated against its schema). Put any time window here (e.g. a Gmail query 'from:x@y.com newer_than:2d')."},
+                "fire_when": {"type": "string", "enum": ["new_items", "changed", "nonempty", "matches"], "description": "When the precheck fires the worker. new_items: a new item appeared (use check_fingerprint_regex to extract ids; disappearing items don't fire). changed: output differs from last run. nonempty: output has content. matches: check_expect found. Default 'changed'."},
+                "check_expect": {"type": "string", "description": "For fire_when='matches': substring or regex to look for in the precheck output."},
+                "check_fingerprint_regex": {"type": "string", "description": "Optional regex whose matches (first capture group) are the comparable items — e.g. message ids from a JSON listing: '\"id\":\\s*\"([0-9a-f]+)\"'. Makes new_items/changed robust to ordering, snippets and label changes."},
+                "fire_on_first": {"type": "boolean", "description": "For new_items/changed: also dispatch the worker on the very first run (default false — the first run only records the baseline)."},
             },
             "required": ["title", "request", "kind"],
         },

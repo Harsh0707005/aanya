@@ -90,6 +90,16 @@ def _ensure_schema(conn) -> None:
             # thread that doesn't yet carry request-scoped user identity —
             # see that module's docstring on the propagation gap.
             user_scope.add_user_id_column(cur, "schedules")
+            # Zero-LLM precheck state (see spec.py "prechecks"): the last
+            # fingerprint the check produced, when it last ran, how many checks
+            # in a row errored, and when the worker was last actually fired.
+            for ddl in (
+                "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS last_check_fingerprint TEXT",
+                "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS last_check_at TIMESTAMPTZ",
+                "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS check_failures INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS last_fired_at TIMESTAMPTZ",
+            ):
+                cur.execute(ddl)
         conn.commit()
         _schema_ready = True
 
@@ -140,7 +150,8 @@ def all_schedules() -> list[dict]:
             # pre-existing NULL-stamped rows, everyone else sees only rows
             # stamped with their own id (see user_scope.py).
             cur.execute(
-                "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled "
+                "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled, "
+                "last_check_at, last_fired_at, check_failures "
                 f"FROM schedules WHERE {scope_sql} "
                 "ORDER BY enabled DESC, next_run_at ASC NULLS LAST",
                 scope_params,
@@ -153,6 +164,8 @@ def all_schedules() -> list[dict]:
                 "id": r[0], "title": r[1], "request": r[2], "kind": r[3],
                 "spec": spec, "cadence": describe(r[3], spec),
                 "next_run_at": r[5], "last_run_at": r[6], "enabled": r[7],
+                "precheck": spec.get("precheck"),
+                "last_check_at": r[8], "last_fired_at": r[9], "check_failures": r[10] or 0,
             })
         return out
     except Exception as exc:
@@ -190,7 +203,8 @@ def claim_due() -> dict | None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, title, request, kind, spec FROM schedules "
+                "SELECT id, title, request, kind, spec, last_check_fingerprint, check_failures "
+                "FROM schedules "
                 "WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= now() "
                 "ORDER BY next_run_at FOR UPDATE SKIP LOCKED LIMIT 1"
             )
@@ -198,7 +212,7 @@ def claim_due() -> dict | None:
             if not row:
                 conn.rollback()
                 return None
-            sid, title, request, kind, spec_json = row
+            sid, title, request, kind, spec_json, last_fp, failures = row
             spec = json.loads(spec_json or "{}")
             nxt = compute_next_run(kind, spec) if kind != "once" else None
             if nxt is None:
@@ -211,13 +225,115 @@ def claim_due() -> dict | None:
                     (nxt, sid),
                 )
         conn.commit()
-        return {"id": sid, "title": title, "request": request, "kind": kind, "next_run_at": nxt}
+        return {
+            "id": sid, "title": title, "request": request, "kind": kind, "next_run_at": nxt,
+            "spec": spec, "precheck": spec.get("precheck"),
+            "last_check_fingerprint": last_fp, "check_failures": failures or 0,
+        }
     except Exception as exc:
         print(f"[schedules] warning: failed to claim due schedule: {exc}", file=sys.stderr)
         try:
             conn.rollback()
         except Exception:
             pass
+        return None
+    finally:
+        conn.close()
+
+
+def record_check(schedule_id: int, fingerprint: str | None, failed: bool = False,
+                 fired: bool = False) -> bool:
+    """Persist the outcome of one precheck run: the new fingerprint (left
+    untouched when None, so an errored check can't erase the baseline), the
+    check time, the consecutive-failure counter (reset on any non-failed
+    check), and the fire time when a worker was dispatched."""
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE schedules SET "
+                "  last_check_fingerprint = COALESCE(%s, last_check_fingerprint), "
+                "  last_check_at = now(), "
+                "  check_failures = CASE WHEN %s THEN check_failures + 1 ELSE 0 END, "
+                "  last_fired_at = CASE WHEN %s THEN now() ELSE last_fired_at END "
+                "WHERE id = %s",
+                (fingerprint, bool(failed), bool(fired), schedule_id),
+            )
+            ok = cur.rowcount > 0
+        conn.commit()
+        return ok
+    except Exception as exc:
+        print(f"[schedules] warning: failed to record precheck for #{schedule_id}: {exc}", file=sys.stderr)
+        return False
+    finally:
+        conn.close()
+
+
+def update_precheck(schedule_id: int, precheck: dict | None) -> bool:
+    """Set (or with None, remove) the precheck on an existing schedule without
+    recreating it. Resets the stored fingerprint/failure count so the next
+    run records a fresh baseline. False when the id doesn't exist."""
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT spec FROM schedules WHERE id = %s FOR UPDATE", (schedule_id,))
+            row = cur.fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            spec = json.loads(row[0] or "{}")
+            if precheck:
+                spec["precheck"] = precheck
+            else:
+                spec.pop("precheck", None)
+            cur.execute(
+                "UPDATE schedules SET spec = %s, last_check_fingerprint = NULL, "
+                "check_failures = 0 WHERE id = %s",
+                (json.dumps(spec), schedule_id),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        print(f"[schedules] warning: failed to update precheck for #{schedule_id}: {exc}", file=sys.stderr)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
+def get_schedule(schedule_id: int) -> dict | None:
+    """One schedule row with its precheck state (None if missing/unreachable)."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled, "
+                "last_check_fingerprint, last_check_at, check_failures, last_fired_at "
+                "FROM schedules WHERE id = %s",
+                (schedule_id,),
+            )
+            r = cur.fetchone()
+        if r is None:
+            return None
+        spec = json.loads(r[4] or "{}")
+        return {
+            "id": r[0], "title": r[1], "request": r[2], "kind": r[3], "spec": spec,
+            "cadence": describe(r[3], spec), "next_run_at": r[5], "last_run_at": r[6],
+            "enabled": r[7], "precheck": spec.get("precheck"),
+            "last_check_fingerprint": r[8], "last_check_at": r[9],
+            "check_failures": r[10] or 0, "last_fired_at": r[11],
+        }
+    except Exception as exc:
+        print(f"[schedules] warning: failed to read schedule #{schedule_id}: {exc}", file=sys.stderr)
         return None
     finally:
         conn.close()

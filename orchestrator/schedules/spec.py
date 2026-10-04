@@ -169,3 +169,211 @@ def describe(kind: str, spec: dict) -> str:
     if kind == "monthly":
         return f"monthly on day {spec['day']} at {t}"
     return kind
+
+
+# ------------------------------------------------------------------ prechecks
+#
+# A recurring "notice when X changes" job used to cost a full LLM worker every
+# time it fired — 7-11 model calls to conclude "nothing new" (measured: 374
+# runs of one inbox monitor in 21 days, 324 of them no-ops). A precheck is a
+# ZERO-LLM condition attached to the schedule: the scheduler runs ONE tool call
+# directly, fingerprints its output, and only dispatches the worker when the
+# condition holds. It is generic on purpose — any registered tool whose output
+# reflects the watched state works (mail, a URL, a file, an API, a queue).
+#
+#   changed    fire when the (normalized) output differs from the last run
+#   new_items  fire when a NEW item appears (items = regex matches, or lines);
+#              items disappearing (aging out of a time window) do NOT fire
+#   nonempty   fire when the output has any content (and isn't an error)
+#   matches    fire when `check_expect` matches (substring, then regex — the
+#              same rules wait_for uses)
+#
+# The decision itself is pure (`evaluate_precheck`) so it is testable without a
+# database, a tool, or a clock.
+
+import hashlib
+import json
+import re
+
+PRECHECK_MODES = ("changed", "new_items", "nonempty", "matches")
+_MAX_ITEMS = 1000  # cap on remembered items for new_items (keeps the row small)
+
+
+def build_precheck(
+    check_tool: str | None,
+    check_args=None,
+    fire_when: str | None = None,
+    check_expect: str | None = None,
+    check_fingerprint_regex: str | None = None,
+    fire_on_first=False,
+    registered_names=None,
+    validate_args=None,
+) -> dict | None:
+    """Validate precheck fields and return the dict stored under spec['precheck'],
+    or None when no precheck was requested. `registered_names` (set) and
+    `validate_args(tool_name, args) -> error|None` are injected by the tool
+    layer so this module stays free of registry imports. Raises ValueError."""
+    tool = (check_tool or "").strip()
+    mode = (fire_when or "").strip().lower()
+    expect = (check_expect or "").strip()
+    regex = (check_fingerprint_regex or "").strip()
+    if not tool and not mode and not expect and not regex and not check_args:
+        return None
+    if not tool:
+        raise ValueError("a precheck needs 'check_tool' (the registered tool to run)")
+    if registered_names is not None and tool not in registered_names:
+        raise ValueError(f"'check_tool' must be a registered tool; '{tool}' is not one")
+    args = check_args
+    if isinstance(args, str):
+        try:
+            args = json.loads(args) if args.strip() else {}
+        except ValueError:
+            raise ValueError("'check_args' must be a JSON object (it arrived as a string that is not valid JSON)")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ValueError("'check_args' must be an object of parameter name -> value")
+    if validate_args is not None:
+        problem = validate_args(tool, args)
+        if problem:
+            raise ValueError(f"'check_args' are not valid for {tool}: {problem}")
+    if not mode:
+        mode = "changed"
+    if mode not in PRECHECK_MODES:
+        raise ValueError(f"'fire_when' must be one of {', '.join(PRECHECK_MODES)}")
+    if mode == "matches" and not expect:
+        raise ValueError("fire_when='matches' needs 'check_expect' (the text/regex to look for)")
+    if regex:
+        try:
+            re.compile(regex)
+        except re.error as exc:
+            raise ValueError(f"'check_fingerprint_regex' is not a valid regex: {exc}")
+    pre = {"tool": tool, "args": args, "fire_when": mode}
+    if expect:
+        pre["expect"] = expect
+    if regex:
+        pre["fingerprint_regex"] = regex
+    if _truthy(fire_on_first):
+        pre["fire_on_first"] = True
+    return pre
+
+
+def _truthy(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _collapse_ws(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def _matches(text: str, expect: str) -> bool:
+    """Substring first, then regex, each also against a whitespace-collapsed
+    copy — the same rules wait_for applies to its `expect` (duplicated rather
+    than imported so the schedule layer doesn't depend on a tool module)."""
+    if expect in text:
+        return True
+    flat_text, flat_expect = _collapse_ws(text), _collapse_ws(expect)
+    if flat_expect and flat_expect in flat_text:
+        return True
+    for haystack in (text, flat_text):
+        try:
+            if re.search(expect, haystack, re.I | re.S) is not None:
+                return True
+        except re.error:
+            break
+    return False
+
+
+def is_error_output(output: str) -> bool:
+    head = (output or "").lstrip()[:12].lower()
+    return head.startswith("error:") or head.startswith("refused:")
+
+
+def precheck_items(precheck: dict, output: str) -> list[str]:
+    """The comparable items in an output: the sorted, de-duplicated regex
+    matches (first capture group when the pattern has one) when a fingerprint
+    regex is set, otherwise the non-empty whitespace-collapsed lines."""
+    regex = precheck.get("fingerprint_regex")
+    if regex:
+        found = []
+        for m in re.finditer(regex, output or ""):
+            found.append(m.group(1) if m.groups() else m.group(0))
+        return sorted(set(found))[:_MAX_ITEMS]
+    lines = [_collapse_ws(line) for line in (output or "").splitlines()]
+    return sorted(set(line for line in lines if line))[:_MAX_ITEMS]
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def evaluate_precheck(precheck: dict, output: str, previous: str | None) -> tuple[bool, str | None, str]:
+    """Decide whether a precheck result should dispatch the worker.
+
+    Returns (fire, fingerprint_to_store, reason). An error/refused output
+    never fires and returns the PREVIOUS fingerprint unchanged, so a transient
+    failure can't erase the baseline (the runner counts those separately).
+    """
+    mode = precheck.get("fire_when", "changed")
+    if is_error_output(output):
+        return False, previous, "precheck returned an error"
+    normalized = _collapse_ws(output)
+    first = previous is None
+    fire_on_first = bool(precheck.get("fire_on_first"))
+
+    if mode == "nonempty":
+        fire = bool(normalized)
+        return fire, _digest(normalized), ("output present" if fire else "output empty")
+
+    if mode == "matches":
+        fire = _matches(output or "", precheck.get("expect", ""))
+        return fire, _digest(normalized), ("expect matched" if fire else "expect not matched")
+
+    if mode == "new_items":
+        items = precheck_items(precheck, output)
+        fp = json.dumps(items)
+        if first:
+            return fire_on_first, fp, "baseline recorded" if not fire_on_first else "first run"
+        try:
+            prev_items = set(json.loads(previous))
+        except (ValueError, TypeError):
+            prev_items = set()
+        new = [i for i in items if i not in prev_items]
+        if new:
+            shown = ", ".join(new[:10]) + (" …" if len(new) > 10 else "")
+            return True, fp, f"{len(new)} new item(s): {shown}"
+        return False, fp, "no new items"
+
+    # changed
+    if precheck.get("fingerprint_regex"):
+        fp = _digest("\n".join(precheck_items(precheck, output)))
+    else:
+        fp = _digest(normalized)
+    if first:
+        return fire_on_first, fp, "baseline recorded" if not fire_on_first else "first run"
+    fire = fp != previous
+    return fire, fp, ("output changed" if fire else "unchanged")
+
+
+def describe_precheck(precheck: dict | None) -> str:
+    if not precheck:
+        return ""
+    mode = precheck.get("fire_when", "changed")
+    text = f"precheck: {precheck.get('tool')}({_short_args(precheck.get('args') or {})}) fires when {mode}"
+    if mode == "matches":
+        text += f" {precheck.get('expect')!r}"
+    if precheck.get("fingerprint_regex"):
+        text += f", items by /{precheck['fingerprint_regex']}/"
+    return text
+
+
+def _short_args(args: dict) -> str:
+    parts = []
+    for k, v in args.items():
+        s = json.dumps(v) if not isinstance(v, str) else v
+        if len(s) > 40:
+            s = s[:37] + "..."
+        parts.append(f"{k}={s}")
+    return ", ".join(parts)

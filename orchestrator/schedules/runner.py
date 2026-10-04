@@ -12,18 +12,18 @@ import sys
 import threading
 import time
 
+from . import spec as spec_mod
 from . import store
 
 _POLL_SECONDS = 20
 
 
-def _run_job(job: dict) -> None:
-    """Fire a due schedule as a BACKGROUND WORKER (via the task runner) rather
-    than running it inline — so a long scheduled job never blocks the poll loop
-    or anything else, multiple due jobs run concurrently (capped by the worker
-    pool), and it gets the worker infrastructure (cancellation, review, and
-    result surfacing through whatever's listening). Tagged source_kind='schedule'
-    so it's attributed as a scheduled run, and returns immediately."""
+_PRECHECK_TIMEOUT_SECONDS = 120
+_PRECHECK_FAILURES_BEFORE_SURFACING = 3
+_PRECHECK_BRIEF_CHARS = 4000
+
+
+def _dispatch(job: dict, request: str) -> None:
     from ..tasks import runner as task_runner
 
     print(f"[schedule] dispatching '{job['title']}' (#{job['id']}) as a background worker",
@@ -31,7 +31,91 @@ def _run_job(job: dict) -> None:
     # The fired run's outcome lands in the durable task shadow under
     # source 'schedule:<id>:<title>' — that IS the run history the read-only
     # /monitors API reads back (see schedules/store.runs_for).
-    task_runner.dispatch(title=job["title"], request=job["request"], source_kind="schedule")
+    task_runner.dispatch(title=job["title"], request=request, source_kind="schedule")
+
+
+def run_precheck_tool(tool: str, args: dict, timeout: float = _PRECHECK_TIMEOUT_SECONDS) -> str:
+    """Execute the precheck's tool call directly through the registry — no
+    model involved — bounded by a timeout so a hung integration can't stall
+    the poll loop. A timeout or exception comes back as an `error:` string,
+    which the decision logic treats as 'did not fire, keep the baseline'."""
+    from ..tools import load_tools
+    from ..tools import registry
+
+    result: dict = {}
+
+    def _work():
+        try:
+            load_tools()
+            result["out"] = registry.execute(tool, dict(args or {}))
+        except Exception as exc:  # noqa: BLE001 — surfaced as an error string
+            result["out"] = f"error: precheck {tool} raised {type(exc).__name__}: {exc}"
+
+    t = threading.Thread(target=_work, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        return f"error: precheck {tool} did not finish within {int(timeout)}s"
+    return str(result.get("out", ""))
+
+
+def _run_job(job: dict) -> bool:
+    """Fire a due schedule as a BACKGROUND WORKER (via the task runner) rather
+    than running it inline — so a long scheduled job never blocks the poll loop
+    or anything else, multiple due jobs run concurrently (capped by the worker
+    pool), and it gets the worker infrastructure (cancellation, review, and
+    result surfacing through whatever's listening). Tagged source_kind='schedule'
+    so it's attributed as a scheduled run, and returns immediately.
+
+    With a precheck on the job (spec['precheck'], see spec.py), the worker is
+    dispatched ONLY when the zero-LLM check says the watched state changed /
+    appeared / matched; otherwise this records the fingerprint and returns
+    without spending a single model call. Returns True when a worker was
+    dispatched."""
+    precheck = job.get("precheck") or (job.get("spec") or {}).get("precheck")
+    if not precheck:
+        _dispatch(job, job["request"])
+        return True
+
+    output = run_precheck_tool(precheck["tool"], precheck.get("args") or {})
+    previous = job.get("last_check_fingerprint")
+    fire, fingerprint, reason = spec_mod.evaluate_precheck(precheck, output, previous)
+
+    if spec_mod.is_error_output(output):
+        failures = int(job.get("check_failures") or 0) + 1
+        head = (output.strip().splitlines() or [output])[0][:200]
+        if failures >= _PRECHECK_FAILURES_BEFORE_SURFACING:
+            # A persistently broken precheck must not silently mute the
+            # monitor: hand the worker the error once, then start counting
+            # again from zero.
+            print(f"[schedule] precheck for '{job['title']}' (#{job['id']}) failed {failures}x in a row; "
+                  f"dispatching the worker to surface it: {head}", file=sys.stderr, flush=True)
+            store.record_check(job["id"], None, failed=False, fired=True)
+            _dispatch(job, job["request"] + (
+                "\n\nNOTE: this job's automatic precheck "
+                f"({precheck['tool']}) has failed {failures} times in a row with: {head}\n"
+                "Do the check yourself this run, and if the precheck itself is misconfigured, fix it "
+                "with update_schedule (or report what is wrong)."
+            ))
+            return True
+        print(f"[schedule] precheck for '{job['title']}' (#{job['id']}) errored ({failures}x): {head}",
+              file=sys.stderr, flush=True)
+        store.record_check(job["id"], None, failed=True)
+        return False
+
+    store.record_check(job["id"], fingerprint, failed=False, fired=fire)
+    if not fire:
+        print(f"[schedule] '{job['title']}' (#{job['id']}): precheck {reason} — no worker dispatched",
+              file=sys.stderr, flush=True)
+        return False
+
+    print(f"[schedule] '{job['title']}' (#{job['id']}): precheck {reason}", file=sys.stderr, flush=True)
+    brief = job["request"] + (
+        f"\n\nPrecheck result (already fetched by {precheck['tool']}, {reason}; "
+        "do not re-run the same read):\n" + output[:_PRECHECK_BRIEF_CHARS]
+    )
+    _dispatch(job, brief)
+    return True
 
 
 def notification_sink(kind: str, task, detail: str = "") -> None:
@@ -54,14 +138,15 @@ def notification_sink(kind: str, task, detail: str = "") -> None:
 
 
 def tick() -> int:
-    """Dispatch every job that's currently due (non-blocking). Returns how many."""
+    """Run every job that's currently due (non-blocking). Returns how many actually
+    dispatched a worker (a precheck that found nothing new counts as zero)."""
     fired = 0
     while True:
         job = store.claim_due()
         if job is None:
             return fired
-        _run_job(job)
-        fired += 1
+        if _run_job(job):
+            fired += 1
 
 
 def run_forever() -> None:
