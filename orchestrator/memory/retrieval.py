@@ -154,145 +154,220 @@ def _access_score(m: dict, cap: int = _ACCESS_LOG_CAP) -> float:
     return min(1.0, math.log1p(max(0, count)) / math.log1p(cap))
 
 
+# ---------------------------------------------------------------------------
+# Ranking constants for retrieve() (measured, see CLAUDE.md "Memory retrieval
+# precision").
+#
+# Raw cosine is scaled against FIXED anchors, never the pool's own max: pool
+# min-max made the least-unrelated candidate look perfect whenever nothing
+# relevant existed. text-embedding-3-small on this corpus: unrelated pairs sit
+# 0.10-0.25, loosely related 0.30-0.40, clearly about the subject 0.45-0.75.
+_SEM_FLOOR_RAW = 0.20     # cosine at which the semantic term starts counting
+_SEM_FULL_RAW = 0.65      # cosine at which it saturates to 1.0
+_SEM_GATE = 0.34          # a candidate with no other signal needs at least this
+_SEM_GATE_KEYWORD = 0.22  # ...a keyword hit needs at least this (sanity)
+_SEM_GATE_NEIGHBOUR = 0.25  # ...a neighbour-entity hit needs at least this
+_SEM_GATE_HUB = 0.30      # ...a hub entity's own memory needs at least this
+_SEM_GATE_DIRECT = 0.15   # a memory attached to a focus entity needs only this
+# Entity evidence by how the memory is linked to what the query names.
+_W_ENTITY_DIRECT = 1.0    # attached to a focus entity named in the query
+_W_ENTITY_MENTION = 0.9   # content names the focus entity (whole word), link or not
+_W_ENTITY_HUB = 0.5       # attached to a hub (the user / the assistant) named in the query
+_W_ENTITY_NEIGHBOUR = 0.35  # attached to a one-hop neighbour of a focus entity
+_W_KEYWORD_TERM = 0.5
+# Entity evidence SCALES the semantic score (and adds a little) rather than
+# adding a flat constant: a flat +1.0 made every memory attached to the named
+# entity look equally good (so "status of the project" returned eight assorted
+# facts about it) and let a loosely related attached memory beat an unlinked
+# one that was squarely about the question. With a multiplier the ordering
+# INSIDE the entity is still semantic, and a clear semantic winner competes.
+_ENT_MULT = 0.6
+_ENT_ADD = 0.15
+_MIN_CONTENT_CHARS = 12   # near-empty content is never evidence
+# Boosts are tie-breakers now — they used to add up to ~1.0, as much as the
+# whole semantic term, so a recent, often-touched generic memory beat the one
+# actually about the subject.
+_BOOST_RECENCY = 0.15
+_BOOST_ACCESS = 0.10
+_BOOST_CONFIDENCE = 0.20
+_TYPE_PRIORS_V3 = {"user": 1.0, "project": 1.0, "feedback": 1.06, "reference": 0.94}
+_TYPE_PRIORS_V3_TOOL = {"user": 0.95, "project": 1.0, "feedback": 1.15, "reference": 1.0}
+# Relative cutoff: stop once scores fall below this fraction of the best one
+# (and below an absolute floor) — so a query with one relevant memory returns
+# one, and a query with none returns none, instead of always padding to k.
+_CUTOFF_FRACTION = 0.75
+_CUTOFF_ABS = 0.55
+_TOP_K_V3 = 12
+_NEIGHBOUR_MAX_MEMORIES = 150
+
+
+def _sem_scaled(cos: float) -> float:
+    return max(0.0, min(1.0, (cos - _SEM_FLOOR_RAW) / (_SEM_FULL_RAW - _SEM_FLOOR_RAW)))
+
+
+def split_seeds(seed_entities: list[dict] | None) -> tuple[list[dict], list[dict]]:
+    """(focus, hubs): the specific things the query names vs. entities so
+    broadly linked that their graph neighbourhood is everything."""
+    seeds = list(seed_entities or [])
+    focus = [e for e in seeds if not e.get("hub")]
+    hubs = [e for e in seeds if e.get("hub")]
+    return focus, hubs
+
+
 def retrieve(
     query: str,
-    top_k: int = _TOP_K,
+    top_k: int = _TOP_K_V3,
     q_emb: list | None = None,
     seed_entities: list[dict] | None = None,
     include_superseded: bool = False,
     include_archived: bool = False,
     context: str | None = None,
 ) -> list[dict]:
-    """Return the most relevant current memories for `query` as dicts (with a
-    'score' and 'entity_ids'), fusing all signals. Empty if the store is
-    unavailable/empty.
+    """The memories genuinely relevant to `query`, best first, as dicts with
+    'score' and 'entity_ids'. May return FEWER than top_k, including none.
 
-    `q_emb` and `seed_entities` let a caller that has ALREADY computed them
-    hand them in. Embedding is a network round trip (~350ms), so recomputing it
-    for the same string is pure latency on the critical path.
-
-    `include_superseded`/`include_archived` opt into history / the cold-
-    storage tier for an explicit on-demand search — those rows are still
-    strongly penalized in ranking even when included, so they only surface
-    ahead of an active memory if nothing else is remotely relevant.
-
-    `context` (e.g. "tool"/"tool_execution") shifts the type priors toward
-    corrections/confirmed-approaches ("feedback"-type memories) when the
-    caller is about to act rather than just converse.
+    Candidate sources and the evidence each carries:
+      * focus-entity memories — directly attached to a specific entity the
+        query names (whole-word match); the strongest signal and the thing
+        that makes "the X project" return X's memories and not the user's.
+      * hub-entity memories — attached to a hub the query names (the user,
+        the assistant); allowed, but only with real semantic agreement.
+      * neighbour memories — one relation-hop from a focus entity, never
+        through a hub (the old walk reached ~1,000 memories through "Harsh"
+        on every query); weak evidence, needs semantic agreement.
+      * semantic — pgvector/full-scan nearest by cosine; on its own needs a
+        clear cosine.
+      * keyword — Postgres FTS (AND, then an OR of the longer tokens when AND
+        finds little); needs a sanity cosine.
+    Scores combine fixed-anchor scaled cosine + entity evidence + a small
+    keyword term, times small boosts; a relative cutoff decides how many.
     """
     if q_emb is None:
         q_emb = embed(query)
+    if seed_entities is None:
+        seed_entities = store.resolve_entities(query)
+    focus, hubs = split_seeds(seed_entities)
 
-    # Two ways to get the semantic candidates. With pgvector present, ask the
-    # HNSW index for the top-_CANDIDATE_POOL by cosine — one indexed query
-    # instead of shipping every embedding into Python (that full load alone
-    # measured 1.8s at ~8k memories, and it grows with every memory). Without
-    # it (the server, or before the extension is installed) do exactly what
-    # this function always did: load everything and score it here.
     by_id: dict[int, dict] = {}
     cosine: dict[int, float] = {}
-    semantic_ranked: list[int] = []
+    evidence: dict[int, float] = {}   # memory id -> entity evidence weight
+    direct_of: dict[int, set] = {}    # memory id -> focus entity ids it is attached to
+
+    # --- entity signals -----------------------------------------------------
+    if focus:
+        focus_ids = [e["id"] for e in focus]
+        for m in store.memories_for_entities(focus_ids, include_archived=include_archived):
+            by_id[m["id"]] = m
+            evidence[m["id"]] = max(evidence.get(m["id"], 0.0), _W_ENTITY_DIRECT)
+            direct_of[m["id"]] = set(m.get("entity_ids") or []) & set(focus_ids)
+        for m in store.memories_mentioning([e.get("matched") or e["name"] for e in focus],
+                                           include_archived=include_archived):
+            by_id.setdefault(m["id"], m)
+            evidence[m["id"]] = max(evidence.get(m["id"], 0.0), _W_ENTITY_MENTION)
+        nb_ids = store.neighbor_entities(focus_ids, max_memories=_NEIGHBOUR_MAX_MEMORIES)
+        if nb_ids:
+            for m in store.memories_for_entities(nb_ids, include_archived=include_archived):
+                if m["id"] not in by_id:
+                    by_id[m["id"]] = m
+                    evidence[m["id"]] = _W_ENTITY_NEIGHBOUR
+    if hubs and not focus:
+        # Only a hub was named ("what does harsh prefer...", "tell me about
+        # aanya"): its own memories are fair game, gated by cosine.
+        for m in store.memories_for_entities([e["id"] for e in hubs], include_archived=include_archived):
+            by_id.setdefault(m["id"], m)
+            evidence[m["id"]] = max(evidence.get(m["id"], 0.0), _W_ENTITY_HUB)
+
+    # --- semantic -----------------------------------------------------------
     use_vectors = q_emb is not None and store.vector_available()
     if use_vectors:
         near = store.nearest_memories(
             q_emb, limit=_CANDIDATE_POOL,
             include_superseded=include_superseded, include_archived=include_archived,
         )
-        for m in near:
-            by_id[m["id"]] = m
-            cosine[m["id"]] = m["cosine"]
-        semantic_ranked = [m["id"] for m in near]  # already distance-ordered
         if not near:
-            # The index answered nothing (transient DB error, or a side table
-            # that is empty because backfill hasn't run yet). Never let that
-            # silently degrade recall — take the full-scan path for this call.
             use_vectors = False
+        for m in near:
+            by_id.setdefault(m["id"], m)
+            cosine[m["id"]] = m["cosine"]
     if not use_vectors:
         all_mem = store.all_memories(include_superseded=include_superseded, include_archived=include_archived)
-        if not all_mem:
+        if not all_mem and not by_id:
             return []
-        by_id = {m["id"]: m for m in all_mem}
-
-    # --- signal: entity graph (seeds stage-1 AND is force-included later) ---
-    entity_hits: set[int] = set()
-    if seed_entities is None:
-        seed_entities = store.resolve_entities(query)
-    matched_entity_ids = [e["id"] for e in seed_entities]
-    if matched_entity_ids:
-        _all_ids, graph_mems = store.entity_neighborhood(matched_entity_ids, include_archived=include_archived)
-        for m in graph_mems:
+        for m in all_mem:
             by_id.setdefault(m["id"], m)
-            entity_hits.add(m["id"])
+        if q_emb is not None:
+            cosine.update(_cosine_scores(q_emb, by_id))
 
-    # --- signal: semantic (raw cosine) ---
-    if not use_vectors:
-        cosine = _cosine_scores(q_emb, by_id) if q_emb is not None else {}
-        semantic_ranked = [mid for mid, _ in sorted(cosine.items(), key=lambda kv: kv[1], reverse=True)]
-
-    # --- signal: keyword (already rank-ordered by Postgres) ---
+    # --- keyword ------------------------------------------------------------
     kw_rows = store.keyword_search(
-        query, limit=_CANDIDATE_POOL,
-        include_superseded=include_superseded, include_archived=include_archived,
+        query, limit=40, include_superseded=include_superseded, include_archived=include_archived,
     )
+    if len(kw_rows) < 3:
+        kw_rows += store.keyword_search_any(
+            query, limit=40, include_superseded=include_superseded, include_archived=include_archived,
+        )
+    text_rank: dict[int, float] = {}
     for m in kw_rows:
         by_id.setdefault(m["id"], m)
-    keyword_ranked = [m["id"] for m in kw_rows]
-    text_rank_map = {m["id"]: m.get("text_rank", 0.0) for m in kw_rows}
-    if use_vectors:
-        # Entity-graph / keyword candidates the index didn't rank still carry
-        # their FLOAT4[] embedding — score only those few here, so the 0.3
-        # relevance gate and the rerank see the same cosine either way.
+        text_rank[m["id"]] = max(text_rank.get(m["id"], 0.0), float(m.get("text_rank") or 0.0))
+
+    if q_emb is not None:
         missing = {mid: m for mid, m in by_id.items() if mid not in cosine}
         if missing:
             cosine.update(_cosine_scores(q_emb, missing))
-
-    # --- stage 1: RRF-fuse the three ranked lists into a candidate pool ---
-    rrf_scores = _rrf_fuse([semantic_ranked[:_CANDIDATE_POOL], keyword_ranked, list(entity_hits)])
-    if not rrf_scores and not entity_hits:
+    if not by_id:
         return []
-    candidate_ids = {mid for mid, _ in sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True)[:_CANDIDATE_POOL]}
-    candidate_ids |= entity_hits  # entity hits always survive into the rerank pool
 
-    # --- stage 2: feature-weighted rerank, normalized within the pool ---
-    semantic_n = _normalize({mid: cosine.get(mid, 0.0) for mid in candidate_ids})
-    keyword_n = _normalize({mid: text_rank_map.get(mid, 0.0) for mid in candidate_ids})
-    priors = _TYPE_PRIORS_TOOL_CONTEXT if context in ("tool", "tool_execution") else _TYPE_PRIORS
-
+    # --- score + gate -------------------------------------------------------
+    kw_max = max(text_rank.values()) if text_rank else 0.0
+    priors = _TYPE_PRIORS_V3_TOOL if context in ("tool", "tool_execution") else _TYPE_PRIORS_V3
     scored: dict[int, float] = {}
-    for mid in candidate_ids:
-        m = by_id[mid]
-        is_entity_hit = mid in entity_hits
-        is_keyword_hit = mid in text_rank_map
-        is_semantic_hit = cosine.get(mid, 0.0) >= _MIN_RAW_COSINE
-        if not (is_entity_hit or is_keyword_hit or is_semantic_hit):
-            # In the candidate pool via RRF noise only (e.g. it happened to be
-            # in the raw top-150 by cosine even though that cosine is nowhere
-            # near genuinely related) — no real relevance signal, drop it.
+    for mid, m in by_id.items():
+        if len((m.get("content") or "").strip()) < _MIN_CONTENT_CHARS:
             continue
-        relevance = (
-            _W_SEMANTIC * semantic_n.get(mid, 0.0)
-            + _W_KEYWORD * keyword_n.get(mid, 0.0)
-            + _W_ENTITY * (1.0 if is_entity_hit else 0.0)
-        )
-        boost = (
-            _W_RECENCY * _recency_score(m)
-            + _W_ACCESS * _access_score(m)
-            + _W_CONFIDENCE * float(m.get("confidence") or 0.7)
-        )
-        s = (relevance + boost) * priors.get(m.get("type"), 1.0)
+        cos = cosine.get(mid, 0.0)
+        ent = evidence.get(mid, 0.0)
+        kw = (text_rank[mid] / kw_max) if (mid in text_rank and kw_max > 0) else 0.0
+        if ent >= _W_ENTITY_MENTION:
+            ok = cos >= _SEM_GATE_DIRECT
+        elif ent >= _W_ENTITY_HUB:
+            ok = cos >= _SEM_GATE_HUB
+        elif ent > 0:
+            ok = cos >= _SEM_GATE_NEIGHBOUR
+        elif kw > 0:
+            ok = cos >= _SEM_GATE_KEYWORD
+        else:
+            ok = cos >= _SEM_GATE
+        if not ok:
+            continue
+        rel = _sem_scaled(cos) * (1.0 + _ENT_MULT * ent) + _ENT_ADD * ent + _W_KEYWORD_TERM * kw
+        boost = 1.0 + _BOOST_RECENCY * _recency_score(m) + _BOOST_ACCESS * _access_score(m) \
+            + _BOOST_CONFIDENCE * (float(m.get("confidence") or 0.7) - 0.7)
+        base = rel * boost * priors.get(m.get("type"), 1.0)
+        sc = base
         if m.get("superseded_by") is not None:
-            s += _SUPERSEDED_PENALTY
+            sc += _SUPERSEDED_PENALTY
         if m.get("archived"):
-            s += _ARCHIVED_PENALTY
-        scored[mid] = s
+            sc += _ARCHIVED_PENALTY
+        scored[mid] = (sc, base)
+    if not scored:
+        return []
 
-    ranked = sorted(scored.items(), key=lambda kv: kv[1], reverse=True)
-    picked = ranked[:top_k]
+    # The relevance cutoff is judged on the UN-penalized score: a superseded
+    # or archived row a caller explicitly asked to see (include_*) is still
+    # relevant, it just sorts behind every current one.
+    ranked = sorted(scored.items(), key=lambda kv: kv[1][0], reverse=True)
+    top = max(base for _sc, base in scored.values())
+    floor = max(_CUTOFF_ABS, _CUTOFF_FRACTION * top)
+    picked = [(mid, sc) for mid, (sc, base) in ranked if base >= floor][:top_k]
 
     picked_ids = [mid for mid, _ in picked]
     store.touch_memories(picked_ids)
     entity_map = store.entities_for_memories(picked_ids)
-    return [{**by_id[mid], "score": sc, "entity_ids": entity_map.get(mid, [])} for mid, sc in picked]
+    return [
+        {**by_id[mid], "score": sc, "entity_ids": entity_map.get(mid, by_id[mid].get("entity_ids", []))}
+        for mid, sc in picked
+    ]
 
 
 def relevant_episodes(
@@ -309,7 +384,8 @@ def relevant_episodes(
     """
     if q_emb is None:
         q_emb = embed(query)
-    seed_ids = {e["id"] for e in (seed_entities or [])}
+    focus, _hubs = split_seeds(seed_entities)
+    seed_ids = {e["id"] for e in focus}
     entity_ep_rows = store.episodes_for_entities(list(seed_ids)) if seed_ids else []
     entity_eps = {e["id"] for e in entity_ep_rows}
 
@@ -379,6 +455,88 @@ def tool_lessons(tool_names, limit: int = 24) -> str:
     return "\n".join(f"- {r['lesson']}" for r in rows[:limit])
 
 
+# ---------------------------------------------------------------------------
+# Optional last pass: a cheap model reads the shortlist and keeps only what
+# bears on THIS question. Everything above decides "is this about the thing
+# the user named"; it cannot decide "does this answer what they asked about
+# it" — the residual waste measured on the labeled set (memories about the
+# right entity, wrong aspect: the deck's slide rules for "when is the
+# defense", instance pricing for "what's the AMI"). Off by default
+# (AANYA_MEMORY_RERANK=1 turns it on): it costs one small completion per run.
+# ---------------------------------------------------------------------------
+_RERANK_ENV = "AANYA_MEMORY_RERANK"
+_RERANK_MIN_CANDIDATES = 3
+_RERANK_TIMEOUT_S = 6.0
+_RERANK_SYSTEM = (
+    "You filter a personal assistant's recalled memories for ONE incoming request. "
+    "Keep a memory only if it is about the specific subject of the request or is needed "
+    "to answer or act on it, or is a standing user preference that clearly applies to "
+    "this kind of request. Drop memories that are merely about the same person/project "
+    "but a different aspect, generic facts about the user or assistant, or things that "
+    "only share a word with the request. Reply with ONLY a JSON array of the numbers to "
+    "keep, in order of usefulness, e.g. [3, 1]. Reply [] if none apply."
+)
+
+
+def rerank_enabled() -> bool:
+    """On unless AANYA_MEMORY_RERANK is set to 0/false/no/off. Measured on
+    the labeled set: precision 0.68 -> 0.84 and wasted memories per query
+    2.30 -> 0.70 for a median 0.8s extra, paid only when 3+ memories made the
+    shortlist (most generic requests end with fewer)."""
+    import os
+
+    return (os.environ.get(_RERANK_ENV) or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _rerank_provider():
+    from ..spoken import _load_provider  # same cheap-model choice as the spoken pass
+
+    return _load_provider()
+
+
+def llm_filter(query: str, hits: list[dict], timeout_s: float = _RERANK_TIMEOUT_S) -> list[dict]:
+    """Return the subset of `hits` a cheap model judges relevant to `query`,
+    in its order. Never raises; any failure or timeout returns `hits`
+    unchanged. Below _RERANK_MIN_CANDIDATES there is nothing to filter."""
+    import json as _json
+    import re as _re
+    import threading
+
+    from ..providers.base import Message
+
+    if len(hits) < _RERANK_MIN_CANDIDATES:
+        return hits
+    lines = [f"{i + 1}. {(h.get('content') or '')[:260]}" for i, h in enumerate(hits)]
+    user = f"Request: {query}\n\nRecalled memories:\n" + "\n".join(lines)
+    out: dict = {}
+
+    def _work():
+        try:
+            r = _rerank_provider().complete(
+                messages=[Message(role="user", content=user)], tools=None, system=_RERANK_SYSTEM,
+            )
+            out["text"] = getattr(r, "content", "") or ""
+        except Exception as exc:  # best-effort
+            out["err"] = exc
+
+    t = threading.Thread(target=_work, daemon=True)
+    t.start()
+    t.join(timeout=timeout_s)
+    text = out.get("text")
+    if not text:
+        return hits
+    m = _re.search(r"\[[\d,\s]*\]", text)
+    if not m:
+        return hits
+    try:
+        keep = [int(x) for x in _json.loads(m.group(0))]
+    except (ValueError, TypeError):
+        return hits
+    chosen = [hits[i - 1] for i in keep if 1 <= i <= len(hits)]
+    seen = set()
+    return [h for h in chosen if not (h["id"] in seen or seen.add(h["id"]))]
+
+
 def relevant_memories(query: str, max_tokens: int | None = None) -> str:
     """Formatted, token-budgeted block for the system prompt: relevant entity
     summaries (a cheap 'what is this thing'), the highest-scoring current
@@ -390,10 +548,29 @@ def relevant_memories(query: str, max_tokens: int | None = None) -> str:
     seed = store.resolve_entities(query)
     q_emb = embed(query)
     hits = retrieve(query, q_emb=q_emb, seed_entities=seed)
-    episodes = relevant_episodes(query, seed_entities=seed, q_emb=q_emb)
+    # The episode lookup and the relevance filter are independent — run them
+    # together so the filter's model call hides behind the episode query.
+    import threading as _threading
+
+    ep_box: dict = {}
+
+    def _eps():
+        try:
+            ep_box["v"] = relevant_episodes(query, seed_entities=seed, q_emb=q_emb)
+        except Exception:
+            ep_box["v"] = []
+
+    ep_thread = _threading.Thread(target=_eps, daemon=True)
+    ep_thread.start()
+    if hits and rerank_enabled():
+        hits = llm_filter(query, hits)
+    ep_thread.join(timeout=_RERANK_TIMEOUT_S + 4)
+    episodes = ep_box.get("v") or []
     if not hits and not episodes:
         return ""
 
-    summaries = store.entity_summaries([e["id"] for e in seed]) if seed else []
+    focus, hubs = split_seeds(seed)
+    summary_for = [e["id"] for e in focus[:2]] or [e["id"] for e in hubs[:1]]
+    summaries = store.entity_summaries(summary_for) if summary_for else []
     kwargs = {} if max_tokens is None else {"max_tokens": max_tokens}
     return _assemble_context(summaries, hits, episodes, **kwargs)

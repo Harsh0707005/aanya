@@ -732,6 +732,50 @@ def keyword_search(
         conn.close()
 
 
+def keyword_search_any(
+    query_text: str,
+    limit: int = 20,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+    min_token_len: int = 5,
+) -> list[dict]:
+    """Full-text search matching ANY of the query's longer tokens (OR), for
+    when the strict AND query finds little: a rare proper noun ("orderly")
+    should still pull every memory that mentions it even when the rest of the
+    sentence matches nothing."""
+    toks = [t for t in re.findall(r"[a-z0-9][a-z0-9_\-]*", (query_text or "").lower())
+            if len(t) >= min_token_len and t not in _GENERIC_ENTITY_TERMS]
+    if not toks:
+        return []
+    tsq = " | ".join(dict.fromkeys(toks))
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        where, where_params = _memory_where(include_superseded, include_archived)
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_MEMORY_COLS}, "
+                "ts_rank(to_tsvector('english', content), to_tsquery('english', %s)) AS rank "
+                f"FROM memories{where} AND "
+                "to_tsvector('english', content) @@ to_tsquery('english', %s) "
+                "ORDER BY rank DESC LIMIT %s",
+                (tsq, *where_params, tsq, limit),
+            )
+            rows = cur.fetchall()
+        out = []
+        for r in rows:
+            m = _row_to_memory(r)
+            m["text_rank"] = float(r[-1])
+            out.append(m)
+        return out
+    except Exception as exc:
+        print(f"[orchestrator] warning: keyword_search_any failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
 # ---------------- entity graph ----------------
 
 # ---------------------------------------------------------------------------
@@ -918,6 +962,7 @@ def merge_entities(keep_id: int, dup_ids: list[int]) -> int:
             if best_summary and best_summary != (keep[2] or ""):
                 cur.execute("UPDATE entities SET summary = %s, updated_at = now() WHERE id = %s", (best_summary, keep_id))
         conn.commit()
+        invalidate_entity_cache()
         return merged
     except Exception as exc:
         print(f"[orchestrator] warning: merge_entities failed: {exc}", file=sys.stderr)
@@ -990,6 +1035,7 @@ def get_or_create_entity(name: str, type_: str = "thing") -> int | None:
             )
             new_id = cur.fetchone()[0]
         conn.commit()
+        invalidate_entity_cache()
         return new_id
     except Exception as exc:
         print(f"[orchestrator] warning: get_or_create_entity failed: {exc}", file=sys.stderr)
@@ -1013,6 +1059,7 @@ def add_alias(entity_id: int, alias: str) -> None:
                 (entity_id, alias),
             )
         conn.commit()
+        invalidate_entity_cache()
     except Exception:
         pass
     finally:
@@ -1074,35 +1121,236 @@ def update_entity_summary(entity_id: int, summary: str) -> None:
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Entity resolution.
+#
+# The first version matched every entity name and alias as a bare SUBSTRING of
+# the query, with no word boundary and no length floor. Measured on real
+# queries: "what EC2 servers do I have on the personal aws account" resolved
+# Cleveland Clinic (alias "CC" inside "account") and Williams-Sonoma (alias
+# "WS" inside "aws"); "cadsynq" resolved iOS; "server" resolved qwen3-8b-
+# server; "she" resolved a person. Each false seed then pulled that entity's
+# whole neighbourhood into the candidate pool as "strong" hits.
+#
+# Now: whole-word/phrase matches only; short terms (<= 3 chars) match only as
+# a standalone token and only when the entity's own spelling is an acronym
+# (EC2, S3, PWA); generic words are never entity evidence; each match carries
+# its specificity (how much of the query it covers) and a `hub` flag for
+# entities so broadly linked (the user, the assistant) that their graph
+# neighbourhood is everything — see retrieval.py for how both are used.
+# ---------------------------------------------------------------------------
+_HUB_MEMORY_THRESHOLD = 300
+_ENTITY_TERM_MIN_LEN = 4
+_GENERIC_ENTITY_TERMS = frozenset(
+    """server servers account accounts project projects app apps email emails mail file files folder
+    deck personal client user users instance instances browser desktop phone gmail tool tools agent
+    agents clinic repo database db website site page team company he she they it this that them her
+    his my mine our your x ok yes no new old main dev prod test work home mac pc laptop machine box
+    script code data task tasks job jobs plan list note notes""".split()
+) | frozenset([
+    "the clinic", "the server", "the project", "the repo", "the app", "the site", "the user",
+    "my mac", "my phone", "my account", "personal account", "the deck", "the file", "the box",
+    "production", "staging", "deploy", "deployment", "your email", "my email", "chrome", "browser",
+])
+_entity_terms_cache: dict = {"at": 0.0, "scope": None, "terms": []}
+_ENTITY_TERMS_TTL = 60.0
+
+
+def invalidate_entity_cache() -> None:
+    """Drop the cached name/alias list so a just-created entity or alias
+    resolves on the next query (called on every entity/alias write)."""
+    _entity_terms_cache["at"] = 0.0
+    _entity_terms_cache["terms"] = []
+
+
+def _entity_terms() -> list[tuple]:
+    """(term_lower, entity_id, name, type, summary, n_memories, is_alias),
+    for every live entity name and alias — cached briefly per process."""
+    import time as _time
+
+    scope_sql, scope_params = user_scope.scope_clause("e.user_id")
+    key = (scope_sql, tuple(scope_params))
+    now = _time.monotonic()
+    if _entity_terms_cache["terms"] and _entity_terms_cache["scope"] == key \
+            and now - _entity_terms_cache["at"] < _ENTITY_TERMS_TTL:
+        return _entity_terms_cache["terms"]
+    conn = _connect()
+    if conn is None:
+        return _entity_terms_cache["terms"]
+    try:
+        _ensure_entity_merge_column(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT e.id, e.name, e.type, e.summary, "
+                "(SELECT count(*) FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+                " WHERE me.entity_id = e.id AND m.superseded_by IS NULL AND m.archived = false) AS n "
+                f"FROM entities e WHERE e.merged_into IS NULL AND {scope_sql}",
+                (*scope_params,),
+            )
+            rows = cur.fetchall()
+            cur.execute(
+                "SELECT a.entity_id, a.alias FROM entity_aliases a JOIN entities e ON e.id = a.entity_id "
+                f"WHERE e.merged_into IS NULL AND {scope_sql}",
+                (*scope_params,),
+            )
+            alias_rows = cur.fetchall()
+        info = {r[0]: (r[1], r[2], r[3] or "", int(r[4])) for r in rows}
+        terms = []
+        for eid, (name, type_, summary, n) in info.items():
+            terms.append(((name or "").strip().lower(), eid, name, type_, summary, n, False, name))
+        for eid, alias in alias_rows:
+            if eid in info:
+                name, type_, summary, n = info[eid]
+                terms.append(((alias or "").strip().lower(), eid, name, type_, summary, n, True, alias))
+        _entity_terms_cache.update({"at": now, "scope": key, "terms": terms})
+        return terms
+    except Exception as exc:
+        print(f"[orchestrator] warning: entity term load failed: {exc}", file=sys.stderr)
+        return _entity_terms_cache["terms"]
+    finally:
+        conn.close()
+
+
+def _match_text(text: str) -> str:
+    """Normalise for phrase matching: lowercase, possessives dropped, and
+    underscores/hyphens/dots treated as spaces — so "orderly's production
+    server" matches "Orderly production server" and "msp jira sync" matches
+    "MSP_Jira_Sync"."""
+    t = (text or "").lower().replace("\u2019", "'")
+    t = re.sub(r"'s\b", "", t)
+    t = re.sub(r"[_\-./]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _term_matches(term: str, raw_term: str, text: str, tokens: set[str]) -> bool:
+    if not term or term in _GENERIC_ENTITY_TERMS:
+        return False
+    if len(term) < _ENTITY_TERM_MIN_LEN:
+        # A short term is evidence only as a standalone token, and only when
+        # the entity's own spelling is an acronym (EC2, S3, PWA, GTA).
+        return term in tokens and raw_term.isupper() and any(c.isalpha() for c in raw_term)
+    if " " not in term:
+        return term in tokens
+    return re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text) is not None
+
+
 def resolve_entities(text: str) -> list[dict]:
-    """Find entities referenced in `text` by matching their name OR any alias as
-    a substring (case-insensitive). Returns matched entities (id, name, type,
-    summary), longest-name-first so 'Bistro & Co.' wins over 'Bistro'."""
-    text = (text or "").strip().lower()
-    if not text:
+    """Entities named in `text` — by whole word/phrase, not substring. Each
+    dict: id, name, type, summary, specificity (chars of the query the match
+    covers), n_memories, hub (too broadly linked to seed a graph walk),
+    matched (the name/alias that matched). Sorted most-specific first."""
+    text_l = _match_text(text)
+    if not text_l:
+        return []
+    tokens = set(text_l.split())
+    best: dict[int, dict] = {}
+    for term, eid, name, type_, summary, n, is_alias, raw in _entity_terms():
+        term = _match_text(term)
+        if not _term_matches(term, raw, text_l, tokens):
+            continue
+        spec = len(term)
+        cur = best.get(eid)
+        if cur is None or spec > cur["specificity"]:
+            best[eid] = {
+                "id": eid, "name": name, "type": type_, "summary": summary,
+                "specificity": spec, "n_memories": n,
+                "hub": n >= _HUB_MEMORY_THRESHOLD, "matched": raw,
+            }
+    ents = list(best.values())
+    ents.sort(key=lambda e: (e["specificity"], e["n_memories"]), reverse=True)
+    return ents
+
+
+def memories_mentioning(terms: list[str], limit: int = 80, include_archived: bool = False) -> list[dict]:
+    """Current memories whose CONTENT names one of `terms` as a whole word or
+    phrase (case-insensitive, possessive/underscore tolerant). The entity
+    graph's links are incomplete and duplicates were split across entities,
+    so "about Franz Weathers" is also decided by the text itself."""
+    clean = [t for t in {(_match_text(t) or "") for t in (terms or [])} if len(t) >= _ENTITY_TERM_MIN_LEN]
+    if not clean:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        where, where_params = _memory_where(False, include_archived)
+        pats = [r"(^|[^a-z0-9])" + re.escape(t).replace("\\ ", "[\\s_./-]+") + r"([^a-z0-9]|$)" for t in clean]
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_MEMORY_COLS} FROM memories{where} "
+                "AND regexp_replace(lower(content), %s, '', 'g') ~ ANY(%s) LIMIT %s",
+                (*where_params, "'s", pats, limit),
+            )
+            return [_row_to_memory(r) for r in cur.fetchall()]
+    except Exception as exc:
+        print(f"[orchestrator] warning: memories_mentioning failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def memories_for_entities(entity_ids: list[int], include_archived: bool = False) -> list[dict]:
+    """Current memories DIRECTLY attached to any of `entity_ids`, each with
+    'entity_ids' (the subset of the requested ids it is attached to)."""
+    ids = [int(i) for i in (entity_ids or []) if i is not None]
+    if not ids:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        archived_clause = "" if include_archived else "AND m.archived = false "
+        scope_sql, scope_params = user_scope.scope_clause("m.user_id")
+        cols = ", ".join("m." + c for c in _MEMORY_COLS.split(", "))
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {cols}, array_agg(me.entity_id) FROM memories m "
+                "JOIN memory_entities me ON me.memory_id = m.id "
+                "WHERE me.entity_id = ANY(%s) AND m.superseded_by IS NULL "
+                "AND (m.valid_until IS NULL OR m.valid_until > now()) "
+                + archived_clause + f"AND {scope_sql} GROUP BY m.id",
+                (ids, *scope_params),
+            )
+            out = []
+            for r in cur.fetchall():
+                m = _row_to_memory(r[:-1])
+                m["entity_ids"] = list(r[-1] or [])
+                out.append(m)
+            return out
+    except Exception as exc:
+        print(f"[orchestrator] warning: memories_for_entities failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def neighbor_entities(entity_ids: list[int], max_memories: int = 150) -> list[int]:
+    """Entities one relation-hop from `entity_ids`, EXCLUDING the seeds
+    themselves, merged duplicates, and any entity with more than
+    `max_memories` current memories (a hub whose neighbourhood is everything —
+    the user, the assistant)."""
+    ids = [int(i) for i in (entity_ids or []) if i is not None]
+    if not ids:
         return []
     conn = _connect()
     if conn is None:
         return []
     try:
         _ensure_entity_merge_column(conn)
-        # Scope the entity row (not the alias) — aliases have no user_id.
-        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT e.id, e.name, e.type, e.summary FROM entities e "
-                "LEFT JOIN entity_aliases a ON a.entity_id = e.id "
-                "WHERE (position(lower(e.name) in %s) > 0 OR position(lower(a.alias) in %s) > 0) "
-                f"AND e.merged_into IS NULL AND {scope_sql} "
-                "ORDER BY 1",
-                (text, text, *scope_params),
+                "WITH hops AS ("
+                "  SELECT to_entity_id AS id FROM relations WHERE from_entity_id = ANY(%s) "
+                "  UNION SELECT from_entity_id FROM relations WHERE to_entity_id = ANY(%s)) "
+                "SELECT h.id FROM hops h JOIN entities e ON e.id = h.id "
+                "WHERE e.merged_into IS NULL AND NOT (h.id = ANY(%s)) AND ("
+                "  SELECT count(*) FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+                "  WHERE me.entity_id = h.id AND m.superseded_by IS NULL AND m.archived = false) <= %s",
+                (ids, ids, ids, max_memories),
             )
-            rows = cur.fetchall()
-        ents = [{"id": r[0], "name": r[1], "type": r[2], "summary": r[3]} for r in rows]
-        ents.sort(key=lambda e: len(e["name"]), reverse=True)
-        return ents
+            return [r[0] for r in cur.fetchall()]
     except Exception as exc:
-        print(f"[orchestrator] warning: resolve_entities failed: {exc}", file=sys.stderr)
+        print(f"[orchestrator] warning: neighbor_entities failed: {exc}", file=sys.stderr)
         return []
     finally:
         conn.close()
@@ -2049,6 +2297,14 @@ def backfill_vectors(force: bool = False) -> dict:
         return {"memories": 0, "episodes": 0, "skipped": True}
     try:
         with conn.cursor() as cur:
+            # One backfiller at a time, process-wide: two processes running
+            # the anti-join INSERT together deadlocked on the side table
+            # (seen live between a script and the running server). The
+            # loser simply skips — the winner is doing the same work.
+            cur.execute("SELECT pg_try_advisory_lock(727002)")
+            if not cur.fetchone()[0]:
+                st["ensured_at"] = now
+                return {"memories": 0, "episodes": 0, "skipped": True}
             cur.execute(
                 "INSERT INTO memory_vectors (memory_id, embedding) "
                 "SELECT m.id, m.embedding::vector FROM memories m "
