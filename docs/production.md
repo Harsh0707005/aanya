@@ -21,7 +21,7 @@ aanya has two deployment modes, chosen by one explicit setting:
 Every tool belongs to one class (`orchestrator/tools/policy.py`):
 
 - **platform** — any user: memory, notes, tasks, schedules, workflows, web search, public lookups, `wait_for` (each check runs on the user's device).
-- **credentialed** — any user, with their *own* account: AWS, GitHub, Google, Notion, Outlook, Render, Trello, GoDaddy, Classroom. Safe because the process environment and token files are isolated per user. An interactive `login` that would open a browser on the server is refused; users connect from the desktop app's Connectors tab.
+- **credentialed** — any user, with their *own* account: AWS, GitHub, Google, Notion, Outlook, Render, Trello, GoDaddy. Safe because the process environment and token files are isolated per user. An interactive `login` that would open a browser on the server is refused; users connect from the desktop app's Connectors tab.
 - **device** — runs on the user's own Mac through the desktop app (shell, terminal, browser, screen, desktop control, local chats). With no device connected the call is refused; it never falls back to the server.
 - **owner-only** — acts on the server itself or spends unmetered platform money: server file tools, `create_tool`, the coding agents, watchers, Zerodha, image/Instagram harvesters, captcha solving, `entity_research`, `device_remote`.
 
@@ -36,6 +36,26 @@ The owner is `user_scope.is_owner()`, not "an admin": being an admin of the prod
 Generate the key once and back it up (losing it makes every stored user credential unreadable):
 
     python -m orchestrator.credentials generate-key
+
+### Connectors
+
+The Connectors tab lists eight services a user signs into with their own account: **Google** (Gmail, Calendar, Meet), **Outlook**, **Notion**, **Trello**, **GitHub**, **Render**, **GoDaddy** and **AWS**. Everything else (research helpers, WhatsApp/Teams/Contacts/meetings on the user's own computer, Zerodha) is a tool, not a connector, and does not appear there. The platform's model keys appear as a Models card for the server's owner only.
+
+| Connector | What a user does | Asked for | Sign-in |
+|---|---|---|---|
+| Google | click **Connect** | nothing | paste-back via the operator's Google app |
+| Outlook | click **Connect** | nothing | paste-back via the operator's Microsoft app |
+| Notion, Trello, GitHub, Render, GoDaddy | paste their own API token | the token(s) | none; stored encrypted in their vault |
+| AWS | paste an access key (any number of named accounts) | key id + secret per account | none; stored encrypted in their vault |
+
+**Google and Outlook use ONE OAuth app that the operator registers**, so users never create a cloud project or see a client secret. Set these in the server's `.env` (they are platform credentials: visible to every user's requests, never user-settable, never in the vault):
+
+    GOOGLE_CLIENT_ID=...        GOOGLE_CLIENT_SECRET=...        # GOOGLE_REDIRECT_URI optional
+    OUTLOOK_PLATFORM_CLIENT_ID=...                              # OUTLOOK_PLATFORM_CLIENT_SECRET / _REDIRECT_URI optional
+
+Register `http://localhost:8080/callback` as the redirect URI in both apps. Sign-in is paste-back: the user approves, their browser lands on an address that does not load, and they paste it back; that address only has to be a registered redirect URI, so it works against any server. For Microsoft, register a multi-tenant app ("accounts in any organizational directory and personal Microsoft accounts") with delegated `User.Read`, `Mail.Read`, `Calendars.Read` and `offline_access`; leave the secret unset for a public client. Until the operator sets an app the card reads "Sign-in isn't enabled on this server yet" and offers no button. Each user's tokens live under `~/.aanya/users/<user-id>/`, never in the shared `.env`. (Google may require its app verification before more than a handful of users can grant Gmail scopes.)
+
+The token connectors need nothing from the operator. The owner's own accounts (named `OUTLOOK_<ACCOUNT>_*`, `AWS_<ACCOUNT>_*`, and so on in `.env`) keep working exactly as in dev.
 
 ## Limits
 

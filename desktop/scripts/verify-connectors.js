@@ -89,9 +89,9 @@ const R = {
       docs: 'https://console.cloud.google.com/apis/credentials', ...over,
     };
   },
-  classroom(over = {}) {
+  outlookfix(over = {}) {
     return {
-      id: 'classroom', name: 'Google Classroom', blurb: 'Courses, coursework and rosters', category: 'Workspace',
+      id: 'outlook', name: 'Outlook', blurb: 'Outlook mail and calendar', category: 'Email & Calendar',
       auth: 'oauth', status: 'disconnected', status_detail: null, accounts: [], fields: [],
       actions: { start_auth: true, complete_auth: true, set_credentials: false, disconnect: false },
       docs: null, ...over,
@@ -154,13 +154,13 @@ const twoAccounts = [
 
 const SCENARIOS = {
   'all-disconnected': () => [
-    R.google(), R.classroom(), R.trello(), R.aws(), R.godaddy(), R.contacts(), R.meetings(),
+    R.google(), R.outlookfix(), R.trello(), R.aws(), R.godaddy(), R.contacts(), R.meetings(),
   ],
   mixed: () => [
     R.google({
       status: 'connected', accounts: [{ name: 'aanya', identity: 'sheisaanya@gmail.com', state: 'ok', detail: null }],
     }),
-    R.classroom({ status: 'disconnected', status_detail: 'No classroom account is signed in yet.' }),
+    R.outlookfix({ status: 'disconnected', status_detail: 'No Outlook account is signed in yet.' }),
     R.trello({
       status: 'partial',
       accounts: [
@@ -1121,7 +1121,7 @@ async function scenarioSidebar(env, stub, app, theme) {
   stub.scenario = 'browser_url';
   await bootApp(cdp);
   await openConnectors(cdp);
-  await clickEl(cdp, '.cx-row[data-cx-id="classroom"]');
+  await clickEl(cdp, '.cx-row[data-cx-id="outlook"]');
   await waitFor(cdp, '() => !!document.getElementById("cx-connect")');
   await clickEl(cdp, '#cx-connect');
   const waiting = await waitFor(cdp, '() => !!document.getElementById("cx-check")', 9000);

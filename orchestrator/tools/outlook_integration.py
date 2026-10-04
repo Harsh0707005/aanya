@@ -38,7 +38,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .base import Tool
-from .. import credentials
+from .. import credentials, deployment, user_scope
 from .registry import register
 
 _GRAPH_BASE = "https://graph.microsoft.com/v1.0"
@@ -56,6 +56,8 @@ _VALID_ACTIONS = frozenset(
     {
         "list_accounts",
         "login",
+        "start_headless_login",
+        "complete_headless_login",
         "logout",
         "get_emails",
         "get_calendar",
@@ -84,8 +86,62 @@ def _read_env(prefix: str, suffix: str) -> str:
     return os.environ.get(f"{prefix}_{suffix}", "").strip()
 
 
+# ---------------------------------------------------------------------------
+# Shared-server (production, non-owner) mode.
+#
+# The owner keeps the per-account scheme above (OUTLOOK_<ACCOUNT>_TENANT_ID /
+# CLIENT_ID ... in the environment). A normal user on a shared server must NOT
+# register an Azure app: the operator registers ONE multi-tenant app
+# (OUTLOOK_PLATFORM_CLIENT_ID [+ _CLIENT_SECRET, _REDIRECT_URI]) and each user
+# only authorizes their own Microsoft account. Their account names are free
+# labels; their tokens live in their own private token directory.
+# ---------------------------------------------------------------------------
+_PLATFORM_PREFIX = "OUTLOOK_PLATFORM"
+_PLATFORM_TENANT = "common"  # any work/school/personal Microsoft account
+
+
+def _platform_mode() -> bool:
+    return deployment.is_production() and not user_scope.is_owner(user_scope.effective_user_id())
+
+
+def _platform_creds(account_name: str) -> dict[str, str] | str:
+    client_id = os.environ.get(f"{_PLATFORM_PREFIX}_CLIENT_ID", "").strip()
+    if not client_id:
+        return "error: Outlook sign-in isn't enabled on this server yet (the operator has not set up the Microsoft app)."
+    return {
+        "tenant_id": _PLATFORM_TENANT,
+        "client_id": client_id,
+        "client_secret": os.environ.get(f"{_PLATFORM_PREFIX}_CLIENT_SECRET", "").strip(),
+        "redirect_uri": os.environ.get(f"{_PLATFORM_PREFIX}_REDIRECT_URI", "").strip() or _DEFAULT_REDIRECT_URI,
+        "prefix": _PLATFORM_PREFIX,
+        "account_name": account_name,
+    }
+
+
+def _token_account_names() -> list[str]:
+    """Accounts this user has signed in (a token file exists), excluding the
+    in-flight pending_*.json records."""
+    names: set[str] = set(_token_cache.keys())
+    try:
+        if _TOKEN_DIR.is_dir():
+            for path in _TOKEN_DIR.glob("*.json"):
+                if not path.name.startswith("pending_"):
+                    names.add(path.stem.lower())
+    except OSError:
+        pass
+    return sorted(names)
+
+
+def _safe_account_label(raw: str | None) -> str | None:
+    """A user-chosen account label, reduced to a safe file-name stem."""
+    label = re.sub(r"[^a-z0-9_-]+", "", (raw or "").strip().lower())[:40]
+    return label or None
+
+
 def _discover_account_names() -> list[str]:
     """Find accounts that have TENANT_ID + CLIENT_ID configured."""
+    if _platform_mode():
+        return _token_account_names()
     names: set[str] = set()
     for key in os.environ:
         m = _ACCOUNT_TENANT_RE.match(key)
@@ -120,6 +176,12 @@ def _load_credentials(account_name: str) -> dict[str, str] | str:
 
 def _resolve_account(account_name: str | None) -> str | dict[str, str]:
     """Return credentials dict, or an error string."""
+    if _platform_mode():
+        chosen = _safe_account_label(account_name)
+        if chosen is None:
+            existing = _token_account_names()
+            chosen = existing[0] if existing else "default"
+        return _platform_creds(chosen)
     accounts = _discover_account_names()
     if not accounts:
         return (
@@ -493,8 +555,98 @@ def _login(account_name: str, creds: dict[str, str]) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------- headless sign-in
+# A remote brain cannot open a browser for the user, so sign-in is link-based:
+# `start_headless_login` returns an authorization URL (and remembers the PKCE
+# verifier + state in the user's private token directory); the user approves,
+# their browser lands on a redirect page that does not load, and they paste that
+# address back into `complete_headless_login`. Mirrors google_integration.
+
+_PENDING_TTL_SECONDS = 1200
+
+
+def _pending_path(account_name: str) -> Path:
+    return _TOKEN_DIR / f"pending_{account_name.lower()}.json"
+
+
+def _start_headless_login(account_name: str, creds: dict[str, str]) -> dict[str, Any]:
+    state = secrets.token_urlsafe(24)
+    verifier, challenge = _pkce_pair()
+    now = time.time()
+    record = {
+        "account_name": account_name.lower(), "state": state, "code_verifier": verifier,
+        "created_at": now, "expires_at": now + _PENDING_TTL_SECONDS, "single_use": True,
+    }
+    path = _pending_path(account_name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return {
+        "status": "awaiting_authorization",
+        "account_name": account_name.lower(),
+        "auth_url": _build_authorize_url(creds, state=state, code_challenge=challenge),
+        "expires_at": record["expires_at"],
+        "instructions": (
+            "Open this link, sign in to the Microsoft account you want to link, and approve. "
+            "The page will then fail to load — that is expected. Copy the ENTIRE address from "
+            "the address bar and paste it back here. No browser was opened on the server."
+        ),
+    }
+
+
+def _parse_callback(raw: str) -> tuple[str | None, str | None, str | None, str | None]:
+    """(code, state, error, error_description) from a pasted URL, bare query or bare code."""
+    text = (raw or "").strip()
+    if not text:
+        return None, None, None, None
+    if text.startswith(("http://", "https://")) or "code=" in text or "error=" in text:
+        target = text if "://" in text else "http://localhost/callback" + (text if text.startswith("?") else "?" + text)
+        qs = urllib.parse.parse_qs(urlparse(target).query)
+        first = lambda k: (qs.get(k) or [None])[0]  # noqa: E731
+        return first("code"), first("state"), first("error"), first("error_description")
+    return text, None, None, None
+
+
+def _complete_headless_login(account_name: str, creds: dict[str, str], callback: str) -> dict[str, Any]:
+    code, pasted_state, error, desc = _parse_callback(callback)
+    if error:
+        raise RuntimeError(f"Microsoft sign-in was denied or failed ({error}): {desc or error}")
+    path = _pending_path(account_name)
+    try:
+        pending = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, json.JSONDecodeError):
+        pending = None
+    if not isinstance(pending, dict):
+        raise RuntimeError(
+            f"no pending sign-in for Outlook account '{account_name}'. Start a new one "
+            "(Connect in the Connectors tab) and paste the address back when done."
+        )
+    if time.time() > float(pending.get("expires_at") or 0):
+        path.unlink(missing_ok=True)
+        raise RuntimeError("the pending sign-in link expired. Start a fresh one.")
+    if pasted_state is not None and pasted_state != (pending.get("state") or ""):
+        raise RuntimeError("state mismatch — the pasted address does not belong to this sign-in. Paste the full address exactly as shown.")
+    if not code:
+        raise RuntimeError("no authorization code found — paste the ENTIRE address from the address bar.")
+    try:
+        payload = _exchange_code(creds, code=code, code_verifier=pending.get("code_verifier") or "")
+    except RuntimeError as exc:
+        raise RuntimeError(f"the authorization code is invalid or was already used — start a fresh link ({exc})") from exc
+    _store_token(account_name, payload)
+    path.unlink(missing_ok=True)
+    return {
+        "account": account_name.lower(),
+        "status": "authenticated",
+        "message": f"Signed in to Outlook account '{account_name}'. Tokens are cached and refresh automatically.",
+    }
+
+
 def _logout(account_name: str) -> dict[str, Any]:
     _delete_cached_tokens(account_name)
+    _pending_path(account_name).unlink(missing_ok=True)
     return {
         "account": account_name,
         "status": "logged_out",
@@ -521,6 +673,12 @@ def _get_access_token(
             # Refresh failed — fall through to interactive login if allowed.
             _delete_cached_tokens(account_name)
 
+    if not interactive and _platform_mode():
+        raise RuntimeError(
+            f"not_authenticated: Outlook account '{account_name}' is not signed in. Tell the user to "
+            "open the Connectors tab in the aanya desktop app and connect Outlook there; "
+            "you cannot sign in on their behalf. Then retry."
+        )
     if not interactive:
         raise RuntimeError(
             f"not_authenticated: Outlook account '{account_name}' has no valid cached "
@@ -780,6 +938,22 @@ def _search_emails(
 
 
 def _list_accounts() -> dict[str, Any]:
+    if _platform_mode():
+        accounts = []
+        for name in _token_account_names():
+            cached = _load_cached_tokens(name)
+            authenticated = bool(
+                cached and ((cached.get("expires_at", 0) > time.time() and cached.get("access_token"))
+                            or cached.get("refresh_token"))
+            )
+            accounts.append({"account_name": name, "configured": True, "authenticated": authenticated})
+        result: dict[str, Any] = {
+            "count": len(accounts), "accounts": accounts,
+            "platform_app_configured": credentials.platform_oauth_configured("outlook"),
+        }
+        if not accounts:
+            result["message"] = "No Outlook account is connected."
+        return result
     accounts = []
     for name in _discover_account_names():
         prefix = _env_prefix(name)
@@ -814,6 +988,7 @@ def _outlook_integration(
     folder: str | None = "inbox",
     limit: int | str | None = 10,
     query: str | None = None,
+    callback: str | None = None,
 ) -> str:
     try:
         act = (action or "").strip()
@@ -834,7 +1009,13 @@ def _outlook_integration(
         name = creds["account_name"]
         lim = _normalize_limit(limit)
 
-        if act == "login":
+        if act == "start_headless_login":
+            result = _start_headless_login(name, creds)
+        elif act == "complete_headless_login":
+            if not (callback or "").strip():
+                return "error: callback (the pasted address or code) is required for complete_headless_login"
+            result = _complete_headless_login(name, creds, callback or "")
+        elif act == "login":
             result = _login(name, creds)
         elif act == "logout":
             result = _logout(name)
@@ -874,7 +1055,9 @@ register(
             "automatically. Use action='login' to sign in via browser (also "
             "auto-triggers when a Graph call needs auth). Actions: "
             "list_accounts, login, logout, get_emails, get_calendar, "
-            "get_profile, search_emails."
+            "get_profile, search_emails, start_headless_login / complete_headless_login "
+            "(link-based sign-in that opens no browser on the server; used by the "
+            "Connectors tab)."
         ),
         parameters={
             "type": "object",
@@ -906,6 +1089,13 @@ register(
                     "description": (
                         "Mail folder for get_emails (e.g. 'inbox', 'sentitems', "
                         "'drafts'). Defaults to 'inbox'."
+                    ),
+                },
+                "callback": {
+                    "type": "string",
+                    "description": (
+                        "For complete_headless_login: the full redirect address (or bare "
+                        "code) the user pasted after approving the sign-in link."
                     ),
                 },
                 "limit": {

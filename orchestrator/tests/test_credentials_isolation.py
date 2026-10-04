@@ -46,7 +46,7 @@ def prod(monkeypatch, tmp_path):
     monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
     monkeypatch.setenv("AANYA_VAULT_KEY", credentials.generate_key())
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", OWNER_SECRET)
+    monkeypatch.setenv("GOOGLE_REFRESH_TOKEN", OWNER_SECRET)
     monkeypatch.setenv("AWS_PERSONAL_ACCESS_KEY_ID", OWNER_AWS)
     monkeypatch.setenv("ANTHROPIC_API_KEY", PLATFORM_KEY)
     monkeypatch.setenv("AANYA_API_TOKEN", MASTER)
@@ -66,7 +66,7 @@ def isolated(prod):
 
 # ------------------------------------------------------------ classification
 @pytest.mark.parametrize("name,kind", [
-    ("GOOGLE_CLIENT_ID", "integration"), ("GOOGLE_CLIENT_SECRET", "integration"),
+    ("GOOGLE_REFRESH_TOKEN", "integration"), ("GOOGLE_API_TOKEN", "integration"),
     ("TRELLO_API_KEY", "integration"), ("AWS_PERSONAL_ACCESS_KEY_ID", "integration"),
     ("AWS_ACCESS_KEY_ID", "integration"), ("OUTLOOK_ZENTRA_CLIENT_SECRET", "integration"),
     ("NOTION_DEFAULT_TOKEN", "integration"), ("GITHUB_DEFAULT_TOKEN", "integration"),
@@ -167,30 +167,30 @@ def test_rotate_key_reencrypts(prod, users, monkeypatch):
 
 # ------------------------------------------------------------ environment isolation
 def test_owner_and_unbound_contexts_see_the_real_environment(isolated):
-    assert os.environ.get("GOOGLE_CLIENT_SECRET") == OWNER_SECRET           # nothing bound
+    assert os.environ.get("GOOGLE_REFRESH_TOKEN") == OWNER_SECRET           # nothing bound
     assert os.getenv("AWS_PERSONAL_ACCESS_KEY_ID") == OWNER_AWS
     with user_scope.acting_as(user_scope.OWNER_USER_ID):
-        assert os.environ["GOOGLE_CLIENT_SECRET"] == OWNER_SECRET
-        assert "GOOGLE_CLIENT_SECRET" in os.environ
+        assert os.environ["GOOGLE_REFRESH_TOKEN"] == OWNER_SECRET
+        assert "GOOGLE_REFRESH_TOKEN" in os.environ
 
 
 def test_other_users_never_see_the_owners_integration_secrets(isolated, users):
     a, b = users
     with user_scope.acting_as(a):
-        assert os.environ.get("GOOGLE_CLIENT_SECRET") is None
+        assert os.environ.get("GOOGLE_REFRESH_TOKEN") is None
         assert os.getenv("AWS_PERSONAL_ACCESS_KEY_ID") is None
-        assert "GOOGLE_CLIENT_SECRET" not in os.environ
+        assert "GOOGLE_REFRESH_TOKEN" not in os.environ
         with pytest.raises(KeyError):
-            os.environ["GOOGLE_CLIENT_SECRET"]
+            os.environ["GOOGLE_REFRESH_TOKEN"]
         assert OWNER_SECRET not in os.environ.copy().values()
         assert OWNER_SECRET not in dict(os.environ).values()
         assert OWNER_SECRET not in list(os.environ.values())
-        assert "GOOGLE_CLIENT_SECRET" not in list(os.environ)
+        assert "GOOGLE_REFRESH_TOKEN" not in list(os.environ)
         assert OWNER_SECRET not in repr(os.environ)
         # case-insensitive scans (connectors._env_value) see nothing either
-        assert connectors._env_value("GOOGLE_CLIENT_SECRET") == ""
+        assert connectors._env_value("GOOGLE_REFRESH_TOKEN") == ""
     with user_scope.acting_as(b):
-        assert os.environ.get("GOOGLE_CLIENT_SECRET") is None
+        assert os.environ.get("GOOGLE_REFRESH_TOKEN") is None
 
 
 def test_platform_and_plain_names_are_never_masked(isolated, users):
@@ -204,16 +204,16 @@ def test_platform_and_plain_names_are_never_masked(isolated, users):
 
 def test_each_user_sees_only_their_own_vault_value(isolated, users):
     a, b = users
-    credentials.set("GOOGLE_CLIENT_SECRET", "a-google-secret-fake-123", user_id=a)
+    credentials.set("GOOGLE_REFRESH_TOKEN", "a-google-secret-fake-123", user_id=a)
     credentials.set("OUTLOOK_WORK_CLIENT_ID", "a-outlook-id-fake-12345", user_id=a)
     with user_scope.acting_as(a):
-        assert os.environ.get("GOOGLE_CLIENT_SECRET") == "a-google-secret-fake-123"
+        assert os.environ.get("GOOGLE_REFRESH_TOKEN") == "a-google-secret-fake-123"
         assert os.getenv("OUTLOOK_WORK_CLIENT_ID") == "a-outlook-id-fake-12345"  # per-account pattern
-        assert "GOOGLE_CLIENT_SECRET" in os.environ
+        assert "GOOGLE_REFRESH_TOKEN" in os.environ
         assert os.environ.get("AWS_PERSONAL_ACCESS_KEY_ID") is None
     with user_scope.acting_as(b):
-        assert os.environ.get("GOOGLE_CLIENT_SECRET") is None
-    assert os.environ.get("GOOGLE_CLIENT_SECRET") == OWNER_SECRET  # owner unchanged
+        assert os.environ.get("GOOGLE_REFRESH_TOKEN") is None
+    assert os.environ.get("GOOGLE_REFRESH_TOKEN") == OWNER_SECRET  # owner unchanged
 
 
 def test_a_non_owner_write_never_reaches_the_shared_environment(isolated, users):
@@ -228,10 +228,10 @@ def test_a_non_owner_write_never_reaches_the_shared_environment(isolated, users)
 
 def test_identity_follows_work_into_pool_threads(isolated, users):
     a, b = users
-    credentials.set("GOOGLE_CLIENT_SECRET", "a-google-secret-fake-123", user_id=a)
+    credentials.set("GOOGLE_REFRESH_TOKEN", "a-google-secret-fake-123", user_id=a)
 
     def read():
-        return os.environ.get("GOOGLE_CLIENT_SECRET")
+        return os.environ.get("GOOGLE_REFRESH_TOKEN")
 
     with user_scope.acting_as(a):
         ctx = contextvars.copy_context()
@@ -247,14 +247,14 @@ def test_identity_follows_work_into_pool_threads(isolated, users):
 
 _CHILD = (
     "import os;"
-    "print(os.environ.get('GOOGLE_CLIENT_SECRET'), os.environ.get('AWS_PERSONAL_ACCESS_KEY_ID'),"
+    "print(os.environ.get('GOOGLE_REFRESH_TOKEN'), os.environ.get('AWS_PERSONAL_ACCESS_KEY_ID'),"
     " os.environ.get('AANYA_API_TOKEN'), os.environ.get('ANTHROPIC_API_KEY'))"
 )
 
 
 def test_child_processes_inherit_the_callers_view_not_the_owners(isolated, users):
     a, _ = users
-    credentials.set("GOOGLE_CLIENT_SECRET", "a-google-secret-fake-123", user_id=a)
+    credentials.set("GOOGLE_REFRESH_TOKEN", "a-google-secret-fake-123", user_id=a)
     with user_scope.acting_as(a):
         out = subprocess.run([sys.executable, "-c", _CHILD], capture_output=True, text=True).stdout.split()
         explicit = subprocess.run(  # an explicit env=os.environ.copy() is the masked view too
@@ -283,8 +283,8 @@ def test_environ_for_builds_an_explicit_view(isolated, users):
     credentials.set("TRELLO_API_KEY", "a-trello-key-fake-12345", user_id=a)
     view = credentials.environ_for(a)
     assert view["TRELLO_API_KEY"] == "a-trello-key-fake-12345"
-    assert "GOOGLE_CLIENT_SECRET" not in view and view["ANTHROPIC_API_KEY"] == PLATFORM_KEY
-    assert credentials.environ_for(user_scope.OWNER_USER_ID)["GOOGLE_CLIENT_SECRET"] == OWNER_SECRET
+    assert "GOOGLE_REFRESH_TOKEN" not in view and view["ANTHROPIC_API_KEY"] == PLATFORM_KEY
+    assert credentials.environ_for(user_scope.OWNER_USER_ID)["GOOGLE_REFRESH_TOKEN"] == OWNER_SECRET
 
 
 # ------------------------------------------------------------ per-user files and caches
@@ -315,10 +315,10 @@ def test_userdatadir_resolves_per_caller_and_acts_like_a_path(prod, users, tmp_p
 
 
 def test_oauth_tools_use_per_user_token_dirs_and_caches(prod, users, tmp_path):
-    from orchestrator.tools import google_classroom, google_integration, notion_integration, outlook_integration
+    from orchestrator.tools import google_integration, notion_integration, outlook_integration
 
     a, b = users
-    for mod in (google_integration, outlook_integration, notion_integration, google_classroom):
+    for mod in (google_integration, outlook_integration, notion_integration):
         assert isinstance(mod._token_cache, credentials.UserScopedCache), mod.__name__
         assert isinstance(mod._TOKEN_DIR, credentials.UserDataDir), mod.__name__
         with user_scope.acting_as(a):
@@ -363,7 +363,7 @@ def test_every_credential_cache_in_the_oauth_tools_and_openverse_is_user_scoped(
 # ------------------------------------------------------------ connectors
 def _env_file(monkeypatch, tmp_path):
     f = tmp_path / ".env"
-    f.write_text("GOOGLE_CLIENT_SECRET=owner-keeps-this\n")
+    f.write_text("GOOGLE_REFRESH_TOKEN=owner-keeps-this\n")
     monkeypatch.setenv("AANYA_CONNECTORS_ENV_FILE", str(f))
     return f
 
@@ -390,9 +390,13 @@ def test_non_owner_cannot_set_platform_credentials_or_use_a_missing_vault(prod, 
     _env_file(monkeypatch, tmp_path)
     credentials.install_isolation()
     with user_scope.acting_as(a):
+        # The platform's model keys are not a connector at all any more (404),
+        # and the vault itself still refuses a platform name outright.
         with pytest.raises(connectors.ConnectorError) as e:
             connectors.set_credentials("models", {"OPENAI_API_KEY": "sk-user-supplied-fake-123456"})
-        assert e.value.status == 403
+        assert e.value.status == 404
+        with pytest.raises(credentials.VaultError):
+            credentials.set("OPENAI_API_KEY", "sk-user-supplied-fake-123456")
     monkeypatch.delenv("AANYA_VAULT_KEY")   # operator action, outside the user's context
     credentials._invalidate()
     with user_scope.acting_as(a):
@@ -454,7 +458,7 @@ def test_responses_to_non_owners_are_scrubbed_of_the_servers_secrets_too(isolate
 def test_dev_mode_is_untouched(monkeypatch, tmp_path, users):
     monkeypatch.delenv("AANYA_DEPLOYMENT", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", OWNER_SECRET)
+    monkeypatch.setenv("GOOGLE_REFRESH_TOKEN", OWNER_SECRET)
     a, _ = users
     stock = os.environ
     assert deployment.is_production() is False
@@ -462,7 +466,7 @@ def test_dev_mode_is_untouched(monkeypatch, tmp_path, users):
     assert os.environ is stock and not isinstance(os.environ, credentials.IsolatedEnviron)
     assert not credentials.isolation_active()
     with user_scope.acting_as(a):                                   # even "another user" in dev
-        assert os.environ.get("GOOGLE_CLIENT_SECRET") == OWNER_SECRET
+        assert os.environ.get("GOOGLE_REFRESH_TOKEN") == OWNER_SECRET
         assert credentials.user_data_dir("google_tokens") == tmp_path / ".aanya" / "google_tokens"
         cache = credentials.UserScopedCache()
         cache["x"] = 1

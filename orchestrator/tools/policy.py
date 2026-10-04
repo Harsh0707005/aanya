@@ -64,7 +64,7 @@ _PLATFORM = {
     "wait_for",
 }
 _CREDENTIALED = {
-    "aws_integration", "github_integration", "godaddy_dns", "google_classroom", "google_integration",
+    "aws_integration", "github_integration", "godaddy_dns", "google_integration",
     "notion_integration", "outlook_integration", "render_integration", "trello_integration",
 }
 # Device-class tools are discovered from Tool.runs_on ("device" / "either"),
@@ -86,7 +86,7 @@ _OWNER_ONLY = {
 _SERVER_SIDE_LOGIN = {"login"}
 _LOGIN_TOOLS = {
     "google_integration", "outlook_integration", "notion_integration",
-    "google_classroom", "zerodha_integration",
+    "zerodha_integration",
 }
 
 

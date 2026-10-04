@@ -1,7 +1,7 @@
 /* desktop/renderer/connectors.js — aanya's "Connectors" surface.
  *
  * One place that answers "what is aanya actually connected to, and what does it
- * look like right now?" — every integration she has (Google, Classroom,
+ * look like right now?" — every integration she has (Google,
  * Outlook, Notion, Trello, GitHub, GoDaddy, Render, AWS, Zerodha, WhatsApp,
  * Teams, Contacts, Meetings, model providers), each with its live status, plus
  * the ability to CONNECT one from inside the app instead of hand-editing .env.
@@ -132,7 +132,6 @@
   // currentColor so they stay legible on both the cream and the near-black
   // tile. The tile around them stays on design tokens.
   var LOGO_ALIAS = {
-    classroom: 'google_classroom',
     gmail: 'google',
     'google-workspace': 'google',
     workspace: 'google',
@@ -145,11 +144,6 @@
       '<path fill="#34A853" d="M12 23c2.9 0 5.4-1 7.2-2.6l-3.6-2.8c-1 .7-2.2 1.1-3.6 1.1-2.8 0-5.1-1.9-6-4.4H2.3v2.8A11 11 0 0 0 12 23z"/>' +
       '<path fill="#FBBC05" d="M6 14.3A6.6 6.6 0 0 1 5.6 12c0-.8.1-1.6.4-2.3V6.9H2.3A11 11 0 0 0 1 12c0 1.8.4 3.4 1.3 4.9L6 14.3z"/>' +
       '<path fill="#EA4335" d="M12 5.4c1.6 0 3 .5 4.1 1.6L19.3 4A11 11 0 0 0 2.3 6.9L6 9.7C6.9 7.2 9.2 5.4 12 5.4z"/>',
-    google_classroom:
-      '<rect x="2" y="3" width="20" height="13.5" rx="2" fill="#1E8E3E"/>' +
-      '<rect x="4.2" y="5.2" width="15.6" height="9.1" rx="1" fill="#E6F4EA"/>' +
-      '<path fill="#1E8E3E" d="M6.2 7.4h7.2v1.3H6.2zm0 2.4h11.6v1.2H6.2zm0 2.3h9.2v1.2H6.2z"/>' +
-      '<path fill="#188038" d="M9 16.5h6v1.2c0 .6-.8 1.3-3 1.3s-3-.7-3-1.3v-1.2z"/>',
     outlook:
       '<rect x="1.5" y="5" width="14" height="14" rx="2" fill="#0F6CBD"/>' +
       '<path fill="#28A8EA" d="M14.5 8.2 22 5.2v13.6l-7.5-3V8.2z"/>' +
@@ -301,7 +295,7 @@
   function iconFor(c) {
     var byId = {
       google: 'mail', gmail: 'mail', 'google-workspace': 'mail', workspace: 'mail',
-      classroom: 'board', notion: 'board', trello: 'board',
+      notion: 'board', trello: 'board',
       outlook: 'calendar', 'microsoft': 'mail',
       github: 'code', render: 'code', vercel: 'code', netlify: 'code',
       godaddy: 'wallet', zerodha: 'wallet', stripe: 'wallet',
@@ -1363,6 +1357,16 @@
       return sectionHtml('Connect',
         '<div class="cx-notice">' + icon('alert', 15) +
           '<span>This server does not offer an in-app sign-in for ' + escapeHtml(c.name || 'this connector') + ' yet. It is configured elsewhere for now.</span>' +
+        '</div>');
+    }
+
+    // The operator has not enabled this sign-in on the server (a shared server
+    // registers one OAuth app for everyone): say so instead of offering a
+    // button that can only fail.
+    if (String(c.status) === 'unavailable' && f.phase !== 'paste' && f.phase !== 'completing') {
+      return sectionHtml('Connect',
+        '<div class="cx-notice">' + icon('alert', 15) +
+          '<span>' + escapeHtml(statusInfo(c).detail || ('Signing in to ' + (c.name || 'this connector') + ' is not enabled on this server yet.')) + '</span>' +
         '</div>');
     }
 

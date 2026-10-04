@@ -149,10 +149,39 @@ _GOOGLE_FIELDS = (
 )
 
 
-def _catalog() -> list[Spec]:
-    """The connector set, derived from the tools that actually own an account.
+# What the Connectors tab offers: third-party SERVICES the user signs into with
+# their own account or API credential (mail, calendar, notes, boards, code
+# hosting, cloud). Everything else is a tool, not a connector, and stays out
+# of the tab: research helpers (entity_research, web_search, image_harvester,
+# instagram), things on the user's own computer (whatsapp, teams, contacts,
+# meetings — no account, no API), the platform's own model keys, and Zerodha
+# (a personal trading account whose tool keeps process-global state, so it
+# cannot be offered to many users). Ordered as shown.
+_CONNECTOR_IDS: tuple[str, ...] = (
+    "google", "outlook", "notion", "trello",
+    "github", "render", "godaddy", "aws", "models",
+)
+# Shown only to the server's owner (and in dev). The model providers' API keys
+# are the PLATFORM's on a shared server — users do not connect them.
+_OWNER_ONLY_CONNECTORS = frozenset({"models"})
 
-    Order is stable so the desktop list does not jump between polls.
+
+def _catalog() -> list[Spec]:
+    """The connectors a user can connect: the API integrations only."""
+    by_id = {s.id: s for s in _all_specs()}
+    ids = _CONNECTOR_IDS
+    if _vault_mode():  # production + a non-owner caller
+        ids = tuple(i for i in ids if i not in _OWNER_ONLY_CONNECTORS)
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def _all_specs() -> list[Spec]:
+    """EVERY integration spec the codebase knows, connector or not.
+
+    The visible list (``_catalog``) is a subset. This full list stays because
+    credentials.py derives the set of integration environment names to mask
+    from it — hiding a tool from the Connectors tab must never un-mask its
+    credentials. Order is stable so the desktop list does not jump between polls.
     """
     return [
         Spec(
@@ -171,23 +200,6 @@ def _catalog() -> list[Spec]:
             tool_module="orchestrator.tools.google_integration",
             tool_func="_google_integration",
             probe="google",
-        ),
-        Spec(
-            id="google_classroom",
-            name="Google Classroom",
-            blurb="Courses, rosters and classwork",
-            category="Workspace",
-            auth="oauth",
-            fields=_GOOGLE_FIELDS,
-            env_pattern=None,
-            docs=None,
-            start_auth=True,
-            complete_auth=True,
-            disconnect=True,
-            disconnect_action="delink_account",
-            tool_module="orchestrator.tools.google_classroom",
-            tool_func="_google_classroom",
-            probe="google_classroom",
         ),
         Spec(
             id="outlook",
@@ -217,10 +229,10 @@ def _catalog() -> list[Spec]:
             ),
             env_pattern=r"^OUTLOOK_[A-Z0-9]+_(TENANT_ID|CLIENT_ID|CLIENT_SECRET|REDIRECT_URI)$",
             docs=None,
-            # login() opens a browser and blocks. There is no headless URL
-            # action, so the app cannot start it on a remote brain.
-            start_auth=False,
-            complete_auth=False,
+            # Link-based sign-in (start/complete_headless_login), like Google:
+            # no browser is opened on the brain, the user pastes the redirect back.
+            start_auth=True,
+            complete_auth=True,
             disconnect=True,
             disconnect_action="logout",
             tool_module="orchestrator.tools.outlook_integration",
@@ -698,6 +710,33 @@ def _vault_mode() -> bool:
     return deployment.is_production() and not user_scope.is_owner(user_scope.effective_user_id())
 
 
+def _shared_oauth_app(spec: Spec) -> bool:
+    """True when this connector, for THIS caller, signs in through the
+    operator's shared OAuth app (Google / Outlook for a non-owner on a
+    production server). Such a card asks for NO credentials: one Connect click."""
+    return _vault_mode() and spec.id in credentials.PLATFORM_OAUTH_APPS
+
+
+_SIGN_IN_NOT_ENABLED = {
+    "google": "Google sign-in isn't enabled on this server yet.",
+    "outlook": "Microsoft sign-in isn't enabled on this server yet.",
+}
+
+
+def _shared_app_view(spec: Spec, accounts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Status for a shared-OAuth-app card: unavailable until the operator has
+    registered the app; otherwise connected / partial / one-click to connect."""
+    if not credentials.platform_oauth_configured(spec.id):
+        return _assemble(
+            spec, accounts=[], status="unavailable",
+            detail=_SIGN_IN_NOT_ENABLED.get(spec.id, "Sign-in isn't enabled on this server yet."),
+        )
+    if not accounts:
+        return _assemble(spec, accounts=[], status="disconnected",
+                         detail="Not connected yet. Click Connect to sign in with your account.")
+    return _rollup(spec, accounts, partial_detail=f"Some {spec.name} accounts are signed in and some are not.")
+
+
 def _secret_values() -> list[str]:
     found: list[str] = []
     for key, value in os.environ.items():
@@ -830,6 +869,8 @@ def _suffix_meta(env_name: str) -> tuple[str, str, bool]:
 
 
 def _fields_for(spec: Spec) -> list[dict[str, Any]]:
+    if _shared_oauth_app(spec):
+        return []  # the app's id/secret belong to the operator, never asked of a user
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for field in spec.fields:
@@ -872,7 +913,7 @@ def _actions(spec: Spec) -> dict[str, bool]:
     return {
         "start_auth": spec.start_auth,
         "complete_auth": spec.complete_auth,
-        "set_credentials": bool(spec.fields) or bool(spec.env_pattern),
+        "set_credentials": (bool(spec.fields) or bool(spec.env_pattern)) and not _shared_oauth_app(spec),
         "disconnect": spec.disconnect,
     }
 
@@ -1011,6 +1052,8 @@ def _probe_google_family(spec: Spec) -> dict[str, Any]:
     data = _payload(_call_tool(spec.tool_module, spec.tool_func, action="list_accounts"))
     configured = bool(data.get("oauth_client_configured"))
     accounts = _safe_accounts_from_list(data.get("accounts"), authed_key="authenticated")
+    if _shared_oauth_app(spec):
+        return _shared_app_view(spec, accounts)
     if not configured and not accounts:
         return _assemble(
             spec,
@@ -1032,6 +1075,8 @@ def _probe_outlook(spec: Spec) -> dict[str, Any]:
     assert spec.tool_module and spec.tool_func
     data = _payload(_call_tool(spec.tool_module, spec.tool_func, action="list_accounts"))
     accounts = _safe_accounts_from_list(data.get("accounts"), authed_key="authenticated")
+    if _shared_oauth_app(spec):
+        return _shared_app_view(spec, accounts)
     if not accounts:
         return _assemble(
             spec,
@@ -1509,7 +1554,6 @@ def _probe_trello(spec: Spec) -> dict[str, Any]:
 
 _PROBES: dict[str, Callable[[Spec], dict[str, Any]]] = {
     "google": _probe_google_family,
-    "google_classroom": _probe_google_family,
     "outlook": _probe_outlook,
     "notion": _probe_notion,
     "trello": _probe_trello,
@@ -1616,11 +1660,40 @@ def _account_or(spec: Spec, account_name: str | None, default: str) -> str:
     return name or default
 
 
+def _require_shared_app_ready(spec: Spec) -> None:
+    if _shared_oauth_app(spec) and not credentials.platform_oauth_configured(spec.id):
+        raise ConnectorError(503, _SIGN_IN_NOT_ENABLED.get(spec.id, "Sign-in isn't enabled on this server yet."))
+
+
 def start_auth(connector_id: str, account_name: str | None) -> dict[str, Any]:
     spec = _require(connector_id)
     if not spec.start_auth:
         raise ConnectorError(409, f"{spec.name} cannot start a browser sign-in from the app.")
-    if spec.id in {"google", "google_classroom"}:
+    _require_shared_app_ready(spec)
+    if spec.id == "outlook":
+        assert spec.tool_module and spec.tool_func
+        kwargs: dict[str, Any] = {"action": "start_headless_login"}
+        # The owner's named accounts (OUTLOOK_<ACCOUNT>_*) need the real name; a
+        # shared-app user's account is just a label, defaulting to "default".
+        name = _account_or(spec, account_name, "default" if _shared_oauth_app(spec) else "")
+        if name:
+            kwargs["account_name"] = name
+        raw = _call_tool(spec.tool_module, spec.tool_func, **kwargs)
+        failure = _tool_failure(raw)
+        if failure:
+            raise ConnectorError(502, _scrub_text(failure))
+        data = _payload(raw)
+        url = data.get("auth_url")
+        if not isinstance(url, str) or not url.startswith("http"):
+            raise ConnectorError(502, "Sign-in did not return a link to open.")
+        returned = data.get("account_name") if isinstance(data.get("account_name"), str) else name
+        return {
+            "mode": "paste_back",
+            "auth_url": url,
+            "instructions": _PASTE_INSTRUCTIONS,
+            "account_name": returned,
+        }
+    if spec.id == "google":
         name = _account_or(spec, account_name, "default")
         assert spec.tool_module and spec.tool_func
         raw = _call_tool(
@@ -1678,7 +1751,20 @@ def complete_auth(connector_id: str, callback: str | None, account_name: str | N
     pasted = (callback or "").strip()
     if not pasted:
         raise ConnectorError(400, "callback is required")
-    if spec.id in {"google", "google_classroom"}:
+    _require_shared_app_ready(spec)
+    if spec.id == "outlook":
+        assert spec.tool_module and spec.tool_func
+        okw: dict[str, Any] = {"action": "complete_headless_login", "callback": pasted}
+        oname = _account_or(spec, account_name, "default" if _shared_oauth_app(spec) else "")
+        if oname:
+            okw["account_name"] = oname
+        raw = _call_tool(spec.tool_module, spec.tool_func, **okw)
+        failure = _tool_failure(raw)
+        if failure:
+            return {"ok": False, "error": _scrub_text(failure)}
+        view = connector_view(spec.id)
+        return {"ok": True, "accounts": view["accounts"]}
+    if spec.id == "google":
         assert spec.tool_module and spec.tool_func
         kwargs: dict[str, Any] = {"action": "complete_headless_login", "callback": pasted}
         if account_name and account_name.strip():

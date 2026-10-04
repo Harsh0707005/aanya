@@ -771,13 +771,13 @@ def _complete_headless_login(
     except Exception as exc:  # noqa: BLE001 — linking succeeded; profile is best-effort
         note = f"linked, but could not fetch profile: {exc}"
 
-    # This helper is shared with Classroom, whose tokens live in another
+    # This helper once served a second Google tool whose tokens lived in another
     # directory. Only the Gmail/Calendar cache is this module's to write.
     if token_dir == _TOKEN_DIR:
         _persist_account_email(name, email)
 
     # After store(), the token file (or in-memory merge) holds the refresh token.
-    # For google_integration/classroom, store writes under token_dir via their
+    # For google_integration, store writes under token_dir via its
     # own _store_token; we can't read that file generically, so prefer the
     # exchange payload and treat a missing key as False.
     has_refresh = bool(payload.get("refresh_token"))

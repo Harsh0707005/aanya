@@ -64,7 +64,7 @@ _SECRET_MARKERS = (
 
 def _stub_call(module: str, func: str, **kwargs):
     action = kwargs.get("action")
-    if module.endswith("google_integration") or module.endswith("google_classroom"):
+    if module.endswith("google_integration"):
         if action == "start_headless_login":
             return json.dumps(
                 {
@@ -313,10 +313,21 @@ def test_credentials_write_updates_env_and_process(client, tmp_path, monkeypatch
 
 def test_auth_start_rejected_for_token_and_local(client):
     api, _, _ = client
-    for connector_id in ("trello", "whatsapp"):
+    for connector_id in ("trello", "notion"):
         response = api.post(f"/connectors/{connector_id}/auth/start", headers=GOOD, json={})
         assert response.status_code == 409
         assert "error" in response.json()
+
+
+def test_only_api_integrations_are_connectors(client):
+    """The tab lists services a user signs into; local-machine tools, research
+    helpers and the platform's model keys are tools, not connectors."""
+    api, _, _ = client
+    ids = [c["id"] for c in api.get("/connectors", headers=GOOD).json()["connectors"]]
+    assert ids == ["google", "outlook", "notion", "trello", "github", "render", "godaddy", "aws", "models"]
+    for hidden in ("whatsapp", "teams", "contacts", "meetings", "instagram", "image_harvester",
+                   "entity_research", "web_search", "zerodha", "google_classroom"):
+        assert api.get(f"/connectors/{hidden}", headers=GOOD).status_code == 404, hidden
 
 
 def test_google_auth_start_is_paste_back_and_drops_secrets(client):

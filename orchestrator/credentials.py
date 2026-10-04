@@ -150,6 +150,35 @@ _SECRET_MARKERS = (
     "PRIVATE_KEY", "CREDENTIAL", "CLIENT_ID", "TENANT_ID", "KEY_ID", "SESSION_KEY",
 )
 
+# The PLATFORM'S OAuth apps — the operator registers ONE Google app and ONE
+# Microsoft app for the whole server, so a user connecting Gmail or Outlook only
+# authorizes THEIR account and never creates a cloud project or pastes a client
+# secret. These are the app's identity, not anyone's tokens (tokens live in each
+# user's private token directory), so they are PLATFORM names: never masked from
+# non-owners, never user-settable, and never in a user's vault. Everything
+# else in these families (GOOGLE_*, OUTLOOK_<ACCOUNT>_* ...) stays a per-user /
+# owner integration credential. Keyed by connector id for the Connectors layer.
+PLATFORM_OAUTH_APPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    # connector id: (required names, optional names)
+    "google": (("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"), ("GOOGLE_REDIRECT_URI",)),
+    # Microsoft: a multi-tenant app; a public client needs no secret.
+    "outlook": (("OUTLOOK_PLATFORM_CLIENT_ID",), ("OUTLOOK_PLATFORM_CLIENT_SECRET", "OUTLOOK_PLATFORM_REDIRECT_URI")),
+}
+_PLATFORM_OAUTH_NAMES = frozenset(
+    n for required, optional in PLATFORM_OAUTH_APPS.values() for n in (*required, *optional)
+)
+
+
+def platform_oauth_configured(connector_id: str) -> bool:
+    """Whether the operator has set this connector's platform OAuth app (every
+    required name has a value). Reads the real process environment: these
+    names are platform names, visible to every user's requests."""
+    spec = PLATFORM_OAUTH_APPS.get(connector_id)
+    if spec is None:
+        return False
+    return all((os.environ.get(n) or "").strip() for n in spec[0])
+
+
 _catalog_names: frozenset[str] | None = None
 _catalog_patterns: list[re.Pattern] | None = None
 
@@ -166,7 +195,7 @@ def _load_catalog() -> None:
     try:
         from . import connectors
 
-        for spec in connectors._catalog():
+        for spec in connectors._all_specs():
             for field in spec.fields:
                 names.append(field.env.upper())
             if spec.env_pattern:
@@ -183,6 +212,8 @@ def classify(name: str) -> str:
         return PLAIN
     if upper in _NEVER_VISIBLE:
         return INTEGRATION  # hidden from non-owners like an integration secret
+    if upper in _PLATFORM_OAUTH_NAMES:
+        return PLATFORM  # the operator's shared OAuth app, see PLATFORM_OAUTH_APPS
     if upper in _PLATFORM_EXACT or upper.startswith(_PLATFORM_PREFIXES):
         return PLATFORM
     _load_catalog()

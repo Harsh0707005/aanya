@@ -85,7 +85,7 @@ The package ships several entry points: `aanya` (main orchestrator), `aanya-voic
 
 **Configuration.** Credentials are read from environment variables at runtime — never from conversation. Add them to your `.env` yourself; aanya will never ask you to paste a secret into a chat, and secrets never appear in logs. See `.env.example` for the full list. Patterns include:
 
-- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` — Google (Gmail, Calendar, Classroom, Meet). On a headless host, linking is link-based: open the auth URL on your phone, paste the `localhost:8080/callback?...` redirect URL back into chat.
+- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` — Google (Gmail, Calendar, Meet). On a headless host, linking is link-based: open the auth URL on your phone, paste the `localhost:8080/callback?...` redirect URL back into chat.
 - `GITHUB_<ACCOUNT>_TOKEN` — one per GitHub account
 - `OUTLOOK_<ACCOUNT>_TENANT_ID` / `OUTLOOK_<ACCOUNT>_CLIENT_ID` — one set per Outlook account
 - `NOTION_<ACCOUNT>_TOKEN` — one per Notion workspace
