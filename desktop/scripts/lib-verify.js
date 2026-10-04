@@ -279,9 +279,12 @@ function buildConversations(fx) {
 // ── stub aanya server ───────────────────────────────────────────────────
 const STUB_TOKEN = 'stub-token';
 
-function startStub(port) {
+// `opts.conversations` lets a verification script serve its own message set
+// (defaults to the shared fixtures). `push(ev)` broadcasts a raw /ws event to
+// every connected client so a harness can drive the renderer's real ingest path.
+function startStub(port, opts = {}) {
   const fx = buildFixtures();
-  const convos = buildConversations(fx);
+  const convos = opts.conversations || buildConversations(fx);
   const log = [];
   const wss = new WebSocket.Server({ noServer: true });
 
@@ -338,6 +341,8 @@ function startStub(port) {
     server.listen(port, '127.0.0.1', () => resolve({
       port, fx, convos, log,
       url: `http://127.0.0.1:${port}`,
+      clients: () => [...wss.clients],
+      push: (ev) => { const m = JSON.stringify(ev); for (const c of wss.clients) c.send(m); },
       // Destroys every open socket (HTTP keep-alive, upgraded WS) so close() can never hang.
       close: () => new Promise((r) => {
         wss.clients.forEach((c) => c.terminate());

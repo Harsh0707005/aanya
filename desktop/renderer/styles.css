@@ -1354,6 +1354,19 @@ kbd {
   overflow: auto;
 }
 .thought-step .ts-name { color: var(--text); font-weight: 550; }
+/* Tool output is markdown now (fenced code blocks + inline code), so give it
+   the room and the token colours a code block needs. */
+.thought-step .ts-output p { margin: 0 0 .6em; }
+.thought-step .ts-output p:last-child { margin-bottom: 0; }
+.thought-step .ts-output .md-code-wrap { margin: 6px 0; }
+.thought-step .ts-output .md-code-wrap pre {
+  background: var(--panel-2);
+  border-color: var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+  font-size: 11.5px;
+}
+.thought-step .ts-output .out-plain { white-space: pre-wrap; word-break: break-word; }
 .typing-dots span {
   display: inline-block;
   width: 4px;
@@ -1388,6 +1401,14 @@ kbd {
 .task-chip.running .dot { background: var(--brand); animation: pulse 1.2s ease-in-out infinite; }
 .task-chip.done .dot { background: var(--success); }
 .task-chip.failed .dot { background: var(--danger); }
+/* The pill carries a human sentence now, so cap it and ellipsize rather than
+   letting a long job title push the chip across the bubble. */
+.task-chip .chip-text {
+  max-width: 52ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .attach-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .attach-chip {
@@ -1960,6 +1981,24 @@ kbd {
   color: var(--text-faint);
   margin-top: 4px;
 }
+/* The card's result/step blocks are markdown-rendered and can be long: scroll
+   them instead of cutting them off, on the same warm tokens as the chat. */
+.task-card .tc-md {
+  margin-top: 6px;
+  max-height: 420px;
+  overflow: auto;
+  line-height: 1.5;
+}
+.task-card .tc-md p { margin: 0 0 .6em; }
+.task-card .tc-md p:last-child { margin-bottom: 0; }
+.task-card .tc-md .md-code-wrap pre {
+  border-radius: 9px;
+  padding: 9px 11px;
+  font-size: 11.5px;
+}
+.task-card .tc-md .out-plain { white-space: pre-wrap; word-break: break-word; }
+.task-card .tc-md code { font-family: var(--font-mono); }
+.task-card .tc-md.tc-err { color: var(--danger); }
 .task-card .cancel-btn {
   margin-top: 8px;
   padding: 5px 12px;

@@ -2849,8 +2849,11 @@
 
   // ── Activity parse/render (ported) ───────────────────────────
   // Shared with office.js via window.AanyaText (defined in markdown.js).
+  // Guarded on `typeof window` so the module's node-test escape hatch (the
+  // module.exports block at the bottom) can call the pure helpers below that
+  // strip ANSI — `window` simply does not exist in that context.
   function stripAnsi(s) {
-    return (window.AanyaText && AanyaText.stripAnsi)
+    return (typeof window !== 'undefined' && window.AanyaText && AanyaText.stripAnsi)
       ? AanyaText.stripAnsi(s)
       : String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
   }
@@ -2915,6 +2918,180 @@
     return { kind, name, args, icon, raw, taskId: inferredTask };
   }
 
+  // ── Saying what background work is doing, in words ──────────────────────
+  // Task state reaches the renderer as enum-ish strings: "started"/"running",
+  // "thinking (DeepSeekProvider)...", sometimes a raw JSON blob as
+  // current_step. These helpers turn that into sentence-shaped prose and are
+  // shared by the chat digest, the task chip, the task card and the
+  // thought-step output, so every surface talks about work the same way.
+  // Pure + DOM-free (the Node routing harness can lock the wording).
+
+  const TASK_STATE_WORD = {
+    queued: 'queued',
+    started: 'started',
+    running: 'running',
+    done: 'done',
+    failed: 'failed',
+    error: 'failed',
+    cancelled: 'cancelled',
+    canceled: 'cancelled',
+    interrupted: 'interrupted',
+  };
+
+  function taskStateWord(status) {
+    const s = String(status == null ? '' : status).trim().toLowerCase();
+    if (!s) return 'running';
+    return TASK_STATE_WORD[s] || s;
+  }
+
+  // What the state MEANS, for a pill: "working", "finished", "failed"…
+  function taskStateVerb(status) {
+    const s = taskStateWord(status);
+    if (s === 'done') return 'finished';
+    if (s === 'failed') return 'failed';
+    if (s === 'cancelled' || s === 'canceled') return 'cancelled';
+    if (s === 'interrupted') return 'was interrupted';
+    if (s === 'queued') return 'queued';
+    if (s === 'started') return 'starting';
+    return 'working';
+  }
+
+  // "DeepSeekProvider" → "DeepSeek"; "openai/gpt-x" → "gpt-x".
+  function humanizeProvider(raw) {
+    let s = String(raw == null ? '' : raw).trim().replace(/Provider$/i, '').trim();
+    if (!s) return '';
+    s = s.split(/[/:]/).pop().trim();
+    return s;
+  }
+
+  function looksLikeJson(text) {
+    const s = String(text == null ? '' : text).trim();
+    if (!s || (s[0] !== '{' && s[0] !== '[')) return false;
+    try { JSON.parse(s); return true; } catch (err) { /* not valid JSON */ }
+    // A clipped payload is still JSON-shaped: brace-led, structured, not prose.
+    return s.split('\n').length > 1 && /[:{,]\s*"?[A-Za-z0-9_$-]+"?\s*:/.test(s);
+  }
+
+  // Markdown the renderer would actually do something with. Anything else keeps
+  // its exact line layout instead of being re-flowed into paragraphs.
+  function looksLikeMarkdown(text) {
+    const s = String(text == null ? '' : text);
+    if (!s) return false;
+    if (/^```/m.test(s)) return true;
+    if (/^[ \t]{0,3}#{1,6}[ \t]+\S/m.test(s)) return true;
+    if (/^[ \t]{0,3}([-*+]|\d+[.)])[ \t]+\S/m.test(s)) return true;
+    if (/\[[^\]]+\]\([^)\s]+\)/.test(s)) return true;
+    if (/\*\*[^*\n]+\*\*|`[^`\n]+`/.test(s)) return true;
+    if (/^[ \t]*\|.+\|[ \t]*$/m.test(s)) return true;
+    return false;
+  }
+
+  // Tool output / task results used to be printed as escaped text, which is why
+  // JSON and code arrived as a wall of paragraphs. One renderer for every one
+  // of those surfaces: fenced markdown goes through the shared renderer, bare
+  // JSON is fenced as ```json so it reads as code, other markup goes through
+  // the renderer too, and plain log text keeps every line break it came with.
+  const MAX_OUTPUT_CHARS = 20000;
+
+  function renderOutputHtml(text) {
+    const raw = stripAnsi(String(text == null ? '' : text)).replace(/\s+$/, '');
+    if (!raw) return '';
+    const clipped = raw.length > MAX_OUTPUT_CHARS
+      ? `${raw.slice(0, MAX_OUTPUT_CHARS)}\n… (truncated)`
+      : raw;
+    const trimmed = clipped.trim();
+    if (looksLikeJson(trimmed)) {
+      return AanyaMarkdown.renderMarkdownLite('```json\n' + trimmed + '\n```');
+    }
+    if (/^```/m.test(clipped) || looksLikeMarkdown(clipped)) {
+      return AanyaMarkdown.renderMarkdownLite(clipped);
+    }
+    return `<div class="out-plain">${escapeHtml(clipped)}</div>`;
+  }
+
+  // A markdown-rendered detail block for the task card / error surfaces.
+  function outputBlock(text, cls) {
+    const div = document.createElement('div');
+    div.className = cls || 'md-out';
+    div.innerHTML = renderOutputHtml(text);
+    return div;
+  }
+
+  // current_step → a bare predicate ("thinking the request through with
+  // DeepSeek"), so callers can say "it is <predicate>".
+  function describeStep(raw) {
+    let s = stripAnsi(String(raw == null ? '' : raw)).replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    if (looksLikeJson(s)) {
+      // The worker posted a structured (JSON) status instead of a sentence.
+      return 'posting a structured JSON status update';
+    }
+    let m = s.match(/^thinking\s*(?:\(([^)]*)\))?\.{0,3}$/i);
+    if (m) {
+      const who = humanizeProvider(m[1]);
+      return who
+        ? `thinking the request through with ${who} before its next move`
+        : 'thinking the request through before its next move';
+    }
+    m = s.match(/^using\s+(?:tool:?\s*)?([A-Za-z0-9_.\-]+)\s*(?:\(([^)]*)\))?\.{0,3}$/i);
+    if (m) {
+      const tool = String(m[1]).replace(/[_-]+/g, ' ').trim();
+      const arg = String(m[2] || '').replace(/\s+/g, ' ').trim();
+      return `running the ${tool} tool${arg ? ` (${arg})` : ''}`;
+    }
+    m = s.match(/^step\s+(\d+)\s*(?:\/|of)\s*(\d+)\s*:?\s*(.*)$/i);
+    if (m) {
+      const tail = m[3].replace(/[.\s]+$/, '');
+      return tail
+        ? `past step ${m[1]} of ${m[2]} — ${tail.charAt(0).toLowerCase()}${tail.slice(1)}`
+        : `on step ${m[1]} of ${m[2]}`;
+    }
+    if (/^(wrapping up|finishing|finali[sz]ing)\b/i.test(s)) {
+      return 'wrapping up and writing the final answer';
+    }
+    if (s.length > 160) s = `${s.slice(0, 160).replace(/\s+\S*$/, '')}…`;
+    return s.charAt(0).toLowerCase() + s.slice(1).replace(/[.\s]+$/, '');
+  }
+
+  // The card's one-line "where is it" sentence.
+  function statusSentence(status, describe, fromHistory) {
+    const s = String(status || 'unknown').toLowerCase();
+    const suffix = fromHistory ? ' (last known state — the app was closed while this ran)' : '';
+    if (s === 'queued') return `It is queued and will start as soon as a worker is free.${suffix}`;
+    if (s === 'started' || s === 'running' || s === 'unknown') {
+      return `${describe ? `It is working — ${describe}.` : 'It is working right now.'}${suffix}`;
+    }
+    if (s === 'done') return `It finished.${suffix}`;
+    if (s === 'failed' || s === 'error') return `It failed.${suffix}`;
+    if (s === 'cancelled' || s === 'canceled') return `It was cancelled.${suffix}`;
+    if (s === 'interrupted') return `It was interrupted — aanya restarted before it finished.${suffix}`;
+    return `State: ${s}${suffix}`;
+  }
+
+  // "2m 14s" — never reads the clock, only what the event carried.
+  function elapsedClause(seconds) {
+    let secs = Number(seconds);
+    if (!Number.isFinite(secs) || secs < 0) return '';
+    secs = Math.round(secs);
+    const mins = Math.floor(secs / 60);
+    const hours = Math.floor(mins / 60);
+    if (hours) return `${hours}h ${String(mins % 60).padStart(2, '0')}m`;
+    if (mins) return `${mins}m ${String(secs % 60).padStart(2, '0')}s`;
+    return `${secs}s`;
+  }
+
+  // The pill's text: the work and what it is doing, never "t2 · title · running".
+  function taskChipLabel(t) {
+    const src = t || {};
+    const title = String(src.title || src.id || src.task_id || 'background work').trim() || 'background work';
+    const verb = taskStateVerb(src.status);
+    if (verb !== 'working' && verb !== 'starting') return `${title} — ${verb}`;
+    const stage = describeStep(src.current_step || src.currentStep);
+    if (!stage) return `${title} — ${verb}`;
+    const brief = stage.length > 64 ? `${stage.slice(0, 64).replace(/\s+\S*$/, '')}…` : stage;
+    return `${title} — ${verb}: ${brief}`;
+  }
+
   function renderThoughtStep(step) {
     const isTool = step.kind === 'tool' || step.kind === 'tool-done' || step.kind === 'tool-fail';
     const row = document.createElement(isTool ? 'details' : 'div');
@@ -2929,16 +3106,21 @@
       : '';
 
     if (isTool) {
+      // Tool output is markdown: fenced code and inline code render, and a bare
+      // JSON payload becomes a ```json block instead of a wall of paragraphs.
+      const out = renderOutputHtml(step.output);
       row.innerHTML =
         `<summary><span class="ts-icon">${escapeHtml(step.icon)}</span>` +
         `<span>${nameHtml}${argsHtml ? ' ' + argsHtml : ''}</span></summary>` +
-        (step.output
-          ? `<div class="ts-output">${escapeHtml(String(step.output).slice(0, 4000))}</div>`
+        (out
+          ? `<div class="ts-output">${out}</div>`
           : `<div class="ts-output" style="display:none"></div>`);
     } else {
+      // A one-line thinking/status row: inline markdown only (bold, `code`,
+      // links) — no block structure in a single row.
       row.innerHTML =
         `<span class="ts-icon">${escapeHtml(step.icon)}</span>` +
-        `<span>${nameHtml}${argsHtml || escapeHtml(step.raw || '')}</span>`;
+        `<span>${nameHtml}${argsHtml || AanyaMarkdown.renderInline(escapeHtml(step.raw || ''))}</span>`;
     }
     return row;
   }
@@ -3514,38 +3696,53 @@
     }
     desc.replaceChildren();
     const title = String(t.title || id || 'this work').trim();
+    const status = (t.status || 'unknown').toLowerCase();
+    const stepText = t.current_step ? stripAnsi(String(t.current_step)) : '';
+
     const about = document.createElement('div');
     about.className = 'tc-desc-about';
-    about.textContent = 'About ' + title + '.';
+    about.textContent = 'Background work: ' + title + '.';
     desc.appendChild(about);
-    const status = (t.status || 'unknown').toLowerCase();
-    const statusLine = document.createElement('div');
-    statusLine.className = 'tc-desc-meta';
-    statusLine.textContent = 'Status: ' + status + (t.fromHistory ? ' (last known)' : '');
-    desc.appendChild(statusLine);
+
+    // One plain sentence saying where this is — not a bare status token.
+    const describe = describeStep(stepText);
+    const stage = document.createElement('div');
+    stage.className = 'tc-desc-meta';
+    stage.textContent = statusSentence(status, describe, t.fromHistory);
+    desc.appendChild(stage);
+
     if (t.error) {
-      const line = document.createElement('div');
-      line.className = 'tc-desc-meta';
-      line.textContent = String(t.error);
-      desc.appendChild(line);
+      const head = document.createElement('div');
+      head.className = 'tc-desc-meta';
+      head.textContent = 'What went wrong:';
+      desc.appendChild(head);
+      desc.appendChild(outputBlock(String(t.error), 'tc-md tc-err'));
     } else if (isTerminal(status)) {
       if (t.result) {
-        const line = document.createElement('div');
-        line.className = 'tc-desc-meta';
-        const text = String(t.result).trim();
-        line.textContent = text.length > 500 ? text.slice(0, 500) + '…' : text;
-        desc.appendChild(line);
+        const head = document.createElement('div');
+        head.className = 'tc-desc-meta';
+        head.textContent = 'What it came back with:';
+        desc.appendChild(head);
+        // The whole result, markdown-rendered (the card used to cut it at 500
+        // characters of escaped plain text).
+        desc.appendChild(outputBlock(String(t.result), 'tc-md'));
+      } else {
+        const none = document.createElement('div');
+        none.className = 'tc-desc-meta';
+        none.textContent = 'It finished without a written result.';
+        desc.appendChild(none);
       }
     } else {
       const working = document.createElement('div');
       working.className = 'tc-desc-meta';
-      working.textContent = 'Still working.';
+      working.textContent = t.fromHistory
+        ? 'This is the last state the app saw before it closed.'
+        : 'Still working — the card updates as it goes.';
       desc.appendChild(working);
-      if (t.current_step) {
-        const now = document.createElement('div');
-        now.className = 'tc-desc-meta';
-        now.textContent = 'Right now: ' + stripAnsi(t.current_step);
-        desc.appendChild(now);
+      if (stepText) {
+        // The raw step, markdown-rendered: a JSON status update shows up as a
+        // code block instead of a stray brace-y paragraph.
+        desc.appendChild(outputBlock(stepText, 'tc-md tc-step-raw'));
       }
     }
   }
@@ -3574,8 +3771,10 @@
     chip.type = 'button';
     chip.className = `task-chip ${status}`;
     chip.dataset.taskId = id;
-    chip.innerHTML =
-      `<span class="dot"></span>${escapeHtml(id)} · ${escapeHtml(t.title || '')} · ${escapeHtml(status)}`;
+    const label = taskChipLabel(t);
+    // The id stays available (tooltip + data attribute) without being shouted.
+    chip.title = `${label} (task ${id} — click for the full log)`;
+    chip.innerHTML = `<span class="dot"></span><span class="chip-text">${escapeHtml(label)}</span>`;
     chip.addEventListener('click', () => {
       toggleActivity(true);
       setActivityTab('tasks');
@@ -3593,14 +3792,18 @@
     if (isMonitorSourced(event)) return;
     const id = normalizeTaskId(event.task_id || event.id);
     if (!id) return;
-    asst._tasks.set(id, {
+    const prev = asst._tasks.get(id) || {};
+    // Keep what an update didn't carry (a status ping usually has no title).
+    const next = {
       id,
-      title: event.title,
-      status: event.status,
-      result: event.result,
-      error: event.error,
-      current_step: event.current_step,
-    });
+      title: event.title || prev.title,
+      status: event.status || prev.status,
+      result: event.result !== undefined ? event.result : prev.result,
+      error: event.error !== undefined ? event.error : prev.error,
+      current_step: event.current_step || prev.current_step,
+      elapsed_seconds: event.elapsed_seconds !== undefined ? event.elapsed_seconds : prev.elapsed_seconds,
+    };
+    asst._tasks.set(id, next);
     let chips = asst._chipsEl;
     if (!chips) {
       chips = document.createElement('div');
@@ -3610,13 +3813,14 @@
       asst._chipsEl = chips;
     }
     let chip = chips.querySelector(`[data-task-id="${id}"]`);
+    const label = taskChipLabel(next);
     if (!chip) {
-      chip = taskChipEl({ id, title: event.title, status: event.status });
+      chip = taskChipEl(next);
       chips.appendChild(chip);
     } else {
-      chip.className = `task-chip ${(event.status || '').toLowerCase()}`;
-      chip.innerHTML =
-        `<span class="dot"></span>${escapeHtml(id)} · ${escapeHtml(event.title || '')} · ${escapeHtml((event.status || '').toLowerCase())}`;
+      chip.className = `task-chip ${(next.status || '').toLowerCase()}`;
+      chip.title = `${label} (task ${id} — click for the full log)`;
+      chip.innerHTML = `<span class="dot"></span><span class="chip-text">${escapeHtml(label)}</span>`;
     }
     refreshDispatchAnswer(asst);
   }
@@ -4664,8 +4868,31 @@
       const n = limit || 280;
       return s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, '') + '…';
     };
+    // Collapsing whitespace would destroy a fenced code block, so this cut keeps
+    // the line structure and only trims at a line/sentence/word boundary.
+    const shortKeepLines = (text, limit) => {
+      const s = stripAnsi(String(text == null ? '' : text)).replace(/\s+$/, '');
+      const n = limit || 700;
+      if (s.length <= n) return s;
+      const window = s.slice(0, n);
+      const cut = Math.max(window.lastIndexOf('\n'), window.lastIndexOf('. '), window.lastIndexOf(' '));
+      return (cut > 0 ? window.slice(0, cut) : window).replace(/\s+$/, '') + ' …';
+    };
     const active = visible.filter((t) => t && t.status && !isTerminal(t.status));
     const finished = visible.filter((t) => t && isTerminal(t.status));
+    // A finished worker's own output, as markdown: a fenced block survives into
+    // the bubble, and a bare JSON result becomes a ```json block instead of a
+    // wall of paragraphs. Kept whole up to the limit (the old 160-char budget is
+    // why the message read as a fragment).
+    const asBlock = (text, limit) => {
+      const body = shortKeepLines(text, limit);
+      if (!body) return '';
+      if (/^```/m.test(body) || looksLikeMarkdown(body)) return body;
+      if (looksLikeJson(body.replace(/\s*…$/, '').trim())) {
+        return '```json\n' + body.replace(/\s*…$/, '').trim() + '\n```';
+      }
+      return body;
+    };
 
     if (!active.length) {
       if (visible.length === 1) {
@@ -4678,43 +4905,68 @@
           return `${titleOf(only)} — interrupted (process restarted before it finished)`;
         }
       }
-      return visible.map((t) => {
+      const blocks = visible.map((t) => {
         const st = String(t.status || '').toLowerCase();
         const title = titleOf(t);
         if (st === 'done') {
-          const body = short(t.result, 1200);
-          return `**${title}** — done` + (body ? `\n${body}` : '');
+          const body = asBlock(t.result, 2000);
+          return `**${title}** — done` + (body ? `\n\n${body}` : '');
         }
-        if (st === 'failed') return `**${title}** — failed: ${short(t.error || 'unknown')}`;
+        if (st === 'failed') {
+          return `**${title}** — failed: ${short(t.error || 'unknown')}`
+            + '\nIt stopped before finishing — open the task card for the full log.';
+        }
         if (st === 'cancelled' || st === 'canceled') return `**${title}** — cancelled`;
         if (st === 'interrupted') {
           return `**${title}** — interrupted (process restarted before it finished)`;
         }
         return `**${title}** — ${st || 'done'}`;
-      }).join('\n\n');
+      });
+      const lead = visible.length > 1
+        ? `All ${visible.length} background jobs have finished. Here is what each one came back with.\n\n`
+        : '';
+      return lead + blocks.join('\n\n');
     }
 
+    // Counts first, but as a sentence — then, per worker, what the work is and
+    // what stage it has reached, in words.
+    const leadIn = finished.length
+      ? 'Here is where things stand — '
+      : (active.length === 1 ? 'Still working on this one — ' : 'Still working on these — ');
     const lines = [
-      `${active.length} running, ${finished.length} finished (of ${visible.length}).`,
+      `${leadIn}${active.length} running, ${finished.length} finished (of ${visible.length}).`,
     ];
     for (const t of finished) {
       const st = String(t.status || '').toLowerCase();
       const title = titleOf(t);
+      const took = elapsedClause(t.elapsed_seconds);
       if (st === 'done') {
-        const detail = short(t.result, 160);
-        lines.push(`✓ **${title}** — done` + (detail ? `: ${detail}` : ''));
+        const detail = asBlock(t.result, 700);
+        lines.push(`✓ **${title}** — done${took ? ` · ${took}` : ''}` + (detail ? `\n\n${detail}` : ''));
       } else if (st === 'failed') {
-        lines.push(`✗ **${title}** — failed: ${short(t.error || 'unknown', 160)}`);
+        lines.push(`✗ **${title}** — failed${took ? ` · ${took}` : ''}: ${short(t.error || 'unknown', 300)}`
+          + '\nIt stopped before finishing — open the task card for the full log.');
+      } else if (st === 'cancelled' || st === 'canceled') {
+        lines.push(`· **${title}** — cancelled${took ? ` · ${took}` : ''}`);
+      } else if (st === 'interrupted') {
+        lines.push(`· **${title}** — interrupted (aanya restarted before it finished)${took ? ` · ${took}` : ''}`);
       } else {
         lines.push(`· **${title}** — ${st}`);
       }
     }
     for (const t of active) {
       const title = titleOf(t);
-      const step = short(t.current_step, 120);
-      const st = String(t.status || 'running').toLowerCase();
-      lines.push(`… **${title}** — ${st}` + (step ? ` (${step})` : ''));
+      const st = taskStateWord(String(t.status || 'running').toLowerCase());
+      const stage = describeStep(t.current_step || t.currentStep);
+      const took = elapsedClause(t.elapsed_seconds);
+      const sentence = st === 'queued'
+        ? 'It is queued behind the others and will start as soon as a worker is free.'
+        : (stage
+          ? `It is still going — ${stage}${took ? `, and it has been running for ${took}` : ''}.`
+          : `It is still going${took ? ` and has been for ${took}` : ''}, but nothing has come back from it yet.`);
+      lines.push(`… **${title}** — ${st}. ${sentence}`);
     }
+    lines.push('I will post each outcome here as it lands.');
     return lines.join('\n');
   }
 
@@ -4741,6 +4993,12 @@
       isMonitorSourced,
       formatDispatchDigest,
       stripAnsi,
+      // Human-shaped task copy (shared by the digest, chip, card and thought
+      // steps) — exported so the wording is locked by a Node harness too.
+      taskChipLabel,
+      describeStep,
+      statusSentence,
+      looksLikeJson,
     };
     return;
   }
