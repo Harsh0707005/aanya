@@ -6,12 +6,8 @@ specifically needs: browsing durable conversation history (reusing
 ``conversations.py``, the same store the TUI already reads/writes) and
 push-to-talk transcription. Auth is applied once, centrally, by ``server.py``
 via ``app.include_router(router, dependencies=[Depends(_require_auth)])`` —
-HTTP routes on ``router`` never have to know how auth works.
-
-``ws_router`` is the exception. A WebSocket route cannot take that HTTP
-bearer dependency (there is no ``Request``), so ``/transcribe/stream`` lives
-on its own router and authenticates inside the handler, the same way ``/ws``
-does. ``server.py`` mounts it with no ``dependencies=``.
+this module never has to know how auth works, only that every route on it
+already requires it.
 
 Static asset serving (the PWA shell itself — index.html/manifest/sw.js/icons)
 is mounted directly in server.py via ``StaticFiles``; nothing here serves
@@ -20,27 +16,17 @@ files.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import queue
 import re
-import sys
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, WebSocket, status
+from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from starlette.websockets import WebSocketDisconnect
 
 from . import attachments, conversations, outbound_files
 
 router = APIRouter()
-
-# Not on `router`: that router is mounted with an HTTPBearer dependency, and
-# a WebSocket scope has no Request, so HTTPBearer.__call__ raises at connect
-# time ("missing 1 required positional argument: 'request'"). Auth is done
-# inside the handler instead.
-ws_router = APIRouter()
 
 # Dispatch-ack phrasing used when the manager stream was aborted (trace NULL)
 # and we must recover the dispatcher by scanning response text.
@@ -719,174 +705,3 @@ async def transcribe(file: UploadFile = File(...)) -> dict:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="audio clip too large")
     text = _transcribe_bytes(data, file.filename or "utterance.webm", file.content_type or "")
     return {"text": text}
-
-
-async def _pump_transcript_partials(websocket: WebSocket, bridge: queue.Queue) -> None:
-    """Forward merger-thread partials onto the socket as soon as they exist.
-
-    ``bridge.get`` blocks on a worker thread; the event loop stays free to
-    keep receiving PCM frames while a partial is in flight.
-    """
-    while True:
-        item = await asyncio.to_thread(bridge.get)
-        if item is None:
-            return
-        await websocket.send_json({"type": "partial", "text": item})
-
-
-def _ws_close_code(exc: HTTPException) -> int:
-    if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-        return 4408
-    if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
-        return 4503
-    return 4401
-
-
-async def _reject_transcribe_ws(websocket: WebSocket, exc: HTTPException) -> None:
-    # Accept-then-close so the client gets a real WebSocket close with an
-    # error payload, not a failed HTTP upgrade. Same shape as /ws.
-    await websocket.accept()
-    try:
-        await websocket.send_json({"type": "error", "error": str(exc.detail)})
-    except Exception:
-        pass
-    await websocket.close(code=_ws_close_code(exc))
-
-
-async def _send_stream_error(websocket: WebSocket, message: str, code: int = 1003) -> None:
-    try:
-        await websocket.send_json({"type": "error", "error": message})
-    except Exception:
-        return
-    try:
-        await websocket.close(code=code)
-    except Exception:
-        pass
-
-
-@ws_router.websocket("/transcribe/stream")
-async def transcribe_stream(websocket: WebSocket) -> None:
-    """Progressive transcription of raw PCM16 (mono, 16 kHz).
-
-    Client sends binary frames, then one text frame ``{"type":"end"}``.
-    Server sends ``{"type":"partial","text":...}`` as the stitch grows, then
-    exactly one ``{"type":"final","text":...,"non_speech":...}``.
-
-    MEASURED / RE-MEASURED (2026-10-04) — correct, and latency-NEUTRAL: it
-    does not deliver the latency win it was built for, but it is not a
-    regression either. Decide on that basis.
-    Driven with real 16 kHz PCM, the wire contract above behaves exactly as
-    documented (partials arrive before ``end``, then exactly one final; auth
-    and malformed frames rejected). On the same 6.0s utterance, time-to-final
-    against one-shot ``/transcribe`` was statistically a tie and swung both
-    ways across repeat runs:
-        streaming 1.03-2.69s (median ~1.4s) vs batch 1.10-3.09s (median ~2.3s)
-    Individual calls on BOTH paths are unstable (a batch call took 3.1s; a
-    3.0s clip once took 6-9s) and the ranges overlap. An earlier 10.6-17.0s
-    reading was a transient API spike on this box, not a property of
-    chunking. The stitched final also matched the batch text on the test
-    utterance — the only differences were Whisper's own per-window
-    punctuation and the wake-word spelling "anya" vs "aanya"; overlap
-    stitching neither duplicated nor dropped words across boundaries.
-
-    WHY IT DOES NOT CUT LATENCY: whisper-1's per-call latency is ~FLAT with
-    clip length (measured ~1.4-2.3s for every duration from 0.5s to 6.0s), so
-    overlapping cannot lower the floor. The final chunk and tail can only be
-    sent once the speaker stops, and that last call costs a full ~1.5s, the
-    same as the single batch call it replaces. Concurrency is not throttled
-    (3 concurrent calls ran no slower than one alone).
-    The real cost is API calls: ~4 per 6.0s utterance (2.0s window / 1.5s hop)
-    vs 1 for the batch path — ~4x the transcription spend for the same
-    time-to-final. The real benefit is PROGRESSIVE PARTIALS: partial text is
-    available while the speaker is still talking (first partial measured at
-    3.4-4.5s of a 6.0s utterance), which the batch path cannot offer at all.
-    Enable it only if live partial text is worth ~4x the calls; do not expect
-    it to reduce time-to-final. No client is wired to it yet (separate task).
-    """
-    # Lazy: server.py imports this module at load, so a top-level import of
-    # server would cycle.
-    from .server import _client_ip, _resolve_token, _ws_token
-    from .voice.stt import StreamAudioTooLarge, StreamingTranscriber
-    from . import user_scope
-
-    ip = _client_ip(websocket)
-    try:
-        resolved = _resolve_token(ip, _ws_token(websocket))
-    except HTTPException as exc:
-        await _reject_transcribe_ws(websocket, exc)
-        return
-
-    # /ws bypasses the HTTP middleware that binds user_scope; this socket
-    # does too. Bind the caller for the life of the connection.
-    user_token = user_scope.set_current_user_id(resolved.user_id)
-    await websocket.accept()
-    bridge: queue.Queue = queue.Queue()
-    transcriber = StreamingTranscriber(on_partial=bridge.put)
-    pump = asyncio.create_task(_pump_transcript_partials(websocket, bridge))
-    try:
-        try:
-            while True:
-                msg = await websocket.receive()
-                data = msg.get("bytes")
-                if data:
-                    try:
-                        transcriber.feed(data)
-                    except StreamAudioTooLarge:
-                        await _send_stream_error(
-                            websocket, "audio clip too large", code=1009
-                        )
-                        return
-                    continue
-                text = msg.get("text")
-                if text is None:
-                    continue
-                try:
-                    payload = json.loads(text)
-                except json.JSONDecodeError:
-                    await _send_stream_error(websocket, "malformed JSON")
-                    return
-                if not isinstance(payload, dict):
-                    await _send_stream_error(websocket, "malformed JSON")
-                    return
-                kind = payload.get("type")
-                if kind == "end":
-                    break
-                print(
-                    f"[voice] ignoring unknown transcribe frame type: {kind!r}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        except WebSocketDisconnect:
-            transcriber.abort()
-            return
-
-        try:
-            final_text, non_speech = await asyncio.to_thread(transcriber.finish)
-        except Exception as exc:
-            print(
-                f"[voice] streaming transcription failed ({type(exc).__name__}: "
-                f"{str(exc).splitlines()[0][:80]})",
-                file=sys.stderr,
-                flush=True,
-            )
-            await _send_stream_error(websocket, "transcription failed", code=1011)
-            return
-        # finish() has joined the merger, so every partial is already in
-        # `bridge` (or already sent). Drain those before the final frame.
-        bridge.put(None)
-        await pump
-        pump = None
-        await websocket.send_json(
-            {"type": "final", "text": final_text, "non_speech": non_speech}
-        )
-        await websocket.close()
-    finally:
-        transcriber.abort()
-        if pump is not None and not pump.done():
-            bridge.put(None)
-            pump.cancel()
-            try:
-                await pump
-            except (asyncio.CancelledError, Exception):
-                pass
-        user_scope.reset_current_user_id(user_token)
