@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 
 from ..config import load_provider
+from .. import user_scope
 from ..memory import store as memory_store
 from ..memory.consolidate import _parse_json  # same tolerant JSON extraction
 from ..memory.embeddings import embed
@@ -151,6 +152,7 @@ def trigger_background_capture(exchange_id: int) -> None:
             stdin=subprocess.DEVNULL,
             start_new_session=True,
             cwd=str(_REPO_ROOT),
+            env=user_scope.subprocess_env(),  # act as the run's user, not the owner
         )
     except Exception as exc:
         print(f"[workflows] warning: failed to start background capture: {exc}", file=sys.stderr)
@@ -160,4 +162,5 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("usage: python -m orchestrator.workflows.capture <exchange_id>", file=sys.stderr)
         sys.exit(1)
+    user_scope.bind_from_env()
     main(int(sys.argv[1]))

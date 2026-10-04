@@ -368,3 +368,36 @@ def test_start_watcher_idempotent(tmp_path):
     watchers = [t for t in threading.enumerate() if t.name == "autodeploy-watcher"]
     assert len(watchers) == 1
     q.stop_watcher()
+
+
+# --- production: a busy shared server must not starve deploys forever -------
+
+def _busy_queue(tmp_path, monkeypatch, queued_age):
+    import json
+    import time as _t
+
+    from orchestrator.autodeploy import DeployQueue
+
+    marker = tmp_path / "pending.json"
+    marker.write_text(json.dumps({"queued_at": _t.time() - queued_age}))
+    q = DeployQueue(repo_dir=tmp_path, marker_path=marker, log_path=tmp_path / "d.log",
+                    in_flight=lambda: 3, active_tasks=lambda: 5)
+    return q
+
+
+def test_dev_never_deploys_while_busy_however_long_it_waits(tmp_path, monkeypatch):
+    monkeypatch.delenv("AANYA_DEPLOYMENT", raising=False)
+    assert _busy_queue(tmp_path, monkeypatch, queued_age=10_000).may_deploy() is False
+
+
+def test_production_defers_then_deploys_after_the_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
+    monkeypatch.setenv("AANYA_DEPLOY_MAX_DEFER_S", "600")
+    assert _busy_queue(tmp_path, monkeypatch, queued_age=30).may_deploy() is False
+    assert _busy_queue(tmp_path, monkeypatch, queued_age=700).may_deploy() is True
+
+
+def test_production_cap_zero_means_pure_idle_gate(tmp_path, monkeypatch):
+    monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
+    monkeypatch.setenv("AANYA_DEPLOY_MAX_DEFER_S", "0")
+    assert _busy_queue(tmp_path, monkeypatch, queued_age=99_999).may_deploy() is False

@@ -129,6 +129,14 @@ def brain_is_remote() -> bool:
         return True
     if override in {"0", "false", "no"}:
         return False
+    # A shared production server is never "the user's own Mac", whatever the
+    # host OS is (a Mac mini serving many users is still not theirs). Keyed on
+    # the explicit deployment mode so platform sniffing cannot silently turn
+    # server-side shell execution on for other users.
+    from . import deployment
+
+    if deployment.is_production():
+        return True
     return sys.platform != "darwin"
 
 
@@ -250,6 +258,20 @@ def plan_route(
     if runs_on == SERVER and where != "device":
         return Route(mode="local")
 
+    # 2b. Shared production server: a non-owner may not force an EITHER tool
+    #     onto the server (where="server") — that is a shell on the host.
+    if where == "server" and runs_on in (EITHER, DEVICE):
+        from .tools import policy as _policy
+
+        if _policy.enforced():
+            return Route(
+                mode="refuse",
+                message=(
+                    f"error: `{tool.name}` cannot run on the shared aanya server. It runs on the "
+                    "user's own computer through the desktop app; nothing was run on the server."
+                ),
+            )
+
     # 3. Brain IS the Mac — nothing to route. Keeps local-mode aanya
     #    byte-identical: no bridge, no refusal, handlers run as today.
     if not brain_is_remote():
@@ -268,6 +290,16 @@ def plan_route(
             # with where=auto and no Mac connected falls back to local so
             # server-only operation keeps working exactly as today.
             if where == "device" or runs_on == DEVICE:
+                return Route(
+                    mode="refuse",
+                    message=_NO_DEVICE_REFUSAL.format(tool=tool.name),
+                )
+            # EITHER with no Mac connected falls back to the server — right on
+            # the owner's own box, WRONG on a shared production server, where
+            # a shell on the server is the server's, not the user's.
+            from .tools import policy as _policy
+
+            if _policy.must_not_fall_back_to_server(tool):
                 return Route(
                     mode="refuse",
                     message=_NO_DEVICE_REFUSAL.format(tool=tool.name),

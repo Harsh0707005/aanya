@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 
+from .. import db, deployment
 from .. import user_scope
 from .redact import redact
 
@@ -317,6 +318,60 @@ def consolidation_lock():
             pass
 
 
+_OWNER_UUID_SQL = "'00000000-0000-0000-0000-000000000001'::uuid"
+
+
+_GLOBAL_UNIQUE_STATEMENTS = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS entities_name_lower_idx ON entities (lower(name));",
+    "CREATE UNIQUE INDEX IF NOT EXISTS entity_aliases_lower_idx ON entity_aliases (lower(alias));",
+)
+
+
+def _schema_sql() -> str:
+    """The base schema. In production the two GLOBAL uniqueness indexes are
+    left out — re-running them on every process start would re-create (and,
+    once per-user duplicates exist, FAIL on) the very indexes the isolation
+    hook below replaced."""
+    if not deployment.is_production():
+        return _SCHEMA
+    sql = _SCHEMA
+    for stmt in _GLOBAL_UNIQUE_STATEMENTS:
+        sql = sql.replace(stmt, "")
+    return sql
+
+
+def production_isolation_schema(cur) -> None:
+    """Make two uniqueness rules per-user (production only; additive in effect —
+    the new indexes are strictly looser than the ones they replace, no row is
+    touched):
+
+    * procedures: UNIQUE(steps) was global, so a second user's identical tool
+      sequence bumped the FIRST user's row and never got their own.
+    * entity_aliases: UNIQUE(lower(alias)) was global, so a second user adding
+      an alias another user already had silently got nothing.
+    * entities: UNIQUE(lower(name)) was global (see below).
+    """
+    cur.execute("ALTER TABLE procedures DROP CONSTRAINT IF EXISTS procedures_steps_key")
+    cur.execute("DROP INDEX IF EXISTS procedures_steps_key")
+    cur.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS procedures_uniq_user_idx "
+        f"ON procedures (steps, (COALESCE(user_id, {_OWNER_UUID_SQL})))"
+    )
+    # entities.name was UNIQUE across ALL users: a second user creating an
+    # entity the first already had ("Harsh", "Aanya") hit the index, failed
+    # silently, and ended up with no entity at all.
+    cur.execute("DROP INDEX IF EXISTS entities_name_lower_idx")
+    cur.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS entities_uniq_user_idx "
+        f"ON entities (lower(name), (COALESCE(user_id, {_OWNER_UUID_SQL})))"
+    )
+    cur.execute("DROP INDEX IF EXISTS entity_aliases_lower_idx")
+    cur.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS entity_aliases_uniq_entity_idx "
+        "ON entity_aliases (entity_id, lower(alias))"
+    )
+
+
 def _ensure_schema(conn) -> None:
     global _schema_ready
     if _schema_ready:
@@ -326,7 +381,7 @@ def _ensure_schema(conn) -> None:
             return
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
-            cur.execute(_SCHEMA)
+            cur.execute(_schema_sql())
             cur.execute(_VECTOR_SCHEMA)
             # Per-user scoping foundation (application-layer only — see
             # user_scope.py's module docstring; RLS is explicit future
@@ -343,6 +398,11 @@ def _ensure_schema(conn) -> None:
                 "actions", "procedures", "lessons", "exchanges",
             ):
                 user_scope.add_user_id_column(cur, _table)
+            if deployment.is_production():
+                from .. import shared_knowledge
+
+                shared_knowledge.production_schema(cur, "lessons")
+                production_isolation_schema(cur)
         conn.commit()
         _schema_ready = True
 
@@ -355,7 +415,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         return conn
     except Exception as exc:
@@ -595,7 +655,11 @@ def supersede_memory(old_id: int, new_id: int) -> None:
         return
     try:
         with conn.cursor() as cur:
-            cur.execute("UPDATE memories SET superseded_by = %s WHERE id = %s", (new_id, old_id))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(
+                f"UPDATE memories SET superseded_by = %s WHERE id = %s AND {scope_sql}",
+                (new_id, old_id, *scope_params),
+            )
         conn.commit()
     except Exception as exc:
         print(f"[orchestrator] warning: failed to supersede memory: {exc}", file=sys.stderr)
@@ -609,9 +673,13 @@ def update_memory(memory_id: int, content: str, embedding: list[float]) -> bool:
         return False
     try:
         with conn.cursor() as cur:
+            # Scoped: memory ids are small sequential integers the model can
+            # name (update_memory / forget take one), so an unscoped id UPDATE
+            # let any user rewrite any other user's memory.
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                "UPDATE memories SET content = %s, embedding = %s WHERE id = %s",
-                (content, embedding, memory_id),
+                f"UPDATE memories SET content = %s, embedding = %s WHERE id = %s AND {scope_sql}",
+                (content, embedding, memory_id, *scope_params),
             )
             ok = cur.rowcount > 0
             if ok:
@@ -631,7 +699,8 @@ def delete_memory(memory_id: int) -> bool:
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM memories WHERE id = %s", (memory_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"DELETE FROM memories WHERE id = %s AND {scope_sql}", (memory_id, *scope_params))
             ok = cur.rowcount > 0
         conn.commit()
         return ok
@@ -655,14 +724,17 @@ def archive_stale_memories(older_than_days: int = 90, max_access_count: int = 0)
         return 0
     try:
         with conn.cursor() as cur:
+            # Archive only the caller's own memories (consolidation runs this
+            # once per user group under acting_as), never everyone's at once.
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                "UPDATE memories SET archived = true "
-                "WHERE archived = false AND superseded_by IS NULL "
+                f"UPDATE memories SET archived = true WHERE {scope_sql} "
+                "AND archived = false AND superseded_by IS NULL "
                 "AND created_at < now() - (%s || ' days')::interval "
                 "AND access_count <= %s "
                 "AND (last_accessed_at IS NULL "
                 "     OR last_accessed_at < now() - (%s || ' days')::interval)",
-                (older_than_days, max_access_count, older_than_days),
+                (*scope_params, older_than_days, max_access_count, older_than_days),
             )
             n = cur.rowcount
         conn.commit()
@@ -683,10 +755,11 @@ def touch_memories(memory_ids: list[int]) -> None:
         return
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
                 "UPDATE memories SET last_accessed_at = now(), access_count = access_count + 1 "
-                "WHERE id = ANY(%s)",
-                (list(memory_ids),),
+                f"WHERE id = ANY(%s) AND {scope_sql}",
+                (list(memory_ids), *scope_params),
             )
         conn.commit()
     except Exception:
@@ -908,13 +981,16 @@ def merge_entities(keep_id: int, dup_ids: list[int]) -> int:
         _ensure_entity_merge_column(conn)
         merged = 0
         with conn.cursor() as cur:
-            cur.execute("SELECT id, name, summary FROM entities WHERE id = %s", (keep_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT id, name, summary FROM entities WHERE id = %s AND {scope_sql}",
+                        (keep_id, *scope_params))
             keep = cur.fetchone()
             if keep is None:
                 return 0
             best_summary = keep[2] or ""
             for d in dup_ids:
-                cur.execute("SELECT name, summary FROM entities WHERE id = %s AND merged_into IS NULL", (d,))
+                cur.execute(f"SELECT name, summary FROM entities WHERE id = %s AND merged_into IS NULL AND {scope_sql}",
+                            (d, *scope_params))
                 row = cur.fetchone()
                 if row is None:
                     continue
@@ -1052,16 +1128,26 @@ def add_alias(entity_id: int, alias: str) -> None:
     if conn is None:
         return
     try:
+        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
+            # Only onto an entity the caller can see, and only if THIS entity
+            # lacks the alias. (The old global ON CONFLICT (lower(alias)) made
+            # a second user's identical alias silently vanish; production now
+            # has a per-entity unique index — see production_isolation_schema.)
             cur.execute(
-                "INSERT INTO entity_aliases (entity_id, alias) VALUES (%s, %s) "
-                "ON CONFLICT (lower(alias)) DO NOTHING",
-                (entity_id, alias),
+                "INSERT INTO entity_aliases (entity_id, alias) "
+                "SELECT e.id, %s FROM entities e WHERE e.id = %s "
+                f"AND {scope_sql} AND NOT EXISTS ("
+                "  SELECT 1 FROM entity_aliases a WHERE a.entity_id = e.id AND lower(a.alias) = lower(%s))",
+                (alias, entity_id, *scope_params, alias),
             )
         conn.commit()
         invalidate_entity_cache()
     except Exception:
-        pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     finally:
         conn.close()
 
@@ -1071,11 +1157,18 @@ def link_memory_entity(memory_id: int, entity_id: int) -> None:
     if conn is None:
         return
     try:
+        mem_scope, mem_params = user_scope.scope_clause("m.user_id")
+        ent_scope, ent_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
+            # Both ends must belong to the caller: linking a memory of mine to
+            # someone else's entity (or the reverse) would pull theirs into
+            # my retrieval, or mine into theirs.
             cur.execute(
-                "INSERT INTO memory_entities (memory_id, entity_id) VALUES (%s, %s) "
+                "INSERT INTO memory_entities (memory_id, entity_id) "
+                "SELECT m.id, e.id FROM memories m, entities e "
+                f"WHERE m.id = %s AND e.id = %s AND {mem_scope} AND {ent_scope} "
                 "ON CONFLICT DO NOTHING",
-                (memory_id, entity_id),
+                (memory_id, entity_id, *mem_params, *ent_params),
             )
         conn.commit()
     except Exception:
@@ -1091,11 +1184,17 @@ def add_relation(from_entity_id: int, to_entity_id: int, kind: str = "related_to
     if conn is None:
         return
     try:
+        ent_scope, ent_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
+            # Both entities must be the caller's; the row is stamped with the
+            # caller (it used to be NULL — i.e. the OWNER's — for everyone).
             cur.execute(
-                "INSERT INTO relations (from_entity_id, to_entity_id, kind) VALUES (%s, %s, %s) "
+                "INSERT INTO relations (from_entity_id, to_entity_id, kind, user_id) "
+                "SELECT %s, %s, %s, %s WHERE ("
+                f"  SELECT count(*) FROM entities e WHERE e.id IN (%s, %s) AND {ent_scope}) = 2 "
                 "ON CONFLICT (from_entity_id, to_entity_id, kind) DO NOTHING",
-                (from_entity_id, to_entity_id, kind),
+                (from_entity_id, to_entity_id, kind, user_scope.stamp_user_id(),
+                 from_entity_id, to_entity_id, *ent_params),
             )
         conn.commit()
     except Exception:
@@ -1110,9 +1209,10 @@ def update_entity_summary(entity_id: int, summary: str) -> None:
         return
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                "UPDATE entities SET summary = %s, updated_at = now() WHERE id = %s",
-                (summary, entity_id),
+                f"UPDATE entities SET summary = %s, updated_at = now() WHERE id = %s AND {scope_sql}",
+                (summary, entity_id, *scope_params),
             )
         conn.commit()
     except Exception:
@@ -1152,15 +1252,14 @@ _GENERIC_ENTITY_TERMS = frozenset(
     "my mac", "my phone", "my account", "personal account", "the deck", "the file", "the box",
     "production", "staging", "deploy", "deployment", "your email", "my email", "chrome", "browser",
 ])
-_entity_terms_cache: dict = {"at": 0.0, "scope": None, "terms": []}
+_entity_terms_cache: dict = {}  # scope key -> {"at": t, "terms": [...]}; one entry per user
 _ENTITY_TERMS_TTL = 60.0
 
 
 def invalidate_entity_cache() -> None:
     """Drop the cached name/alias list so a just-created entity or alias
     resolves on the next query (called on every entity/alias write)."""
-    _entity_terms_cache["at"] = 0.0
-    _entity_terms_cache["terms"] = []
+    _entity_terms_cache.clear()
 
 
 def _entity_terms() -> list[tuple]:
@@ -1171,12 +1270,12 @@ def _entity_terms() -> list[tuple]:
     scope_sql, scope_params = user_scope.scope_clause("e.user_id")
     key = (scope_sql, tuple(scope_params))
     now = _time.monotonic()
-    if _entity_terms_cache["terms"] and _entity_terms_cache["scope"] == key \
-            and now - _entity_terms_cache["at"] < _ENTITY_TERMS_TTL:
-        return _entity_terms_cache["terms"]
+    hit = _entity_terms_cache.get(key)
+    if hit and now - hit["at"] < _ENTITY_TERMS_TTL:
+        return hit["terms"]
     conn = _connect()
     if conn is None:
-        return _entity_terms_cache["terms"]
+        return hit["terms"] if hit else []
     try:
         _ensure_entity_merge_column(conn)
         with conn.cursor() as cur:
@@ -1202,11 +1301,13 @@ def _entity_terms() -> list[tuple]:
             if eid in info:
                 name, type_, summary, n = info[eid]
                 terms.append(((alias or "").strip().lower(), eid, name, type_, summary, n, True, alias))
-        _entity_terms_cache.update({"at": now, "scope": key, "terms": terms})
+        if len(_entity_terms_cache) > 256:  # bounded: one entry per recently-active user
+            _entity_terms_cache.clear()
+        _entity_terms_cache[key] = {"at": now, "terms": terms}
         return terms
     except Exception as exc:
         print(f"[orchestrator] warning: entity term load failed: {exc}", file=sys.stderr)
-        return _entity_terms_cache["terms"]
+        return hit["terms"] if hit else []
     finally:
         conn.close()
 
@@ -1561,12 +1662,15 @@ def log_actions(exchange_id: int | None, records: list[dict], source: str | None
         with conn.cursor() as cur:
             cur.executemany(
                 "INSERT INTO actions (exchange_id, tool_name, args_preview, status, "
-                "duration_ms, source, result_preview, full_args) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                "duration_ms, source, result_preview, full_args, user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 [
+                    # user_id was never written (0 of 51,660 live rows): every
+                    # user's tool calls — arguments AND results — were one pool.
                     (exchange_id, r.get("tool_name"), redact(r.get("args_preview")),
                      r.get("status", "ok"), r.get("duration_ms"), source,
-                     redact(r.get("result_preview")), redact(r.get("full_args")))
+                     redact(r.get("result_preview")), redact(r.get("full_args")),
+                     user_scope.stamp_user_id())
                     for r in records
                 ],
             )
@@ -1587,19 +1691,34 @@ def record_lesson(tool_name: str, lesson: str) -> None:
     conn = _connect()
     if conn is None:
         return
+    production = deployment.is_production()
     try:
         with conn.cursor() as cur:
+            if production:
+                # Per-user uniqueness (shared_knowledge.production_schema): a
+                # second user's identical lesson must not bump the first
+                # user's row.
+                from .. import shared_knowledge
+
+                target = shared_knowledge.conflict_target("lessons")
+            else:
+                target = "(tool_name, lesson)"
             cur.execute(
                 "INSERT INTO lessons (tool_name, lesson, user_id) VALUES (%s, %s, %s) "
-                "ON CONFLICT (tool_name, lesson) DO UPDATE SET "
+                f"ON CONFLICT {target} DO UPDATE SET "
                 "support_count = lessons.support_count + 1, last_seen_at = now()",
                 (tool_name, redact(lesson), user_scope.stamp_user_id()),
             )
         conn.commit()
     except Exception as exc:
         print(f"[orchestrator] warning: failed to record lesson: {exc}", file=sys.stderr)
+        return
     finally:
         conn.close()
+    if production:
+        from .. import shared_knowledge
+
+        shared_knowledge.submit("lessons", tool_name, redact(lesson), "lesson")
 
 
 def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
@@ -1632,11 +1751,30 @@ def lessons_for_tools(tool_names, limit_per_tool: int = 3) -> list[dict]:
                 "ORDER BY support_count DESC, (lesson LIKE 'Calling %% fails:%%') ASC, tool_name",
                 (names, *scope_params, limit_per_tool),
             )
-            return [{"tool_name": r[0], "lesson": r[1], "support_count": r[2]} for r in cur.fetchall()]
+            private = [{"tool_name": r[0], "lesson": r[1], "support_count": r[2]} for r in cur.fetchall()]
     except Exception:
         return []
     finally:
         conn.close()
+    if not deployment.is_production():
+        return private
+    # Production: this user's own lessons first, then lessons other users
+    # learned about the same tools (global tier, non-hidden), de-duplicated
+    # and held to the same per-tool limit.
+    from .. import shared_knowledge
+
+    shared = shared_knowledge.read_global_lessons(names, limit_per_tool)
+    out: list[dict] = []
+    per_tool: dict[str, int] = {}
+    seen: set[tuple] = set()
+    for r in private + shared:
+        key = (r["tool_name"], shared_knowledge.norm_text(r["lesson"]))
+        if key in seen or per_tool.get(r["tool_name"], 0) >= limit_per_tool:
+            continue
+        seen.add(key)
+        per_tool[r["tool_name"]] = per_tool.get(r["tool_name"], 0) + 1
+        out.append(r)
+    return out
 
 
 def dedupe_lessons(similarity: float = 0.85) -> int:
@@ -1660,13 +1798,19 @@ def dedupe_lessons(similarity: float = 0.85) -> int:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, tool_name, lesson, support_count FROM lessons "
-                "ORDER BY tool_name, support_count DESC, id"
+                "SELECT id, tool_name, lesson, support_count, "
+                "COALESCE(user_id, '00000000-0000-0000-0000-000000000001'::uuid) FROM lessons "
+                + ("WHERE scope = 'user' " if deployment.is_production() else "")
+                + "ORDER BY tool_name, support_count DESC, id"
             )
             rows = cur.fetchall()
-        by_tool: dict[str, list[dict]] = {}
-        for id_, tool, lesson, support in rows:
-            by_tool.setdefault(tool, []).append({"id": id_, "lesson": lesson, "support": support})
+        # Grouped per (user, tool): two users' lessons are never merged into
+        # one (the old query merged across everyone). With a single user — dev
+        # mode — this is the same grouping as before (NULL and the owner id
+        # are one user).
+        by_tool: dict[tuple, list[dict]] = {}
+        for id_, tool, lesson, support, uid in rows:
+            by_tool.setdefault((str(uid), tool), []).append({"id": id_, "lesson": lesson, "support": support})
 
         to_delete: list[int] = []
         to_bump: dict[int, int] = {}
@@ -1715,6 +1859,7 @@ def tool_usage_weights(half_life_days: float = 14.0, lookback_days: int = 120) -
         return {}
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
                 "SELECT tool_name, "
                 "       SUM(POWER(0.5, EXTRACT(EPOCH FROM (now() - created_at))"
@@ -1722,8 +1867,9 @@ def tool_usage_weights(half_life_days: float = 14.0, lookback_days: int = 120) -
                 "FROM actions "
                 "WHERE created_at > now() - (%s || ' days')::interval "
                 "AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') "
+                f"AND {scope_sql} "
                 "GROUP BY tool_name",
-                (half_life_days, lookback_days),
+                (half_life_days, lookback_days, *scope_params),
             )
             return {r[0]: float(r[1]) for r in cur.fetchall() if r[0]}
     except Exception:
@@ -1759,7 +1905,14 @@ def delete_lesson(lesson_id: int) -> bool:
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM lessons WHERE id = %s", (lesson_id,))
+            if deployment.is_production():
+                scope_sql, scope_params = user_scope.scope_clause("user_id")
+                cur.execute(
+                    f"DELETE FROM lessons WHERE id = %s AND scope = 'user' AND {scope_sql}",
+                    (lesson_id, *scope_params),
+                )
+            else:
+                cur.execute("DELETE FROM lessons WHERE id = %s", (lesson_id,))
             deleted = cur.rowcount > 0
         conn.commit()
         return deleted
@@ -1779,7 +1932,8 @@ def query_actions(
     conn = _connect()
     if conn is None:
         return []
-    clauses, params = [], []
+    scope_sql, scope_params = user_scope.scope_clause()
+    clauses, params = [scope_sql], list(scope_params)
     if tool_name:
         clauses.append("tool_name = %s")
         params.append(tool_name)
@@ -1825,8 +1979,9 @@ def actions_for_exchanges(exchange_ids: list[int], limit: int = 200) -> list[dic
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT exchange_id, tool_name, args_preview, status, result_preview, full_args "
-                "FROM actions WHERE exchange_id = ANY(%s) ORDER BY id ASC LIMIT %s",
-                (ids, limit),
+                f"FROM actions WHERE exchange_id = ANY(%s) AND {user_scope.scope_clause()[0]} "
+                "ORDER BY id ASC LIMIT %s",
+                (ids, *user_scope.scope_clause()[1], limit),
             )
             return [
                 {"exchange_id": r[0], "tool_name": r[1], "args_preview": r[2],
@@ -1856,8 +2011,11 @@ def actions_for_source(source: str, limit: int = 200) -> list[dict]:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT tool_name, args_preview, status, result_preview, created_at "
-                "FROM actions WHERE source = %s ORDER BY id ASC LIMIT %s",
-                (source, limit),
+                # `source` is 'task:t1:<title>' — local ids restart per process
+                # and titles repeat, so two users can share the exact string.
+                f"FROM actions WHERE source = %s AND {user_scope.scope_clause()[0]} "
+                "ORDER BY id ASC LIMIT %s",
+                (source, *user_scope.scope_clause()[1], limit),
             )
             return [
                 {"tool_name": r[0], "args_preview": r[1], "status": r[2],
@@ -1875,9 +2033,10 @@ def action_tool_counts(since_minutes: int | None = None) -> list[tuple[str, int]
     conn = _connect()
     if conn is None:
         return []
-    where, params = "", []
+    scope_sql, scope_params = user_scope.scope_clause()
+    where, params = f" WHERE {scope_sql}", list(scope_params)
     if since_minutes:
-        where = " WHERE created_at >= now() - (%s || ' minutes')::interval"
+        where += " AND created_at >= now() - (%s || ' minutes')::interval"
         params.append(since_minutes)
     try:
         with conn.cursor() as cur:
@@ -1909,7 +2068,7 @@ def actions_since_mined() -> tuple[list[dict], int]:
             # just the tool name — otherwise a whole pathway through one tool
             # is indistinguishable from a single step.
             cur.execute(
-                "SELECT id, exchange_id, tool_name, status, args_preview FROM actions "
+                "SELECT id, exchange_id, tool_name, status, args_preview, user_id FROM actions "
                 "WHERE id > %s AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') ORDER BY id ASC",
                 (marker,),
             )
@@ -1918,7 +2077,7 @@ def actions_since_mined() -> tuple[list[dict], int]:
             return [], marker
         records = [
             {"id": r[0], "exchange_id": r[1], "tool_name": r[2], "status": r[3],
-             "args_preview": r[4]}
+             "args_preview": r[4], "user_id": r[5]}
             for r in rows
         ]
         return records, rows[-1][0]
@@ -2037,15 +2196,31 @@ def record_procedure(steps_json: str) -> None:
     if conn is None:
         return
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO procedures (steps, support_count, last_seen_at, user_id) "
-                "VALUES (%s, 1, now(), %s) "
-                "ON CONFLICT (steps) DO UPDATE SET support_count = procedures.support_count + 1, "
-                "last_seen_at = now()",
-                (steps_json, user_scope.stamp_user_id()),
-            )
-        conn.commit()
+        scope_sql, scope_params = user_scope.scope_clause()
+        for _attempt in (1, 2):
+            try:
+                with conn.cursor() as cur:
+                    # Per user. `ON CONFLICT (steps)` was a GLOBAL upsert: a
+                    # second user's identical tool sequence bumped the first
+                    # user's row (and never got their own).
+                    cur.execute(
+                        "UPDATE procedures SET support_count = support_count + 1, last_seen_at = now() "
+                        f"WHERE steps = %s AND {scope_sql}",
+                        (steps_json, *scope_params),
+                    )
+                    if cur.rowcount == 0:
+                        cur.execute(
+                            "INSERT INTO procedures (steps, support_count, last_seen_at, user_id) "
+                            "VALUES (%s, 1, now(), %s)",
+                            (steps_json, user_scope.stamp_user_id()),
+                        )
+                conn.commit()
+                break
+            except Exception:
+                # Lost an insert race (or, before production's per-user index
+                # exists, another user already holds these steps): retry the
+                # UPDATE once, then give up quietly — best-effort telemetry.
+                conn.rollback()
     except Exception:
         pass
     finally:
@@ -2065,17 +2240,21 @@ def dedupe_procedures() -> int:
         return 0
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, steps, support_count, last_seen_at FROM procedures ORDER BY id")
+            cur.execute(
+                "SELECT id, steps, support_count, last_seen_at, "
+                "COALESCE(user_id, '00000000-0000-0000-0000-000000000001'::uuid) FROM procedures ORDER BY id"
+            )
             rows = cur.fetchall()
         canonical: dict[str, dict] = {}
         to_delete: list[int] = []
         to_update: dict[int, tuple[int, object]] = {}
-        for id_, steps, support, last_seen in rows:
+        for id_, steps, support, last_seen, uid in rows:
             try:
                 parsed = json.loads(steps)
             except (TypeError, ValueError):
                 continue
-            key = json.dumps(parsed)
+            # Per user: two users' identical sequences are never merged.
+            key = f"{uid}|{json.dumps(parsed)}"
             existing = canonical.get(key)
             if existing is None:
                 canonical[key] = {"id": id_, "last_seen": last_seen}
@@ -2295,6 +2474,7 @@ def backfill_vectors(force: bool = False) -> dict:
     conn = _connect()
     if conn is None:
         return {"memories": 0, "episodes": 0, "skipped": True}
+    locked = False
     try:
         with conn.cursor() as cur:
             # One backfiller at a time, process-wide: two processes running
@@ -2302,7 +2482,8 @@ def backfill_vectors(force: bool = False) -> dict:
             # (seen live between a script and the running server). The
             # loser simply skips — the winner is doing the same work.
             cur.execute("SELECT pg_try_advisory_lock(727002)")
-            if not cur.fetchone()[0]:
+            locked = bool(cur.fetchone()[0])
+            if not locked:
                 st["ensured_at"] = now
                 return {"memories": 0, "episodes": 0, "skipped": True}
             cur.execute(
@@ -2341,6 +2522,17 @@ def backfill_vectors(force: bool = False) -> dict:
         print(f"[orchestrator] warning: vector backfill failed: {exc}", file=sys.stderr)
         return {"memories": 0, "episodes": 0, "skipped": True, "error": str(exc)}
     finally:
+        # The lock is SESSION-level. A plain connection's close() released it;
+        # a pooled one is reused, so unlock explicitly (the pool's reset also
+        # runs pg_advisory_unlock_all as a backstop).
+        if locked:
+            try:
+                conn.rollback()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(727002)")
+                conn.commit()
+            except Exception:
+                pass
         conn.close()
 
 

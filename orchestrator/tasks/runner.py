@@ -1,13 +1,23 @@
 """Runs dispatched tasks as background worker threads.
 
 Each worker just runs the normal agent loop (core.run) on the task's request,
-in its own thread, so the manager/voice loop never blocks. At most _MAX_PARALLEL
-run at once; extras stay QUEUED until a slot frees.
+in its own thread, so the manager/voice loop never blocks. At most
+AANYA_MAX_WORKERS run at once (dev: 5, the old _MAX_PARALLEL; production: 32)
+and, in production, at most AANYA_MAX_WORKERS_PER_USER (3) per user; extras
+stay QUEUED until a slot frees, and a freed slot goes to the user running the
+FEWEST tasks (oldest-queued first within a user) — see _Scheduler.
 
 Supervision is event-driven, not polled: a task fires an event on finish,
 failure, or (once) if it runs past the watchdog threshold. IMPORTANT: the
 watchdog only NOTIFIES — it never cancels. A task is cancelled only when the
 user explicitly asks (cancel_task -> task.cancel_event.set()).
+
+ONE production-only exception, deliberately different from dev: a shared server
+cannot let a stuck worker hold a slot (and a user's share of slots) for ever,
+so AANYA_WORKER_MAX_SECONDS (production default 6h; dev default 0 = unlimited,
+exactly as before) cooperatively cancels a worker that runs longer and marks
+it FAILED with "stopped: exceeded the maximum run time". Cooperative like
+every cancel here: it lands at the next step boundary, not mid-tool.
 
 Every lifecycle transition is also mirrored, best-effort, into `store.py`'s
 durable Postgres shadow — so a task's identity/status/outcome survive this
@@ -47,7 +57,109 @@ MANAGER_ONLY_TOOLS = {
 CODE_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
 
 _registry = TaskRegistry()
-_slots = threading.BoundedSemaphore(_MAX_PARALLEL)
+
+
+class _Waiter:
+    __slots__ = ("user", "seq", "event")
+
+    def __init__(self, user: str, seq: int):
+        self.user, self.seq, self.event = user, seq, threading.Event()
+
+
+class _Scheduler:
+    """Global + per-user worker slots with fair queueing.
+
+    A task calls ``acquire(user)`` and blocks (it stays QUEUED) until granted;
+    ``release(user)`` frees the slot. Whenever state changes the scheduler
+    grants slots while any are free: among the queued tasks whose user is
+    under the per-user cap, take the user currently running the FEWEST tasks
+    (ties: the user whose oldest queued task arrived first) and grant that
+    user's OLDEST queued task. One user with a long queue therefore cannot
+    starve others, and a user never exceeds ``per_user_cap``.
+
+    Dev config is ``global_cap=5, per_user_cap=5`` — one identity (the owner)
+    competing with itself, which degenerates to the old FIFO semaphore of 5.
+    """
+
+    def __init__(self, global_cap: int, per_user_cap: int | None = None):
+        self.global_cap = max(1, int(global_cap))
+        self.per_user_cap = max(1, int(per_user_cap)) if per_user_cap else self.global_cap
+        self._lock = threading.Lock()
+        self._running: dict[str, int] = {}
+        self._waiting: list[_Waiter] = []  # arrival order
+        self._seq = 0
+
+    @classmethod
+    def from_env(cls) -> "_Scheduler":
+        from .. import deployment
+
+        g = deployment.env_int("AANYA_MAX_WORKERS", _MAX_PARALLEL, 32)
+        return cls(g, deployment.env_int("AANYA_MAX_WORKERS_PER_USER", g, 3))
+
+    def acquire(self, user: str) -> None:
+        with self._lock:
+            self._seq += 1
+            waiter = _Waiter(user, self._seq)
+            self._waiting.append(waiter)
+            self._grant_locked()
+        waiter.event.wait()
+
+    def release(self, user: str) -> None:
+        with self._lock:
+            n = self._running.get(user, 0) - 1
+            if n > 0:
+                self._running[user] = n
+            else:
+                self._running.pop(user, None)
+            self._grant_locked()
+
+    def _grant_locked(self) -> None:
+        while self._waiting and sum(self._running.values()) < self.global_cap:
+            oldest: dict[str, _Waiter] = {}
+            for w in self._waiting:  # arrival order -> first seen is the user's oldest
+                if self._running.get(w.user, 0) < self.per_user_cap:
+                    oldest.setdefault(w.user, w)
+            if not oldest:
+                return
+            pick = min(oldest.values(), key=lambda w: (self._running.get(w.user, 0), w.seq))
+            self._waiting.remove(pick)
+            self._running[pick.user] = self._running.get(pick.user, 0) + 1
+            pick.event.set()
+
+    def stats(self) -> dict:
+        with self._lock:
+            queued: dict[str, int] = {}
+            for w in self._waiting:
+                queued[w.user] = queued.get(w.user, 0) + 1
+            return {
+                "global_cap": self.global_cap,
+                "per_user_cap": self.per_user_cap,
+                "running_total": sum(self._running.values()),
+                "running": dict(self._running),
+                "queued_total": len(self._waiting),
+                "queued": queued,
+            }
+
+
+_scheduler = _Scheduler.from_env()
+
+
+def scheduler_stats() -> dict:
+    return _scheduler.stats()
+
+
+def _slot_user(task) -> str:
+    """The scheduler's per-user key for a task (None = the owner, as
+    everywhere else in user_scope)."""
+    from .. import user_scope
+
+    return str(getattr(task, "user_id", None) or user_scope.OWNER_USER_ID)
+
+
+def _worker_max_seconds() -> int:
+    from .. import deployment
+
+    return deployment.env_int("AANYA_WORKER_MAX_SECONDS", 0, 6 * 3600)
 
 # Run once per process, on the first dispatch — not at bare module import, so
 # hermetic tests that merely import this module don't pay a DB round trip.
@@ -546,6 +658,20 @@ def dispatch(
     task.user_id = caller_user_id
     source = f"{source_kind}:{task.id}:{task.title}"
     _persist(task, source, resumed_from=resumed_from)
+    # Production: a user past today's allowance gets a FAILED task with the
+    # reason instead of new work (start_task checks first and says so up
+    # front; this catches schedules/watchers/resume). Dev: check() is a no-op.
+    from .. import quota as _quota
+
+    try:
+        _quota.check()
+    except _quota.QuotaExceeded as exc:
+        import time as _time
+
+        _registry.update(task.id, status=TaskStatus.FAILED, error=exc.message, finished_at=_time.time())
+        _persist(task, source)
+        _emit_terminal("failed", task, source, conversation_id)
+        return task
     # Attribute this task to any active /ask/stream session on this thread so
     # the worker's later status lines reach the thin client that spawned it.
     try:
@@ -595,8 +721,10 @@ def _run_task_body(
 
     from .. import busy_marker
 
-    # Blocks here (task stays QUEUED) until a slot frees.
-    _slots.acquire()
+    # Blocks here (task stays QUEUED) until a slot frees — globally AND within
+    # this user's share (see _Scheduler).
+    slot_user = _slot_user(task)
+    _scheduler.acquire(slot_user)
     try:
         # Tell the auto-reloader real work is in flight for the ENTIRE task —
         # not just the core.run() call (which sets its own busy marker too, so
@@ -631,6 +759,21 @@ def _run_task_body(
         watchdog = threading.Timer(_WATCHDOG_SECONDS, _emit, args=("slow", task))
         watchdog.daemon = True
         watchdog.start()
+
+        # Production-only safety cap (see module docstring). timed_out lets the
+        # result handling below report "exceeded the maximum run time" instead
+        # of the user-cancel outcome that cancel_event.set() would otherwise mean.
+        timed_out = threading.Event()
+        max_timer = None
+        max_s = _worker_max_seconds()
+        if max_s > 0:
+            def _expire() -> None:
+                timed_out.set()
+                task.cancel_event.set()
+
+            max_timer = threading.Timer(max_s, _expire)
+            max_timer.daemon = True
+            max_timer.start()
 
         # Imported lazily to avoid a circular import (core -> tools -> runner).
         from ..core import run as core_run
@@ -685,6 +828,8 @@ def _run_task_body(
             )
         except Exception as exc:
             watchdog.cancel()
+            if max_timer is not None:
+                max_timer.cancel()
             _registry.update(
                 task.id, status=TaskStatus.FAILED, error=str(exc), finished_at=time.time()
             )
@@ -693,7 +838,17 @@ def _run_task_body(
             return
 
         watchdog.cancel()
-        if task.cancel_event.is_set():
+        if max_timer is not None:
+            max_timer.cancel()
+        if timed_out.is_set():
+            _registry.update(
+                task.id, status=TaskStatus.FAILED,
+                error=f"stopped: exceeded the maximum run time ({max_s // 60} minutes)",
+                finished_at=time.time(),
+            )
+            _persist(task, source)
+            _emit_terminal("failed", task, source, conversation_id)
+        elif task.cancel_event.is_set():
             _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
             _persist(task, source)
             _emit_terminal("cancelled", task, source, conversation_id)
@@ -765,4 +920,4 @@ def _run_task_body(
                 flush=True,
             )
         task_progress.set_current(None)
-        _slots.release()
+        _scheduler.release(slot_user)

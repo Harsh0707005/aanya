@@ -43,3 +43,9 @@ def load_system_prompt(voice: bool = False, manager: bool = False) -> str:
     entirely); it stays as the one-call convenience for tools, tests and any
     caller that just wants "the prompt, with the time in it"."""
     return f"{load_stable_system_prompt(voice=voice, manager=manager)}\n\n{datetime_block()}"
+
+
+def production_addendum() -> str:
+    """The shared-server instructions appended for non-owner users in
+    production (see tools/policy.py). Read per call; the file is tiny."""
+    return (Path(__file__).parent / "prompts" / "production_addendum.md").read_text(encoding="utf-8").strip()

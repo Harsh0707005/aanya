@@ -371,6 +371,16 @@ def _execute_call(call, cancel_event=None, excluded=None) -> str:
     # where every call passes, and keep get_tool_schema from disclosing them.
     excluded = excluded or set()
     if call.name in excluded:
+        try:
+            from .tools import policy as _tool_policy
+            from .tools.registry import _REGISTRY as _all_tools
+
+            _t = _all_tools.get(call.name)
+            _denied = _tool_policy.refusal(_t, call.arguments) if _t is not None else None
+            if _denied:
+                return _denied
+        except Exception:
+            pass
         return (
             f"error: tool '{call.name}' is not available in this run — it is reserved "
             "for the manager loop. You are a background worker: do the work yourself "
@@ -473,6 +483,17 @@ def _worth_learning_from(source, query: str, action_records: list[dict], exchang
         )
     except Exception:
         return True
+
+
+def _quota_record(usage_totals: dict) -> None:
+    """Add this run's token usage to the user's daily ledger (production only,
+    best-effort — see quota.py)."""
+    try:
+        from . import quota
+
+        quota.record(usage_totals)
+    except Exception:
+        pass
 
 
 def _is_worker_source(source) -> bool:
@@ -643,6 +664,18 @@ def run(
     _HandWorkGuard)."""
     from . import ui
 
+    # Production only (quota.enabled()): a user-initiated turn is refused with
+    # a plain-language answer once the user has spent today's allowance. A
+    # worker/schedule/watcher run is never refused mid-flight — its dispatch
+    # was checked when it was admitted. Dev: quota.check() returns at once.
+    if not _is_worker_source(source):
+        from . import quota as _quota
+
+        try:
+            _quota.check()
+        except _quota.QuotaExceeded as _exc:
+            return _exc.message
+
     ui.set_run_label(source)  # group this run's status lines (worker vs manager)
     # Explicit per-turn routing ("ask Claude for this", "use OpenAI", …) —
     # override applies to THIS run only; default MODEL_PROVIDER is untouched
@@ -660,6 +693,16 @@ def run(
     excluded = set(exclude_tools or set())
     if not manager:
         excluded |= MANAGER_ONLY_TOOLS
+    # Shared production server: do not even offer the model tools that act on
+    # the server itself (the registry refuses them regardless). Empty in dev
+    # and for the owner. See tools/policy.py.
+    try:
+        from .tools import policy as _tool_policy
+        from .tools.registry import _REGISTRY as _all_tools
+
+        excluded |= _tool_policy.hidden_tools(list(_all_tools.values()))
+    except Exception:
+        pass
     # Everything the prompt needs is gathered CONCURRENTLY. These lookups
     # are independent read-only queries — none feeds another — and `store`
     # opens its own connection per call rather than sharing one, so running
@@ -745,6 +788,19 @@ def run(
             "already hit these errors before, so don't repeat them:\n"
             + lessons
         )
+    # Shared production server, non-owner: the owner-oriented instructions
+    # above (own source tree, coding agents, local files) do not apply. A
+    # stable per-class addendum, so the cache prefix stays shared among all
+    # non-owner users. Empty/unused in dev and for the owner.
+    try:
+        from .tools import policy as _tool_policy
+
+        if _tool_policy.enforced():
+            from .system_prompt import production_addendum
+
+            system += "\n\n" + production_addendum()
+    except Exception:
+        pass
     if profile == "code":
         # Appended LAST so the shared prefix above stays byte-identical with
         # every non-code run (prompt caching).
@@ -1224,6 +1280,7 @@ def _run_loop(
             )
             if usage_totals.get("calls"):
                 _status(_usage_summary(usage_totals))
+                _quota_record(usage_totals)
                 if exchange_id is not None:
                     merge_exchange_trace(exchange_id, {"usage": usage_totals})
             # Any files a send_file call produced this run — merged onto the
@@ -1471,6 +1528,7 @@ def _run_loop(
             merge_exchange_trace(exchange_id, {"attachments": files})
         if usage_totals.get("calls"):
             _status(_usage_summary(usage_totals))
+            _quota_record(usage_totals)
             if exchange_id is not None:
                 merge_exchange_trace(exchange_id, {"usage": usage_totals})
         if action_records:

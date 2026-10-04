@@ -35,6 +35,7 @@ try:
 except ImportError:
     psycopg = None
 
+from . import db
 from . import user_scope
 
 _SCHEMA = """
@@ -71,10 +72,22 @@ def _ensure_schema(conn) -> None:
             return
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
-            cur.execute(_SCHEMA)
+            from . import deployment
+
+            # In production the global UNIQUE(lower(name)) is replaced by a
+            # per-user one (two users may each have a project called "app");
+            # re-running the global statement on every start would undo that.
+            cur.execute(_SCHEMA if not deployment.is_production() else _SCHEMA.replace(
+                "CREATE UNIQUE INDEX IF NOT EXISTS projects_name_key ON projects (lower(name));", ""))
             # Per-user scoping foundation — see user_scope.py. Purely
             # additive; every pre-existing row stays NULL (never migrated).
             user_scope.add_user_id_column(cur, "projects")
+            if deployment.is_production():
+                cur.execute("DROP INDEX IF EXISTS projects_name_key")
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS projects_uniq_user_idx ON projects "
+                    "(lower(name), (COALESCE(user_id, '00000000-0000-0000-0000-000000000001'::uuid)))"
+                )
         conn.commit()
         _schema_ready = True
 
@@ -84,7 +97,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         return conn
     except Exception as exc:
@@ -137,19 +150,28 @@ def add(name: str, path: str, aliases: list[str] | None = None,
     if conn is None:
         return None, "error: project store unavailable (database not reachable)"
     try:
+        alias_list = [a.strip() for a in (aliases or []) if a.strip()]
+        branch = (default_branch or "").strip() or None
+        note = (notes or "").strip() or None
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
+            # Per user. The old `ON CONFLICT (lower(name)) DO UPDATE` was a
+            # global upsert: one user registering "app" OVERWROTE another
+            # user's project path/aliases (and got that user's id back).
             cur.execute(
-                "INSERT INTO projects (name, path, aliases, default_branch, notes, user_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s) "
-                "ON CONFLICT (lower(name)) DO UPDATE SET path = EXCLUDED.path, "
-                "aliases = EXCLUDED.aliases, default_branch = EXCLUDED.default_branch, "
-                "notes = COALESCE(EXCLUDED.notes, projects.notes) "
-                "RETURNING id",
-                (name, expanded, [a.strip() for a in (aliases or []) if a.strip()],
-                 (default_branch or "").strip() or None, (notes or "").strip() or None,
-                 user_scope.stamp_user_id()),
+                "UPDATE projects SET path = %s, aliases = %s, default_branch = %s, "
+                f"notes = COALESCE(%s, notes) WHERE lower(name) = lower(%s) AND {scope_sql} RETURNING id",
+                (expanded, alias_list, branch, note, name, *scope_params),
             )
-            pid = cur.fetchone()[0]
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    "INSERT INTO projects (name, path, aliases, default_branch, notes, user_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                    (name, expanded, alias_list, branch, note, user_scope.stamp_user_id()),
+                )
+                row = cur.fetchone()
+            pid = row[0]
         conn.commit()
         return pid, None
     except Exception as exc:
@@ -164,7 +186,9 @@ def remove(name: str) -> bool:
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM projects WHERE lower(name) = lower(%s)", ((name or "").strip(),))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"DELETE FROM projects WHERE lower(name) = lower(%s) AND {scope_sql}",
+                        ((name or "").strip(), *scope_params))
             deleted = cur.rowcount > 0
         conn.commit()
         return deleted

@@ -182,10 +182,12 @@ def test_wants_drops_monitor_events_unless_opted_in(client):
     conn.monitors = True
     assert conn.wants(ev) is True
 
-    # ...or subscribes to that one task id (explicit subscription bypasses
-    # BOTH the monitor gate and the per-user ownership gate, so a non-admin
-    # Monitors client can follow a specific run).
-    sub = ws_hub.WsConnection(_DummyWs(), _Loop())
+    # ...or subscribes to that one task id (an explicit subscription bypasses
+    # the monitor gate for a task the caller OWNS; it never widens visibility
+    # to another user's task — see test_multiuser_isolation_http).
+    from orchestrator import user_scope
+
+    sub = ws_hub.WsConnection(_DummyWs(), _Loop(), user_id=user_scope.OWNER_USER_ID)
     sub.task_ids = {sched.id}
     assert sub.wants(ev) is True
 

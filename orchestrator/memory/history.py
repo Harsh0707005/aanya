@@ -34,6 +34,14 @@ def _stable_window(key: str, exchanges: list[dict], keep: int) -> list[dict]:
     if not exchanges or any(e.get("id") is None for e in exchanges):
         return exchanges[-keep:] if keep else exchanges
     high_water = keep * _HIGH_WATER_FACTOR
+    # Anchors are per user: one shared "recent" slot made concurrent users
+    # re-anchor each other's window on every request (the replay stayed
+    # correctly scoped, but the cache-stable prefix never held).
+    from .. import user_scope
+
+    key = f"{user_scope.effective_user_id()}:{key}"
+    if len(_ANCHORS) > 2048:
+        _ANCHORS.clear()
     anchor = _ANCHORS.get(key)
     if anchor is not None:
         window = [e for e in exchanges if e["id"] >= anchor]

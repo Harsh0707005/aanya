@@ -121,6 +121,17 @@ def _task_owned_by(task_id: str, user_id: Any) -> bool:
         return False
 
 
+def _same_user(event_user: Any, conn_user: Any) -> bool:
+    """Owner-equivalence for per-user events: an unbound identity (legacy
+    callers, tests, the CLI) IS the owner, matching user_scope's semantics."""
+    from . import user_scope
+
+    def norm(u: Any) -> str:
+        return str(u if u is not None else user_scope.OWNER_USER_ID)
+
+    return norm(event_user) == norm(conn_user)
+
+
 class WsConnection:
     """One authenticated ``/ws`` client."""
 
@@ -151,7 +162,13 @@ class WsConnection:
         try:
             kind = event.get("type")
             tid = event.get("task_id")
-            if kind in {"hello", "snapshot", "ping", "pong", "error", "aanya"}:
+            if kind == "aanya":
+                # Busy/idle is per user: a process-wide flag told every
+                # connection when ANY other user's turn started or ended.
+                if "user_id" not in event:
+                    return True  # untagged (legacy/test) event; every real broadcaster tags it
+                return _same_user(event.get("user_id"), self.user_id)
+            if kind in {"hello", "snapshot", "ping", "pong", "error"}:
                 return True
             # A monitor / scheduled run is not conversation work: it must never
             # land in a conversation client's task stream (this gate applies to
@@ -167,11 +184,14 @@ class WsConnection:
                 # Brain thinking lines + task logs: admin-only.
                 if kind in _ADMIN_ONLY_EVENTS:
                     return False
-                # Task lifecycle: only the caller's own tasks, unless this
-                # connection explicitly subscribed to that id.
+                # Task lifecycle: ONLY the caller's own tasks. A subscription
+                # narrows what an owner sees; it must never WIDEN it — task ids
+                # are sequential ("t1", "t2", …), so honouring
+                # {"type":"subscribe","task_ids":["t1"]} for a task the caller
+                # does not own let any signed-in user watch anyone's tasks
+                # (title, status, result) by guessing ids.
                 if kind == "task":
-                    subscribed = self.task_ids is not None and tid in self.task_ids
-                    if not (tid and (subscribed or _task_owned_by(str(tid), self.user_id))):
+                    if not (tid and _task_owned_by(str(tid), self.user_id)):
                         return False
             if self.task_ids is None:
                 return True
@@ -325,7 +345,7 @@ def broadcast_task(kind: str, task: Any, detail: str = "") -> None:
         pass
 
 
-def broadcast_aanya(busy: bool) -> None:
+def broadcast_aanya(busy: bool, user_id: Any = None) -> None:
     """The foreground manager went busy (an /ask turn began) or idle (the
     last in-flight turn ended). Emitted by the server's own in-flight
     counter, so it fires for every client that talks to this server (PWA,
@@ -333,7 +353,8 @@ def broadcast_aanya(busy: bool) -> None:
     if not has_subscribers():
         return
     try:
-        broadcast({"type": "aanya", "state": "busy" if busy else "idle"})
+        broadcast({"type": "aanya", "state": "busy" if busy else "idle",
+                   "user_id": str(user_id) if user_id is not None else None})
     except Exception:
         pass
 

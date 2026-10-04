@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .. import db
 from .base import Tool
 from .registry import register
 
@@ -524,7 +525,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         with conn.cursor() as cur:
             cur.execute(_SCHEMA)
         conn.commit()

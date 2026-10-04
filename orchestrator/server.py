@@ -97,6 +97,8 @@ from .logging_store import (
 )
 from .auth import router as auth_router
 from .admin import router as admin_router
+from . import limits as ask_limits
+from .usage_api import router as usage_router
 from .logs import router as logs_router
 from .pwa import router as pwa_router
 from .schedules import store as schedule_store
@@ -133,35 +135,58 @@ _ask_in_flight = 0
 _ask_lock = threading.Lock()
 
 
+# Per-user view of the same counter: the busy/idle signal live clients
+# animate off must be about THAT user's own turns. A process-wide flag told
+# every connection whenever any other user's turn started or ended.
+_ask_in_flight_by_user: dict[str, int] = defaultdict(int)
+
+
+def _ask_user_key() -> str:
+    return str(user_scope.effective_user_id())
+
+
 def _ask_enter() -> None:
     global _ask_in_flight
+    uid = _ask_user_key()
     with _ask_lock:
         _ask_in_flight += 1
-        first = _ask_in_flight == 1
-    # Edge-triggered: one "busy" when the first turn starts, one "idle" when
-    # the last one ends — live clients (the desktop office scene) animate
-    # aanya off it, so they must not see a flap per overlapping request.
+        _ask_in_flight_by_user[uid] += 1
+        first = _ask_in_flight_by_user[uid] == 1
+    # Edge-triggered: one "busy" when the user's first turn starts, one "idle"
+    # when their last one ends — live clients (the desktop office scene)
+    # animate aanya off it, so they must not see a flap per overlapping request.
     if first:
-        ws_hub.broadcast_aanya(True)
+        ws_hub.broadcast_aanya(True, user_id=uid)
 
 
 def _ask_leave() -> None:
     global _ask_in_flight
+    uid = _ask_user_key()
     with _ask_lock:
         _ask_in_flight = max(0, _ask_in_flight - 1)
-        last = _ask_in_flight == 0
+        _ask_in_flight_by_user[uid] = max(0, _ask_in_flight_by_user[uid] - 1)
+        last = _ask_in_flight_by_user[uid] == 0
+        if last:
+            _ask_in_flight_by_user.pop(uid, None)
     if last:
-        ws_hub.broadcast_aanya(False)
+        ws_hub.broadcast_aanya(False, user_id=uid)
 
 
 def _ask_busy() -> int:
+    """In-flight turns for the CURRENT caller (the WS snapshot's busy flag).
+    The deploy idle gate uses the process-wide ``_ask_in_flight`` directly."""
+    with _ask_lock:
+        return _ask_in_flight_by_user.get(_ask_user_key(), 0)
+
+
+def _ask_busy_total() -> int:
     with _ask_lock:
         return _ask_in_flight
 
 
 deploy_queue = DeployQueue(
     repo_dir=Path(__file__).resolve().parents[1],
-    in_flight=_ask_busy,
+    in_flight=_ask_busy_total,
     active_tasks=lambda: len(task_runner.registry().active()),
 )
 
@@ -622,6 +647,10 @@ app.include_router(auth_router)
 # Admin user-approval endpoints — admin.py applies its own per-route auth
 # (owner/master token OR an is_admin session).
 app.include_router(admin_router)
+# Per-user quota / worker-slot visibility (/usage, /admin/usage) and the 429
+# handlers for rate-limit + quota refusals (production only — see limits.py).
+app.include_router(usage_router)
+ask_limits.install(app)
 # Command-log endpoints (/logs/*, /admin/logs*). Per-route auth on purpose —
 # NO blanket _require_auth dependency, exactly like admin_router — so the
 # 401 (anonymous) vs 403 (signed-in non-admin, scope=server) distinction is
@@ -670,12 +699,44 @@ async def _startup() -> None:
     import anyio.to_thread
 
     anyio.to_thread.current_default_thread_limiter().total_tokens = _THREAD_POOL_CAPACITY
+    # Production only (a no-op in dev): give every non-owner caller their own
+    # view of integration credentials — see orchestrator/credentials.py.
+    try:
+        from . import credentials as _credentials
+
+        _credentials.install_isolation()
+    except Exception as exc:
+        print(f"[server] credential isolation failed to install: {exc}", file=sys.stderr, flush=True)
+        raise
     try:
         from . import command_log
 
         command_log.info("aanya-server started")
     except Exception:
         pass
+    try:
+        from . import deployment as _deployment
+
+        if _deployment.is_production():
+            from . import credentials as _cr, db as _db
+
+            warnings = []
+            if not os.environ.get("AANYA_VAULT_KEY"):
+                warnings.append("AANYA_VAULT_KEY is not set — non-owner users cannot store integration credentials")
+            if not os.environ.get("DATABASE_URL"):
+                warnings.append("DATABASE_URL is not set")
+            from . import device_routing as _dr
+
+            print(
+                "[server] deployment=production (shared multi-user): tools that act on the server are "
+                f"owner-only, credentials isolated per user, quotas/limits on; db pool {_db.pool_settings()}"
+                + ("".join(f"\n[server] WARNING: {w}" for w in warnings)),
+                file=sys.stderr, flush=True,
+            )
+        else:
+            print("[server] deployment=dev (single-user: nothing metered or isolated)", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"[server] could not report deployment mode: {exc}", file=sys.stderr, flush=True)
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)
@@ -695,6 +756,7 @@ def health() -> dict:
     return {
         "status": "ok",
         "platform": sys.platform,
+        "deployment": __import__("orchestrator.deployment", fromlist=["mode"]).mode(),
         "excluded_tools": sorted(headless_excluded_tools(assume_no_device=True)),
         "database": bool(os.environ.get("DATABASE_URL")),
         "started_at": _STARTED_AT,
@@ -794,6 +856,10 @@ def ask(payload: AskRequest) -> AskResponse:
     returns promptly with an acknowledgement — the caller can then poll /tasks
     rather than holding an HTTP connection open for minutes.
     """
+    # Production: per-user rate / in-flight / daily-quota admission, raising
+    # 429 + Retry-After BEFORE any side effect. A no-op ticket in dev.
+    _check_conversation_not_foreign(payload.conversation_id)
+    ask_ticket = ask_limits.admit()
     _ask_enter()
     inflight.begin(payload.conversation_id)
     # Durable "sent, not yet answered" marker: survives the process dying
@@ -839,6 +905,7 @@ def ask(payload: AskRequest) -> AskResponse:
         pending_turns.end(pending_id)
         inflight.end(payload.conversation_id)
         _ask_leave()
+        ask_ticket.release()
 
 
 @app.post("/speak", dependencies=[Depends(_require_auth)])
@@ -999,11 +1066,17 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     # thread, mirroring the existing `activity.bind_current(session)` pattern
     # a few lines below for the identical reason.
     caller_user_id = user_scope.current_user_id()
+    _check_conversation_not_foreign(payload.conversation_id)
+    # Production admission (rate / in-flight / quota) — raised here so it
+    # becomes a real HTTP 429 before the SSE response starts. The ticket is
+    # released by whichever ends first: the worker thread or the generator.
+    ask_ticket = ask_limits.admit()
 
     def generate() -> Iterator[str]:
         _ask_enter()
         try:
             with activity.session() as session:
+                session.user_id = caller_user_id
                 try:
                     session.preexisting_task_ids = {
                         t.id for t in task_runner.registry().all()
@@ -1017,6 +1090,14 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     # sink, which may belong to another open conversation's
                     # stream). It is surfaced by GET /monitors instead.
                     if task_runner.task_is_monitor(task):
+                        return
+                    # Another user's task is none of this stream's business —
+                    # but the chain must still run so its own stream gets it.
+                    if not _task_belongs_to(task, caller_user_id):
+                        try:
+                            previous_sink(kind, task, detail)
+                        except Exception:
+                            pass
                         return
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
@@ -1078,6 +1159,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         # always runs when core_run finishes.
                         pending_turns.end(pending_id)
                         inflight.end(payload.conversation_id)
+                        ask_ticket.release()
                         activity.reset_current(_token)
                         user_scope.reset_current_user_id(_user_token)
                         # Unblock the generator if it's waiting on the queue
@@ -1191,6 +1273,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
         finally:
             task_runner.set_event_sink(previous_sink)
             _ask_leave()
+            ask_ticket.release()
 
     return StreamingResponse(
         generate(),
@@ -1200,6 +1283,22 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
             "X-Accel-Buffering": "no",  # disable nginx/caddy response buffering
         },
     )
+
+
+def _task_belongs_to(task, user_id) -> bool:
+    """Whether `task` is `user_id`'s (owner semantics: an unbound caller and
+    the owner id both mean the owner, who also owns legacy NULL-stamped tasks).
+
+    The stream's task adoption used to be keyed on "appeared after this stream
+    opened", and the process-global event sink fans EVERY task event to the
+    newest stream — so on a shared server user A's stream swallowed user B's
+    task (title, result, the worker's tool lines). Both paths now require
+    ownership."""
+    owner = user_scope.OWNER_USER_ID
+    task_uid = getattr(task, "user_id", None)
+    if user_id is None or user_id == owner:
+        return task_uid is None or task_uid == owner
+    return task_uid is not None and task_uid == user_id
 
 
 def _stream_tasks_done(session: activity.ActivitySession) -> bool:
@@ -1218,6 +1317,8 @@ def _stream_tasks_done(session: activity.ActivitySession) -> bool:
             # adopt it (that would both leak its events into the stream and
             # hold the stream open waiting for it).
             if task_runner.task_is_monitor(task):
+                continue
+            if not _task_belongs_to(task, getattr(session, "user_id", None)):
                 continue
             if task.id not in preexisting:
                 session.note_task(task.id)
@@ -1449,6 +1550,44 @@ def _monitor_event_found(payload: dict) -> bool:
     return True
 
 
+def _watchers_allowed() -> bool:
+    """Whether the caller may see or control watchers ("monitors").
+
+    Watchers live in ONE loopback daemon that runs as the server owner (their
+    credentials, their identity) and whose store has no per-user scoping, so
+    on a shared production server every watcher route is the owner's alone.
+    Anyone else could otherwise list the owner's watchers and event payloads
+    (email subjects, page diffs) and start/stop/remove them. Dev mode and the
+    owner are unchanged. Scheduled monitors are per-user and stay open."""
+    from . import deployment
+
+    return (not deployment.is_production()) or user_scope.is_owner(user_scope.effective_user_id())
+
+
+def _admin_in_production(resolved: auth_store.ResolvedUser = Depends(_resolved_user)) -> None:
+    """Platform-wide settings: in production only an admin may touch them."""
+    from . import deployment
+
+    if deployment.is_production() and not resolved.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="admin required")
+
+
+def _check_conversation_not_foreign(conversation_id: str | None) -> None:
+    """404 when `conversation_id` is another user's thread.
+
+    /ask replays the thread into the model's context and logs the new turn
+    into it, and that replay reads the exchange log by id alone — so naming
+    someone else's conversation id read (and wrote) their history. An id that
+    does not exist at all is still allowed through (the thread is simply
+    empty), so no existing client flow changes."""
+    if not conversation_id or str(conversation_id).startswith("day:"):
+        return
+    from . import conversations
+
+    if conversations.get_conversation(conversation_id) is None and conversations.exists_unscoped(conversation_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="conversation not found")
+
+
 def _watcher_daemon_alive() -> bool:
     """Whether the watcher daemon is listening on loopback (default port
     8791; overridable via AANYA_WATCHER_PORT, the same variable the daemon
@@ -1552,7 +1691,11 @@ def list_monitors() -> dict:
     Read-only, bearer-auth'd and user-scoped exactly like GET /tasks, and never
     a 500 — an unreachable store or a stopped daemon come back as an
     empty/complete list plus `degraded`/`note`."""
-    snapshot = watcher_store.monitors_snapshot()
+    snapshot = (
+        watcher_store.monitors_snapshot()
+        if _watchers_allowed()
+        else {"ok": True, "watchers": [], "event_counts": {}, "latest_events": {}}
+    )
     sched = schedule_store.schedules_snapshot()
     daemon_alive = _watcher_daemon_alive()
     monitors = [
@@ -1646,6 +1789,8 @@ def get_monitor(monitor_id: int, limit: int = _MONITORS_DEFAULT_EVENTS) -> dict:
     unreachable store is still a 200 carrying an explanatory `note`, never a
     500 and never a traceback."""
     limit = max(1, min(int(limit), _MONITORS_MAX_EVENTS))
+    if not _watchers_allowed():
+        raise HTTPException(status_code=404, detail=f"no monitor '{monitor_id}'")
     detail = watcher_store.monitor_detail(monitor_id, limit=limit)
     if not detail["ok"]:
         return {
@@ -1696,6 +1841,8 @@ def get_monitor(monitor_id: int, limit: int = _MONITORS_DEFAULT_EVENTS) -> dict:
 def _watcher_state(monitor_id: int) -> dict:
     """The GET-shaped watcher monitor, or a degraded body. Raises 404 when
     the store is up and the id is not in it."""
+    if not _watchers_allowed():
+        raise HTTPException(status_code=404, detail=f"no monitor '{monitor_id}'")
     detail = watcher_store.monitor_detail(monitor_id)
     if not detail["ok"]:
         return {
@@ -2100,13 +2247,13 @@ def list_schedules() -> dict:
     return {"schedules": schedule_store.all_schedules()}
 
 
-@app.get("/settings/coding-concurrency", dependencies=[Depends(_require_auth)])
+@app.get("/settings/coding-concurrency", dependencies=[Depends(_require_auth), Depends(_admin_in_production)])
 def get_coding_concurrency() -> dict:
     """How many Cursor / Claude Code agents may run at once, plus live counts."""
     return coding_concurrency.get_status()
 
 
-@app.post("/settings/coding-concurrency", dependencies=[Depends(_require_auth)])
+@app.post("/settings/coding-concurrency", dependencies=[Depends(_require_auth), Depends(_admin_in_production)])
 def set_coding_concurrency(payload: CodingConcurrencyRequest) -> dict:
     coding_concurrency.set_limit(payload.limit)
     return coding_concurrency.get_status()
@@ -2151,10 +2298,16 @@ def _device_payload(info) -> dict:
     }
 
 
-def _port_conflict_messages() -> list[str]:
-    """Human-readable strings for /device/list's conflicts key."""
+def _port_conflict_messages(uid: str | None = None) -> list[str]:
+    """Human-readable strings for /device/list's conflicts key.
+
+    With `uid`, only conflicts that involve one of THAT user's devices, and
+    never any detail about whose the others are: the unscoped version told
+    every caller which bridge ports other users' devices held."""
     out: list[str] = []
     for port, devices in device_registry.port_conflicts():
+        if uid is not None and not any(d.user_id == uid for d in devices):
+            continue
         n = len(devices)
         out.append(
             f"bridge port {port} is claimed by {n} live devices — commands "
@@ -2200,7 +2353,12 @@ def device_register(
             continue
         others = [d for d in devices if not (d.user_id == uid and d.device_id == info.device_id)]
         if others:
-            names = ", ".join(f"{d.name} ({d.device_id})" for d in others)
+            # Name only the caller's OWN other devices; another user's device
+            # is "another user's device" — never its name or id.
+            names = ", ".join(
+                f"{d.name} ({d.device_id})" if d.user_id == uid else "another user's device"
+                for d in others
+            )
             warning = (
                 f"bridge port {port} is already taken by {names} — commands "
                 "will not reach this device until it reconnects on a free port"
@@ -2252,7 +2410,7 @@ def device_list(
     uid = str(resolved.user_id)
     return {
         "devices": [_device_payload(d) for d in device_registry.list_live(uid)],
-        "conflicts": _port_conflict_messages(),
+        "conflicts": _port_conflict_messages(uid),
     }
 
 

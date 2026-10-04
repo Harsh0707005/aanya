@@ -55,9 +55,10 @@ from ...tools.google_integration import (
     _request_refresh_token,
     _serve_until_done,
 )
+from ... import credentials
 from ..base import BaseWatcher, register_watcher_type
 
-_TOKEN_DIR = Path.home() / ".aanya" / "google_tokens"
+_TOKEN_DIR = credentials.UserDataDir("google_tokens")  # per-user in production, like google_integration
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 # openid+email so the token exchange's id_token tells us the actual mailbox
 # address, needed for XOAUTH2's `user=` field — mail.google.com is what

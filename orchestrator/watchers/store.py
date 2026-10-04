@@ -16,6 +16,7 @@ try:
 except ImportError:
     psycopg = None
 
+from .. import db
 from .. import user_scope
 
 _SCHEMA = """
@@ -94,7 +95,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         _note_success()
         return conn
@@ -128,9 +129,9 @@ def create_watcher(type_name: str, name: str, config: dict, instructions: str = 
     try:
         with conn.cursor() as cur:
             cur.execute(
-                f"INSERT INTO watchers (type, name, config, instructions, status) "
-                f"VALUES (%s, %s, %s, %s, 'stopped') RETURNING {_COLUMNS}",
-                (type_name, name, json.dumps(config or {}), instructions or ""),
+                f"INSERT INTO watchers (type, name, config, instructions, status, user_id) "
+                f"VALUES (%s, %s, %s, %s, 'stopped', %s) RETURNING {_COLUMNS}",
+                (type_name, name, json.dumps(config or {}), instructions or "", user_scope.stamp_user_id()),
             )
             row = cur.fetchone()
         conn.commit()
@@ -148,7 +149,8 @@ def get_watcher(watcher_id: int) -> dict | None:
         return None
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLUMNS} FROM watchers WHERE id = %s", (watcher_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT {_COLUMNS} FROM watchers WHERE id = %s AND {scope_sql}", (watcher_id, *scope_params))
             row = cur.fetchone()
         return _row_to_dict(row) if row else None
     except Exception as exc:
@@ -164,7 +166,8 @@ def list_watchers() -> list[dict]:
         return []
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLUMNS} FROM watchers ORDER BY id ASC")
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT {_COLUMNS} FROM watchers WHERE {scope_sql} ORDER BY id ASC", scope_params)
             rows = cur.fetchall()
         return [_row_to_dict(r) for r in rows]
     except Exception as exc:
@@ -196,13 +199,15 @@ def update_status(watcher_id: int, status: str, last_error: str | None = None) -
         return False
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             if last_error is not None:
                 cur.execute(
-                    "UPDATE watchers SET status = %s, last_error = %s WHERE id = %s",
-                    (status, last_error, watcher_id),
+                    f"UPDATE watchers SET status = %s, last_error = %s WHERE id = %s AND {scope_sql}",
+                    (status, last_error, watcher_id, *scope_params),
                 )
             else:
-                cur.execute("UPDATE watchers SET status = %s WHERE id = %s", (status, watcher_id))
+                cur.execute(f"UPDATE watchers SET status = %s WHERE id = %s AND {scope_sql}",
+                            (status, watcher_id, *scope_params))
             updated = cur.rowcount > 0
         conn.commit()
         return updated
@@ -233,7 +238,8 @@ def delete_watcher(watcher_id: int) -> bool:
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM watchers WHERE id = %s", (watcher_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"DELETE FROM watchers WHERE id = %s AND {scope_sql}", (watcher_id, *scope_params))
             deleted = cur.rowcount > 0
         conn.commit()
         return deleted
@@ -267,10 +273,11 @@ def recent_events(watcher_id: int, limit: int = 20) -> list[dict]:
         return []
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause("w.user_id")
             cur.execute(
-                "SELECT payload, created_at FROM watcher_events WHERE watcher_id = %s "
-                "ORDER BY created_at DESC LIMIT %s",
-                (watcher_id, limit),
+                "SELECT e.payload, e.created_at FROM watcher_events e JOIN watchers w ON w.id = e.watcher_id "
+                f"WHERE e.watcher_id = %s AND {scope_sql} ORDER BY e.created_at DESC LIMIT %s",
+                (watcher_id, *scope_params, limit),
             )
             rows = cur.fetchall()
         return [{"payload": json.loads(p or "{}"), "created_at": ts} for p, ts in rows]
@@ -352,10 +359,13 @@ def monitors_snapshot() -> dict:
         return {**_empty_overview(), "error": _store_unavailable_error()}
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLUMNS} FROM watchers ORDER BY id ASC")
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT {_COLUMNS} FROM watchers WHERE {scope_sql} ORDER BY id ASC", scope_params)
             watchers = [_row_to_dict(r) for r in cur.fetchall()]
+            mine = [w["id"] for w in watchers]
 
-            cur.execute("SELECT watcher_id, count(*) FROM watcher_events GROUP BY watcher_id")
+            cur.execute("SELECT watcher_id, count(*) FROM watcher_events WHERE watcher_id = ANY(%s) GROUP BY watcher_id",
+                        (mine,))
             event_counts = {int(wid): int(n) for wid, n in cur.fetchall()}
 
             # DISTINCT ON: the newest event per watcher, in the same single
@@ -363,7 +373,8 @@ def monitors_snapshot() -> dict:
             # round trips (or N queries) per watcher.
             cur.execute(
                 "SELECT DISTINCT ON (watcher_id) watcher_id, payload FROM watcher_events "
-                "ORDER BY watcher_id ASC, created_at DESC, id DESC"
+                "WHERE watcher_id = ANY(%s) ORDER BY watcher_id ASC, created_at DESC, id DESC",
+                (mine,),
             )
             latest_events: dict[int, dict] = {}
             for wid, payload in cur.fetchall():
@@ -400,7 +411,8 @@ def monitor_detail(watcher_id: int, limit: int = 50) -> dict:
         return {**_empty_detail(), "error": _store_unavailable_error()}
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLUMNS} FROM watchers WHERE id = %s", (watcher_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT {_COLUMNS} FROM watchers WHERE id = %s AND {scope_sql}", (watcher_id, *scope_params))
             row = cur.fetchone()
             if row is None:
                 return {

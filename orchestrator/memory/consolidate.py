@@ -142,9 +142,15 @@ def _cosine(a, b) -> float:
     return float(np.dot(va, vb) / (na * nb))
 
 
-def _exchange_had_errors(exchange_id: int) -> bool:
+def _exchange_had_errors(exchange_id: int, user_id=None) -> bool:
+    """Whether any tool call of this exchange failed. Runs outside the
+    per-user grouping, so bind the exchange's OWN user: the action reads are
+    scoped, and an unbound call would look only at the owner's rows."""
+    from .. import user_scope
+
     try:
-        return any(a.get("status") != "ok" for a in store.actions_for_exchanges([exchange_id]))
+        with user_scope.acting_as(user_id):
+            return any(a.get("status") != "ok" for a in store.actions_for_exchanges([exchange_id]))
     except Exception:
         return False
 
@@ -345,10 +351,12 @@ def mine_procedures() -> int:
 
     # Group successful tool calls by exchange, preserving order.
     by_exchange: dict[int, list[str]] = {}
+    owner_of: dict[int, object] = {}  # exchange id -> the user whose calls these are
     for r in records:
         if r["status"] != "ok" or r["exchange_id"] is None:
             continue
         by_exchange.setdefault(r["exchange_id"], []).append(_step_label(r))
+        owner_of.setdefault(r["exchange_id"], r.get("user_id"))
 
     recorded = 0
     for _eid, seq in by_exchange.items():
@@ -361,11 +369,18 @@ def mine_procedures() -> int:
         collapsed = [t for i, t in enumerate(seq) if i == 0 or t != seq[i - 1]]
         if len(collapsed) < 2:
             continue
-        for n in (2, 3):
-            for i in range(len(collapsed) - n + 1):
-                window = collapsed[i : i + n]
-                store.record_procedure(json.dumps(window))
-                recorded += 1
+        # Mining runs once, system-wide, outside any request — so bind each
+        # exchange's OWN user while recording. Without this every user's tool
+        # sequences were counted into the owner's procedures (and surfaced in
+        # the owner's prompt), and the other users learned nothing.
+        from .. import user_scope
+
+        with user_scope.acting_as(owner_of.get(_eid)):
+            for n in (2, 3):
+                for i in range(len(collapsed) - n + 1):
+                    window = collapsed[i : i + n]
+                    store.record_procedure(json.dumps(window))
+                    recorded += 1
 
     store.advance_mined_marker(max_id)
     return recorded
@@ -413,11 +428,15 @@ def _consolidate() -> None:
     kept: list[dict] = []
     for ex in exchanges:
         if learning_gate.is_repeating_source(ex.get("source")):
-            errs = _exchange_had_errors(ex["id"])
-            if not learning_gate.should_learn(
-                ex.get("source"), ex.get("query") or "", had_errors=errs,
-                kind="consolidate", exchange_id=ex["id"],
-            ):
+            errs = _exchange_had_errors(ex["id"], ex.get("user_id"))
+            from .. import user_scope as _us
+
+            with _us.acting_as(ex.get("user_id")):  # the gate keys on the user
+                learn = learning_gate.should_learn(
+                    ex.get("source"), ex.get("query") or "", had_errors=errs,
+                    kind="consolidate", exchange_id=ex["id"],
+                )
+            if not learn:
                 skipped_ids.add(ex["id"])
                 continue
         kept.append(ex)

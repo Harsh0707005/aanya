@@ -27,7 +27,7 @@ from .config import load_provider
 from .memory import store as memory_store
 from .memory.consolidate import _parse_json, _store_fact
 from .providers.base import Message
-from . import app_memory
+from . import app_memory, user_scope
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _MAX_ACTIONS_SHOWN = 60
@@ -152,6 +152,7 @@ def trigger_background_reflection(exchange_id: int) -> None:
             stdin=subprocess.DEVNULL,
             start_new_session=True,
             cwd=str(_REPO_ROOT),
+            env=user_scope.subprocess_env(),  # act as the run's user, not the owner
         )
     except Exception as exc:
         print(f"[reflect] warning: failed to start background reflection: {exc}", file=sys.stderr)
@@ -159,4 +160,5 @@ def trigger_background_reflection(exchange_id: int) -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
+        user_scope.bind_from_env()
         main(int(sys.argv[1]))

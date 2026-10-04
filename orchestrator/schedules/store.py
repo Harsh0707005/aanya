@@ -18,6 +18,7 @@ try:
 except ImportError:
     psycopg = None
 
+from .. import db
 from .. import user_scope
 from .spec import compute_next_run, describe
 
@@ -109,7 +110,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         _note_success()
         return conn
@@ -125,9 +126,13 @@ def create(title: str, request: str, kind: str, spec: dict, next_run_at) -> int 
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO schedules (title, request, kind, spec, next_run_at) "
-                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                (title, request, kind, json.dumps(spec), next_run_at),
+                "INSERT INTO schedules (title, request, kind, spec, next_run_at, user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                # Stamped with the creating user: without it every user's
+                # schedule was an unowned (NULL) row — i.e. the OWNER's — so it
+                # fired with the owner's memory and credentials and any user
+                # could see or cancel it.
+                (title, request, kind, json.dumps(spec), next_run_at, user_scope.stamp_user_id()),
             )
             new_id = cur.fetchone()[0]
         conn.commit()
@@ -181,7 +186,8 @@ def cancel(schedule_id: int) -> bool:
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM schedules WHERE id = %s", (schedule_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"DELETE FROM schedules WHERE id = %s AND {scope_sql}", (schedule_id, *scope_params))
             deleted = cur.rowcount > 0
         conn.commit()
         return deleted
@@ -206,9 +212,10 @@ def set_enabled(schedule_id: int, enabled: bool) -> bool | None:
         return None
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                "UPDATE schedules SET enabled = %s WHERE id = %s",
-                (bool(enabled), schedule_id),
+                f"UPDATE schedules SET enabled = %s WHERE id = %s AND {scope_sql}",
+                (bool(enabled), schedule_id, *scope_params),
             )
             updated = cur.rowcount > 0
         conn.commit()
@@ -231,7 +238,7 @@ def claim_due() -> dict | None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, title, request, kind, spec, last_check_fingerprint, check_failures "
+                "SELECT id, title, request, kind, spec, last_check_fingerprint, check_failures, user_id "
                 "FROM schedules "
                 "WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= now() "
                 "ORDER BY next_run_at FOR UPDATE SKIP LOCKED LIMIT 1"
@@ -240,7 +247,7 @@ def claim_due() -> dict | None:
             if not row:
                 conn.rollback()
                 return None
-            sid, title, request, kind, spec_json, last_fp, failures = row
+            sid, title, request, kind, spec_json, last_fp, failures, owner_uid = row
             spec = json.loads(spec_json or "{}")
             nxt = compute_next_run(kind, spec) if kind != "once" else None
             if nxt is None:
@@ -257,6 +264,10 @@ def claim_due() -> dict | None:
             "id": sid, "title": title, "request": request, "kind": kind, "next_run_at": nxt,
             "spec": spec, "precheck": spec.get("precheck"),
             "last_check_fingerprint": last_fp, "check_failures": failures or 0,
+            # Whose job this is (None = the owner's legacy rows). A fired job
+            # must run AS this user — their memory, their credentials, their
+            # quota — never as whoever happens to run the scheduler loop.
+            "user_id": owner_uid,
         }
     except Exception as exc:
         print(f"[schedules] warning: failed to claim due schedule: {exc}", file=sys.stderr)
@@ -308,7 +319,9 @@ def update_precheck(schedule_id: int, precheck: dict | None) -> bool:
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT spec FROM schedules WHERE id = %s FOR UPDATE", (schedule_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT spec FROM schedules WHERE id = %s AND {scope_sql} FOR UPDATE",
+                        (schedule_id, *scope_params))
             row = cur.fetchone()
             if row is None:
                 conn.rollback()
@@ -343,11 +356,12 @@ def get_schedule(schedule_id: int) -> dict | None:
         return None
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
                 "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled, "
                 "last_check_fingerprint, last_check_at, check_failures, last_fired_at "
-                "FROM schedules WHERE id = %s",
-                (schedule_id,),
+                f"FROM schedules WHERE id = %s AND {scope_sql}",
+                (schedule_id, *scope_params),
             )
             r = cur.fetchone()
         if r is None:
@@ -441,7 +455,8 @@ _RUNS_SQL = (
 
 
 def _schedule_title(cur, schedule_id: int) -> str | None:
-    cur.execute("SELECT title FROM schedules WHERE id = %s", (schedule_id,))
+    scope_sql, scope_params = user_scope.scope_clause()
+    cur.execute(f"SELECT title FROM schedules WHERE id = %s AND {scope_sql}", (schedule_id, *scope_params))
     row = cur.fetchone()
     return row[0] if row else None
 
@@ -583,10 +598,14 @@ def schedule_detail(schedule_id: int, limit: int = 50) -> dict:
         return {**_empty_schedule_detail(), "error": _store_unavailable_error()}
     try:
         with conn.cursor() as cur:
+            # Scoped to the caller: this backs GET /monitors/scheduled/{id}, and
+            # without the clause any signed-in user could read any user's
+            # schedule (title, the full request text, cadence) by id.
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
                 "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled, created_at "
-                "FROM schedules WHERE id = %s",
-                (schedule_id,),
+                f"FROM schedules WHERE id = %s AND {scope_sql}",
+                (schedule_id, *scope_params),
             )
             row = cur.fetchone()
             if row is None:

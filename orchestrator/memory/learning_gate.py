@@ -103,6 +103,14 @@ def should_learn(
     if not is_repeating_source(source):
         return True
     h = request_hash(query)
+    # Per user: otherwise one user's monitor marking "this request has been
+    # learned from" silences learning for every other user who happens to
+    # schedule the same text. The owner's key is unchanged.
+    from .. import user_scope
+
+    uid = user_scope.current_user_id()
+    if uid is not None and uid != user_scope.OWNER_USER_ID:
+        h = hashlib.sha256(f"{uid}|{h}".encode("utf-8")).hexdigest()[:32]
     conn = _conn()
     if conn is None:
         return True

@@ -16,6 +16,7 @@ import sys
 import threading
 from datetime import datetime, timezone
 from typing import Any, Optional
+from .. import db
 
 try:
     import psycopg
@@ -744,7 +745,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(
+        conn = db.connect(
             dsn,
             connect_timeout=5,
             options="-c search_path=image_harvest,public",

@@ -144,3 +144,44 @@ def scope_clause(column: str = "user_id") -> tuple[str, tuple]:
     if uid == OWNER_USER_ID:
         return f"({column} IS NULL OR {column} = %s)", (uid,)
     return f"{column} = %s", (uid,)
+
+
+# ---------------------------------------------------------------------------
+# Identity across a process boundary.
+#
+# A detached background learner (workflow capture, reflection) is started with
+# `subprocess.Popen` and has an empty context: it would run as the OWNER, read
+# the owner's exchange table, and — for a non-owner's exchange id — find
+# nothing (or, worse, act on the wrong user's data). The parent therefore
+# passes whose run this is in the environment, and the child binds it first.
+# ---------------------------------------------------------------------------
+RUN_AS_ENV = "AANYA_RUN_AS_USER"
+
+
+def subprocess_env(base: dict | None = None) -> dict | None:
+    """The environment to give a detached child so it acts as the CURRENT user.
+    None (inherit as-is) when no non-default identity is bound, so dev/owner
+    spawns are byte-identical to before."""
+    uid = current_user_id()
+    if uid is None or uid == OWNER_USER_ID:
+        return None
+    import os
+
+    env = dict(base if base is not None else os.environ)
+    env[RUN_AS_ENV] = str(uid)
+    return env
+
+
+def bind_from_env() -> None:
+    """Child side of `subprocess_env`: bind the identity the parent passed (a
+    no-op when absent or malformed — the child then runs as the owner, as it
+    always did)."""
+    import os
+
+    raw = (os.environ.get(RUN_AS_ENV) or "").strip()
+    if not raw:
+        return
+    try:
+        set_current_user_id(uuid.UUID(raw))
+    except ValueError:
+        pass

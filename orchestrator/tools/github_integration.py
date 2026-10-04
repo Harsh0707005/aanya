@@ -82,6 +82,7 @@ except ImportError:  # pragma: no cover — always present in modern cryptograph
     UnsupportedAlgorithm = Exception  # type: ignore[assignment,misc]
 
 from .base import Tool
+from .. import credentials
 from .registry import register
 
 _DEFAULT_API_BASE = "https://api.github.com"
@@ -513,7 +514,7 @@ def _fingerprint_sha256(pub_openssh: bytes) -> str:
 
 
 def _key_dir(account: str, repo: str) -> Path:
-    return Path.home() / ".aanya" / "github_keys" / account / repo
+    return credentials.user_data_dir("github_keys") / account / repo
 
 
 def _save_keypair(account: str, repo: str, base_name: str, priv_pem: bytes, pub_openssh: bytes) -> tuple[Path, Path]:

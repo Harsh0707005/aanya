@@ -26,9 +26,11 @@ from orchestrator import conversations as conv
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Every file in this project that calls psycopg.connect() directly (not via
-# a shared pool — see the module docstring). Keep this list in sync with the
-# codebase; a new DB module should be added here too.
+# Every file in this project that opens a database connection. They all go
+# through orchestrator/db.py (dev: a plain psycopg.connect with
+# connect_timeout; production: a pooled connection), so the bound lives in ONE
+# place — see test_db_pool.py for the production half. Keep this list in sync
+# with the codebase; a new DB module should be added here too.
 _DB_MODULES = [
     "orchestrator/conversations.py",
     "orchestrator/projects.py",
@@ -39,19 +41,40 @@ _DB_MODULES = [
     "orchestrator/tasks/store.py",
     "orchestrator/tools/meetings.py",
     "orchestrator/workflows/store.py",
+    "orchestrator/app_memory.py",
+    "orchestrator/site_memory.py",
+    "orchestrator/auth_store.py",
+    "orchestrator/command_log.py",
+    "orchestrator/pending_turns.py",
+    "orchestrator/release_notices.py",
+    "orchestrator/watchers/store.py",
+    "orchestrator/image_harvest/store.py",
+    "orchestrator/quota.py",
+    "orchestrator/credentials.py",
 ]
 
 
-def test_every_db_module_calls_connect_with_a_bounded_timeout():
-    missing = []
+def test_every_db_module_opens_connections_through_db_connect():
+    """No module may call psycopg.connect directly any more: a direct call
+    bypasses the production pool (a connection storm at multi-user scale) AND
+    is a place the connect bound could be silently dropped."""
+    offenders = []
     for rel in _DB_MODULES:
         text = (_REPO_ROOT / rel).read_text()
-        calls = re.findall(r"psycopg\.connect\([^)]*\)", text)
-        assert calls, f"{rel}: expected at least one psycopg.connect(...) call"
-        for call in calls:
-            if "connect_timeout" not in call:
-                missing.append(f"{rel}: {call}")
-    assert not missing, f"psycopg.connect() call(s) missing connect_timeout: {missing}"
+        assert re.search(r"\bdb\.connect\(", text), f"{rel}: expected a db.connect(...) call"
+        if re.search(r"\bpsycopg\.connect\(", text):
+            offenders.append(rel)
+    assert not offenders, f"direct psycopg.connect() bypasses orchestrator/db.py: {offenders}"
+
+
+def test_db_connect_passes_a_bounded_timeout_by_default(monkeypatch):
+    import orchestrator.db as db
+
+    monkeypatch.delenv("AANYA_DEPLOYMENT", raising=False)
+    calls = []
+    monkeypatch.setattr(db.psycopg, "connect", lambda dsn, **kw: calls.append(kw) or object())
+    db.connect("postgresql://example.invalid/db")
+    assert calls and calls[0].get("connect_timeout") == 5
 
 
 def test_conversations_connect_passes_bounded_timeout_to_psycopg(monkeypatch):

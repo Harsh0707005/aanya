@@ -36,7 +36,7 @@ _CACHE_TTL_SECONDS = 120.0
 _ALWAYS = ("aanya",)
 
 _lock = threading.Lock()
-_cached: tuple[float, str] = (0.0, "")
+_cached: dict[str, tuple[float, str]] = {}  # per user: hints contain that user's entity names
 
 
 def _tool_terms() -> list[str]:
@@ -115,10 +115,12 @@ def hint(force_refresh: bool = False) -> str:
     """Cached hint string. Rebuilt at most every couple of minutes so a newly
     registered project is picked up without a restart, while a burst of
     utterances doesn't hammer the database."""
-    global _cached
+    from .. import user_scope
+
+    uid = str(user_scope.effective_user_id())
     now = time.monotonic()
     with _lock:
-        built_at, value = _cached
+        built_at, value = _cached.get(uid, (0.0, ""))
         if not force_refresh and value and (now - built_at) < _CACHE_TTL_SECONDS:
             return value
     try:
@@ -127,5 +129,7 @@ def hint(force_refresh: bool = False) -> str:
         print(f"[voice] could not build vocabulary hints: {exc}", file=sys.stderr, flush=True)
         value = ", ".join(_ALWAYS)
     with _lock:
-        _cached = (now, value)
+        if len(_cached) > 512:  # bounded: one entry per recently-active user
+            _cached.clear()
+        _cached[uid] = (now, value)
     return value

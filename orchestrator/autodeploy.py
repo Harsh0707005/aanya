@@ -79,6 +79,35 @@ class DeployQueue:
     def is_idle(self) -> bool:
         return self._in_flight() == 0 and self._active_tasks() == 0
 
+    def _pending_age(self) -> float:
+        """Seconds the pending deploy marker has been waiting (0 if none)."""
+        try:
+            import json as _json
+
+            data = _json.loads(self._marker_path.read_text(encoding="utf-8"))
+            return max(0.0, time.time() - float(data.get("queued_at") or time.time()))
+        except Exception:
+            return 0.0
+
+    def may_deploy(self) -> bool:
+        """Idle, or — on a shared PRODUCTION server only — the pending deploy
+        has waited past AANYA_DEPLOY_MAX_DEFER_S (default 900).
+
+        With one user, "wait until nothing is running" is fine. With many, the
+        server is essentially never idle, so a pure idle gate would starve
+        every deploy forever (security fixes included). After the cap the
+        deploy goes ahead: in-flight streams reconnect, and background tasks
+        are marked interrupted and can be resumed (see tasks/store orphan
+        sweep and resume_task). Dev keeps the pure idle gate."""
+        if self.is_idle():
+            return True
+        from . import deployment
+
+        if not deployment.is_production():
+            return False
+        cap = deployment.env_int("AANYA_DEPLOY_MAX_DEFER_S", 900, 900)
+        return cap > 0 and self._pending_age() >= cap
+
     def on_push(self, payload: dict) -> str:
         """Handle a GitHub push event. Never does git work synchronously.
 
@@ -105,7 +134,7 @@ class DeployQueue:
         with self._lock:
             if self._deploy_running:
                 return "queued"
-            if not self.is_idle():
+            if not self.may_deploy():
                 return "queued"
             self._launch_deploy()
             return "deploying"
@@ -117,7 +146,7 @@ class DeployQueue:
         with self._lock:
             if self._deploy_running:
                 return "deploying"
-            if not self.is_idle():
+            if not self.may_deploy():
                 return "queued"
             self._launch_deploy()
             return "deploying"
@@ -158,7 +187,7 @@ class DeployQueue:
             if (
                 self._marker_path.is_file()
                 and not self._deploy_running
-                and self.is_idle()
+                and self.may_deploy()
             ):
                 self._launch_deploy()
         finally:

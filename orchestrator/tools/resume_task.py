@@ -34,6 +34,12 @@ def _format_trail(source: str) -> str:
 
 
 def _resume_task(task_key, notes: str = "") -> str:
+    from .. import quota
+
+    try:
+        quota.check()  # production only; a no-op in dev
+    except quota.QuotaExceeded as exc:
+        return f"refused: {exc.message} Nothing was resumed."
     try:
         key = int(task_key)
     except (TypeError, ValueError):

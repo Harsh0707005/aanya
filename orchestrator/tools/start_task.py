@@ -85,6 +85,15 @@ def _start_task(title: str, request: str, replace_running: bool = False, kind: s
         title = request[:60]
     kind = infer_kind(request, kind)
 
+    # Production: a user past today's allowance cannot start new background
+    # work (a worker already running is never killed — see quota.py).
+    from .. import quota
+
+    try:
+        quota.check()
+    except quota.QuotaExceeded as exc:
+        return f"refused: {exc.message} Nothing was started."
+
     existing = _duplicate_of(request, title)
     replaced = ""
     if existing is not None:

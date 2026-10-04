@@ -26,6 +26,7 @@ try:
 except ImportError:
     psycopg = None
 
+from .. import db
 from .. import user_scope
 
 _SCHEMA = """
@@ -106,7 +107,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         _note_success()
         return conn
@@ -149,10 +150,10 @@ def create(
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO workflows (title, description, description_embedding, mode, "
-                "steps, params, status, source_exchange_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s, 'active', %s) RETURNING id",
+                "steps, params, status, source_exchange_id, user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s) RETURNING id",
                 (title, description, description_embedding, mode, steps, params,
-                 source_exchange_id),
+                 source_exchange_id, user_scope.stamp_user_id()),
             )
             new_id = cur.fetchone()[0]
         conn.commit()
@@ -170,7 +171,11 @@ def get(workflow_id: int) -> dict | None:
         return None
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLS} FROM workflows WHERE id = %s", (workflow_id,))
+            # Scoped: run_workflow(workflow_id) takes an id the model names, and a
+            # workflow's steps carry the saving user's real arguments.
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT {_COLS} FROM workflows WHERE id = %s AND {scope_sql}",
+                        (workflow_id, *scope_params))
             row = cur.fetchone()
         return _row_to_dict(row) if row else None
     except Exception as exc:
@@ -188,7 +193,9 @@ def all_workflows() -> list[dict]:
         return []
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLS} FROM workflows ORDER BY created_at DESC")
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT {_COLS} FROM workflows WHERE {scope_sql} ORDER BY created_at DESC",
+                        scope_params)
             rows = cur.fetchall()
         return [_row_to_dict(r) for r in rows]
     except Exception as exc:
@@ -229,7 +236,8 @@ def delete(workflow_id: int) -> bool:
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM workflows WHERE id = %s", (workflow_id,))
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"DELETE FROM workflows WHERE id = %s AND {scope_sql}", (workflow_id, *scope_params))
             changed = cur.rowcount > 0
         conn.commit()
         return changed

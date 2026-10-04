@@ -84,6 +84,27 @@ def _matches(text: str, expect: str) -> bool:
     return False
 
 
+def _via_device(command: str, cwd: str | None, cancel_event) -> tuple[int, str, str, str]:
+    """One poll of the check, routed through the registry so it runs on the
+    user's own device (and is policy-checked like any shell call). Used on a
+    shared production server for non-owners, where running the check here
+    would be a shell on the server. Returns the same (returncode, stdout,
+    stderr, status) shape as run_shell.execute."""
+    import re as _re
+
+    from . import registry as _registry
+
+    args = {"command": command}
+    if cwd:
+        args["cwd"] = cwd
+    result = _registry.execute("run_shell", args, cancel_event=cancel_event)
+    if result.startswith("error:") or result.startswith("refused:"):
+        return 1, "", result, "error"
+    m = _re.search(r"exit_code=(-?\d+)", result) or _re.search(r"\[exit code (-?\d+)\]", result)
+    code = int(m.group(1)) if m else 0
+    return code, result, "", "ok"
+
+
 def _wait_for(
     check: str,
     expect: str | None = None,
@@ -92,7 +113,10 @@ def _wait_for(
     cwd: str | None = None,
     cancel_event=None,
 ) -> str:
-    workdir, err = _shell.prepare(check, cwd)
+    from . import policy as _policy
+
+    remote = _policy.enforced()  # production + non-owner: the check runs on THEIR device
+    workdir, err = _shell.prepare(check, None if remote else cwd)
     if err:
         return err
 
@@ -116,9 +140,12 @@ def _wait_for(
 
     while True:
         attempts += 1
-        returncode, stdout, stderr, status = _shell.execute(
-            command, workdir, min(_CHECK_TIMEOUT, budget), cancel_event
-        )
+        if remote:
+            returncode, stdout, stderr, status = _via_device(command, cwd, cancel_event)
+        else:
+            returncode, stdout, stderr, status = _shell.execute(
+                command, workdir, min(_CHECK_TIMEOUT, budget), cancel_event
+            )
         if status == "cancelled":
             return "(cancelled)"
         combined = (stdout or "") + (stderr or "")

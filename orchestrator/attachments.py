@@ -14,6 +14,8 @@ import re
 import uuid
 from pathlib import Path
 
+from . import file_access
+
 _UPLOAD_ROOT = Path.home() / ".aanya" / "uploads"
 _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 _MAX_TEXT_CHARS = 50_000
@@ -95,6 +97,7 @@ def save_upload(data: bytes, filename: str, content_type: str = "") -> dict:
     root.mkdir(parents=True, exist_ok=True)
     dest = root / dest_name
     dest.write_bytes(data)
+    file_access.record_owner(upload_id)
 
     ct = _guess_content_type(safe, content_type)
     return {
@@ -118,6 +121,9 @@ def _resolve_upload_path(path: str) -> Path | None:
     if not str(resolved).startswith(str(root) + os.sep) and resolved != root:
         return None
     if not resolved.is_file():
+        return None
+    # A client-supplied path must also belong to the caller (production).
+    if not file_access.may_access(file_access.file_id_of(resolved)):
         return None
     return resolved
 
@@ -287,6 +293,8 @@ def resolve_upload(file_id: str) -> Path | None:
     try:
         candidate.relative_to(root_resolved)
     except ValueError:
+        return None
+    if not file_access.may_access(file_id):
         return None
     return candidate if candidate.is_file() else None
 

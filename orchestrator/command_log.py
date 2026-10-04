@@ -38,6 +38,7 @@ import uuid
 from datetime import datetime, timezone
 from collections.abc import Iterator
 
+from . import db
 from . import user_scope
 
 try:
@@ -100,7 +101,7 @@ def _db_available() -> bool:
 
 
 def _connect():
-    conn = psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5)
+    conn = db.connect(os.environ["DATABASE_URL"], connect_timeout=5)
     _ensure_schema(conn)
     return conn
 

@@ -58,6 +58,7 @@ except ImportError:
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHash, VerifyMismatchError
 
+from . import db
 from . import user_scope
 
 _SCHEMA = """
@@ -214,7 +215,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         return conn
     except Exception as exc:

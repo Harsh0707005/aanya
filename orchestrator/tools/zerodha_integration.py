@@ -26,13 +26,14 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from .base import Tool
+from .. import credentials
 from .registry import register
 
 _API_BASE = "https://api.kite.trade"
 _LOGIN_BASE = "https://kite.trade/connect/login"
 _WS_URL = "wss://ws.kite.trade"
 _DEFAULT_ACCOUNT = "aanya"
-_AANYA_DIR = Path.home() / ".aanya"
+_AANYA_DIR = credentials.UserDataDir("")  # ~/.aanya for the owner; ~/.aanya/users/<uuid> per user in production
 _INSTRUMENTS_CACHE = _AANYA_DIR / "zerodha_instruments.csv"
 _WEBHOOK_LOG = _AANYA_DIR / "zerodha_webhooks.log"
 _DEFAULT_WEBHOOK_PORT = 8766

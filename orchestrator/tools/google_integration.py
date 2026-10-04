@@ -60,6 +60,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .base import Tool
+from .. import credentials
 from .registry import register
 
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -81,7 +82,7 @@ _SCOPES = " ".join(
 
 _DEFAULT_REDIRECT_URI = "http://localhost:8080/callback"
 _AUTH_TIMEOUT_SECONDS = 300
-_TOKEN_DIR = Path.home() / ".aanya" / "google_tokens"
+_TOKEN_DIR = credentials.UserDataDir("google_tokens")  # ~/.aanya/google_tokens for the owner; per-user in production
 
 _VALID_ACTIONS = frozenset(
     {
@@ -122,7 +123,7 @@ _FOLDER_LABELS = {
 }
 
 # In-process mirror of the on-disk cache (account_name -> token entry).
-_token_cache: dict[str, dict[str, Any]] = {}
+_token_cache: dict[str, dict[str, Any]] = credentials.UserScopedCache()  # per-user in production
 
 
 def _clear_token_cache() -> None:

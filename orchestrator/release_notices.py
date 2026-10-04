@@ -60,6 +60,7 @@ try:
 except ImportError:  # pragma: no cover - psycopg is a base dependency
     psycopg = None
 
+from . import db
 from . import notify
 
 # Source of truth is desktop/main.js ``UPDATE_FEED_URL`` (passed to
@@ -263,7 +264,7 @@ def _connect():
         _note_failure(RuntimeError("DATABASE_URL is not set"))
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         _note_success()
         return conn

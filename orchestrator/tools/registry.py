@@ -188,6 +188,15 @@ def _execute_routed(name: str, arguments: dict, cancel_event, info: dict, _depth
     # not bounced — the correction is reported in the result so the right name
     # is learned at the point of use.
     arguments, alias_notes = _apply_aliases(tool, dict(arguments or {}))
+    # Shared-server policy (production, non-owner): refuse a tool that acts on
+    # the server itself BEFORE validation/routing, so it never reaches a
+    # handler. Returns None in dev and for the owner. See tools/policy.py.
+    from . import policy as _policy
+
+    denied = _policy.refusal(tool, arguments)
+    if denied is not None:
+        info["policy"] = "refused"
+        return denied
     validation_error = _validate_arguments(name, tool, arguments)
     if validation_error is not None:
         repair = getattr(tool, "repair", None)

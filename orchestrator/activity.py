@@ -58,6 +58,9 @@ class ActivitySession:
         # Task ids that already existed when this stream opened — used to
         # discover tasks THIS request spawned even if note_task missed them.
         self.preexisting_task_ids: set[str] = set()
+        # The user this stream belongs to (set by server.ask_stream); only
+        # that user's tasks may be adopted into it.
+        self.user_id = None
 
     def note_task(self, task_id: str) -> None:
         if task_id:

@@ -37,6 +37,7 @@ try:
 except ImportError:
     psycopg = None
 
+from .. import db
 from .. import user_scope
 
 _SCHEMA = """
@@ -133,7 +134,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         _note_success()
         return conn

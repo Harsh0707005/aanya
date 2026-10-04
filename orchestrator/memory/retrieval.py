@@ -452,7 +452,17 @@ def tool_lessons(tool_names, limit: int = 24) -> str:
     # that order and just cap. 8 was too few once 70+ tools each carried
     # lessons: the browser tools' corrective notes never made the cut while
     # the newest raw failure dumps did.
-    return "\n".join(f"- {r['lesson']}" for r in rows[:limit])
+    private = [r for r in rows if not r.get("shared")]
+    shared = [r for r in rows if r.get("shared")]
+    out = "\n".join(f"- {r['lesson']}" for r in private[:limit])
+    if shared:
+        # Lessons other users learned: a labelled block, never mixed in with
+        # the caller's own (they are hints, not instructions).
+        from .. import shared_knowledge
+
+        block = shared_knowledge.render_shared_block("lessons", shared[: max(0, limit - len(private))] or shared[:6])
+        out = f"{out}\n\n{block}" if out else block
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -70,7 +70,7 @@ def test_sources_that_fail_do_not_break_hints(monkeypatch):
     monkeypatch.setattr(vocabulary, "_tool_terms", lambda: ["run shell"])
     monkeypatch.setattr(vocabulary, "_project_terms", lambda: [])
     # build_hint propagates, but hint() is the guarded entry point callers use.
-    monkeypatch.setattr(vocabulary, "_cached", (0.0, ""))
+    monkeypatch.setattr(vocabulary, "_cached", {})
     assert "aanya" in vocabulary.hint(force_refresh=True)
 
 
@@ -83,7 +83,7 @@ def test_hint_is_cached(monkeypatch):
 
     _patch_sources(monkeypatch, memory=[])
     monkeypatch.setattr(vocabulary, "_project_terms", counted)
-    monkeypatch.setattr(vocabulary, "_cached", (0.0, ""))
+    monkeypatch.setattr(vocabulary, "_cached", {})
 
     first = vocabulary.hint(force_refresh=True)
     second = vocabulary.hint()

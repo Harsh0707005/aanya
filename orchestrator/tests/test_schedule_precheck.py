@@ -157,7 +157,7 @@ def test_job_without_precheck_dispatches_exactly_as_before(spy):
 
 
 def test_precheck_that_finds_nothing_records_and_does_not_dispatch(spy, monkeypatch):
-    monkeypatch.setattr(runner, "run_precheck_tool", lambda tool, args, timeout=0: '[{"id":"a1"}]')
+    monkeypatch.setattr(runner, "run_precheck_tool", lambda tool, args, timeout=0, user_id=None: '[{"id":"a1"}]')
     pre = {"tool": "t", "args": {}, "fire_when": "new_items", "fingerprint_regex": r'"id":"(\w+)"'}
     # first run: baseline
     assert runner._run_job(_job(precheck=pre)) is False
@@ -171,7 +171,7 @@ def test_precheck_that_finds_nothing_records_and_does_not_dispatch(spy, monkeypa
 
 def test_precheck_that_fires_dispatches_with_output_in_the_brief(spy, monkeypatch):
     monkeypatch.setattr(runner, "run_precheck_tool",
-                        lambda tool, args, timeout=0: '[{"id":"a1"},{"id":"z9","subject":"hi"}]')
+                        lambda tool, args, timeout=0, user_id=None: '[{"id":"a1"},{"id":"z9","subject":"hi"}]')
     pre = {"tool": "t", "args": {}, "fire_when": "new_items", "fingerprint_regex": r'"id":"(\w+)"'}
     assert runner._run_job(_job(precheck=pre, last_check_fingerprint=json.dumps(["a1"]))) is True
     (sid, req), = spy.dispatched
@@ -181,7 +181,7 @@ def test_precheck_that_fires_dispatches_with_output_in_the_brief(spy, monkeypatc
 
 
 def test_precheck_errors_are_counted_and_surfaced_after_three(spy, monkeypatch):
-    monkeypatch.setattr(runner, "run_precheck_tool", lambda tool, args, timeout=0: "error: token expired")
+    monkeypatch.setattr(runner, "run_precheck_tool", lambda tool, args, timeout=0, user_id=None: "error: token expired")
     pre = {"tool": "t", "args": {}, "fire_when": "changed"}
     assert runner._run_job(_job(precheck=pre, last_check_fingerprint="keep", check_failures=0)) is False
     assert runner._run_job(_job(precheck=pre, last_check_fingerprint="keep", check_failures=1)) is False
@@ -216,7 +216,7 @@ def test_run_precheck_tool_runs_the_registry_directly(monkeypatch):
 def test_tick_counts_only_dispatched_workers(spy, monkeypatch):
     jobs = [_job(id=1), _job(id=2, precheck={"tool": "t", "args": {}, "fire_when": "nonempty"})]
     monkeypatch.setattr(runner.store, "claim_due", lambda: jobs.pop(0) if jobs else None)
-    monkeypatch.setattr(runner, "run_precheck_tool", lambda tool, args, timeout=0: "")
+    monkeypatch.setattr(runner, "run_precheck_tool", lambda tool, args, timeout=0, user_id=None: "")
     assert runner.tick() == 1
     assert [d[0] for d in spy.dispatched] == [1]
 
@@ -317,3 +317,57 @@ def test_store_round_trip_claim_record_update():
         assert store.update_precheck(10**8, None) is False
     finally:
         store.cancel(sid)
+
+
+# --- a fired job runs AS its owner, never as the scheduler's own identity ---
+
+def test_fired_job_dispatches_as_its_owner(monkeypatch):
+    import uuid
+
+    from orchestrator import user_scope
+    from orchestrator.tasks import runner as task_runner
+
+    seen = []
+    monkeypatch.setattr(task_runner, "dispatch",
+                        lambda **kw: seen.append(user_scope.effective_user_id()))
+    other = uuid.uuid4()
+    runner._dispatch({"id": 1, "title": "t", "request": "r", "user_id": other}, "r")
+    runner._dispatch({"id": 2, "title": "t", "request": "r", "user_id": None}, "r")
+    assert seen == [other, user_scope.OWNER_USER_ID]
+
+
+def test_precheck_runs_under_the_owners_identity(monkeypatch):
+    import uuid
+
+    from orchestrator import user_scope
+    from orchestrator.tools import registry
+
+    other = uuid.uuid4()
+    seen = []
+    monkeypatch.setattr(registry, "execute",
+                        lambda name, args, cancel_event=None: seen.append(user_scope.effective_user_id()) or "ok")
+    out = runner.run_precheck_tool("anything", {}, user_id=other)
+    assert out == "ok" and seen == [other]
+
+
+def test_schedules_are_stamped_and_scoped_per_user():
+    import uuid
+
+    from orchestrator import user_scope
+    from orchestrator.schedules import store as sched_store
+
+    a, b = uuid.uuid4(), uuid.uuid4()
+    with user_scope.acting_as(a):
+        sid = sched_store.create("scope-test", "do a thing", "once", {}, None)
+    assert sid
+    try:
+        with user_scope.acting_as(b):
+            assert sched_store.get_schedule(sid) is None          # b cannot see a's schedule
+            assert sched_store.cancel(sid) is False                # ...cancel it
+            assert sched_store.set_enabled(sid, False) is False    # ...or disable it
+            assert sched_store.update_precheck(sid, None) is False
+        with user_scope.acting_as(a):
+            assert sched_store.get_schedule(sid)["title"] == "scope-test"
+    finally:
+        with user_scope.acting_as(a):
+            sched_store.cancel(sid)

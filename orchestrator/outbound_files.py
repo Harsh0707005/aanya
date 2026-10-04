@@ -29,6 +29,8 @@ import re
 import uuid
 from pathlib import Path
 
+from . import file_access
+
 _OUTBOUND_ROOT = Path.home() / ".aanya" / "outbound"
 _MAX_FILE_BYTES = 25 * 1024 * 1024  # matches attachments.py's upload cap
 
@@ -97,6 +99,7 @@ def save_outbound(src_path: str, filename: str | None = None) -> dict:
 
     safe = _safe_filename(filename or resolved.name)
     file_id = uuid.uuid4().hex
+    file_access.record_owner(file_id)
     dest_name = f"{file_id}_{safe}"
     root = outbound_dir()
     root.mkdir(parents=True, exist_ok=True)
@@ -142,5 +145,7 @@ def resolve(file_id: str) -> Path | None:
     try:
         candidate.relative_to(root.resolve())
     except ValueError:
+        return None
+    if not file_access.may_access(file_id):
         return None
     return candidate if candidate.is_file() else None

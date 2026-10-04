@@ -34,6 +34,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from . import db
 
 try:
     import psycopg
@@ -155,6 +156,14 @@ _DEFAULT_TABLES: dict[str, dict[str, Any]] = {
 }
 
 _EXCLUDED_DEFAULT = frozenset({"memory_state", "schedules"})
+
+_GLOBAL_USER = "00000000-0000-0000-0000-00000000a11c"  # replaced below from shared_knowledge when importable
+try:  # keep one source of truth for the shared tier's identity
+    from .shared_knowledge import GLOBAL_USER_ID as _GU
+
+    _GLOBAL_USER = str(_GU)
+except Exception:  # pragma: no cover - sync must work even if the module is absent
+    pass
 
 # Parent tables before children so FKs can resolve within a batch.
 _APPLY_ORDER = [
@@ -509,7 +518,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
     except Exception as exc:
         print(f"[state_sync] warning: DB unavailable: {exc}", file=sys.stderr)
         return None
@@ -1163,6 +1172,12 @@ def fetch_changed_rows(
                     (limit,),
                 )
         rows = [dict(r) for r in cur.fetchall()]
+        if table == "lessons":
+            # The shared-knowledge tier (global rows contributed by many
+            # users on a production server) is not any one person's data and
+            # must never be copied into an owner's local database by sync.
+            rows = [r for r in rows if str(r.get("user_id") or "") != _GLOBAL_USER
+                    and (r.get("scope") or "user") == "user"]
         if len(rows) >= limit:
             print(
                 f"[state_sync] {table}: hit row cap ({limit}); remaining sync on next call",

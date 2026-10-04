@@ -32,6 +32,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .base import Tool
+from .. import credentials
 from .registry import register
 
 _API_BASE = "https://api.notion.com/v1"
@@ -43,12 +44,12 @@ _MAX_PAGES = 20
 _MAX_BLOCK_DEPTH = 8
 _DEFAULT_REDIRECT_URI = "http://localhost:8080/callback"
 _AUTH_TIMEOUT_SECONDS = 300
-_TOKEN_DIR = Path.home() / ".aanya" / "notion_tokens"
+_TOKEN_DIR = credentials.UserDataDir("notion_tokens")  # ~/.aanya/notion_tokens for the owner; per-user in production
 _TOKEN_ENV_RE = re.compile(r"^NOTION_(.+)_TOKEN$", re.IGNORECASE)
 _CLIENT_ID_ENV_RE = re.compile(r"^NOTION_(.+)_CLIENT_ID$", re.IGNORECASE)
 
 # In-process mirror of the on-disk OAuth cache (account_name -> token entry).
-_token_cache: dict[str, dict[str, Any]] = {}
+_token_cache: dict[str, dict[str, Any]] = credentials.UserScopedCache()  # per-user in production
 _DONE_STATUSES = frozenset(
     {
         "done",

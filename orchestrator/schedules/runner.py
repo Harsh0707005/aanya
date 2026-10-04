@@ -31,10 +31,17 @@ def _dispatch(job: dict, request: str) -> None:
     # The fired run's outcome lands in the durable task shadow under
     # source 'schedule:<id>:<title>' — that IS the run history the read-only
     # /monitors API reads back (see schedules/store.runs_for).
-    task_runner.dispatch(title=job["title"], request=request, source_kind="schedule")
+    from .. import user_scope
+
+    # Dispatch AS the job's owner: tasks/runner.dispatch captures the current
+    # identity, so without this a scheduled job of any user would run as the
+    # scheduler loop's own identity (the owner) — reading the owner's memory
+    # and using the owner's credentials on a shared server.
+    with user_scope.acting_as(job.get("user_id")):
+        task_runner.dispatch(title=job["title"], request=request, source_kind="schedule")
 
 
-def run_precheck_tool(tool: str, args: dict, timeout: float = _PRECHECK_TIMEOUT_SECONDS) -> str:
+def run_precheck_tool(tool: str, args: dict, timeout: float = _PRECHECK_TIMEOUT_SECONDS, user_id=None) -> str:
     """Execute the precheck's tool call directly through the registry — no
     model involved — bounded by a timeout so a hung integration can't stall
     the poll loop. A timeout or exception comes back as an `error:` string,
@@ -51,7 +58,18 @@ def run_precheck_tool(tool: str, args: dict, timeout: float = _PRECHECK_TIMEOUT_
         except Exception as exc:  # noqa: BLE001 — surfaced as an error string
             result["out"] = f"error: precheck {tool} raised {type(exc).__name__}: {exc}"
 
-    t = threading.Thread(target=_work, daemon=True)
+    import contextvars
+
+    from .. import user_scope
+
+    # The check runs on its own thread: bind the job owner's identity there
+    # (a bare thread starts with an empty context), so the check uses THEIR
+    # credentials and device, subject to the same tool policy as any call.
+    def _bound():
+        with user_scope.acting_as(user_id):
+            _work()
+
+    t = threading.Thread(target=contextvars.copy_context().run, args=(_bound,), daemon=True)
     t.start()
     t.join(timeout)
     if t.is_alive():
@@ -77,7 +95,7 @@ def _run_job(job: dict) -> bool:
         _dispatch(job, job["request"])
         return True
 
-    output = run_precheck_tool(precheck["tool"], precheck.get("args") or {})
+    output = run_precheck_tool(precheck["tool"], precheck.get("args") or {}, user_id=job.get("user_id"))
     previous = job.get("last_check_fingerprint")
     fire, fingerprint, reason = spec_mod.evaluate_precheck(precheck, output, previous)
 

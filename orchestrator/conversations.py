@@ -20,6 +20,7 @@ try:
 except ImportError:
     psycopg = None
 
+from . import db
 from . import user_scope
 
 _SCHEMA = """
@@ -130,7 +131,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         _ensure_schema(conn)
         return conn
     except Exception as exc:
@@ -176,10 +177,11 @@ def set_conversation_title(
         return False
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
                 "UPDATE conversations SET title = %s, title_source = %s, "
-                "updated_at = now() WHERE id = %s",
-                (title, source or "user", conversation_id),
+                f"updated_at = now() WHERE id = %s AND {scope_sql}",
+                (title, source or "user", conversation_id, *scope_params),
             )
             updated = cur.rowcount > 0
         conn.commit()
@@ -220,6 +222,23 @@ def get_conversation(conversation_id: str) -> dict | None:
     except Exception as exc:
         print(f"[conversations] warning: failed to read conversation: {exc}", file=sys.stderr)
         return None
+    finally:
+        conn.close()
+
+
+def exists_unscoped(conversation_id: str) -> bool:
+    """Whether a conversation with this id exists for ANYONE. Used only to
+    tell "someone else's thread" apart from "no such thread" at the HTTP
+    edge; never returns or exposes anything about the row."""
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM conversations WHERE id = %s", (conversation_id,))
+            return cur.fetchone() is not None
+    except Exception:
+        return False
     finally:
         conn.close()
 
@@ -282,9 +301,10 @@ def touch_conversation(conversation_id: str) -> None:
         return
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                "UPDATE conversations SET updated_at = now() WHERE id = %s",
-                (conversation_id,),
+                f"UPDATE conversations SET updated_at = now() WHERE id = %s AND {scope_sql}",
+                (conversation_id, *scope_params),
             )
         conn.commit()
     except Exception as exc:
@@ -316,13 +336,17 @@ def _voice_day_title(day: _dt.date) -> str:
 
 def _voice_day_groups(conn) -> list[dict]:
     """Group conversation_id-NULL exchanges by local calendar day."""
+    scope_sql, scope_params = user_scope.scope_clause()
     with conn.cursor() as cur:
+        # Scoped: these are the UNTHREADED (voice/CLI) exchanges, and with no
+        # user filter every user's showed up as one shared "Voice · day" group.
         cur.execute(
-            """
+            f"""
             SELECT created_at FROM exchanges
-            WHERE conversation_id IS NULL
+            WHERE conversation_id IS NULL AND {scope_sql}
             ORDER BY created_at DESC
-            """
+            """,
+            scope_params,
         )
         stamps = [_as_aware(r[0]) for r in cur.fetchall()]
     if not stamps:
@@ -428,15 +452,16 @@ def conversation_exchanges(conversation_id: str) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT id, query, response, created_at, source, actions, trace
                 FROM exchanges
-                WHERE conversation_id = %s
+                WHERE conversation_id = %s AND {scope_sql}
                 ORDER BY created_at ASC, id ASC
                 """,
-                (conversation_id,),
+                (conversation_id, *scope_params),
             )
             return [
                 {
@@ -466,17 +491,19 @@ def day_exchanges(day_start, day_end) -> list[dict]:
     if conn is None:
         return []
     try:
+        scope_sql, scope_params = user_scope.scope_clause()
         with conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT id, query, response, created_at, source, actions, trace
                 FROM exchanges
                 WHERE conversation_id IS NULL
                   AND created_at >= %s
                   AND created_at < %s
+                  AND {scope_sql}
                 ORDER BY created_at ASC, id ASC
                 """,
-                (day_start, day_end),
+                (day_start, day_end, *scope_params),
             )
             return [
                 {
@@ -623,9 +650,10 @@ def _read_title_source(conversation_id: str) -> str | None:
         return None
     try:
         with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                "SELECT title_source FROM conversations WHERE id = %s",
-                (conversation_id,),
+                f"SELECT title_source FROM conversations WHERE id = %s AND {scope_sql}",
+                (conversation_id, *scope_params),
             )
             row = cur.fetchone()
             return row[0] if row else None

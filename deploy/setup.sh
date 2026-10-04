@@ -153,6 +153,16 @@ apt-get install -y --no-install-recommends \
     openssl
 log "System packages installed."
 
+# pgvector powers the indexed memory retrieval (a few ms per query instead of
+# loading every embedding into Python). Best-effort: without it retrieval falls
+# back to the slower full scan and everything still works.
+PGVER="$(ls /usr/lib/postgresql 2>/dev/null | sort -V | tail -1 || true)"
+if [[ -n "$PGVER" ]]; then
+    apt-get install -y --no-install-recommends "postgresql-${PGVER}-pgvector" >/dev/null 2>&1 \
+        && log "pgvector installed for PostgreSQL ${PGVER}." \
+        || warn "pgvector package not available for PostgreSQL ${PGVER} — memory retrieval will use the slower full scan."
+fi
+
 # ---------------------------------------------------------------------------
 # Step 2 — deactivate any old nginx occupying 80/443
 # ---------------------------------------------------------------------------
@@ -433,6 +443,9 @@ KNOWN_KEYS=(
     DEEPSEEK_TEMPERATURE DEEPSEEK_TOP_P DEEPSEEK_MAX_TOKENS DEEPSEEK_STOP DEEPSEEK_SEED
     DATABASE_URL
     AANYA_API_TOKEN AANYA_HOST AANYA_PORT AANYA_HEADLESS
+    AANYA_DEPLOYMENT AANYA_VAULT_KEY
+    AANYA_DB_POOL_MIN AANYA_DB_POOL_MAX AANYA_QUOTA_DAILY_UNITS
+    AANYA_MAX_WORKERS AANYA_MAX_WORKERS_PER_USER AANYA_RATE_ASK_PER_MIN
     ANTHROPIC_MAX_TOKENS
     VISION_PROVIDER VISION_MODEL
     PICOVOICE_ACCESS_KEY VOICE_TTS_VOICE VOICE_STT_LANGUAGE
@@ -487,6 +500,11 @@ else
     log "Database '$DB_NAME' already exists."
 fi
 
+# pgvector extension in the app database (needs the superuser, hence postgres).
+sudo -u postgres psql -d "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1 \
+    && log "pgvector extension enabled in '$DB_NAME'." \
+    || warn "Could not enable the pgvector extension (indexed retrieval stays off; full scan is used)."
+
 # --- defaults for anything still unset ---
 [[ -z "${ENV_VALUES[MODEL_PROVIDER]:-}" ]] && ENV_VALUES[MODEL_PROVIDER]="claude"
 [[ -z "${ENV_VALUES[ANTHROPIC_MODEL]:-}" ]] && ENV_VALUES[ANTHROPIC_MODEL]="claude-sonnet-5"
@@ -495,6 +513,13 @@ fi
 [[ -z "${ENV_VALUES[DEEPSEEK_MODEL]:-}" ]] && ENV_VALUES[DEEPSEEK_MODEL]="deepseek-chat"
 [[ -z "${ENV_VALUES[AANYA_HOST]:-}" ]] && ENV_VALUES[AANYA_HOST]="127.0.0.1"
 [[ -z "${ENV_VALUES[AANYA_PORT]:-}" ]] && ENV_VALUES[AANYA_PORT]="8080"
+# Production (shared multi-user server) needs the credential-vault key: generate
+# one if the operator selected production and did not supply it. 32 random bytes,
+# url-safe base64 = a valid Fernet key. Never printed.
+if [[ "${ENV_VALUES[AANYA_DEPLOYMENT]:-}" == "production" && -z "${ENV_VALUES[AANYA_VAULT_KEY]:-}" ]]; then
+    ENV_VALUES[AANYA_VAULT_KEY]="$(head -c 32 /dev/urandom | base64 | tr '+/' '-_')"
+    log "Generated AANYA_VAULT_KEY for the per-user credential vault (stored in .env; back it up — losing it makes stored user credentials unreadable)."
+fi
 # AANYA_HEADLESS deliberately left unset unless the operator overrides it —
 # the app auto-detects "not darwin" as headless.
 
@@ -531,6 +556,9 @@ write_env_file() {
         echo "AANYA_HOST=${ENV_VALUES[AANYA_HOST]}"
         echo "AANYA_PORT=${ENV_VALUES[AANYA_PORT]}"
         echo "AANYA_HEADLESS=${ENV_VALUES[AANYA_HEADLESS]:-}"
+        for k in AANYA_DEPLOYMENT AANYA_VAULT_KEY AANYA_DB_POOL_MIN AANYA_DB_POOL_MAX AANYA_QUOTA_DAILY_UNITS AANYA_MAX_WORKERS AANYA_MAX_WORKERS_PER_USER AANYA_RATE_ASK_PER_MIN; do
+            [[ -n "${ENV_VALUES[$k]:-}" ]] && echo "$k=${ENV_VALUES[$k]}"
+        done
         echo
         [[ -n "${ENV_VALUES[PICOVOICE_ACCESS_KEY]:-}" ]] && echo "PICOVOICE_ACCESS_KEY=${ENV_VALUES[PICOVOICE_ACCESS_KEY]}"
         [[ -n "${ENV_VALUES[VOICE_TTS_VOICE]:-}" ]] && echo "VOICE_TTS_VOICE=${ENV_VALUES[VOICE_TTS_VOICE]}"

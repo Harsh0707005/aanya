@@ -59,7 +59,12 @@ def client(monkeypatch):
         "schedules_snapshot",
         lambda: {"ok": True, "error": None, "schedules": [], "run_counts": {}, "latest_runs": {}},
     )
+    # Tests below overwrite these store functions directly; restore them so the
+    # fakes cannot leak into other suites that exercise the real store.
+    saved = {n: getattr(srv.watcher_store, n) for n in ("monitors_snapshot", "monitor_detail")}
     yield TestClient(srv.app), srv
+    for n, fn in saved.items():
+        setattr(srv.watcher_store, n, fn)
 
 
 def _row(**over):

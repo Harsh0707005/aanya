@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+from . import db, user_scope
 
 try:
     import psycopg
@@ -48,13 +49,14 @@ def _connect():
         return None
     global _schema_ready
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
         if not _schema_ready:
             with _schema_lock:
                 if not _schema_ready:
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
                         cur.execute(_SCHEMA)
+                        user_scope.add_user_id_column(cur, "pending_turns")
                     conn.commit()
                     _schema_ready = True
         return conn
@@ -89,8 +91,8 @@ def begin(conversation_id, query: str) -> int | None:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO pending_turns (conversation_id, query, pid) VALUES (%s, %s, %s) RETURNING id",
-                (str(conversation_id), query, os.getpid()),
+                "INSERT INTO pending_turns (conversation_id, query, pid, user_id) VALUES (%s, %s, %s, %s) RETURNING id",
+                (str(conversation_id), query, os.getpid(), user_scope.stamp_user_id()),
             )
             row = cur.fetchone()
         conn.commit()
@@ -128,9 +130,12 @@ def interrupted(conversation_id) -> list[dict]:
         return []
     try:
         with conn.cursor() as cur:
+            # A conversation id is not a secret between users; the unanswered
+            # QUESTION text in this table must only come back to its asker.
+            scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                "SELECT id, query, pid, started_at FROM pending_turns WHERE conversation_id = %s ORDER BY id",
-                (str(conversation_id),),
+                f"SELECT id, query, pid, started_at FROM pending_turns WHERE conversation_id = %s AND {scope_sql} ORDER BY id",
+                (str(conversation_id), *scope_params),
             )
             rows = cur.fetchall()
         return [

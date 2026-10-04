@@ -1,0 +1,141 @@
+"""Shared-server tool policy: dev/owner unchanged; production non-owner is
+default-deny for anything acting on the server itself."""
+import uuid
+
+import pytest
+
+from orchestrator import deployment, user_scope
+from orchestrator.tools import load_tools, policy, registry
+
+OTHER = uuid.uuid4()
+
+
+@pytest.fixture(autouse=True)
+def _tools():
+    load_tools()
+
+
+@pytest.fixture
+def prod(monkeypatch):
+    monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
+
+
+def _as(user):
+    return user_scope.acting_as(user)
+
+
+def test_dev_allows_everything_for_everyone(monkeypatch):
+    monkeypatch.delenv("AANYA_DEPLOYMENT", raising=False)
+    with _as(OTHER):
+        assert not policy.enforced()
+        for t in registry._REGISTRY.values():
+            assert policy.refusal(t, {}) is None
+        assert policy.hidden_tools(list(registry._REGISTRY.values())) == set()
+
+
+def test_owner_is_unrestricted_in_production(prod):
+    with _as(user_scope.OWNER_USER_ID):
+        assert not policy.enforced()
+        assert policy.hidden_tools(list(registry._REGISTRY.values())) == set()
+        assert policy.refusal(registry._REGISTRY["read_file"], {}) is None
+
+
+def test_non_owner_cannot_run_server_filesystem_or_code_tools(prod):
+    with _as(OTHER):
+        for name in ("read_file", "cursor_agent", "claude_code", "create_tool", "send_file",
+                     "manage_watchers", "meetings", "word_count_file"):
+            msg = policy.refusal(registry._REGISTRY[name], {})
+            assert msg and msg.startswith("error:") and "Nothing was run" in msg, name
+        # and through the registry, the handler is never reached
+        out = registry.execute("read_file", {"path": "/etc/hosts"})
+        assert out.startswith("error:") and "shared aanya server" in out
+
+
+def test_non_owner_tool_list_hides_owner_only_tools(prod):
+    with _as(OTHER):
+        hidden = policy.hidden_tools(list(registry._REGISTRY.values()))
+    assert {"read_file", "cursor_agent", "create_tool", "claude_code"} <= hidden
+    assert "web_search" not in hidden and "remember" not in hidden and "run_shell" not in hidden
+
+
+def test_default_deny_for_unknown_and_runtime_created_tools(prod):
+    from orchestrator.tools.base import Tool
+
+    t = Tool(name="brand_new_generated_tool", description="x", parameters={"type": "object", "properties": {}},
+             handler=lambda: "ran")
+    registry.register(t)
+    try:
+        with _as(OTHER):
+            assert policy.classify(t) == policy.OWNER_ONLY
+            assert registry.execute("brand_new_generated_tool", {}).startswith("error:")
+        with _as(user_scope.OWNER_USER_ID):
+            assert registry.execute("brand_new_generated_tool", {}) == "ran"
+    finally:
+        registry._REGISTRY.pop("brand_new_generated_tool", None)
+
+
+def test_interactive_login_refused_for_non_owner_but_status_allowed(prod):
+    tool = registry._REGISTRY["google_integration"]
+    with _as(OTHER):
+        assert policy.refusal(tool, {"action": "login"})
+        assert "Connectors" in policy.refusal(tool, {"action": "login"})
+        assert policy.refusal(tool, {"action": "list_accounts"}) is None
+
+
+def test_either_tools_never_fall_back_to_the_server_for_non_owner(prod, monkeypatch):
+    from orchestrator import device_routing
+
+    monkeypatch.setattr(device_routing, "brain_is_remote", lambda: True)
+    shell = registry._REGISTRY["run_shell"]
+    with _as(OTHER):
+        route = device_routing.plan_route(shell, user_id=OTHER)
+        assert route.mode == "refuse" and "no device is connected" in route.message
+        forced = device_routing.plan_route(shell, where="server", user_id=OTHER)
+        assert forced.mode == "refuse"
+    with _as(user_scope.OWNER_USER_ID):
+        assert device_routing.plan_route(shell, user_id=user_scope.OWNER_USER_ID).mode == "local"
+
+
+def test_every_registered_tool_has_a_class_and_new_ones_default_deny(prod):
+    classes = policy.describe_all(registry._REGISTRY.values())
+    assert set(classes.values()) <= {policy.PLATFORM, policy.CREDENTIALED, policy.DEVICE, policy.OWNER_ONLY}
+    # every platform/credentialed name listed actually exists (a typo here would silently deny a real tool)
+    listed = policy._PLATFORM | policy._CREDENTIALED | policy._OWNER_ONLY
+    missing = sorted(n for n in listed if n not in registry._REGISTRY)
+    assert not missing, f"classified but not registered: {missing}"
+
+
+def test_wait_for_checks_run_on_the_device_for_non_owner(prod, monkeypatch):
+    from orchestrator.tools import wait_for
+
+    calls = []
+
+    def fake_execute(name, args, cancel_event=None):
+        calls.append((name, args))
+        return "exit_code=0\nstdout:\nREADY"
+
+    monkeypatch.setattr(registry, "execute", fake_execute)
+    with _as(OTHER):
+        out = wait_for._wait_for("echo READY", expect="READY", timeout_seconds=5, interval_seconds=1)
+    assert "condition met" in out
+    assert calls and calls[0][0] == "run_shell"
+
+
+def test_production_brain_is_remote_even_on_a_mac(prod, monkeypatch):
+    """A Mac mini serving many users is still not any one user's machine; the
+    mode, not the host OS, decides, so a non-owner shell can never run on it."""
+    from orchestrator import device_routing
+
+    monkeypatch.delenv("AANYA_HEADLESS", raising=False)
+    monkeypatch.setattr("sys.platform", "darwin")
+    assert device_routing.brain_is_remote() is True
+    monkeypatch.setenv("AANYA_HEADLESS", "0")  # an explicit operator override still wins
+    assert device_routing.brain_is_remote() is False
+
+
+def test_non_owner_shell_is_refused_without_a_device_even_on_darwin(prod, monkeypatch):
+    monkeypatch.delenv("AANYA_HEADLESS", raising=False)
+    monkeypatch.setattr("sys.platform", "darwin")
+    with _as(OTHER):
+        out = registry.execute("run_shell", {"command": "echo SHOULD_NOT_RUN"})
+    assert out.startswith("error:") and "SHOULD_NOT_RUN" not in out.replace("echo SHOULD_NOT_RUN", "")

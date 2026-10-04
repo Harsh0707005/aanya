@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .base import Tool
+from .. import credentials
 from .registry import register
 from .google_integration import (
     _auto_headless,
@@ -58,7 +59,7 @@ _SCOPES = " ".join(
 
 _DEFAULT_REDIRECT_URI = "http://localhost:8080/callback"
 _AUTH_TIMEOUT_SECONDS = 300
-_TOKEN_DIR = Path.home() / ".aanya" / "google_classroom_tokens"
+_TOKEN_DIR = credentials.UserDataDir("google_classroom_tokens")  # ~/.aanya/google_classroom_tokens for the owner; per-user in production
 
 _VALID_ACTIONS = frozenset(
     {
@@ -107,7 +108,7 @@ _VALID_ACTIONS = frozenset(
 _NOT_SUBMITTED_STATES = frozenset({"NEW", "CREATED"})
 _SUBMITTED_STATES = frozenset({"TURNED_IN", "RETURNED"})
 
-_token_cache: dict[str, dict[str, Any]] = {}
+_token_cache: dict[str, dict[str, Any]] = credentials.UserScopedCache()  # per-user in production
 
 
 def _clear_token_cache() -> None:

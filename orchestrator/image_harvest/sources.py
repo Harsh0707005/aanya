@@ -26,6 +26,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote, urlparse
 from urllib.robotparser import RobotFileParser
 
+from .. import credentials
 from . import discovery, fetch, names
 from .extract import normalize_url
 from .namegen import NameSeed
@@ -43,7 +44,7 @@ _HUMAN_QID = "Q5"
 
 # In-process caches.
 _QID_CACHE: dict[str, str | None] = {}
-_OPENVERSE_TOKEN_CACHE: dict[str, Any] = {}
+_OPENVERSE_TOKEN_CACHE: dict[str, Any] = credentials.UserScopedCache()  # an owner's cached token must never serve another user
 _ROBOTS_CACHE: dict[str, RobotFileParser | None] = {}
 
 HttpSession = Any  # duck-typed: get_json(url, params) and optionally get(url, params)

@@ -31,7 +31,8 @@ try:
 except ImportError:  # pragma: no cover
     psycopg = None
 
-from . import user_scope
+from . import db
+from . import deployment, shared_knowledge, user_scope
 
 # Landmark kinds — descriptive only; nothing branches on the value.
 #   quirk    — a gotcha ("search field not in the AX tree; use vision")
@@ -71,7 +72,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
     except Exception as exc:
         print(f"[app_memory] warning: store unavailable: {exc}", file=sys.stderr)
         return None
@@ -90,6 +91,8 @@ def _connect():
                         # request-scoped identity yet, and arguably shared
                         # know-how rather than private data.
                         user_scope.add_user_id_column(cur, "app_landmarks")
+                        if deployment.is_production():
+                            shared_knowledge.production_schema(cur, "app_landmarks")
                     conn.commit()
                     _schema_ready = True
                 except Exception as exc:
@@ -127,13 +130,23 @@ def add(app: str, note: str, *, kind: str = "note", source: str = "agent") -> bo
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO app_landmarks (app, note, kind, source) VALUES (%s, %s, %s, %s) "
-                "ON CONFLICT (app, kind, lower(note)) DO UPDATE SET "
-                "support_count = app_landmarks.support_count + 1, last_used_at = now()",
-                (a, n, k, (source or "agent")),
-            )
+            if deployment.is_production():
+                cur.execute(
+                    "INSERT INTO app_landmarks (app, note, kind, source, user_id) VALUES (%s, %s, %s, %s, %s) "
+                    f"ON CONFLICT {shared_knowledge.conflict_target('app_landmarks')} DO UPDATE SET "
+                    "support_count = app_landmarks.support_count + 1, last_used_at = now()",
+                    (a, n, k, (source or "agent"), user_scope.stamp_user_id()),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO app_landmarks (app, note, kind, source) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (app, kind, lower(note)) DO UPDATE SET "
+                    "support_count = app_landmarks.support_count + 1, last_used_at = now()",
+                    (a, n, k, (source or "agent")),
+                )
         conn.commit()
+        if deployment.is_production():
+            shared_knowledge.submit("app_landmarks", a, n, k)
         return True
     except Exception as exc:
         print(f"[app_memory] warning: add failed: {exc}", file=sys.stderr)
@@ -164,11 +177,14 @@ def recall(app: str, *, cap: int = _RECALL_CAP) -> list[dict]:
                 "ORDER BY support_count DESC, last_used_at DESC LIMIT %s",
                 (a, *scope_params, int(cap)),
             )
-            return [{"kind": r[0], "note": r[1], "support_count": r[2]} for r in cur.fetchall()]
+            private = [{"kind": r[0], "note": r[1], "support_count": r[2]} for r in cur.fetchall()]
     except Exception:
         return []
     finally:
         conn.close()
+    if deployment.is_production():
+        return shared_knowledge.merge_rows(private, shared_knowledge.read_global("app_landmarks", a, cap), cap)
+    return private
 
 
 def render_map(app: str, *, cap: int = _RECALL_CAP) -> str:
@@ -177,10 +193,18 @@ def render_map(app: str, *, cap: int = _RECALL_CAP) -> str:
     rows = recall(app, cap=cap)
     if not rows:
         return ""
-    lines = [f"What you've learned about controlling {app} (use it — don't re-probe):"]
-    for r in rows:
-        lines.append(f"- [{r['kind']}] {r['note']}")
-    return "\n".join(lines)
+    shared_rows = [r for r in rows if r.get("shared")]
+    rows = [r for r in rows if not r.get("shared")]
+    lines: list[str] = []
+    if rows:
+        lines = [f"What you've learned about controlling {app} (use it — don't re-probe):"]
+        for r in rows:
+            lines.append(f"- [{r['kind']}] {r['note']}")
+    out = "\n".join(lines)
+    if shared_rows:
+        block = shared_knowledge.render_shared_block("app_landmarks", shared_rows)
+        out = f"{out}\n\n{block}" if out else block
+    return out
 
 
 def known_apps() -> list[str]:
@@ -194,11 +218,14 @@ def known_apps() -> list[str]:
                 f"SELECT DISTINCT app FROM app_landmarks WHERE {scope_sql}",
                 scope_params,
             )
-            return [r[0] for r in cur.fetchall()]
+            apps = [r[0] for r in cur.fetchall()]
     except Exception:
         return []
     finally:
         conn.close()
+    if deployment.is_production():
+        apps = sorted(set(apps) | set(shared_knowledge.read_global_keys("app_landmarks")))
+    return apps
 
 
 def maps_for_query(query: str, *, cap: int = _RECALL_CAP) -> str:
@@ -237,7 +264,20 @@ def forget(app: str, note: str | None = None) -> int:
         return 0
     try:
         with conn.cursor() as cur:
-            if note is None:
+            if deployment.is_production():
+                scope_sql, scope_params = user_scope.scope_clause("user_id")
+                if note is None:
+                    cur.execute(
+                        f"DELETE FROM app_landmarks WHERE app = %s AND scope = 'user' AND {scope_sql}",
+                        (a, *scope_params),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM app_landmarks WHERE app = %s AND lower(note) = lower(%s) "
+                        f"AND scope = 'user' AND {scope_sql}",
+                        (a, note.strip(), *scope_params),
+                    )
+            elif note is None:
                 cur.execute("DELETE FROM app_landmarks WHERE app = %s", (a,))
             else:
                 cur.execute(

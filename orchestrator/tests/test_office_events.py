@@ -134,6 +134,9 @@ def test_subscribed_client_still_receives_aanya_events(client):
     """A client filtered to specific task ids must still see aanya's state."""
     conn = ws_hub.WsConnection.__new__(ws_hub.WsConnection)
     conn.task_ids = {"t9"}
+    conn.user_id = None
+    conn.is_admin = False
+    conn.monitors = False
     assert conn.wants({"type": "aanya", "state": "busy"}) is True
     assert conn.wants({"type": "task_log", "task_id": "t1", "message": "x"}) is False
 

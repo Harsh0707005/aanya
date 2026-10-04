@@ -76,7 +76,7 @@ _RELEVANCE_FULL_SCALE = 4.0
 # request, so it's cached briefly rather than queried each time.
 _CACHE_SECONDS = 120.0
 _lock = threading.Lock()
-_cached: tuple[float, dict] = (0.0, {})
+_cached: dict[str, tuple[float, dict]] = {}  # per user: weights reflect that user's own tool use
 
 
 def _terms(text: str) -> list[str]:
@@ -85,10 +85,12 @@ def _terms(text: str) -> list[str]:
 
 def _usage_weights() -> dict:
     """Recency-weighted call counts, cached. Never raises."""
-    global _cached
+    from . import user_scope
+
+    uid = str(user_scope.effective_user_id())
     with _lock:
-        stamp, value = _cached
-        if time.monotonic() - stamp < _CACHE_SECONDS:
+        stamp, value = _cached.get(uid, (0.0, {}))
+        if value and time.monotonic() - stamp < _CACHE_SECONDS:
             return value
     try:
         from .memory import store
@@ -97,15 +99,16 @@ def _usage_weights() -> dict:
     except Exception:
         weights = {}
     with _lock:
-        _cached = (time.monotonic(), weights)
+        if len(_cached) > 512:
+            _cached.clear()
+        _cached[uid] = (time.monotonic(), weights)
     return weights
 
 
 def reset_cache() -> None:
     """Drop the cached usage weights (tests, and after a tool is built)."""
-    global _cached
     with _lock:
-        _cached = (0.0, {})
+        _cached.clear()
 
 
 def _relevance_scores(query: str, schemas: list[dict]) -> dict:

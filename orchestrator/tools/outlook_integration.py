@@ -38,6 +38,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .base import Tool
+from .. import credentials
 from .registry import register
 
 _GRAPH_BASE = "https://graph.microsoft.com/v1.0"
@@ -49,7 +50,7 @@ _SCOPES = "openid offline_access User.Read Mail.Read Calendars.Read"
 
 _DEFAULT_REDIRECT_URI = "http://localhost:8080/callback"
 _AUTH_TIMEOUT_SECONDS = 300
-_TOKEN_DIR = Path.home() / ".aanya" / "outlook_tokens"
+_TOKEN_DIR = credentials.UserDataDir("outlook_tokens")  # ~/.aanya/outlook_tokens for the owner; per-user in production
 
 _VALID_ACTIONS = frozenset(
     {
@@ -67,7 +68,7 @@ _VALID_ACTIONS = frozenset(
 _ACCOUNT_TENANT_RE = re.compile(r"^OUTLOOK_([A-Za-z0-9]+)_TENANT_ID$")
 
 # In-process mirror of the on-disk cache (account_name -> token entry).
-_token_cache: dict[str, dict[str, Any]] = {}
+_token_cache: dict[str, dict[str, Any]] = credentials.UserScopedCache()  # per-user in production
 
 
 def _clear_token_cache() -> None:

@@ -11,11 +11,15 @@ Generic over any site — nothing here is tied to a specific one.
 
 from __future__ import annotations
 
-from .. import site_memory
+from .. import deployment, shared_knowledge, site_memory
 from .base import Tool
 from .registry import register
 
-_VALID = ("save", "recall", "forget", "list_sites")
+_BASE = ("save", "recall", "forget", "list_sites")
+_SHARED_ACTIONS = ("flag", "moderate")
+# The two shared-knowledge actions only exist in the schema of a production
+# deployment, so a dev install's tool catalogue is unchanged.
+_VALID = _BASE + (_SHARED_ACTIONS if deployment.is_production() else ())
 
 
 def _site_note(
@@ -23,10 +27,23 @@ def _site_note(
     site: str = "",
     note: str = "",
     kind: str = "note",
+    moderation: str = "",
 ) -> str:
     act = (action or "").strip().lower()
-    if act not in _VALID:
+    if act not in _BASE + _SHARED_ACTIONS:
         return f"error: unknown action {action!r}. Valid: {', '.join(_VALID)}."
+
+    if act in _SHARED_ACTIONS:
+        if not shared_knowledge.enabled():
+            return "Shared site knowledge is not active on this deployment."
+        host = site_memory.host_of(site)
+        if not host:
+            return "error: 'site' (a URL or host) is required."
+        if act == "flag":
+            if not (note or "").strip():
+                return "error: 'note' (the shared hint to report) is required to flag."
+            return shared_knowledge.flag("site_landmarks", host, note)
+        return shared_knowledge.moderate("site_landmarks", host, note, moderation or "list")
 
     if act == "list_sites":
         hosts = site_memory.known_hosts()
@@ -74,7 +91,9 @@ register(
             "applies to every future visit. Actions: save (site + note, optional kind: "
             "page/path/selector/action/gotcha/note); recall (site — get the map you've "
             "built); forget (site, optional note — drop one landmark or the whole map); "
-            "list_sites (which sites you have a map for). When you navigate to a site "
+            "list_sites (which sites you have a map for)"
+            + ("; flag (site + note — report a shared hint from another user that is wrong or inappropriate); moderate (admins only)" if deployment.is_production() else "")
+            + ". When you navigate to a site "
             "you've used before, its map is shown to you automatically — this tool is "
             "for adding to it and for looking one up on demand."
         ),
@@ -99,6 +118,17 @@ register(
                     "enum": list(site_memory.KINDS),
                     "description": "Optional category of the note when saving: page (a URL/landmark), path (how to reach something), selector (a DOM selector), action (how to do a thing), gotcha, or note.",
                 },
+                **(
+                    {
+                        "moderation": {
+                            "type": "string",
+                            "enum": ["list", "hide", "unhide", "delete"],
+                            "description": "Admin only, with action='moderate': list shared rows for the site, or hide/unhide/delete the one matching 'note'.",
+                        }
+                    }
+                    if deployment.is_production()
+                    else {}
+                ),
             },
             "required": ["action"],
         },

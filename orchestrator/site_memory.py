@@ -42,7 +42,8 @@ except ImportError:  # pragma: no cover
 
 import os
 
-from . import user_scope
+from . import db
+from . import deployment, shared_knowledge, user_scope
 
 # Landmark kinds — a small, open vocabulary. Purely descriptive (rendered as a
 # tag in the map); nothing branches on the value, so an unknown kind is fine.
@@ -84,7 +85,7 @@ def _connect():
     if not dsn or psycopg is None:
         return None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=5)
+        conn = db.connect(dsn, connect_timeout=5)
     except Exception as exc:
         print(f"[site_memory] warning: store unavailable: {exc}", file=sys.stderr)
         return None
@@ -104,6 +105,10 @@ def _connect():
                         # arguably shared know-how rather than private data
                         # — deferred rather than wired without a clear win.
                         user_scope.add_user_id_column(cur, "site_landmarks")
+                        if deployment.is_production():
+                            # Global tier columns + per-user uniqueness; see
+                            # shared_knowledge.production_schema.
+                            shared_knowledge.production_schema(cur, "site_landmarks")
                     conn.commit()
                     _schema_ready = True
                 except Exception as exc:
@@ -174,13 +179,27 @@ def add(host: str, note: str, *, kind: str = "note", source: str = "agent") -> b
         return False
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO site_landmarks (host, note, kind, source) VALUES (%s, %s, %s, %s) "
-                "ON CONFLICT (host, kind, lower(note)) DO UPDATE SET "
-                "support_count = site_landmarks.support_count + 1, last_used_at = now()",
-                (h, n, k, (source or "agent")),
-            )
+            if deployment.is_production():
+                # Multi-user: the row belongs to THIS user (the legacy insert
+                # left user_id NULL = the owner's scope, so a second user's
+                # notes landed in the owner's map), and uniqueness is
+                # per-user (shared_knowledge.production_schema).
+                cur.execute(
+                    "INSERT INTO site_landmarks (host, note, kind, source, user_id) VALUES (%s, %s, %s, %s, %s) "
+                    f"ON CONFLICT {shared_knowledge.conflict_target('site_landmarks')} DO UPDATE SET "
+                    "support_count = site_landmarks.support_count + 1, last_used_at = now()",
+                    (h, n, k, (source or "agent"), user_scope.stamp_user_id()),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO site_landmarks (host, note, kind, source) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (host, kind, lower(note)) DO UPDATE SET "
+                    "support_count = site_landmarks.support_count + 1, last_used_at = now()",
+                    (h, n, k, (source or "agent")),
+                )
         conn.commit()
+        if deployment.is_production():
+            shared_knowledge.submit("site_landmarks", h, n, k)
         return True
     except Exception as exc:
         print(f"[site_memory] warning: add failed: {exc}", file=sys.stderr)
@@ -224,11 +243,16 @@ def recall(host: str, *, cap: int = _RECALL_CAP) -> list[dict]:
                 "ORDER BY support_count DESC, last_used_at DESC LIMIT %s",
                 (h, *scope_params, int(cap)),
             )
-            return [{"kind": r[0], "note": r[1], "support_count": r[2]} for r in cur.fetchall()]
+            private = [{"kind": r[0], "note": r[1], "support_count": r[2]} for r in cur.fetchall()]
     except Exception:
         return []
     finally:
         conn.close()
+    if deployment.is_production():
+        # Private first, then non-hidden shared rows from other users,
+        # de-duplicated, still under the same cap.
+        return shared_knowledge.merge_rows(private, shared_knowledge.read_global("site_landmarks", h, cap), cap)
+    return private
 
 
 def render_map(host: str, *, cap: int = _RECALL_CAP) -> str:
@@ -239,15 +263,23 @@ def render_map(host: str, *, cap: int = _RECALL_CAP) -> str:
     if not rows:
         return ""
     h = host_of(host)
+    shared_rows = [r for r in rows if r.get("shared")]
+    rows = [r for r in rows if not r.get("shared")]
     pages = [r for r in rows if r["kind"] == "page"]
     other = [r for r in rows if r["kind"] != "page"]
-    lines = [f"Your map of {h} (built from past visits — go straight to what you need, don't re-crawl):"]
-    if pages:
-        listed = ", ".join(sorted({p["note"] for p in pages}))
-        lines.append(f"- pages seen: {listed}")
-    for r in other:
-        lines.append(f"- [{r['kind']}] {r['note']}")
-    return "\n".join(lines)
+    lines: list[str] = []
+    if rows:
+        lines = [f"Your map of {h} (built from past visits — go straight to what you need, don't re-crawl):"]
+        if pages:
+            listed = ", ".join(sorted({p["note"] for p in pages}))
+            lines.append(f"- pages seen: {listed}")
+        for r in other:
+            lines.append(f"- [{r['kind']}] {r['note']}")
+    out = "\n".join(lines)
+    if shared_rows:
+        block = shared_knowledge.render_shared_block("site_landmarks", shared_rows)
+        out = f"{out}\n\n{block}" if out else block
+    return out
 
 
 def known_hosts() -> list[str]:
@@ -263,11 +295,14 @@ def known_hosts() -> list[str]:
                 f"SELECT DISTINCT host FROM site_landmarks WHERE {scope_sql}",
                 scope_params,
             )
-            return [r[0] for r in cur.fetchall()]
+            hosts = [r[0] for r in cur.fetchall()]
     except Exception:
         return []
     finally:
         conn.close()
+    if deployment.is_production():
+        hosts = sorted(set(hosts) | set(shared_knowledge.read_global_keys("site_landmarks")))
+    return hosts
 
 
 def maps_for_query(query: str, *, cap: int = _RECALL_CAP) -> str:
@@ -323,7 +358,22 @@ def forget(host: str, note: str | None = None) -> int:
         return 0
     try:
         with conn.cursor() as cur:
-            if note is None:
+            if deployment.is_production():
+                # Only the caller's own private rows — never another user's,
+                # never the shared tier (admins moderate that explicitly).
+                scope_sql, scope_params = user_scope.scope_clause("user_id")
+                if note is None:
+                    cur.execute(
+                        f"DELETE FROM site_landmarks WHERE host = %s AND scope = 'user' AND {scope_sql}",
+                        (h, *scope_params),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM site_landmarks WHERE host = %s AND lower(note) = lower(%s) "
+                        f"AND scope = 'user' AND {scope_sql}",
+                        (h, note.strip(), *scope_params),
+                    )
+            elif note is None:
                 cur.execute("DELETE FROM site_landmarks WHERE host = %s", (h,))
             else:
                 cur.execute(

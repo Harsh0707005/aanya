@@ -613,7 +613,7 @@ def test_non_admin_still_gets_own_task_lifecycle(client, monkeypatch):
     assert seen[0]["task_id"] == mine.id
 
 
-def test_non_admin_unknown_task_denied_unless_subscribed(client, monkeypatch):
+def test_non_admin_unknown_task_denied_even_when_subscribed(client, monkeypatch):
     c, srv = client
     _as(monkeypatch, srv, admin=False)
     with c.websocket_connect("/ws", headers=_ip(23)) as ws:
@@ -621,8 +621,9 @@ def test_non_admin_unknown_task_denied_unless_subscribed(client, monkeypatch):
         ws_hub.broadcast({"type": "task", "task_id": "t999", "status": "started"})
         ws_hub.broadcast({"type": "aanya", "state": "idle"})
         assert [e["type"] for e in _collect(ws)] == ["aanya"]
-        # An explicit subscription is honoured even if the registry no
-        # longer knows the task (it may have been pruned).
+        # A subscription narrows what a caller sees; it must never WIDEN it
+        # (task ids are sequential, so honouring it for an unowned/unknown id
+        # would let any user watch anyone's tasks by guessing ids).
         ws.send_json({"type": "subscribe", "task_ids": ["t999"]})
         ws.send_json({"type": "ping"})
         assert ws.receive_json() == {"type": "pong"}
@@ -630,7 +631,7 @@ def test_non_admin_unknown_task_denied_unless_subscribed(client, monkeypatch):
         ws_hub.broadcast({"type": "activity", "task_id": "t999", "text": "nope"})
         ws_hub.broadcast({"type": "aanya", "state": "idle"})
         seen = _collect(ws)
-    assert [e["type"] for e in seen] == ["task", "aanya"]
+    assert [e["type"] for e in seen] == ["aanya"]
 
 
 def test_admin_receives_activity_task_log_and_all_tasks(client, monkeypatch):

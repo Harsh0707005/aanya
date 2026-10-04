@@ -12,17 +12,31 @@ Generic over any app — nothing here is tied to a specific one.
 
 from __future__ import annotations
 
-from .. import app_memory
+from .. import app_memory, deployment, shared_knowledge
 from .base import Tool
 from .registry import register
 
-_VALID = ("save", "recall", "forget", "list_apps")
+_BASE = ("save", "recall", "forget", "list_apps")
+_SHARED_ACTIONS = ("flag", "moderate")
+_VALID = _BASE + (_SHARED_ACTIONS if deployment.is_production() else ())
 
 
-def _app_note(action: str, app: str = "", note: str = "", kind: str = "note") -> str:
+def _app_note(action: str, app: str = "", note: str = "", kind: str = "note", moderation: str = "") -> str:
     act = (action or "").strip().lower()
-    if act not in _VALID:
+    if act not in _BASE + _SHARED_ACTIONS:
         return f"error: unknown action {action!r}. Valid: {', '.join(_VALID)}."
+
+    if act in _SHARED_ACTIONS:
+        if not shared_knowledge.enabled():
+            return "Shared app knowledge is not active on this deployment."
+        key = app_memory.app_key(app)
+        if not key:
+            return "error: 'app' is required."
+        if act == "flag":
+            if not (note or "").strip():
+                return "error: 'note' (the shared hint to report) is required to flag."
+            return shared_knowledge.flag("app_landmarks", key, note)
+        return shared_knowledge.moderate("app_landmarks", key, note, moderation or "list")
 
     if act == "list_apps":
         apps = app_memory.known_apps()
@@ -69,7 +83,9 @@ register(
             "AX tree and you had to use vision (save that as a 'quirk'); you found the working "
             "way to do a fiddly action (save the 'approach'); or you located where a control "
             "lives. Actions: save (app + note, optional kind: quirk/approach/element/path/note); "
-            "recall (app — get what you know); forget (app, optional note); list_apps. When you "
+            "recall (app — get what you know); forget (app, optional note); list_apps"
+            + ("; flag (report a wrong/inappropriate shared hint from another user); moderate (admins only)" if deployment.is_production() else "")
+            + ". When you "
             "start driving an app you've used before, its notes are shown to you automatically — "
             "this tool is for adding to them and looking one up on demand."
         ),
@@ -94,6 +110,17 @@ register(
                     "enum": list(app_memory.KINDS),
                     "description": "Optional category when saving: quirk (a gotcha), approach (how to do a thing), element (where a control is), path (a menu/shortcut route), note.",
                 },
+                **(
+                    {
+                        "moderation": {
+                            "type": "string",
+                            "enum": ["list", "hide", "unhide", "delete"],
+                            "description": "Admin only, with action='moderate': list shared rows for the app, or hide/unhide/delete the one matching 'note'.",
+                        }
+                    }
+                    if deployment.is_production()
+                    else {}
+                ),
             },
             "required": ["action"],
         },

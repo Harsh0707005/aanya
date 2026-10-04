@@ -24,6 +24,7 @@ Two constraints shape every function here:
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import json
 import os
@@ -37,6 +38,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from . import credentials, deployment, user_scope
 
 # One slow upstream must not stall the tab. The UI polls this.
 _PROBE_TIMEOUT_S = 8.0
@@ -688,6 +691,13 @@ def _is_set(name: str) -> bool:
     return bool(_env_value(name))
 
 
+def _vault_mode() -> bool:
+    """True when this request is a NON-OWNER on a production (multi-user) server:
+    their credentials live in the encrypted vault, never in the server's .env or
+    the shared process environment."""
+    return deployment.is_production() and not user_scope.is_owner(user_scope.effective_user_id())
+
+
 def _secret_values() -> list[str]:
     found: list[str] = []
     for key, value in os.environ.items():
@@ -696,6 +706,10 @@ def _secret_values() -> list[str]:
         upper = key.upper()
         if upper == "DATABASE_URL" or any(marker in upper for marker in _SECRET_NAME_MARKERS):
             found.append(value)
+    if _vault_mode():
+        # A non-owner can't see the owner's secrets in their own environment, but
+        # an upstream error could still echo one back — scrub the server's too.
+        found.extend(credentials.all_secret_values())
     found.sort(key=len, reverse=True)
     return found
 
@@ -1346,9 +1360,9 @@ def _postgres_reachable() -> tuple[bool, str | None]:
     if not _is_set("DATABASE_URL"):
         return False, None
     try:
-        import psycopg
+        from . import db as _db
 
-        conn = psycopg.connect(_env_value("DATABASE_URL"), connect_timeout=2)
+        conn = _db.connect(_env_value("DATABASE_URL"), connect_timeout=2, pool_timeout=2)
         conn.close()
         return True, None
     except Exception as exc:  # noqa: BLE001 — status must degrade, not raise
@@ -1549,7 +1563,9 @@ def list_connectors() -> dict[str, Any]:
     # would let a handful of slow upstreams add up to a minute.
     deadline = time.monotonic() + _PROBE_TIMEOUT_S
     pool = ThreadPoolExecutor(max_workers=max(1, len(specs)), thread_name_prefix="connector")
-    futures = [pool.submit(_safe_view, spec) for spec in specs]
+    # Each probe runs in a COPY of this request's context so a non-owner's probes
+    # see their own environment/files, not the owner's.
+    futures = [pool.submit(contextvars.copy_context().run, _safe_view, spec) for spec in specs]
     try:
         for index, (spec, future) in enumerate(zip(specs, futures)):
             remaining = deadline - time.monotonic()
@@ -1692,8 +1708,39 @@ def complete_auth(connector_id: str, callback: str | None, account_name: str | N
     raise ConnectorError(409, f"{spec.name} cannot finish a browser sign-in from the app.")
 
 
+def _vault_names_for(spec: Spec, account_name: str | None) -> list[str]:
+    """The caller's vault entries that belong to this connector (and, for
+    per-account connectors, to the named account)."""
+    fields = {f.env.upper() for f in spec.fields}
+    account = (account_name or "").strip().upper()
+    out = []
+    for name in credentials.names():
+        if spec.env_pattern and re.match(spec.env_pattern, name, re.I):
+            if not account or f"_{account}_" in name:
+                out.append(name)
+        elif name in fields and (not spec.env_pattern or not account):
+            out.append(name)
+    return out
+
+
+def _disconnect_vault(spec: Spec, account_name: str | None) -> dict[str, Any]:
+    """Non-owner on a production server: drop their cached sign-in (the tool
+    removes the token file from THEIR private directory) and their stored
+    credentials for this connector. Never touches the server .env."""
+    name = (account_name or "").strip()
+    if spec.disconnect and spec.disconnect_action and spec.tool_module and spec.tool_func and name:
+        try:
+            _call_tool(spec.tool_module, spec.tool_func, action=spec.disconnect_action, account_name=name)
+        except Exception:  # noqa: BLE001 — best effort; the vault entries still go
+            pass
+    removed = credentials.delete_matching(lambda n: n in _vault_names_for(spec, name))
+    return {"ok": True, "removed": removed, "status": connector_view(spec.id)}
+
+
 def disconnect(connector_id: str, account_name: str | None) -> dict[str, Any]:
     spec = _require(connector_id)
+    if _vault_mode():
+        return _disconnect_vault(spec, account_name)
     if not spec.disconnect or not spec.disconnect_action or not spec.tool_module or not spec.tool_func:
         return {
             "ok": False,
@@ -1831,6 +1878,23 @@ def apply_env_text(text: str, updates: dict[str, str]) -> str:
     return "".join(new_lines)
 
 
+def _set_credentials_vault(spec: Spec, cleaned: dict[str, str]) -> dict[str, Any]:
+    """Non-owner on a production server: encrypt into THIS user's vault. The
+    server .env and the shared process environment are never written."""
+    for key in cleaned:
+        if credentials.classify(key) != credentials.INTEGRATION:
+            raise ConnectorError(403, f"{key} is managed by the platform and can't be set here.")
+    if not credentials.vault_enabled():
+        raise ConnectorError(503, "Saving credentials isn't available on this server yet.")
+    try:
+        for key, value in cleaned.items():
+            credentials.set(key, value)
+    except credentials.VaultError as exc:
+        raise ConnectorError(502, "could not save credentials") from None
+    # Names only. The values are in the vault, not the reply.
+    return {"ok": True, "set": list(cleaned), "status": connector_view(spec.id)}
+
+
 def set_credentials(connector_id: str, values: dict[str, Any]) -> dict[str, Any]:
     spec = _require(connector_id)
     if not isinstance(values, dict) or not values:
@@ -1846,6 +1910,8 @@ def set_credentials(connector_id: str, values: dict[str, Any]) -> dict[str, Any]
         if "\n" in value or "\r" in value:
             raise ConnectorError(400, f"{key} cannot contain a newline")
         cleaned[key] = value
+    if _vault_mode():
+        return _set_credentials_vault(spec, cleaned)
     path = env_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     original = path.read_text(encoding="utf-8") if path.is_file() else ""

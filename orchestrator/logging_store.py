@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 
+from . import db
 from . import user_scope
 
 try:
@@ -89,7 +90,7 @@ def log_exchange(
     if not dsn or psycopg is None:
         return None
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
                 cur.execute(
@@ -137,20 +138,21 @@ def latest_user_exchange_id(conversation_id: str) -> int | None:
     if not dsn or psycopg is None:
         return None
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
+                scope_sql, scope_params = user_scope.scope_clause()
                 cur.execute(
-                    """
+                    f"""
                     SELECT id FROM exchanges
-                    WHERE conversation_id = %s
+                    WHERE conversation_id = %s AND {scope_sql}
                       AND (source IS NULL
                            OR (source NOT LIKE 'task:%%'
                                AND source NOT LIKE 'schedule:%%'))
                     ORDER BY id DESC
                     LIMIT 1
                     """,
-                    (conversation_id,),
+                    (conversation_id, *scope_params),
                 )
                 row = cur.fetchone()
                 return int(row[0]) if row else None
@@ -177,17 +179,20 @@ def latest_exchange_id_for_source(source: str) -> int | None:
     if not dsn or psycopg is None:
         return None
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
+                # `source` strings (task:t1:Title) repeat across USERS as well as
+                # across restarts — scope, or one user's result lands on another's row.
+                scope_sql, scope_params = user_scope.scope_clause()
                 cur.execute(
-                    """
+                    f"""
                     SELECT id FROM exchanges
-                    WHERE source = %s
+                    WHERE source = %s AND {scope_sql}
                     ORDER BY id DESC
                     LIMIT 1
                     """,
-                    (source,),
+                    (source, *scope_params),
                 )
                 row = cur.fetchone()
                 return int(row[0]) if row else None
@@ -228,28 +233,31 @@ def latest_worker_exchange_id_for_source(
     if not dsn or psycopg is None:
         return None
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
+                scope_sql, scope_params = user_scope.scope_clause()
                 if conversation_id:
                     cur.execute(
-                        """
+                        f"""
                         SELECT id FROM exchanges
-                        WHERE source = %s AND conversation_id = %s
+                        WHERE source = %s AND conversation_id = %s AND {scope_sql}
                         ORDER BY id DESC
                         LIMIT 1
                         """,
-                        (source, conversation_id),
+                        (source, conversation_id, *scope_params),
                     )
                 else:
+                    # Conversation-less (schedule / watcher) tasks are the ones
+                    # whose source strings collide across users — scope matters most here.
                     cur.execute(
-                        """
+                        f"""
                         SELECT id FROM exchanges
-                        WHERE source = %s AND conversation_id IS NULL
+                        WHERE source = %s AND conversation_id IS NULL AND {scope_sql}
                         ORDER BY id DESC
                         LIMIT 1
                         """,
-                        (source,),
+                        (source, *scope_params),
                     )
                 row = cur.fetchone()
                 return int(row[0]) if row else None
@@ -274,20 +282,21 @@ def find_parent_exchange_for_task(conversation_id: str, task_id: str) -> int | N
     if not dsn or psycopg is None:
         return None
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
+                scope_sql, scope_params = user_scope.scope_clause()
                 cur.execute(
-                    """
+                    f"""
                     SELECT id, trace FROM exchanges
-                    WHERE conversation_id = %s
+                    WHERE conversation_id = %s AND {scope_sql}
                       AND (source IS NULL
                            OR (source NOT LIKE 'task:%%'
                                AND source NOT LIKE 'schedule:%%'))
                     ORDER BY id DESC
                     LIMIT 20
                     """,
-                    (conversation_id,),
+                    (conversation_id, *scope_params),
                 )
                 rows = cur.fetchall()
     except Exception as exc:
@@ -337,7 +346,7 @@ def get_exchange_trace(exchange_id: int | None) -> dict:
     if not dsn or psycopg is None:
         return {}
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
                 cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
@@ -360,7 +369,7 @@ def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
     if not dsn or psycopg is None:
         return
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
                 cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
@@ -442,7 +451,7 @@ def update_exchange_trace(exchange_id: int | None, trace: dict) -> None:
     if not dsn or psycopg is None:
         return
     try:
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
                 # Full REPLACE would wipe fields session.trace_payload()
