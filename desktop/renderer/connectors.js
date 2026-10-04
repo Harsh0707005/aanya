@@ -246,12 +246,20 @@
   }
 
   // A failed GET /connectors must never look like an empty list.
+  function isMissingRoute(i) {
+    if (i.status === 404) return true;
+    // Electron strips custom Error props when it serialises across the IPC
+    // boundary, so a 404 frequently arrives as text only. Recognise it from the
+    // message rather than falling through to the generic failure wording.
+    return /404|no such route|not found/i.test(i.message || '');
+  }
+
   function friendlyError(err, what) {
     var i = errInfo(err);
-    if (i.status === 404) {
+    if (isMissingRoute(i)) {
       return {
         title: 'Connectors aren\u2019t available on this server yet',
-        text: 'This server doesn\u2019t expose /connectors (404), so there is nothing to show. It is probably running a build from before the connectors API landed.',
+        text: 'This server doesn\u2019t expose /connectors (404), so there is nothing to show. It is probably running a build from before the connectors API landed. The server said: ' + i.message,
       };
     }
     if (i.status === 401 || i.status === 403 || i.kind === 'auth') {
@@ -1364,11 +1372,13 @@
     });
     var accHost = document.getElementById('cx-d-accounts');
     if (accHost) {
-      var wasConfirming = !!state.confirm;
       var tmp = document.createElement('div');
       tmp.innerHTML = accountsSectionHtml(c);
+      // Replacing innerHTML destroys the listeners on the old nodes, so the
+      // accounts must be re-wired EVERY time — otherwise the disconnect control
+      // goes dead the moment a background re-read repaints this block.
       accHost.innerHTML = tmp.firstChild.innerHTML;
-      if (wasConfirming || state.confirm) wireAccounts();
+      wireAccounts();
     }
     // Only rebuild the working panel if its shape actually changed — otherwise
     // whatever he was typing and wherever his focus was would be thrown away.
@@ -1885,6 +1895,38 @@
     }, true);
   }
 
+  // Two overlays must never stack. Connectors closing Monitors is easy (it calls
+  // AanyaMonitors.close() directly); the reverse has to come from this side,
+  // because monitors.js knows nothing about this surface. Two ways, so neither
+  // path can leave both up: the Monitors sidebar row is intercepted before it
+  // swaps (instant), and if Monitors appears for any other reason the surface
+  // itself is watched and this one stands down.
+  function wireMonitorsGuard() {
+    document.addEventListener('click', function (e) {
+      if (!state.open) return;
+      if (!pathMatches(e, '#aanya-mon-nav-item')) return;
+      close();
+    }, true);
+
+    var guarded = null;
+    var attach = function () {
+      if (typeof MutationObserver !== 'function') return true;
+      var mon = document.getElementById('aanya-monitors');
+      if (!mon) return false;
+      if (mon === guarded) return true;
+      guarded = mon;
+      new MutationObserver(function () {
+        if (state.open && !mon.hidden) close();
+      }).observe(mon, { attributes: true, attributeFilter: ['hidden'] });
+      return true;
+    };
+    if (attach()) return;
+    var tries = 0;
+    var t = setInterval(function () {
+      if (attach() || ++tries > 40) clearInterval(t);
+    }, 250);
+  }
+
   function wireAppHiding() {
     var app = document.getElementById('app');
     if (!app || typeof MutationObserver !== 'function') return;
@@ -1919,6 +1961,7 @@
 
     wireKeys();
     wireDelegation();
+    wireMonitorsGuard();
     wireAppHiding();
     wireResize();
     positionSurface();
@@ -1961,6 +2004,7 @@
         listStatus: state.listStatus,
         count: (state.connectors || []).length,
         flow: state.connectorId && state.flow[state.connectorId] ? state.flow[state.connectorId].phase : null,
+        confirm: state.confirm ? { id: state.confirm.id, account: state.confirm.account } : null,
       };
     },
   };
