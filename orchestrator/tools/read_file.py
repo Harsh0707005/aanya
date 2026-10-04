@@ -20,6 +20,7 @@ def _read_file(path: str) -> str:
 register(
     Tool(
         name="read_file",
+        aliases={'file_path': 'path', 'filepath': 'path', 'file': 'path'},
         description="Read the contents of a text file at the given path on the local filesystem.",
         parameters={
             "type": "object",

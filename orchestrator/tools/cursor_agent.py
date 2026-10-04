@@ -319,6 +319,7 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
 register(
     Tool(
         name="cursor_agent",
+        aliases={'instruction': 'prompt', 'task': 'prompt', 'request': 'prompt', 'cwd': 'workspace', 'path': 'workspace'},
         description=(
             "Delegate ANY technical or device-related task to Cursor's autonomous coding "
             "agent. This is the general-purpose tool for anything involving this machine's "

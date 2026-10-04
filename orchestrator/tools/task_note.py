@@ -32,6 +32,7 @@ def _task_note(note: str = "") -> str:
 
 register(Tool(
     name="task_note",
+    aliases={'content': 'note', 'text': 'note', 'message': 'note'},
     description=(
         "Jot a short working note for the CURRENT task — an approach that "
         "failed (so you won't re-try it), a finding/value you'll need again "

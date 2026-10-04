@@ -59,6 +59,18 @@ class _Budget:
         return "\n".join(self.lines)
 
 
+def _similar(a: str, b: str, threshold: float = 0.72) -> bool:
+    """Cheap paraphrase check for entity summaries (word-set overlap, no
+    embeddings): the same paragraph reworded shares most of its words."""
+    import re as _re
+
+    wa = set(_re.findall(r"[a-z0-9]+", a.lower()))
+    wb = set(_re.findall(r"[a-z0-9]+", b.lower()))
+    if len(wa) < 8 or len(wb) < 8:
+        return a.strip().lower() == b.strip().lower()
+    return len(wa & wb) / len(wa | wb) >= threshold
+
+
 def assemble(
     entity_summaries: list[dict],
     hits: list[dict],
@@ -81,7 +93,17 @@ def assemble(
     """
     budget = _Budget(max_tokens)
 
+    # Two entities that are really one thing under two names carry near-
+    # identical summaries; showing both spends ~200-400 tokens saying the same
+    # thing twice (seen live: "Ishita Master" and "Ishita Rohit Master",
+    # the same paragraph). Entity merging fixes the graph over time; this keeps
+    # the prompt clean meanwhile.
+    shown: list[str] = []
     for e in entity_summaries:
+        text = (e.get("summary") or "").strip()
+        if any(_similar(text, prev) for prev in shown):
+            continue
+        shown.append(text)
         budget.add(f"- [{e['type']}] {e['name']}: {e['summary']}", entity_ids=[e["id"]])
 
     for m in hits:

@@ -32,6 +32,7 @@ def _task_progress_tool(update: str = "") -> str:
 register(
     Tool(
         name="task_progress",
+        aliases={'note': 'update', 'message': 'update', 'text': 'update', 'status': 'update'},
         description=(
             "Post a short live status update for the background task you're currently "
             "running as, e.g. 'step 2/5: parsed the account list' or 'first approach "

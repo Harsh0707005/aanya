@@ -58,8 +58,9 @@ def test_reflect_store_routes_findings(monkeypatch):
     monkeypatch.setattr(app_memory, "add",
                         lambda app, note, kind="note", source="agent": app_saved.append((app, kind, source)) or True)
     monkeypatch.setattr(reflect.memory_store, "all_memories", lambda: [])
+    monkeypatch.setattr(reflect.memory_store, "entities_for_memories", lambda ids: {})
 
-    def fake_store_fact(existing, fact):
+    def fake_store_fact(existing, fact, source_exchange_id=None, entity_index=None):
         fact_saved.append(fact)
         return (len(fact_saved), set())
 

@@ -155,13 +155,54 @@ def _log_command(name: str, info: dict, result: str, started: float) -> None:
         pass
 
 
-def _execute_routed(name: str, arguments: dict, cancel_event, info: dict) -> str:
+def _apply_aliases(tool: Tool, arguments: dict) -> tuple[dict, list[str]]:
+    """Rename aliased parameter names to their canonical ones. Returns the new
+    arguments and a list of 'alias→canonical' notes (empty when nothing moved)."""
+    aliases = getattr(tool, "aliases", None) or {}
+    if not aliases or not arguments:
+        return arguments, []
+    props = (tool.schema().get("parameters") or {}).get("properties") or {}
+    out = dict(arguments)
+    notes = []
+    for wrong, right in aliases.items():
+        if wrong in out and wrong not in props and right in props and out.get(right) is None:
+            out[right] = out.pop(wrong)
+            notes.append(f"'{wrong}' is called '{right}' on {tool.name}")
+    return out, notes
+
+
+def _with_note(result: str, note: str) -> str:
+    """Attach a correction note so the model sees the real parameter shape,
+    without hiding an error:/refused: prefix callers key on."""
+    if result.startswith("error:") or result.startswith("refused:"):
+        return f"{result}\n[note: {note}]"
+    return f"[note: {note}]\n{result}"
+
+
+def _execute_routed(name: str, arguments: dict, cancel_event, info: dict, _depth: int = 0) -> str:
     try:
         tool = _REGISTRY[name]
     except KeyError:
         return f"error: unknown tool '{name}'"
+    # A call that merely used an aliased parameter name is corrected and run,
+    # not bounced — the correction is reported in the result so the right name
+    # is learned at the point of use.
+    arguments, alias_notes = _apply_aliases(tool, dict(arguments or {}))
     validation_error = _validate_arguments(name, tool, arguments)
     if validation_error is not None:
+        repair = getattr(tool, "repair", None)
+        if repair is not None and _depth == 0:
+            try:
+                fixed = repair(dict(arguments or {}))
+            except Exception:
+                fixed = None
+            if fixed:
+                target, new_args, note = fixed
+                target_tool = _REGISTRY.get(target)
+                if target_tool is not None and _validate_arguments(target, target_tool, new_args) is None:
+                    info["redirected_from"] = name
+                    result = _execute_routed(target, new_args, cancel_event, info, _depth=1)
+                    return _with_note(result, f"redirected: {note}")
         return validation_error
     # Device routing — the ONE choke point every tool call already funnels
     # through (core._execute_call → here). Decide local vs device vs refuse
@@ -199,7 +240,11 @@ def _execute_routed(name: str, arguments: dict, cancel_event, info: dict) -> str
         return f"error: tool '{name}' failed: {exc}"
     try:
         if cancel_event is not None and _accepts_cancel_event(tool.handler):
-            return tool.handler(**call_args, cancel_event=cancel_event)
-        return tool.handler(**call_args)
+            result = tool.handler(**call_args, cancel_event=cancel_event)
+        else:
+            result = tool.handler(**call_args)
     except Exception as exc:
-        return f"error: tool '{name}' failed: {exc}"
+        result = f"error: tool '{name}' failed: {exc}"
+    if alias_notes:
+        result = _with_note(result, "; ".join(alias_notes) + " — use the canonical name next time")
+    return result

@@ -77,7 +77,7 @@ def _build_prompt(exchange: dict, actions: list[dict]) -> str:
     return "\n".join(parts)
 
 
-def _store(parsed: dict) -> None:
+def _store(parsed: dict, source_exchange_id: int | None = None) -> None:
     if not isinstance(parsed, dict):
         return
     # --- per-app control knowledge -> app_memory (surfaced back on next visit)
@@ -100,6 +100,7 @@ def _store(parsed: dict) -> None:
     saved_findings = 0
     if findings:
         existing = memory_store.all_memories()  # for dedup/supersession
+        entity_index = {k: set(v) for k, v in memory_store.entities_for_memories([m['id'] for m in existing]).items()}
         for f in findings:
             fact = {
                 "type": f.get("type") or "feedback",
@@ -108,7 +109,7 @@ def _store(parsed: dict) -> None:
             }
             if not fact["content"]:
                 continue
-            mem_id, _ = _store_fact(existing, fact)
+            mem_id, _ = _store_fact(existing, fact, source_exchange_id=source_exchange_id, entity_index=entity_index)
             if mem_id is not None:
                 saved_findings += 1
                 # keep `existing` current so later findings dedup against it too
@@ -137,7 +138,7 @@ def main(exchange_id: int) -> None:
     except Exception as exc:
         print(f"[reflect] LLM call failed: {exc}", file=sys.stderr)
         return
-    _store(_parse_json(response.content))
+    _store(_parse_json(response.content), source_exchange_id=exchange_id)
 
 
 def trigger_background_reflection(exchange_id: int) -> None:

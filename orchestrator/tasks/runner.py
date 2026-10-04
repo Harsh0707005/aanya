@@ -508,8 +508,12 @@ def dispatch(
     source_kind: str = "task",
     resumed_from: int | None = None,
     conversation_id: str | None = None,
+    kind: str = "general",
 ) -> Task:
     """Create a task and start it in the background. Returns immediately.
+    kind: "general" (default) or "code" — a code task runs with
+    core.run(profile="code") so the worker delegates implementation to a
+    coding agent instead of hand-editing files (see core._HandWorkGuard).
     source_kind tags the run's `source` (default 'task'; the scheduler passes
     'schedule' so scheduled runs are attributed as scheduled, not conversation).
     resumed_from, when set, links this task's durable row back to the earlier
@@ -537,6 +541,7 @@ def dispatch(
         request=request,
         conversation_id=conversation_id,
         source_kind=source_kind,
+        kind=kind,
     )
     task.user_id = caller_user_id
     source = f"{source_kind}:{task.id}:{task.title}"
@@ -671,6 +676,8 @@ def _run_task_body(
         }
         if conversation_id is not None:
             run_kwargs["conversation_id"] = conversation_id
+        if getattr(task, "kind", "general") == "code":
+            run_kwargs["profile"] = "code"
         try:
             result = core_run(
                 task.request,

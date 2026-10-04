@@ -37,13 +37,53 @@ def _duplicate_of(request: str, title: str):
     return None
 
 
-def _start_task(title: str, request: str, replace_running: bool = False) -> str:
+# Signals that a brief is implementation work on a code base. The manager is
+# asked to tag these explicitly (kind="code"); this inference is the backstop
+# for an untagged brief, since the cost of missing one is a worker that hand-
+# edits files for 40 turns (see core._HandWorkGuard).
+_CODE_REQUEST_RE = re.compile(
+    r"\b(repo(sitory)?|codebase|monorepo|branch|commit|pull request|\bPR\b|push(ed|ing)? to|"
+    r"implement|refactor|fix (the|a|this) (bug|test|failing|crash|error)|write (the|a|unit) tests?|"
+    r"add (a|the) (feature|endpoint|route|component|migration|test)|rename|typescript|javascript|python module|"
+    r"electron|fastapi|npm (run|test|install)|pytest|eslint|tsc\b)",
+    re.I,
+)
+_CODE_PATH_RE = re.compile(r"(/Users/[^\s'\"]+/(Projects|Work|Code|repos?|src)/|~/(Projects|Work|Code|repos?|src)/)", re.I)
+_RESEARCH_ONLY_RE = re.compile(r"\b(summari[sz]e|explain|research|read and report|what does|how does|review and tell)\b", re.I)
+
+
+def infer_kind(request: str, explicit: str | None = None) -> str:
+    """'code' or 'general'. An explicit value wins; otherwise a brief that
+    names a repository/project path or uses implementation verbs is a code
+    task — unless it is clearly read-only research about code."""
+    explicit = (explicit or "").strip().lower()
+    if explicit in ("code", "general"):
+        return explicit
+    text = request or ""
+    if _CODE_PATH_RE.search(text) and not _RESEARCH_ONLY_RE.search(text[:300]):
+        return "code"
+    hits = len(_CODE_REQUEST_RE.findall(text))
+    if hits >= 2 and not _RESEARCH_ONLY_RE.search(text[:300]):
+        return "code"
+    try:
+        from .. import projects as _projects
+        for proj in _projects.all_projects() or []:
+            path = (proj.get("path") or "").rstrip("/")
+            if path and path in text and hits >= 1:
+                return "code"
+    except Exception:
+        pass
+    return "general"
+
+
+def _start_task(title: str, request: str, replace_running: bool = False, kind: str | None = None) -> str:
     title = (title or "").strip()
     request = (request or "").strip()
     if not request:
         return "error: 'request' (the instruction to carry out) is required"
     if not title:
         title = request[:60]
+    kind = infer_kind(request, kind)
 
     existing = _duplicate_of(request, title)
     replaced = ""
@@ -71,6 +111,7 @@ def _start_task(title: str, request: str, replace_running: bool = False) -> str:
         request=request,
         voice=True,
         conversation_id=conv_store.current_id(),
+        kind=kind,
     )
     return (
         f"Started background task {task.id}: \"{task.title}\".{replaced} It is running now "
@@ -100,6 +141,18 @@ register(
                 "request": {
                     "type": "string",
                     "description": "The full, complete instruction the background worker should carry out — everything it needs to do the task without you.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["general", "code"],
+                    "description": (
+                        "What kind of work this is. 'code' = implementing or changing code in a "
+                        "repository/project (features, fixes, refactors, tests, commits/pushes): "
+                        "the worker then runs in a mode that delegates the implementation to "
+                        "cursor_agent/claude_code in one call instead of hand-editing files through "
+                        "the shell, and only uses shell/read calls to verify. 'general' = everything "
+                        "else. Always set 'code' for repo work; if omitted it is inferred from the brief."
+                    ),
                 },
                 "replace_running": {
                     "type": "boolean",

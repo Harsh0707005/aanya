@@ -70,6 +70,7 @@ def _task_status(task_id: str) -> str:
 register(
     Tool(
         name="task_status",
+        aliases={'id': 'task_id', 'task': 'task_id'},
         description=(
             "Get the status of a single background task by its id, including what it is "
             "ACTUALLY DOING right now (its current step and a recent-activity log with "

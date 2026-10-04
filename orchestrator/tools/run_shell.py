@@ -314,9 +314,36 @@ def _run_shell(
     return _format_output(returncode, stdout, stderr)
 
 
+
+def _repair_run_shell(arguments: dict):
+    """run_shell has no timeout: a call that passes one (`timeout_seconds` /
+    `timeout`) means "a shell command that may take a while", which is exactly
+    terminal(action="run"). Rewrite it instead of bouncing it — this was the
+    single most repeated parameter mistake (44 of 60 in three weeks) and the
+    lesson saying so sat in every prompt without changing it."""
+    timeout = arguments.get("timeout_seconds", arguments.get("timeout"))
+    command = arguments.get("command")
+    if timeout is None or not command:
+        return None
+    try:
+        timeout = int(float(timeout))
+    except (TypeError, ValueError):
+        return None
+    cwd = arguments.get("cwd")
+    if cwd:
+        command = f"cd {cwd} && {command}"
+    return (
+        "terminal",
+        {"action": "run", "command": command, "timeout_seconds": max(1, timeout)},
+        "run_shell has no timeout parameter; a shell command with a timeout is "
+        f"terminal(action='run', command=..., timeout_seconds={max(1, timeout)}) — ran it that way",
+    )
+
+
 register(
     Tool(
         name="run_shell",
+        repair=_repair_run_shell,
         description=(
             "Run a single shell command on this Mac and get its output back immediately. "
             "This is the FAST, low-cost path for deterministic one-liners: counting, listing, "

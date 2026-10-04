@@ -287,12 +287,23 @@ def test_guided_mode_returns_a_plan_and_executes_nothing(fake_store, monkeypatch
     assert fake_store.rows[wid]["use_count"] == 1
 
 
-def test_guided_mode_missing_param_gives_a_clear_error(fake_store):
+def test_guided_mode_missing_param_still_returns_the_plan(fake_store):
+    """A guided plan is text the model carries out itself, so a missing value
+    is left as a visible placeholder with a note — not an error. (4 of the
+    first 26 run_workflow calls failed on exactly this.)"""
     steps = [{"tool": "run_shell", "arguments": {"command": "check {{host}}"}}]
     wid = _seed_active(fake_store, "guided", steps, [{"name": "host", "description": "target"}])
     result = rw._run_workflow(wid, params={})
-    assert result.startswith("error:")
-    assert "host" in result
+    assert not result.startswith("error:")
+    assert "{{host}}" in result
+    assert "still needed" in result and "host" in result
+
+
+def test_direct_mode_missing_param_is_still_an_error(fake_store):
+    steps = [{"tool": "run_shell", "arguments": {"command": "check {{host}}"}}]
+    wid = _seed_active(fake_store, "direct", steps, [{"name": "host", "description": "target"}])
+    result = rw._run_workflow(wid, params={})
+    assert result.startswith("error:") and "host" in result
 
 
 # --- run_workflow: direct mode ---------------------------------------------

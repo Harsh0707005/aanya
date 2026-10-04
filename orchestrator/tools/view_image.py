@@ -326,6 +326,7 @@ def _view_image(path: str, question: str = "", at_seconds=None, region=None) -> 
 
 register(Tool(
     name="view_image",
+    aliases={'file_path': 'path', 'image_path': 'path', 'image': 'path'},
     description=(
         "Look at an IMAGE FILE on disk, or a FRAME of a VIDEO FILE, with a vision model and "
         "answer a question about it — reading text verbatim, counting things, reading a "

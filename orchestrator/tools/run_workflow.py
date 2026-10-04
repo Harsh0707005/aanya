@@ -49,6 +49,18 @@ def _substitute(value, params: dict):
     return value
 
 
+def _substitute_tolerant(value, params):
+    """Like _substitute, but a missing param is left as its {{placeholder}}
+    (params is a dict whose __missing__ returns that) instead of raising."""
+    if isinstance(value, str):
+        return _PLACEHOLDER_RE.sub(lambda m: str(params[m.group(1)]), value)
+    if isinstance(value, dict):
+        return {k: _substitute_tolerant(v, params) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_substitute_tolerant(v, params) for v in value]
+    return value
+
+
 def _run_workflow(workflow_id, params=None, cancel_event=None) -> str:
     try:
         wid = int(workflow_id)
@@ -68,18 +80,37 @@ def _run_workflow(workflow_id, params=None, cancel_event=None) -> str:
 
     provided = dict(params or {})
     resolved_steps = []
-    try:
+    missing: list[str] = []
+    if workflow["mode"] == "guided":
+        # A guided plan is TEXT the model carries out itself, so an unfilled
+        # placeholder is not fatal: leave it visible as {{name}} and say which
+        # values are still needed. 4 of the first 26 run_workflow calls failed
+        # here for a param the model could have supplied in its own next step.
+        class _Tolerant(dict):
+            def __missing__(self, key):
+                if key not in missing:
+                    missing.append(key)
+                return "{{" + key + "}}"
+        tolerant = _Tolerant(provided)
         for step in steps:
             resolved_steps.append({
                 "tool": step["tool"],
-                "arguments": _substitute(step["arguments"], provided),
+                "arguments": _substitute_tolerant(step["arguments"], tolerant),
                 "note": step.get("note", ""),
             })
-    except KeyError as exc:
-        return (
-            f"error: missing parameter '{exc.args[0]}' for workflow #{wid}. "
-            f"Its declared params are: {workflow['params']}"
-        )
+    else:
+        try:
+            for step in steps:
+                resolved_steps.append({
+                    "tool": step["tool"],
+                    "arguments": _substitute(step["arguments"], provided),
+                    "note": step.get("note", ""),
+                })
+        except KeyError as exc:
+            return (
+                f"error: missing parameter '{exc.args[0]}' for workflow #{wid}. "
+                f"Its declared params are: {workflow['params']}"
+            )
 
     if workflow["mode"] == "guided":
         lines = [
@@ -87,6 +118,11 @@ def _run_workflow(workflow_id, params=None, cancel_event=None) -> str:
             "yourself via your own tool calls, verifying as you go since this involves "
             "something that could have changed since it was captured:"
         ]
+        if missing:
+            lines.append(
+                f"(Values still needed, left as placeholders: {', '.join(missing)} — "
+                "fill them from the request/context as you carry out each step.)"
+            )
         for i, s in enumerate(resolved_steps, 1):
             note = f"  — {s['note']}" if s["note"] else ""
             lines.append(f"{i}. {s['tool']}({json.dumps(s['arguments'])}){note}")

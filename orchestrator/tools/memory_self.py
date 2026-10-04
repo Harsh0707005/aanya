@@ -77,6 +77,7 @@ def _update_memory(memory_id, new_content: str) -> str:
 
 register(Tool(
     name="remember",
+    aliases={'fact': 'content', 'text': 'content', 'memory': 'content'},
     description=(
         "Save a durable fact to your long-term memory right now, when the user tells you something "
         "worth remembering going forward ('remember that I prefer X', 'my flight is on the 3rd', "
@@ -126,6 +127,7 @@ register(Tool(
 
 register(Tool(
     name="update_memory",
+    aliases={'content': 'new_content', 'text': 'new_content', 'id': 'memory_id'},
     description=(
         "Correct or update an existing memory in place (e.g. the user says 'actually it's X now'). "
         "Find the memory's #id with search_memory first. Re-embeds the new content so retrieval stays "

@@ -24,7 +24,7 @@ import numpy as np
 
 from ..config import load_provider
 from ..providers.base import Message
-from . import store
+from . import learning_gate, store
 from .embeddings import embed
 from .redact import looks_volatile
 
@@ -50,7 +50,8 @@ Return ONLY a JSON object (no prose before/after) with two keys: "facts" and "re
   "content": "the fact as a standalone sentence that makes sense without this conversation",
   "confidence": 0.0-1.0  (1.0 = the user stated it explicitly; lower = you inferred it),
   "entities": ["Canonical Name", ...]  (the real-world things this fact is about — a person, project, company, service, place, tool; use the fullest proper name you can, e.g. "Bistro & Co." not "the food thing"),
-  "aliases": {"Canonical Name": ["informal way the user referred to it", ...]}  (optional: casual/short references so a vague mention resolves later; omit if none)
+  "aliases": {"Canonical Name": ["informal way the user referred to it", ...]}  (optional: casual/short references so a vague mention resolves later; omit if none),
+  "source": 1  (the number of the exchange below this fact mainly comes from)
 }
 
 Types:
@@ -141,6 +142,13 @@ def _cosine(a, b) -> float:
     return float(np.dot(va, vb) / (na * nb))
 
 
+def _exchange_had_errors(exchange_id: int) -> bool:
+    try:
+        return any(a.get("status") != "ok" for a in store.actions_for_exchanges([exchange_id]))
+    except Exception:
+        return False
+
+
 def should_consolidate() -> bool:
     exchanges, _max_id = store.exchanges_since_marker()
     return len(exchanges) >= _CONSOLIDATION_THRESHOLD
@@ -182,9 +190,38 @@ def _refresh_entity_summary(provider, entity_id: int, entity_name: str) -> None:
         print(f"[memory] summary refresh failed for {entity_name}: {exc}", file=sys.stderr)
 
 
-def _store_fact(existing: list[dict], fact: dict) -> tuple[int | None, set[int]]:
+# Two memories of the SAME type about the SAME entity that read as paraphrases
+# of each other are one fact, not two. The global 0.90 bar catches
+# near-identical wording; paraphrased summaries of one person (eight variants
+# of "X is a PhD candidate in ..." were live at once) sit around 0.80-0.90 and
+# slipped past it. Within one entity the bar is lower, and the newer wording
+# supersedes the older — the old row is kept for history, never deleted.
+_SAME_ENTITY_DEDUP_SIMILARITY = 0.84
+
+
+def _fact_entity_ids(fact: dict) -> set[int]:
+    """Entity ids this fact names — resolved canonically, never created here."""
+    ids: set[int] = set()
+    for name in fact.get("entities") or []:
+        eid = store.find_entity_canonical(str(name).strip())
+        if eid is not None:
+            ids.add(eid)
+    return ids
+
+
+def _store_fact(
+    existing: list[dict],
+    fact: dict,
+    source_exchange_id: int | None = None,
+    entity_index: dict[int, set[int]] | None = None,
+) -> tuple[int | None, set[int]]:
     """Insert one fact with dedup + supersession. Returns (memory_id or None if
-    skipped as a pure duplicate, set of entity_ids it was attached to)."""
+    skipped as a pure duplicate, set of entity_ids it was attached to).
+
+    `source_exchange_id` is the provenance stamp (which exchange this came
+    from). `entity_index` maps existing memory id -> entity ids, enabling the
+    stricter same-entity paraphrase check; without it only the global bar
+    applies."""
     content = (fact.get("content") or "").strip()
     type_ = fact.get("type")
     if not content or type_ not in _MEMORY_TYPES:
@@ -206,32 +243,50 @@ def _store_fact(existing: list[dict], fact: dict) -> tuple[int | None, set[int]]
     if embedding is None:
         return None, set()
 
-    # Dedup / supersession against existing memories.
-    near = None
+    # Dedup / supersession against existing memories: the BEST match, not the
+    # first one over the bar. Same type + shared entity lowers the bar so a
+    # paraphrase of an existing fact about that entity replaces it.
+    fact_ents = _fact_entity_ids(fact) if entity_index else set()
+    best: tuple[float, dict] | None = None
     for m in existing:
         if not m.get("embedding"):
             continue
         sim = _cosine(embedding, m["embedding"])
-        if sim >= _DEDUP_SIMILARITY:
-            near = (sim, m)
-            break
-    if near is not None:
-        sim, m = near
+        bar = _DEDUP_SIMILARITY
+        if (
+            fact_ents
+            and m.get("type") == type_
+            and entity_index is not None
+            and fact_ents & entity_index.get(m["id"], set())
+        ):
+            bar = _SAME_ENTITY_DEDUP_SIMILARITY
+        if sim >= bar and (best is None or sim > best[0]):
+            best = (sim, m)
+    if best is not None:
+        sim, m = best
         # Same content -> pure duplicate, skip. Different-but-very-close ->
         # the new one supersedes the old (keep old for history).
         if content.strip().lower() == (m["content"] or "").strip().lower():
             return None, set()
-        new_id = store.insert_memory(type_, content, embedding, confidence)
+        new_id = store.insert_memory(type_, content, embedding, confidence, source_exchange_id)
         if new_id is not None:
             store.supersede_memory(m["id"], new_id)
+            m["embedding"] = None  # superseded: never a dedup target again this pass
         _attach = _attach_entities(new_id, fact)
+        if new_id is not None:
+            existing.append({"id": new_id, "content": content, "type": type_, "embedding": embedding})
+            if entity_index is not None:
+                entity_index[new_id] = set(_attach)
         return new_id, _attach
 
-    new_id = store.insert_memory(type_, content, embedding, confidence)
+    new_id = store.insert_memory(type_, content, embedding, confidence, source_exchange_id)
     if new_id is None:
         return None, set()
-    existing.append({"id": new_id, "content": content, "embedding": embedding})
-    return new_id, _attach_entities(new_id, fact)
+    existing.append({"id": new_id, "content": content, "type": type_, "embedding": embedding})
+    attached = _attach_entities(new_id, fact)
+    if entity_index is not None:
+        entity_index[new_id] = set(attached)
+    return new_id, attached
 
 
 def _attach_entities(memory_id: int | None, fact: dict) -> set[int]:
@@ -350,18 +405,40 @@ def _consolidate() -> None:
     if not exchanges:
         return
 
-    groups: dict[object, list[dict]] = defaultdict(list)
+    # Novelty gate: a scheduled/watcher run repeats the same request text every
+    # time; only its first run, or a run that hit a tool error, carries anything
+    # new to extract. Quiet repeats are counted as processed (so the marker
+    # advances past them) but never reach the extractor — see learning_gate.
+    skipped_ids: set[int] = set()
+    kept: list[dict] = []
     for ex in exchanges:
+        if learning_gate.is_repeating_source(ex.get("source")):
+            errs = _exchange_had_errors(ex["id"])
+            if not learning_gate.should_learn(
+                ex.get("source"), ex.get("query") or "", had_errors=errs,
+                kind="consolidate", exchange_id=ex["id"],
+            ):
+                skipped_ids.add(ex["id"])
+                continue
+        kept.append(ex)
+    if skipped_ids:
+        print(f"[memory] consolidation: skipped {len(skipped_ids)} quiet repeat run(s) of a scheduled/watcher request",
+              file=sys.stderr)
+
+    groups: dict[object, list[dict]] = defaultdict(list)
+    for ex in kept:
         # None (pre-accounts / unstamped) shares the owner bucket.
         groups[ex.get("user_id")].append(ex)
 
-    try:
-        provider = load_provider()
-    except Exception as exc:
-        print(f"[memory] consolidation LLM call failed: {exc}", file=sys.stderr)
-        return
+    provider = None
+    if groups:
+        try:
+            provider = load_provider()
+        except Exception as exc:
+            print(f"[memory] consolidation LLM call failed: {exc}", file=sys.stderr)
+            return
 
-    processed_ids: set[int] = set()
+    processed_ids: set[int] = set(skipped_ids)
     totals = {
         "exchanges": 0,
         "saved": 0,
@@ -463,13 +540,24 @@ def _consolidate_group(provider, exchanges: list[dict]) -> tuple[bool, dict]:
         return True, stats
 
     existing = store.all_memories()  # for dedup (includes embeddings); scoped
+    entity_index = store.entities_for_memories([m["id"] for m in existing])
+    entity_index = {k: set(v) for k, v in entity_index.items()}
     touched_entities: dict[int, str] = {}
     saved = 0
+    exchange_ids = [ex["id"] for ex in exchanges if ex.get("id") is not None]
+    fallback_source = max(exchange_ids) if exchange_ids else None
 
     for fact in parsed.get("facts", []):
         if not isinstance(fact, dict):
             continue
-        mem_id, ent_ids = _store_fact(existing, fact)
+        src = fallback_source
+        try:
+            n = int(fact.get("source"))
+            if 1 <= n <= len(exchanges) and exchanges[n - 1].get("id") is not None:
+                src = exchanges[n - 1]["id"]
+        except (TypeError, ValueError):
+            pass
+        mem_id, ent_ids = _store_fact(existing, fact, source_exchange_id=src, entity_index=entity_index)
         if mem_id is not None:
             saved += 1
         for name in fact.get("entities") or []:

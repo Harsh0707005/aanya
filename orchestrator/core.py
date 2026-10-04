@@ -462,6 +462,19 @@ def _run_parallel(calls, source, on_tool_start, cancel_event, excluded=None) -> 
 _WORKER_SOURCE_KINDS = ("task", "schedule", "watcher", "ephemeral")
 
 
+def _worth_learning_from(source, query: str, action_records: list[dict], exchange_id: int) -> bool:
+    """Novelty gate for the post-run learners (see memory/learning_gate.py)."""
+    try:
+        from .memory import learning_gate
+
+        had_errors = any(r.get("status") != "ok" for r in action_records)
+        return learning_gate.should_learn(
+            source, query, had_errors=had_errors, kind="learn", exchange_id=exchange_id,
+        )
+    except Exception:
+        return True
+
+
 def _is_worker_source(source) -> bool:
     """Whether this run is a background worker (dispatched by the manager, a
     schedule, or a watcher) rather than the user-facing loop."""
@@ -622,7 +635,12 @@ def run(
     thought_source: Callable[[], list[str]] | None = None,
     exclude_tools: set[str] | None = None,
     conversation_id: str | None = None,
+    profile: str | None = None,
 ) -> str:
+    """`profile` shapes how the run may work: None (default) or "code" — a
+    task whose work is implementing/changing code in a repository, which must
+    be delegated to a coding agent rather than done by hand (see
+    _HandWorkGuard)."""
     from . import ui
 
     ui.set_run_label(source)  # group this run's status lines (worker vs manager)
@@ -727,6 +745,20 @@ def run(
             "already hit these errors before, so don't repeat them:\n"
             + lessons
         )
+    if profile == "code":
+        # Appended LAST so the shared prefix above stays byte-identical with
+        # every non-code run (prompt caching).
+        system += (
+            "\n\nTHIS IS A CODE TASK. The implementation — reading the relevant source, "
+            "making the changes, running the tests, committing/pushing if asked — is done by "
+            "a coding agent, not by you by hand: call cursor_agent (or claude_code ONLY if the "
+            "user explicitly asked for Claude Code) ONCE with the complete brief, the repo path "
+            "as `workspace`, the exact intended end state and the git instructions. Do not cat/"
+            "sed/grep source files into your context or edit files through the shell; you have "
+            f"a small allowance of {_CODE_PROFILE_HAND_CALLS} hand tool calls for orientation "
+            "and for verifying the agent's result (git status/log, a targeted test), after "
+            "which hand calls are refused until you delegate."
+        )
 
     # ---- Per-request context: rides WITH the request, not in the system ---
     context_parts: list[str] = [datetime_block()]
@@ -813,7 +845,7 @@ def run(
             provider, provider_name, messages, system, query, source,
             voice, on_tool_start, on_tool_result, cancel_event, excluded,
             unlocked_tools, actions_taken, action_records, scratch_key, attempts,
-            conversation_id, thought_source=thought_source,
+            conversation_id, thought_source=thought_source, profile=profile,
         )
     finally:
         busy_marker.leave()
@@ -876,6 +908,121 @@ class _LoopBreaker:
         else:
             self.last, self.count = sig, 1
         return self.count
+
+
+# ---------------------------------------------------------------------------
+# Hand-coding guard.
+#
+# Measured over 21 days: 404 background tasks were repo work ("Repo: ...,
+# implement/fix/refactor ..."); 335 of them were done BY HAND — the worker
+# cat/sed/grep-ing source files into its own context and editing them itself
+# through run_shell/terminal (9,760 shell calls, 39 calls per task, 110-160k
+# input tokens per model call because whole files sat in the conversation) —
+# against 69 that delegated to a coding agent in one call. The prompt already
+# said to delegate; the model did not. So the rule is enforced here:
+#
+#  * A task dispatched with profile "code" gets a small budget of hand tool
+#    calls (shell / terminal / read_file) for orientation and verification.
+#    Past it, those tools are refused until a coding-agent call has been made
+#    (the budget resets after each agent call, so verifying its result is
+#    still possible).
+#  * Any WORKER run, whatever its profile, that keeps reading or writing
+#    source files by hand without ever calling a coding agent is first told
+#    (a user note), then refused — the backstop for a task the manager did
+#    not tag. The user-facing loop is only ever warned, never refused: the
+#    user may genuinely want aanya herself to read code and explain it.
+# ---------------------------------------------------------------------------
+_CODING_AGENTS = {"cursor_agent", "claude_code"}
+_HAND_TOOLS = {"run_shell", "terminal", "read_file"}
+_CODE_PROFILE_HAND_CALLS = 8     # hand calls allowed per agent call in a code task
+_HAND_CODING_WARN_AT = 8         # source-file touches before the note
+_HAND_CODING_REFUSE_AT = 16      # source-file touches before refusing (workers only)
+_CODE_FILE_RE = re.compile(
+    r"\.(py|pyi|js|jsx|mjs|cjs|ts|tsx|css|scss|less|html|vue|svelte|swift|go|rs|java|kt|rb|php"
+    r"|c|cc|cpp|h|hpp|m|mm|sh|zsh|bash|sql|yaml|yml|toml)(?=$|[\s'\"):;|>&,])",
+    re.I,
+)
+_SOURCE_CMD_RE = re.compile(
+    r"\b(cat|sed|head|tail|less|more|grep|rg|ag|awk|wc|nl|diff|patch|tee|perl|python3?\s+-c|ed)\b"
+    r"|<<\s*['\"]?[A-Za-z_]+|>>?\s*\S+",
+    re.I,
+)
+
+
+class _HandWorkGuard:
+    def __init__(self, profile: str | None, worker: bool):
+        self.code_profile = profile == "code"
+        self.worker = worker
+        self.hand_calls_since_agent = 0
+        self.source_touches = 0
+        self.agent_calls = 0
+        self.warned = False
+
+    @staticmethod
+    def touches_source(call) -> bool:
+        args = call.arguments or {}
+        if call.name == "read_file":
+            return bool(_CODE_FILE_RE.search(str(args.get("path") or "")))
+        if call.name in ("run_shell", "terminal"):
+            cmd = str(args.get("command") or "")
+            return bool(_CODE_FILE_RE.search(cmd)) and bool(_SOURCE_CMD_RE.search(cmd))
+        return False
+
+    def check(self, call) -> str | None:
+        """A refusal message when this call must not run, else None."""
+        if call.name in _CODING_AGENTS:
+            return None
+        if self.code_profile and call.name in _HAND_TOOLS \
+                and self.hand_calls_since_agent >= _CODE_PROFILE_HAND_CALLS:
+            return (
+                f"refused: this is a CODE task and you have already used {self.hand_calls_since_agent} "
+                "hand tool calls (run_shell/terminal/read_file) without delegating. Do not read or "
+                "edit source files yourself — hand the whole implementation to cursor_agent (or "
+                "claude_code only if the user asked for Claude Code) in ONE call with a precise, "
+                "complete brief: the repo path as `workspace`, the exact intended end state, and "
+                "the git instructions (branch / commit / push). After it returns you get a fresh "
+                "allowance of hand calls to VERIFY its result (git status/log, a targeted test)."
+            )
+        if (
+            self.worker and not self.code_profile and self.agent_calls == 0
+            and self.touches_source(call) and self.source_touches >= _HAND_CODING_REFUSE_AT
+        ):
+            return (
+                f"refused: you have read/edited source files by hand {self.source_touches} times in "
+                "this run without ever delegating to a coding agent — that is hand-coding, which is "
+                "slow, bloats your context with whole files, and burns your turn budget. Delegate the "
+                "implementation to cursor_agent (workspace = the repo path, full brief, git "
+                "instructions) and use shell/read calls only to verify what it did."
+            )
+        return None
+
+    def note(self, call) -> None:
+        """Record an EXECUTED call."""
+        if call.name in _CODING_AGENTS:
+            self.agent_calls += 1
+            self.hand_calls_since_agent = 0
+            return
+        if call.name in _HAND_TOOLS:
+            self.hand_calls_since_agent += 1
+        if self.touches_source(call):
+            self.source_touches += 1
+
+    def warning(self) -> str | None:
+        """The one-time nudge, once hand-coding is unmistakable and no agent has been called."""
+        if self.warned or self.agent_calls or self.source_touches < _HAND_CODING_WARN_AT:
+            return None
+        self.warned = True
+        return (
+            f"Note: you have now read or edited source files by hand {self.source_touches} times "
+            "in this run and have not delegated to a coding agent. If this is implementation "
+            "work (writing or changing code in a project), stop doing it by hand: give the whole "
+            "job to cursor_agent in ONE call with a precise brief and the repo path as `workspace`, "
+            "then verify its result. Continue by hand only if the request is genuinely about "
+            "READING code to answer a question."
+            + ("" if not self.worker else
+               f" As a background worker, source-file hand calls will be refused after "
+               f"{_HAND_CODING_REFUSE_AT} such calls without an agent call.")
+        )
 
 
 def _budget_note(turn: int, budget: int) -> str:
@@ -972,8 +1119,10 @@ def _run_loop(
     unlocked_tools, actions_taken, action_records, scratch_key, attempts,
     conversation_id=None,
     thought_source: Callable[[], list[str]] | None = None,
+    profile: str | None = None,
 ) -> str:
     last_model = None
+    guard = _HandWorkGuard(profile, worker=_is_worker_source(source))
     budget_report = ""
     budget = MAX_TOOL_TURNS
     extensions = 0
@@ -1104,7 +1253,14 @@ def _run_loop(
                 # Never asks — decides on its own, entirely as a background
                 # post-step, so it costs the user nothing on the response they're
                 # waiting on. See workflows/capture.py.
-                if exchange_id is not None and _looks_like_a_big_task(action_records):
+                # ...and only when there is something NEW to learn: a scheduled
+                # or watcher run repeats the same request every time, so only
+                # its first run (or one that hit a tool error) is worth a
+                # reflection/capture pass. See memory/learning_gate.py — one
+                # monitor used to add hundreds of near-identical "feedback"
+                # memories and a hundred copies of one workflow per week.
+                if exchange_id is not None and _looks_like_a_big_task(action_records) \
+                        and _worth_learning_from(source, query, action_records, exchange_id):
                     workflow_capture.trigger_background_capture(exchange_id)
                     # Reflect on how the task went and remember what would make it
                     # faster/better next time (feeds app_memory + feedback memories).
@@ -1121,7 +1277,11 @@ def _run_loop(
         # (call, see result, decide next) and is unaffected.
         calls = response.tool_calls
         batch = None
-        if len(calls) > 1 and all(tool_parallel_safe(c.name) for c in calls):
+        # Calls the hand-coding guard refuses are answered without running;
+        # a turn containing one takes the serial path so each result lands in
+        # order.
+        refusals = {i: m for i, m in ((i, guard.check(c)) for i, c in enumerate(calls)) if m}
+        if len(calls) > 1 and not refusals and all(tool_parallel_safe(c.name) for c in calls):
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
             batch = _run_parallel(calls, source, on_tool_start, cancel_event, excluded)
@@ -1130,15 +1290,20 @@ def _run_loop(
             # Stop before executing/speaking the next tool if cancelled mid-turn.
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
-            if batch is None:
+            if _index in refusals:
+                _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
+                result, _duration_ms = refusals[_index], 0
+            elif batch is None:
                 _status(f"using tool: {call.name}({_preview(call.arguments, max_len=None)})")
                 if on_tool_start:
                     on_tool_start(call.name)
                 _t0 = time.monotonic()
                 result = _execute_call(call, cancel_event=cancel_event, excluded=excluded)
                 _duration_ms = int((time.monotonic() - _t0) * 1000)
+                guard.note(call)
             else:
                 result, _duration_ms = batch[_index]
+                guard.note(call)
             # get_tool_schema is bookkeeping, not a real action — don't record it.
             if call.name == "get_tool_schema":
                 unlocked_tools.update(call.arguments.get("tool_names") or [])
@@ -1206,6 +1371,10 @@ def _run_loop(
             )
             _status(f"stopping: {breaker.last[0]} repeated {breaker.count}× with identical results")
             break
+        _hand_note = guard.warning()
+        if _hand_note:
+            _status("note: hand-coding detected — nudging toward delegation")
+            messages.append(Message(role="user", content=_hand_note))
         if breaker.count >= _REPEAT_WARN_AT:
             messages.append(Message(role="user", content=(
                 f"You have now made the exact same call — {breaker.last[0]} with the same "

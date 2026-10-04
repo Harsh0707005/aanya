@@ -62,6 +62,20 @@ class Tool:
     # the server" message rather than degraded.
     runs_on: str = "server"  # "server" | "device" | "either"
     bridgeable: bool = False
+    # Parameter-name ALIASES: {wrong_name: canonical_name}. When a call arrives
+    # with an alias and not the canonical name, the registry renames it and
+    # runs the call, telling the model the right name in the result — instead
+    # of bouncing a working call for a spelling the schema does not use. For
+    # the names models actually reach for (file_path→path, id→task_id,
+    # q→query, instruction→prompt). Declared per tool, like parallel_safe:
+    # tools are auto-discovered, so the core cannot know them in advance.
+    aliases: dict | None = None
+    # REPAIR hook: called only when a call FAILS validation, with the raw
+    # arguments. May return (target_tool_name, new_arguments, note) to run a
+    # different-but-equivalent call instead (e.g. run_shell(timeout_seconds=…)
+    # really means terminal(action="run", …)), or None to let the validation
+    # error stand. The note is shown to the model so it learns the real shape.
+    repair: Callable[[dict], tuple | None] | None = None
 
     def schema(self) -> dict:
         """Canonical, provider-agnostic shape. Each adapter converts this to

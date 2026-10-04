@@ -448,20 +448,16 @@ def update_exchange_trace(exchange_id: int | None, trace: dict) -> None:
                 # Full REPLACE would wipe fields session.trace_payload()
                 # doesn't know about — preserve outbound + inbound file
                 # lists unless the caller set them explicitly.
-                need_preserve = (
-                    "attachments" not in trace or "user_attachments" not in trace
-                )
-                if need_preserve:
-                    cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
-                    row = cur.fetchone()
-                    existing = _trace_as_dict(row[0] if row else None)
-                    if "attachments" not in trace and existing.get("attachments"):
-                        trace = {**trace, "attachments": existing["attachments"]}
-                    if "user_attachments" not in trace and existing.get("user_attachments"):
-                        trace = {
-                            **trace,
-                            "user_attachments": existing["user_attachments"],
-                        }
+                # ...and not only the attachments: core.run() merges `usage`
+                # (per-run token/cache totals) before this fires, and this
+                # replace was silently dropping it. Every key the caller did
+                # not set is carried over; the caller's own keys win.
+                cur.execute("SELECT trace FROM exchanges WHERE id = %s", (exchange_id,))
+                row = cur.fetchone()
+                existing = _trace_as_dict(row[0] if row else None)
+                for key, value in existing.items():
+                    if key not in trace and value not in (None, "", [], {}):
+                        trace = {**trace, key: value}
                 payload = json.dumps(trace, ensure_ascii=False, default=str)
                 cur.execute(
                     "UPDATE exchanges SET trace = %s WHERE id = %s",

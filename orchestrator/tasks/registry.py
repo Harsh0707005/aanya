@@ -95,6 +95,11 @@ class Task:
     # background worker), "schedule" (a scheduled job) or "watcher" (a monitor
     # event). Normalised on the way in; an unknown/missing value is "task".
     source_kind: str = "task"
+    # What KIND of work this is: "general" or "code" (implementing/changing
+    # code in a repository). A code task runs core.run with profile="code",
+    # which makes the worker delegate the implementation to a coding agent
+    # instead of hand-editing files through the shell.
+    kind: str = "general"
     status: TaskStatus = TaskStatus.QUEUED
     result: str | None = None
     error: str | None = None
@@ -176,6 +181,7 @@ class TaskRegistry:
         request: str,
         conversation_id: str | None = None,
         source_kind: str = "task",
+        kind: str = "general",
     ) -> Task:
         with self._lock:
             task_id = f"t{next(self._counter)}"
@@ -185,6 +191,7 @@ class TaskRegistry:
                 request=request,
                 conversation_id=conversation_id,
                 source_kind=normalize_source_kind(source_kind),
+                kind=(kind or "general").strip().lower() if (kind or "").strip().lower() in ("code", "general") else "general",
             )
             self._tasks[task_id] = task
             return task

@@ -306,6 +306,7 @@ def _web_search(
 register(
     Tool(
         name="web_search",
+        aliases={'q': 'query', 'search': 'query', 'text': 'query'},
         description=(
             "Search the web. Returns search results with titles, snippets, and URLs. "
             "Google via SerpAPI when available; otherwise Google in aanya's own Chrome, then Brave, Bing, DuckDuckGo "

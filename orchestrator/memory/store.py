@@ -2,6 +2,7 @@ import contextlib
 import difflib
 import json
 import os
+import re
 import sys
 import threading
 
@@ -191,6 +192,44 @@ VALUES (1, 0)
 ON CONFLICT (id) DO NOTHING;
 """
 
+# ---------------- pgvector side tables (optional accelerator) ----------------
+# Nearest-neighbour retrieval used to load EVERY memory's FLOAT4[] embedding
+# into Python on every core.run (measured: ~7,959 rows, ~46 MB, 1.8s just to
+# fetch, ~3s for the whole semantic stage). pgvector turns that into one
+# indexed ORDER BY ... <=> ... LIMIT n query.
+#
+# Deliberately SIDE TABLES, not a new column on `memories`/`episodes`:
+#   * the existing `embedding FLOAT4[]` columns and every existing row stay
+#     byte-for-byte untouched (a hard constraint — memory must never be
+#     modified or lost by this), and the full-scan path keeps reading them;
+#   * state_sync copies `memories`/`episodes` to the EC2 server with
+#     SELECT * — the server has no pgvector, so a vector-typed column on those
+#     tables would break the push. state_sync's table list is explicit, so a
+#     table it has never heard of is simply never synced;
+#   * ON DELETE CASCADE keeps them consistent with the rows they shadow.
+# Everything here is conditional on the extension being installed: without it
+# the DO block is a no-op, `vector_available()` is False, and retrieval runs
+# exactly the pre-pgvector full-scan code.
+_VECTOR_DIM = 1536
+
+_VECTOR_SCHEMA = """
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
+        CREATE TABLE IF NOT EXISTS memory_vectors (
+            memory_id INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+            embedding vector(1536) NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS episode_vectors (
+            episode_id INTEGER PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,
+            embedding vector(1536) NOT NULL
+        );
+    END IF;
+END
+$$;
+"""
+
+
 
 # DDL guard: run the schema-migration block AT MOST ONCE per process, not on
 # every single connection.
@@ -288,6 +327,7 @@ def _ensure_schema(conn) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
+            cur.execute(_VECTOR_SCHEMA)
             # Per-user scoping foundation (application-layer only — see
             # user_scope.py's module docstring; RLS is explicit future
             # hardening). Purely additive: a fresh column on every one of
@@ -537,6 +577,7 @@ def insert_memory(
                 (type_, content, embedding, confidence, source_exchange_id, user_scope.stamp_user_id()),
             )
             new_id = cur.fetchone()[0]
+            _write_vector(cur, "memory_vectors", "memory_id", new_id, embedding)
         conn.commit()
         return new_id
     except Exception as exc:
@@ -573,6 +614,8 @@ def update_memory(memory_id: int, content: str, embedding: list[float]) -> bool:
                 (content, embedding, memory_id),
             )
             ok = cur.rowcount > 0
+            if ok:
+                _write_vector(cur, "memory_vectors", "memory_id", memory_id, embedding)
         conn.commit()
         return ok
     except Exception as exc:
@@ -691,6 +734,231 @@ def keyword_search(
 
 # ---------------- entity graph ----------------
 
+# ---------------------------------------------------------------------------
+# Entity canonicalisation.
+#
+# The graph accumulated dozens of near-duplicate entities for one thing
+# ("Ishita Master", "Ishita Rohit Master", "Ishita Master's PhD
+# defense deck", "Ishita PhD Defense Deck", ...) because extraction named
+# things slightly differently each batch and get_or_create_entity only matched
+# an exact lowercase name. Facts about one thing ended up split across many
+# rows, and retrieval showed several near-identical entity summaries.
+#
+# Two mechanisms, both additive: new names are matched against existing names
+# AND aliases after normalisation (possessives, punctuation, spacing), and an
+# entity can be MERGED into a canonical one — its memories/episodes/relations
+# are re-pointed, its name becomes an alias, and the row stays (merged_into
+# set) so nothing is deleted and old ids keep resolving.
+# ---------------------------------------------------------------------------
+_entity_merge_schema_ready = False
+_entity_merge_schema_lock = threading.Lock()
+
+
+def _ensure_entity_merge_column(conn) -> None:
+    global _entity_merge_schema_ready
+    if _entity_merge_schema_ready:
+        return
+    with _entity_merge_schema_lock:
+        if _entity_merge_schema_ready:
+            return
+        try:
+            with conn.cursor() as cur:
+                cur.execute("ALTER TABLE entities ADD COLUMN IF NOT EXISTS merged_into INTEGER")
+            conn.commit()
+            _entity_merge_schema_ready = True
+        except Exception:
+            conn.rollback()
+
+
+def normalize_entity_name(name: str) -> str:
+    """Case/punctuation/possessive-insensitive key: "Ishita Master's CV" and
+    "ishita master cv" share one key. Paths keep their slashes so two
+    different files never collide."""
+    text = (name or "").strip().lower()
+    text = re.sub(r"[’']s\b", "", text)          # possessives
+    text = re.sub(r"[^a-z0-9/]+", " ", text)       # punctuation -> space
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def find_entity_canonical(name: str) -> int | None:
+    """Resolve a name to an existing entity WITHOUT creating one: exact name,
+    an alias, or the same normalised key as a name/alias. Follows merged_into
+    so a name that was folded into a canonical entity resolves to the
+    survivor. None when nothing matches."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    key = normalize_entity_name(name)
+    if not key:
+        return None
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        _ensure_entity_merge_column(conn)
+        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT e.id, e.name, e.merged_into FROM entities e "
+                "LEFT JOIN entity_aliases a ON a.entity_id = e.id "
+                f"WHERE (lower(e.name) = lower(%s) OR lower(a.alias) = lower(%s)) AND {scope_sql} "
+                "ORDER BY (e.merged_into IS NOT NULL), e.id LIMIT 1",
+                (name, name, *scope_params),
+            )
+            row = cur.fetchone()
+            if row is None:
+                # Normalised match: compare keys in Python (small table, no
+                # expression index needed).
+                cur.execute(
+                    "SELECT e.id, e.name, e.merged_into FROM entities e "
+                    f"WHERE {scope_sql} AND e.merged_into IS NULL",
+                    (*scope_params,),
+                )
+                for eid, ename, merged in cur.fetchall():
+                    if normalize_entity_name(ename) == key:
+                        row = (eid, ename, merged)
+                        break
+            if row is None:
+                # alias keys
+                cur.execute(
+                    "SELECT a.entity_id, a.alias, e.merged_into FROM entity_aliases a "
+                    f"JOIN entities e ON e.id = a.entity_id WHERE {scope_sql}",
+                    (*scope_params,),
+                )
+                for eid, alias, merged in cur.fetchall():
+                    if normalize_entity_name(alias) == key:
+                        row = (eid, alias, merged)
+                        break
+            if row is None:
+                return None
+            eid, _n, merged = row
+            hops = 0
+            while merged is not None and hops < 5:
+                cur.execute("SELECT id, merged_into FROM entities WHERE id = %s", (merged,))
+                nxt = cur.fetchone()
+                if nxt is None:
+                    break
+                eid, merged = nxt
+                hops += 1
+            return eid
+    except Exception as exc:
+        print(f"[orchestrator] warning: find_entity_canonical failed: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def merge_entities(keep_id: int, dup_ids: list[int]) -> int:
+    """Fold `dup_ids` into `keep_id`: re-point memory links, episode links and
+    relations; keep each duplicate's name and aliases as aliases of the
+    survivor; keep the longest non-empty summary; mark the duplicates
+    merged_into=keep_id (rows are kept, never deleted). Returns how many were
+    merged."""
+    dup_ids = [int(d) for d in dup_ids if d and int(d) != int(keep_id)]
+    if not dup_ids:
+        return 0
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        _ensure_entity_merge_column(conn)
+        merged = 0
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, name, summary FROM entities WHERE id = %s", (keep_id,))
+            keep = cur.fetchone()
+            if keep is None:
+                return 0
+            best_summary = keep[2] or ""
+            for d in dup_ids:
+                cur.execute("SELECT name, summary FROM entities WHERE id = %s AND merged_into IS NULL", (d,))
+                row = cur.fetchone()
+                if row is None:
+                    continue
+                dname, dsummary = row
+                cur.execute(
+                    "INSERT INTO memory_entities (memory_id, entity_id) "
+                    "SELECT memory_id, %s FROM memory_entities WHERE entity_id = %s "
+                    "ON CONFLICT DO NOTHING",
+                    (keep_id, d),
+                )
+                cur.execute("DELETE FROM memory_entities WHERE entity_id = %s", (d,))
+                cur.execute(
+                    "INSERT INTO episode_entities (episode_id, entity_id) "
+                    "SELECT episode_id, %s FROM episode_entities WHERE entity_id = %s "
+                    "ON CONFLICT DO NOTHING",
+                    (keep_id, d),
+                )
+                cur.execute("DELETE FROM episode_entities WHERE entity_id = %s", (d,))
+                cur.execute(
+                    "INSERT INTO relations (from_entity_id, to_entity_id, kind, user_id) "
+                    "SELECT %s, to_entity_id, kind, user_id FROM relations "
+                    "WHERE from_entity_id = %s AND to_entity_id <> %s ON CONFLICT DO NOTHING",
+                    (keep_id, d, keep_id),
+                )
+                cur.execute(
+                    "INSERT INTO relations (from_entity_id, to_entity_id, kind, user_id) "
+                    "SELECT from_entity_id, %s, kind, user_id FROM relations "
+                    "WHERE to_entity_id = %s AND from_entity_id <> %s ON CONFLICT DO NOTHING",
+                    (keep_id, d, keep_id),
+                )
+                cur.execute("DELETE FROM relations WHERE from_entity_id = %s OR to_entity_id = %s", (d, d))
+                # the duplicate's aliases and its own name become aliases of the survivor
+                cur.execute("UPDATE entity_aliases SET entity_id = %s WHERE entity_id = %s "
+                            "AND lower(alias) NOT IN (SELECT lower(alias) FROM entity_aliases WHERE entity_id = %s)",
+                            (keep_id, d, keep_id))
+                cur.execute("DELETE FROM entity_aliases WHERE entity_id = %s", (d,))
+                cur.execute(
+                    "INSERT INTO entity_aliases (entity_id, alias) VALUES (%s, %s) ON CONFLICT (lower(alias)) DO NOTHING",
+                    (keep_id, dname),
+                )
+                if dsummary and len(dsummary) > len(best_summary):
+                    best_summary = dsummary
+                cur.execute("UPDATE entities SET merged_into = %s, updated_at = now() WHERE id = %s", (keep_id, d))
+                merged += 1
+            if best_summary and best_summary != (keep[2] or ""):
+                cur.execute("UPDATE entities SET summary = %s, updated_at = now() WHERE id = %s", (best_summary, keep_id))
+        conn.commit()
+        return merged
+    except Exception as exc:
+        print(f"[orchestrator] warning: merge_entities failed: {exc}", file=sys.stderr)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return 0
+    finally:
+        conn.close()
+
+
+def all_entity_names() -> list[dict]:
+    """Every live (unmerged) entity's id/name/type plus its aliases — for the
+    cleanup pass that groups duplicates."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        _ensure_entity_merge_column(conn)
+        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT e.id, e.name, e.type, e.summary, "
+                "(SELECT count(*) FROM memory_entities me WHERE me.entity_id = e.id) AS n_mem, "
+                "COALESCE((SELECT array_agg(a.alias) FROM entity_aliases a WHERE a.entity_id = e.id), '{}') "
+                f"FROM entities e WHERE e.merged_into IS NULL AND {scope_sql} ORDER BY e.id",
+                (*scope_params,),
+            )
+            return [
+                {"id": r[0], "name": r[1], "type": r[2], "summary": r[3] or "", "memories": r[4],
+                 "aliases": list(r[5] or [])}
+                for r in cur.fetchall()
+            ]
+    except Exception as exc:
+        print(f"[orchestrator] warning: all_entity_names failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
 def get_or_create_entity(name: str, type_: str = "thing") -> int | None:
     """Resolve a canonical entity by name (case-insensitive), creating it if
     new. Returns its id. Lookup and create are both scoped to the effective
@@ -698,6 +966,11 @@ def get_or_create_entity(name: str, type_: str = "thing") -> int | None:
     name = (name or "").strip()
     if not name:
         return None
+    # Name, alias, or normalised-key match (and merged duplicates follow their
+    # survivor) BEFORE creating anything — see "Entity canonicalisation".
+    canonical = find_entity_canonical(name)
+    if canonical is not None:
+        return canonical
     conn = _connect()
     if conn is None:
         return None
@@ -812,6 +1085,7 @@ def resolve_entities(text: str) -> list[dict]:
     if conn is None:
         return []
     try:
+        _ensure_entity_merge_column(conn)
         # Scope the entity row (not the alias) — aliases have no user_id.
         scope_sql, scope_params = user_scope.scope_clause("e.user_id")
         with conn.cursor() as cur:
@@ -819,7 +1093,7 @@ def resolve_entities(text: str) -> list[dict]:
                 "SELECT DISTINCT e.id, e.name, e.type, e.summary FROM entities e "
                 "LEFT JOIN entity_aliases a ON a.entity_id = e.id "
                 "WHERE (position(lower(e.name) in %s) > 0 OR position(lower(a.alias) in %s) > 0) "
-                f"AND {scope_sql} "
+                f"AND e.merged_into IS NULL AND {scope_sql} "
                 "ORDER BY 1",
                 (text, text, *scope_params),
             )
@@ -943,11 +1217,12 @@ def entity_summaries(entity_ids: list[int]) -> list[dict]:
     if conn is None:
         return []
     try:
+        _ensure_entity_merge_column(conn)
         scope_sql, scope_params = user_scope.scope_clause("user_id")
         with conn.cursor() as cur:
             cur.execute(
                 f"SELECT id, name, type, summary FROM entities "
-                f"WHERE id = ANY(%s) AND summary <> '' AND {scope_sql}",
+                f"WHERE id = ANY(%s) AND summary <> '' AND merged_into IS NULL AND {scope_sql}",
                 (list(entity_ids), *scope_params),
             )
             rows = cur.fetchall()
@@ -977,7 +1252,7 @@ def exchanges_since_marker() -> tuple[list[dict], int]:
             row = cur.fetchone()
             marker = row[0] if row else 0
             cur.execute(
-                "SELECT id, query, response, user_id FROM exchanges WHERE id > %s "
+                "SELECT id, query, response, user_id, source FROM exchanges WHERE id > %s "
                 "AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') ORDER BY id",
                 (marker,),
             )
@@ -986,7 +1261,7 @@ def exchanges_since_marker() -> tuple[list[dict], int]:
             return [], marker
         max_id = max(r[0] for r in rows)
         return [
-            {"id": r[0], "query": r[1], "response": r[2], "user_id": r[3]}
+            {"id": r[0], "query": r[1], "response": r[2], "user_id": r[3], "source": r[4]}
             for r in rows
         ], max_id
     except Exception as exc:
@@ -1438,6 +1713,7 @@ def insert_episode(title, narrative, outcome, embedding, entity_ids, started_at,
                  user_scope.stamp_user_id()),
             )
             eid = cur.fetchone()[0]
+            _write_vector(cur, "episode_vectors", "episode_id", eid, embedding)
             for ent in entity_ids or []:
                 cur.execute(
                     "INSERT INTO episode_entities (episode_id, entity_id) VALUES (%s, %s) "
@@ -1679,5 +1955,232 @@ def clear_all() -> tuple[int, int] | None:
     except Exception as exc:
         print(f"[orchestrator] warning: failed to clear exchanges/memories: {exc}", file=sys.stderr)
         return None
+    finally:
+        conn.close()
+
+
+# ---------------- pgvector nearest-neighbour access ----------------
+
+# Per-process cache: whether the extension + side tables exist here. Re-checked
+# every few minutes so installing pgvector later is picked up without a restart.
+_vector_state = {"available": None, "checked_at": 0.0, "ensured_at": 0.0}
+_VECTOR_RECHECK_SECONDS = 300.0
+_VECTOR_CATCHUP_SECONDS = 600.0
+
+
+def vector_available() -> bool:
+    """True when pgvector is installed in THIS database and the side tables
+    exist. False on the server (no extension), with no DB, or on any error —
+    callers then take the full-scan path, which is today's behaviour."""
+    import time as _time
+    now = _time.monotonic()
+    st = _vector_state
+    if st["available"] is not None and now - st["checked_at"] < _VECTOR_RECHECK_SECONDS:
+        return st["available"]
+    ok = False
+    conn = _connect()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT (SELECT 1 FROM pg_extension WHERE extname = 'vector') IS NOT NULL "
+                    "AND to_regclass('memory_vectors') IS NOT NULL "
+                    "AND to_regclass('episode_vectors') IS NOT NULL"
+                )
+                ok = bool(cur.fetchone()[0])
+        except Exception:
+            ok = False
+        finally:
+            conn.close()
+    st["available"] = ok
+    st["checked_at"] = now
+    return ok
+
+
+def _vec_literal(embedding) -> str | None:
+    """pgvector's text input form, '[x,y,...]'. None when the embedding is not
+    the indexed dimension (e.g. a row from a different embeddings model)."""
+    if not embedding or len(embedding) != _VECTOR_DIM:
+        return None
+    return "[" + ",".join(repr(float(x)) for x in embedding) + "]"
+
+
+def _write_vector(cur, table: str, key_col: str, row_id: int, embedding) -> None:
+    """Dual-write one row's embedding into its side table, inside the caller's
+    transaction. Guarded by a SAVEPOINT so a failure here (extension missing
+    after the flag went stale, wrong dimension, anything) can never abort the
+    memory/episode write it rides along with."""
+    lit = _vec_literal(embedding)
+    if lit is None or not vector_available():
+        return
+    try:
+        cur.execute("SAVEPOINT aanya_vec")
+        cur.execute(
+            f"INSERT INTO {table} ({key_col}, embedding) VALUES (%s, %s::vector) "
+            f"ON CONFLICT ({key_col}) DO UPDATE SET embedding = EXCLUDED.embedding",
+            (row_id, lit),
+        )
+        cur.execute("RELEASE SAVEPOINT aanya_vec")
+    except Exception as exc:
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT aanya_vec")
+        except Exception:
+            pass
+        print(f"[orchestrator] warning: vector dual-write skipped: {exc}", file=sys.stderr)
+
+
+def backfill_vectors(force: bool = False) -> dict:
+    """Populate the side tables from rows that have no vector yet, then make
+    sure the HNSW indexes exist. The ONLY write this ever performs on existing
+    data is INSERTing into the side tables (`memories`/`episodes` are read).
+    Idempotent and cheap once caught up (an anti-join over ~9k ids), so it
+    runs lazily from the first nearest-neighbour query of a process and again
+    every few minutes — which also picks up rows state_sync pulled in from
+    the server, since those arrive without a vector. Returns the counts."""
+    import time as _time
+    st = _vector_state
+    now = _time.monotonic()
+    if not force and now - st["ensured_at"] < _VECTOR_CATCHUP_SECONDS:
+        return {"memories": 0, "episodes": 0, "skipped": True}
+    if not vector_available():
+        return {"memories": 0, "episodes": 0, "skipped": True}
+    conn = _connect()
+    if conn is None:
+        return {"memories": 0, "episodes": 0, "skipped": True}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO memory_vectors (memory_id, embedding) "
+                "SELECT m.id, m.embedding::vector FROM memories m "
+                "WHERE array_length(m.embedding, 1) = %s "
+                "  AND NOT EXISTS (SELECT 1 FROM memory_vectors v WHERE v.memory_id = m.id) "
+                "ON CONFLICT (memory_id) DO NOTHING",
+                (_VECTOR_DIM,),
+            )
+            n_mem = cur.rowcount
+            cur.execute(
+                "INSERT INTO episode_vectors (episode_id, embedding) "
+                "SELECT e.id, e.embedding::vector FROM episodes e "
+                "WHERE e.embedding IS NOT NULL AND array_length(e.embedding, 1) = %s "
+                "  AND NOT EXISTS (SELECT 1 FROM episode_vectors v WHERE v.episode_id = e.id) "
+                "ON CONFLICT (episode_id) DO NOTHING",
+                (_VECTOR_DIM,),
+            )
+            n_ep = cur.rowcount
+            # Indexes are created AFTER the bulk load on purpose: building HNSW
+            # over an already-populated table is far faster than inserting
+            # thousands of rows one by one into an existing graph.
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS memory_vectors_hnsw_idx "
+                "ON memory_vectors USING hnsw (embedding vector_cosine_ops)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS episode_vectors_hnsw_idx "
+                "ON episode_vectors USING hnsw (embedding vector_cosine_ops)"
+            )
+        conn.commit()
+        st["ensured_at"] = now
+        return {"memories": n_mem, "episodes": n_ep, "skipped": False}
+    except Exception as exc:
+        print(f"[orchestrator] warning: vector backfill failed: {exc}", file=sys.stderr)
+        return {"memories": 0, "episodes": 0, "skipped": True, "error": str(exc)}
+    finally:
+        conn.close()
+
+
+def _hnsw_session_settings(cur, ef_search: int) -> None:
+    """Transaction-local HNSW tuning. SET LOCAL cannot take a bound parameter,
+    so this goes through set_config(..., is_local=true). ef_search above the
+    LIMIT plus iterative scanning (pgvector >= 0.8) keep a filtered query —
+    superseded/archived rows removed by the WHERE clause — from returning
+    fewer live rows than asked for."""
+    cur.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(int(ef_search)),))
+    try:
+        cur.execute("SAVEPOINT aanya_hnsw")
+        cur.execute("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
+        cur.execute("RELEASE SAVEPOINT aanya_hnsw")
+    except Exception:
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT aanya_hnsw")
+        except Exception:
+            pass  # pgvector < 0.8: plain scan is still correct, just less exhaustive
+
+
+def nearest_memories(
+    q_emb,
+    limit: int = 150,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+) -> list[dict]:
+    """The `limit` memories closest to `q_emb` by cosine, via the HNSW index,
+    with the SAME visibility filters as all_memories() (user scope, superseded,
+    expiry, archived). Each dict has the all_memories() shape plus 'cosine'.
+    Empty when pgvector is unavailable — callers fall back to the full scan."""
+    lit = _vec_literal(q_emb)
+    if lit is None or not vector_available():
+        return []
+    backfill_vectors()
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        where, where_params = _memory_where(include_superseded, include_archived)
+        cols = ", ".join("m." + c for c in _MEMORY_COLS_LIST)
+        with conn.cursor() as cur:
+            # Filtered ANN: ask the index for more than `limit` and let it keep
+            # scanning when the WHERE clause removes candidates, so hidden
+            # (superseded/archived) rows never shrink the live pool.
+            _hnsw_session_settings(cur, max(100, min(1000, limit * 3)))
+            cur.execute(
+                f"SELECT {cols}, 1 - (v.embedding <=> %s::vector) AS cosine "
+                f"FROM memory_vectors v JOIN memories m ON m.id = v.memory_id"
+                f"{where} ORDER BY v.embedding <=> %s::vector LIMIT %s",
+                (lit, *where_params, lit, int(limit)),
+            )
+            rows = cur.fetchall()
+        conn.commit()
+        out = []
+        for r in rows:
+            m = _row_to_memory(r[:-1])
+            m["cosine"] = float(r[-1])
+            out.append(m)
+        return out
+    except Exception as exc:
+        print(f"[orchestrator] warning: vector memory search failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def nearest_episodes(q_emb, limit: int = 20) -> list[dict]:
+    """Same as nearest_memories, for episodes (all_episodes() shape + 'cosine')."""
+    lit = _vec_literal(q_emb)
+    if lit is None or not vector_available():
+        return []
+    backfill_vectors()
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        scope_sql, scope_params = user_scope.scope_clause("e.user_id")
+        with conn.cursor() as cur:
+            _hnsw_session_settings(cur, max(100, limit * 3))
+            cur.execute(
+                "SELECT e.id, e.title, e.narrative, e.outcome, e.embedding, e.created_at, "
+                "1 - (v.embedding <=> %s::vector) AS cosine "
+                "FROM episode_vectors v JOIN episodes e ON e.id = v.episode_id "
+                f"WHERE {scope_sql} ORDER BY v.embedding <=> %s::vector LIMIT %s",
+                (lit, *scope_params, lit, int(limit)),
+            )
+            rows = cur.fetchall()
+        conn.commit()
+        return [
+            {"id": r[0], "title": r[1], "narrative": r[2], "outcome": r[3],
+             "embedding": r[4], "created_at": r[5], "cosine": float(r[6])}
+            for r in rows
+        ]
+    except Exception as exc:
+        print(f"[orchestrator] warning: vector episode search failed: {exc}", file=sys.stderr)
+        return []
     finally:
         conn.close()

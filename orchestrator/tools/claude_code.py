@@ -323,6 +323,7 @@ def _claude_code_locked(
 register(
     Tool(
         name="claude_code",
+        aliases={'instruction': 'prompt', 'task': 'prompt', 'request': 'prompt', 'cwd': 'workspace', 'path': 'workspace'},
         description=(
             "Delegate a technical/dev task to Claude Code (Anthropic's coding agent) running "
             "headless on this machine, INSTEAD of Cursor. Same capabilities and autonomy as "

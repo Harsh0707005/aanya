@@ -180,10 +180,38 @@ def retrieve(
     corrections/confirmed-approaches ("feedback"-type memories) when the
     caller is about to act rather than just converse.
     """
-    all_mem = store.all_memories(include_superseded=include_superseded, include_archived=include_archived)
-    if not all_mem:
-        return []
-    by_id = {m["id"]: m for m in all_mem}
+    if q_emb is None:
+        q_emb = embed(query)
+
+    # Two ways to get the semantic candidates. With pgvector present, ask the
+    # HNSW index for the top-_CANDIDATE_POOL by cosine — one indexed query
+    # instead of shipping every embedding into Python (that full load alone
+    # measured 1.8s at ~8k memories, and it grows with every memory). Without
+    # it (the server, or before the extension is installed) do exactly what
+    # this function always did: load everything and score it here.
+    by_id: dict[int, dict] = {}
+    cosine: dict[int, float] = {}
+    semantic_ranked: list[int] = []
+    use_vectors = q_emb is not None and store.vector_available()
+    if use_vectors:
+        near = store.nearest_memories(
+            q_emb, limit=_CANDIDATE_POOL,
+            include_superseded=include_superseded, include_archived=include_archived,
+        )
+        for m in near:
+            by_id[m["id"]] = m
+            cosine[m["id"]] = m["cosine"]
+        semantic_ranked = [m["id"] for m in near]  # already distance-ordered
+        if not near:
+            # The index answered nothing (transient DB error, or a side table
+            # that is empty because backfill hasn't run yet). Never let that
+            # silently degrade recall — take the full-scan path for this call.
+            use_vectors = False
+    if not use_vectors:
+        all_mem = store.all_memories(include_superseded=include_superseded, include_archived=include_archived)
+        if not all_mem:
+            return []
+        by_id = {m["id"]: m for m in all_mem}
 
     # --- signal: entity graph (seeds stage-1 AND is force-included later) ---
     entity_hits: set[int] = set()
@@ -196,11 +224,10 @@ def retrieve(
             by_id.setdefault(m["id"], m)
             entity_hits.add(m["id"])
 
-    # --- signal: semantic (raw cosine over EVERY current memory) ---
-    if q_emb is None:
-        q_emb = embed(query)
-    cosine = _cosine_scores(q_emb, by_id) if q_emb is not None else {}
-    semantic_ranked = [mid for mid, _ in sorted(cosine.items(), key=lambda kv: kv[1], reverse=True)]
+    # --- signal: semantic (raw cosine) ---
+    if not use_vectors:
+        cosine = _cosine_scores(q_emb, by_id) if q_emb is not None else {}
+        semantic_ranked = [mid for mid, _ in sorted(cosine.items(), key=lambda kv: kv[1], reverse=True)]
 
     # --- signal: keyword (already rank-ordered by Postgres) ---
     kw_rows = store.keyword_search(
@@ -211,6 +238,13 @@ def retrieve(
         by_id.setdefault(m["id"], m)
     keyword_ranked = [m["id"] for m in kw_rows]
     text_rank_map = {m["id"]: m.get("text_rank", 0.0) for m in kw_rows}
+    if use_vectors:
+        # Entity-graph / keyword candidates the index didn't rank still carry
+        # their FLOAT4[] embedding — score only those few here, so the 0.3
+        # relevance gate and the rerank see the same cosine either way.
+        missing = {mid: m for mid, m in by_id.items() if mid not in cosine}
+        if missing:
+            cosine.update(_cosine_scores(q_emb, missing))
 
     # --- stage 1: RRF-fuse the three ranked lists into a candidate pool ---
     rrf_scores = _rrf_fuse([semantic_ranked[:_CANDIDATE_POOL], keyword_ranked, list(entity_hits)])
@@ -273,20 +307,34 @@ def relevant_episodes(
     `q_emb` is accepted so the caller can reuse an embedding it already has —
     see `retrieve`.
     """
-    episodes = store.all_episodes()
-    if not episodes:
-        return []
-    seed_ids = {e["id"] for e in (seed_entities or [])}
-    entity_eps = {e["id"] for e in store.episodes_for_entities(list(seed_ids))} if seed_ids else set()
-
     if q_emb is None:
         q_emb = embed(query)
+    seed_ids = {e["id"] for e in (seed_entities or [])}
+    entity_ep_rows = store.episodes_for_entities(list(seed_ids)) if seed_ids else []
+    entity_eps = {e["id"] for e in entity_ep_rows}
+
+    # Same split as retrieve(): indexed top-N when pgvector is present (plus
+    # the entity-linked episodes, which are force-considered), full scan
+    # otherwise. 20 nearest is far more than the 0.35 floor ever admits.
+    if q_emb is not None and store.vector_available():
+        near = store.nearest_episodes(q_emb, limit=20)
+        episodes = {ep["id"]: ep for ep in near}
+        for ep in entity_ep_rows:
+            episodes.setdefault(ep["id"], ep)
+        episodes = list(episodes.values())
+    else:
+        episodes = store.all_episodes()
+    if not episodes:
+        return []
+
     scored = []
     q = np.asarray(q_emb, dtype=np.float32) if q_emb is not None else None
     qn = np.linalg.norm(q) if q is not None else 0.0
     for ep in episodes:
         sem = 0.0
-        if qn > 0 and ep.get("embedding"):
+        if "cosine" in ep:
+            sem = float(ep["cosine"])
+        elif qn > 0 and ep.get("embedding"):
             v = np.asarray(ep["embedding"], dtype=np.float32)
             vn = np.linalg.norm(v)
             if vn > 0:
