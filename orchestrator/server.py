@@ -20,6 +20,11 @@ Endpoints:
     GET  /schedules       — scheduled jobs
     GET  /monitors        — aanya's monitors (the watchers system) + counts
     GET  /monitors/{id}   — one monitor and its newest events
+    GET  /connectors      — every integration, its live status, and how to connect it
+    POST /connectors/{id}/auth/start    — begin a paste-back browser sign-in
+    POST /connectors/{id}/auth/complete — finish that sign-in with the pasted URL
+    POST /connectors/{id}/credentials   — set declared env credentials
+    POST /connectors/{id}/disconnect    — drop one account's cached session
     GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
     POST /settings/coding-concurrency — update that limit
     GET  /conversations           — list durable chat threads (see pwa.py)
@@ -76,7 +81,7 @@ from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, ui, user_scope, ws_hub
+from . import activity, auth_store, coding_concurrency, connectors as connectors_api, device_link, inflight, pending_turns, ui, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -2043,6 +2048,93 @@ def device_unregister(
     uid = str(resolved.user_id)
     removed = device_registry.unregister(uid, payload.device_id)
     return {"ok": True, "removed": removed}
+
+
+def _connector_payload(request_body: bytes, *, allow_empty: bool) -> dict:
+    """Parse a connector POST body into an object.
+
+    FastAPI's default validation answers a bad body with 422. These routes
+    promise 400, and an empty body is a valid "start with the default
+    account" on auth/start.
+    """
+    if not request_body or not request_body.strip():
+        if allow_empty:
+            return {}
+        raise connectors_api.ConnectorError(400, "malformed body")
+    try:
+        payload = json.loads(request_body)
+    except json.JSONDecodeError:
+        raise connectors_api.ConnectorError(400, "malformed body")
+    if not isinstance(payload, dict):
+        raise connectors_api.ConnectorError(400, "malformed body")
+    return payload
+
+
+def _connector_http(exc: connectors_api.ConnectorError) -> HTTPException:
+    return HTTPException(status_code=exc.status, detail=exc.message)
+
+
+@app.get("/connectors", dependencies=[Depends(_require_auth)])
+def connectors_list() -> dict:
+    """Every integration and whether it is usable right now.
+
+    Status is computed per connector with a deadline, so one slow upstream
+    cannot hold the tab. The list itself never raises.
+    """
+    return connectors_api.list_connectors()
+
+
+@app.post("/connectors/{connector_id}/auth/start", dependencies=[Depends(_require_auth)])
+async def connectors_auth_start(connector_id: str, request: Request) -> dict:
+    try:
+        payload = _connector_payload(await request.body(), allow_empty=True)
+        account = payload.get("account_name")
+        if account is not None and not isinstance(account, str):
+            raise connectors_api.ConnectorError(400, "malformed body")
+        return connectors_api.start_auth(connector_id, account)
+    except connectors_api.ConnectorError as exc:
+        raise _connector_http(exc) from exc
+
+
+@app.post("/connectors/{connector_id}/auth/complete", dependencies=[Depends(_require_auth)])
+async def connectors_auth_complete(connector_id: str, request: Request) -> dict:
+    try:
+        payload = _connector_payload(await request.body(), allow_empty=False)
+        callback = payload.get("callback")
+        account = payload.get("account_name")
+        if account is not None and not isinstance(account, str):
+            raise connectors_api.ConnectorError(400, "malformed body")
+        if callback is not None and not isinstance(callback, str):
+            raise connectors_api.ConnectorError(400, "malformed body")
+        return connectors_api.complete_auth(connector_id, callback, account)
+    except connectors_api.ConnectorError as exc:
+        raise _connector_http(exc) from exc
+
+
+@app.post("/connectors/{connector_id}/credentials", dependencies=[Depends(_require_auth)])
+async def connectors_set_credentials(connector_id: str, request: Request) -> dict:
+    try:
+        payload = _connector_payload(await request.body(), allow_empty=False)
+        values = payload.get("values")
+        if not isinstance(values, dict):
+            raise connectors_api.ConnectorError(400, "malformed body")
+        return connectors_api.set_credentials(connector_id, values)
+    except connectors_api.ConnectorError as exc:
+        raise _connector_http(exc) from exc
+    except Exception as exc:  # noqa: BLE001 — a failed write must not echo the value
+        raise HTTPException(status_code=502, detail="could not save credentials") from exc
+
+
+@app.post("/connectors/{connector_id}/disconnect", dependencies=[Depends(_require_auth)])
+async def connectors_disconnect(connector_id: str, request: Request) -> dict:
+    try:
+        payload = _connector_payload(await request.body(), allow_empty=False)
+        account = payload.get("account_name")
+        if account is not None and not isinstance(account, str):
+            raise connectors_api.ConnectorError(400, "malformed body")
+        return connectors_api.disconnect(connector_id, account)
+    except connectors_api.ConnectorError as exc:
+        raise _connector_http(exc) from exc
 
 
 @app.exception_handler(HTTPException)
