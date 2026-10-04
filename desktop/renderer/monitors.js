@@ -3,9 +3,9 @@
  * aanya's scheduled monitors (internally: the WATCHERS system) used to leak
  * their results into normal conversations. This file gives them their own
  * surface: a sidebar entry above the conversation filter, a list of every
- * monitor styled like the conversation rows, and — on opening one — a timeline
- * of its runs, each with a friendly relative time AND an absolute timestamp,
- * and an explicit FOUND SOMETHING vs NOTHING NEW distinction.
+ * monitor styled like the conversation rows, and — on opening one — a
+ * timeline of its runs, each with a friendly relative time AND an absolute
+ * timestamp, and a quiet FOUND vs NOTHING NEW distinction.
  *
  * Self-contained by design: it injects its own CSS and DOM, talks to the
  * server ONLY through window.aanya.apiRequest (so session/token handling is
@@ -20,6 +20,16 @@
  * element first and, when the page's CSP refuses it, appends the same rules to
  * an accessible same-origin stylesheet with CSSStyleSheet.insertRule (CSSOM
  * manipulation is not an inline-style source, so CSP permits it).
+ *
+ * NOTE ON DISMISSAL (see wireDelegation): clicking a conversation has to take
+ * the surface away. The obvious BUBBLE-phase document listener does NOT work
+ * here, and the reason is not stopPropagation — app.js's own .convo-item
+ * handler runs FIRST and calls openConversation() → renderConvoList(), which
+ * replaces the list's innerHTML, so by the time a bubble listener runs the
+ * clicked row is DETACHED and `e.target.closest('#convo-list .convo-item')` is
+ * null. The handler therefore matches against composedPath() (snapshotted at
+ * dispatch time, so it still holds the original row and #convo-list) and runs
+ * in the CAPTURE phase, before app.js can tear the row down.
  */
 (function () {
   'use strict';
@@ -33,6 +43,7 @@
   var NAV_ID = 'aanya-mon-nav';
   var NAV_ITEM_ID = 'aanya-mon-nav-item';
   var STYLE_ID = 'aanya-monitors-style';
+  var OPEN_CLASS = 'aanya-mon-open';   // on #app, while the surface is up
 
   var TICK_MS = 30000;      // relative-time refresh, ONLY while the view is open
   var FETCH_TIMEOUT_MS = 12000;
@@ -216,6 +227,11 @@
   }
 
   // ── CSS ────────────────────────────────────────────────────────────────
+  //
+  // Restraint is the point. Tokens only (styles.css owns the palette, both
+  // themes); no filled amber pills, no coloured left borders on every card, no
+  // boxed stat tiles. One small accent dot carries the found/nothing-new
+  // distinction and everything else is quiet type on --panel.
 
   var CSS = [
     /* ── sidebar entry (sits above the conversation filter) ── */
@@ -259,9 +275,17 @@
     '.mon-sidebar-toggle{display:none;}',
     '#app.sidebar-collapsed .mon-head .mon-sidebar-toggle{display:grid;}',
 
-    /* ── body / column ── */
-    '.mon-body{flex:1;min-height:0;overflow-y:auto;padding:14px 16px 40px;}',
-    '.mon-inner{max-width:720px;margin:0 auto;}',
+    /* ── body: the surface spans sidebar → right edge; the content uses that
+          whole width (it used to be a centred 720px column). ── */
+    '.mon-body{flex:1;min-height:0;overflow-y:auto;padding:18px 26px 48px;}',
+    '.mon-inner{max-width:none;margin:0;}',
+
+    /* While the surface is up, no conversation row may still read as selected —
+       the Monitors nav row is the active one. app.js owns `.convo-item.active`,
+       so it is neutralised here rather than by touching styles.css. */
+    '#app.aanya-mon-open #convo-list .convo-item.active{background:transparent;}',
+    '#app.aanya-mon-open #convo-list .convo-item.active::before{transform:scaleY(0);}',
+    '#app.aanya-mon-open #convo-list .convo-item.active .ci-title{color:var(--text-dim);font-weight:400;}',
 
     /* ── list rows (mirrors .convo-item) ── */
     '.mon-row{position:relative;display:flex;align-items:center;gap:12px;width:100%;text-align:left;',
@@ -287,60 +311,60 @@
     '.mon-dot.is-stopped{background:var(--text-faint);}',
     '.mon-dot.is-error{background:var(--danger);box-shadow:0 0 0 3px var(--danger-soft);}',
 
-    /* ── detail: monitor card ── */
-    '.mon-back{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px 0 4px;margin:0 0 12px -4px;',
+    /* ── detail: summary aside (left) + run timeline (right), so a wide
+          window is used deliberately instead of a narrow centred column. ── */
+    '.mon-back{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px 0 4px;margin:0 0 14px -4px;',
     'border-radius:8px;font-size:12px;color:var(--text-dim);}',
     '.mon-back:hover{background:var(--hover);color:var(--text);}',
-    '.mon-card{border:1px solid var(--line);background:var(--panel);border-radius:var(--r-lg);padding:16px 16px 14px;',
-    'margin-bottom:22px;}',
+    '.mon-detail{display:grid;grid-template-columns:minmax(260px,320px) minmax(0,1fr);gap:26px;align-items:start;}',
+    '.mon-aside{position:sticky;top:0;}',
+    '@media (max-width:1120px){.mon-detail{grid-template-columns:minmax(0,1fr);gap:18px;}',
+    '.mon-aside{position:static;}}',
+    '.mon-card{border:1px solid var(--line);background:var(--panel);border-radius:var(--r-lg);padding:16px;}',
     '.mon-card-head{display:flex;align-items:center;gap:12px;}',
     '.mon-card-head .mon-row-icon{width:38px;height:38px;border-radius:12px;}',
     '.mon-card-titles{flex:1;min-width:0;}',
-    '.mon-card-name{font-family:var(--font-display);font-size:17px;font-weight:500;color:var(--text);margin:0;',
-    'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+    '.mon-card-name{font-family:var(--font-display);font-size:16.5px;font-weight:500;color:var(--text);margin:0;',
+    'line-height:1.25;}',
     '.mon-card-meta{display:flex;align-items:center;gap:7px;margin-top:5px;font-size:11.5px;color:var(--text-faint);',
     'flex-wrap:wrap;}',
-    '.mon-stat-row{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;}',
-    '.mon-stat{flex:1;min-width:120px;background:var(--panel-2);border:1px solid var(--line-soft);border-radius:12px;',
-    'padding:9px 11px;}',
-    '.mon-stat-n{display:block;font-size:15px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums;}',
-    '.mon-stat-l{display:block;font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--text-faint);',
-    'margin-top:2px;}',
-    '.mon-notice{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.45;color:var(--warn);background:var(--brand-soft);border:1px solid var(--brand-line);border-radius:10px;padding:9px 11px;margin-bottom:12px;}',
-    '.mon-notice svg{flex-shrink:0;margin-top:1px;}',
+    /* facts, not tiles: a single quiet line per value */
+    '.mon-facts{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:15px;padding-top:14px;',
+    'border-top:1px solid var(--line-soft);}',
+    '.mon-fact{display:flex;align-items:baseline;gap:6px;min-width:0;}',
+    '.mon-fact-n{font-size:13.5px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums;}',
+    '.mon-fact-l{font-size:11.5px;color:var(--text-faint);}',
+    '.mon-notice{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.45;color:var(--text-dim);',
+    'background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin-bottom:12px;}',
+    '.mon-notice svg{flex-shrink:0;margin-top:1px;color:var(--text-faint);}',
     '.mon-note{margin-top:14px;display:flex;gap:8px;align-items:flex-start;font-size:12px;color:var(--danger);',
     'background:var(--danger-soft);border:1px solid var(--danger-soft);border-radius:10px;padding:9px 11px;}',
     '.mon-note[hidden]{display:none;}',
     '.mon-note svg{flex-shrink:0;margin-top:1px;}',
 
-    /* ── timeline ── */
-    '.mon-timeline{position:relative;padding-left:22px;}',
-    '.mon-timeline::before{content:"";position:absolute;left:5px;top:6px;bottom:6px;width:1px;background:var(--line);}',
-    '.mon-day{position:relative;font-size:10.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;',
-    'color:var(--text-faint);margin:0 0 8px -22px;padding-left:22px;}',
-    '.mon-run{position:relative;margin-bottom:10px;}',
-    '.mon-run-node{position:absolute;left:-21px;top:15px;width:11px;height:11px;border-radius:50%;',
-    'background:var(--bg);border:1.5px solid var(--line-strong);box-sizing:border-box;}',
-    '.mon-run-body{border:1px solid var(--line);background:var(--panel);border-radius:var(--r-md);padding:11px 13px;',
-    'transition:border-color var(--dur-fast) var(--ease),background-color var(--dur-fast) var(--ease);}',
-    '.mon-run:hover .mon-run-body{border-color:var(--line-strong);}',
-    '.mon-run.is-found .mon-run-node{background:var(--brand);border-color:var(--brand);',
-    'box-shadow:0 0 0 4px var(--brand-soft);}',
-    '.mon-run.is-found .mon-run-body{border-left:2px solid var(--brand);}',
-    '.mon-run-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}',
-    '.mon-pill{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:650;letter-spacing:.05em;',
-    'text-transform:uppercase;border-radius:20px;padding:3px 9px 3px 7px;white-space:nowrap;}',
-    '.mon-pill.is-found{color:var(--brand-ink);background:var(--brand-soft);border:1px solid var(--brand-line);}',
-    '.mon-pill.is-none{color:var(--text-faint);background:var(--panel-2);border:1px solid var(--line-strong);}',
-    '.mon-pill svg{width:12px;height:12px;}',
-    '.mon-run-time{margin-left:auto;display:flex;align-items:baseline;gap:7px;white-space:nowrap;}',
-    '.mon-run-ago{font-size:11.5px;color:var(--text-dim);font-variant-numeric:tabular-nums;}',
-    '.mon-run-abs{font-size:11px;color:var(--text-faint);font-variant-numeric:tabular-nums;}',
-    '.mon-run-title{margin-top:8px;font-size:13px;font-weight:550;color:var(--text);word-break:break-word;}',
-    '.mon-run-summary{margin-top:3px;font-size:12.5px;line-height:1.45;color:var(--text-dim);word-break:break-word;',
-    'white-space:pre-wrap;}',
-    '.mon-run-latest{margin-left:6px;font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;',
-    'color:var(--text-faint);}',
+    /* ── runs: day headings + one calm card per RUN GROUP ── */
+    '.mon-day{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--text-faint);',
+    'margin:22px 0 8px;}',
+    '.mon-day:first-child{margin-top:0;}',
+    '.mon-group{border:1px solid var(--line-soft);background:var(--panel);border-radius:var(--r-md);',
+    'padding:12px 14px;margin-bottom:8px;transition:border-color var(--dur-fast) var(--ease);}',
+    '.mon-group:hover{border-color:var(--line);}',
+    '.mon-group-top{display:flex;align-items:center;gap:8px;min-width:0;}',
+    '.mon-mark{width:7px;height:7px;border-radius:50%;flex-shrink:0;box-sizing:border-box;}',
+    '.mon-mark.is-found{background:var(--accent);}',
+    '.mon-mark.is-none{background:transparent;box-shadow:inset 0 0 0 1.5px var(--line-strong);}',
+    '.mon-verdict{font-size:11.5px;color:var(--text-faint);white-space:nowrap;}',
+    '.mon-verdict.is-found{color:var(--text-dim);}',
+    '.mon-group-when{margin-left:auto;display:flex;align-items:baseline;gap:7px;white-space:nowrap;}',
+    '.mon-group-ago{font-size:11.5px;color:var(--text-dim);font-variant-numeric:tabular-nums;}',
+    '.mon-group-abs{font-size:11px;color:var(--text-faint);font-variant-numeric:tabular-nums;}',
+    '.mon-group-title{margin-top:7px;font-size:13px;font-weight:550;color:var(--text);word-break:break-word;}',
+    '.mon-group-summary{margin-top:3px;font-size:12.5px;line-height:1.5;color:var(--text-dim);word-break:break-word;',
+    'white-space:pre-wrap;max-width:76ch;}',
+    '.mon-group-span{margin-top:8px;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--text-faint);',
+    'font-variant-numeric:tabular-nums;flex-wrap:wrap;}',
+    '.mon-group-count{background:var(--panel-2);border:1px solid var(--line);border-radius:20px;padding:1px 8px 2px;',
+    'color:var(--text-dim);}',
 
     /* ── states ── */
     '.mon-state{display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;padding:64px 24px;',
@@ -588,6 +612,12 @@
     els.navBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 
+  // While the surface is open the Monitors nav row is the only selected row.
+  function setConversationsDimmed(on) {
+    var app = document.getElementById('app');
+    if (app) app.classList.toggle(OPEN_CLASS, !!on);
+  }
+
   function setNavCount(n) {
     if (!els.navCount) return;
     if (typeof n === 'number' && n > 0) {
@@ -684,7 +714,7 @@
       return;
     }
 
-    var html = noticeHtml();
+    var html = noticeHtml(state.note, state.degraded);
     for (var i = 0; i < monitors.length; i++) {
       var m = monitors[i] || {};
       var st = statusOf(m.status);
@@ -719,6 +749,67 @@
     });
   }
 
+  // Runs that are near-identical (same kind + title + summary + verdict) are
+  // ONE event in the real world — a mailbox that keeps surfacing the same
+  // message, a page that keeps matching the same line. Rendering twelve loud
+  // identical cards for that is what made the surface read as machine-made, so
+  // runs sharing a signature are collapsed into ONE card wherever they fall in
+  // the list (a single unrelated run in between must not split them). The card
+  // still states how many runs it covers, the span they cover, and every exact
+  // timestamp in its tooltip; it sits at the newest run's place in the list.
+  function runSignature(ev) {
+    return [ev && ev.found ? '1' : '0', (ev && ev.kind) || '', (ev && ev.title) || '', (ev && ev.summary) || ''].join('\u0001');
+  }
+
+  function groupRuns(sorted) {
+    var groups = [];
+    var seen = {};
+    for (var i = 0; i < sorted.length; i++) {
+      var ev = sorted[i] || {};
+      var sig = runSignature(ev);
+      if (seen[sig]) { seen[sig].runs.push(ev); continue; }
+      var g = { sig: sig, runs: [ev], newest: ev, found: !!ev.found };
+      seen[sig] = g;
+      groups.push(g);          // groups stay newest-first, like the runs
+    }
+    return groups;
+  }
+
+  function groupHtml(g, index) {
+    var n = g.runs.length;
+    var newest = g.newest;
+    var oldest = g.runs[n - 1];
+    var isFound = !!g.found;
+    var allTimes = g.runs.map(function (r) { return absFull(r.at); }).join('\n');
+
+    var when = newest.at
+      ? '<span class="mon-group-when" title="' + escapeHtml(absFull(newest.at)) + '">' +
+          '<span class="mon-group-ago" data-mon-at="' + escapeHtml(newest.at) + '">' + escapeHtml(relLong(newest.at)) + '</span>' +
+          '<span class="mon-group-abs">' + escapeHtml(absDate(newest.at)) + '</span>' +
+        '</span>'
+      : '';
+    var span = n > 1
+      ? '<div class="mon-group-span" title="' + escapeHtml(allTimes) + '">' +
+          '<span class="mon-group-count">' + n + ' runs</span>' +
+          '<span>' + escapeHtml(absDate(oldest.at)) + ' \u2192 ' + escapeHtml(absDate(newest.at)) + '</span>' +
+        '</div>'
+      : '';
+    var title = newest.title
+      ? '<div class="mon-group-title">' + escapeHtml(prettyType(newest.kind)) + ' \u2014 ' + escapeHtml(newest.title) + '</div>'
+      : '';
+
+    return '<article class="mon-group" data-index="' + index + '">' +
+      '<div class="mon-group-top">' +
+        '<span class="mon-mark ' + (isFound ? 'is-found' : 'is-none') + '" aria-hidden="true"></span>' +
+        '<span class="mon-verdict ' + (isFound ? 'is-found' : '') + '">' + (isFound ? 'Found something' : 'Nothing new') + '</span>' +
+        when +
+      '</div>' +
+      title +
+      (newest.summary ? '<div class="mon-group-summary">' + escapeHtml(newest.summary) + '</div>' : '') +
+      span +
+    '</article>';
+  }
+
   function renderDetail() {
     if (!els.inner) return;
     var d = state.detail || {};
@@ -750,77 +841,68 @@
     var foundRun = 0;
     for (var i = 0; i < events.length; i++) if (events[i] && events[i].found) foundRun++;
 
-    var html = '' +
-      '<button type="button" class="mon-back" id="aanya-mon-back2">' + icon('chevronLeft', 14) + 'All monitors</button>' +
-      '<div class="mon-card">' +
-        '<div class="mon-card-head">' +
-          '<span class="mon-row-icon">' + icon(typeIcon(m.type), 19) + '</span>' +
-          '<div class="mon-card-titles">' +
-            '<h2 class="mon-card-name" title="' + escapeHtml(m.name || 'Monitor') + '">' + escapeHtml(m.name || 'Untitled monitor') + '</h2>' +
-            '<div class="mon-card-meta">' +
-              '<span class="mon-dot ' + st.cls + '"></span>' +
-              '<span>' + escapeHtml(st.label) + '</span>' +
-              '<span class="mon-sep">\u00B7</span>' +
-              '<span>' + escapeHtml(prettyType(m.type)) + '</span>' +
-              (m.created_at ? '<span class="mon-sep">\u00B7</span><span title="' + escapeHtml(absFull(m.created_at)) + '">created ' + escapeHtml(absDate(m.created_at)) + '</span>' : '') +
-            '</div>' +
+    var fact = function (value, label, attrs, title) {
+      return '<div class="mon-fact">' +
+        '<span class="mon-fact-n"' + (title ? ' title="' + escapeHtml(title) + '"' : '') + (attrs || '') + '>' + value + '</span>' +
+        '<span class="mon-fact-l">' + escapeHtml(label) + '</span>' +
+        '</div>';
+    };
+
+    var card = '<div class="mon-card">' +
+      '<div class="mon-card-head">' +
+        '<span class="mon-row-icon">' + icon(typeIcon(m.type), 19) + '</span>' +
+        '<div class="mon-card-titles">' +
+          '<h2 class="mon-card-name" title="' + escapeHtml(m.name || 'Monitor') + '">' + escapeHtml(m.name || 'Untitled monitor') + '</h2>' +
+          '<div class="mon-card-meta">' +
+            '<span class="mon-dot ' + st.cls + '"></span>' +
+            '<span>' + escapeHtml(st.label) + '</span>' +
+            '<span class="mon-sep">\u00B7</span>' +
+            '<span>' + escapeHtml(prettyType(m.type)) + '</span>' +
+            (m.created_at ? '<span class="mon-sep">\u00B7</span><span title="' + escapeHtml(absFull(m.created_at)) + '">created ' + escapeHtml(absDate(m.created_at)) + '</span>' : '') +
           '</div>' +
         '</div>' +
-        '<div class="mon-stat-row">' +
-          '<div class="mon-stat"><span class="mon-stat-n">' + events.length + '</span><span class="mon-stat-l">runs</span></div>' +
-          '<div class="mon-stat"><span class="mon-stat-n">' + foundRun + '</span><span class="mon-stat-l">found something</span></div>' +
-          '<div class="mon-stat"><span class="mon-stat-n" title="' + escapeHtml(absFull(m.last_event_at)) + '">' + escapeHtml(relLong(m.last_event_at) || '\u2014') + '</span><span class="mon-stat-l">last ran</span></div>' +
-        '</div>' +
-        (m.last_error ? '<div class="mon-note">' + icon('alert', 15) + '<span>' + escapeHtml(m.last_error) + '</span></div>' : '') +
-      '</div>';
+      '</div>' +
+      '<div class="mon-facts">' +
+        fact(String(events.length), events.length === 1 ? 'run' : 'runs') +
+        fact(String(foundRun), 'found') +
+        fact(escapeHtml(relLong(m.last_event_at) || '\u2014'), 'last ran',
+          m.last_event_at ? ' data-mon-at="' + escapeHtml(m.last_event_at) + '"' : '',
+          absFull(m.last_event_at)) +
+      '</div>' +
+      (m.last_error ? '<div class="mon-note">' + icon('alert', 15) + '<span>' + escapeHtml(m.last_error) + '</span></div>' : '') +
+    '</div>';
 
-    html += noticeHtml(d.note, d.degraded);
-
+    var main;
     if (!events.length) {
-      html += stateBlock({
+      main = stateBlock({
         icon: 'activity',
         title: 'Hasn\u2019t fired yet',
         text: 'This monitor hasn\u2019t reported a run yet. Its results will appear here, newest first, the moment it checks.',
       });
-      els.inner.innerHTML = html;
-      wireDetailBack();
-      return;
-    }
-
-    // Newest first, grouped under day headings.
-    var sorted = events.slice().sort(function (a, b) {
-      return new Date((b && b.at) || 0).getTime() - new Date((a && a.at) || 0).getTime();
-    });
-
-    html += '<div class="mon-timeline">';
-    var lastDay = null;
-    for (var j = 0; j < sorted.length; j++) {
-      var ev = sorted[j] || {};
-      var dk = dayKey(ev.at);
-      if (dk !== lastDay) {
-        html += '<div class="mon-day">' + escapeHtml(dayLabel(ev.at)) + '</div>';
-        lastDay = dk;
+    } else {
+      // Newest first, grouped under day headings.
+      var sorted = events.slice().sort(function (a, b) {
+        return new Date((b && b.at) || 0).getTime() - new Date((a && a.at) || 0).getTime();
+      });
+      var groups = groupRuns(sorted);
+      var lastDay = null;
+      main = '';
+      for (var j = 0; j < groups.length; j++) {
+        var dk = dayKey(groups[j].newest.at);
+        if (dk !== lastDay) {
+          main += '<div class="mon-day">' + escapeHtml(dayLabel(groups[j].newest.at)) + '</div>';
+          lastDay = dk;
+        }
+        main += groupHtml(groups[j], j);
       }
-      var isFound = !!ev.found;
-      var pill = isFound
-        ? '<span class="mon-pill is-found">' + icon('check', 12) + 'Found something</span>'
-        : '<span class="mon-pill is-none">' + icon('dot', 12) + 'Nothing new</span>';
-      var when = ev.at ? ('<span class="mon-run-ago" data-mon-at="' + escapeHtml(ev.at) + '">' + escapeHtml(relLong(ev.at)) + '</span>' +
-        '<span class="mon-run-abs">' + escapeHtml(absDate(ev.at)) + '</span>') : '';
-      html += '<article class="mon-run' + (isFound ? ' is-found' : '') + '" title="' + escapeHtml(absFull(ev.at)) + '">' +
-        '<span class="mon-run-node" aria-hidden="true"></span>' +
-        '<div class="mon-run-body">' +
-          '<div class="mon-run-top">' + pill +
-            '<span class="mon-run-time">' + when + (j === 0 ? '<span class="mon-run-latest">latest</span>' : '') + '</span>' +
-          '</div>' +
-          (ev.title ? '<div class="mon-run-title">' + escapeHtml(prettyType(ev.kind)) + ' \u2014 ' + escapeHtml(ev.title) + '</div>' : '') +
-          (ev.summary ? '<div class="mon-run-summary">' + escapeHtml(ev.summary) + '</div>' : '') +
-        '</div>' +
-      '</article>';
     }
-    html += '</div>';
 
-    els.inner.innerHTML = html;
+    els.inner.innerHTML =
+      '<button type="button" class="mon-back" id="aanya-mon-back2">' + icon('chevronLeft', 14) + 'All monitors</button>' +
+      '<div class="mon-detail">' +
+        '<aside class="mon-aside">' + card + '</aside>' +
+        '<div class="mon-detail-main">' + noticeHtml(d.note, d.degraded) + main + '</div>' +
+      '</div>';
     wireDetailBack();
   }
 
@@ -927,6 +1009,7 @@
     positionSurface();
     els.surface.hidden = false;
     setNavActive(true);
+    setConversationsDimmed(true);
     showList();
     startTicker();
     try { els.surface.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
@@ -937,6 +1020,7 @@
     state.open = false;
     if (els.surface) els.surface.hidden = true;
     setNavActive(false);
+    setConversationsDimmed(false);
     stopTicker();
   }
 
@@ -979,15 +1063,46 @@
     }, true);
   }
 
+  // True if any node on the event's ORIGINAL propagation path matches `sel`.
+  // composedPath() (or, failing that, the live ancestor chain) is used rather
+  // than e.target.closest(sel) because app.js's .convo-item handler re-renders
+  // the whole list from inside the same click, detaching the clicked row — a
+  // closest() walk from the target then finds nothing.
+  function pathMatches(e, sel) {
+    var path = null;
+    if (typeof e.composedPath === 'function') path = e.composedPath();
+    if (!path || !path.length) {
+      path = [];
+      var n = e.target;
+      while (n && n.nodeType === 1) { path.push(n); n = n.parentElement; }
+    }
+    for (var i = 0; i < path.length; i++) {
+      var el = path[i];
+      if (el && el.nodeType === 1 && typeof el.matches === 'function' && el.matches(sel)) return true;
+    }
+    return false;
+  }
+
+  var DISMISS_ON = '.convo-item, #btn-new-chat, #btn-office';
+  var DISMISS_IGNORE = '.ci-more, .ci-rename, .ctx-menu, .theme-menu, .modal-backdrop';
+
   // Picking a conversation (or starting a new chat / opening Office) must show
   // that surface again — the monitors view sits on top of the chat column.
+  //
+  // CAPTURE, not bubble: app.js's own row handler runs first and calls
+  // openConversation() → renderConvoList(), which replaces #convo-list's
+  // innerHTML. By the time a bubble-phase document listener runs, the clicked
+  // row is detached from #convo-list, so `e.target.closest('#convo-list
+  // .convo-item')` returns null and the surface was never closed. Capture runs
+  // before that teardown, and composedPath() matching keeps the check correct
+  // either way.
   function wireDelegation() {
     document.addEventListener('click', function (e) {
       if (!state.open) return;
-      var t = e.target;
-      if (!t || !t.closest) return;
-      if (t.closest('#convo-list .convo-item') || t.closest('#btn-new-chat') || t.closest('#btn-office')) close();
-    }, false);
+      if (pathMatches(e, DISMISS_IGNORE)) return;   // ⋯ menu / rename / popovers
+      if (!pathMatches(e, DISMISS_ON)) return;
+      close();
+    }, true);
   }
 
   function wireAppHiding() {
