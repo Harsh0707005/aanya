@@ -39,6 +39,7 @@ const arg = (name, fallback) => {
   return i === -1 ? fallback : process.argv[i + 1];
 };
 const OUT = path.resolve(arg('out', '/tmp/aanya-connectors'));
+const GALLERY = '/tmp/cx-verify/shots';
 const PORT = Number(arg('port', 9355));
 const STUB_PORT = Number(arg('stub-port', 8807));
 const ONLY = arg('only', '');
@@ -255,12 +256,17 @@ function startStub(port) {
       if (m) {
         const id = decodeURIComponent(m[1]);
         if (id === 'google') {
-          return json(200, {
+          const payload = {
             mode: 'paste_back',
             auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=stub&scope=mail&state=stub-state',
             instructions: 'Open the sign-in link, approve access, then paste the address you land on back here.',
             account_name: 'aanya',
-          });
+          };
+          // The busy-state assertion has to observe the in-flight button. A local
+          // stub otherwise answers before the next CDP read.
+          if (stub.delayStartMs) setTimeout(() => json(200, payload), stub.delayStartMs);
+          else json(200, payload);
+          return;
         }
         return json(200, {
           mode: 'browser_url', auth_url: null,
@@ -539,6 +545,195 @@ function sampleAndRecord(png, theme, label, rect, inset = 0) {
   check(`[${theme}] palette is warm (R\u2265G\u2265B) \u2014 ${label}`, warm, `rgb(${rgb.join(',')})`);
 }
 
+async function galleryShot(cdp, name) {
+  const dims = await cdp.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+  const res = await cdp.send('Page.captureScreenshot', {
+    format: 'png', clip: { x: 0, y: 0, width: dims.w, height: dims.h, scale: 1 },
+  });
+  fs.mkdirSync(GALLERY, { recursive: true });
+  const file = path.join(GALLERY, `${name}.png`);
+  fs.writeFileSync(file, Buffer.from(res.data, 'base64'));
+  report.screenshots.push({ file, tag: name, size: `${dims.w}x${dims.h}` });
+  log(`gallery shot -> ${file} (${dims.w}x${dims.h})`);
+  return file;
+}
+
+async function setViewport(cdp, width, height) {
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width, height, deviceScaleFactor: 1, mobile: false,
+  });
+  await cdp.evaluate(() => window.dispatchEvent(new Event('resize')));
+  await L.sleep(120);
+}
+
+const measureGrid = () => {
+  const grid = document.querySelector('#aanya-connectors .cx-grid');
+  const card = document.querySelector('#aanya-connectors .cx-row');
+  const body = document.getElementById('aanya-cx-body');
+  const logos = Array.from(document.querySelectorAll('#aanya-connectors .cx-row .cx-logo'));
+  const cards = Array.from(document.querySelectorAll('#aanya-connectors .cx-row'));
+  const cols = grid ? getComputedStyle(grid).gridTemplateColumns.split(/\s+/).filter(Boolean) : [];
+  const cr = card ? card.getBoundingClientRect() : null;
+  const br = body ? body.getBoundingClientRect() : null;
+  const heights = cards.map((c) => Math.round(c.getBoundingClientRect().height));
+  return {
+    columns: cols.length,
+    template: grid ? getComputedStyle(grid).gridTemplateColumns : null,
+    cardWidth: cr ? Math.round(cr.width * 10) / 10 : 0,
+    cardHeight: cr ? Math.round(cr.height * 10) / 10 : 0,
+    heights,
+    bodyScroll: body ? body.scrollWidth : 0,
+    bodyClient: body ? body.clientWidth : 0,
+    overflow: !!(body && body.scrollWidth > body.clientWidth + 2),
+    cardClipped: !!(cr && br && (cr.right > br.right + 1.5 || cr.left < br.left - 1.5)),
+    logoCount: logos.length,
+    emptyLogos: logos.filter((s) => s.childElementCount < 1).length,
+    cards: cards.length,
+    missingName: cards.filter((c) => !((c.querySelector('.cx-row-title') || {}).textContent || '').trim()).length,
+    missingStatus: cards.filter((c) => !((c.querySelector('.cx-status-text') || {}).textContent || '').trim()).length,
+    viewport: { w: innerWidth, h: innerHeight },
+  };
+};
+
+const focusRing = (sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return null;
+  try { el.focus({ focusVisible: true }); } catch (e) { el.focus(); }
+  const cs = getComputedStyle(el);
+  return {
+    active: document.activeElement === el,
+    focusVisible: el.matches(':focus-visible'),
+    outlineStyle: cs.outlineStyle,
+    outlineWidth: cs.outlineWidth,
+    outlineColor: cs.outlineColor,
+  };
+};
+
+// Visual acceptance: logos, a real card grid, search, and keyboard focus.
+// Existing state scenarios still run after this and reload the page.
+async function scenarioGallery(env, stub, app, theme) {
+  const { cdp } = app;
+  Object.assign(stub, { scenario: 'mixed', googleAccounts: [], googleDisconnected: false, trelloFieldsSet: false, credentialSet: {} });
+  await bootApp(cdp);
+  await setViewport(cdp, 1440, 900);
+  await openConnectors(cdp);
+
+  const wide = await cdp.evaluate(measureGrid);
+  report.observed[`gallery-wide-${theme}`] = wide;
+  log(`[${theme}] WIDE columns=${wide.columns} template="${wide.template}" card=${wide.cardWidth}x${wide.cardHeight} logos=${wide.logoCount} emptyLogos=${wide.emptyLogos} overflow=${wide.overflow} clipped=${wide.cardClipped} viewport=${wide.viewport.w}x${wide.viewport.h}`);
+  check(`[${theme}] gallery: every card has a non-empty logo`, wide.logoCount === wide.cards && wide.emptyLogos === 0 && wide.cards === 7,
+    `logos=${wide.logoCount} empty=${wide.emptyLogos} cards=${wide.cards}`);
+  check(`[${theme}] gallery: every card shows a name and a status`, wide.missingName === 0 && wide.missingStatus === 0,
+    `missingName=${wide.missingName} missingStatus=${wide.missingStatus}`);
+  check(`[${theme}] gallery: wide viewport is multi-column`, wide.columns >= 3, `columns=${wide.columns} template=${wide.template}`);
+  check(`[${theme}] gallery: wide cards do not overflow or clip`, !wide.overflow && !wide.cardClipped,
+    `scroll=${wide.bodyScroll} client=${wide.bodyClient} clipped=${wide.cardClipped} cardW=${wide.cardWidth}`);
+  await galleryShot(cdp, `connectors-list-${theme}-wide`);
+
+  await setViewport(cdp, 700, 800);
+  const narrow = await cdp.evaluate(measureGrid);
+  report.observed[`gallery-narrow-${theme}`] = narrow;
+  log(`[${theme}] NARROW columns=${narrow.columns} template="${narrow.template}" card=${narrow.cardWidth}x${narrow.cardHeight} overflow=${narrow.overflow} clipped=${narrow.cardClipped} viewport=${narrow.viewport.w}x${narrow.viewport.h}`);
+  check(`[${theme}] gallery: narrow viewport collapses to fewer columns`, narrow.columns >= 1 && narrow.columns < wide.columns,
+    `narrow=${narrow.columns} wide=${wide.columns}`);
+  check(`[${theme}] gallery: narrow cards do not overflow or clip`, !narrow.overflow && !narrow.cardClipped && narrow.cardWidth > 80,
+    `scroll=${narrow.bodyScroll} client=${narrow.bodyClient} cardW=${narrow.cardWidth} clipped=${narrow.cardClipped}`);
+  await galleryShot(cdp, `connectors-list-${theme}-narrow`);
+
+  await setViewport(cdp, 1440, 900);
+  const before = await cdp.evaluate(() => document.querySelectorAll('#aanya-connectors .cx-row').length);
+  log(`[${theme}] search BEFORE count=${before}`);
+  await typeInto(cdp, '#aanya-cx-search', 'trello');
+  const afterName = await cdp.evaluate(readList);
+  log(`[${theme}] search AFTER "trello" count=${afterName.rows.length} ids=${J(afterName.rows.map((r) => r.id))}`);
+  check(`[${theme}] gallery: search by name keeps only the match`, afterName.rows.length === 1 && afterName.rows[0].id === 'trello',
+    J(afterName.rows.map((r) => r.id)));
+
+  await typeInto(cdp, '#aanya-cx-search', 'boards');
+  const afterBlurb = await cdp.evaluate(readList);
+  log(`[${theme}] search AFTER "boards" (blurb) count=${afterBlurb.rows.length} ids=${J(afterBlurb.rows.map((r) => r.id))}`);
+  check(`[${theme}] gallery: search by blurb matches Trello`, afterBlurb.rows.length === 1 && afterBlurb.rows[0].id === 'trello',
+    J(afterBlurb.rows.map((r) => r.id)));
+
+  await typeInto(cdp, '#aanya-cx-search', 'zzzz-no-such-connector');
+  const empty = await cdp.evaluate(() => {
+    const state = document.querySelector('#aanya-connectors .cx-search-empty');
+    const title = (document.querySelector('#aanya-connectors .cx-state-title') || {}).textContent || '';
+    return {
+      cards: document.querySelectorAll('#aanya-connectors .cx-row').length,
+      empty: !!state,
+      title,
+      text: (document.querySelector('#aanya-connectors .cx-state-text') || {}).textContent || '',
+    };
+  });
+  log(`[${theme}] search EMPTY cards=${empty.cards} title=${J(empty.title)}`);
+  check(`[${theme}] gallery: a no-match query shows its own empty state`,
+    empty.cards === 0 && empty.empty && empty.title === 'No matching connectors' && empty.title.indexOf('available on this server') === -1,
+    J(empty));
+  await galleryShot(cdp, `connectors-search-empty-${theme}`);
+
+  await clickEl(cdp, '#aanya-cx-search-clear');
+  const cleared = await cdp.evaluate(() => ({
+    cards: document.querySelectorAll('#aanya-connectors .cx-row').length,
+    value: (document.getElementById('aanya-cx-search') || {}).value || '',
+    empty: !!document.querySelector('#aanya-connectors .cx-search-empty'),
+  }));
+  log(`[${theme}] search CLEARED count=${cleared.cards} value=${J(cleared.value)}`);
+  check(`[${theme}] gallery: clearing the search restores every connector`,
+    cleared.cards === before && cleared.value === '' && !cleared.empty,
+    J(cleared));
+  report.observed[`gallery-search-${theme}`] = { before, afterName: afterName.rows.length, afterBlurb: afterBlurb.rows.length, emptyCards: empty.cards, cleared: cleared.cards };
+
+  const searchFocus = await cdp.evaluate(focusRing, '#aanya-cx-search');
+  log(`[${theme}] focus search=${J(searchFocus)}`);
+  const ringOk = (f) => f && f.focusVisible && f.outlineStyle === 'solid' && parseFloat(f.outlineWidth) >= 2;
+  check(`[${theme}] gallery: search field shows a visible focus ring`, ringOk(searchFocus) && searchFocus.active, J(searchFocus));
+
+  await cdp.evaluate(() => {
+    const el = document.getElementById('aanya-cx-search');
+    if (el) el.focus();
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9,
+  });
+  await L.sleep(80);
+  const tabbed = await cdp.evaluate(() => {
+    const el = document.activeElement;
+    const cs = el ? getComputedStyle(el) : null;
+    return {
+      id: el && el.id,
+      cls: el && el.className,
+      cx: el && el.getAttribute && el.getAttribute('data-cx-id'),
+      focusVisible: !!(el && el.matches(':focus-visible')),
+      outlineStyle: cs && cs.outlineStyle,
+      outlineWidth: cs && cs.outlineWidth,
+      outlineColor: cs && cs.outlineColor,
+    };
+  });
+  log(`[${theme}] Tab from search landed on ${J(tabbed)}`);
+  check(`[${theme}] gallery: Tab from the search field reaches a card`, !!(tabbed && tabbed.cx), J(tabbed));
+  check(`[${theme}] gallery: a card shows a visible focus ring`, ringOk(tabbed), J(tabbed));
+
+  await cdp.key('Enter');
+  await L.sleep(250);
+  const opened = await cdp.evaluate(() => !!document.querySelector('#aanya-connectors .cx-detail'));
+  check(`[${theme}] gallery: Enter on a focused card opens its detail`, opened === true, `detail=${opened}`);
+  if (!opened) {
+    await cdp.evaluate(() => {
+      const card = document.querySelector('#aanya-connectors .cx-row[data-cx-id="google"]');
+      if (card) card.click();
+    });
+    await L.sleep(150);
+  }
+  await galleryShot(cdp, `connectors-detail-${theme}`);
+  report.observed[`gallery-focus-${theme}`] = { searchFocus, tabbed, openedByEnter: opened };
+
+  await cdp.send('Emulation.clearDeviceMetricsOverride');
+}
+
 // ── scenarios ───────────────────────────────────────────────────────────
 async function scenarioStates(env, stub, app, theme) {
   const { cdp } = app;
@@ -602,7 +797,13 @@ async function scenarioStates(env, stub, app, theme) {
 
   png = await shot(cdp, `cx-02-list-mixed-${theme}`, 'list: mixed states');
   sampleAndRecord(png, theme, 'a connected row (Google)', await rect(cdp, '.cx-row[data-cx-id="google"]'), 3);
-  sampleAndRecord(png, theme, 'an erroring row (GoDaddy)', await rect(cdp, '.cx-row[data-cx-id="godaddy"]'), 3);
+  await cdp.evaluate(() => {
+    const el = document.querySelector('.cx-row[data-cx-id="godaddy"]');
+    if (el) el.scrollIntoView({ block: 'center' });
+  });
+  await L.sleep(80);
+  const godaddyShot = await shot(cdp, `cx-02b-godaddy-in-view-${theme}`, 'list: godaddy scrolled into view');
+  sampleAndRecord(godaddyShot, theme, 'an erroring row (GoDaddy)', await rect(cdp, '.cx-row[data-cx-id="godaddy"]'), 8);
 
   // ── 3. detail: a connector with two accounts ────────────────────────
   Object.assign(stub, { scenario: 'two-accounts', googleAccounts: [], googleDisconnected: false, trelloFieldsSet: false, credentialSet: {} });
@@ -629,7 +830,7 @@ async function scenarioStates(env, stub, app, theme) {
   sampleAndRecord(png, theme, 'accounts list', await rect(cdp, '#aanya-connectors .cx-accounts'), 4);
 
   // ── 4. detail: a token connector — the credential form ───────────────
-  await clickEl(cdp, '#aanya-cx-back2');
+  await clickEl(cdp, '#aanya-cx-back');
   stub.scenario = 'all-disconnected';
   await cdp.evaluate(() => window.AanyaConnectors.refresh());
   await waitFor(cdp, '() => document.querySelectorAll("#aanya-connectors .cx-row").length === 7');
@@ -765,7 +966,7 @@ async function scenarioPasteBack(env, stub, app, theme) {
   Object.assign(stub, { scenario: 'mixed', googleAccounts: [], googleDisconnected: false, trelloFieldsSet: false, credentialSet: {} });
   await bootApp(cdp);
   await openConnectors(cdp);
-  await clickEl(cdp, '.cx-row[data-cx-id="classroom"]');
+  await clickEl(cdp, '.cx-row[data-cx-id="google"]');
   await waitFor(cdp, '() => !!document.querySelector("#aanya-connectors .cx-detail")');
 
   let d = await cdp.evaluate(readDetail);
@@ -774,6 +975,7 @@ async function scenarioPasteBack(env, stub, app, theme) {
     d.actions.filter((a) => /cx-btn-primary/.test(a.cls)).length === 1 && d.actions.some((a) => a.id === 'cx-connect'),
     J(d.actions));
 
+  stub.delayStartMs = 700;
   await clickEl(cdp, '#cx-connect');
   const started = await cdp.evaluate(() => window.AanyaConnectors._debug());
   const pending = await cdp.evaluate(() => {
@@ -782,6 +984,7 @@ async function scenarioPasteBack(env, stub, app, theme) {
   });
   check(`[${theme}] oauth: starting the sign-in leaves the button it came from busy`,
     started.flow === 'starting' && pending.busy && pending.disabled, `${J(started.flow)} ${J(pending)}`);
+  stub.delayStartMs = 0;
 
   await waitFor(cdp, '() => !!document.getElementById("cx-paste")');
   d = await cdp.evaluate(readDetail);
@@ -1065,6 +1268,7 @@ async function main() {
       seedProfile(env, stub, theme, { width: 1280, height: 820 });
       const app = await startApp(env);
       try {
+        await scenarioGallery(env, stub, app, theme);
         await scenarioSidebar(env, stub, app, theme);
         await scenarioStates(env, stub, app, theme);
         await scenarioPasteBack(env, stub, app, theme);

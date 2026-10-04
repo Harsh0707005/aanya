@@ -79,6 +79,7 @@
     values: {},             // values[id] => { ENV_NAME: "typed, never rendered" }
     confirm: null,          // { id, account } inline disconnect confirmation
     connectSig: '',         // signature of the rendered connect panel
+    query: '',              // list search; filters name + blurb, never the server
     ro: null,
   };
 
@@ -123,6 +124,104 @@
     return '<svg xmlns="http://www.w3.org/2000/svg" width="' + px + '" height="' + px + '" viewBox="0 0 24 24" ' +
       'aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" ' +
       'stroke-linejoin="round">' + body + '</svg>';
+  }
+
+  // Brand marks for the connector catalogue (orchestrator/connectors.py). Inline
+  // SVG only — the renderer must not fetch a logo. Colourful marks use the
+  // brand's own fills (they have to stay recognisable); monochrome marks use
+  // currentColor so they stay legible on both the cream and the near-black
+  // tile. The tile around them stays on design tokens.
+  var LOGO_ALIAS = {
+    classroom: 'google_classroom',
+    gmail: 'google',
+    'google-workspace': 'google',
+    workspace: 'google',
+    microsoft: 'outlook',
+  };
+
+  var LOGO_INNER = {
+    google:
+      '<path fill="#4285F4" d="M22.6 12.2c0-.7-.1-1.4-.2-2H12v3.8h6a5.1 5.1 0 0 1-2.2 3.3v2.8h3.6c2.1-1.9 3.2-4.7 3.2-7.9z"/>' +
+      '<path fill="#34A853" d="M12 23c2.9 0 5.4-1 7.2-2.6l-3.6-2.8c-1 .7-2.2 1.1-3.6 1.1-2.8 0-5.1-1.9-6-4.4H2.3v2.8A11 11 0 0 0 12 23z"/>' +
+      '<path fill="#FBBC05" d="M6 14.3A6.6 6.6 0 0 1 5.6 12c0-.8.1-1.6.4-2.3V6.9H2.3A11 11 0 0 0 1 12c0 1.8.4 3.4 1.3 4.9L6 14.3z"/>' +
+      '<path fill="#EA4335" d="M12 5.4c1.6 0 3 .5 4.1 1.6L19.3 4A11 11 0 0 0 2.3 6.9L6 9.7C6.9 7.2 9.2 5.4 12 5.4z"/>',
+    google_classroom:
+      '<rect x="2" y="3" width="20" height="13.5" rx="2" fill="#1E8E3E"/>' +
+      '<rect x="4.2" y="5.2" width="15.6" height="9.1" rx="1" fill="#E6F4EA"/>' +
+      '<path fill="#1E8E3E" d="M6.2 7.4h7.2v1.3H6.2zm0 2.4h11.6v1.2H6.2zm0 2.3h9.2v1.2H6.2z"/>' +
+      '<path fill="#188038" d="M9 16.5h6v1.2c0 .6-.8 1.3-3 1.3s-3-.7-3-1.3v-1.2z"/>',
+    outlook:
+      '<rect x="1.5" y="5" width="14" height="14" rx="2" fill="#0F6CBD"/>' +
+      '<path fill="#28A8EA" d="M14.5 8.2 22 5.2v13.6l-7.5-3V8.2z"/>' +
+      '<circle cx="8.5" cy="12" r="3.1" fill="none" stroke="#fff" stroke-width="1.6"/>',
+    notion:
+      '<path fill="currentColor" d="M6.2 3h8.6c.2 0 .5.1.7.3l3.2 3.3c.2.2.3.5.3.7V20c0 .7-.6 1.2-1.2 1.2H6.2C5.5 21.2 5 20.7 5 20V4.2C5 3.5 5.5 3 6.2 3zm1.8 5.2v8.6h1.8l3.3-4.8v4.8H16V8.2h-1.8l-3.3 4.7V8.2H8z"/>',
+    trello:
+      '<rect x="2" y="3" width="20" height="18" rx="3" fill="#0079BF"/>' +
+      '<rect x="4.6" y="5.6" width="6" height="10.2" rx="1" fill="#fff"/>' +
+      '<rect x="12.2" y="5.6" width="6" height="6.4" rx="1" fill="#fff"/>',
+    github:
+      '<path fill="currentColor" d="M12 2C6.5 2 2 6.6 2 12.2c0 4.5 2.9 8.3 6.9 9.6.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.5-1.1-1.1-1.4-1.1-1.4-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.5 2.4 1.1 3 .8.1-.7.4-1.1.6-1.4-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.3-.4-1.3.1-2.7 0 0 .8-.3 2.8 1.1a9.7 9.7 0 0 1 5.1 0c1.9-1.3 2.8-1.1 2.8-1.1.5 1.4.2 2.4.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.7-4.6 5 .4.3.7 1 .7 1.9v2.8c0 .3.2.6.7.5A10.2 10.2 0 0 0 22 12.2C22 6.6 17.5 2 12 2z"/>',
+    render:
+      '<path fill="#0D8A62" d="M12 2.2 21 7.1v9.8L12 21.8 3 16.9V7.1L12 2.2z"/>' +
+      '<path fill="#fff" d="M10.1 8.4v7.2l6-3.6-6-3.6z"/>',
+    godaddy:
+      '<circle cx="12" cy="12" r="10" fill="#00A63F"/>' +
+      '<path fill="#fff" d="M16.3 11.1c0-2.5-1.9-4.1-4.4-4.1-2.7 0-4.5 1.8-4.5 4.4 0 2.8 1.9 4.6 4.7 4.6 1.6 0 2.9-.5 3.7-1.5l-1.4-1.1c-.5.6-1.3.9-2.2.9-1.5 0-2.4-.9-2.6-2.3h6.6c.1-.3.1-.6.1-.9zm-6.4-.3c.3-1.2 1.1-1.9 2.2-1.9 1.1 0 1.9.7 2.1 1.9H9.9z"/>',
+    aws:
+      '<path fill="#FF9900" d="M6.4 14.8c1.6 1.5 3.8 2.4 6.1 2.4 2.2 0 3.9-.7 5.2-1.7.3-.2.6-.2.8.1l.7 1.1c.2.3.1.6-.2.8-1.6 1.3-3.9 2.2-6.5 2.2-2.8 0-5.4-1-7.4-2.9-.3-.2-.3-.6 0-.8l.6-.5c.2-.2.5-.2.7.1z"/>' +
+      '<path fill="#FF9900" d="M17.6 13.2c-.4.5-1.2.2-1.5-.2l-2.2-6.4c-.1-.4.1-.7.5-.7h1.3c.3 0 .5.2.6.5l1.3 4.2 1.4-4.2c.1-.3.3-.5.6-.5h1.2c.4 0 .6.3.5.7l-2.1 6.1c-.2.4-.6.7-.9.5z"/>',
+    zerodha:
+      '<path fill="#387ED1" d="M12 1.8 22 12 12 22.2 2 12 12 1.8z"/>' +
+      '<path fill="#fff" d="M12 6.6 17.2 12 12 17.4 6.8 12 12 6.6z"/>',
+    entity_research:
+      '<circle cx="10" cy="9" r="3.1" fill="none" stroke="currentColor" stroke-width="1.7"/>' +
+      '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M4.8 19.2c.7-2.6 2.6-3.9 5.2-3.9 1.5 0 2.8.4 3.7 1.2"/>' +
+      '<circle cx="16.2" cy="15.2" r="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/>' +
+      '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M18.2 17.2 20.6 19.6"/>',
+    web_search:
+      '<circle cx="10.5" cy="10.5" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8"/>' +
+      '<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15.2 15.2 20.2 20.2"/>' +
+      '<path fill="none" stroke="currentColor" stroke-width="1.4" d="M10.5 6.2c1.6 1.5 2.4 2.8 2.4 4.3s-.8 2.8-2.4 4.3c-1.6-1.5-2.4-2.8-2.4-4.3s.8-2.8 2.4-4.3zM6.4 10.5h8.2"/>',
+    image_harvester:
+      '<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/>' +
+      '<circle cx="8.2" cy="9.2" r="1.5" fill="currentColor"/>' +
+      '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M4.5 16.2 9 12.2l3 2.6 3.2-3.4L19.5 16"/>',
+    instagram:
+      '<rect x="3" y="3" width="18" height="18" rx="5" fill="#E1306C"/>' +
+      '<circle cx="12" cy="12" r="4" fill="none" stroke="#fff" stroke-width="1.7"/>' +
+      '<circle cx="17.1" cy="6.9" r="1.1" fill="#fff"/>',
+    whatsapp:
+      '<path fill="#25D366" d="M12 2.2A9.6 9.6 0 0 0 3.6 16.4L2.4 21.6l5.4-1.4A9.6 9.6 0 1 0 12 2.2z"/>' +
+      '<path fill="#fff" d="M9.1 8.2c.2-.4.4-.4.6-.4h.5c.2 0 .4.1.5.4.2.5.6 1.7.7 1.8.1.2 0 .3-.2.5l-.3.3c-.1.2-.2.3 0 .5.3.4.8 1.2 1.7 1.6.7.3.8.3 1.1.2l.4-.5c.2-.2.4-.2.6 0 .2.1 1.3.6 1.5.7.2.1.4.2.4.4 0 .3-.3 1.1-.7 1.5-.4.4-1.1.7-1.9.6-.6-.1-1.3-.2-2.6-.9-1.6-.8-2.6-2.2-2.7-2.4-.4-.5-1-1.4-1-2.2 0-.7.3-1.2.5-1.7z"/>',
+    teams:
+      '<rect x="2" y="6" width="12.5" height="12" rx="2" fill="#5B5FC7"/>' +
+      '<circle cx="8.2" cy="10.2" r="1.8" fill="#fff"/>' +
+      '<path fill="#fff" d="M5.2 16.2c.4-1.5 1.6-2.3 3-2.3s2.6.8 3 2.3H5.2z"/>' +
+      '<circle cx="17.4" cy="8" r="2.3" fill="#7B83EB"/>' +
+      '<path fill="#7B83EB" d="M14.4 16.6c.4-1.6 1.5-2.5 2.9-2.5 1.3 0 2.4.8 2.8 2.5h-5.7z"/>',
+    contacts:
+      '<rect x="5" y="3" width="14" height="18" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/>' +
+      '<circle cx="12" cy="10" r="2.3" fill="none" stroke="currentColor" stroke-width="1.7"/>' +
+      '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M8.4 16.6c.6-1.6 1.9-2.4 3.6-2.4s3 .8 3.6 2.4"/>',
+    meetings:
+      '<rect x="3" y="6" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/>' +
+      '<path fill="currentColor" d="M16 10.2 21 7.6v8.8l-5-2.6v-3.6z"/>',
+    models:
+      '<path fill="currentColor" d="M12 2.2 13.6 7.4 18.8 9 13.6 10.6 12 15.8 10.4 10.6 5.2 9l4.6-1.6L12 2.2z"/>' +
+      '<path fill="currentColor" opacity=".55" d="M18.2 14.2 19 16.6 21.4 17.4 19 18.2 18.2 20.6 17.4 18.2 15 17.4 17.4 16.6 18.2 14.2z"/>',
+    fallback:
+      '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0V8zM12 17v4"/>',
+  };
+
+  function brandLogo(c, size) {
+    var id = String((c && c.id) || '').toLowerCase();
+    var key = LOGO_ALIAS[id] || id;
+    var inner = LOGO_INNER[key] || LOGO_INNER.fallback;
+    var px = Number(size) || 26;
+    if (!isFinite(px) || px < 8 || px > 64) px = 26;
+    return '<svg class="cx-logo" xmlns="http://www.w3.org/2000/svg" width="' + px + '" height="' + px +
+      '" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + inner + '</svg>';
   }
 
   // ── status ─────────────────────────────────────────────────────────────
@@ -303,7 +402,7 @@
 
     /* ── surface shell (same geometry as #aanya-monitors) ── */
     '#aanya-connectors{position:absolute;top:0;right:0;bottom:0;left:var(--cx-left,268px);z-index:30;',
-    'display:flex;flex-direction:column;background:var(--bg);animation:cx-fade .18s var(--ease);}',
+    'display:flex;flex-direction:column;background:var(--panel);animation:cx-fade .18s var(--ease);}',
     '#aanya-connectors[hidden]{display:none !important;}',
     '@keyframes cx-fade{from{opacity:0;}to{opacity:1;}}',
     '.cx-head{height:48px;flex-shrink:0;display:flex;align-items:center;gap:6px;padding:0 10px 0 16px;',
@@ -329,37 +428,59 @@
     '#app.sidebar-collapsed .cx-head .cx-sidebar-toggle{display:grid;}',
 
     '.cx-body{flex:1;min-height:0;overflow-y:auto;padding:18px 26px 48px;}',
-    '.cx-inner{max-width:none;margin:0;}',
+    '.cx-inner{max-width:none;margin:0;min-width:0;}',
+
+    /* Search — same quiet field as the conversation filter (#convo-filter). */
+    '.cx-search{position:relative;margin:0 0 18px;max-width:420px;}',
+    '.cx-search[hidden]{display:none !important;}',
+    '.cx-search input{display:block;width:100%;height:34px;background:var(--panel-2);',
+    'border:1px solid var(--line-strong);border-radius:var(--r-sm);padding:0 34px 0 32px;',
+    'font-size:13px;color:var(--text);outline:none;',
+    'transition:border-color var(--dur-fast) var(--ease);}',
+    '.cx-search input::placeholder{color:var(--text-faint);}',
+    '.cx-search input::-webkit-search-cancel-button,.cx-search input::-webkit-search-decoration{-webkit-appearance:none;appearance:none;}',
+    '.cx-search input:focus,.cx-search input:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px;border-color:transparent;}',
+    '.cx-search-icon{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--text-faint);',
+    'pointer-events:none;display:grid;place-items:center;}',
+    '.cx-search-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:26px;height:26px;',
+    'border-radius:7px;display:grid;place-items:center;color:var(--text-faint);}',
+    '.cx-search-clear:hover{background:var(--hover);color:var(--text);}',
+    '.cx-search-clear:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px;}',
+    '.cx-search-clear[hidden]{display:none !important;}',
 
     /* While the surface is up, no conversation row may still read as selected. */
     '#app.aanya-cx-open #convo-list .convo-item.active{background:transparent;}',
     '#app.aanya-cx-open #convo-list .convo-item.active::before{transform:scaleY(0);}',
     '#app.aanya-cx-open #convo-list .convo-item.active .ci-title{color:var(--text-dim);font-weight:400;}',
 
-    /* ── the list: a quiet group heading per category, rows under it ── */
-    '.cx-group{margin-bottom:22px;}',
+    /* ── the list: category headings over a responsive card grid ── */
+    '.cx-group{margin-bottom:22px;min-width:0;}',
     '.cx-group-head{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;',
-    'color:var(--text-faint);margin:0 0 6px 12px;}',
-    '.cx-row{position:relative;display:flex;align-items:center;gap:12px;width:100%;text-align:left;',
-    'padding:10px 12px;border-radius:12px;margin-bottom:2px;overflow:hidden;}',
-    '.cx-row:hover{background:var(--hover);}',
-    '.cx-row:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;}',
-    '.cx-row-icon{width:32px;height:32px;flex-shrink:0;border-radius:10px;display:grid;place-items:center;',
-    'background:var(--panel-2);border:1px solid var(--line);color:var(--text-dim);}',
-    '.cx-row:hover .cx-row-icon{color:var(--brand-ink);border-color:var(--brand-line);}',
-    '.cx-row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}',
-    '.cx-row-title{font-size:13.5px;font-weight:550;color:var(--text);white-space:nowrap;overflow:hidden;',
+    'color:var(--text-faint);margin:0 0 10px 2px;}',
+    '.cx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));gap:12px;min-width:0;}',
+    '.cx-row{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:100%;',
+    'min-width:0;height:168px;text-align:left;padding:14px 14px 12px;border-radius:var(--r-lg);',
+    'border:1px solid var(--line);background:var(--bg-elevated);box-shadow:var(--shadow-sm);overflow:hidden;',
+    'transition:border-color var(--dur) var(--ease),background-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease);}',
+    '.cx-row:hover{background:var(--hover);border-color:var(--brand-line);box-shadow:var(--shadow-md);}',
+    '.cx-row:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;}',
+    '.cx-row-icon{width:40px;height:40px;flex-shrink:0;border-radius:12px;display:grid;place-items:center;',
+    'background:var(--panel);border:1px solid var(--line);color:var(--text);}',
+    '.cx-row-icon .cx-logo{display:block;width:26px;height:26px;}',
+    '.cx-row-main{min-width:0;width:100%;display:flex;flex-direction:column;gap:3px;}',
+    '.cx-row-title{font-size:13.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;',
     'text-overflow:ellipsis;}',
-    '.cx-row-blurb{font-size:11.5px;color:var(--text-faint);white-space:nowrap;overflow:hidden;',
+    '.cx-row-blurb{font-size:12px;line-height:1.35;color:var(--text-faint);white-space:nowrap;overflow:hidden;',
     'text-overflow:ellipsis;}',
-    '.cx-row-status{display:flex;align-items:center;gap:7px;flex-shrink:0;max-width:46%;min-width:0;',
-    'font-size:12px;color:var(--text-dim);}',
-    '.cx-status-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-    '.cx-row-chev{display:grid;place-items:center;color:var(--text-faint);flex-shrink:0;}',
-    '.cx-row:hover .cx-row-chev{color:var(--text-dim);}',
+    '.cx-row-status{display:flex;align-items:flex-start;gap:7px;width:100%;max-width:100%;min-width:0;',
+    'margin-top:auto;font-size:12px;line-height:1.35;color:var(--text-dim);}',
+    '.cx-status-text{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+    '.cx-row .cx-status-text{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;',
+    'line-height:1.35;max-height:2.7em;}',
     /* status transitions animate the ONE thing that changed */
     '.cx-row-status.is-changed .cx-status-text{animation:cx-flip .5s var(--ease);}',
     '@keyframes cx-flip{from{opacity:0;}to{opacity:1;}}',
+    '.cx-row .cx-dot{margin-top:4px;}',
     '.cx-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;background:var(--text-faint);',
     'transition:background-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease);}',
     '.cx-dot.is-connected{background:var(--success);box-shadow:0 0 0 3px color-mix(in srgb, var(--success) 22%, transparent);}',
@@ -374,7 +495,10 @@
     '.cx-aside{position:static;}}',
     '.cx-card{border:1px solid var(--line);background:var(--panel);border-radius:var(--r-lg);padding:16px;}',
     '.cx-card-head{display:flex;align-items:center;gap:12px;}',
-    '.cx-card-head .cx-row-icon{width:38px;height:38px;border-radius:12px;}',
+    '.cx-card-head .cx-row-icon{width:44px;height:44px;border-radius:12px;}',
+    '.cx-card-head .cx-row-icon .cx-logo{width:28px;height:28px;}',
+    '#aanya-cx-head-icon{width:28px;height:28px;border-radius:9px;}',
+    '#aanya-cx-head-icon .cx-logo{width:18px;height:18px;}',
     '.cx-card-titles{flex:1;min-width:0;}',
     '.cx-card-name{font-family:var(--font-display);font-size:16.5px;font-weight:500;color:var(--text);margin:0;',
     'line-height:1.25;}',
@@ -497,12 +621,13 @@
     '.cx-state-title{font-size:14px;font-weight:600;color:var(--text-dim);}',
     '.cx-state-text{font-size:12.5px;line-height:1.5;max-width:440px;overflow-wrap:anywhere;}',
     '.cx-state-actions{margin-top:10px;display:flex;gap:8px;}',
-    '.cx-skel{display:flex;align-items:center;gap:12px;padding:10px 12px;margin-bottom:2px;}',
-    '.cx-skel-chip{width:32px;height:32px;border-radius:10px;flex-shrink:0;}',
+    '.cx-skel{display:flex;flex-direction:column;align-items:flex-start;gap:10px;height:168px;padding:14px;',
+    'border:1px solid var(--line);border-radius:var(--r-lg);background:var(--panel);min-width:0;}',
+    '.cx-skel-chip{width:40px;height:40px;border-radius:12px;flex-shrink:0;}',
     '.cx-skel-lines{flex:1;display:flex;flex-direction:column;gap:6px;}',
     '.cx-skel-l1{height:11px;width:32%;border-radius:5px;}',
     '.cx-skel-l2{height:9px;width:52%;border-radius:5px;}',
-    '.cx-skel-status{height:9px;width:150px;border-radius:5px;flex-shrink:0;}',
+    '.cx-skel-status{height:9px;width:42%;max-width:150px;border-radius:5px;flex-shrink:0;margin-top:auto;}',
     '.cx-skel-chip,.cx-skel-l1,.cx-skel-l2,.cx-skel-status{background:linear-gradient(90deg,var(--panel-2) 25%,var(--hover) 37%,var(--panel-2) 63%);',
     'background-size:400% 100%;animation:cx-shimmer 1.4s ease-in-out infinite;}',
     '@keyframes cx-shimmer{0%{background-position:100% 0;}100%{background-position:0 0;}}',
@@ -747,6 +872,11 @@
           '<span class="cx-banner-text" id="aanya-cx-banner-text"></span>' +
           '<button type="button" class="cx-linkbtn" id="aanya-cx-banner-retry">Recheck</button>' +
         '</div>' +
+        '<div class="cx-search" id="aanya-cx-search-wrap" role="search" hidden>' +
+          '<span class="cx-search-icon">' + icon('search', 14) + '</span>' +
+          '<input id="aanya-cx-search" type="search" placeholder="Search connectors" aria-label="Search connectors" autocomplete="off" spellcheck="false">' +
+          '<button type="button" class="cx-search-clear" id="aanya-cx-search-clear" hidden aria-label="Clear search">' + icon('x', 13) + '</button>' +
+        '</div>' +
         '<div class="cx-inner" id="aanya-cx-inner"></div>' +
       '</div>';
 
@@ -764,8 +894,21 @@
     els.refreshBtn = surface.querySelector('#aanya-cx-refresh');
     els.banner = surface.querySelector('#aanya-cx-banner');
     els.bannerText = surface.querySelector('#aanya-cx-banner-text');
+    els.search = surface.querySelector('#aanya-cx-search-wrap');
+    els.searchInput = surface.querySelector('#aanya-cx-search');
+    els.searchClear = surface.querySelector('#aanya-cx-search-clear');
 
     surface.querySelector('#aanya-cx-close').addEventListener('click', function () { close(); });
+    if (els.searchInput) {
+      els.searchInput.addEventListener('input', function () {
+        state.query = els.searchInput.value;
+        if (state.connectorId === null && state.listStatus === 'ready') renderList();
+        else updateSearchChrome();
+      });
+    }
+    if (els.searchClear) {
+      els.searchClear.addEventListener('click', function () { clearSearch(); });
+    }
     els.back.addEventListener('click', function () { showList(); });
     els.refreshBtn.addEventListener('click', function () { refresh(); });
     surface.querySelector('#aanya-cx-banner-retry').addEventListener('click', function () { refresh(); });
@@ -782,7 +925,7 @@
     els.headTitle.textContent = opts.title || 'Connectors';
     if (opts.sub) { els.headSub.textContent = opts.sub; els.headSub.hidden = false; }
     else { els.headSub.textContent = ''; els.headSub.hidden = true; }
-    els.headIcon.innerHTML = icon(opts.icon || 'plug', 17);
+    els.headIcon.innerHTML = opts.mark || icon(opts.icon || 'plug', 17);
     els.back.hidden = !opts.back;
   }
 
@@ -847,9 +990,9 @@
   // ── rendering: shared pieces ───────────────────────────────────────────
 
   function skeleton(n) {
-    // Shaped like the real rows — chip, two text lines, a status stub — grouped
-    // under a skeleton heading, so nothing jumps when the data lands.
-    var html = '<div class="cx-skel-head" aria-hidden="true"></div>';
+    // Shaped like the real cards — chip, two text lines, a status stub — so
+    // nothing jumps when the data lands.
+    var html = '<div class="cx-skel-head" aria-hidden="true"></div><div class="cx-grid">';
     for (var i = 0; i < n; i++) {
       html += '<div class="cx-skel" aria-hidden="true">' +
         '<div class="cx-skel-chip"></div>' +
@@ -857,11 +1000,11 @@
         '<div class="cx-skel-status"></div>' +
         '</div>';
     }
-    return html;
+    return html + '</div>';
   }
 
   function stateBlock(opts) {
-    return '<div class="cx-state' + (opts.error ? ' is-error' : '') + '" role="status">' +
+    return '<div class="cx-state' + (opts.error ? ' is-error' : '') + (opts.extraClass ? ' ' + opts.extraClass : '') + '" role="status">' +
       '<span class="cx-state-icon">' + icon(opts.icon || 'plug', 20) + '</span>' +
       '<span class="cx-state-title">' + escapeHtml(opts.title) + '</span>' +
       '<span class="cx-state-text">' + escapeHtml(opts.text) + '</span>' +
@@ -883,15 +1026,15 @@
   function rowHtml(c) {
     var st = statusInfo(c);
     var blurb = c.blurb ? String(c.blurb) : '';
+    // The card itself is the only control. Status is text, never a nested button.
     return '<button type="button" class="cx-row" data-cx-id="' + escapeHtml(String(c.id)) + '"' +
       ' title="' + escapeHtml((c.name || 'Connector') + ' \u00B7 ' + st.text) + '">' +
-      '<span class="cx-row-icon">' + icon(iconFor(c), 17) + '</span>' +
+      '<span class="cx-row-icon">' + brandLogo(c, 26) + '</span>' +
       '<span class="cx-row-main">' +
         '<span class="cx-row-title">' + escapeHtml(c.name || 'Connector') + '</span>' +
         (blurb ? '<span class="cx-row-blurb">' + escapeHtml(blurb) + '</span>' : '') +
       '</span>' +
       statusLineHtml(c, {}) +
-      '<span class="cx-row-chev">' + icon('chevron', 15) + '</span>' +
       '</button>';
   }
 
@@ -918,11 +1061,65 @@
     return out;
   }
 
+  function queryText() {
+    return String(state.query || '');
+  }
+
+  function queryNorm() {
+    return queryText().trim().toLowerCase();
+  }
+
+  function connectorMatches(c, q) {
+    if (!q) return true;
+    var name = String((c && c.name) || '').toLowerCase();
+    var blurb = String((c && c.blurb) || '').toLowerCase();
+    return name.indexOf(q) !== -1 || blurb.indexOf(q) !== -1;
+  }
+
+  function visibleList() {
+    var q = queryNorm();
+    var list = state.connectors || [];
+    if (!q) return list.slice();
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      if (connectorMatches(list[i], q)) out.push(list[i]);
+    }
+    return out;
+  }
+
+  function flatGrouped(list) {
+    var groups = grouped(list);
+    var out = [];
+    for (var i = 0; i < groups.length; i++) {
+      for (var j = 0; j < groups[i].items.length; j++) out.push(groups[i].items[j]);
+    }
+    return out;
+  }
+
+  function updateSearchChrome() {
+    if (!els.search) return;
+    var show = state.connectorId === null && state.listStatus === 'ready' && (state.connectors || []).length > 0;
+    els.search.hidden = !show;
+    if (els.searchClear) els.searchClear.hidden = !queryText().length;
+  }
+
+  function clearSearch() {
+    state.query = '';
+    if (els.searchInput && els.searchInput.value) els.searchInput.value = '';
+    if (state.connectorId === null && state.listStatus === 'ready') renderList();
+    else updateSearchChrome();
+    if (els.searchInput) {
+      try { els.searchInput.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
   // ── rendering: the list ────────────────────────────────────────────────
 
   function renderList() {
     if (!els.inner) return;
     var list = state.connectors || [];
+    var shown = visibleList();
+    var q = queryNorm();
     var connected = 0;
     for (var i = 0; i < list.length; i++) {
       var s = String((list[i] || {}).status);
@@ -932,11 +1129,14 @@
     setHeader({
       title: 'Connectors',
       sub: state.listStatus === 'ready'
-        ? (list.length + (list.length === 1 ? ' connector \u00B7 ' : ' connectors \u00B7 ') + connected + ' connected')
+        ? (q
+            ? (shown.length + ' of ' + list.length + ' connectors')
+            : (list.length + (list.length === 1 ? ' connector \u00B7 ' : ' connectors \u00B7 ') + connected + ' connected'))
         : '',
       icon: 'plug',
       back: false,
     });
+    updateSearchChrome();
 
     if (state.listStatus === 'loading' || state.listStatus === 'idle') {
       els.inner.innerHTML = skeleton(6);
@@ -964,13 +1164,26 @@
       return;
     }
 
-    var groups = grouped(list);
+    if (!shown.length) {
+      els.inner.innerHTML = stateBlock({
+        extraClass: 'cx-search-empty',
+        icon: 'search',
+        title: 'No matching connectors',
+        text: 'Nothing matches \u201C' + queryText().trim() + '\u201D. Search looks at the name and the short description. Clear it to see every connector again.',
+        action: { id: 'aanya-cx-search-reset', label: 'Clear search' },
+      });
+      wireAction('#aanya-cx-search-reset', function () { clearSearch(); });
+      return;
+    }
+
+    var groups = grouped(shown);
     var html = '';
     for (var g = 0; g < groups.length; g++) {
       html += '<div class="cx-group" data-cx-group="' + escapeHtml(groups[g].category) + '">' +
-        '<div class="cx-group-head">' + escapeHtml(groups[g].category) + '</div>';
+        '<div class="cx-group-head">' + escapeHtml(groups[g].category) + '</div>' +
+        '<div class="cx-grid">';
       for (var j = 0; j < groups[g].items.length; j++) html += rowHtml(groups[g].items[j]);
-      html += '</div>';
+      html += '</div></div>';
     }
     els.inner.innerHTML = html;
 
@@ -979,6 +1192,13 @@
         var id = row.getAttribute('data-cx-id');
         if (id !== null) showConnector(id);
       });
+      // A real <button> activates on Enter/Space. preventDefault keeps that to
+      // a single click (and stops Space from scrolling the list).
+      row.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        row.click();
+      });
     });
   }
 
@@ -986,7 +1206,7 @@
   // connectors come back in the same order, update only what changed — the dot
   // and the status line, and the copy if the server reworded it.
   function patchList() {
-    var list = state.connectors || [];
+    var list = flatGrouped(visibleList());
     var rows = els.inner ? els.inner.querySelectorAll('.cx-row') : [];
     if (!rows.length || rows.length !== list.length) return false;
     for (var i = 0; i < rows.length; i++) {
@@ -1288,7 +1508,7 @@
     var accounts = c.accounts || [];
     return '<div class="cx-card">' +
       '<div class="cx-card-head">' +
-        '<span class="cx-row-icon">' + icon(iconFor(c), 19) + '</span>' +
+        '<span class="cx-row-icon">' + brandLogo(c, 28) + '</span>' +
         '<div class="cx-card-titles">' +
           '<h2 class="cx-card-name" title="' + escapeHtml(c.name || 'Connector') + '">' + escapeHtml(c.name || 'Connector') + '</h2>' +
           '<div class="cx-card-meta" id="cx-d-status">' +
@@ -1323,9 +1543,10 @@
     setHeader({
       title: c.name || 'Connector',
       sub: (c.category ? String(c.category) + ' \u00B7 ' : '') + st.text,
-      icon: iconFor(c),
+      mark: brandLogo(c, 18),
       back: true,
     });
+    updateSearchChrome();
 
     els.inner.innerHTML =
       '<div class="cx-detail">' +
@@ -1364,7 +1585,7 @@
     setHeader({
       title: c.name || 'Connector',
       sub: (c.category ? String(c.category) + ' \u00B7 ' : '') + st.text,
-      icon: iconFor(c),
+      mark: brandLogo(c, 18),
       back: true,
     });
     var accHost = document.getElementById('cx-d-accounts');
@@ -1774,6 +1995,7 @@
         return;
       }
       if (!patchList()) renderList();
+      else updateSearchChrome();
       return;
     }
     if (state.listStatus === 'error') { renderList(); return; }
@@ -1854,6 +2076,13 @@
       if (document.querySelector('.modal-backdrop.open, .ctx-menu.show, .theme-menu.show')) return;
       e.preventDefault();
       e.stopPropagation();
+      // A typed search clears first; closing the surface on the first Escape
+      // would throw away the filter before he can see the full list again.
+      if (state.connectorId === null && els.searchInput &&
+          document.activeElement === els.searchInput && queryText()) {
+        clearSearch();
+        return;
+      }
       if (state.connectorId !== null) showList();
       else close();
     }, true);
