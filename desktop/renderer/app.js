@@ -1845,6 +1845,9 @@
       const latest = new Map();
       for (const m of state.messages) {
         for (const t of m.tasks || []) {
+          // A monitor/scheduled run persisted onto a message is not this
+          // conversation's task — don't learn ownership from it either.
+          if (isMonitorSourced(t)) continue;
           const tid = normalizeTaskId(t.task_id || t.id);
           if (!tid) continue;
           state.taskOwners.set(tid, id);
@@ -1934,6 +1937,7 @@
     for (const [tid, t] of state.tasks) {
       if (t.conversation_id !== id) continue;
       if (t.fromHistory) continue;
+      if (isMonitorSourced(t)) continue;
       if (!t.status || isTerminal(t.status)) continue;
       if (taskBelongsElsewhere(last, tid, t.title)) continue;
       updateTaskChip(last, {
@@ -2041,9 +2045,12 @@
       asst._thoughts.steps = thoughtsData.length;
     }
 
+    // Monitors / scheduled runs are never a conversation's tasks — even if an
+    // older record persisted one onto this message.
+    const msgTasks = (m.tasks || []).filter((t) => !isMonitorSourced(t));
     const answerText = (() => {
-      if (m.tasks && m.tasks.length) {
-        const digest = formatDispatchDigest(m.tasks);
+      if (msgTasks.length) {
+        const digest = formatDispatchDigest(msgTasks);
         if (digest) return digest;
       }
       return m.outcome || m.response || '';
@@ -2057,10 +2064,10 @@
       asst._answerEl = ans;
     }
 
-    if (m.tasks && m.tasks.length) {
+    if (msgTasks.length) {
       const chips = document.createElement('div');
       chips.className = 'task-chips';
-      for (const t of m.tasks) {
+      for (const t of msgTasks) {
         chips.appendChild(taskChipEl(t));
         asst._tasks.set(normalizeTaskId(t.task_id || t.id), t);
       }
@@ -2720,6 +2727,12 @@
     }
 
     if (event.type === 'task') {
+      // The stream is the authoritative dispatch for THIS conversation's own
+      // task, but a scheduled run / watcher reported on the same stream is
+      // not this conversation's task — never upsert it, never claim it as
+      // this conversation's, never attach a chip (that is the leak where a
+      // 10-minute monitor rendered "… — done" inside the thread).
+      if (isMonitorSourced(event)) return;
       upsertTask(event);
       // This stream is itself the authoritative dispatch — it was started
       // with an explicit conversationId (see sendMessage()), so a task it
@@ -3252,6 +3265,7 @@
     try {
       const data = await api('GET', '/tasks');
       for (const t of data.tasks || []) {
+        if (isMonitorSourced(t)) continue;
         state.tasks.set(normalizeTaskId(t.id), t);
       }
       state.tasksHydrated = true;
@@ -3320,7 +3334,7 @@
   function renderTasks() {
     const box = $('#activity-tasks');
     if (!box) return;
-    const list = [...state.tasks.values()].sort((a, b) => {
+    const list = [...state.tasks.values()].filter((t) => !isMonitorSourced(t)).sort((a, b) => {
       const ae = a.elapsed_seconds || 0;
       const be = b.elapsed_seconds || 0;
       return be - ae;
@@ -3575,6 +3589,8 @@
   }
 
   function updateTaskChip(asst, event) {
+    // Belt-and-braces: no path may attach a monitor/scheduled run to a message.
+    if (isMonitorSourced(event)) return;
     const id = normalizeTaskId(event.task_id || event.id);
     if (!id) return;
     asst._tasks.set(id, {
@@ -3611,7 +3627,9 @@
   // arrived as a streaming skeleton that was never filled.
   function refreshDispatchAnswer(asst) {
     if (!asst || !asst._tasks || asst._tasks.size === 0) return;
-    const digest = formatDispatchDigest(asst._tasks);
+    const visible = [...asst._tasks.values()].filter((t) => !isMonitorSourced(t));
+    if (!visible.length) return;
+    const digest = formatDispatchDigest(visible);
     if (!digest) return;
     if (!asst._answerEl) {
       const ans = document.createElement('div');
@@ -3620,7 +3638,7 @@
       asst._answerEl = ans;
     }
     setAnswer(asst._answerEl, digest);
-    const allDone = [...asst._tasks.values()].every((t) => isTerminal(t.status));
+    const allDone = visible.every((t) => isTerminal(t.status));
     if (allDone) finishThoughts(asst, true);
   }
 
@@ -3642,6 +3660,7 @@
     for (const t of state.tasks.values()) {
       if (t.conversation_id !== conversationId) continue;
       if (t.fromHistory) continue;
+      if (isMonitorSourced(t)) continue;
       if (t.status && !isTerminal(t.status)) return true;
     }
     if (conversationId === state.currentId) {
@@ -3698,6 +3717,7 @@
       const data = await api('GET', '/tasks');
       const liveIds = new Set();
       for (const t of data.tasks || []) {
+        if (isMonitorSourced(t)) continue;
         const tid = normalizeTaskId(t.id);
         liveIds.add(tid);
         const prev = state.tasks.get(tid) || {};
@@ -3736,6 +3756,8 @@
   }
 
   function upsertTask(event) {
+    // Monitors / scheduled jobs never enter the conversation task registry.
+    if (isMonitorSourced(event)) return;
     const id = normalizeTaskId(event.task_id || event.id);
     if (!id) return;
     if (event.conversation_id) state.taskOwners.set(id, event.conversation_id);
@@ -3776,6 +3798,7 @@
     if (ev.type === 'snapshot') {
       state.tasks.clear();
       for (const t of ev.tasks || []) {
+        if (isMonitorSourced(t)) continue;
         const tid = normalizeTaskId(t.id);
         state.tasks.set(tid, t);
         if (t.conversation_id) state.taskOwners.set(tid, t.conversation_id);
@@ -3800,6 +3823,9 @@
     }
     if (ev.type === 'activity') {
       if (isDevLogs()) addLiveLine(ev.text || '', ev.task_id);
+      // A monitor's command lines may reach the (dev-only) Live log, but they
+      // never claim ownership of, or mirror into, a conversation.
+      if (isMonitorSourced(ev)) return;
       const id = normalizeTaskId(ev.task_id);
       if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
       // Mirror into the on-screen message's thoughts panel — but only when
@@ -3816,6 +3842,7 @@
     }
     if (ev.type === 'task_log') {
       if (isDevLogs()) addLiveLine(ev.message || '', ev.task_id);
+      if (isMonitorSourced(ev)) return;
       const id = normalizeTaskId(ev.task_id);
       if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
       const t = state.tasks.get(id);
@@ -3827,6 +3854,9 @@
       return;
     }
     if (ev.type === 'task') {
+      // Never register a monitor's id as belonging to this conversation, and
+      // never let it grow a chip on any of its messages.
+      if (isMonitorSourced(ev)) return;
       upsertTask(ev);
       const id = normalizeTaskId(ev.task_id);
       const owner = ev.conversation_id || state.taskOwners.get(id);
@@ -4600,6 +4630,19 @@
     return ['done', 'failed', 'cancelled', 'canceled', 'error', 'interrupted'].includes(s);
   }
 
+  // Monitors ("watchers") and scheduled jobs ("schedule") run through the very
+  // same task runner as user-dispatched background tasks, so the server tags
+  // every task summary / WS task event with `source_kind`. They belong in the
+  // Monitors tab: they must NEVER be rendered as, or counted among, a
+  // conversation's tasks. Anything else — a plain "task", a MISSING field, or
+  // an unknown value — is a normal, visible task. This is the ONE place the
+  // rule lives; every ingest point and every count calls it rather than
+  // repeating the condition.
+  function isMonitorSourced(t) {
+    const kind = String((t && (t.source_kind || t.sourceKind)) || '').trim().toLowerCase();
+    return kind === 'schedule' || kind === 'watcher';
+  }
+
   // Live / final text for a manager turn that dispatched background workers.
   // Pure (no DOM) so the Node routing harness can lock the shape. While any
   // worker is still going it reports counts + per-task lines; once every
@@ -4611,7 +4654,9 @@
     } else if (Array.isArray(tasks)) {
       for (const t of tasks) list.push(t);
     }
-    if (!list.length) return '';
+    // Never count or name a monitor/scheduled run among a conversation's tasks.
+    const visible = list.filter((t) => !isMonitorSourced(t));
+    if (!visible.length) return '';
 
     const titleOf = (t) => String((t && (t.title || t.id || t.task_id)) || 'task').trim();
     const short = (text, limit) => {
@@ -4619,12 +4664,12 @@
       const n = limit || 280;
       return s.length <= n ? s : s.slice(0, n - 1).replace(/\s+\S*$/, '') + '…';
     };
-    const active = list.filter((t) => t && t.status && !isTerminal(t.status));
-    const finished = list.filter((t) => t && isTerminal(t.status));
+    const active = visible.filter((t) => t && t.status && !isTerminal(t.status));
+    const finished = visible.filter((t) => t && isTerminal(t.status));
 
     if (!active.length) {
-      if (list.length === 1) {
-        const only = list[0];
+      if (visible.length === 1) {
+        const only = visible[0];
         const st = String(only.status || '').toLowerCase();
         if (st === 'done' && only.result) return String(only.result);
         if (st === 'failed' && only.error) return `Task failed: ${only.error}`;
@@ -4633,7 +4678,7 @@
           return `${titleOf(only)} — interrupted (process restarted before it finished)`;
         }
       }
-      return list.map((t) => {
+      return visible.map((t) => {
         const st = String(t.status || '').toLowerCase();
         const title = titleOf(t);
         if (st === 'done') {
@@ -4650,7 +4695,7 @@
     }
 
     const lines = [
-      `${active.length} running, ${finished.length} finished (of ${list.length}).`,
+      `${active.length} running, ${finished.length} finished (of ${visible.length}).`,
     ];
     for (const t of finished) {
       const st = String(t.status || '').toLowerCase();
@@ -4693,6 +4738,7 @@
       taskBelongsElsewhere,
       normalizeTaskId,
       isTerminal,
+      isMonitorSourced,
       formatDispatchDigest,
       stripAnsi,
     };
