@@ -61,6 +61,7 @@ function startStub(port) {
     watchers: [watcher],
     scheduled: [schedule],
     controls404: false,
+    controlDelayMs: 0,
     log: [],
     createDelayMs: 700,
   };
@@ -148,7 +149,9 @@ function startStub(port) {
         stub.watchers = stub.watchers.filter((x) => String(x.id) !== id);
         return json(200, { ok: true });
       }
-      return act(stub.watchers, id, m[2] === 'stop' ? 'stopped' : 'running');
+      const send = () => act(stub.watchers, id, m[2] === 'stop' ? 'stopped' : 'running');
+      if (stub.controlDelayMs) return setTimeout(send, stub.controlDelayMs);
+      return send();
     }
     m = /^\/monitors\/scheduled\/([^/]+)\/(enable|disable|cancel)$/.exec(url.pathname);
     if (m && req.method === 'POST') {
@@ -157,7 +160,9 @@ function startStub(port) {
         stub.scheduled = stub.scheduled.filter((x) => String(x.id) !== id);
         return json(200, { ok: true });
       }
-      return act(stub.scheduled, id, m[2] === 'disable' ? 'disabled' : 'enabled');
+      const send = () => act(stub.scheduled, id, m[2] === 'disable' ? 'disabled' : 'enabled');
+      if (stub.controlDelayMs) return setTimeout(send, stub.controlDelayMs);
+      return send();
     }
     if (url.pathname === '/monitors/create' && req.method === 'POST') {
       const created = {
@@ -222,7 +227,7 @@ function seedProfile(env, stub) {
   fs.writeFileSync(env.settings, `${JSON.stringify({
     serverUrl: stub.url,
     token: STUB_TOKEN,
-    theme: 'dark',
+    theme: 'light',
     fontSize: 15,
     sidebarOpen: true,
     sidebarWidth: 268,
@@ -307,6 +312,104 @@ function pathsSince(stub, mark) {
   return stub.log.slice(mark).map((e) => e.method + ' ' + e.path);
 }
 
+// Measured 2026-10-04 on the pre-change detail view (isolated Electron,
+// light theme, 1280×820) before the header was compacted. visibleDescendants
+// excludes the header element itself.
+const BEFORE_HEADER = {
+  headHeight: 48,
+  directChildren: 7,
+  descendantElements: 23,
+  visibleDescendants: 18,
+  visibleDirect: 5,
+  nameHits: 2,
+  actionToggle: false,
+};
+
+function pageMeasure(name) {
+  const visible = (el) => {
+    if (!el || el.hidden) return false;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const head = document.querySelector('#aanya-monitors .mon-head');
+  if (!head) return null;
+  const all = Array.from(head.querySelectorAll('*'));
+  const vis = all.filter(visible);
+  const surface = document.getElementById('aanya-monitors');
+  const sr = surface.getBoundingClientRect();
+  const hr = head.getBoundingClientRect();
+  const clipped = [];
+  [head].concat(all).forEach((el) => {
+    if (!visible(el)) return;
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg' && String(el.tagName).toLowerCase() !== 'svg') return;
+    const r = el.getBoundingClientRect();
+    if (r.right > sr.right + 1.5 || r.left < sr.left - 1.5 || r.top < hr.top - 1.5 || r.bottom > hr.bottom + 1.5) {
+      clipped.push(String(el.id || el.className || el.tagName).slice(0, 48));
+    }
+  });
+  let nameHits = 0;
+  const hitWhere = [];
+  Array.from(surface.querySelectorAll('*')).forEach((el) => {
+    if (!visible(el) || el.children.length) return;
+    if ((el.textContent || '').indexOf(name) >= 0) {
+      nameHits += 1;
+      hitWhere.push(String(el.className || el.id || el.tagName).slice(0, 40));
+    }
+  });
+  const titles = document.querySelector('.mon-head-titles');
+  const tb = titles ? titles.getBoundingClientRect() : { width: 0, height: 0 };
+  const sub = document.getElementById('aanya-mon-head-sub');
+  const title = document.getElementById('aanya-mon-head-title');
+  const toggle = document.querySelector('.mon-actions .mon-toggle');
+  const detail = document.querySelector('.mon-detail');
+  const cols = detail ? getComputedStyle(detail).gridTemplateColumns : '';
+  return {
+    headHeight: Math.round(hr.height),
+    directChildren: head.children.length,
+    descendantElements: all.length,
+    visibleDescendants: vis.length,
+    visibleDirect: Array.from(head.children).filter(visible).length,
+    compact: head.classList.contains('is-compact'),
+    title: title ? title.textContent : '',
+    sub: sub ? sub.textContent : '',
+    titlesH: Math.round(tb.height),
+    nameHits,
+    hitWhere,
+    actionToggle: !!toggle,
+    actionKind: toggle ? toggle.getAttribute('data-mon-kind') : '',
+    actionBusy: !!(toggle && toggle.classList.contains('is-busy')),
+    pointerEvents: toggle ? getComputedStyle(toggle).pointerEvents : '',
+    actionLabel: toggle ? ((toggle.querySelector('.mon-toggle-label') || {}).textContent || '') : '',
+    listToggles: document.querySelectorAll('.mon-row .mon-toggle').length,
+    add: visible(document.getElementById('aanya-mon-add')),
+    back: visible(document.getElementById('aanya-mon-back')),
+    refresh: visible(document.getElementById('aanya-mon-refresh')),
+    close: visible(document.getElementById('aanya-mon-close')),
+    sidebarDisplay: getComputedStyle(document.getElementById('aanya-mon-sidebar')).display,
+    headOverflow: head.scrollWidth > head.clientWidth + 1,
+    clipped,
+    columns: cols,
+    columnCount: cols.split(/\s+/).filter(Boolean).length,
+  };
+}
+
+function coolPixels(file) {
+  const png = L.decodePng(fs.readFileSync(file));
+  let cool = 0;
+  let sampled = 0;
+  const step = 3;
+  for (let y = 0; y < png.height; y += step) {
+    for (let x = 0; x < png.width; x += step) {
+      const [r, g, b] = L.pixel(png, x, y);
+      sampled += 1;
+      if (b > r + 12 && b > g + 12) cool += 1;
+    }
+  }
+  return { cool, sampled, width: png.width, height: png.height };
+}
+
 async function main() {
   if (!fs.existsSync(ELECTRON)) throw new Error('electron binary missing: ' + ELECTRON);
   fs.mkdirSync(OUT, { recursive: true });
@@ -367,6 +470,198 @@ async function main() {
       schedPaths.indexOf('POST /monitors/scheduled/3/disable') >= 0, schedPaths.join(', '));
     check('schedule toggle does not hit /monitors/3/stop',
       schedPaths.indexOf('POST /monitors/3/stop') < 0, schedPaths.join(', '));
+
+    // ── detail view: toggle + compact header ──────────────────────────
+    await clickSel(app.cdp, '.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-row-title');
+    const watcherDetail = await waitFor(app.cdp, () => (
+      document.querySelector('#aanya-monitors .mon-actions .mon-toggle[data-mon-kind="watcher"]') ? true : null
+    ));
+    check('detail view has the watcher toggle', !!watcherDetail);
+    const watcherMeasure = await app.cdp.evaluate(pageMeasure, 'Inbox watcher');
+    console.log('AFTER watcher header ' + JSON.stringify(watcherMeasure));
+    console.log('BEFORE header ' + JSON.stringify(BEFORE_HEADER));
+    check('detail header is the compact single-line bar',
+      !!(watcherMeasure && watcherMeasure.compact && watcherMeasure.titlesH === 0 && watcherMeasure.headHeight <= 48),
+      JSON.stringify(watcherMeasure && { compact: watcherMeasure.compact, titlesH: watcherMeasure.titlesH, headHeight: watcherMeasure.headHeight }));
+    check('detail header no longer carries the monitor name',
+      !!(watcherMeasure && watcherMeasure.title === '' && watcherMeasure.nameHits === 1),
+      JSON.stringify(watcherMeasure && { title: watcherMeasure.title, nameHits: watcherMeasure.nameHits, hitWhere: watcherMeasure.hitWhere }));
+    check('header visible descendants dropped',
+      !!(watcherMeasure && watcherMeasure.visibleDescendants < BEFORE_HEADER.visibleDescendants),
+      `before ${BEFORE_HEADER.visibleDescendants} after ${watcherMeasure && watcherMeasure.visibleDescendants}`);
+    check('back, add, refresh and close stay reachable',
+      !!(watcherMeasure && watcherMeasure.back && watcherMeasure.add && watcherMeasure.refresh && watcherMeasure.close),
+      JSON.stringify(watcherMeasure && { back: watcherMeasure.back, add: watcherMeasure.add, refresh: watcherMeasure.refresh, close: watcherMeasure.close }));
+    check('detail header does not overflow at 1280',
+      !!(watcherMeasure && !watcherMeasure.headOverflow && watcherMeasure.clipped.length === 0),
+      JSON.stringify(watcherMeasure && { headOverflow: watcherMeasure.headOverflow, clipped: watcherMeasure.clipped }));
+    check('wide detail is still two columns',
+      !!(watcherMeasure && watcherMeasure.columnCount >= 2),
+      watcherMeasure && watcherMeasure.columns);
+
+    const headRect = await app.cdp.evaluate(() => {
+      const e = document.querySelector('.mon-head');
+      const c = document.querySelector('.mon-card');
+      const b = (el) => {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+      };
+      return { head: b(e), card: b(c) };
+    });
+    const lightShot = await shot(app.cdp, 'detail-light');
+    const png = L.decodePng(fs.readFileSync(lightShot));
+    const dpr = png.width / 1280;
+    const headRgb = L.dominantColor(png, headRect.head, dpr);
+    const cardRgb = L.dominantColor(png, headRect.card, dpr);
+    const warm = (rgb) => rgb[0] >= rgb[1] && rgb[1] >= rgb[2];
+    check('header surface is warm (R>=G>=B)', warm(headRgb), headRgb.join(','));
+    check('card surface is warm (R>=G>=B)', warm(cardRgb), cardRgb.join(','));
+    const cool = coolPixels(lightShot);
+    check('detail screenshot has no cool pixels', cool.cool === 0, JSON.stringify(cool));
+    console.log('PALETTE head ' + headRgb.join(',') + ' card ' + cardRgb.join(',') + ' cool ' + cool.cool + '/' + cool.sampled);
+
+    await app.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1000, height: 760, deviceScaleFactor: 1, mobile: false,
+    });
+    await L.sleep(250);
+    const narrow = await app.cdp.evaluate(pageMeasure, 'Inbox watcher');
+    console.log('NARROW ' + JSON.stringify(narrow && { headOverflow: narrow.headOverflow, clipped: narrow.clipped, columnCount: narrow.columnCount, columns: narrow.columns, nameHits: narrow.nameHits, titlesH: narrow.titlesH }));
+    check('narrow detail stacks to one column', !!(narrow && narrow.columnCount === 1), narrow && narrow.columns);
+    check('narrow header does not overflow or clip',
+      !!(narrow && !narrow.headOverflow && narrow.clipped.length === 0 && narrow.nameHits === 1),
+      JSON.stringify(narrow && { headOverflow: narrow.headOverflow, clipped: narrow.clipped, nameHits: narrow.nameHits }));
+    await shot(app.cdp, 'detail-narrow');
+    await app.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1280, height: 820, deviceScaleFactor: 1, mobile: false,
+    });
+    await L.sleep(200);
+
+    await clickSel(app.cdp, '#btn-sidebar-collapse');
+    const collapsed = await waitFor(app.cdp, () => (
+      document.getElementById('app').classList.contains('sidebar-collapsed') ? true : null
+    ));
+    const side = await app.cdp.evaluate(() => {
+      const e = document.querySelector('.mon-head .mon-sidebar-toggle');
+      const r = e.getBoundingClientRect();
+      return { display: getComputedStyle(e).display, w: r.width, h: r.height };
+    });
+    check('collapsed sidebar shows the header reopen button',
+      !!(collapsed && side.display === 'grid' && side.w > 0 && side.h > 0), JSON.stringify(side));
+    await clickSel(app.cdp, '#aanya-mon-sidebar');
+    const reopened = await waitFor(app.cdp, () => (
+      document.getElementById('app').classList.contains('sidebar-collapsed') ? null : true
+    ));
+    check('header sidebar button reopens the sidebar', !!reopened);
+
+    stub.controlDelayMs = 900;
+    mark = stub.log.length;
+    const beforeBusyLabel = await app.cdp.evaluate(() => (
+      (document.querySelector('.mon-actions .mon-toggle-label') || {}).textContent || ''
+    ));
+    await app.cdp.evaluate(() => {
+      const el = document.querySelector('#aanya-monitors .mon-actions .mon-toggle');
+      el.click();
+      el.click();
+    });
+    const sawBusy = await waitFor(app.cdp, () => (
+      document.querySelector('#aanya-monitors .mon-actions .mon-toggle.is-busy') ? true : null
+    ), 2000);
+    const busyStyle = await app.cdp.evaluate(() => {
+      const el = document.querySelector('#aanya-monitors .mon-actions .mon-toggle');
+      if (!el) return null;
+      return { busy: el.classList.contains('is-busy'), pe: getComputedStyle(el).pointerEvents };
+    });
+    await app.cdp.evaluate(() => {
+      const el = document.querySelector('#aanya-monitors .mon-actions .mon-toggle');
+      if (el) el.click();
+    });
+    await L.sleep(80);
+    const during = pathsSince(stub, mark).filter((p) => p.startsWith('POST'));
+    check('detail toggle shows the busy state', !!(sawBusy && busyStyle && busyStyle.busy && busyStyle.pe === 'none'), JSON.stringify(busyStyle));
+    check('busy state blocks a second and third fire', during.length === 1, during.join(', '));
+    const started = await waitFor(app.cdp, () => {
+      const t = document.querySelector('#aanya-monitors .mon-actions .mon-toggle-label');
+      return t && t.textContent === 'Running' ? true : null;
+    }, 6000);
+    stub.controlDelayMs = 0;
+    const watcherDetailPaths = pathsSince(stub, mark);
+    const watcherPosts = watcherDetailPaths.filter((p) => p.startsWith('POST'));
+    check('detail watcher toggle updates from the re-read', !!started, 'label was ' + beforeBusyLabel);
+    check('detail watcher id 3 hits /monitors/3/start',
+      watcherPosts.indexOf('POST /monitors/3/start') >= 0, watcherPosts.join(', '));
+    check('detail watcher toggle does not hit a schedule endpoint',
+      !watcherDetailPaths.some((p) => p.indexOf('/monitors/scheduled/3/') >= 0 && p.startsWith('POST')),
+      watcherPosts.join(', '));
+    check('detail watcher toggle is followed by a re-read',
+      watcherDetailPaths.indexOf('GET /monitors/3') >= 0 && watcherDetailPaths.indexOf('GET /monitors') >= 0,
+      watcherDetailPaths.join(', '));
+    check('only one watcher POST survived the busy guard', watcherPosts.length === 1, watcherPosts.join(', '));
+    const afterReread = await app.cdp.evaluate(() => (
+      (document.querySelector('.mon-actions .mon-toggle-label') || {}).textContent || ''
+    ));
+    check('running state is still on screen after the re-read', afterReread === 'Running', afterReread);
+
+    stub.controls404 = true;
+    const labelBefore404 = await app.cdp.evaluate(() => (
+      (document.querySelector('.mon-actions .mon-toggle-label') || {}).textContent || ''
+    ));
+    mark = stub.log.length;
+    await clickSel(app.cdp, '#aanya-monitors .mon-actions .mon-toggle');
+    const detailNote = await waitFor(app.cdp, () => {
+      const n = document.getElementById('aanya-mon-control-note');
+      return n ? n.textContent : null;
+    });
+    const labelAfter404 = await app.cdp.evaluate(() => (
+      (document.querySelector('.mon-actions .mon-toggle-label') || {}).textContent || ''
+    ));
+    stub.controls404 = false;
+    check('detail 404 says the controls are missing',
+      !!detailNote && /404/.test(detailNote) && /nothing was changed/i.test(detailNote), detailNote || '');
+    check('detail 404 does not pretend the state changed',
+      labelBefore404 === labelAfter404 && labelAfter404 === 'Running',
+      JSON.stringify({ labelBefore404, labelAfter404 }));
+
+    await clickSel(app.cdp, '#aanya-mon-back');
+    const backOnList = await waitFor(app.cdp, () => (
+      document.querySelectorAll('#aanya-monitors .mon-row').length >= 2 ? true : null
+    ));
+    check('back returns to the list', !!backOnList);
+    const listToggles = await app.cdp.evaluate(() => document.querySelectorAll('.mon-row .mon-toggle').length);
+    check('list rows still have their toggles', listToggles === 2, String(listToggles));
+
+    await clickSel(app.cdp, '.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-row-title');
+    const scheduleDetail = await waitFor(app.cdp, () => (
+      document.querySelector('#aanya-monitors .mon-actions .mon-toggle[data-mon-kind="schedule"]') ? true : null
+    ));
+    check('detail view has the schedule toggle', !!scheduleDetail);
+    const schedName = await app.cdp.evaluate(pageMeasure, 'Hourly page check');
+    console.log('AFTER schedule header ' + JSON.stringify(schedName && { nameHits: schedName.nameHits, hitWhere: schedName.hitWhere, title: schedName.title, actionKind: schedName.actionKind, visibleDescendants: schedName.visibleDescendants }));
+    check('schedule name appears once on the detail screen',
+      !!(schedName && schedName.nameHits === 1 && schedName.title === ''),
+      JSON.stringify(schedName && { nameHits: schedName.nameHits, hitWhere: schedName.hitWhere, title: schedName.title }));
+    mark = stub.log.length;
+    await clickSel(app.cdp, '#aanya-monitors .mon-actions .mon-toggle');
+    const enabled = await waitFor(app.cdp, () => {
+      const t = document.querySelector('#aanya-monitors .mon-actions .mon-toggle-label');
+      return t && t.textContent === 'Enabled' ? true : null;
+    });
+    const schedDetailPaths = pathsSince(stub, mark);
+    const schedPosts = schedDetailPaths.filter((p) => p.startsWith('POST'));
+    check('detail schedule toggle updates from the re-read', !!enabled);
+    check('detail schedule id 3 hits /monitors/scheduled/3/enable',
+      schedPosts.indexOf('POST /monitors/scheduled/3/enable') >= 0, schedPosts.join(', '));
+    check('detail schedule toggle does not hit /monitors/3/start or /stop',
+      schedPosts.indexOf('POST /monitors/3/start') < 0 && schedPosts.indexOf('POST /monitors/3/stop') < 0,
+      schedPosts.join(', '));
+    check('detail schedule toggle is followed by a re-read',
+      schedDetailPaths.indexOf('GET /monitors/scheduled/3') >= 0 && schedDetailPaths.indexOf('GET /monitors') >= 0,
+      schedDetailPaths.join(', '));
+    await shot(app.cdp, 'detail-schedule');
+
+    await clickSel(app.cdp, '#aanya-mon-back');
+    await waitFor(app.cdp, () => (
+      document.querySelectorAll('#aanya-monitors .mon-row').length >= 2 ? true : null
+    ));
 
     mark = stub.log.length;
     await clickSel(app.cdp, '.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-remove');

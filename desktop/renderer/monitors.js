@@ -318,15 +318,26 @@
     'text-overflow:ellipsis;}',
     '.mon-head-sub{font-size:11px;color:var(--text-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
     '.mon-head-sub[hidden]{display:none;}',
+    /* Detail view: the card already names the monitor. The bar is one line of
+       navigation — back, then the actions — so the name and status are not
+       printed a second time up here. */
+    '.mon-head.is-compact #aanya-mon-head-icon,',
+    '.mon-head.is-compact .mon-head-titles{display:none !important;}',
+    '.mon-head-fill{display:none;flex:1;min-width:0;height:1px;}',
+    '.mon-head.is-compact .mon-head-fill{display:block;}',
+    '#aanya-mon-add[hidden]{display:none !important;}',
     '.mon-iconbtn{width:30px;height:30px;flex-shrink:0;border-radius:9px;display:grid;place-items:center;',
     'color:var(--text-dim);}',
     /* The header chevron is the only way back. A visible word sits with the
        icon so it reads as a control, and [hidden] must beat display:grid —
        the author display otherwise overrides the UA hidden rule and the
        button stays on screen in the list. */
-    '#aanya-mon-back{display:inline-flex;align-items:center;width:auto;height:30px;padding:0 10px 0 6px;gap:2px;',
-    'font-size:12.5px;font-weight:550;}',
+    '#aanya-mon-back{display:inline-flex;align-items:center;width:auto;max-width:100%;min-width:0;flex-shrink:1;',
+    'height:30px;padding:0 10px 0 6px;gap:2px;font-size:12.5px;font-weight:550;overflow:hidden;}',
+    '#aanya-mon-back .mon-back-word{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
     '#aanya-mon-back[hidden]{display:none !important;}',
+    '@media (max-width:1120px){.mon-head{gap:4px;padding-right:8px;}',
+    '#aanya-mon-back{padding-right:8px;}}',
     '.mon-iconbtn:hover{background:var(--panel-2);color:var(--text);}',
     '.mon-iconbtn:disabled{opacity:.5;}',
     '.mon-iconbtn.is-spinning svg{animation:mon-spin .9s linear infinite;}',
@@ -718,6 +729,7 @@
           '<div class="mon-head-title" id="aanya-mon-head-title">Monitors</div>' +
           '<div class="mon-head-sub" id="aanya-mon-head-sub" hidden></div>' +
         '</div>' +
+        '<span class="mon-head-fill" aria-hidden="true"></span>' +
         '<button type="button" class="mon-iconbtn" id="aanya-mon-add" title="Add monitor" aria-label="Add monitor">' + icon('plus', 16) + '</button>' +
         '<button type="button" class="mon-iconbtn" id="aanya-mon-refresh" title="Refresh" aria-label="Refresh monitors">' + icon('refresh', 16) + '</button>' +
         '<button type="button" class="mon-iconbtn" id="aanya-mon-close" title="Close (Esc)" aria-label="Close monitors">' + icon('x', 16) + '</button>' +
@@ -758,12 +770,23 @@
 
   function setHeader(opts) {
     if (!els.surface) return;
-    els.headTitle.textContent = opts.title || 'Monitors';
-    if (opts.sub) { els.headSub.textContent = opts.sub; els.headSub.hidden = false; }
-    else { els.headSub.textContent = ''; els.headSub.hidden = true; }
+    var head = els.surface.querySelector('.mon-head');
+    var compact = !!opts.compact;
+    if (head) head.classList.toggle('is-compact', compact);
+    // Compact detail bar does not carry the monitor's name or status — that
+    // identity lives once, in the aside card.
+    if (compact) {
+      els.headTitle.textContent = '';
+      els.headSub.textContent = '';
+      els.headSub.hidden = true;
+    } else {
+      els.headTitle.textContent = opts.title || 'Monitors';
+      if (opts.sub) { els.headSub.textContent = opts.sub; els.headSub.hidden = false; }
+      else { els.headSub.textContent = ''; els.headSub.hidden = true; }
+    }
     els.headIcon.innerHTML = icon(opts.icon || 'activity', 17);
     els.back.hidden = !opts.back;
-    if (els.addBtn) els.addBtn.hidden = !!opts.back;
+    if (els.addBtn) els.addBtn.hidden = opts.keepAdd ? false : !!opts.back;
   }
 
   function setNavActive(on) {
@@ -970,7 +993,6 @@
     state.busyKey = k + ':' + id;
     paintAfterControl();
     requestJson('POST', controlPath(id, k, action)).then(function (data) {
-      state.busyKey = null;
       var mon = data && data.monitor;
       if (!mon) {
         mon = Object.assign({}, m, {
@@ -981,8 +1003,22 @@
       if (!mon.kind) mon.kind = k;
       mergeMonitor(mon, k);
       state.controlNote = null;
-      paintAfterControl();
-    }).catch(function (err) {
+      // Re-read. The POST body is not the last word — a stale label must not
+      // survive once the list and (if it is open) the detail have been fetched.
+      var jobs = [loadList({ silent: !!state.monitors })];
+      var viewing = state.monitorId !== null && String(state.monitorId) === String(id)
+        && state.monitorKind === k && !state.confirm && !state.compose && !state.setup;
+      if (viewing) jobs.push(loadDetail(id, true));
+      return Promise.all(jobs).then(function () {
+        state.busyKey = null;
+        paintAfterControl();
+      }, function () {
+        // The toggle itself succeeded. A follow-up read failing must not
+        // pretend the control 404'd or roll the label back.
+        state.busyKey = null;
+        paintAfterControl();
+      });
+    }, function (err) {
       state.busyKey = null;
       noteFailure(err);
       paintAfterControl();
@@ -1814,10 +1850,10 @@
       : ('Watcher \u00B7 instant push' + (m.type ? ' \u00B7 ' + prettyType(m.type) : ''));
 
     setHeader({
-      title: m.name || 'Monitor',
-      sub: (m.status ? statusOf(m.status).label + ' \u00B7 ' : '') + mechanism,
-      icon: schedule ? 'activity' : typeIcon(m.type),
+      compact: true,
+      keepAdd: true,
       back: true,
+      icon: schedule ? 'activity' : typeIcon(m.type),
     });
 
     if (state.detailStatus === 'loading' || state.detailStatus === 'idle') {
@@ -1867,8 +1903,6 @@
         '<div class="mon-card-titles">' +
           '<h2 class="mon-card-name" title="' + escapeHtml(m.name || 'Monitor') + '">' + escapeHtml(m.name || 'Untitled monitor') + '</h2>' +
           '<div class="mon-card-meta">' +
-            toggleHtml(m, schedule ? 'schedule' : 'watcher') +
-            '<span class="mon-sep">\u00B7</span>' +
             '<span>' + escapeHtml(mechanism) + '</span>' +
             (m.created_at ? '<span class="mon-sep">\u00B7</span><span title="' + escapeHtml(absFull(m.created_at)) + '">created ' + escapeHtml(absDate(m.created_at)) + '</span>' : '') +
           '</div>' +
@@ -1876,7 +1910,10 @@
       '</div>' +
       '<div class="mon-facts">' + facts + '</div>' +
       (m.last_error ? '<div class="mon-note">' + icon('alert', 15) + '<span>' + escapeHtml(m.last_error) + '</span></div>' : '') +
-      '<div class="mon-actions">' + removeHtml(m, schedule ? 'schedule' : 'watcher') + '</div>' +
+      '<div class="mon-actions">' +
+        toggleHtml(m, schedule ? 'schedule' : 'watcher') +
+        removeHtml(m, schedule ? 'schedule' : 'watcher') +
+      '</div>' +
     '</div>';
 
     var main;
