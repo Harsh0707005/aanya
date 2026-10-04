@@ -78,6 +78,8 @@
   </div>
 
   <div id="app" hidden>
+    <button type="button" class="sidebar-toggle" id="btn-sidebar-toggle"
+            title="Show sidebar" aria-label="Show sidebar"></button>
     <aside id="sidebar">
       <div class="sidebar-header">
         <span class="wordmark">aanya</span>
@@ -88,7 +90,7 @@
       </div>
       <div class="sidebar-search">
         <span class="search-icon" id="search-icon"></span>
-        <input type="search" id="convo-filter" placeholder="Filter conversations" autocomplete="off" />
+        <input type="search" id="convo-filter" placeholder="Search conversations" autocomplete="off" />
       </div>
       <div class="list-banner" id="list-banner">
         <span id="list-banner-text">Couldn't load conversations.</span>
@@ -113,7 +115,6 @@
 
     <main id="chat">
       <div class="chat-header">
-        <button type="button" class="sidebar-toggle" id="btn-sidebar-toggle" title="Show sidebar"></button>
         <div class="chat-title" id="chat-title">aanya</div>
         <span class="processing-label" id="processing-label">aanya is working…</span>
         <button type="button" class="header-btn" id="btn-office" title="Office (⇧⌘O)"></button>
@@ -149,7 +150,6 @@
 
     <main id="office">
       <div class="chat-header office-header">
-        <button type="button" class="sidebar-toggle" id="btn-office-sidebar-toggle" title="Show sidebar"></button>
         <div class="chat-title">Office</div>
         <span class="office-status" id="office-status">no workers · aanya is free</span>
         <button type="button" class="header-btn office-back" id="btn-office-back" title="Back to chat (⇧⌘O)">Chat</button>

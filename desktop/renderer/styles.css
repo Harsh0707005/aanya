@@ -830,17 +830,29 @@ kbd {
   flex-shrink: 0;
 }
 .chat-header > * { -webkit-app-region: no-drag; }
-.chat-header .sidebar-toggle {
+/* The single reopen-sidebar control, shared by chat AND office mode: it is a
+   direct child of #app, so collapsing in either mode puts it in the same spot
+   (leading edge of the 48px header, clear of the macOS traffic lights) instead
+   of being duplicated as one header button per mode. z-index keeps it above the
+   headers but below the monitors surface (z-index 30), which carries its own
+   toggle at the same 84px slot. */
+#app > .sidebar-toggle {
+  position: absolute;
+  top: 9px;
+  left: 84px;
+  z-index: 5;
   display: none;
   width: 30px;
   height: 30px;
   border-radius: 9px;
   place-items: center;
   color: var(--text-dim);
+  -webkit-app-region: no-drag;
 }
-.chat-header .sidebar-toggle:hover { background: var(--panel-2); color: var(--text); }
-#app.sidebar-collapsed .chat-header .sidebar-toggle { display: grid; }
-#app.sidebar-collapsed #chat .chat-header { padding-left: 84px; }
+#app > .sidebar-toggle:hover { background: var(--panel-2); color: var(--text); }
+#app.sidebar-collapsed > .sidebar-toggle { display: grid; }
+/* leave room for that control so both headers' titles start at the same x. */
+#app.sidebar-collapsed #chat .chat-header { padding-left: 124px; }
 .chat-title {
   flex: 1;
   min-width: 0;
@@ -2507,7 +2519,7 @@ kbd {
 }
 #app.mode-office #chat { display: none; }
 #app.mode-office #office { display: flex; }
-#app.sidebar-collapsed .office-header .sidebar-toggle { display: grid; }
+#app.sidebar-collapsed .office-header { padding-left: 124px; }
 .office-header .chat-title { flex: 0 0 auto; }
 .office-status {
   flex: 1;

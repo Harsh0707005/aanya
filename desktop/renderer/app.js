@@ -385,7 +385,6 @@
     $('#top-banner-icon').innerHTML = Icons.alert(16);
     $('#btn-activity').insertAdjacentHTML('afterbegin', Icons.activity());
     $('#btn-sidebar-toggle').innerHTML = Icons.sidebar();
-    $('#btn-office-sidebar-toggle').innerHTML = Icons.sidebar();
     $('#btn-office').innerHTML = Icons.office();
     $('#office-send').innerHTML = Icons.send();
     $('#btn-send').innerHTML = Icons.send();
@@ -731,7 +730,6 @@
     $('#btn-activity').addEventListener('click', () => toggleActivity());
     $('#btn-office').addEventListener('click', () => toggleOffice());
     $('#btn-office-back').addEventListener('click', () => toggleOffice(false));
-    $('#btn-office-sidebar-toggle').addEventListener('click', () => toggleSidebar(true));
     $('#btn-sidebar-toggle').addEventListener('click', () => toggleSidebar(true));
     $('#btn-send').addEventListener('click', () => sendMessage());
     $('#btn-stop').addEventListener('click', () => abortCurrentStream());
