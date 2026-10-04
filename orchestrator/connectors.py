@@ -30,6 +30,8 @@ import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -626,11 +628,11 @@ def _catalog() -> list[Spec]:
         Spec(
             id="models",
             name="Models",
-            blurb="Claude, OpenAI, Gemini, DeepSeek",
+            blurb="Claude, OpenAI, Gemini, DeepSeek, Grok",
             category="AI & Models",
             auth="token",
             fields=(
-                _f("MODEL_PROVIDER", "Active provider", kind="text", required=False, hint="claude, openai, gemini, or deepseek"),
+                _f("MODEL_PROVIDER", "Active provider", kind="text", required=False, hint="claude, openai, gemini, deepseek, or grok"),
                 _f("ANTHROPIC_API_KEY", "Anthropic key", required=False, hint="console.anthropic.com/settings/keys"),
                 _f("ANTHROPIC_MODEL", "Anthropic model", kind="text", required=False, hint=""),
                 _f("OPENAI_API_KEY", "OpenAI key", required=False, hint="platform.openai.com/api-keys"),
@@ -640,6 +642,9 @@ def _catalog() -> list[Spec]:
                 _f("DEEPSEEK_API_KEY", "DeepSeek key", required=False, hint="platform.deepseek.com/api_keys"),
                 _f("DEEPSEEK_MODEL", "DeepSeek model", kind="text", required=False, hint=""),
                 _f("DEEPSEEK_BASE_URL", "DeepSeek base URL", kind="text", required=False, hint=""),
+                _f("GROK_API_KEY", "Grok key", required=False, hint="console.x.ai"),
+                _f("GROK_MODEL", "Grok model", kind="text", required=False, hint=""),
+                _f("GROK_BASE_URL", "Grok base URL", kind="text", required=False, hint=""),
             ),
             env_pattern=None,
             docs=None,
@@ -1392,7 +1397,44 @@ _MODEL_ACCOUNTS = (
     ("openai", "OPENAI_API_KEY", "OPENAI_MODEL", "gpt-4o"),
     ("gemini", "GEMINI_API_KEY", "GEMINI_MODEL", "gemini-3.6-flash"),
     ("deepseek", "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "deepseek-chat"),
+    ("grok", "GROK_API_KEY", "GROK_MODEL", "grok-4.7"),
 )
+
+# Live check for Grok only. The other model accounts stay key-presence, which
+# is what this card already did; Grok's status has to reflect a real probe.
+_GROK_PROBE_TIMEOUT_S = 5.0
+
+
+def _probe_grok_live() -> tuple[str, str | None]:
+    """Ask xAI ``GET /models``. ``("ok", None)`` or ``("error", message)``.
+
+    The message never includes the key. A non-200 or a body that is not the
+    models list is an error, not "connected".
+    """
+    key = _env_value("GROK_API_KEY")
+    if not key:
+        return "error", "GROK_API_KEY is not set."
+    base = (_env_value("GROK_BASE_URL") or "https://api.x.ai/v1").rstrip("/")
+    req = urllib.request.Request(base + "/models", method="GET")
+    req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=_GROK_PROBE_TIMEOUT_S) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read(8192)
+    except urllib.error.HTTPError as exc:
+        return "error", f"Grok models probe failed: HTTP {exc.code}."
+    except Exception as exc:  # noqa: BLE001 — status must degrade, not raise
+        return "error", _public_error(exc)
+    if status != 200:
+        return "error", f"Grok models probe failed: HTTP {status}."
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return "error", "Grok models probe returned a non-JSON body."
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return "error", "Grok models probe returned an unexpected body."
+    return "ok", None
 
 
 def _probe_models(spec: Spec) -> dict[str, Any]:
@@ -1403,9 +1445,22 @@ def _probe_models(spec: Spec) -> dict[str, Any]:
         if not _is_set(key_env):
             continue
         model = _env_value(model_env) or default_model
-        accounts.append(_acct(name, model, "ok", None))
-        if name == active:
+        if name == "grok":
+            state, detail = _probe_grok_live()
+        else:
+            state, detail = "ok", None
+        accounts.append(_acct(name, model, state, detail))
+        if name == active and state == "ok":
             active_ready = True
+    if active == "grok":
+        grok = next((account for account in accounts if account["name"] == "grok"), None)
+        if grok is not None and grok["state"] != "ok":
+            return _assemble(
+                spec,
+                accounts=accounts,
+                status="error",
+                detail=grok["detail"] or "Grok did not answer.",
+            )
     if active_ready:
         return _assemble(spec, accounts=accounts, status="connected", detail=None)
     if accounts:

@@ -5,6 +5,7 @@ from .providers.base import ModelProvider
 from .providers.claude_provider import ClaudeProvider
 from .providers.deepseek_provider import DeepSeekProvider
 from .providers.gemini_provider import GeminiProvider
+from .providers.grok_provider import GrokProvider
 from .providers.openai_provider import OpenAIProvider
 
 _PROVIDERS = {
@@ -12,6 +13,7 @@ _PROVIDERS = {
     "openai": OpenAIProvider,
     "deepseek": DeepSeekProvider,
     "gemini": GeminiProvider,
+    "grok": GrokProvider,
 }
 
 # Spoken / informal names → registry keys. Registry keys themselves are also
@@ -26,10 +28,15 @@ _PROVIDER_ALIASES = {
     "deepseek": "deepseek",
     "gemini": "gemini",
     "google": "gemini",
+    "grok": "grok",
+    "xai": "grok",
+    "x": "grok",
 }
 
 # Providers known to accept image content via Message.images.
-_VISION_CAPABLE = frozenset({"openai", "claude", "gemini"})
+# grok: confirmed with a real grok-4.7 call on a 32x32 PNG (docs:
+# https://docs.x.ai/developers/models/grok-4.7 — modalities "text, image → text").
+_VISION_CAPABLE = frozenset({"openai", "claude", "gemini", "grok"})
 
 
 def resolve_provider_name(token: str) -> str | None:
@@ -107,8 +114,8 @@ def load_vision_provider() -> ModelProvider:
     """Provider for screenshot / image Q&A — may differ from MODEL_PROVIDER.
 
     Selection (VISION_PROVIDER / VISION_MODEL are optional overrides):
-      1. VISION_PROVIDER if set (openai|claude|deepseek|gemini)
-      2. Else MODEL_PROVIDER when it is vision-capable (openai|claude|gemini)
+      1. VISION_PROVIDER if set (openai|claude|deepseek|gemini|grok)
+      2. Else MODEL_PROVIDER when it is vision-capable (openai|claude|gemini|grok)
       3. Else openai if OPENAI_API_KEY is set, else claude if ANTHROPIC_API_KEY
          is set, else fall back to MODEL_PROVIDER (will error clearly if that
          backend rejects images)
