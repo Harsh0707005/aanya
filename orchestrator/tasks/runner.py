@@ -223,11 +223,12 @@ _TERMINAL_STATUSES = frozenset(
 def dispatch_digest(tasks: list) -> str:
     """Build the live / final status text for a multi-worker manager turn.
 
-    Pure: takes a list of task dicts (id/title/status/result/error) and returns
-    markdown the desktop/PWA can show as the assistant answer. While any task
-    is still running it reports counts + per-task lines; once every task is
-    terminal it consolidates each outcome. Empty input → empty string.
-    """
+    Pure: takes a list of task dicts (id/title/status/result/error, optionally
+    activity/current_step/elapsed_seconds) and returns markdown the desktop/PWA
+    can show as the assistant message. While any task is still running it says
+    what was handed off and, per worker, what it is doing right now plus what it
+    has just done; once every task is terminal it consolidates each outcome.
+    Empty input → empty string."""
     cleaned: list[dict] = []
     for t in tasks or []:
         if not isinstance(t, dict):
@@ -245,63 +246,139 @@ def dispatch_digest(tasks: list) -> str:
     def _title(t: dict) -> str:
         return (t.get("title") or t.get("id") or t.get("task_id") or "task").strip()
 
-    def _short(text: str | None, limit: int = 280) -> str:
+    def _clip(text, limit: int = 280) -> str:
+        """Whitespace-normalize, then shorten on a sentence (or word) boundary
+        and mark the elision with "…" — so a truncated value still reads as
+        prose instead of a chopped-off fragment."""
         s = " ".join(str(text or "").split())
         if len(s) <= limit:
             return s
-        return s[: limit - 1].rstrip() + "…"
+        window = s[:limit]
+        for stop in (". ", "! ", "? ", "; "):
+            cut = window.rfind(stop)
+            if cut >= limit // 2:
+                return window[: cut + 1].strip() + " …"
+        cut = window.rfind(" ")
+        if cut > 0:
+            window = window[:cut]
+        return window.rstrip() + " …"
+
+    def _elapsed(t: dict) -> str:
+        """A short "2m 14s" / "1h 03m" label from ``elapsed_seconds``, or "" when
+        the caller didn't supply it. Never reads the clock — stays pure."""
+        try:
+            secs = float(t.get("elapsed_seconds"))
+        except (TypeError, ValueError):
+            return ""
+        if secs < 0:
+            return ""
+        mins, s = divmod(int(secs), 60)
+        hours, mins = divmod(mins, 60)
+        if hours:
+            return f"{hours}h {mins:02d}m"
+        if mins:
+            return f"{mins}m {s:02d}s"
+        return f"{s}s"
+
+    def _recent(t: dict, n: int = 2) -> list[str]:
+        """The last few distinct, non-empty activity lines, oldest→newest."""
+        raw = t.get("activity") or t.get("recent_activity") or []
+        seen: list[str] = []
+        for entry in raw:
+            if isinstance(entry, str):
+                text = entry
+            elif isinstance(entry, dict):
+                text = entry.get("message") or entry.get("text") or ""
+            else:
+                text = ""
+            text = " ".join(str(text).split())
+            if text and text not in seen:
+                seen.append(text)
+        return seen[-n:] if n else []
+
+    def _state_word(t: dict) -> str:
+        st = _status(t) or "running"
+        return {"started": "starting", "queued": "queued", "running": "running"}.get(st, st)
+
+    def _running_block(t: dict) -> str:
+        title = _title(t)
+        elapsed = _elapsed(t)
+        head = f"… **{title}** — {_state_word(t)}" + (f" · {elapsed}" if elapsed else "")
+        now = t.get("current_step")
+        now = " ".join(str(now).split()) if now else (_recent(t, 1) or [""])[-1]
+        lines = [head]
+        if now:
+            lines.append(f"   now: {_clip(now, 200)}")
+        # "so far" = the recent lines *behind* the current step, so we don't
+        # just repeat the same line twice.
+        so_far = [r for r in _recent(t, 2) if r != now]
+        if so_far:
+            lines.append("   so far: " + " · ".join(_clip(r, 160) for r in so_far))
+        return "\n".join(lines)
+
+    def _finished_block(t: dict) -> str:
+        title = _title(t)
+        st = _status(t)
+        tail = f" · {_elapsed(t)}" if _elapsed(t) else ""
+        if st == "done":
+            body = _clip(t.get("result"), 700)
+            return f"✓ **{title}** — done{tail}" + (f"\n{body}" if body else "")
+        if st == "failed":
+            return (
+                f"✗ **{title}** — failed{tail}: "
+                f"{_clip(t.get('error') or 'unknown error', 400)}"
+            )
+        if st in ("cancelled", "canceled"):
+            return f"· **{title}** — cancelled{tail}"
+        if st == "interrupted":
+            return f"· **{title}** — interrupted (the process restarted before it finished){tail}"
+        return f"**{title}** — {st or 'done'}{tail}"
 
     active = [t for t in cleaned if _status(t) not in _TERMINAL_STATUSES]
     finished = [t for t in cleaned if _status(t) in _TERMINAL_STATUSES]
 
-    if not active:
-        parts: list[str] = []
-        for t in cleaned:
-            title = _title(t)
-            st = _status(t)
-            if st == "done":
-                body = _short(t.get("result"), 1200)
-                parts.append(f"**{title}** — done" + (f"\n{body}" if body else ""))
-            elif st == "failed":
-                parts.append(f"**{title}** — failed: {_short(t.get('error') or 'unknown')}")
-            elif st in ("cancelled", "canceled"):
-                parts.append(f"**{title}** — cancelled")
-            elif st == "interrupted":
-                parts.append(f"**{title}** — interrupted (process restarted before it finished)")
-            else:
-                parts.append(f"**{title}** — {st or 'done'}")
-        if len(parts) == 1:
-            # Single worker: keep the raw result as the message when present,
-            # matching the pre-digest behaviour for one-shot tasks.
-            only = cleaned[0]
-            if _status(only) == "done" and only.get("result"):
-                return str(only["result"])
-            if _status(only) == "failed" and only.get("error"):
-                return f"Task failed: {only['error']}"
-        return "\n\n".join(parts)
+    # Single finished worker: keep the raw result as the message when present,
+    # matching the pre-digest behaviour for one-shot tasks.
+    if not active and len(cleaned) == 1:
+        only = cleaned[0]
+        if _status(only) == "done" and only.get("result"):
+            return str(only["result"])
+        if _status(only) == "failed" and only.get("error"):
+            return f"Task failed: {only['error']}"
 
-    lines = [
-        f"{len(active)} running, {len(finished)} finished "
-        f"(of {len(cleaned)})."
-    ]
-    for t in finished:
-        st = _status(t)
-        title = _title(t)
-        if st == "done":
-            detail = _short(t.get("result"), 160)
-            lines.append(f"✓ **{title}** — done" + (f": {detail}" if detail else ""))
-        elif st == "failed":
-            lines.append(f"✗ **{title}** — failed: {_short(t.get('error') or 'unknown', 160)}")
+    total, n_active, n_finished = len(cleaned), len(active), len(finished)
+
+    if n_active:
+        if n_finished:
+            opening = (
+                f"Handed this off to **{total} background workers** — "
+                f"**{n_finished}** finished, **{n_active}** still running."
+            )
         else:
-            lines.append(f"· **{title}** — {st}")
-    for t in active:
-        title = _title(t)
-        step = _short(t.get("current_step"), 120)
-        st = _status(t) or "running"
-        lines.append(
-            f"… **{title}** — {st}" + (f" ({step})" if step else "")
+            word = "worker" if total == 1 else "workers"
+            opening = (
+                f"Handed this off to **{total} background {word}** — "
+                "still working on it now."
+            )
+    else:
+        opening = (
+            f"All **{total} background workers** finished — here's how each one "
+            "ended up."
         )
-    return "\n".join(lines)
+
+    blocks = [_finished_block(t) for t in finished]
+    blocks += [_running_block(t) for t in active]
+    return "\n\n".join([opening, *blocks])
+
+
+def _task_elapsed_seconds(task: Task) -> float | None:
+    """Round a live task's elapsed seconds for the digest, or None when it can't
+    be read (e.g. it never started). Purely a READ of the Task — this never
+    changes what is persisted, only enriches what the digest can say."""
+    try:
+        return round(task.elapsed_seconds(), 1)
+    except Exception:
+        return None
 
 
 def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> None:
@@ -312,12 +389,20 @@ def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> 
     of every task on that turn (running / done / failed) — updated as each
     worker finishes — so a reload never resurrects the stale "N workers on it"
     ack. Best-effort: a DB blip must never affect the actual task.
+
+    OWNERSHIP: a task may only ever write its trail/outcome onto a conversation
+    it is genuinely owned by. The worker's own exchange row is looked up by
+    (source, conversation_id) — see latest_worker_exchange_id_for_source — so a
+    task with NO conversation (a watcher / schedule / any dispatch not started
+    from a chat thread) can never land on a conversation's exchange, however
+    often task ids/titles have been reused across restarts. Such a task may
+    still persist to its own conversation-less source record.
     """
     try:
         from ..logging_store import (
             find_parent_exchange_for_task,
             get_exchange_trace,
-            latest_exchange_id_for_source,
+            latest_worker_exchange_id_for_source,
             merge_exchange_trace,
         )
     except Exception:
@@ -335,6 +420,7 @@ def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> 
         "status": status,
         "result": task.result,
         "error": task.error,
+        "elapsed_seconds": _task_elapsed_seconds(task),
         "activity": activity_entries,
     }
     patch = {"tasks": [task_payload]}
@@ -352,7 +438,7 @@ def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> 
         worker_patch["outcome"] = worker_outcome
 
     try:
-        worker_eid = latest_exchange_id_for_source(source)
+        worker_eid = latest_worker_exchange_id_for_source(source, conversation_id)
         if worker_eid:
             merge_exchange_trace(worker_eid, worker_patch)
         if conversation_id:

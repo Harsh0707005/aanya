@@ -164,8 +164,13 @@ def latest_user_exchange_id(conversation_id: str) -> int | None:
 
 def latest_exchange_id_for_source(source: str) -> int | None:
     """Most recent exchange logged with this exact ``source`` string
-    (``task:t1:…`` / ``schedule:…``). Used to attach a PWA thought trail
-    onto the worker's own row after it finishes."""
+    (``task:t1:…`` / ``schedule:…``), IGNORING its conversation.
+
+    NOTE: prefer :func:`latest_worker_exchange_id_for_source` when writing a
+    task's trail — this source-only match can land on a stale row that belongs
+    to a different conversation (local task ids reset per process, and
+    schedule/watcher titles repeat), which is how a result used to leak into
+    the wrong chat."""
     if not source:
         return None
     dsn = os.environ.get("DATABASE_URL")
@@ -189,6 +194,68 @@ def latest_exchange_id_for_source(source: str) -> int | None:
     except Exception as exc:
         print(
             f"[orchestrator] warning: failed to look up source exchange: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def latest_worker_exchange_id_for_source(
+    source: str, conversation_id: str | None
+) -> int | None:
+    """The worker's OWN exchange row for ``source``, constrained to the task's
+    conversation.
+
+    Unlike :func:`latest_exchange_id_for_source` — which matches on the source
+    string ALONE — this also requires the row to be owned by the task's
+    conversation: a task with a conversation matches only rows in that same
+    conversation, and a conversation-less task (a watcher / schedule / any
+    dispatch with no chat thread) matches only rows whose ``conversation_id``
+    is NULL.
+
+    That ownership check is load-bearing. Local task ids (``t1``, ``t2``, …)
+    reset every process, and scheduled/watcher titles repeat on every fire, so
+    the same ``task:tN:…`` / ``schedule:tN:…`` source string recurs across
+    restarts. A bare source match can therefore land on a STALE row that
+    belongs to a different conversation — which is exactly how a task's result
+    used to get written onto whichever chat happened to hold the newest
+    matching row. Scoping by conversation is what makes that impossible.
+
+    Returns None when the DB is down or no owned row exists.
+    """
+    if not source:
+        return None
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn or psycopg is None:
+        return None
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                if conversation_id:
+                    cur.execute(
+                        """
+                        SELECT id FROM exchanges
+                        WHERE source = %s AND conversation_id = %s
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (source, conversation_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id FROM exchanges
+                        WHERE source = %s AND conversation_id IS NULL
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (source,),
+                    )
+                row = cur.fetchone()
+                return int(row[0]) if row else None
+    except Exception as exc:
+        print(
+            f"[orchestrator] warning: failed to look up worker source exchange: {exc}",
             file=sys.stderr,
         )
         return None

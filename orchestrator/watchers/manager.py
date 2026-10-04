@@ -147,7 +147,20 @@ class WatcherManager:
         from ..tasks import runner as task_runner
 
         request = _build_request(name, type_name, payload, instructions)
-        task_runner.dispatch(title=f"Watcher: {name}", request=request, source_kind="watcher")
+        # A watcher-dispatched task is owned by NO conversation. Pass
+        # conversation_id=None EXPLICITLY (it is the default, but being explicit
+        # is the point): the runner must never write this task's trail/outcome
+        # onto a user's chat thread. See tasks/runner._persist_pwa_trail — a task
+        # with no conversation persists only to its own conversation-less source
+        # record, never onto a conversation exchange. Watcher titles repeat on
+        # every fire and local task ids reset per process, so a source-only
+        # lookup could otherwise land on an unrelated chat.
+        task_runner.dispatch(
+            title=f"Watcher: {name}",
+            request=request,
+            source_kind="watcher",
+            conversation_id=None,
+        )
 
     def _describe(self, row: dict) -> dict:
         with self._lock:
