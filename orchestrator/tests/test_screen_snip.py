@@ -409,3 +409,18 @@ def test_probe_crop_keeps_a_minimum_amount_of_context():
                   annotation="trail", mode="crop", format="png", crop_pad_pt=10, long_edge=4000)
     ei = _decode(edge)
     assert ei.width >= 1398 and ei.height >= 898 and ei.width <= 2880
+
+
+def test_trail_model_drops_pre_wake_path_at_wake():
+    from orchestrator.screen_trail import TrailModel
+
+    m = TrailModel()
+    for x, t in ((10, 100), (20, 200), (30, 300)):
+        m.add(x, x, t, 1)
+    m.add(90, 90, 1100, 1)
+    m.set_wake(1000)
+    m.start_fresh_at_wake()
+    pts = m.points()
+    assert [p.t_ms for p in pts] == [0, 100], "last pre-wake position re-timed to 0, then speech"
+    assert pts[0].x == 30
+    assert all(p.t_ms >= 0 for p in pts)

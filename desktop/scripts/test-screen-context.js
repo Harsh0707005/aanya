@@ -955,12 +955,13 @@ async function testTrailOnTheCardAndNoProbe() {
     },
   });
   c.startPreWake();
+  t = -1;
+  c.onWake();
   for (; i < pts.length; i += 1) {
     t = i * 80;
     await c.samplePointer();
   }
   t = pts.length * 80;
-  c.onWake();
   const out = await c.onUtteranceEnd('what is this');
   assert.ok(out.card && out.card.pointer);
   assert.ok(out.card.pointer.trail_bbox);
@@ -1016,6 +1017,33 @@ function testLargePointerBboxDoesNotSuppressPixels() {
   pass('a pointer bbox larger than 60% of the window no longer suppresses pixels');
 }
 
+async function testAnnotationStartsAtWakeAndIsFreshPerTurn() {
+  let t = 1000;
+  let n = 0;
+  const pts = [
+    { x: 10, y: 10, display_id: 1 }, { x: 50, y: 60, display_id: 1 },
+    { x: 200, y: 220, display_id: 1 }, { x: 260, y: 280, display_id: 1 },
+  ];
+  const c = S.createScreenContextCollector({
+    now: () => t,
+    cursor: async () => { const p = pts[Math.min(n, pts.length - 1)]; n += 1; t += 100; return p; },
+  });
+  c.startPreWake();
+  await c.samplePointer(); await c.samplePointer();
+  c.onWake();
+  let rel = c.snipInputs('what is this').samples;
+  assert.strictEqual(rel.length, 1, 'only the last pre-wake position survives, as a fallback');
+  assert.strictEqual(rel[0].t_ms, 0, 'and it is re-timed to the wake');
+  assert.ok(rel.every((s) => s.t_ms >= 0), 'nothing before the wake is annotated');
+  await c.samplePointer(); await c.samplePointer();
+  rel = c.snipInputs('what is this').samples;
+  assert.strictEqual(rel.length, 3);
+  assert.ok(rel.every((s) => s.t_ms >= 0));
+  c.startPreWake();
+  assert.strictEqual(c.snipInputs('x').samples.length, 0, 'a new turn starts with no trail');
+  console.log('PASS  annotation starts at the wake; each turn starts fresh');
+}
+
 async function testCollectorPointingTurnCarriesFrameAndCrop() {
   const longText = 'hello from the bottom left of the page, readable without pixels at all';
   const win = {
@@ -1057,8 +1085,9 @@ async function testCollectorPointingTurnCarriesFrameAndCrop() {
     capture: async (rect) => { cropRects.push({ ...rect }); return { buffer: stubPng(320, 240) }; },
   });
   c.startPreWake();
-  for (let i = 0; i < pts.length; i += 1) await c.samplePointer();
   c.onWake();
+  // The trail is the pointing done while speaking; pre-wake path is dropped.
+  for (let i = 0; i < pts.length; i += 1) await c.samplePointer();
   const { gate, card } = await c.onUtteranceEnd('what is this');
   assert.strictEqual(gate.screen_related, true);
   assert.strictEqual(card.windows[0].pixels_needed, true, 'the pointed-at window must need pixels');
@@ -1095,6 +1124,7 @@ async function testCollectorPointingTurnCarriesFrameAndCrop() {
   await testHeldTtlOnSamplerTick();
   testPointingTurnAlwaysAttachesTheFrame();
   testLargePointerBboxDoesNotSuppressPixels();
+  await testAnnotationStartsAtWakeAndIsFreshPerTurn();
   await testCollectorPointingTurnCarriesFrameAndCrop();
   testTrailGeometryAndCropRect();
   await testTrailOnTheCardAndNoProbe();

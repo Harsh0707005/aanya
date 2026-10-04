@@ -1112,6 +1112,8 @@ def _op_trail_wake(request: dict) -> dict:
     if t0 is None:
         t0 = time.time() * 1000.0
     _session.model.set_wake(t0)
+    # The annotation starts with the speech: pre-wake path is dropped.
+    _session.model.start_fresh_at_wake()
     visible = False
     try:
         if _session.armed:

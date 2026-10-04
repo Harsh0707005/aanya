@@ -40,11 +40,16 @@ _SYSTEM_ANSWER = (
     "You are producing two short forms of an answer that has ALREADY been "
     "written out in full for the user to read. Output EXACTLY two lines, in "
     "this format, and nothing else:\n"
-    "SPOKEN: <one or two plain spoken sentences>\n"
+    "SPOKEN: <the spoken form, on ONE line>\n"
     "DISPLAY: <at most 4 words, at most 20 characters, no trailing "
     "punctuation, no ellipsis>\n\n"
-    "For SPOKEN: say only the part that actually matters — the direct "
-    "answer, in one or two plain spoken sentences. No preamble, no "
+    "For SPOKEN: say the answer aloud the way a person would, with the length "
+    "the content and the question call for. Do not compress by default: if the "
+    "full answer is brief, say it briefly; if it carries real substance the "
+    "user asked to understand, keep that substance and its order as flowing "
+    "plain prose instead of boiling it down to a gist. Only drop what cannot "
+    "be said aloud (markup, tables, code, "
+    "identifiers). No preamble, no "
     "sign-off, no filler (\"On it\", \"Sure\", \"Here's what I found\"). "
     "Never read out markdown, JSON, identifiers, file paths, URLs, or "
     "tool, worker, or task names. If the answer is just a word or a "
@@ -97,7 +102,7 @@ def _user_content(full_text: str, kind: str, context: str) -> str:
     if kind == "completion":
         parts.append("Speak the outcome only.")
     else:
-        parts.append("Speak only the part that answers the question.")
+        parts.append("Speak the answer at the length it deserves; do not compress real substance.")
     return "\n\n".join(parts)
 
 
@@ -237,6 +242,14 @@ def _clean_value(raw: object) -> str:
     return s.strip()
 
 
+def _clean_spoken(raw: object) -> str:
+    """Like ``_clean_value`` but keeps a multi-sentence answer that wrapped lines."""
+    if not isinstance(raw, str):
+        return ""
+    lines = [ln.strip() for ln in raw.strip().splitlines() if ln.strip()]
+    return _clean_value(" ".join(lines)) if lines else ""
+
+
 def _parse_spoken_display(raw: str) -> tuple[str, str]:
     """Split a completion's raw text into ``(spoken, display)``.
 
@@ -265,7 +278,7 @@ def _parse_spoken_display(raw: str) -> tuple[str, str]:
         display_part = text[d_match.end():]
     else:
         spoken_part = text
-    return _clean_value(spoken_part), _clean_value(display_part)
+    return _clean_spoken(spoken_part), _clean_value(display_part)
 
 
 def _load_provider():

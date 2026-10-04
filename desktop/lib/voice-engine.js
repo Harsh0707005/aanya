@@ -325,8 +325,8 @@ function createVoiceEngine(opts = {}) {
   }
 
   async function ensureConversation(firstMessage) {
-    if (conversationId) return conversationId;
-    conversationId = loadConversationId(userDataPath);
+    // One conversation per app boot: never resume the id a previous run saved.
+    // The id lives only in memory, so each launch starts a fresh voice session.
     if (conversationId) return conversationId;
     try {
       const res = await httpJson('POST', '/conversations', {
@@ -1221,7 +1221,7 @@ function createVoiceEngine(opts = {}) {
     if (running) return status();
     destroyed = false;
     userDataPath = startOpts.userDataPath || userDataPath || resolveUserData();
-    conversationId = loadConversationId(userDataPath);
+    // conversationId deliberately not restored from disk: a new boot is a new session.
 
     const creds = resolveCredentials({
       serverUrl: startOpts.serverUrl,

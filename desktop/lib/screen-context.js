@@ -1563,8 +1563,12 @@ function createScreenContextCollector(opts = {}) {
 
   function onWake() {
     state.t0 = now();
-    const cutoff = state.t0 - preWakeMs;
-    state.samples = state.samples.filter((s) => s.t_ms >= cutoff);
+    // The annotation starts with the speech, never before it. Only the last
+    // pre-wake position survives, re-timed to the wake, as a fallback mark
+    // for a user who parked the cursor on the target and then spoke.
+    const pre = state.samples.filter((s) => s.t_ms < state.t0);
+    const last = pre.length ? pre[pre.length - 1] : null;
+    state.samples = last ? [{ ...last, t_ms: state.t0, click: false }] : [];
     return { t0: state.t0, samples: state.samples.length };
   }
 

@@ -210,6 +210,35 @@ class TrailModel:
         except Exception:
             self.t0 = None
 
+    def start_fresh_at_wake(self) -> None:
+        """Forget everything sampled before the wake.
+
+        A turn's annotation begins when the user starts speaking. The one
+        pre-wake sample nearest the wake survives, re-timed to the wake, so a
+        user who parked the cursor on the target and then spoke still gets a
+        mark there. Needs ``set_wake`` first.
+        """
+        try:
+            if self.t0 is None or not self._samples:
+                return
+            t0 = self.t0
+            last_pre = None
+            keep = []
+            for s in self._samples:
+                if s.t_ms < t0:
+                    last_pre = s
+                else:
+                    keep.append(s)
+            if last_pre is not None:
+                keep.insert(0, TrailPoint(
+                    x=last_pre.x, y=last_pre.y, t_ms=t0,
+                    display_id=last_pre.display_id, click=False,
+                ))
+            self._samples = keep
+            self._apply_weights()
+        except Exception:
+            return
+
     def __len__(self) -> int:
         return len(self._samples)
 
