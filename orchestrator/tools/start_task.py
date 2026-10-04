@@ -25,6 +25,10 @@ def _duplicate_of(request: str, title: str):
     None. Compares the request text, falling back to the title."""
     req, ttl = _normalize(request), _normalize(title)
     for task in runner.registry().active():
+        # A monitor / scheduled run is not the user's work — it must never
+        # block a start_task as a "duplicate" of it.
+        if task.is_monitor():
+            continue
         for new, existing in ((req, _normalize(task.request)), (ttl, _normalize(task.title))):
             if not new or not existing:
                 continue

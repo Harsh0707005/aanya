@@ -24,7 +24,13 @@ from typing import Callable
 
 from . import progress as task_progress
 from . import store as tasks_store
-from .registry import Task, TaskRegistry, TaskStatus
+from .registry import (
+    MONITOR_SOURCE_KINDS,
+    Task,
+    TaskRegistry,
+    TaskStatus,
+    normalize_source_kind,
+)
 
 _MAX_PARALLEL = 5
 _WATCHDOG_SECONDS = 240  # 4 min: fire a one-shot "still working" notice, do NOT cancel
@@ -154,9 +160,45 @@ def task_visible_to_caller(task: Task) -> bool:
     return task_uid is not None and task_uid == uid
 
 
-def tasks_for_caller() -> list[Task]:
-    """Live registry entries visible to the effective caller."""
-    return [t for t in _registry.all() if task_visible_to_caller(t)]
+def source_is_monitor(source_kind) -> bool:
+    """True when a run source is a monitor/scheduled kind (not conversation work)."""
+    return normalize_source_kind(source_kind) in MONITOR_SOURCE_KINDS
+
+
+def task_is_monitor(task) -> bool:
+    """True when this task is a monitor / scheduled run rather than conversation
+    work — source_kind 'schedule' or 'watcher'. Robust to plain objects (tests
+    hand us SimpleNamespace stubs): a missing source_kind reads as 'task'."""
+    try:
+        return task.is_monitor()
+    except AttributeError:
+        return getattr(task, "source_kind", "task") in MONITOR_SOURCE_KINDS
+
+
+def _filter_task_sources(tasks, *, include_monitors: bool, sources) -> list:
+    """Apply the caller's source filter to a list of tasks.
+
+    `sources`, when given, is an explicit allow-list of source kinds and wins
+    over `include_monitors` (so `sources={'schedule'}` returns ONLY scheduled
+    runs). Otherwise monitors are dropped unless `include_monitors` is set —
+    the default that every conversation-facing surface uses."""
+    if sources is not None:
+        wanted = {normalize_source_kind(s) for s in sources}
+        return [t for t in tasks if getattr(t, "source_kind", "task") in wanted]
+    if include_monitors:
+        return list(tasks)
+    return [t for t in tasks if not task_is_monitor(t)]
+
+
+def tasks_for_caller(*, include_monitors: bool = False, sources=None) -> list[Task]:
+    """Live registry entries visible to the effective caller.
+
+    By DEFAULT excludes monitor / scheduled runs (source_kind 'schedule' or
+    'watcher') — those are not part of any conversation and are surfaced by
+    the read-only GET /monitors API instead. Pass include_monitors=True (or an
+    explicit `sources` allow-list) to opt in."""
+    live = [t for t in _registry.all() if task_visible_to_caller(t)]
+    return _filter_task_sources(live, include_monitors=include_monitors, sources=sources)
 
 
 def get_task_for_caller(task_id: str) -> Task | None:
@@ -476,6 +518,7 @@ def dispatch(
     its exchange (and the final result) land in the same chat thread the
     manager turn that dispatched it belongs to — that's what lets the PWA
     reload a background-task outcome instead of staying stuck on 'started'."""
+    source_kind = normalize_source_kind(source_kind)
     _sweep_orphans_once()
     # Capture the caller's identity HERE (this thread still carries the
     # request-scoped ContextVar) and pass it into the worker. A bare
@@ -490,7 +533,10 @@ def dispatch(
 
     caller_user_id = user_scope.current_user_id()
     task = _registry.create(
-        title=title, request=request, conversation_id=conversation_id
+        title=title,
+        request=request,
+        conversation_id=conversation_id,
+        source_kind=source_kind,
     )
     task.user_id = caller_user_id
     source = f"{source_kind}:{task.id}:{task.title}"

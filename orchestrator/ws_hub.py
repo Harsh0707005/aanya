@@ -40,6 +40,7 @@ from typing import Any, Callable
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
+from .tasks.registry import MONITOR_SOURCE_KINDS as _MONITOR_SOURCE_KINDS
 from .textutil import strip_ansi_fields
 
 _QUEUE_MAX = 256
@@ -72,6 +73,29 @@ def aanya_busy() -> bool:
 # ``TaskRegistry.add_activity`` have no caller identity), so only an admin
 # connection may receive them.
 _ADMIN_ONLY_EVENTS = frozenset({"activity", "task_log"})
+
+# Events that describe a TASK. A monitor / scheduled run's events must never
+# land in a conversation client's task stream (see WsConnection.wants) — it is
+# readable via the read-only /monitors API instead.
+_TASK_EVENTS = frozenset({"task", "task_log", "task_progress"})
+
+
+def _event_is_monitor(event: dict) -> bool:
+    """Whether a WS event concerns a monitor / scheduled run. Prefers the
+    event's own ``source_kind`` tag; falls back to a live-registry lookup so
+    even an untagged event is filtered. Never raises."""
+    try:
+        if event.get("source_kind") in _MONITOR_SOURCE_KINDS:
+            return True
+        tid = event.get("task_id")
+        if not tid:
+            return False
+        from .tasks import runner as task_runner
+
+        task = task_runner.registry().get(str(tid))
+        return task is not None and task_runner.task_is_monitor(task)
+    except Exception:
+        return False
 
 
 def _task_owned_by(task_id: str, user_id: Any) -> bool:
@@ -107,6 +131,7 @@ class WsConnection:
         *,
         user_id: Any = None,
         is_admin: bool = False,
+        monitors: bool = False,
     ) -> None:
         self.ws = ws
         self.loop = loop
@@ -116,6 +141,10 @@ class WsConnection:
         # Caller identity. The default is the safe one: not an admin.
         self.user_id = user_id
         self.is_admin = bool(is_admin)
+        # Off by default: a conversation client does NOT receive monitor /
+        # scheduled runs. A Monitors surface opts in with
+        # {"type":"subscribe","monitors":true}.
+        self.monitors = bool(monitors)
         self._closed = False
 
     def wants(self, event: dict) -> bool:
@@ -124,6 +153,16 @@ class WsConnection:
             tid = event.get("task_id")
             if kind in {"hello", "snapshot", "ping", "pong", "error", "aanya"}:
                 return True
+            # A monitor / scheduled run is not conversation work: it must never
+            # land in a conversation client's task stream (this gate applies to
+            # admins too — admin-ness does not make it a conversation event).
+            # It is readable via GET /monitors; a client that wants the LIVE
+            # feed opts in with {"type":"subscribe","monitors":true}, or
+            # subscribes to that specific task id.
+            if kind in _TASK_EVENTS and _event_is_monitor(event):
+                subscribed = self.task_ids is not None and tid and str(tid) in self.task_ids
+                if not (self.monitors or subscribed):
+                    return False
             if not self.is_admin:
                 # Brain thinking lines + task logs: admin-only.
                 if kind in _ADMIN_ONLY_EVENTS:
@@ -245,6 +284,13 @@ def task_event(kind: str, task: Any, detail: str = "") -> dict:
         "status": kind,
         "title": getattr(task, "title", None) or "",
     }
+    # Tag a monitor / scheduled run with its source so a client can tell it
+    # apart (and so wants() keeps it out of the conversation task stream). A
+    # normal conversation task is left byte-identical — no key is added — to
+    # keep every existing payload/signature unchanged.
+    source_kind = getattr(task, "source_kind", "task")
+    if source_kind in _MONITOR_SOURCE_KINDS:
+        event["source_kind"] = source_kind
     cid = getattr(task, "conversation_id", None)
     if cid:
         event["conversation_id"] = str(cid)
@@ -320,22 +366,35 @@ def broadcast_task_log(task_id: str, message: str) -> None:
     broadcast(event)
 
 
-def tasks_snapshot() -> list[dict]:
+def tasks_snapshot(*, include_monitors: bool = False, visible=None) -> list[dict]:
+    """Every visible task summary.
+
+    ``visible`` is an optional predicate applied to each Task — the SERVER
+    passes the same ownership rule GET /tasks uses (runner.task_visible_to_caller)
+    so the WS handshake and the REST list can never disagree about who sees
+    what. Monitors are excluded unless ``include_monitors`` (they are not
+    conversation work — see GET /monitors).
+    """
     try:
         from .tasks import runner as task_runner
 
-        return [t.summary() for t in task_runner.registry().all()]
+        tasks = task_runner.registry().all()
+        if visible is not None:
+            tasks = [t for t in tasks if visible(t)]
+        if not include_monitors:
+            tasks = [t for t in tasks if not task_runner.task_is_monitor(t)]
+        return [t.summary() for t in tasks]
     except Exception:
         return []
 
 
-def snapshot_with_backfill() -> list[dict]:
+def snapshot_with_backfill(*, include_monitors: bool = False, visible=None) -> list[dict]:
     """Handshake payload: task summaries PLUS a list of recent task_log
     events the client should treat as if they just arrived — so opening the
     activity drawer (or reconnecting mid-task) immediately shows live logs
     without waiting for a new tool call or a manual Refresh.
     """
-    tasks = tasks_snapshot()
+    tasks = tasks_snapshot(include_monitors=include_monitors, visible=visible)
     backfill: list[dict] = []
     for t in tasks:
         tid = t.get("id") or t.get("task_id")
@@ -366,11 +425,16 @@ def _handle_client_message(conn: WsConnection, msg: dict) -> None:
     if kind == "pong":
         return
     if kind == "subscribe":
-        ids = msg.get("task_ids")
-        if not ids:
-            conn.task_ids = None
-        elif isinstance(ids, list):
-            conn.task_ids = {str(i) for i in ids if i}
+        # Live monitor feed is opt-in: a conversation client never receives
+        # monitor activity; a Monitors surface sets monitors=true here.
+        if "monitors" in msg:
+            conn.monitors = bool(msg.get("monitors"))
+        if "task_ids" in msg:
+            ids = msg.get("task_ids")
+            if not ids:
+                conn.task_ids = None
+            elif isinstance(ids, list):
+                conn.task_ids = {str(i) for i in ids if i}
         return
     if kind == "unsubscribe":
         conn.task_ids = None

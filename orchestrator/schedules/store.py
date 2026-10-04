@@ -221,3 +221,245 @@ def claim_due() -> dict | None:
         return None
     finally:
         conn.close()
+
+
+# ------------------------------------------------------------------ monitors
+#
+# Read-only views behind the SCHEDULED half of the /monitors API in
+# orchestrator/server.py — mirroring watchers/store.py's
+# monitors_snapshot/monitor_detail shape so the server can treat the two alike.
+#
+# WHY TWO ENTRIES FOR ONE LOGICAL MONITOR: Harsh's "Ishita email monitor"
+# exists as BOTH a schedule (fires every 10 min) and a watcher (Gmail IMAP
+# instant push). They are genuinely different mechanisms with different ids,
+# cadences and coverage, so they are exposed as two entries rather than fused.
+#
+# RUN HISTORY — where it actually lives: every scheduled fire is dispatched
+# through the task runner (schedules/runner._run_job -> tasks.runner.dispatch),
+# so its outcome is already in the durable tasks shadow (tasks/store.py) under
+# source 'schedule:<local_id>:<title>'. That IS the run history — no extra
+# table needed, and it already holds the runs from before this endpoint existed.
+# The link back to a schedule is exact: the title is embedded verbatim in the
+# source, so split_part(source, ':', 3) == schedules.title. (A schedule whose
+# title is EDITED would orphan its earlier history — the same trade-off as any
+# name-keyed lookup; the run rows themselves are never lost.)
+#
+# "found" is DERIVED, not recorded: the scheduler emits no found/not-found
+# signal (only watchers emit a change event), so a run reports found=True when
+# it finished 'done' with a non-empty result, False otherwise, and None while
+# its outcome is unknown. status + summary are the honest signal; "found" is a
+# best-effort convenience with that caveat.
+
+
+def _one_line(exc: Exception) -> str:
+    """First line of an exception message — matches watchers/store._one_line."""
+    return (str(exc).strip().splitlines() or [str(exc)])[0]
+
+
+def _store_unavailable_error() -> str:
+    return _last_failure or "the schedule store is unavailable"
+
+
+def _first_line(text, limit: int = 300) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    return " ".join(raw.splitlines()[0].split())[:limit]
+
+
+def _run_row(row) -> dict:
+    tid, local_id, status, result, error, created_at, finished_at, title = row
+    result = (result or "").strip()
+    # found is DERIVED — see the module note above. None == outcome unknown.
+    found = None if status is None else (status == "done" and bool(result))
+    return {
+        "id": int(tid),
+        "at": created_at,
+        "title": title or "",
+        "task_local_id": local_id,
+        "status": status,
+        "error": error,
+        "found": found,
+        "summary": _first_line(result) or None,
+        "finished_at": finished_at,
+    }
+
+
+# The scheduled-run rows for one title, newest first. `%%` is a literal % for
+# psycopg's pyformat parameter style. split_part(_ , ':', 3) yields everything
+# after the second colon, i.e. the title verbatim (titles may contain colons).
+_RUNS_SQL = (
+    "SELECT id, local_id, status, result, error, created_at, finished_at, title "
+    "FROM tasks WHERE source LIKE 'schedule:%%' "
+    "AND split_part(source, ':', 3) = %s{scope} "
+    "ORDER BY created_at DESC, id DESC LIMIT %s"
+)
+
+
+def _schedule_title(cur, schedule_id: int) -> str | None:
+    cur.execute("SELECT title FROM schedules WHERE id = %s", (schedule_id,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def runs_for(schedule_id: int, limit: int = 50) -> list[dict]:
+    """This schedule's runs, newest first, read from the durable task shadow.
+    Degrades to [] on an unreachable DB (or a DB without the tasks table)."""
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            title = _schedule_title(cur, schedule_id)
+            if title is None:
+                return []
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(
+                _RUNS_SQL.format(scope=f" AND ({scope_sql})"),
+                (title, *scope_params, limit),
+            )
+            rows = cur.fetchall()
+        return [_run_row(r) for r in rows]
+    except Exception as exc:
+        print(f"[schedules] warning: failed to read runs for #{schedule_id}: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def _run_total(title: str) -> int:
+    """How many runs this schedule has on record (independent of the page
+    size the caller asked for)."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(
+                "SELECT count(*) FROM tasks WHERE source LIKE 'schedule:%%' "
+                f"AND split_part(source, ':', 3) = %s AND ({scope_sql})",
+                (title, *scope_params),
+            )
+            return int(cur.fetchone()[0])
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
+def _empty_scheduled() -> dict:
+    return {"ok": False, "error": None, "schedules": [], "run_counts": {}, "latest_runs": {}}
+
+
+def schedules_snapshot() -> dict:
+    """Every scheduled job plus, per job, its run count and most recent run —
+    the scheduled half of GET /monitors in one connection.
+
+    Returns {"ok", "error", "schedules", "run_counts", "latest_runs"}. On an
+    unreachable store everything is empty and `ok` is False, so a caller can
+    tell "no schedules" from "couldn't read them"."""
+    conn = _connect()
+    if conn is None:
+        return {**_empty_scheduled(), "error": _store_unavailable_error()}
+    try:
+        with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(
+                "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled, "
+                f"created_at FROM schedules WHERE {scope_sql} "
+                "ORDER BY enabled DESC, next_run_at ASC NULLS LAST",
+                scope_params,
+            )
+            schedules = []
+            for r in cur.fetchall():
+                spec = json.loads(r[4] or "{}")
+                schedules.append({
+                    "id": r[0], "title": r[1], "request": r[2], "kind": r[3],
+                    "spec": spec, "cadence": describe(r[3], spec),
+                    "next_run_at": r[5], "last_run_at": r[6], "enabled": r[7],
+                    "created_at": r[8],
+                })
+
+            counts_by_title: dict[str, int] = {}
+            latest_by_title: dict[str, dict] = {}
+            try:
+                cur.execute(
+                    "SELECT split_part(source, ':', 3) AS ttl, count(*) FROM tasks "
+                    "WHERE source LIKE 'schedule:%%' GROUP BY 1"
+                )
+                counts_by_title = {ttl: int(n) for ttl, n in cur.fetchall()}
+                cur.execute(
+                    "SELECT DISTINCT ON (split_part(source, ':', 3)) "
+                    "       split_part(source, ':', 3), created_at, status, result "
+                    "FROM tasks WHERE source LIKE 'schedule:%%' "
+                    "ORDER BY 1 ASC, created_at DESC, id DESC"
+                )
+                for ttl, created_at, status, result in cur.fetchall():
+                    latest_by_title[ttl] = {
+                        "at": created_at, "title": ttl, "status": status,
+                        "summary": _first_line(result) or None,
+                    }
+            except Exception:
+                # tasks table absent / unreadable — the job list still works,
+                # only the run counts / "last found" line are unavailable.
+                conn.rollback()
+
+        run_counts = {
+            int(s["id"]): counts_by_title.get(s["title"] or "", 0) for s in schedules
+        }
+        latest_runs = {
+            int(s["id"]): latest_by_title[s["title"] or ""]
+            for s in schedules
+            if (s["title"] or "") in latest_by_title
+        }
+        return {
+            "ok": True, "error": None, "schedules": schedules,
+            "run_counts": run_counts, "latest_runs": latest_runs,
+        }
+    except Exception as exc:  # noqa: BLE001 — degrade, never raise into a request
+        print(f"[schedules] warning: failed to read scheduled monitors: {exc}", file=sys.stderr)
+        return {**_empty_scheduled(), "error": _one_line(exc)}
+    finally:
+        conn.close()
+
+
+def _empty_schedule_detail() -> dict:
+    return {"ok": False, "error": None, "found": False, "schedule": None, "runs": [], "run_count": 0}
+
+
+def schedule_detail(schedule_id: int, limit: int = 50) -> dict:
+    """One scheduled job plus its newest `limit` runs (newest first).
+
+    Returns {"ok", "error", "found", "schedule", "runs", "run_count"}. `found`
+    False with `ok` True means the id isn't in the table (the API turns that
+    into a 404); `ok` False means the store is unreachable."""
+    conn = _connect()
+    if conn is None:
+        return {**_empty_schedule_detail(), "error": _store_unavailable_error()}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, request, kind, spec, next_run_at, last_run_at, enabled, created_at "
+                "FROM schedules WHERE id = %s",
+                (schedule_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return {"ok": True, "error": None, "found": False, "schedule": None,
+                        "runs": [], "run_count": 0}
+            spec = json.loads(row[4] or "{}")
+            schedule = {
+                "id": row[0], "title": row[1], "request": row[2], "kind": row[3],
+                "spec": spec, "cadence": describe(row[3], spec),
+                "next_run_at": row[5], "last_run_at": row[6], "enabled": row[7],
+                "created_at": row[8],
+            }
+    except Exception as exc:
+        print(f"[schedules] warning: failed to read schedule #{schedule_id}: {exc}", file=sys.stderr)
+        return {**_empty_schedule_detail(), "error": _one_line(exc)}
+    finally:
+        conn.close()
+    return {"ok": True, "error": None, "found": True, "schedule": schedule,
+            "runs": runs_for(schedule_id, limit=limit),
+            "run_count": _run_total(schedule["title"] or "")}

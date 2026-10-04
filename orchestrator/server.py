@@ -1003,6 +1003,12 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     session.preexisting_task_ids = set()
 
                 def _sink(kind: str, task, detail: str = "") -> None:
+                    # A monitor / scheduled run is NOT this conversation's work
+                    # — never let it into this stream (nor into the previous
+                    # sink, which may belong to another open conversation's
+                    # stream). It is surfaced by GET /monitors instead.
+                    if task_runner.task_is_monitor(task):
+                        return
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
                     session.note_task(task.id)
@@ -1199,6 +1205,11 @@ def _stream_tasks_done(session: activity.ActivitySession) -> bool:
     try:
         preexisting = session.preexisting_task_ids or set()
         for task in task_runner.registry().all():
+            # A monitor / scheduled run is never this request's work — never
+            # adopt it (that would both leak its events into the stream and
+            # hold the stream open waiting for it).
+            if task_runner.task_is_monitor(task):
+                continue
             if task.id not in preexisting:
                 session.note_task(task.id)
     except Exception:
@@ -1207,6 +1218,8 @@ def _stream_tasks_done(session: activity.ActivitySession) -> bool:
         return True
     for task_id in list(session.task_ids):
         task = task_runner.registry().get(task_id)
+        if task is not None and task_runner.task_is_monitor(task):
+            continue
         if task is not None and not task.is_terminal():
             return False
     return True
@@ -1248,8 +1261,19 @@ async def github_webhook(request: Request) -> dict:
 
 
 @app.get("/tasks", dependencies=[Depends(_require_auth)])
-def list_tasks() -> dict:
-    return {"tasks": [t.summary() for t in task_runner.tasks_for_caller()]}
+def list_tasks(include_monitors: bool = False, sources: str | None = None) -> dict:
+    """Background tasks the caller can see.
+
+    By DEFAULT this excludes monitor / scheduled runs (source_kind 'schedule'
+    or 'watcher') — those are not part of any conversation; they are surfaced
+    by the read-only GET /monitors API instead. A caller that wants them can
+    opt in with `?include_monitors=true`, or name the sources explicitly with
+    `?sources=schedule,watcher` (an allow-list that wins over include_monitors)."""
+    wanted = {part.strip() for part in sources.split(",") if part.strip()} if sources else None
+    return {"tasks": [
+        t.summary()
+        for t in task_runner.tasks_for_caller(include_monitors=include_monitors, sources=wanted)
+    ]}
 
 
 @app.get("/tasks/{task_id}", dependencies=[Depends(_require_auth)])
@@ -1467,13 +1491,52 @@ def _monitors_note(*, store_ok: bool, error: str | None, daemon_alive: bool) -> 
     return None
 
 
+def _scheduled_view(row: dict, run_count: int, latest_run: dict | None) -> dict:
+    """One SCHEDULED monitor (a job in orchestrator/schedules/store.py) in the
+    shape the desktop app renders in the Monitors tab. Mirrors _monitor_view's
+    keys where they exist (name/status/last_summary) and adds the
+    schedule-specific ones (kind/cadence/next_run_at/run_count)."""
+    return {
+        "id": int(row["id"]),
+        "kind": "schedule",
+        "name": row.get("title") or "",
+        "type": row.get("kind") or "",
+        "cadence": row.get("cadence") or "",
+        "status": "enabled" if row.get("enabled") else "disabled",
+        "created_at": _iso_or_none(row.get("created_at")),
+        "next_run_at": _iso_or_none(row.get("next_run_at")),
+        "last_run_at": _iso_or_none(row.get("last_run_at")),
+        "run_count": int(run_count),
+        "last_summary": (latest_run or {}).get("summary") or None,
+    }
+
+
+def _scheduled_note(*, store_ok: bool, error: str | None) -> str | None:
+    """The scheduled-side counterpart of _monitors_note. None when healthy."""
+    if not store_ok:
+        return (
+            "schedule store unreachable, so scheduled monitors could not be read: "
+            f"{error or 'unknown error'}"
+        )
+    return None
+
+
 @app.get("/monitors", dependencies=[Depends(_require_auth)])
 def list_monitors() -> dict:
-    """aanya's monitors (the watchers system): what each one is and how much
-    it has found. Read-only, bearer-auth'd and user-scoped exactly like
-    GET /tasks, and never a 500 — an unreachable store or a stopped daemon
-    come back as an empty/complete list plus `degraded`/`note`."""
+    """aanya's monitors: what each one is and how much it has found.
+
+    Covers BOTH halves of the monitors system — `monitors` is the watchers
+    (orchestrator/watchers/: gmail_imap / browser_dom / web_page) and
+    `scheduled` is the scheduled jobs (orchestrator/schedules/). Harsh's
+    "Ishita email monitor" exists as one of EACH, and they are exposed as
+    two separate entries: different mechanism, id, cadence and coverage, so
+    fusing them would hide which one actually fired.
+
+    Read-only, bearer-auth'd and user-scoped exactly like GET /tasks, and never
+    a 500 — an unreachable store or a stopped daemon come back as an
+    empty/complete list plus `degraded`/`note`."""
     snapshot = watcher_store.monitors_snapshot()
+    sched = schedule_store.schedules_snapshot()
     daemon_alive = _watcher_daemon_alive()
     monitors = [
         _monitor_view(
@@ -1483,13 +1546,79 @@ def list_monitors() -> dict:
         )
         for row in snapshot["watchers"]
     ]
+    scheduled = [
+        _scheduled_view(
+            row,
+            sched["run_counts"].get(int(row["id"]), 0),
+            sched["latest_runs"].get(int(row["id"])),
+        )
+        for row in sched["schedules"]
+    ]
+    notes = [
+        note
+        for note in (
+            _monitors_note(
+                store_ok=snapshot["ok"], error=snapshot.get("error"), daemon_alive=daemon_alive
+            ),
+            _scheduled_note(store_ok=sched["ok"], error=sched.get("error")),
+        )
+        if note
+    ]
     return {
         "monitors": monitors,
-        "degraded": not snapshot["ok"],
+        "scheduled": scheduled,
+        "degraded": (not snapshot["ok"]) or (not sched["ok"]),
         "daemon": daemon_alive,
-        "note": _monitors_note(
-            store_ok=snapshot["ok"], error=snapshot.get("error"), daemon_alive=daemon_alive
-        ),
+        "note": " | ".join(notes) or None,
+    }
+
+
+@app.get("/monitors/scheduled/{schedule_id}", dependencies=[Depends(_require_auth)])
+def get_scheduled_monitor(schedule_id: int, limit: int = _MONITORS_DEFAULT_EVENTS) -> dict:
+    """One SCHEDULED monitor plus its newest runs, newest first (`?limit=`
+    overrides the default 50, hard-capped at 200). Each run carries when it
+    ran, its outcome status, whether it produced something (`found`, derived —
+    see schedules/store.py) and a short summary. An unknown id is a clean 404;
+    an unreachable store is a 200 carrying an explanatory `note`, never a 500."""
+    limit = max(1, min(int(limit), _MONITORS_MAX_EVENTS))
+    detail = schedule_store.schedule_detail(schedule_id, limit=limit)
+    if not detail["ok"]:
+        return {
+            "monitor": None,
+            "runs": [],
+            "run_count": 0,
+            "degraded": True,
+            "note": _scheduled_note(store_ok=False, error=detail.get("error")),
+        }
+    if not detail["found"]:
+        raise HTTPException(status_code=404, detail=f"no scheduled monitor '{schedule_id}'")
+
+    runs = [
+        {
+            "id": int(r["id"]),
+            "at": _iso_or_none(r.get("at")),
+            "kind": "schedule",
+            "title": r.get("summary") or detail["schedule"]["title"],
+            "summary": r.get("summary") or "",
+            "found": r.get("found"),
+            "status": r.get("status"),
+            "task_id": None,
+            "task_status": r.get("status"),
+        }
+        for r in detail["runs"]
+    ]
+    latest = runs[0] if runs else None
+    monitor = _scheduled_view(
+        detail["schedule"],
+        detail["run_count"],
+        {"summary": latest["summary"]} if latest else None,
+    )
+    return {
+        "monitor": monitor,
+        "runs": runs,
+        "run_count": detail["run_count"],
+        "degraded": False,
+        "note": _scheduled_note(store_ok=True, error=None),
     }
 
 
@@ -1555,7 +1684,9 @@ def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
     PWA never paints another user's workers on connect. Owner scope
     unchanged (NULL + OWNER_USER_ID).
     """
-    frames = ws_hub.snapshot_with_backfill()
+    # Same ownership predicate GET /tasks uses, so the two can never disagree
+    # (monitors are excluded inside the snapshot by default).
+    frames = ws_hub.snapshot_with_backfill(visible=task_runner.task_visible_to_caller)
     snap = frames[0] if frames else {
         "type": "snapshot",
         "tasks": [],

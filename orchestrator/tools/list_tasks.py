@@ -37,11 +37,27 @@ def _list_tasks(include_archived: bool = False) -> str:
     # the next process's orphan sweep catches it. recent_tasks is already
     # scoped to the effective caller in the store.
     my_pid = os.getpid()
-    earlier = [r for r in tasks_store.recent_tasks(limit=15) if r["pid"] != my_pid]
+
+    def _is_monitor_row(r: dict) -> bool:
+        # A monitor / scheduled run's durable source is 'schedule:...' or
+        # 'watcher:...'. These are NOT conversation work — keep them out of the
+        # manager's task listing (and so out of any assistant message built
+        # from it). They are surfaced by the read-only GET /monitors API.
+        return runner.source_is_monitor(str(r.get("source") or "").split(":", 1)[0])
+
+    earlier = [
+        r
+        for r in tasks_store.recent_tasks(limit=15)
+        if r["pid"] != my_pid and not _is_monitor_row(r)
+    ]
     if include_archived:
         # Fetched separately: archived rows are old by definition, so they'd
         # never make it into the newest-first window above.
-        earlier += tasks_store.recent_tasks(limit=15, only_archived=True)
+        earlier += [
+            r
+            for r in tasks_store.recent_tasks(limit=15, only_archived=True)
+            if not _is_monitor_row(r)
+        ]
     hidden = 0 if include_archived else tasks_store.count_archived()
     if earlier or hidden:
         if lines:

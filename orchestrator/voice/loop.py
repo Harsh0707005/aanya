@@ -606,6 +606,11 @@ def run_forever() -> None:
                     # its result. Cancel every non-terminal task spawned since
                     # this command started (those are this command's).
                     for t in runner.registry().all():
+                        # Never a monitor / scheduled run: it wasn't spawned by
+                        # this command (a scheduled job can fire at any moment),
+                        # so discarding the command must not cancel it.
+                        if t.is_monitor():
+                            continue
                         if not t.is_terminal() and t.created_at >= command_started_at:
                             t.cancel_event.set()
                     thread.join(timeout=_CANCEL_JOIN_TIMEOUT_SECONDS)

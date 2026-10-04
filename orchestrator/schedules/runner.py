@@ -28,6 +28,9 @@ def _run_job(job: dict) -> None:
 
     print(f"[schedule] dispatching '{job['title']}' (#{job['id']}) as a background worker",
           file=sys.stderr, flush=True)
+    # The fired run's outcome lands in the durable task shadow under
+    # source 'schedule:<id>:<title>' — that IS the run history the read-only
+    # /monitors API reads back (see schedules/store.runs_for).
     task_runner.dispatch(title=job["title"], request=job["request"], source_kind="schedule")
 
 

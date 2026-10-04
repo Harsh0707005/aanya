@@ -51,6 +51,14 @@ def client(monkeypatch):
     importlib.reload(srv)
     srv._auth_failures.clear()
     srv._locked_until.clear()
+    # The scheduled half of /monitors reads the schedule store; keep it
+    # hermetic (and off the real DB) unless a test overrides it. See the
+    # dedicated scheduled-monitor tests in test_monitor_sources.py.
+    monkeypatch.setattr(
+        srv.schedule_store,
+        "schedules_snapshot",
+        lambda: {"ok": True, "error": None, "schedules": [], "run_counts": {}, "latest_runs": {}},
+    )
     yield TestClient(srv.app), srv
 
 
@@ -124,8 +132,11 @@ def test_list_shape_and_derived_summary(client):
 
     body = api.get("/monitors", headers=GOOD).json()
 
-    # Pinned: the three extra keys are the documented degrade/daemon hints.
-    assert sorted(body) == ["daemon", "degraded", "monitors", "note"]
+    # "scheduled" is the scheduled-jobs half of the monitors list (see the
+    # dedicated tests in test_monitor_sources.py); the rest are the documented
+    # degrade/daemon hints.
+    assert sorted(body) == ["daemon", "degraded", "monitors", "note", "scheduled"]
+    assert body["scheduled"] == []
     assert body["degraded"] is False
     assert body["daemon"] is True
     assert body["note"] is None
@@ -156,6 +167,7 @@ def test_list_empty_store_is_a_clean_empty_result(client):
 
     body = api.get("/monitors", headers=GOOD).json()
     assert body["monitors"] == []
+    assert body["scheduled"] == []
     assert body["degraded"] is False
     assert body["note"] is None
 

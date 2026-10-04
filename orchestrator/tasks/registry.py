@@ -21,6 +21,25 @@ class TaskStatus(str, Enum):
 
 _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
+# The three run sources a task can have. "task" is the default — a normal
+# background worker dispatched from a conversation. "schedule" is a scheduled
+# job fired by schedules/runner, "watcher" is a monitor event fired by
+# watchers/manager. The two monitor kinds are NOT conversation work: they must
+# never surface in a conversation's task list or live stream (see
+# tasks.runner.MONITOR_SOURCE_KINDS and the filters in server.py / ws_hub.py).
+# Defined in this lowest layer so every consumer shares one definition.
+SOURCE_KINDS = ("task", "schedule", "watcher")
+MONITOR_SOURCE_KINDS = frozenset({"schedule", "watcher"})
+
+
+def normalize_source_kind(source_kind) -> str:
+    """Coerce anything to one of the three known kinds. A missing / None /
+    unknown value reads as "task" — backwards compatible with every task
+    created before source_kind existed, and with a plain object (a test stub)
+    that simply has no such attribute."""
+    kind = str(source_kind or "").strip().lower()
+    return kind if kind in SOURCE_KINDS else "task"
+
 # How many recent activity entries a task keeps. Bounded so a long worker
 # can't unbounded-grow memory; old entries drop first. Sized for the PWA
 # task-inspection drawer (and task_status) to show a useful live trail.
@@ -72,6 +91,10 @@ class Task:
     # PWA clients use it to map a WS completion event back to the right
     # conversation even after the originating /ask/stream has ended.
     conversation_id: str | None = None
+    # What kind of run this is: "task" (default — a normal conversation-owned
+    # background worker), "schedule" (a scheduled job) or "watcher" (a monitor
+    # event). Normalised on the way in; an unknown/missing value is "task".
+    source_kind: str = "task"
     status: TaskStatus = TaskStatus.QUEUED
     result: str | None = None
     error: str | None = None
@@ -103,6 +126,11 @@ class Task:
     def is_terminal(self) -> bool:
         return self.status in _TERMINAL
 
+    def is_monitor(self) -> bool:
+        """True for a scheduled / watcher run — one that is NOT part of any
+        conversation and must be kept out of conversation-facing surfaces."""
+        return self.source_kind in MONITOR_SOURCE_KINDS
+
     def elapsed_seconds(self) -> float:
         end = self.finished_at or time.time()
         start = self.started_at or self.created_at
@@ -121,6 +149,7 @@ class Task:
             "title": self.title,
             "status": self.status.value,
             "conversation_id": self.conversation_id,
+            "source_kind": self.source_kind,
             "elapsed_seconds": round(self.elapsed_seconds(), 1),
             "result": self.result,
             "error": self.error,
@@ -146,6 +175,7 @@ class TaskRegistry:
         title: str,
         request: str,
         conversation_id: str | None = None,
+        source_kind: str = "task",
     ) -> Task:
         with self._lock:
             task_id = f"t{next(self._counter)}"
@@ -154,6 +184,7 @@ class TaskRegistry:
                 title=title.strip(),
                 request=request,
                 conversation_id=conversation_id,
+                source_kind=normalize_source_kind(source_kind),
             )
             self._tasks[task_id] = task
             return task
