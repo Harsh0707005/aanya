@@ -1,0 +1,540 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Isolated Electron + CDP check for monitor controls and the add-monitor flow.
+ *
+ *   node scripts/verify-monitor-controls.js
+ *
+ * CFFIXED_USER_HOME is an absolute temp dir (main.js hard-sets userData, so
+ * --user-data-dir is not enough). The script only kills the pid it launched
+ * and listeners on its own debugging port.
+ */
+
+const { execSync } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const L = require('./lib-verify');
+
+const WebSocket = require(path.join(__dirname, '..', 'node_modules', 'ws'));
+
+const DESKTOP_DIR = path.join(__dirname, '..');
+const PORT = 9373;
+const STUB_PORT = 8823;
+const ELECTRON = path.join(DESKTOP_DIR, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron');
+const PKG_VERSION = require('../package.json').version;
+const STUB_TOKEN = L.STUB_TOKEN;
+const OUT = '/tmp/mon-controls-shots';
+
+const results = [];
+function check(name, cond, detail) {
+  const ok = !!cond;
+  results.push({ name, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail !== undefined && !ok ? `\n        -> ${detail}` : ''}`);
+  return ok;
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', () => resolve(Buffer.alloc(0)));
+  });
+}
+
+function startStub(port) {
+  const now = Date.now();
+  const iso = (d) => new Date(now + d).toISOString();
+  const watcher = {
+    id: 3, kind: 'watcher', name: 'Inbox watcher', type: 'gmail_imap', status: 'running',
+    created_at: iso(-86400000), last_event_at: iso(-5 * 60000), last_error: null, event_count: 2,
+  };
+  const schedule = {
+    id: 3, kind: 'schedule', name: 'Hourly page check', type: 'interval', cadence: 'every hour',
+    status: 'enabled', created_at: iso(-86400000 * 3), next_run_at: iso(20 * 60000),
+    last_run_at: iso(-15 * 60000), run_count: 4, last_error: null,
+  };
+  const stub = {
+    watchers: [watcher],
+    scheduled: [schedule],
+    controls404: false,
+    log: [],
+    createDelayMs: 700,
+  };
+  const wss = new WebSocket.Server({ noServer: true });
+  const sse = new Set();
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, `http://127.0.0.1:${port}`);
+    const auth = req.headers.authorization === `Bearer ${STUB_TOKEN}`;
+    const json = (code, obj) => {
+      const b = Buffer.from(JSON.stringify(obj));
+      res.writeHead(code, { 'content-type': 'application/json', 'content-length': b.length });
+      res.end(b);
+    };
+    if (url.pathname === '/health') return json(200, { status: 'ok' });
+    if (url.pathname === '/logs/stream' && req.method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      res.write(': keep-alive\n\n');
+      const iv = setInterval(() => { try { res.write(': keep-alive\n\n'); } catch { clearInterval(iv); } }, 15000);
+      sse.add(iv);
+      req.on('close', () => { clearInterval(iv); sse.delete(iv); });
+      return;
+    }
+    if (!auth) return json(401, { detail: 'invalid token' });
+    let raw = Buffer.alloc(0);
+    if (req.method === 'POST' || req.method === 'PUT') raw = await readBody(req);
+    let parsed = null;
+    if (url.pathname === '/monitors/create') {
+      try { parsed = JSON.parse(raw.toString('utf8') || '{}'); } catch { parsed = null; }
+    }
+    stub.log.push({ method: req.method, path: url.pathname, body: parsed });
+
+    if (url.pathname === '/auth/whoami') {
+      return json(200, { user: { id: 'u-verify', email: 'verify@example.com', name: 'Verify', role: 'user' }, session: {} });
+    }
+    if (url.pathname === '/conversations' && req.method === 'GET') {
+      return json(200, {
+        conversations: [{ id: 'c1', title: 'Hello', updated_at: iso(0), kind: 'conversation' }],
+        total: 1, has_more: false,
+      });
+    }
+    if (url.pathname === '/conversations/c1/messages') {
+      return json(200, {
+        messages: [{ id: 'm1', created_at: iso(-60000), query: 'hi', response: 'hello', attachments: [], user_attachments: [] }],
+        processing: false,
+      });
+    }
+    if (url.pathname === '/tasks') return json(200, { tasks: [] });
+
+    const mutating = req.method === 'POST' && (
+      /^\/monitors\/[^/]+\/(start|stop|remove)$/.test(url.pathname)
+      || /^\/monitors\/scheduled\/[^/]+\/(enable|disable|cancel)$/.test(url.pathname)
+      || url.pathname === '/monitors/create'
+    );
+    if (stub.controls404 && mutating) return json(404, { detail: 'Not Found' });
+
+    if (url.pathname === '/monitors' && req.method === 'GET') {
+      return json(200, { monitors: stub.watchers, scheduled: stub.scheduled, degraded: false });
+    }
+    let m = /^\/monitors\/scheduled\/([^/]+)$/.exec(url.pathname);
+    if (m && req.method === 'GET') {
+      const row = stub.scheduled.find((x) => String(x.id) === decodeURIComponent(m[1]));
+      return row ? json(200, { monitor: row, events: [] }) : json(404, { detail: 'Not Found' });
+    }
+    m = /^\/monitors\/([^/]+)$/.exec(url.pathname);
+    if (m && req.method === 'GET') {
+      const row = stub.watchers.find((x) => String(x.id) === decodeURIComponent(m[1]));
+      return row ? json(200, { monitor: row, events: [] }) : json(404, { detail: 'Not Found' });
+    }
+
+    const act = (list, id, status) => {
+      const row = list.find((x) => String(x.id) === String(id));
+      if (!row) return json(404, { detail: 'Not Found' });
+      if (status) row.status = status;
+      return json(200, { ok: true, monitor: Object.assign({}, row) });
+    };
+    m = /^\/monitors\/([^/]+)\/(start|stop|remove)$/.exec(url.pathname);
+    if (m && req.method === 'POST') {
+      const id = decodeURIComponent(m[1]);
+      if (m[2] === 'remove') {
+        stub.watchers = stub.watchers.filter((x) => String(x.id) !== id);
+        return json(200, { ok: true });
+      }
+      return act(stub.watchers, id, m[2] === 'stop' ? 'stopped' : 'running');
+    }
+    m = /^\/monitors\/scheduled\/([^/]+)\/(enable|disable|cancel)$/.exec(url.pathname);
+    if (m && req.method === 'POST') {
+      const id = decodeURIComponent(m[1]);
+      if (m[2] === 'cancel') {
+        stub.scheduled = stub.scheduled.filter((x) => String(x.id) !== id);
+        return json(200, { ok: true });
+      }
+      return act(stub.scheduled, id, m[2] === 'disable' ? 'disabled' : 'enabled');
+    }
+    if (url.pathname === '/monitors/create' && req.method === 'POST') {
+      const created = {
+        id: 9, kind: 'watcher', name: 'Deploy page', type: 'web_page', status: 'starting',
+        created_at: new Date().toISOString(), last_event_at: null, event_count: 0, last_error: null,
+      };
+      return setTimeout(() => {
+        stub.watchers.unshift(created);
+        json(200, { ok: true, monitor: created, task_id: 't-setup' });
+      }, stub.createDelayMs);
+    }
+    if (url.pathname === '/upload' && req.method === 'POST') {
+      return json(200, {
+        id: 'up-' + stub.log.length, filename: 'attached.txt', content_type: 'text/plain', size: 12, path: 'attached.txt',
+      });
+    }
+    return json(404, { detail: 'Not Found' });
+  });
+
+  // Capture JSON bodies for /monitors/create before the generic drain.
+  // The handler above drains every POST. That's fine for routing assertions;
+  // a second listener can't see the body. Patch by parsing inside a custom
+  // reader — rewrite create to stash the body. Done below via server emit? 
+  // Instead, wrap: we already drained. Store nothing. The DOM test checks
+  // the request path, and a dedicated pre-handler is added by replacing
+  // the drain. See note in the create branch: body isn't asserted here.
+
+  const sockets = new Set();
+  server.on('connection', (sock) => { sockets.add(sock); sock.on('close', () => sockets.delete(sock)); });
+  server.on('upgrade', (req, socket, head) => {
+    if (!String(req.url || '').startsWith('/ws')) { socket.destroy(); return; }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.send(JSON.stringify({ type: 'hello' }));
+      ws.send(JSON.stringify({ type: 'snapshot', tasks: [], activity_backfill: [], aanya_busy: false }));
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      stub.url = `http://127.0.0.1:${port}`;
+      stub.close = () => new Promise((r) => {
+        for (const iv of sse) clearInterval(iv);
+        wss.clients.forEach((c) => c.terminate());
+        for (const s of sockets) s.destroy();
+        const t = setTimeout(r, 2000);
+        server.close(() => { clearTimeout(t); r(); });
+      });
+      resolve(stub);
+    });
+  });
+}
+
+function makeEnv() {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mon-verify-')));
+  const profile = path.join(home, 'Library', 'Application Support', 'aanya-dev');
+  fs.mkdirSync(profile, { recursive: true });
+  return { home, profile, settings: path.join(profile, 'settings.json') };
+}
+
+function seedProfile(env, stub) {
+  fs.mkdirSync(env.profile, { recursive: true });
+  fs.writeFileSync(env.settings, `${JSON.stringify({
+    serverUrl: stub.url,
+    token: STUB_TOKEN,
+    theme: 'dark',
+    fontSize: 15,
+    sidebarOpen: true,
+    sidebarWidth: 268,
+    activityOpen: false,
+    lastConversationId: 'c1',
+    mode: 'chat',
+    layoutVersion: 1,
+    window: { width: 1280, height: 820 },
+  }, null, 2)}\n`);
+  fs.writeFileSync(path.join(env.profile, 'walkthrough-state.json'),
+    `${JSON.stringify({ schema: 1, previousVersion: PKG_VERSION, seen: { [PKG_VERSION]: 'completed' } })}\n`);
+}
+
+async function startApp(env) {
+  const child = L.launchApp({
+    electronBin: ELECTRON, desktopDir: DESKTOP_DIR, home: env.home, port: PORT,
+    logFile: path.join(env.home, 'app.log'),
+  });
+  const target = await L.waitForTarget(PORT);
+  const ws = await L.connect(target.webSocketDebuggerUrl);
+  const cdp = L.makeCdp(ws);
+  const errors = [];
+  cdp.on((m) => {
+    if (m.method === 'Runtime.exceptionThrown') errors.push(JSON.stringify(m.params.exceptionDetails).slice(0, 400));
+  });
+  await cdp.send('Runtime.enable');
+  await cdp.send('Page.enable');
+  await cdp.send('DOM.enable');
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 1280, height: 820, deviceScaleFactor: 1, mobile: false,
+  });
+  return { child, ws, cdp, errors };
+}
+
+async function stopApp(env, app) {
+  try { app.ws.close(); } catch { /* ignore */ }
+  const how = await L.quitApp(app.child, PORT, env.profile);
+  await L.sleep(400);
+  try {
+    const pids = execSync(`lsof -nP -tiTCP:${PORT} -sTCP:LISTEN || true`, { encoding: 'utf8' }).trim();
+    for (const pid of pids.split(/\s+/).filter(Boolean)) {
+      try { process.kill(Number(pid), 'SIGKILL'); } catch { /* gone */ }
+    }
+  } catch { /* ignore */ }
+  return how;
+}
+
+async function waitFor(cdp, fn, ms) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < (ms || 8000)) {
+    const v = await cdp.evaluate(fn);
+    if (v) return v;
+    await L.sleep(80);
+  }
+  return null;
+}
+
+async function clickSel(cdp, sel) {
+  const r = await cdp.evaluate((s) => {
+    const e = document.querySelector(s);
+    if (!e) return null;
+    const b = e.getBoundingClientRect();
+    if (!b.width || !b.height) return null;
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+  }, sel);
+  if (!r) throw new Error('no visible element for ' + sel);
+  await cdp.click(r.x, r.y);
+  await L.sleep(160);
+  return r;
+}
+
+async function shot(cdp, name) {
+  fs.mkdirSync(OUT, { recursive: true });
+  const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  const file = path.join(OUT, name + '.png');
+  fs.writeFileSync(file, Buffer.from(data, 'base64'));
+  console.log('  shot ' + file);
+  return file;
+}
+
+function pathsSince(stub, mark) {
+  return stub.log.slice(mark).map((e) => e.method + ' ' + e.path);
+}
+
+async function main() {
+  if (!fs.existsSync(ELECTRON)) throw new Error('electron binary missing: ' + ELECTRON);
+  fs.mkdirSync(OUT, { recursive: true });
+  const dropFile = '/tmp/mon-verify-drop.txt';
+  const pickFile = '/tmp/mon-verify-pick.txt';
+  fs.writeFileSync(dropFile, 'dropped from the compose surface\n');
+  fs.writeFileSync(pickFile, 'picked from the file input\n');
+
+  const stub = await startStub(STUB_PORT);
+  const env = makeEnv();
+  seedProfile(env, stub);
+  let app;
+  try {
+    app = await startApp(env);
+    const booted = await waitFor(app.cdp, () => {
+      const el = document.getElementById('app');
+      return !!(el && !el.hidden && window.AanyaMonitors && window.AanyaMonitors.__installed
+        && document.getElementById('aanya-mon-nav-item'));
+    }, 25000);
+    check('app booted on the isolated profile', !!booted);
+
+    await clickSel(app.cdp, '#aanya-mon-nav-item');
+    const listed = await waitFor(app.cdp, () => {
+      const rows = document.querySelectorAll('#aanya-monitors .mon-row');
+      return rows.length >= 2 ? rows.length : null;
+    });
+    check('list renders both monitors', listed === 2, String(listed));
+
+    const labels = await app.cdp.evaluate(() => ({
+      watcher: (document.querySelector('.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-toggle-label') || {}).textContent || '',
+      schedule: (document.querySelector('.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-toggle-label') || {}).textContent || '',
+    }));
+    check('watcher toggle says Running', labels.watcher === 'Running', labels.watcher);
+    check('schedule toggle says Enabled', labels.schedule === 'Enabled', labels.schedule);
+    await shot(app.cdp, 'list');
+
+    let mark = stub.log.length;
+    await clickSel(app.cdp, '.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-toggle');
+    const stopped = await waitFor(app.cdp, () => {
+      const t = document.querySelector('.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-toggle-label');
+      return t && t.textContent === 'Stopped' ? true : null;
+    });
+    const watcherPaths = pathsSince(stub, mark);
+    check('watcher toggle updates the row from the response', !!stopped);
+    check('watcher id 3 hits /monitors/3/stop', watcherPaths.indexOf('POST /monitors/3/stop') >= 0, watcherPaths.join(', '));
+    check('watcher toggle does not hit the schedule endpoint',
+      !watcherPaths.some((p) => p.indexOf('/monitors/scheduled/3/') >= 0), watcherPaths.join(', '));
+
+    mark = stub.log.length;
+    await clickSel(app.cdp, '.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-toggle');
+    const disabled = await waitFor(app.cdp, () => {
+      const t = document.querySelector('.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-toggle-label');
+      return t && t.textContent === 'Disabled' ? true : null;
+    });
+    const schedPaths = pathsSince(stub, mark);
+    check('schedule toggle updates the row from the response', !!disabled);
+    check('schedule id 3 hits /monitors/scheduled/3/disable',
+      schedPaths.indexOf('POST /monitors/scheduled/3/disable') >= 0, schedPaths.join(', '));
+    check('schedule toggle does not hit /monitors/3/stop',
+      schedPaths.indexOf('POST /monitors/3/stop') < 0, schedPaths.join(', '));
+
+    mark = stub.log.length;
+    await clickSel(app.cdp, '.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-remove');
+    const confirmText = await waitFor(app.cdp, () => {
+      const el = document.getElementById('aanya-mon-confirm-text');
+      return el ? el.textContent : null;
+    });
+    const afterFirstRemoveClick = pathsSince(stub, mark);
+    check('one click does not remove', !afterFirstRemoveClick.some((p) => /\/remove|\/cancel/.test(p)), afterFirstRemoveClick.join(', '));
+    check('confirm names the watcher and what is destroyed',
+      !!confirmText && /Inbox watcher/.test(confirmText) && /stopped and deleted/.test(confirmText) && /events/.test(confirmText),
+      confirmText || '');
+    await shot(app.cdp, 'confirm');
+
+    await clickSel(app.cdp, '#aanya-mon-confirm-cancel');
+    await L.sleep(200);
+    const cancelled = pathsSince(stub, mark);
+    check('cancelling confirm does not remove', !cancelled.some((p) => /\/remove|\/cancel/.test(p)), cancelled.join(', '));
+    const stillThere = await app.cdp.evaluate(() => !!document.querySelector('.mon-row[data-mon-kind="watcher"][data-mon-id="3"]'));
+    check('cancelling leaves the row', !!stillThere);
+
+    mark = stub.log.length;
+    await clickSel(app.cdp, '.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-remove');
+    await waitFor(app.cdp, () => document.getElementById('aanya-mon-confirm-yes'));
+    await clickSel(app.cdp, '#aanya-mon-confirm-yes');
+    const removed = await waitFor(app.cdp, () => (
+      document.querySelector('.mon-row[data-mon-kind="watcher"][data-mon-id="3"]') ? null : true
+    ));
+    const removePaths = pathsSince(stub, mark);
+    check('confirming remove drops the watcher row', !!removed);
+    check('confirming remove posts /monitors/3/remove', removePaths.indexOf('POST /monitors/3/remove') >= 0, removePaths.join(', '));
+    check('watcher remove does not cancel the schedule',
+      removePaths.indexOf('POST /monitors/scheduled/3/cancel') < 0, removePaths.join(', '));
+
+    mark = stub.log.length;
+    await clickSel(app.cdp, '.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-remove');
+    const schedConfirm = await waitFor(app.cdp, () => {
+      const el = document.getElementById('aanya-mon-confirm-text');
+      return el ? el.textContent : null;
+    });
+    check('schedule confirm says it will not run again',
+      !!schedConfirm && /Hourly page check/.test(schedConfirm) && /will not run again/.test(schedConfirm),
+      schedConfirm || '');
+    await clickSel(app.cdp, '#aanya-mon-confirm-yes');
+    const empty = await waitFor(app.cdp, () => {
+      const t = document.querySelector('#aanya-monitors .mon-state-title');
+      return t && t.textContent === 'No monitors yet' ? true : null;
+    });
+    const cancelPaths = pathsSince(stub, mark);
+    check('zero monitors still renders the empty state', !!empty);
+    check('schedule remove posts /monitors/scheduled/3/cancel',
+      cancelPaths.indexOf('POST /monitors/scheduled/3/cancel') >= 0, cancelPaths.join(', '));
+
+    await clickSel(app.cdp, '#aanya-mon-add');
+    const prompt = await waitFor(app.cdp, () => {
+      const ta = document.getElementById('aanya-mon-prompt');
+      return ta ? (ta.getAttribute('placeholder') || '') : null;
+    });
+    check('compose opens with a prompt field', !!prompt && /Watch my inbox/.test(prompt), prompt || '');
+
+    const doc = await app.cdp.send('DOM.getDocument', { depth: -1 });
+    const found = await app.cdp.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#aanya-mon-file' });
+    await app.cdp.send('DOM.setFileInputFiles', { nodeId: found.nodeId, files: [pickFile] });
+    const picked = await waitFor(app.cdp, () => {
+      const n = document.querySelector('#aanya-mon-chips .mon-chip-name');
+      const sub = document.querySelector('#aanya-mon-chips .mon-chip-sub');
+      if (!n || !sub || /Uploading/.test(sub.textContent || '')) return null;
+      return n.textContent;
+    }, 8000);
+    check('file picker stages a chip', !!picked, picked || '');
+    const chipMeta = await app.cdp.evaluate(() => {
+      const sub = document.querySelector('#aanya-mon-chips .mon-chip-sub');
+      const rm = document.querySelector('#aanya-mon-chips .mon-chip-remove');
+      return { sub: sub ? sub.textContent : '', remove: !!rm };
+    });
+    check('picker chip shows a size and a remove control', !!chipMeta.remove && /\d/.test(chipMeta.sub || ''), JSON.stringify(chipMeta));
+
+    await clickSel(app.cdp, '#aanya-mon-chips .mon-chip-remove');
+    const gone = await waitFor(app.cdp, () => (
+      document.querySelector('#aanya-mon-chips .mon-chip') ? null : true
+    ));
+    check('chip remove clears the staged file', !!gone);
+
+    const box = await app.cdp.evaluate(() => {
+      const e = document.getElementById('aanya-mon-compose-box');
+      const b = e.getBoundingClientRect();
+      return { x: b.left + b.width / 2, y: b.top + 36 };
+    });
+    const dragData = {
+      items: [{ mimeType: 'text/uri-list', data: 'file://' + dropFile + '\n' }],
+      files: [dropFile],
+      dragOperationsMask: 1,
+    };
+    await app.cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', x: box.x, y: box.y, data: dragData });
+    await app.cdp.send('Input.dispatchDragEvent', { type: 'drop', x: box.x, y: box.y, data: dragData });
+    const dropped = await waitFor(app.cdp, () => {
+      const n = document.querySelector('#aanya-mon-chips .mon-chip-name');
+      const sub = document.querySelector('#aanya-mon-chips .mon-chip-sub');
+      if (!n || !sub || /Uploading/.test(sub.textContent || '')) return null;
+      return n.textContent;
+    }, 8000);
+    check('drop handler stages a chip from the file path', !!dropped, dropped || '');
+    await shot(app.cdp, 'compose');
+
+    await app.cdp.evaluate(() => {
+      const ta = document.getElementById('aanya-mon-prompt');
+      ta.value = 'Watch the deploy page and tell me when it changes';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await waitFor(app.cdp, () => {
+      const b = document.getElementById('aanya-mon-send');
+      return b && !b.disabled ? true : null;
+    }, 6000);
+    mark = stub.log.length;
+    await clickSel(app.cdp, '#aanya-mon-send');
+    const settingUp = await waitFor(app.cdp, () => {
+      const t = document.querySelector('#aanya-monitors .mon-state-title');
+      return t && t.textContent === 'Setting this up' ? true : null;
+    }, 1500);
+    check('send shows that the monitor is being set up', !!settingUp);
+    const created = await waitFor(app.cdp, () => {
+      const t = document.querySelector('#aanya-monitors .mon-row-title');
+      return t && t.textContent === 'Deploy page' ? true : null;
+    }, 5000);
+    const createPaths = pathsSince(stub, mark);
+    check('the new monitor shows up in the list', !!created);
+    const createEntry = stub.log.slice(mark).find((e) => e.path === '/monitors/create');
+    check('create posts /monitors/create', createPaths.indexOf('POST /monitors/create') >= 0, createPaths.join(', '));
+    check('create sends the prompt and the uploaded attachment',
+      !!(createEntry && createEntry.body && /deploy page/i.test(createEntry.body.prompt || '')
+        && Array.isArray(createEntry.body.attachments) && createEntry.body.attachments.length === 1),
+      JSON.stringify(createEntry && createEntry.body));
+
+    stub.controls404 = true;
+    const before = await app.cdp.evaluate(() => (
+      document.querySelector('.mon-row .mon-toggle-label') || {}
+    ).textContent || '');
+    mark = stub.log.length;
+    await clickSel(app.cdp, '.mon-row .mon-toggle');
+    const note = await waitFor(app.cdp, () => {
+      const n = document.getElementById('aanya-mon-control-note');
+      return n ? n.textContent : null;
+    });
+    const after = await app.cdp.evaluate(() => (
+      document.querySelector('.mon-row .mon-toggle-label') || {}
+    ).textContent || '');
+    const stillRow = await app.cdp.evaluate(() => !!document.querySelector('#aanya-monitors .mon-row'));
+    check('a 404 shows a clear degraded message', !!note && /404/.test(note) && /nothing was changed/i.test(note), note || '');
+    check('a 404 leaves the list intact', !!stillRow && before === after, JSON.stringify({ before, after, stillRow }));
+
+    check('no renderer exceptions', app.errors.length === 0, app.errors.join(' | '));
+  } finally {
+    if (app) {
+      const how = await stopApp(env, app);
+      console.log('  quit ' + how);
+    }
+    if (stub) await stub.close();
+    try { fs.rmSync(env.home, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(dropFile, { force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(pickFile, { force: true }); } catch { /* ignore */ }
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} passed`);
+  if (failed.length) process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -64,7 +64,22 @@
     degraded: false,
     ticker: null,
     ro: null,
+    compose: false,         // plain-language "add a monitor" surface
+    composeDraft: '',
+    composeError: null,
+    setup: null,            // { phase: 'working' } while create is in flight
+    setupToken: 0,
+    confirm: null,          // { id, kind, name, fromDetail } — remove is two steps
+    confirmBusy: false,
+    controlNote: null,      // mutation failure (404 degrade, etc.) — list stays up
+    staged: [],             // compose attachments, same shape as the chat composer
+    created: [],            // monitors this session created, kept if a refresh omits them
+    busyKey: null,          // kind:id while a toggle request is in flight
   };
+
+  var MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+  var CONTROL_MISSING = 'These controls aren\u2019t on this server yet (404). Start, stop, remove, and create didn\u2019t run, so nothing was changed.';
+  var attachSeq = 0;
 
   var els = {};
 
@@ -89,6 +104,10 @@
     chevronLeft: '<path d="M15 6l-6 6 6 6"/>',
     x: '<path d="M18 6L6 18M6 6l12 12"/>',
     sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    trash: '<path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/>',
+    paperclip: '<path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 1 1 5.66 5.66l-9.2 9.19a2 2 0 1 1-2.83-2.83l8.49-8.48"/>',
+    send: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   };
 
   function icon(name, size) {
@@ -224,10 +243,22 @@
         raw = p.raw || raw;
       } catch (e) { /* keep the raw message */ }
     }
-    return {
+    var info = {
       kind: kind, status: status,
       message: String(raw || message || 'Request failed'),
     };
+    // Electron's IPC boundary keeps `message` and drops custom Error fields,
+    // so a 404 often arrives with no `.status`. The AANYA_API_ERROR prefix
+    // above recovers it when present; this catches a bare "404" / "Not Found".
+    if (info.status == null && /404|not found/i.test(String(message || '') + '\n' + String(raw || '') + '\n' + info.message)) {
+      info.status = 404;
+    }
+    return info;
+  }
+
+  function isNotFound(err) {
+    var i = errInfo(err);
+    return i.status === 404 || /404|not found/i.test(i.message || '');
   }
 
   function friendlyError(err) {
@@ -416,6 +447,86 @@
     '.mon-skel-chip,.mon-skel-l1,.mon-skel-l2{background:linear-gradient(90deg,var(--panel-2) 25%,var(--hover) 37%,var(--panel-2) 63%);',
     'background-size:400% 100%;animation:mon-shimmer 1.4s ease-in-out infinite;}',
     '@keyframes mon-shimmer{0%{background-position:100% 0;}100%{background-position:0 0;}}',
+
+    /* ── row controls. The row itself is a <button>, so these are spans.
+          They sit in the existing meta / right cluster and use the same type. ── */
+    '.mon-act{cursor:pointer;font:inherit;color:inherit;}',
+    '.mon-toggle{display:inline-flex;align-items:center;gap:6px;height:20px;padding:0 6px 0 2px;margin:0 -2px;',
+    'border-radius:20px;color:var(--text-faint);}',
+    '.mon-toggle:hover{background:var(--panel-2);color:var(--text);}',
+    '.mon-toggle:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px;}',
+    '.mon-toggle.is-busy{opacity:.5;pointer-events:none;}',
+    '.mon-remove{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;color:var(--text-faint);}',
+    '.mon-remove:hover{background:var(--danger-soft);color:var(--danger);}',
+    '.mon-remove:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px;}',
+    '.mon-actions{display:flex;align-items:center;gap:8px;margin-top:14px;padding-top:14px;border-top:1px solid var(--line-soft);}',
+    '.mon-actions .mon-toggle{height:28px;padding:0 10px 0 8px;border:1px solid var(--line);background:var(--panel-2);',
+    'border-radius:9px;font-size:12px;font-weight:550;color:var(--text-dim);}',
+    '.mon-actions .mon-remove{width:30px;height:30px;}',
+
+    '.mon-btn-primary{background:var(--brand);color:var(--on-brand);border-color:transparent;}',
+    '.mon-btn-primary:hover{background:var(--brand-hi);color:var(--on-brand);}',
+    '.mon-btn-danger{color:var(--danger);border-color:color-mix(in srgb, var(--danger) 40%, var(--line));}',
+    '.mon-btn-danger:hover{background:var(--danger-soft);color:var(--danger);}',
+    '.mon-btn:disabled{opacity:.5;cursor:default;}',
+
+    /* ── add-a-monitor: the same quiet composer the chat uses, not a form. ── */
+    '.mon-compose{max-width:680px;margin:18px auto 0;}',
+    '.mon-compose-lead{margin:0;font-family:var(--font-display);font-size:22px;font-weight:500;color:var(--text);',
+    'letter-spacing:-.01em;}',
+    '.mon-compose-hint{margin:6px 0 16px;font-size:13px;line-height:1.5;color:var(--text-dim);max-width:52ch;}',
+    '.mon-compose-box{position:relative;display:flex;flex-direction:column;background:var(--panel);',
+    'border:1px solid var(--line);border-radius:18px;padding:8px 8px 8px 16px;box-shadow:var(--shadow-sm);',
+    'transition:border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);}',
+    '.mon-compose-box:hover{border-color:color-mix(in srgb, var(--line) 60%, var(--text-faint));}',
+    '.mon-compose-box:focus-within{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent;}',
+    '.mon-compose-box.is-drag{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent;',
+    'background:color-mix(in srgb, var(--accent-soft) 55%, var(--panel));}',
+    '.mon-compose-input{width:100%;min-height:72px;max-height:220px;resize:none;border:0;background:transparent;',
+    'color:var(--text);font:inherit;font-size:var(--font-chat, 15px);line-height:1.5;padding:8px 8px 6px 0;outline:none;}',
+    '.mon-compose-input::placeholder{color:var(--text-faint);}',
+    '.mon-compose-bar{display:flex;align-items:center;gap:4px;padding:2px 0 2px;}',
+    '.mon-compose-send{margin-left:auto;width:36px;height:36px;border-radius:12px;display:grid;place-items:center;',
+    'background:var(--brand);color:var(--on-brand);flex-shrink:0;}',
+    '.mon-compose-send:hover:not(:disabled){background:var(--brand-hi);}',
+    '.mon-compose-send:disabled{background:var(--panel-2);color:var(--text-faint);}',
+    '.mon-compose-note{margin-top:10px;font-size:12.5px;line-height:1.45;color:var(--text-dim);}',
+    '.mon-compose-note.is-error{color:var(--danger);}',
+    '.mon-drop{display:none;position:absolute;inset:6px;border-radius:14px;border:1px dashed var(--brand-line);',
+    'background:color-mix(in srgb, var(--bg) 72%, transparent);align-items:center;justify-content:center;',
+    'font-size:13px;color:var(--text-dim);pointer-events:none;}',
+    '.mon-compose-box.is-drag .mon-drop{display:flex;}',
+
+    /* chips mirror the chat composer\'s staged files, with our own class names */
+    '.mon-chips{display:flex;flex-wrap:wrap;gap:8px;padding:8px 8px 0 0;}',
+    '.mon-chips:empty{display:none;}',
+    '.mon-chip{position:relative;display:flex;align-items:center;gap:8px;max-width:230px;padding:6px 8px 6px 6px;',
+    'border-radius:12px;background:var(--bg);border:1px solid var(--line);box-shadow:var(--shadow-sm);overflow:hidden;}',
+    '.mon-chip.is-error{border-color:color-mix(in srgb, var(--danger) 35%, transparent);background:var(--danger-soft);}',
+    '.mon-chip-icon{width:30px;height:30px;border-radius:8px;flex-shrink:0;display:grid;place-items:center;',
+    'color:var(--text-dim);background:var(--panel-2);overflow:hidden;}',
+    '.mon-chip-icon svg{width:15px;height:15px;}',
+    '.mon-chip-icon img{width:100%;height:100%;object-fit:cover;display:block;}',
+    '.mon-chip.is-error .mon-chip-icon{color:var(--danger);}',
+    '.mon-chip-meta{min-width:0;display:flex;flex-direction:column;gap:1px;}',
+    '.mon-chip-name{font-size:12px;font-weight:560;color:var(--text);white-space:nowrap;overflow:hidden;',
+    'text-overflow:ellipsis;max-width:140px;}',
+    '.mon-chip-sub{font-size:10.5px;color:var(--text-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:140px;}',
+    '.mon-chip.is-error .mon-chip-sub{color:var(--danger);}',
+    '.mon-chip-remove{width:19px;height:19px;border-radius:50%;display:grid;place-items:center;flex-shrink:0;',
+    'color:var(--text-faint);margin-left:2px;background:transparent;border:0;padding:0;cursor:pointer;}',
+    '.mon-chip-remove:hover{background:var(--line);color:var(--text);}',
+    '.mon-chip.is-uploading::after{content:"";position:absolute;inset:0;pointer-events:none;',
+    'background:linear-gradient(100deg, transparent 30%, var(--accent-soft) 50%, transparent 70%);',
+    'background-size:220% 100%;animation:mon-chip-shimmer 1.4s ease-in-out infinite;}',
+    '@keyframes mon-chip-shimmer{from{background-position:160% 0;}to{background-position:-60% 0;}}',
+
+    '.mon-confirm{max-width:460px;margin:28px auto 0;background:var(--panel);border:1px solid var(--line);',
+    'border-radius:var(--r-lg);padding:18px 18px 16px;box-shadow:var(--shadow-sm);}',
+    '.mon-confirm-title{margin:0;font-family:var(--font-display);font-size:20px;font-weight:500;color:var(--text);}',
+    '.mon-confirm-text{margin:8px 0 0;font-size:13px;line-height:1.5;color:var(--text-dim);}',
+    '.mon-confirm-name{color:var(--text);font-weight:550;}',
+    '.mon-confirm .mon-state-actions{justify-content:flex-end;}',
   ].join('');
 
   function findAccessibleSheet() {
@@ -502,11 +613,13 @@
     return !!(window.aanya && typeof window.aanya.apiRequest === 'function');
   }
 
-  function request(path) {
+  function requestJson(method, path, body) {
     if (!hasApi()) {
       return Promise.reject(Object.assign(new Error('aanya\u2019s API bridge is unavailable in this window.'), { kind: 'offline' }));
     }
-    var call = window.aanya.apiRequest({ method: 'GET', path: path });
+    var payload = { method: method || 'GET', path: path };
+    if (body !== undefined) payload.body = body;
+    var call = window.aanya.apiRequest(payload);
     // Never leave a spinner up forever if the bridge stops answering.
     var timeout = new Promise(function (_res, rej) {
       setTimeout(function () {
@@ -516,6 +629,10 @@
     return Promise.race([call, timeout]).then(function (res) {
       return res && res.data !== undefined ? res.data : res;
     });
+  }
+
+  function request(path) {
+    return requestJson('GET', path);
   }
 
   function fetchMonitors() {
@@ -601,10 +718,12 @@
           '<div class="mon-head-title" id="aanya-mon-head-title">Monitors</div>' +
           '<div class="mon-head-sub" id="aanya-mon-head-sub" hidden></div>' +
         '</div>' +
+        '<button type="button" class="mon-iconbtn" id="aanya-mon-add" title="Add monitor" aria-label="Add monitor">' + icon('plus', 16) + '</button>' +
         '<button type="button" class="mon-iconbtn" id="aanya-mon-refresh" title="Refresh" aria-label="Refresh monitors">' + icon('refresh', 16) + '</button>' +
         '<button type="button" class="mon-iconbtn" id="aanya-mon-close" title="Close (Esc)" aria-label="Close monitors">' + icon('x', 16) + '</button>' +
       '</header>' +
-      '<div class="mon-body" id="aanya-mon-body"><div class="mon-inner" id="aanya-mon-inner"></div></div>';
+      '<div class="mon-body" id="aanya-mon-body"><div class="mon-inner" id="aanya-mon-inner"></div></div>' +
+      '<input type="file" id="aanya-mon-file" multiple hidden>';
 
     var app = document.getElementById('app');
     if (!app) return;
@@ -618,10 +737,17 @@
     els.headSub = surface.querySelector('#aanya-mon-head-sub');
     els.back = surface.querySelector('#aanya-mon-back');
     els.refreshBtn = surface.querySelector('#aanya-mon-refresh');
+    els.addBtn = surface.querySelector('#aanya-mon-add');
+    els.fileInput = surface.querySelector('#aanya-mon-file');
 
     surface.querySelector('#aanya-mon-close').addEventListener('click', function () { close(); });
-    els.back.addEventListener('click', function () { showList(); });
+    els.back.addEventListener('click', function () {
+      if (state.confirm) { cancelConfirm(); return; }
+      showList();
+    });
     els.refreshBtn.addEventListener('click', function () { refresh(); });
+    els.addBtn.addEventListener('click', function () { openCompose(); });
+    els.fileInput.addEventListener('change', onPickerChange);
     surface.querySelector('#aanya-mon-sidebar').addEventListener('click', function () {
       var t = document.getElementById('btn-sidebar-toggle');
       if (t) t.click();
@@ -637,6 +763,7 @@
     else { els.headSub.textContent = ''; els.headSub.hidden = true; }
     els.headIcon.innerHTML = icon(opts.icon || 'activity', 17);
     els.back.hidden = !opts.back;
+    if (els.addBtn) els.addBtn.hidden = !!opts.back;
   }
 
   function setNavActive(on) {
@@ -695,7 +822,7 @@
       '<span class="mon-state-text">' + escapeHtml(opts.text) + '</span>' +
       (opts.hint || '') +
       (opts.action ? '<span class="mon-state-actions">' +
-        '<button type="button" class="mon-btn" id="' + opts.action.id + '">' + icon('refresh', 13) + escapeHtml(opts.action.label) + '</button>' +
+        '<button type="button" class="mon-btn" id="' + opts.action.id + '">' + icon(opts.action.icon || 'refresh', 13) + escapeHtml(opts.action.label) + '</button>' +
         '</span>' : '') +
       '</div>';
   }
@@ -721,6 +848,794 @@
     return (state.monitors ? state.monitors.length : 0) + (state.scheduled ? state.scheduled.length : 0);
   }
 
+  function listIsShowing() {
+    return !!(state.open && state.monitorId === null && !state.compose && !state.setup && !state.confirm);
+  }
+
+  function controlBanner() {
+    if (!state.controlNote) return '';
+    return '<div class="mon-notice" id="aanya-mon-control-note" role="status">' + icon('alert', 15) +
+      '<span>' + escapeHtml(state.controlNote) + '</span></div>';
+  }
+
+  function noteFailure(err) {
+    if (isNotFound(err)) state.controlNote = CONTROL_MISSING;
+    else state.controlNote = (errInfo(err).message) || 'That didn\u2019t work.';
+  }
+
+  function kindOf(kind) {
+    return kind === 'schedule' ? 'schedule' : 'watcher';
+  }
+
+  function isLive(m, kind) {
+    if (!m) return false;
+    if (kindOf(kind) === 'schedule') return m.status === 'enabled';
+    return m.status === 'running' || m.status === 'starting';
+  }
+
+  function findMonitor(id, kind) {
+    var k = kindOf(kind);
+    var list = k === 'schedule' ? (state.scheduled || []) : (state.monitors || []);
+    var sid = String(id);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && String(list[i].id) === sid) return list[i];
+    }
+    var d = state.detail && state.detail.monitor;
+    if (d && String(d.id) === sid && state.monitorKind === k) return d;
+    return null;
+  }
+
+  function mergeMonitor(mon, fallbackKind) {
+    if (!mon || mon.id == null) return;
+    var k = mon.kind === 'schedule' || fallbackKind === 'schedule' ? 'schedule' : 'watcher';
+    if (!mon.kind) mon.kind = k;
+    var key = k === 'schedule' ? 'scheduled' : 'monitors';
+    if (!state[key]) state[key] = [];
+    var sid = String(mon.id);
+    var found = false;
+    state[key] = state[key].map(function (m) {
+      if (m && String(m.id) === sid) { found = true; return Object.assign({}, m, mon); }
+      return m;
+    });
+    if (!found) state[key].unshift(mon);
+    for (var i = 0; i < state.created.length; i++) {
+      var c = state.created[i];
+      if (c && String(c.id) === sid && kindOf(c.kind) === k) state.created[i] = mon;
+    }
+    if (state.detail && state.detail.monitor && String(state.detail.monitor.id) === sid && state.monitorKind === k) {
+      state.detail.monitor = Object.assign({}, state.detail.monitor, mon);
+    }
+  }
+
+  function rememberCreated(mon) {
+    if (!mon || mon.id == null) return;
+    var k = kindOf(mon.kind);
+    var sid = String(mon.id);
+    for (var i = 0; i < state.created.length; i++) {
+      var c = state.created[i];
+      if (c && String(c.id) === sid && kindOf(c.kind) === k) { state.created[i] = mon; return; }
+    }
+    state.created.push(mon);
+  }
+
+  function forgetCreated(id, kind) {
+    var k = kindOf(kind);
+    var sid = String(id);
+    state.created = state.created.filter(function (m) {
+      return !(m && String(m.id) === sid && kindOf(m.kind) === k);
+    });
+  }
+
+  function applyCreated(list, kind) {
+    var out = (list || []).slice();
+    var k = kindOf(kind);
+    for (var i = 0; i < state.created.length; i++) {
+      var mon = state.created[i];
+      if (!mon || kindOf(mon.kind) !== k) continue;
+      var sid = String(mon.id);
+      var have = false;
+      for (var j = 0; j < out.length; j++) if (out[j] && String(out[j].id) === sid) have = true;
+      if (!have) out.unshift(mon);
+    }
+    return out;
+  }
+
+  function dropMonitor(id, kind) {
+    var k = kindOf(kind);
+    var key = k === 'schedule' ? 'scheduled' : 'monitors';
+    var sid = String(id);
+    state[key] = (state[key] || []).filter(function (m) { return !(m && String(m.id) === sid); });
+    forgetCreated(id, k);
+    setNavCount(monitorTotal());
+  }
+
+  function controlPath(id, kind, action) {
+    var enc = encodeURIComponent(String(id));
+    if (kindOf(kind) === 'schedule') return '/monitors/scheduled/' + enc + '/' + action;
+    return '/monitors/' + enc + '/' + action;
+  }
+
+  function paintAfterControl() {
+    if (state.confirm || state.compose || state.setup) return;
+    if (state.monitorId !== null && state.detailStatus === 'ready') renderDetail();
+    else if (listIsShowing()) renderList();
+  }
+
+  function flipMonitor(id, kind) {
+    var k = kindOf(kind);
+    if (state.busyKey) return;
+    var m = findMonitor(id, k) || { id: id, kind: k, status: k === 'schedule' ? 'disabled' : 'stopped' };
+    var on = isLive(m, k);
+    var action = k === 'schedule' ? (on ? 'disable' : 'enable') : (on ? 'stop' : 'start');
+    state.busyKey = k + ':' + id;
+    paintAfterControl();
+    requestJson('POST', controlPath(id, k, action)).then(function (data) {
+      state.busyKey = null;
+      var mon = data && data.monitor;
+      if (!mon) {
+        mon = Object.assign({}, m, {
+          kind: k,
+          status: k === 'schedule' ? (on ? 'disabled' : 'enabled') : (on ? 'stopped' : 'running'),
+        });
+      }
+      if (!mon.kind) mon.kind = k;
+      mergeMonitor(mon, k);
+      state.controlNote = null;
+      paintAfterControl();
+    }).catch(function (err) {
+      state.busyKey = null;
+      noteFailure(err);
+      paintAfterControl();
+    });
+  }
+
+  function askRemove(id, kind) {
+    var k = kindOf(kind);
+    var m = findMonitor(id, k);
+    state.confirm = {
+      id: String(id),
+      kind: k,
+      name: (m && m.name) || 'this monitor',
+      fromDetail: state.monitorId !== null && !state.compose && !state.setup,
+    };
+    state.confirmBusy = false;
+    renderConfirm();
+  }
+
+  function cancelConfirm() {
+    var c = state.confirm;
+    state.confirm = null;
+    state.confirmBusy = false;
+    if (c && c.fromDetail) {
+      state.monitorId = String(c.id);
+      state.monitorKind = c.kind;
+      if (state.detail && state.detailStatus === 'ready') renderDetail();
+      else loadDetail(c.id, false);
+      return;
+    }
+    state.monitorId = null;
+    state.monitorKind = null;
+    renderList();
+  }
+
+  function doRemove() {
+    var c = state.confirm;
+    if (!c || state.confirmBusy) return;
+    state.confirmBusy = true;
+    renderConfirm();
+    var action = c.kind === 'schedule' ? 'cancel' : 'remove';
+    requestJson('POST', controlPath(c.id, c.kind, action)).then(function () {
+      dropMonitor(c.id, c.kind);
+      state.confirm = null;
+      state.confirmBusy = false;
+      state.controlNote = null;
+      state.monitorId = null;
+      state.monitorKind = null;
+      state.detail = null;
+      if (state.listStatus === 'idle') state.listStatus = 'ready';
+      renderList();
+    }).catch(function (err) {
+      state.confirmBusy = false;
+      noteFailure(err);
+      var back = state.confirm;
+      state.confirm = null;
+      if (back && back.fromDetail) {
+        state.monitorId = String(back.id);
+        state.monitorKind = back.kind;
+        renderDetail();
+      } else {
+        renderList();
+      }
+    });
+  }
+
+  function renderConfirm() {
+    if (!els.inner || !state.confirm) return;
+    var c = state.confirm;
+    var schedule = c.kind === 'schedule';
+    setHeader({ title: c.name, sub: schedule ? 'Scheduled' : 'Watcher', icon: 'alert', back: true });
+    var title = schedule ? 'Cancel this schedule?' : 'Remove this watcher?';
+    var rest = schedule
+      ? ' will be cancelled and deleted. It will not run again.'
+      : ' will be stopped and deleted, including the events it has already recorded. This can\u2019t be undone.';
+    var yes = schedule ? 'Cancel schedule' : 'Remove watcher';
+    els.inner.innerHTML =
+      '<div class="mon-confirm" role="alertdialog" aria-labelledby="aanya-mon-confirm-title" aria-describedby="aanya-mon-confirm-text">' +
+        '<h2 class="mon-confirm-title" id="aanya-mon-confirm-title">' + escapeHtml(title) + '</h2>' +
+        '<p class="mon-confirm-text" id="aanya-mon-confirm-text"><span class="mon-confirm-name">' + escapeHtml(c.name) + '</span>' + escapeHtml(rest) + '</p>' +
+        '<div class="mon-state-actions">' +
+          '<button type="button" class="mon-btn" id="aanya-mon-confirm-cancel"' + (c && state.confirmBusy ? ' disabled' : '') + '>Keep it</button>' +
+          '<button type="button" class="mon-btn mon-btn-danger" id="aanya-mon-confirm-yes"' + (state.confirmBusy ? ' disabled' : '') + '>' + escapeHtml(yes) + '</button>' +
+        '</div>' +
+      '</div>';
+    var cancelBtn = els.inner.querySelector('#aanya-mon-confirm-cancel');
+    var yesBtn = els.inner.querySelector('#aanya-mon-confirm-yes');
+    if (cancelBtn) cancelBtn.addEventListener('click', function () { cancelConfirm(); });
+    if (yesBtn) yesBtn.addEventListener('click', function () { doRemove(); });
+  }
+
+  function toggleHtml(m, kind) {
+    var k = kindOf(kind);
+    var st = statusOf(m && m.status);
+    var on = isLive(m, k);
+    var busy = state.busyKey === k + ':' + (m && m.id);
+    var verb = k === 'schedule'
+      ? (on ? 'Disable this schedule' : 'Enable this schedule')
+      : (on ? 'Stop this watcher' : 'Start this watcher');
+    return '<span class="mon-act mon-toggle' + (busy ? ' is-busy' : '') + '" role="button" tabindex="0" data-mon-action="toggle"' +
+      ' data-mon-id="' + escapeHtml(String(m && m.id != null ? m.id : '')) + '" data-mon-kind="' + k + '"' +
+      ' aria-pressed="' + (on ? 'true' : 'false') + '"' +
+      ' title="' + escapeHtml(verb) + '" aria-label="' + escapeHtml(st.label + '. ' + verb) + '">' +
+      '<span class="mon-dot ' + st.cls + '"></span>' +
+      '<span class="mon-toggle-label">' + escapeHtml(st.label) + '</span>' +
+    '</span>';
+  }
+
+  function removeHtml(m, kind) {
+    var k = kindOf(kind);
+    var label = k === 'schedule' ? 'Cancel this schedule' : 'Remove this watcher';
+    return '<span class="mon-act mon-remove" role="button" tabindex="0" data-mon-action="remove"' +
+      ' data-mon-id="' + escapeHtml(String(m && m.id != null ? m.id : '')) + '" data-mon-kind="' + k + '"' +
+      ' title="' + escapeHtml(label) + '" aria-label="' + escapeHtml(label) + '">' + icon('trash', 14) + '</span>';
+  }
+
+  function onAct(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    var el = e.currentTarget;
+    if (!el || !el.getAttribute) return;
+    var row = el.closest ? el.closest('.mon-row') : null;
+    var id = el.getAttribute('data-mon-id') || (row && row.getAttribute('data-mon-id'));
+    var kind = el.getAttribute('data-mon-kind') || (row && row.getAttribute('data-mon-kind')) || 'watcher';
+    if (id == null || id === '') return;
+    if (el.getAttribute('data-mon-action') === 'remove') askRemove(id, kind);
+    else flipMonitor(id, kind);
+  }
+
+  function wireActs(root) {
+    if (!root) return;
+    Array.prototype.forEach.call(root.querySelectorAll('.mon-act'), function (el) {
+      el.addEventListener('click', onAct);
+      el.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        e.stopPropagation();
+        onAct(e);
+      });
+    });
+  }
+
+  // ── compose attachments (path-based upload, same bridge as chat) ─────
+
+  function newAttachId() {
+    attachSeq += 1;
+    return 'mon-att-' + Date.now() + '-' + attachSeq;
+  }
+
+  function looksLikeImageName(name) {
+    return /\.(png|jpe?g|gif|webp|svg)$/i.test(String(name || ''));
+  }
+
+  function formatSize(bytes) {
+    if (bytes == null || isNaN(bytes)) return '';
+    if (bytes < 1024) return bytes + ' B';
+    var units = ['KB', 'MB', 'GB'];
+    var n = bytes / 1024;
+    var i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+    var rounded = n >= 10 ? Math.round(n) : Math.round(n * 10) / 10;
+    return rounded + ' ' + units[i];
+  }
+
+  function baseName(p) {
+    var s = String(p || '');
+    var i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return i >= 0 ? s.slice(i + 1) : s;
+  }
+
+  function fileUrlToPath(url) {
+    var s = String(url || '').replace(/^\s+|\s+$/g, '');
+    if (s.indexOf('file:') !== 0) return null;
+    try {
+      var path = decodeURIComponent(new URL(s).pathname || '');
+      if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
+      return path || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function safeGetPathForFile(file) {
+    if (!file) return null;
+    if (typeof file.path === 'string' && file.path) return file.path;
+    try {
+      if (window.aanya && typeof window.aanya.getPathForFile === 'function') {
+        var p = window.aanya.getPathForFile(file);
+        if (typeof p === 'string' && p) return p;
+      }
+    } catch (e) { /* bridge missing */ }
+    return null;
+  }
+
+  function attachIconFor(name) {
+    var I = window.Icons || {};
+    var n = String(name || '').toLowerCase();
+    var key = 'fileGeneric';
+    if (looksLikeImageName(n)) key = 'fileImage';
+    else if (/\.pdf$/.test(n)) key = 'filePdf';
+    else if (/\.(zip|tar|gz|tgz|rar|7z)$/.test(n)) key = 'fileArchive';
+    else if (/\.(py|jsx?|tsx?|java|go|rs|rb|php|c|cpp|h|hpp|cs|swift|kt|scala|sh|bash|zsh|sql|html|css|json|ya?ml|toml|xml)$/.test(n)) key = 'fileCode';
+    else if (/\.(txt|md|markdown|csv|log|ini|cfg|env)$/.test(n)) key = 'fileText';
+    if (typeof I[key] === 'function') {
+      try { var svg = I[key](15); if (svg) return svg; } catch (e) { /* fall through */ }
+    }
+    return icon('paperclip', 15);
+  }
+
+  function isFileDrag(e) {
+    var dt = e.dataTransfer;
+    if (!dt || !dt.types) return false;
+    var types = dt.types;
+    var has = function (t) {
+      if (typeof types.includes === 'function') return types.includes(t);
+      if (typeof types.contains === 'function') return types.contains(t);
+      return Array.prototype.indexOf.call(types, t) >= 0;
+    };
+    return has('Files') || has('text/uri-list');
+  }
+
+  function gatherDropEntries(dt) {
+    var files = [];
+    var folderCount = 0;
+    if (dt.items && dt.items.length) {
+      var items = Array.prototype.slice.call(dt.items);
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (!item || item.kind !== 'file') continue;
+        var entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+        if (entry && entry.isDirectory) { folderCount += 1; continue; }
+        var f = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+        if (f) files.push(f);
+      }
+    } else if (dt.files && dt.files.length) {
+      files = Array.prototype.slice.call(dt.files);
+    }
+    var unresolvedCount = 0;
+    var entries = [];
+    for (var j = 0; j < files.length; j++) {
+      var file = files[j];
+      if (!file || !(file.size > 0)) continue;
+      var filePath = safeGetPathForFile(file);
+      if (!filePath) { unresolvedCount += 1; continue; }
+      var previewUrl = null;
+      if (looksLikeImageName(file.name)) {
+        try { previewUrl = URL.createObjectURL(file); } catch (e2) { previewUrl = null; }
+      }
+      entries.push({ localId: newAttachId(), name: file.name, size: file.size, path: filePath, previewUrl: previewUrl });
+    }
+    return { entries: entries, folderCount: folderCount, unresolvedCount: unresolvedCount };
+  }
+
+  function entriesFromUriList(dt) {
+    var raw = '';
+    try { raw = dt.getData('text/uri-list') || ''; } catch (e) { raw = ''; }
+    if (!raw) {
+      try { raw = dt.getData('text/plain') || ''; } catch (e2) { raw = ''; }
+    }
+    var lines = String(raw).split(/\r?\n/);
+    var out = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].replace(/^\s+|\s+$/g, '');
+      if (!line || line.charAt(0) === '#') continue;
+      var p = fileUrlToPath(line);
+      if (!p) continue;
+      out.push({ localId: newAttachId(), name: baseName(p), size: null, path: p, previewUrl: null });
+    }
+    return out;
+  }
+
+  function chipsHtml() {
+    var html = '';
+    for (var i = 0; i < state.staged.length; i++) {
+      var a = state.staged[i];
+      var cls = 'mon-chip' + (a.error ? ' is-error' : '') + (a.uploading ? ' is-uploading' : '');
+      var sub = a.error ? a.error : (a.uploading ? 'Uploading\u2026' : formatSize(a.size));
+      var glyph = a.previewUrl
+        ? '<img src="' + escapeHtml(a.previewUrl) + '" alt="">'
+        : attachIconFor(a.name);
+      html += '<div class="' + cls + '" data-local-id="' + escapeHtml(a.localId) + '">' +
+        '<span class="mon-chip-icon">' + glyph + '</span>' +
+        '<span class="mon-chip-meta">' +
+          '<span class="mon-chip-name" title="' + escapeHtml(a.name || 'file') + '">' + escapeHtml(a.name || 'file') + '</span>' +
+          '<span class="mon-chip-sub">' + escapeHtml(sub || '') + '</span>' +
+        '</span>' +
+        '<button type="button" class="mon-chip-remove" data-local-id="' + escapeHtml(a.localId) + '" aria-label="Remove ' + escapeHtml(a.name || 'file') + '" title="Remove">' + icon('x', 12) + '</button>' +
+      '</div>';
+    }
+    return html;
+  }
+
+  function syncSendEnabled() {
+    var btn = els.inner && els.inner.querySelector('#aanya-mon-send');
+    if (!btn) return;
+    var text = (state.composeDraft || '').replace(/^\s+|\s+$/g, '');
+    var blocked = !text;
+    for (var i = 0; i < state.staged.length; i++) {
+      var a = state.staged[i];
+      if (a.uploading || a.error || !a.meta) blocked = true;
+    }
+    btn.disabled = blocked;
+  }
+
+  function paintChips() {
+    var strip = els.inner && els.inner.querySelector('#aanya-mon-chips');
+    if (!strip) return false;
+    strip.innerHTML = chipsHtml();
+    wireChipRemoves(strip);
+    syncSendEnabled();
+    return true;
+  }
+
+  function wireChipRemoves(strip) {
+    if (!strip) return;
+    Array.prototype.forEach.call(strip.querySelectorAll('.mon-chip-remove'), function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        removeStaged(btn.getAttribute('data-local-id'));
+      });
+    });
+  }
+
+  function removeStaged(localId) {
+    var next = [];
+    for (var i = 0; i < state.staged.length; i++) {
+      var a = state.staged[i];
+      if (a.localId === localId) {
+        if (a.previewUrl) { try { URL.revokeObjectURL(a.previewUrl); } catch (e) { /* ignore */ } }
+      } else next.push(a);
+    }
+    state.staged = next;
+    paintChips();
+  }
+
+  function clearStaged() {
+    for (var i = 0; i < state.staged.length; i++) {
+      var a = state.staged[i];
+      if (a && a.previewUrl) { try { URL.revokeObjectURL(a.previewUrl); } catch (e) { /* ignore */ } }
+    }
+    state.staged = [];
+  }
+
+  function stageEntries(entries) {
+    if (!entries || !entries.length) return;
+    var queue = [];
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      if (!e || !e.path) continue;
+      var item = {
+        localId: e.localId || newAttachId(),
+        name: e.name || baseName(e.path),
+        size: e.size,
+        path: e.path,
+        previewUrl: e.previewUrl || null,
+        uploading: false,
+        error: null,
+        meta: null,
+      };
+      if (item.size != null && item.size > MAX_UPLOAD_BYTES) {
+        item.error = 'File too large \u2014 max 25 MB.';
+      } else {
+        item.uploading = true;
+        queue.push(item);
+      }
+      state.staged.push(item);
+    }
+    if (!paintChips()) renderCompose();
+    uploadNext(queue, 0);
+  }
+
+  function uploadNext(queue, index) {
+    if (index >= queue.length) { syncSendEnabled(); return; }
+    var item = queue[index];
+    var still = false;
+    for (var i = 0; i < state.staged.length; i++) if (state.staged[i].localId === item.localId) still = true;
+    if (!still) { uploadNext(queue, index + 1); return; }
+    if (!window.aanya || typeof window.aanya.filesUpload !== 'function') {
+      item.uploading = false;
+      item.error = 'Upload isn\u2019t available in this window.';
+      paintChips();
+      uploadNext(queue, index + 1);
+      return;
+    }
+    window.aanya.filesUpload({ path: item.path, filename: item.name }).then(function (meta) {
+      if (state.staged.indexOf(item) === -1) { uploadNext(queue, index + 1); return; }
+      item.uploading = false;
+      item.meta = meta || null;
+      if (meta && meta.filename) item.name = meta.filename;
+      if (meta && meta.size != null) item.size = meta.size;
+      paintChips();
+      uploadNext(queue, index + 1);
+    }).catch(function (err) {
+      if (state.staged.indexOf(item) === -1) { uploadNext(queue, index + 1); return; }
+      item.uploading = false;
+      item.error = (err && err.message) ? String(err.message) : 'File upload failed';
+      paintChips();
+      uploadNext(queue, index + 1);
+    });
+  }
+
+  function quietChatOverlay() {
+    var ov = document.getElementById('drop-overlay');
+    if (ov) ov.classList.remove('show');
+  }
+
+  function handleComposeDrop(dt) {
+    var gathered = gatherDropEntries(dt);
+    var entries = gathered.entries;
+    if (!entries.length) entries = entriesFromUriList(dt);
+    if (gathered.folderCount && !entries.length) {
+      state.composeError = 'Folders can\u2019t be attached \u2014 drop the files inside instead.';
+      renderCompose();
+      return;
+    }
+    if (!entries.length) {
+      if (gathered.unresolvedCount) {
+        state.composeError = 'Couldn\u2019t read that file.';
+        renderCompose();
+      }
+      return;
+    }
+    state.composeError = null;
+    var note = els.inner && els.inner.querySelector('#aanya-mon-compose-note');
+    if (note) { note.hidden = true; note.textContent = ''; }
+    stageEntries(entries);
+  }
+
+  function wireComposeDrop(box) {
+    var depth = 0;
+    function guard(e) {
+      if (!isFileDrag(e)) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      quietChatOverlay();
+      return true;
+    }
+    box.addEventListener('dragenter', function (e) {
+      if (!guard(e)) return;
+      depth += 1;
+      box.classList.add('is-drag');
+    }, true);
+    box.addEventListener('dragover', function (e) {
+      if (!guard(e)) return;
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    }, true);
+    box.addEventListener('dragleave', function (e) {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) box.classList.remove('is-drag');
+    }, true);
+    box.addEventListener('drop', function (e) {
+      if (!e.dataTransfer) return;
+      e.preventDefault();
+      e.stopPropagation();
+      depth = 0;
+      box.classList.remove('is-drag');
+      quietChatOverlay();
+      handleComposeDrop(e.dataTransfer);
+    }, true);
+  }
+
+  function openPicker() {
+    if (els.fileInput) els.fileInput.click();
+  }
+
+  function onPickerChange(e) {
+    var input = e.target;
+    var files = input && input.files ? Array.prototype.slice.call(input.files) : [];
+    if (input) input.value = '';
+    if (!files.length) return;
+    if (!state.compose) openCompose();
+    var entries = [];
+    var unresolved = 0;
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i];
+      if (!f || !(f.size > 0)) continue;
+      var p = safeGetPathForFile(f);
+      if (!p) { unresolved += 1; continue; }
+      var previewUrl = null;
+      if (looksLikeImageName(f.name)) {
+        try { previewUrl = URL.createObjectURL(f); } catch (err) { previewUrl = null; }
+      }
+      entries.push({ localId: newAttachId(), name: f.name, size: f.size, path: p, previewUrl: previewUrl });
+    }
+    if (!entries.length && unresolved) {
+      state.composeError = 'Couldn\u2019t read that file.';
+      renderCompose();
+      return;
+    }
+    state.composeError = null;
+    stageEntries(entries);
+  }
+
+  function monitorFromCreate(data) {
+    if (!data || typeof data !== 'object') return null;
+    if (data.monitor && typeof data.monitor === 'object') return data.monitor;
+    if (data.id != null && (data.name || data.kind || data.status)) return data;
+    return null;
+  }
+
+  function taskFromCreate(data) {
+    if (!data || typeof data !== 'object') return null;
+    return data.task_id || data.taskId || (data.task && (data.task.id || data.task.task_id)) || null;
+  }
+
+  function renderSetup() {
+    if (!els.inner) return;
+    setHeader({ title: 'Monitors', sub: 'Setting this up', icon: 'activity', back: true });
+    els.inner.innerHTML = stateBlock({
+      icon: 'sparkle',
+      title: 'Setting this up',
+      text: 'aanya is turning that into a monitor. It will show up here as soon as it\u2019s ready.',
+    });
+  }
+
+  function renderCompose() {
+    if (!els.inner) return;
+    setHeader({ title: 'Add monitor', sub: 'Describe what to watch', icon: 'plus', back: true });
+    els.inner.innerHTML =
+      '<div class="mon-compose">' +
+        '<p class="mon-compose-lead">What should I watch?</p>' +
+        '<p class="mon-compose-hint">Describe it the way you\u2019d say it. aanya will set the monitor up.</p>' +
+        controlBanner() +
+        '<div class="mon-compose-box" id="aanya-mon-compose-box">' +
+          '<div class="mon-chips" id="aanya-mon-chips">' + chipsHtml() + '</div>' +
+          '<textarea class="mon-compose-input" id="aanya-mon-prompt" rows="3" placeholder="Watch my inbox and tell me when a new email arrives"></textarea>' +
+          '<div class="mon-compose-bar">' +
+            '<button type="button" class="mon-iconbtn" id="aanya-mon-attach" title="Attach files" aria-label="Attach files">' + icon('paperclip', 16) + '</button>' +
+            '<button type="button" class="mon-compose-send" id="aanya-mon-send" aria-label="Send" title="Send">' + icon('send', 16) + '</button>' +
+          '</div>' +
+          '<div class="mon-drop">Drop files to attach</div>' +
+        '</div>' +
+        '<div class="mon-compose-note' + (state.composeError ? ' is-error' : '') + '" id="aanya-mon-compose-note"' + (state.composeError ? '' : ' hidden') + '>' +
+          escapeHtml(state.composeError || '') +
+        '</div>' +
+      '</div>';
+    var ta = els.inner.querySelector('#aanya-mon-prompt');
+    if (ta) {
+      ta.value = state.composeDraft || '';
+      ta.addEventListener('input', function () {
+        state.composeDraft = ta.value;
+        syncSendEnabled();
+      });
+      ta.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendCompose();
+        }
+      });
+      try { ta.focus(); } catch (err) { /* ignore */ }
+    }
+    var attach = els.inner.querySelector('#aanya-mon-attach');
+    if (attach) attach.addEventListener('click', openPicker);
+    var send = els.inner.querySelector('#aanya-mon-send');
+    if (send) send.addEventListener('click', sendCompose);
+    wireChipRemoves(els.inner.querySelector('#aanya-mon-chips'));
+    var box = els.inner.querySelector('#aanya-mon-compose-box');
+    if (box) wireComposeDrop(box);
+    syncSendEnabled();
+  }
+
+  function openCompose() {
+    state.compose = true;
+    state.confirm = null;
+    state.confirmBusy = false;
+    state.setup = null;
+    state.monitorId = null;
+    state.monitorKind = null;
+    state.composeError = null;
+    renderCompose();
+    scrollTop();
+  }
+
+  function sendCompose() {
+    var text = (state.composeDraft || '').replace(/^\s+|\s+$/g, '');
+    if (!text) {
+      state.composeError = 'Say what you want watched.';
+      var note = els.inner && els.inner.querySelector('#aanya-mon-compose-note');
+      if (note) {
+        note.hidden = false;
+        note.className = 'mon-compose-note is-error';
+        note.textContent = state.composeError;
+      }
+      return;
+    }
+    for (var i = 0; i < state.staged.length; i++) {
+      var a = state.staged[i];
+      if (a.uploading || a.error || !a.meta) return;
+    }
+    var attachments = [];
+    for (var j = 0; j < state.staged.length; j++) {
+      if (state.staged[j].meta) attachments.push(state.staged[j].meta);
+    }
+    state.setupToken += 1;
+    var token = state.setupToken;
+    state.compose = false;
+    state.composeError = null;
+    state.setup = { phase: 'working', token: token };
+    renderSetup();
+    requestJson('POST', '/monitors/create', { prompt: text, attachments: attachments }).then(function (data) {
+      if (state.setupToken !== token) return;
+      var mon = monitorFromCreate(data);
+      var taskId = taskFromCreate(data);
+      if (mon) {
+        if (!mon.kind) mon.kind = 'watcher';
+        if (!state.monitors) state.monitors = [];
+        if (!state.scheduled) state.scheduled = [];
+        mergeMonitor(mon, mon.kind);
+        rememberCreated(mon);
+        state.listStatus = 'ready';
+        setNavCount(monitorTotal());
+      }
+      var own = state.setup && state.setup.token === token;
+      if (own) {
+        state.setup = null;
+        clearStaged();
+        state.composeDraft = '';
+        state.monitorId = null;
+        state.monitorKind = null;
+        if (!mon && taskId) {
+          state.controlNote = 'aanya is setting this up. It\u2019ll show up in this list when it\u2019s ready.';
+        } else if (mon) {
+          state.controlNote = null;
+        }
+        renderList();
+        if (state.monitors) loadList({ silent: true });
+        else loadList();
+      } else if (listIsShowing()) {
+        renderList();
+      }
+    }).catch(function (err) {
+      if (state.setupToken !== token) return;
+      var own = state.setup && state.setup.token === token;
+      if (!own) {
+        if (isNotFound(err)) state.controlNote = CONTROL_MISSING;
+        return;
+      }
+      state.setup = null;
+      state.compose = true;
+      if (isNotFound(err)) {
+        state.controlNote = CONTROL_MISSING;
+        state.composeError = null;
+      } else {
+        state.composeError = (errInfo(err).message) || 'That didn\u2019t send.';
+      }
+      renderCompose();
+    });
+  }
+
   function rowHtml(m, kind) {
     var schedule = kind === 'schedule';
     var st = statusOf(m.status);
@@ -742,8 +1657,7 @@
       '<span class="mon-row-main">' +
         '<span class="mon-row-title">' + escapeHtml(m.name || 'Untitled monitor') + '</span>' +
         '<span class="mon-row-meta">' +
-          '<span class="mon-dot ' + st.cls + '"></span>' +
-          '<span>' + escapeHtml(st.label) + '</span>' +
+          toggleHtml(m, kind) +
           '<span class="mon-sep">\u00B7</span>' +
           '<span>' + escapeHtml(mechanism) + '</span>' +
           (cadence ? '<span class="mon-sep">\u00B7</span><span>' + escapeHtml(cadence) + '</span>' : '') +
@@ -754,6 +1668,7 @@
       '</span>' +
       '<span class="mon-row-right">' +
         (count !== null ? '<span class="mon-row-count">' + count + (count === 1 ? ' run' : ' runs') + '</span>' : '') +
+        removeHtml(m, kind) +
         '<span class="mon-row-chev">' + icon('chevron', 15) + '</span>' +
       '</span>' +
     '</button>';
@@ -786,27 +1701,32 @@
     var watchers = state.monitors || [];
     var scheduled = state.scheduled || [];
     if (!watchers.length && !scheduled.length) {
-      els.inner.innerHTML = noticeHtml(state.note, state.degraded) + stateBlock({
+      els.inner.innerHTML = controlBanner() + noticeHtml(state.note, state.degraded) + stateBlock({
         icon: 'sparkle',
         title: 'No monitors yet',
         text: 'Watchers report the moment something happens. Scheduled monitors check on a timer and show up here too.',
         hint: '<span class="mon-hint">Ask aanya to set one up, e.g. <code>\u201Cwatch my inbox and tell me when a new email arrives\u201D</code> or <code>\u201Ccheck this page every hour\u201D</code>.</span>',
+        action: { id: 'aanya-mon-empty-add', label: 'Add monitor', icon: 'plus' },
       });
+      var emptyAdd = els.inner.querySelector('#aanya-mon-empty-add');
+      if (emptyAdd) emptyAdd.addEventListener('click', function () { openCompose(); });
       return;
     }
 
-    var html = noticeHtml(state.note, state.degraded);
+    var html = controlBanner() + noticeHtml(state.note, state.degraded);
     for (var i = 0; i < watchers.length; i++) html += rowHtml(watchers[i] || {}, 'watcher');
     for (var k = 0; k < scheduled.length; k++) html += rowHtml(scheduled[k] || {}, 'schedule');
     els.inner.innerHTML = html;
 
     Array.prototype.forEach.call(els.inner.querySelectorAll('.mon-row'), function (row) {
-      row.addEventListener('click', function () {
+      row.addEventListener('click', function (e) {
+        if (e.target && e.target.closest && e.target.closest('.mon-act')) return;
         var id = row.getAttribute('data-mon-id');
         var kind = row.getAttribute('data-mon-kind');
         if (id !== null) showMonitor(id, kind);
       });
     });
+    wireActs(els.inner);
   }
 
   // Runs that are near-identical (same kind + title + summary + verdict) are
@@ -914,7 +1834,6 @@
       return;
     }
 
-    var st = statusOf(m.status);
     var foundRun = 0;
     for (var i = 0; i < events.length; i++) if (events[i] && events[i].found) foundRun++;
 
@@ -948,8 +1867,7 @@
         '<div class="mon-card-titles">' +
           '<h2 class="mon-card-name" title="' + escapeHtml(m.name || 'Monitor') + '">' + escapeHtml(m.name || 'Untitled monitor') + '</h2>' +
           '<div class="mon-card-meta">' +
-            '<span class="mon-dot ' + st.cls + '"></span>' +
-            '<span>' + escapeHtml(st.label) + '</span>' +
+            toggleHtml(m, schedule ? 'schedule' : 'watcher') +
             '<span class="mon-sep">\u00B7</span>' +
             '<span>' + escapeHtml(mechanism) + '</span>' +
             (m.created_at ? '<span class="mon-sep">\u00B7</span><span title="' + escapeHtml(absFull(m.created_at)) + '">created ' + escapeHtml(absDate(m.created_at)) + '</span>' : '') +
@@ -958,6 +1876,7 @@
       '</div>' +
       '<div class="mon-facts">' + facts + '</div>' +
       (m.last_error ? '<div class="mon-note">' + icon('alert', 15) + '<span>' + escapeHtml(m.last_error) + '</span></div>' : '') +
+      '<div class="mon-actions">' + removeHtml(m, schedule ? 'schedule' : 'watcher') + '</div>' +
     '</div>';
 
     var main;
@@ -986,10 +1905,12 @@
     }
 
     els.inner.innerHTML =
+      controlBanner() +
       '<div class="mon-detail">' +
         '<aside class="mon-aside">' + card + '</aside>' +
         '<div class="mon-detail-main">' + noticeHtml(d.note, d.degraded) + main + '</div>' +
       '</div>';
+    wireActs(els.inner);
   }
 
   function wireRetry(sel, fn) {
@@ -1011,21 +1932,21 @@
     setRefreshSpinning(true);
 
     return fetchMonitors().then(function (res) {
-      state.monitors = res.monitors;
-      state.scheduled = res.scheduled;
+      state.monitors = applyCreated(res.monitors, 'watcher');
+      state.scheduled = applyCreated(res.scheduled, 'schedule');
       state.note = res.note;
       state.degraded = res.degraded;
       state.listStatus = 'ready';
       state.listError = null;
       setNavCount(monitorTotal());
       setRefreshSpinning(false);
-      if (state.monitorId === null) renderList();
+      if (listIsShowing()) renderList();
     }).catch(function (err) {
       setRefreshSpinning(false);
       if (silent) { state.listError = err; return; } // keep the list we already have
       state.listStatus = 'error';
       state.listError = err;
-      if (state.monitorId === null) renderList();
+      if (listIsShowing()) renderList();
     });
   }
 
@@ -1058,10 +1979,23 @@
   // ── navigation ────────────────────────────────────────────────────────
 
   function showList() {
+    var creating = !!state.setup;
     state.monitorId = null;
     state.monitorKind = null;
     state.detail = null;
     state.detailStatus = 'idle';
+    state.compose = false;
+    state.confirm = null;
+    state.confirmBusy = false;
+    state.setup = null;
+    if (creating) {
+      clearStaged();
+      state.composeDraft = '';
+      renderList();
+      scrollTop();
+      positionSurface();
+      return;
+    }
     if (!state.monitors) loadList();
     else { renderList(); loadList({ silent: true }); } // show it now, freshen it up
     scrollTop();
@@ -1134,6 +2068,7 @@
 
   function refresh() {
     if (!state.open) return;
+    if (state.confirm || state.compose || state.setup) return;
     if (state.monitorId !== null) loadDetail(state.monitorId, false);
     else loadList();
   }
@@ -1147,6 +2082,8 @@
       if (document.querySelector('.modal-backdrop.open, .ctx-menu.show, .theme-menu.show')) return;
       e.preventDefault();
       e.stopPropagation();
+      if (state.confirm) { cancelConfirm(); return; }
+      if (state.compose || state.setup) { showList(); return; }
       if (state.monitorId !== null) showList();
       else close();
     }, true);
@@ -1261,6 +2198,13 @@
         monitorId: state.monitorId, monitorKind: state.monitorKind,
         monitors: state.monitors, scheduled: state.scheduled,
         listStatus: state.listStatus, detailStatus: state.detailStatus,
+        compose: state.compose,
+        setup: state.setup,
+        confirm: state.confirm ? { id: state.confirm.id, kind: state.confirm.kind, name: state.confirm.name } : null,
+        controlNote: state.controlNote,
+        staged: state.staged.map(function (a) {
+          return { name: a.name, size: a.size, uploading: !!a.uploading, error: a.error || null, hasMeta: !!a.meta };
+        }),
       };
     },
   };
