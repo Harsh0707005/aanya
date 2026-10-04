@@ -97,9 +97,65 @@
     return cells.every((c) => /^:?-{3,}:?$/.test(c.replace(/\s/g, '')));
   }
 
+  // --- Fenced code blocks -------------------------------------------------
+  // A fence may be preceded by indentation (so a fence nested inside a list or
+  // a blockquote still opens) and/or by one or more blockquote markers.
+  // NOTE: the document is HTML-escaped before parsing, so a '>' arrives as
+  // '&gt;' — the marker alternation covers both.
+  const QUOTE_MARK = '(?:&gt;|>)';
+  const FENCE_OPEN_RE = new RegExp(
+    '^([ \\t]*(' + QUOTE_MARK + '[ \\t]?)*)(' + '`{3,}|~{3,}' + ')([^\\n]*)$'
+  );
+
+  // Returns {prefix, indent, quotes, marker, char, len} or null.
+  function parseFenceOpen(line) {
+    const raw = String(line == null ? '' : line);
+    const m = raw.match(FENCE_OPEN_RE);
+    if (!m) return null;
+    // A backtick fence's info string may not itself contain a backtick.
+    if (m[3][0] === '`' && m[4].indexOf('`') >= 0) return null;
+    const prefix = m[1];
+    const quotes = (prefix.match(new RegExp(QUOTE_MARK, 'g')) || []).length;
+    return {
+      prefix,
+      indent: quotes ? '' : prefix,
+      quotes,
+      marker: m[3],
+      char: m[3][0],
+      len: m[3].length,
+    };
+  }
+
+  // A closing fence: same marker char, at least as long as the opener, and no
+  // info string of its own.
+  function isFenceClose(line, open) {
+    const m = String(line == null ? '' : line).match(
+      new RegExp('^([ \\t]*(' + QUOTE_MARK + '[ \\t]?)*)(' + '`{3,}|~{3,}' + ')[ \\t]*$')
+    );
+    if (!m) return false;
+    return m[3][0] === open.char && m[3].length >= open.len;
+  }
+
+  // Remove the opener's own indent / blockquote prefix from a content line so
+  // an indented block's body isn't rendered over-indented.
+  function stripFenceIndent(line, open) {
+    let s = String(line == null ? '' : line);
+    for (let q = 0; q < open.quotes; q++) {
+      const m = s.match(new RegExp('^[ \\t]?' + QUOTE_MARK + '[ \\t]?'));
+      if (!m) break;
+      s = s.slice(m[0].length);
+    }
+    if (open.indent) {
+      let n = 0;
+      while (n < open.indent.length && (s[n] === ' ' || s[n] === '\t')) n++;
+      s = s.slice(n);
+    }
+    return s;
+  }
+
   function looksLikeTableRow(line) {
     const t = String(line).trim();
-    return t.includes('|') && !/^```/.test(t) && !/^#{1,3}\s/.test(t);
+    return t.includes('|') && !parseFenceOpen(line) && !/^#{1,6}\s/.test(t);
   }
 
   function parseAlign(cell) {
@@ -150,7 +206,9 @@
 
   function renderMarkdownLite(text) {
     const escaped = escapeHtml(text || '');
-    const lines = escaped.split('\n');
+    // Normalise CRLF / bare CR so '#'-headings and fences are recognised and
+    // no stray '\r' leaks into the rendered output.
+    const lines = escaped.replace(/\r\n?/g, '\n').split('\n');
     let html = '';
     let i = 0;
     let listBuf = null;
@@ -165,12 +223,17 @@
     while (i < lines.length) {
       const line = lines[i];
 
-      if (/^```/.test(line)) {
-        // Mermaid → plain code block (no CDN under CSP)
+      const fence = parseFenceOpen(line);
+      if (fence) {
+        // Mermaid → plain code block (no CDN under CSP).
+        // An unterminated fence runs to end-of-input and still yields a block.
         const buf = [];
         i++;
-        while (i < lines.length && !/^```/.test(lines[i])) { buf.push(lines[i]); i++; }
-        i++;
+        while (i < lines.length && !isFenceClose(lines[i], fence)) {
+          buf.push(stripFenceIndent(lines[i], fence));
+          i++;
+        }
+        if (i < lines.length) i++; // consume the closing fence
         flushList();
         const body = buf.join('\n');
         html += `<div class="md-code-wrap"><button type="button" class="md-copy" aria-label="Copy">Copy</button><pre><code>${body}</code></pre></div>`;
@@ -191,10 +254,10 @@
         continue;
       }
 
-      const heading = line.match(/^(#{1,3})\s+(.*)$/);
+      const heading = line.match(/^(#{1,6})\s+(.*)$/);
       if (heading) {
         flushList();
-        const level = Math.min(heading[1].length, 3);
+        const level = heading[1].length;
         html += `<h${level}>${renderInline(heading[2])}</h${level}>`;
         i++;
         continue;
