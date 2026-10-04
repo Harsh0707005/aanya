@@ -40,6 +40,17 @@ class Message:
     images: list[str] = field(default_factory=list)
 
 
+def image_media_type(b64: str) -> str:
+    """MIME type of a base64 image, sniffed from its magic bytes. Messages
+    carry PNGs by default; the screen-snip path may send JPEG."""
+    head = (b64 or "")[:8]
+    if head.startswith("/9j/"):
+        return "image/jpeg"
+    if head.startswith("UklGR"):
+        return "image/webp"
+    return "image/png"
+
+
 @dataclass
 class Response:
     content: str

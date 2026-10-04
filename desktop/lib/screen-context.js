@@ -1573,6 +1573,18 @@ function createScreenContextCollector(opts = {}) {
     return state.samples.map((s) => ({ ...s, t_ms: s.t_ms - t0 }));
   }
 
+  /**
+   * Side-effect-free gate for the screen-snip path: the pointer path and the
+   * relevance verdict, with no capture, no enumeration, no OCR.
+   */
+  function snipInputs(transcript) {
+    const samples = relativeSamples();
+    const pointer = analyzePointerPath(samples, {});
+    pointer.samples = samples;
+    const gate = assessRelevance({ transcript, pointer });
+    return { gate, pointer, samples };
+  }
+
   async function onUtteranceEnd(transcript) {
     const samples = relativeSamples();
     const pointer = analyzePointerPath(samples, {});
@@ -1967,6 +1979,7 @@ function createScreenContextCollector(opts = {}) {
     trailBegin,
     trailWake,
     trailEnd,
+    snipInputs,
     onUtteranceEnd,
     peek,
     release,

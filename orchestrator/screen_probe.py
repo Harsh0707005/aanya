@@ -1193,6 +1193,177 @@ def _op_burn(request: dict) -> dict:
         return {"error": f"burn failed: {exc}", "unchanged": True}
 
 
+def _op_frontmost() -> dict:
+    """Name and pid of the frontmost app — the cheapest app-name source (one
+    NSWorkspace call, no AppleScript)."""
+    if not _FRAMEWORKS_AVAILABLE:
+        return {"app": None, "pid": None}
+    try:
+        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return {"app": None, "pid": None}
+        name = app.localizedName()
+        return {"app": str(name) if name else None, "pid": int(app.processIdentifier())}
+    except Exception:
+        return {"app": None, "pid": None}
+
+
+def _capture_region_png(bounds: dict, timeout: float = 4.0) -> bytes | None:
+    """One display's pixels via ``screencapture -x -o -R`` (global points in,
+    PNG pixels out at the display's real scale). RAM-adjacent only: the temp
+    file is unlinked before returning."""
+    import subprocess
+    import tempfile
+
+    fd, path = tempfile.mkstemp(suffix=".png", prefix="aanya-snip-")
+    os.close(fd)
+    try:
+        rect = "%d,%d,%d,%d" % (
+            round(bounds["x"]), round(bounds["y"]), round(bounds["w"]), round(bounds["h"]),
+        )
+        subprocess.run(["screencapture", "-x", "-o", "-R", rect, path],
+                       capture_output=True, timeout=timeout)
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return None
+        with open(path, "rb") as fh:
+            return fh.read()
+    except Exception:
+        return None
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _pick_display(request: dict) -> dict | None:
+    """The display the pointer path was on: the last sample's display id,
+    else the display under the live cursor, else the main display."""
+    displays = read_displays()
+    if not isinstance(displays, list) or not displays:
+        return None
+    want = None
+    for s in reversed(request.get("samples") or []):
+        if isinstance(s, dict) and s.get("display_id") is not None:
+            want = s.get("display_id")
+            break
+    if want is None:
+        cur = read_cursor()
+        if isinstance(cur, dict):
+            want = cur.get("display_id")
+    for d in displays:
+        if want is not None and d.get("id") == want:
+            return d
+    for d in displays:
+        if d.get("main"):
+            return d
+    return displays[0]
+
+
+def _op_snip(request: dict) -> dict:
+    """The whole screen-snip build in one call: capture the display under the
+    pointer, annotate, crop, downscale, encode. No OCR, no AX, no windows.
+
+    request: display{bounds{x,y,w,h},id}, samples[], annotation, mode,
+    long_edge, format(png|jpeg), quality, crop_pad_pt, png_b64 (tests only —
+    skips the real capture). Returns {image_b64, mime, crop_b64?, width,
+    height, scale, ms{capture,annotate,encode}} or {error}.
+    """
+    import io
+    import time
+
+    try:
+        from PIL import Image
+        from orchestrator.screen_trail import annotate_image
+    except Exception as exc:
+        return {"error": f"snip unavailable: {exc}"}
+    try:
+        t0 = time.monotonic()
+        display = request.get("display") or {}
+        if not (display.get("bounds") or {}).get("w"):
+            display = _pick_display(request) or {}
+        bounds = display.get("bounds") or {}
+        if not bounds.get("w") or not bounds.get("h"):
+            return {"error": "snip: no display found"}
+        raw = base64.b64decode(request["png_b64"]) if request.get("png_b64") else _capture_region_png(bounds)
+        if not raw:
+            return {"error": "capture produced no image (Screen Recording permission?)"}
+        t_cap = time.monotonic()
+        with Image.open(io.BytesIO(raw)) as im:
+            im.load()
+            src = im.convert("RGB")
+        width_px, height_px = src.size
+        scale = width_px / float(bounds["w"])
+        did = display.get("id")
+        annotation = request.get("annotation") or "trail"
+        mode = request.get("mode") or "crop"
+        model = _model_for_burn(request)
+        mapping = {"bounds_pt": bounds, "width_px": width_px, "height_px": height_px,
+                   "scale": scale, "display_id": did}
+        marked = annotate_image(src, model, mapping, annotation=annotation, display_id=did)
+        t_ann = time.monotonic()
+
+        long_edge = int(request.get("long_edge") or 1280)
+        fmt = (request.get("format") or "jpeg").lower()
+        quality = int(request.get("quality") or 80)
+
+        def encode(img: "Image.Image") -> bytes:
+            img = img.convert("RGB")
+            if max(img.size) > long_edge:
+                ratio = long_edge / float(max(img.size))
+                img = img.resize((max(1, round(img.width * ratio)), max(1, round(img.height * ratio))),
+                                 Image.LANCZOS)
+            buf = io.BytesIO()
+            if fmt == "png":
+                img.save(buf, format="PNG", optimize=False)
+            else:
+                img.save(buf, format="JPEG", quality=quality)
+            out = buf.getvalue()
+            return out
+
+        crop_img = None
+        if mode in ("crop", "full+crop"):
+            from orchestrator.screen_trail import pointer_rect_pt as _rect
+            rect = _rect(model, bounds, did, float(request.get("crop_pad_pt") or 120.0))
+            if rect:
+                # A tight crop loses the surrounding context the question
+                # usually needs ("what does this mean" is read against the
+                # words around it). Benchmarked: keep at least ~700x450 pt,
+                # centred on the marked spot and clamped inside the display.
+                min_w = float(request.get("crop_min_w_pt") or 700.0)
+                min_h = float(request.get("crop_min_h_pt") or 450.0)
+                cx, cy = rect["x"] + rect["w"] / 2.0, rect["y"] + rect["h"] / 2.0
+                w = min(max(rect["w"], min_w), bounds["w"])
+                h = min(max(rect["h"], min_h), bounds["h"])
+                x = min(max(cx - w / 2.0, bounds["x"]), bounds["x"] + bounds["w"] - w)
+                y = min(max(cy - h / 2.0, bounds["y"]), bounds["y"] + bounds["h"] - h)
+                rect = {"x": x, "y": y, "w": w, "h": h}
+                ratio = width_px / float(bounds["w"])
+                box = (int(max(0, (rect["x"] - bounds["x"]) * ratio)),
+                       int(max(0, (rect["y"] - bounds["y"]) * ratio)),
+                       int(min(width_px, (rect["x"] + rect["w"] - bounds["x"]) * ratio)),
+                       int(min(height_px, (rect["y"] + rect["h"] - bounds["y"]) * ratio)))
+                if box[2] - box[0] > 8 and box[3] - box[1] > 8:
+                    crop_img = marked.crop(box)
+        result: dict = {"display": {"id": did, "bounds": bounds, "scale": scale}, "mime": "image/png" if fmt == "png" else "image/jpeg",
+                        "width": width_px, "height": height_px, "scale": scale, "cropped": False}
+        if mode == "crop" and crop_img is not None:
+            data = encode(crop_img)
+            result["cropped"] = True
+        else:
+            data = encode(marked)
+            if mode == "full+crop" and crop_img is not None:
+                result["crop_b64"] = base64.b64encode(encode(crop_img)).decode("ascii")
+                result["cropped"] = True
+        result["image_b64"] = base64.b64encode(data).decode("ascii")
+        t_end = time.monotonic()
+        result["ms"] = {"capture": int((t_cap - t0) * 1000), "annotate": int((t_ann - t_cap) * 1000),
+                        "encode": int((t_end - t_ann) * 1000)}
+        return result
+    except Exception as exc:
+        return {"error": f"snip failed: {exc}"}
+
+
 def run_request(request: object) -> list | dict:
     """Dispatch one op. Always returns a JSON value and never raises."""
     try:
@@ -1242,6 +1413,10 @@ def _run_request(request: object) -> list | dict:
         return _op_trail_end()
     if op == "trail_status":
         return _op_trail_status()
+    if op == "frontmost":
+        return _op_frontmost()
+    if op == "snip":
+        return _op_snip(request)
     if op == "burn":
         return _op_burn(request)
     if op == "ocr":

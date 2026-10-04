@@ -874,7 +874,7 @@ function oneChunkSse(obj) {
  * Drive one processUtterance against a scripted brain. `mode` is 'sse' or
  * 'json' (the /ask fallback). `responses` is the sequence of answer payloads.
  */
-async function driveScreenTurn({ mode, responses, transcript, card, onRelease }) {
+async function driveScreenTurn({ mode, responses, transcript, card, onRelease, snipMode }) {
   const bodies = [];
   const discards = { n: 0 };
   let releases = 0;
@@ -897,7 +897,19 @@ async function driveScreenTurn({ mode, responses, transcript, card, onRelease })
         };
       },
       discard() { discards.n += 1; },
+      ...(snipMode ? {
+        trailEnd() {},
+        snipInputs: () => ({ gate: { screen_related: true }, pointer: {}, samples: [{ x: 5, y: 6, t_ms: 0 }] }),
+      } : {}),
     },
+    ...(snipMode ? {
+      env: {},
+      snipProbe: async () => ({
+        results: [{}, { app: 'Notes' }, snipMode === 'fail'
+          ? { error: 'no permission' }
+          : { image_b64: 'QUJD', mime: 'image/jpeg', cropped: false, display: { id: 1 } }],
+      }),
+    } : {}),
     setInterval: () => ({ unref() {} }),
     clearInterval() {},
   });
@@ -982,6 +994,30 @@ const PEEK_CARD = {
   windows: [{ window_id: 7, app: 'Notes', title: 'Hi', pixels_needed: true }],
   frames: [{ window_id: 7, bytes: 4, kind: 'window' }],
 };
+
+async function testSnipOnWire() {
+  const transcript = 'aanya what does this say';
+  const ok = await driveScreenTurn({
+    mode: 'sse', transcript, card: PEEK_CARD, snipMode: 'ok',
+    responses: [{ answer: 'It says hi.', spoken: 'It says hi.', screen_context_signal: 'snip_answered' }],
+  });
+  assert.strictEqual(ok.bodies.length, 1);
+  const body = JSON.parse(ok.bodies[0]);
+  assert.strictEqual(body.screen_snip.kind, 'screen_snip');
+  assert.strictEqual(body.screen_snip.app, 'Notes');
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(body, 'screen_context'), false, 'snip instead of card');
+  assert.strictEqual(ok.speaks[0], 'It says hi.');
+  assert.strictEqual(ok.releases, 0);
+
+  const failed = await driveScreenTurn({
+    mode: 'sse', transcript, card: PEEK_CARD, snipMode: 'fail',
+    responses: [{ answer: 'Card path answer.', spoken: 'Card path answer.' }],
+  });
+  const fb = JSON.parse(failed.bodies[0]);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(fb, 'screen_snip'), false);
+  assert.strictEqual(fb.screen_context.kind, 'screen_context', 'snip failure falls back to the card');
+  pass('voice ask sends screen_snip instead of the card, and falls back to the card when the snip fails');
+}
 
 async function testScreenSignals() {
   const transcript = 'aanya what does this say';
@@ -1119,6 +1155,7 @@ async function testScreenSignals() {
     await testNewPhaseDuringLingerWins();
     await testDisplayPublishedAlongsideFullAnswer();
     await testScreenSignals();
+    await testSnipOnWire();
     console.log(`\n${passed} passed`);
   } catch (err) {
     console.error('FAIL', err && err.stack ? err.stack : err);

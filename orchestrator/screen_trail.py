@@ -878,3 +878,84 @@ def burn_into_png(
             return bytes(png_bytes)
         except Exception:
             return png_bytes
+
+
+# ── Snip annotation: highlight box + style dispatch ─────────────
+BOX_PAD_PT = 18.0
+BOX_MIN_W_PT = 110.0
+BOX_MIN_H_PT = 70.0
+_BOX_FILL_ALPHA = 46
+_BOX_LINE_ALPHA = 235
+
+
+def pointer_rect_pt(trail: TrailModel | None, bounds: dict, display_id=None,
+                    pad_pt: float = BOX_PAD_PT) -> dict | None:
+    """Screen-point rectangle around the pointer path on ONE display: the
+    trail's bounding box padded, grown to a readable minimum around its
+    centre, clipped to the display. None when there is no path here."""
+    try:
+        if trail is None or len(trail) == 0:
+            return None
+        pts = [p for p in trail.points() if _on_display(p, display_id)]
+        if not pts:
+            return None
+        min_x = min(p.x for p in pts) - pad_pt
+        max_x = max(p.x for p in pts) + pad_pt
+        min_y = min(p.y for p in pts) - pad_pt
+        max_y = max(p.y for p in pts) + pad_pt
+        cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+        w = max(max_x - min_x, BOX_MIN_W_PT)
+        h = max(max_y - min_y, BOX_MIN_H_PT)
+        rect = {"x": cx - w / 2.0, "y": cy - h / 2.0, "w": w, "h": h}
+        clip = {"x": float(bounds["x"]), "y": float(bounds["y"]),
+                "w": float(bounds["w"]), "h": float(bounds["h"])}
+        return _intersect_rect(rect, clip)
+    except Exception:
+        return None
+
+
+def render_box(base_rgb_image, trail: TrailModel, mapping, *, display_id=None,
+               pad_pt: float = BOX_PAD_PT):
+    """A translucent amber box (faint fill, firm outline) around where the
+    cursor went. Returns the input unchanged when there is nothing to mark."""
+    try:
+        if trail is None or len(trail) == 0 or not trail_wanted():
+            return base_rgb_image
+        from PIL import Image, ImageDraw
+
+        spec = _mapping_from(mapping)
+        bounds = _bounds_dict(spec.get("bounds_pt") or spec.get("bounds"))
+        width_px = spec.get("width_px") or getattr(base_rgb_image, "width", None)
+        if bounds is None or not width_px:
+            return base_rgb_image
+        did = display_id if display_id is not None else spec.get("display_id")
+        rect = pointer_rect_pt(trail, bounds, did, pad_pt)
+        if not rect:
+            return base_rgb_image
+        x0, y0 = _pixel_of(rect["x"], rect["y"], spec, bounds, width_px)
+        x1, y1 = _pixel_of(rect["x"] + rect["w"], rect["y"] + rect["h"], spec, bounds, width_px)
+        ratio = min(3.0, max(1.0, float(width_px) / (float(bounds.get("w") or 0) or 1.0)))
+        base = base_rgb_image.convert("RGBA")
+        layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        rgb = _DURING_RGB
+        draw.rectangle([x0, y0, x1, y1], fill=rgb + (_BOX_FILL_ALPHA,),
+                       outline=rgb + (_BOX_LINE_ALPHA,), width=max(2, int(round(2.5 * ratio))))
+        out = Image.alpha_composite(base, layer)
+        mode = base_rgb_image.mode if base_rgb_image.mode in ("RGB", "RGBA") else "RGB"
+        return out.convert(mode)
+    except Exception:
+        return base_rgb_image
+
+
+def annotate_image(base_rgb_image, trail: TrailModel | None, mapping, *,
+                   annotation: str = "trail", display_id=None):
+    """Apply one of the snip annotation styles: ``trail`` (the pen stroke),
+    ``box`` (highlight rectangle), ``trail+box`` (box beneath the stroke) or
+    ``none``. Unchanged input on any failure."""
+    img = base_rgb_image
+    if annotation in ("box", "trail+box"):
+        img = render_box(img, trail, mapping, display_id=display_id)
+    if annotation in ("trail", "trail+box"):
+        img = render_trail(img, trail, mapping, display_id=display_id)
+    return img

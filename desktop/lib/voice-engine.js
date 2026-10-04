@@ -540,8 +540,8 @@ function createVoiceEngine(opts = {}) {
    * this utterance — a need_frames resubmit reuses it so the notch does not
    * show two turns. Returns { promise, abort }.
    */
-  function postVoiceAsk(text, cid, card, turn) {
-    const body = screenTurn.bodyFor(text, { conversationId: cid || null, card: card || null });
+  function postVoiceAsk(text, cid, card, turn, snip) {
+    const body = screenTurn.bodyFor(text, { conversationId: cid || null, card: card || null, snip: snip || null });
 
     const ac = newAbort();
     const timer = setTimeout(() => {
@@ -751,8 +751,9 @@ function createVoiceEngine(opts = {}) {
     // reuses this same entry.
     const turn = turns.open(cid, turnEpoch);
     let card = askOpts && askOpts.screenContext ? askOpts.screenContext : null;
+    const snip = askOpts && askOpts.screenSnip ? askOpts.screenSnip : null;
 
-    const first = postVoiceAsk(text, cid, card, turn);
+    const first = postVoiceAsk(text, cid, card, turn, snip);
     let got = await first.promise;
     const retry = got
       && got.signal === 'need_frames'
@@ -1138,8 +1139,19 @@ function createVoiceEngine(opts = {}) {
     }
     await publish('transcript', { text: command });
 
+    // Snip fast path first: ONE annotated screenshot, no OCR/AX/windows. Any
+    // failure (or snip mode off) falls back to the card path; a card is
+    // never sent alongside a snip.
+    let snip = null;
+    try {
+      if (typeof screenTurn.onUtteranceEndSnip === 'function') {
+        snip = await screenTurn.onUtteranceEndSnip(command);
+      }
+    } catch { snip = null; }
     let card = null;
-    try { card = await screenTurn.onUtteranceEnd(command); } catch { card = null; }
+    if (!snip) {
+      try { card = await screenTurn.onUtteranceEnd(command); } catch { card = null; }
+    }
 
     turnEpoch += 1;
     const epoch = turnEpoch;
@@ -1147,7 +1159,7 @@ function createVoiceEngine(opts = {}) {
     let spoken = null;
     let display = null;
     try {
-      const got = await askStream(command, { screenContext: card });
+      const got = await askStream(command, { screenContext: card, screenSnip: snip });
       if (got && typeof got === 'object') {
         answer = String(got.text || '');
         spoken = got.spoken || null;

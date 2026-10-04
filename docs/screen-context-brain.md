@@ -196,3 +196,68 @@ an instruction to ask the user which one only if the answer genuinely
 depends on it — so the actual clarifying question (if any) comes back as
 ordinary natural language in `answer`, produced by the normal agent loop,
 not synthesized by this module.
+
+## Snip mode (voice fast path)
+
+For "aanya, what is this / what does this mean / read this / translate this"
+the desktop sends ONE annotated screenshot instead of a card, and the brain
+answers with a single tool-less vision call. No OCR, no accessibility text,
+no window enumeration, no agent loop, no memory retrieval, no `need_frames`
+second pass.
+
+### Request: `screen_snip` on `/ask` and `/ask/stream`
+
+Sent INSTEAD of `screen_context`, never both. Invalid snips are ignored
+exactly like an invalid card.
+
+| field | meaning |
+|---|---|
+| `v` | `1` |
+| `kind` | `"screen_snip"` |
+| `mime` | `image/jpeg` or `image/png`, matching the bytes (magic-checked) |
+| `image_b64` | the image, at most 4 MB decoded |
+| `crop_b64` | `full+crop` only: the close-up, second image |
+| `mode` | `crop`, `full`, or `full+crop`. The mode that actually happened: a crop that fell back is reported as `full` |
+| `annotation` | `trail` (pen stroke of the cursor path), `box` (translucent highlight), `trail+box`, or `none` |
+| `display`, `pointer`, `app`, `window_title` | optional context; `app` and `window_title` are shown to the model |
+| `ms` | desktop-side build timings |
+
+### Response
+
+Normal `answer` shape plus `screen_context_signal`:
+
+- `snip_answered`: the vision call answered. The agent did not run. The
+  exchange is logged (question and answer text only, never pixels), quota is
+  charged in production, and the voice `spoken` pass still runs.
+- `snip_escalated`: the user asked to DO something (or the model replied
+  `ESCALATE: <description>`). The normal agent ran with the description of
+  what is pointed at appended to the question.
+- absent: the snip was ignored or failed (no vision provider, error, timeout,
+  invalid); the request ran as a plain ask.
+
+`screen_snip_ms` (`{"model": ms, "total": ms}`) rides on the answer for the
+snip-answered and escalated cases.
+
+### Brain settings
+
+| env | default |
+|---|---|
+| `AANYA_SCREEN_MODE` | `snip` (`card` restores the old path) |
+| `AANYA_SNIP_PROVIDER` / `AANYA_SNIP_MODEL` | unset: `gpt-4.1-mini` if `OPENAI_API_KEY` is set, else `grok-4.20-0309-non-reasoning` if `GROK_API_KEY` is set, else `VISION_PROVIDER` / `VISION_MODEL`. A failed call retries once on the other default. Setting either variable pins one provider with no retry. |
+| `AANYA_SNIP_TIMEOUT_S` | `8` |
+
+The image is held in memory, sent only to the configured vision provider, and
+never persisted or logged.
+
+### Desktop settings (`desktop/lib/screen-snip.js`, `SNIP_DEFAULTS`)
+
+`AANYA_SNIP_MODE` (`crop`), `AANYA_SNIP_ANNOTATION` (`trail`),
+`AANYA_SNIP_LONG_EDGE` (`1568`), `AANYA_SNIP_FORMAT` (`jpeg`),
+`AANYA_SNIP_QUALITY` (`85`), `AANYA_SNIP_CROP_PAD_PT` (`120`). The crop is
+never smaller than about 700x450 pt (centred on the marked spot, kept inside
+the display) so the question can be read against its surroundings. These
+defaults come from a benchmark of 12 realistic screens x 8 formats x 9 models
+(crop plus the cursor trail scored 1.92/2 and found the target 12/12 with fewer
+image tokens than the full screen; unannotated snips and two-image sends were
+worse or costlier; reasoning models took 3-19 s, `gpt-4.1-mini` a median 1.2 s at
+about $0.0009 per call). Any snip failure silently falls back to the card path, then to no screen.

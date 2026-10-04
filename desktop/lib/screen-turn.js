@@ -18,6 +18,8 @@ const {
   createProbeClient,
 } = require('./screen-context');
 
+const { createScreenSnip, snipEnabled } = require('./screen-snip');
+
 const DEFAULT_SAMPLE_MS = 100;
 
 /**
@@ -29,6 +31,12 @@ function buildAskBody(text, extra) {
   const opts = extra || {};
   const body = { text, voice: true };
   if (opts.conversationId) body.conversation_id = opts.conversationId;
+  const snip = opts.snip;
+  if (snip && typeof snip === 'object' && snip.kind === 'screen_snip') {
+    // Snip INSTEAD of a card, never both.
+    body.screen_snip = snip;
+    return body;
+  }
   const card = opts.card;
   if (card && typeof card === 'object' && card.screen_related === true) {
     body.screen_context = card;
@@ -37,11 +45,18 @@ function buildAskBody(text, extra) {
 }
 
 function createScreenTurn(opts = {}) {
+  const probeClient = opts.probe !== undefined ? opts.probe : createProbeClient({ env: opts.env });
   const collector = opts.collector || createScreenContextCollector({
-    probe: opts.probe !== undefined ? opts.probe : createProbeClient({ env: opts.env }),
+    probe: probeClient,
     env: opts.env,
     now: opts.now,
     spawn: opts.spawn,
+  });
+  const snipper = createScreenSnip({
+    probe: opts.snipProbe || probeClient,
+    env: opts.env || process.env,
+    now: opts.now,
+    inputs: (t) => collector.snipInputs(t),
   });
   const sampleMs = opts.sampleMs != null ? opts.sampleMs : DEFAULT_SAMPLE_MS;
   const setIntervalFn = opts.setInterval || setInterval;
@@ -118,6 +133,24 @@ function createScreenTurn(opts = {}) {
     }
   }
 
+  /**
+   * Snip fast path. Returns the `screen_snip` body, or null when snip mode is
+   * off, the utterance is not about the screen, or anything fails (the caller
+   * then falls back to the card path, then to no screen at all).
+   */
+  async function onUtteranceEndSnip(transcript) {
+    try {
+      if (!snipEnabled(opts.env || process.env)) return null;
+      if (typeof collector.snipInputs !== 'function') return null;
+      return await snipper.build(transcript);
+    } catch {
+      note();
+      return null;
+    } finally {
+      callTrail('trailEnd');
+    }
+  }
+
   function bodyFor(text, extra) {
     return buildAskBody(text, extra);
   }
@@ -143,6 +176,7 @@ function createScreenTurn(opts = {}) {
   }
 
   function discard() {
+    try { snipper.discard(); } catch { /* ignore */ }
     callTrail('trailEnd');
     try {
       collector.discard();
@@ -171,6 +205,8 @@ function createScreenTurn(opts = {}) {
     arm,
     onWake,
     onUtteranceEnd,
+    onUtteranceEndSnip,
+    snipEnabled: () => snipEnabled(opts.env || process.env),
     bodyFor,
     releaseFor,
     discard,

@@ -476,6 +476,9 @@ class AskRequest(BaseModel):
     # (every existing client, today) behaves byte-for-byte as before; see
     # orchestrator/screen_context.py + docs/screen-context-brain.md.
     screen_context: dict | None = None
+    # Voice screen-snip fast path (orchestrator/screen_snip.py): ONE annotated
+    # screenshot instead of a card. Sent INSTEAD of screen_context, never both.
+    screen_snip: dict | None = None
 
     @model_validator(mode="after")
     def _text_or_attachments(self) -> "AskRequest":
@@ -517,6 +520,13 @@ def _augmented_query_and_screen_outcome(payload: AskRequest):
     when a card is actually present — never for a plain /ask call.
     """
     text = _query_from_payload(payload)
+    if payload.screen_snip is not None:
+        from . import screen_snip
+
+        snip = screen_snip.validate(payload.screen_snip) if screen_snip.enabled() else None
+        if snip is not None:
+            outcome = screen_snip.handle(text, snip, conversation_id=payload.conversation_id)
+            return outcome.augmented_text, outcome
     if payload.screen_context is None:
         return text, _NoScreenContextOutcome(augmented_text=text)
 
@@ -556,6 +566,8 @@ class AskResponse(BaseModel):
     # existed.
     screen_context_signal: str | None = None
     screen_context_candidates: list[dict] | None = None
+    # Snip fast path only: {"model": ms, "total": ms} of the vision call.
+    screen_snip_ms: dict | None = None
 
 
 class CodingConcurrencyRequest(BaseModel):
@@ -869,14 +881,16 @@ def ask(payload: AskRequest) -> AskResponse:
     try:
         query, screen_outcome = _augmented_query_and_screen_outcome(payload)
         try:
-            answer = core_run(
-                query,
-                manager=True,
-                voice=payload.voice,
-                source="api",
-                exclude_tools=headless_excluded_tools() | (getattr(screen_outcome, "exclude_tools", None) or set()),
-                conversation_id=payload.conversation_id,
-            )
+            answer = getattr(screen_outcome, "answer", None)
+            if answer is None:
+                answer = core_run(
+                    query,
+                    manager=True,
+                    voice=payload.voice,
+                    source="api",
+                    exclude_tools=headless_excluded_tools() | (getattr(screen_outcome, "exclude_tools", None) or set()),
+                    conversation_id=payload.conversation_id,
+                )
         except Exception as exc:
             # Log the exception type/message only — never the caller's token
             # (it isn't in scope here) or the full request body.
@@ -900,6 +914,7 @@ def ask(payload: AskRequest) -> AskResponse:
             display=display,
             screen_context_signal=screen_outcome.signal,
             screen_context_candidates=screen_outcome.candidates,
+            screen_snip_ms=getattr(screen_outcome, "ms", None),
         )
     finally:
         pending_turns.end(pending_id)
@@ -1141,7 +1156,8 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     _user_token = user_scope.set_current_user_id(caller_user_id)
                     try:
                         query, screen_outcome_holder["outcome"] = _augmented_query_and_screen_outcome(payload)
-                        result["answer"] = core_run(
+                        snip_answer = getattr(screen_outcome_holder["outcome"], "answer", None)
+                        result["answer"] = snip_answer if snip_answer is not None else core_run(
                             query,
                             manager=True,
                             voice=payload.voice,
@@ -1228,6 +1244,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                             "display": display,
                             "screen_context_signal": screen_outcome.signal if screen_outcome else None,
                             "screen_context_candidates": screen_outcome.candidates if screen_outcome else None,
+                            "screen_snip_ms": getattr(screen_outcome, "ms", None),
                         })
                         _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request

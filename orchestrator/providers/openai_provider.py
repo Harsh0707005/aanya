@@ -3,7 +3,7 @@ import os
 
 from openai import OpenAI
 
-from .base import Message, ModelProvider, Response, ToolCall
+from .base import Message, ModelProvider, Response, ToolCall, image_media_type
 
 
 def parse_tool_arguments(text) -> tuple[dict, str | None]:
@@ -129,7 +129,7 @@ def _to_openai_messages(messages: list[Message]) -> list[dict]:
                 content.append({"type": "text", "text": m.content})
             for img in m.images:
                 content.append(
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}}
+                    {"type": "image_url", "image_url": {"url": f"data:{image_media_type(img)};base64,{img}"}}
                 )
             out.append({"role": "user", "content": content})
         else:

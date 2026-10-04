@@ -2,7 +2,7 @@ import os
 
 from anthropic import Anthropic
 
-from .base import Message, ModelProvider, Response, ToolCall
+from .base import Message, ModelProvider, Response, ToolCall, image_media_type
 
 
 _CACHE = {"type": "ephemeral"}
@@ -85,7 +85,7 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict]:
             blocks = [
                 {
                     "type": "image",
-                    "source": {"type": "base64", "media_type": "image/png", "data": img},
+                    "source": {"type": "base64", "media_type": image_media_type(img), "data": img},
                 }
                 for img in m.images
             ]

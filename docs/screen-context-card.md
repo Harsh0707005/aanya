@@ -309,3 +309,13 @@ Stage 3 (voice only, `desktop/lib/screen-turn.js` + `voice-engine.js`) calls
 card is attached to that same `/ask` body via `peek()` (no image bytes).
 `release(windowIds)` runs only for `need_frames`, then the same text and
 the same card are resubmitted once. `discard()` runs on every path.
+
+## Snip mode
+
+In voice mode the device now prefers a single annotated screenshot (a
+`screen_snip` body field) over this card: the collector's cheap gate still
+decides whether the utterance is about the screen, but nothing is OCR'd,
+enumerated or read through accessibility. The card path described above
+remains the fallback (`AANYA_SCREEN_MODE=card`, or when the snip fails). The
+wire format, signals and settings are in `docs/screen-context-brain.md`
+under "Snip mode".
