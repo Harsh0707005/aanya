@@ -373,5 +373,10 @@
        failing external script cannot abort app.js (already run) and carries
        no inline code, so it is non-fatal to boot. -->
   <script src="monitors.js"></script>
+  <!-- connectors.js mounts the Connectors surface (same self-contained pattern
+       as monitors.js: its own sidebar entry, its own surface, its own CSS).
+       It loads after monitors.js because it slots its sidebar entry directly
+       beneath the Monitors one. -->
+  <script src="connectors.js"></script>
 </body>
 </html>
