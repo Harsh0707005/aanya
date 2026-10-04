@@ -192,6 +192,34 @@ def cancel(schedule_id: int) -> bool:
         conn.close()
 
 
+def set_enabled(schedule_id: int, enabled: bool) -> bool | None:
+    """Turn a schedule on or off without deleting it.
+
+    ``claim_due`` only claims rows with ``enabled`` true, and a fired one-shot
+    already sets ``enabled = false``, so this is the same flag. Returns True
+    when the row was updated, False when no such id exists, and None when the
+    store is unreachable — so a caller can 404 a missing id and degrade on a
+    down database instead of treating both as "not found".
+    """
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE schedules SET enabled = %s WHERE id = %s",
+                (bool(enabled), schedule_id),
+            )
+            updated = cur.rowcount > 0
+        conn.commit()
+        return updated
+    except Exception as exc:
+        print(f"[schedules] warning: failed to set enabled on schedule #{schedule_id}: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
 def claim_due() -> dict | None:
     """Atomically claim the single most-overdue enabled schedule and advance its
     next_run_at (or disable it if it's a 'once'), returning the claimed job to

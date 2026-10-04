@@ -104,7 +104,41 @@ def _request(method: str, path: str, json_body: dict | None = None, params: dict
     except ValueError:
         data = {"detail": r.text}
     if r.status_code >= 400:
-        raise RuntimeError(data.get("detail") or f"HTTP {r.status_code}")
+        detail = data.get("detail") if isinstance(data, dict) else None
+        raise RuntimeError(detail or f"HTTP {r.status_code}")
+    return data
+
+
+def call_daemon(method: str, path: str, *, autostart: bool = True) -> dict:
+    """Call a watcher-daemon route. Those routes are thin wrappers around
+    ``manager().start`` / ``stop`` / ``remove`` / ``create`` — the live
+    threads exist only in the daemon process, so this is how anything else
+    (the manage_watchers tool, the server) actually controls them.
+
+    Never raises. A daemon HTTP error comes back as ``{"error": ..., "status":
+    code}``; a daemon that cannot be started comes back as ``{"error": ...}``
+    with no status. Success is the daemon's own JSON body (``manager().start``
+    includes ``message: "already running"`` when the watcher is already up).
+    """
+    if autostart and not _daemon_alive():
+        err = _start_daemon()
+        if err:
+            return {"error": err}
+    try:
+        r = requests.request(method, f"{_base_url()}{path}", timeout=30)
+    except requests.RequestException as exc:
+        return {"error": f"could not reach the watcher daemon: {exc}"}
+    try:
+        data = r.json()
+    except ValueError:
+        data = {"detail": r.text}
+    if not isinstance(data, dict):
+        data = {"detail": data}
+    if r.status_code >= 400:
+        detail = data.get("detail")
+        if not isinstance(detail, str):
+            detail = f"HTTP {r.status_code}"
+        return {"error": detail, "status": r.status_code}
     return data
 
 

@@ -18,8 +18,12 @@ Endpoints:
     WS   /ws              — live activity + task events (replaces PWA polling)
     WS   /device/ws       — app-native outbound device link (desktop Mac)
     GET  /schedules       — scheduled jobs
-    GET  /monitors        — aanya's monitors (the watchers system) + counts
-    GET  /monitors/{id}   — one monitor and its newest events
+    GET  /monitors        — aanya's monitors (the watchers system) + scheduled jobs
+    GET  /monitors/{id}   — one watcher monitor and its newest events
+    POST /monitors/{id}/start|stop|remove — control a watcher (via the daemon)
+    POST /monitors/scheduled/{id}/enable|disable|cancel — control a schedule
+    POST /monitors/create — {"prompt", "attachments"} -> a background task that
+                            sets the monitor up with manage_watchers / schedule_task
     GET  /connectors      — every integration, its live status, and how to connect it
     POST /connectors/{id}/auth/start    — begin a paste-back browser sign-in
     POST /connectors/{id}/auth/complete — finish that sign-in with the pasted URL
@@ -1271,7 +1275,7 @@ def list_tasks(include_monitors: bool = False, sources: str | None = None) -> di
 
     By DEFAULT this excludes monitor / scheduled runs (source_kind 'schedule'
     or 'watcher') — those are not part of any conversation; they are surfaced
-    by the read-only GET /monitors API instead. A caller that wants them can
+    by GET /monitors instead. A caller that wants them can
     opt in with `?include_monitors=true`, or name the sources explicitly with
     `?sources=schedule,watcher` (an allow-list that wins over include_monitors)."""
     wanted = {part.strip() for part in sources.split(",") if part.strip()} if sources else None
@@ -1330,19 +1334,27 @@ def post_task_thought(task_id: str, payload: ThoughtRequest) -> dict:
 # a separate always-on daemon holds a live connection to an external source
 # (Gmail IMAP IDLE, a DOM observer in the automation browser, a polling
 # page-diff) and, every time one fires, logs an event and dispatches a
-# background task to handle it. These two routes are how the desktop app
-# shows that: what each monitor is, and per run when it ran and what it found.
+# background task to handle it. GET shows that. POST starts, stops, and
+# removes a watcher, and enable/disable/cancel a scheduled job — a different
+# mechanism, a different id space, so the paths stay distinct
+# (`/monitors/scheduled/...` is registered before any `/monitors/{id}` route).
 #
-# Read-only, and it reads the DURABLE STORE directly rather than proxying the
-# daemon (orchestrator/watchers/daemon.py). The daemon is a loopback HTTP app
-# whose watcher routes would just re-serve these same Postgres rows, so going
-# to the store is one fewer process that has to be up: monitors still list
+# Reads go to the DURABLE STORE directly rather than proxying the daemon
+# (orchestrator/watchers/daemon.py). The daemon is a loopback HTTP app whose
+# watcher routes would just re-serve these same Postgres rows, so going to
+# the store is one fewer process that has to be up: monitors still list
 # (with their full event history) while the daemon is stopped. The store
 # already degrades to empty on an unreachable DB — the `degraded`/`note`
 # fields below are how a client tells "nothing configured" apart from
 # "couldn't read it", and how it learns the daemon isn't running (a stored
 # `status` is the last state the daemon wrote, so it can read 'running' while
 # nothing is actually watching).
+#
+# Mutations of a WATCHER go through the daemon on purpose. The live thread
+# lives only in that process (`manager().start` / `stop` / `remove`); calling
+# `manager()` here would start a second copy inside the server. The daemon's
+# HTTP routes are those methods. A scheduled monitor has no live thread —
+# `enabled` on the schedules row is the whole switch, and `cancel` deletes it.
 #
 # Registered HERE, before the PwaStaticFiles mount at the bottom of this
 # module: that mount serves the PWA at "/" and swallows any unmatched path,
@@ -1679,6 +1691,217 @@ def get_monitor(monitor_id: int, limit: int = _MONITORS_DEFAULT_EVENTS) -> dict:
         "daemon": daemon_alive,
         "note": _monitors_note(store_ok=True, error=None, daemon_alive=daemon_alive),
     }
+
+
+def _watcher_state(monitor_id: int) -> dict:
+    """The GET-shaped watcher monitor, or a degraded body. Raises 404 when
+    the store is up and the id is not in it."""
+    detail = watcher_store.monitor_detail(monitor_id)
+    if not detail["ok"]:
+        return {
+            "ok": False,
+            "monitor": None,
+            "degraded": True,
+            "note": _monitors_note(
+                store_ok=False,
+                error=detail.get("error"),
+                daemon_alive=_watcher_daemon_alive(),
+            ),
+        }
+    if not detail["found"]:
+        raise HTTPException(status_code=404, detail=f"no monitor '{monitor_id}'")
+    latest = detail["events"][0]["payload"] if detail["events"] else None
+    return {
+        "ok": True,
+        "monitor": _monitor_view(detail["watcher"], detail["event_count"], latest),
+    }
+
+
+def _mutate_watcher(monitor_id: int, method: str, path: str) -> dict:
+    """Start or stop one watcher via the daemon (manager().start/stop), then
+    re-read the store so `monitor` is the same object GET already returns."""
+    current = _watcher_state(monitor_id)
+    if not current["ok"]:
+        return current
+    from .tools.watchers import call_daemon
+
+    result = call_daemon(method, path)
+    if result.get("error"):
+        if result.get("status") == 404:
+            raise HTTPException(status_code=404, detail=str(result["error"]))
+        return {
+            "ok": False,
+            "monitor": current["monitor"],
+            "degraded": True,
+            "note": str(result["error"]),
+        }
+    refreshed = _watcher_state(monitor_id)
+    message = result.get("message")
+    if message and refreshed.get("ok"):
+        refreshed["message"] = message
+    return refreshed
+
+
+def _scheduled_state(schedule_id: int) -> dict:
+    """The GET-shaped scheduled monitor, or a degraded body. Raises 404 when
+    the store is up and the id is not in it."""
+    detail = schedule_store.schedule_detail(schedule_id)
+    if not detail["ok"]:
+        return {
+            "ok": False,
+            "monitor": None,
+            "degraded": True,
+            "note": _scheduled_note(store_ok=False, error=detail.get("error")),
+        }
+    if not detail["found"]:
+        raise HTTPException(status_code=404, detail=f"no scheduled monitor '{schedule_id}'")
+    latest = detail["runs"][0] if detail["runs"] else None
+    return {
+        "ok": True,
+        "monitor": _scheduled_view(
+            detail["schedule"],
+            detail["run_count"],
+            {"summary": latest.get("summary")} if latest else None,
+        ),
+    }
+
+
+def _set_scheduled_enabled(schedule_id: int, enabled: bool) -> dict:
+    current = _scheduled_state(schedule_id)
+    if not current["ok"]:
+        return current
+    updated = schedule_store.set_enabled(schedule_id, enabled)
+    if updated is None:
+        return {
+            "ok": False,
+            "monitor": current["monitor"],
+            "degraded": True,
+            "note": _scheduled_note(store_ok=False, error="could not update the schedule"),
+        }
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"no scheduled monitor '{schedule_id}'")
+    return _scheduled_state(schedule_id)
+
+
+@app.post("/monitors/scheduled/{schedule_id}/enable", dependencies=[Depends(_require_auth)])
+def enable_scheduled_monitor(schedule_id: int) -> dict:
+    return _set_scheduled_enabled(schedule_id, True)
+
+
+@app.post("/monitors/scheduled/{schedule_id}/disable", dependencies=[Depends(_require_auth)])
+def disable_scheduled_monitor(schedule_id: int) -> dict:
+    return _set_scheduled_enabled(schedule_id, False)
+
+
+@app.post("/monitors/scheduled/{schedule_id}/cancel", dependencies=[Depends(_require_auth)])
+def cancel_scheduled_monitor(schedule_id: int) -> dict:
+    """Delete a scheduled monitor. Same store call as the schedule_task tool's
+    cancel — the row is gone, not merely disabled."""
+    current = _scheduled_state(schedule_id)
+    if not current["ok"]:
+        return current
+    deleted = schedule_store.cancel(schedule_id)
+    if deleted:
+        return {"ok": True}
+    snap = schedule_store.schedules_snapshot()
+    if not snap["ok"]:
+        return {
+            "ok": False,
+            "degraded": True,
+            "note": _scheduled_note(store_ok=False, error=snap.get("error")),
+        }
+    still = any(int(row["id"]) == schedule_id for row in snap["schedules"])
+    if still:
+        return {
+            "ok": False,
+            "monitor": current["monitor"],
+            "degraded": True,
+            "note": "could not cancel the scheduled monitor",
+        }
+    return {"ok": True}
+
+
+class CreateMonitorRequest(BaseModel):
+    prompt: str = ""
+    attachments: list[AttachmentMeta] = Field(default_factory=list)
+
+
+# The worker decides manage_watchers vs schedule_task from this text plus the
+# system prompt. It is not a parser — the user's words are passed through
+# unchanged underneath, attachments included via the same augment_query /ask uses.
+_CREATE_MONITOR_PREAMBLE = (
+    "Set up the monitor described below. Use your existing tools: "
+    "manage_watchers when it should fire the moment something happens, "
+    "or schedule_task when it should run on a clock. Do not edit the database "
+    "by hand. When it exists, report its id and whether it is a watcher or a schedule.\n\n"
+    "The user's request:\n"
+)
+
+
+@app.post("/monitors/create", dependencies=[Depends(_require_auth)])
+def create_monitor(payload: CreateMonitorRequest) -> dict:
+    """Hand a plain-English monitor request to a background worker.
+
+    The worker is a normal agent run (the same ``runner.dispatch`` path /ask's
+    manager uses for heavy work) with manage_watchers and schedule_task, so
+    aanya's own tooling decides which kind to create. The response is the
+    task id the desktop already polls via GET /tasks/{id}. source_kind stays
+    ``task`` — a create is not itself a watcher or schedule run, and those
+    stay hidden from the conversation task list.
+    """
+    from .attachments import augment_query
+
+    prompt = augment_query(payload.prompt, [a.model_dump() for a in payload.attachments])
+    if not prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt or attachments required")
+    title_src = " ".join((payload.prompt or "Create a monitor").split())
+    title = title_src if len(title_src) <= 80 else title_src[:77] + "..."
+    task = task_runner.dispatch(
+        title=title,
+        request=_CREATE_MONITOR_PREAMBLE + prompt,
+        voice=False,
+        source_kind="task",
+    )
+    return {
+        "ok": True,
+        "task_id": task.id,
+        "status": task.status.value,
+        "task": task.summary(),
+    }
+
+
+@app.post("/monitors/{monitor_id}/start", dependencies=[Depends(_require_auth)])
+def start_monitor(monitor_id: int) -> dict:
+    """Resume a watcher. Already-running is success, with the daemon's own
+    "already running" message attached — not an error."""
+    return _mutate_watcher(monitor_id, "POST", f"/watchers/{monitor_id}/start")
+
+
+@app.post("/monitors/{monitor_id}/stop", dependencies=[Depends(_require_auth)])
+def stop_monitor(monitor_id: int) -> dict:
+    """Pause a watcher. Its config stays; start resumes it."""
+    return _mutate_watcher(monitor_id, "POST", f"/watchers/{monitor_id}/stop")
+
+
+@app.post("/monitors/{monitor_id}/remove", dependencies=[Depends(_require_auth)])
+def remove_monitor(monitor_id: int) -> dict:
+    """Delete a watcher (manager().remove). Unknown id is 404."""
+    current = _watcher_state(monitor_id)
+    if not current["ok"]:
+        return current
+    from .tools.watchers import call_daemon
+
+    result = call_daemon("DELETE", f"/watchers/{monitor_id}")
+    if result.get("error"):
+        if result.get("status") == 404:
+            raise HTTPException(status_code=404, detail=str(result["error"]))
+        return {
+            "ok": False,
+            "monitor": current["monitor"],
+            "degraded": True,
+            "note": str(result["error"]),
+        }
+    return {"ok": True}
 
 
 def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
