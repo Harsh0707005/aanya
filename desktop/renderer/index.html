@@ -263,6 +263,14 @@
         </label>
       </div>
       <p class="hint" id="set-voice-notch-hint"></p>
+      <label for="set-dev-mode">Developer mode</label>
+      <div class="row">
+        <label class="switch" for="set-dev-mode">
+          <input type="checkbox" id="set-dev-mode">
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </div>
+      <p class="hint" id="set-dev-mode-hint">Shows the Live activity tab.</p>
       <div class="actions">
         <button type="button" id="set-cancel">Cancel</button>
         <button type="button" class="primary" id="set-save">Save</button>
@@ -360,5 +368,9 @@
   <script src="sidebars.js"></script>
   <script src="office.js"></script>
   <script src="app.js"></script>
+  <!-- monitors.js is a mount hook for another worker's widget. A missing or
+       failing external script cannot abort app.js (already run) and carries
+       no inline code, so it is non-fatal to boot. -->
+  <script src="monitors.js"></script>
 </body>
 </html>

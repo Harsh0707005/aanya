@@ -895,7 +895,7 @@ function registerIpc() {
     const allowed = [
       'theme', 'fontSize', 'sidebarOpen',
       'activityOpen', 'sidebarWidth', 'activityWidth', 'lastConversationId', 'mode',
-      'voiceNotch',
+      'voiceNotch', 'devMode',
     ];
     for (const k of Object.keys(patch)) {
       if (!allowed.includes(k)) throw new Error(`unknown field: ${k}`);
@@ -936,6 +936,10 @@ function registerIpc() {
       if (typeof patch.voiceNotch !== 'boolean') throw new Error('voiceNotch must be boolean');
       settings.voiceNotch = patch.voiceNotch;
       try { getNotch().refresh(); } catch { /* best-effort */ }
+    }
+    if (patch.devMode !== undefined) {
+      if (typeof patch.devMode !== 'boolean') throw new Error('devMode must be boolean');
+      settings.devMode = patch.devMode;
     }
     persistSettings();
     return settingsForRenderer();

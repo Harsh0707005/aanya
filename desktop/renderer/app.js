@@ -45,6 +45,9 @@
     liveLines: [],
     cmdLog: { scope: null, streamId: null, seq: 0, ids: new Set(), note: '', gotRows: false },
     tasks: new Map(), // id -> summary
+    // True once a snapshot or a successful GET /tasks has filled the map.
+    // Opening the Tasks tab after that only re-renders — it does not refetch.
+    tasksHydrated: false,
     // taskId -> conversationId, learned from any event that names both.
     // Authoritative regardless of which process/session first created that
     // LOCAL task id — local ids (t1, t2, ...) reset and collide across a
@@ -403,6 +406,16 @@
     // AANYA_DEV_LOGS is env-driven (surfaced via settingsGet); refresh the
     // Live chrome if the flag flipped between reloads of settings.
     if (typeof renderScopeBar === 'function') renderScopeBar();
+    applyDevMode(!!s.devMode);
+  }
+
+  // devMode is a persisted user setting that decides whether the Live tab
+  // exists. settingsSet does not touch the DOM, so this has to.
+  function applyDevMode(on) {
+    const tab = $('#tab-live');
+    if (tab) tab.hidden = !on;
+    if (!on && state.activityTab === 'live') setActivityTab('tasks');
+    else if ($('#activity-tasks')) renderTasks();
   }
 
   function initOffice(s) {
@@ -854,7 +867,12 @@
       // socket dropped (and whose terminal event we therefore missed) can
       // clear itself from the fresh snapshot that follows.
       if (s.state === 'open' || s.state === 'connected') {
+        // Socket is healthy again: drop any safety-net timer and take one
+        // snapshot of /tasks (a reconnect is one of the three allowed fetches).
+        clearProcessingSafetyNet();
         reconcileProcessing().catch(() => {});
+      } else if (state.processing || conversationIsBusy(state.currentId)) {
+        armProcessingSafetyNet();
       }
     });
     window.aanya.onWsEvent((ev) => handleWsEvent(ev));
@@ -1436,7 +1454,10 @@
       state.listError = null;
       state.moreError = false;
       setAuthRejected(false);
-      renderConvoList(); // also clears the stale-list banner
+      // Reset rebuilds the whole list. A further page only appends, so the
+      // scroll position (and every already-rendered row) stays put.
+      if (reset || state.filter) renderConvoList();
+      else appendConvoRows(rows);
       // A successful call proves the backend answers; don't leave a "can't
       // reach" state up until main's next poll. The health edge that follows
       // also refreshes whatever else went stale.
@@ -1453,8 +1474,15 @@
         };
       } else {
         state.moreError = true;
+        const list = $('#convo-list');
+        if (state.filter || !list || !list.querySelector('.convo-item')) renderConvoList();
+        else {
+          const prevScroll = list.scrollTop;
+          placeConvoSentinel(list);
+          list.scrollTop = prevScroll;
+        }
       }
-      renderConvoList();
+      if (reset) renderConvoList();
       if (err.kind === 'auth') showBanner('auth', err.message, 'OK');
       // The list/notice already say so; make the health state catch up with
       // the failure instead of stacking a second "can't reach" banner on top.
@@ -1549,21 +1577,57 @@
       }
       list.appendChild(convoRow(c));
     }
-    if (state.hasMore && !state.filter) {
-      const s = document.createElement('div');
-      s.className = 'convo-sentinel';
-      if (state.moreError) {
-        s.innerHTML = `Couldn’t load more · <button type="button" class="sentinel-retry">Retry</button>`;
-        s.querySelector('.sentinel-retry').addEventListener('click', () => {
-          state.moreError = false;
-          renderConvoList();
-          loadConversations(false);
-        });
-      } else {
+    placeConvoSentinel(list);
+  }
+
+  // Trailing "load more" row. Shared by the full rebuild and the append path
+  // so a failed page still offers Retry without redrawing the rows above it.
+  function placeConvoSentinel(list) {
+    const existing = list.querySelector('.convo-sentinel');
+    if (existing) existing.remove();
+    if (!(state.hasMore && !state.filter)) return;
+    const s = document.createElement('div');
+    s.className = 'convo-sentinel';
+    if (state.moreError) {
+      s.innerHTML = `Couldn’t load more · <button type="button" class="sentinel-retry">Retry</button>`;
+      s.querySelector('.sentinel-retry').addEventListener('click', () => {
+        state.moreError = false;
         s.textContent = 'Loading more…';
-      }
-      list.appendChild(s);
+        loadConversations(false);
+      });
+    } else {
+      s.textContent = 'Loading more…';
     }
+    list.appendChild(s);
+  }
+
+  // Append only the page just fetched. Day headers continue from the last
+  // group already on screen, and scrollTop is restored so the list doesn't jump.
+  function appendConvoRows(newRows) {
+    const list = $('#convo-list');
+    if (!list || state.filter || !list.querySelector('.convo-item')) {
+      renderConvoList();
+      return;
+    }
+    const prevScroll = list.scrollTop;
+    let lastGroup = null;
+    const groups = list.querySelectorAll('.convo-group');
+    if (groups.length) lastGroup = groups[groups.length - 1].textContent;
+    const sentinel = list.querySelector('.convo-sentinel');
+    if (sentinel) sentinel.remove();
+    for (const c of newRows) {
+      const g = convoGroup(c.updated_at);
+      if (g !== lastGroup) {
+        const h = document.createElement('div');
+        h.className = 'convo-group';
+        h.textContent = g;
+        list.appendChild(h);
+        lastGroup = g;
+      }
+      list.appendChild(convoRow(c));
+    }
+    placeConvoSentinel(list);
+    list.scrollTop = prevScroll;
   }
 
   function convoGroup(iso) {
@@ -1811,10 +1875,14 @@
       }
       renderTasks();
       _reattachLiveStreams(id);
+      _reattachLiveTasks(id);
       // Reconcile against the live task list: a fromHistory 'running' phantom
       // or a leaked server processing flag must not keep the header lit when
       // nothing is actually running for this conversation.
       await reconcileProcessing();
+      // reconcileProcessing may have refreshed statuses; re-attach again so
+      // chips match the live entries, not the pre-fetch copies.
+      if (state.viewToken === requestToken && state.currentId === id) _reattachLiveTasks(id);
     } catch (err) {
       if (state.viewToken !== requestToken || state.currentId !== id) return;
       if (err && err.kind === 'auth') setAuthRejected(true);
@@ -1850,6 +1918,29 @@
       if (stream.conversationId === conversationId && !stream.answered) {
         stream.messageEl = last;
       }
+    }
+  }
+
+  function _reattachLiveTasks(id) {
+    // History seeding only paints fromHistory phantoms (no Cancel, "(last
+    // known)"). A genuinely live task owned by this conversation — one
+    // refreshTasks / the socket already put in state.tasks — has to be
+    // hooked back onto the last assistant bubble or switching away and
+    // back drops its chip. fromHistory entries are left alone.
+    const assistants = $$('.msg-assistant');
+    if (!assistants.length) return;
+    const last = assistants[assistants.length - 1];
+    for (const [tid, t] of state.tasks) {
+      if (t.conversation_id !== id) continue;
+      if (t.fromHistory) continue;
+      if (!t.status || isTerminal(t.status)) continue;
+      if (taskBelongsElsewhere(last, tid, t.title)) continue;
+      updateTaskChip(last, {
+        task_id: tid,
+        title: t.title,
+        status: t.status,
+        current_step: t.current_step,
+      });
     }
   }
 
@@ -2862,6 +2953,13 @@
     return !!(state.settings && state.settings.devLogs);
   }
 
+  // Persisted user setting (Settings → Developer mode). Gates whether the
+  // Live tab exists at all. Not the same as isDevLogs(), which is the
+  // env-driven AANYA_DEV_LOGS flag and only changes what Live shows.
+  function isDevMode() {
+    return !!(state.settings && state.settings.devMode);
+  }
+
   function isAdminUser() {
     const a = state.auth || {};
     return !!((a.mode === 'session' || a.mode === 'legacy') && a.user && a.user.is_admin);
@@ -3108,6 +3206,7 @@
   }
 
   function setActivityTab(tab) {
+    if (tab === 'live' && !isDevMode()) tab = 'tasks';
     state.activityTab = tab;
     $('#tab-live').classList.toggle('active', tab === 'live');
     $('#tab-tasks').classList.toggle('active', tab === 'tasks');
@@ -3125,7 +3224,7 @@
       state.activityUnread = 0;
       updateActivityBadge();
     }
-    if (tab === 'tasks') refreshTasks();
+    if (tab === 'tasks') ensureTasksHydrated();
     if (tab === 'files') AanyaFiles.refresh();
   }
 
@@ -3139,14 +3238,24 @@
     }
   }
 
+  async function ensureTasksHydrated() {
+    if (state.tasksHydrated) {
+      renderTasks();
+      syncProcessingLabel();
+      return;
+    }
+    await refreshTasks();
+  }
+
   async function refreshTasks() {
     try {
       const data = await api('GET', '/tasks');
       for (const t of data.tasks || []) {
         state.tasks.set(normalizeTaskId(t.id), t);
       }
+      state.tasksHydrated = true;
     } catch {
-      /* ignore */
+      /* ignore — leave tasksHydrated false so a later open can retry */
     }
     renderTasks();
     syncProcessingLabel();
@@ -3154,19 +3263,37 @@
 
   function renderTasks() {
     const box = $('#activity-tasks');
-    box.innerHTML = '';
+    if (!box) return;
+    const prevScroll = box.scrollTop;
     const list = [...state.tasks.values()].sort((a, b) => {
       const ae = a.elapsed_seconds || 0;
       const be = b.elapsed_seconds || 0;
       return be - ae;
     });
     if (!list.length) {
-      box.innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
+      if (!box.querySelector('.activity-empty')) {
+        box.innerHTML = activityEmpty('No tasks right now', 'Background work will appear here while it runs.', 'office');
+      }
       return;
     }
+    const empty = box.querySelector('.activity-empty');
+    if (empty) empty.remove();
+    const keep = new Set();
     for (const t of list) {
-      box.appendChild(taskCardEl(t));
+      const id = normalizeTaskId(t.id || t.task_id);
+      if (!id) continue;
+      keep.add(id);
+      let card = box.querySelector('.task-card[data-task-id="' + CSS.escape(id) + '"]');
+      if (card) updateTaskCard(card, t);
+      else card = taskCardEl(t);
+      // Appending an existing node moves it, so .open, scroll, and the
+      // head's click listener survive.
+      box.appendChild(card);
     }
+    for (const card of [...box.querySelectorAll('.task-card')]) {
+      if (!keep.has(card.dataset.taskId)) card.remove();
+    }
+    box.scrollTop = prevScroll;
   }
 
   function taskCardEl(t) {
@@ -3174,6 +3301,24 @@
     const card = document.createElement('div');
     card.className = 'task-card';
     card.dataset.taskId = id;
+    card.innerHTML =
+      `<button type="button" class="task-card-head">` +
+      `<span class="tc-title"></span>` +
+      `<span class="status-pill"></span>` +
+      `</button>` +
+      `<div class="task-card-body"></div>`;
+    card.querySelector('.task-card-head').addEventListener('click', () => {
+      card.classList.toggle('open');
+    });
+    updateTaskCard(card, t);
+    return card;
+  }
+
+  function updateTaskCard(card, t) {
+    card._task = t;
+    const id = card.dataset.taskId || normalizeTaskId(t.id || t.task_id);
+    const titleEl = card.querySelector('.tc-title');
+    if (titleEl) titleEl.textContent = t.title || id;
     const status = (t.status || '').toLowerCase();
     // A card seeded from persisted history (loadMessages) is only the last
     // status a conversation happened to record — the "t12" and "Create a new
@@ -3183,47 +3328,138 @@
     // task the brain isn't running is meaningless, and that button is what
     // made the phantom look live and actionable.
     const provisional = !!t.fromHistory;
-    card.innerHTML =
-      `<button type="button" class="task-card-head">` +
-      `<span class="tc-title">${escapeHtml(t.title || id)}</span>` +
-      `<span class="status-pill ${escapeHtml(status)}">${escapeHtml((status || '?') + (provisional ? ' (last known)' : ''))}</span>` +
-      `</button>` +
-      `<div class="task-card-body">` +
-      (t.current_step ? `<div class="tc-step">${escapeHtml(stripAnsi(t.current_step))}</div>` : '') +
-      `<div class="tc-log"></div>` +
-      (!isTerminal(status) && !provisional
-        ? `<button type="button" class="cancel-btn">Cancel</button>`
-        : '') +
-      `</div>`;
-    card.querySelector('.task-card-head').addEventListener('click', () => {
-      card.classList.toggle('open');
-    });
-    const log = card.querySelector('.tc-log');
-    const acts = t.recent_activity || [];
-    for (const a of acts.slice(-20)) {
-      const d = document.createElement('div');
-      d.className = 'log-line';
-      d.textContent = stripAnsi(typeof a === 'string' ? a : (a.message || ''));
-      log.appendChild(d);
+    const pill = card.querySelector('.status-pill');
+    if (pill) {
+      pill.className = 'status-pill' + (status ? ' ' + status : '');
+      pill.textContent = (status || '?') + (provisional ? ' (last known)' : '');
     }
-    const cancel = card.querySelector('.cancel-btn');
-    if (cancel) {
-      cancel.addEventListener('click', async () => {
-        const ok = await confirmDialog(
-          'Cancel task?',
-          `Cancel “${t.title || id}”?`,
-          'Cancel task'
-        );
-        if (!ok) return;
-        try {
-          await api('POST', `/tasks/${id}/cancel`);
-          toast('Cancel requested');
-        } catch (err) {
-          toast(err.message || 'Cancel failed');
-        }
-      });
+    const body = card.querySelector('.task-card-body');
+    if (!body) return;
+    if (isDevMode()) fillDevTaskBody(card, body, t);
+    else fillPlainTaskBody(body, t, id);
+    const wantCancel = !isTerminal(status) && !provisional;
+    let cancel = body.querySelector('.cancel-btn');
+    if (wantCancel && !cancel) {
+      cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'cancel-btn';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', () => cancelTaskFromCard(card));
+      body.appendChild(cancel);
+    } else if (!wantCancel && cancel) {
+      cancel.remove();
     }
-    return card;
+  }
+
+  function fillDevTaskBody(card, body, t) {
+    const desc = body.querySelector('.tc-desc');
+    if (desc) desc.remove();
+    const stepText = t.current_step ? stripAnsi(t.current_step) : '';
+    let step = body.querySelector('.tc-step');
+    if (stepText) {
+      if (!step) {
+        step = document.createElement('div');
+        step.className = 'tc-step';
+        body.insertBefore(step, body.firstChild);
+      }
+      if (step.textContent !== stepText) step.textContent = stepText;
+    } else if (step) {
+      step.remove();
+    }
+    let log = body.querySelector('.tc-log');
+    if (!log) {
+      log = document.createElement('div');
+      log.className = 'tc-log';
+      const cancel = body.querySelector('.cancel-btn');
+      if (cancel) body.insertBefore(log, cancel);
+      else body.appendChild(log);
+      card._logCount = -1;
+    }
+    const acts = (t.recent_activity || []).slice(-20);
+    if (card._viewMode !== 'dev' || card._logCount !== acts.length) {
+      log.replaceChildren();
+      for (const a of acts) {
+        const d = document.createElement('div');
+        d.className = 'log-line';
+        d.textContent = stripAnsi(typeof a === 'string' ? a : (a.message || ''));
+        log.appendChild(d);
+      }
+      card._logCount = acts.length;
+    }
+    card._viewMode = 'dev';
+  }
+
+  function fillPlainTaskBody(body, t, id) {
+    const step = body.querySelector('.tc-step');
+    if (step) step.remove();
+    const log = body.querySelector('.tc-log');
+    if (log) log.remove();
+    const card = body.parentElement;
+    if (card) {
+      card._logCount = -1;
+      card._viewMode = 'plain';
+    }
+    let desc = body.querySelector('.tc-desc');
+    if (!desc) {
+      desc = document.createElement('div');
+      desc.className = 'tc-desc';
+      const cancel = body.querySelector('.cancel-btn');
+      if (cancel) body.insertBefore(desc, cancel);
+      else body.appendChild(desc);
+    }
+    desc.replaceChildren();
+    const title = String(t.title || id || 'this work').trim();
+    const about = document.createElement('div');
+    about.className = 'tc-desc-about';
+    about.textContent = 'About ' + title + '.';
+    desc.appendChild(about);
+    const status = (t.status || 'unknown').toLowerCase();
+    const statusLine = document.createElement('div');
+    statusLine.className = 'tc-desc-meta';
+    statusLine.textContent = 'Status: ' + status + (t.fromHistory ? ' (last known)' : '');
+    desc.appendChild(statusLine);
+    if (t.error) {
+      const line = document.createElement('div');
+      line.className = 'tc-desc-meta';
+      line.textContent = String(t.error);
+      desc.appendChild(line);
+    } else if (isTerminal(status)) {
+      if (t.result) {
+        const line = document.createElement('div');
+        line.className = 'tc-desc-meta';
+        const text = String(t.result).trim();
+        line.textContent = text.length > 500 ? text.slice(0, 500) + '…' : text;
+        desc.appendChild(line);
+      }
+    } else {
+      const working = document.createElement('div');
+      working.className = 'tc-desc-meta';
+      working.textContent = 'Still working.';
+      desc.appendChild(working);
+      if (t.current_step) {
+        const now = document.createElement('div');
+        now.className = 'tc-desc-meta';
+        now.textContent = 'Right now: ' + stripAnsi(t.current_step);
+        desc.appendChild(now);
+      }
+    }
+  }
+
+  async function cancelTaskFromCard(card) {
+    const id = card.dataset.taskId;
+    const t = card._task || {};
+    const ok = await confirmDialog(
+      'Cancel task?',
+      `Cancel “${t.title || id}”?`,
+      'Cancel task'
+    );
+    if (!ok) return;
+    try {
+      await api('POST', `/tasks/${id}/cancel`);
+      toast('Cancel requested');
+    } catch (err) {
+      toast(err.message || 'Cancel failed');
+    }
   }
 
   function taskChipEl(t) {
@@ -3330,29 +3566,39 @@
 
   function syncProcessingLabel() {
     // Never claim aanya is working while we can't reach her: the label (and the
-    // 4s reconcile poll behind it) is forced off, and comes back through the
+    // safety-net reconcile behind it) is forced off, and comes back through the
     // normal reconcile the moment the connection state returns to 'ok'.
     const busy = computeConnState() === 'ok' && conversationIsBusy(state.currentId);
     state.processing = busy;
     const el = $('#processing-label');
     if (el) el.classList.toggle('show', busy);
     updateSendEnabled();
-    // While the label is lit, keep reconciling against GET /tasks so a missed
-    // terminal WS event (brain reload mid-task) cannot leave it stuck.
-    if (busy) ensureProcessingReconcile();
-    else stopProcessingReconcile();
+    // While the label is lit and the socket is down, arm a one-shot GET /tasks
+    // so a missed terminal event cannot leave it stuck. While the socket is
+    // open, WS events are the source of truth — no timer.
+    if (busy) armProcessingSafetyNet();
+    else clearProcessingSafetyNet();
   }
 
   let _processingReconcileTimer = null;
-  function ensureProcessingReconcile() {
-    if (_processingReconcileTimer) return;
-    _processingReconcileTimer = setInterval(() => {
-      reconcileProcessing().catch(() => {});
-    }, 4000);
+  function socketIsHealthy() {
+    return state.wsState === 'open' || state.wsState === 'connected';
   }
-  function stopProcessingReconcile() {
+  function armProcessingSafetyNet() {
+    // While the socket is healthy, WS events are the single source of truth.
+    if (socketIsHealthy()) {
+      clearProcessingSafetyNet();
+      return;
+    }
+    if (_processingReconcileTimer) return;
+    _processingReconcileTimer = setTimeout(() => {
+      _processingReconcileTimer = null;
+      reconcileProcessing().catch(() => {});
+    }, 5000);
+  }
+  function clearProcessingSafetyNet() {
     if (!_processingReconcileTimer) return;
-    clearInterval(_processingReconcileTimer);
+    clearTimeout(_processingReconcileTimer);
     _processingReconcileTimer = null;
   }
 
@@ -3367,6 +3613,7 @@
         state.tasks.set(tid, { ...prev, ...t, id: tid, fromHistory: false });
         if (t.conversation_id) state.taskOwners.set(tid, t.conversation_id);
       }
+      state.tasksHydrated = true;
       // A non-terminal live entry that the brain no longer lists was orphaned
       // by a restart — mark it interrupted so the label can clear.
       for (const [id, t] of state.tasks) {
@@ -3392,7 +3639,7 @@
       }
       renderTasks();
     } catch {
-      /* ignore — next tick retries */
+      /* ignore — syncProcessingLabel re-arms the safety net if still busy */
     }
     syncProcessingLabel();
   }
@@ -3442,6 +3689,9 @@
         state.tasks.set(tid, t);
         if (t.conversation_id) state.taskOwners.set(tid, t.conversation_id);
       }
+      // A snapshot is the authoritative task list — the client was the stale
+      // one, and this replaces it. No extra GET /tasks.
+      state.tasksHydrated = true;
       // Production: activity_backfill no longer feeds the Live tab.
       // AANYA_DEV_LOGS: restore unified Live (admin-gated lines the server
       // already chose to send — never a client-side authz bypass).
@@ -3464,11 +3714,10 @@
       // Mirror into the on-screen message's thoughts panel — but only when
       // this task is actually known to belong to the conversation on
       // screen (explicitly, via the event's own conversation_id, or via a
-      // previously-learned owner). Without a resolvable owner at all we
-      // still fall through to a same-id DOM match, matching pre-existing
-      // behaviour for events from a server that predates this field.
+      // previously-learned owner). A task with no resolvable owner is not
+      // attached to the conversation on screen.
       const owner = ev.conversation_id || state.taskOwners.get(id);
-      if (!owner || owner === state.currentId) {
+      if (owner && owner === state.currentId) {
         const asst = findAssistantForTask(id);
         if (asst) appendThoughtStep(asst, ev.text || '', ev.task_id);
       }
@@ -3483,6 +3732,7 @@
         t.recent_activity = t.recent_activity || [];
         t.recent_activity.push({ message: stripAnsi(ev.message || '') });
       }
+      if (state.activityTab === 'tasks') renderTasks();
       return;
     }
     if (ev.type === 'task') {
@@ -3493,7 +3743,7 @@
       // (explicit conversation_id OR a previously-learned owner). Missing
       // conversation_id used to skip the whole block — including the label
       // recompute — which is one path that left "aanya is working…" stuck.
-      if (owner === state.currentId || (!owner && state.currentId)) {
+      if (owner && owner === state.currentId) {
         let matched = null;
         for (const asst of $$('.msg-assistant')) {
           if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
@@ -3501,7 +3751,7 @@
             updateTaskChip(asst, ev);
           }
         }
-        if (!matched && (owner === state.currentId || ev.conversation_id === state.currentId)) {
+        if (!matched) {
           // New task for this conversation, not yet attached to any
           // message — the dispatching message is unambiguously the most
           // recent one, UNLESS that slot is already claimed by an
@@ -3639,6 +3889,9 @@
     if (notchCb) notchCb.checked = !!(s && s.voiceNotch);
     fillVoiceNotchHint();
 
+    const devCb = $('#set-dev-mode');
+    if (devCb) devCb.checked = !!(s && s.devMode);
+
     const acct = $('#set-account');
     const auth = state.auth;
     if (auth && auth.mode === 'session' && auth.user) {
@@ -3710,6 +3963,7 @@
       theme: ($('#set-theme button.active') || {}).dataset.theme || 'light',
       fontSize: Number($('#set-font-val').textContent),
       voiceNotch: !!( $('#set-voice-notch') && $('#set-voice-notch').checked ),
+      devMode: !!( $('#set-dev-mode') && $('#set-dev-mode').checked ),
     };
     try {
       const s = await window.aanya.settingsSet(patch);
@@ -3797,7 +4051,7 @@
       if (open) {
         state.activityUnread = 0;
         updateActivityBadge();
-        if (state.activityTab === 'tasks') refreshTasks();
+        if (state.activityTab === 'tasks') ensureTasksHydrated();
       }
     });
   }
@@ -3951,7 +4205,6 @@
           } catch { /* fall through to the loads; they report their own errors */ }
         }
         await Promise.all([loadConversations(true), reloadOpenConversation()]);
-        reconcileProcessing().catch(() => {});
       } finally {
         lastRestoreAt = Date.now();
         restorePromise = null;

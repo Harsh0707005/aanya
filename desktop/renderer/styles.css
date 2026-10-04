@@ -1732,6 +1732,9 @@ kbd {
   text-align: center;
 }
 .tab-count[hidden] { display: none; }
+/* Author `display` on the tab buttons beats the UA [hidden] rule, so an
+   explicit rule is what actually removes the Live tab when dev mode is off. */
+.activity-tabs button[hidden] { display: none !important; }
 .activity-tabs button:hover { color: var(--text); }
 .activity-tabs button.active {
   background: var(--panel);
@@ -1878,6 +1881,11 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.task-card.open .tc-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
 .status-pill {
   display: inline-flex;
   align-items: center;
@@ -1905,6 +1913,15 @@ kbd {
 }
 .task-card.open .task-card-body { display: block; }
 .task-card .tc-step { margin-bottom: 6px; font-family: var(--font-mono); font-size: 11.5px; }
+.task-card .tc-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+.task-card .tc-desc-meta {
+  color: var(--text-faint);
+  margin-top: 4px;
+}
 .task-card .cancel-btn {
   margin-top: 8px;
   padding: 5px 12px;

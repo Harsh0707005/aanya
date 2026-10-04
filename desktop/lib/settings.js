@@ -23,6 +23,10 @@ const DEFAULTS = {
   // Electron-native notch surface over the hardware notch (DMG-shippable;
   // no Python). Off by default — needs the local voice engine socket.
   voiceNotch: false,
+  // User setting: whether the Live activity tab exists at all. Distinct from
+  // the env-driven devLogs flag (AANYA_DEV_LOGS), which only changes what
+  // that tab shows.
+  devMode: false,
   window: { x: undefined, y: undefined, width: 1180, height: 760 },
 };
 
