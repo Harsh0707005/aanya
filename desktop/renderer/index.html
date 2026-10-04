@@ -71,7 +71,7 @@
         <button type="button" id="signin-update" class="update-btn" hidden title="Update available"><span class="update-dot" id="signin-update-dot" hidden></span><span class="update-label">Update</span></button>
       </div>
       <div class="dock-right">
-        <button type="button" id="signin-theme" class="dock-icon-btn" title="Theme" aria-haspopup="menu"></button>
+        <button type="button" id="signin-theme" class="dock-icon-btn" title="Switch to dark theme" aria-label="Switch to dark theme"></button>
         <button type="button" class="dock-link" id="signin-open-settings">Settings</button>
       </div>
     </div>
@@ -111,7 +111,7 @@
           <button type="button" id="btn-update" class="update-btn" hidden title="Update available"><span class="update-dot" id="update-dot" hidden></span><span class="update-label">Update</span></button>
           <span class="tools-spacer"></span>
           <button type="button" id="btn-settings" class="tool-btn" title="Settings (⌘,)"></button>
-          <button type="button" id="btn-theme" class="tool-btn" title="Theme"></button>
+          <button type="button" id="btn-theme" class="tool-btn" title="Switch to dark theme" aria-label="Switch to dark theme"></button>
           <span class="status-dot" id="status-dot" title="Connecting…"></span>
         </div>
       </div>
@@ -221,18 +221,6 @@
     <button type="button" data-action="delete" class="danger">Delete</button>
   </div>
 
-  <div class="theme-menu" id="theme-menu" role="menu" aria-label="Theme">
-    <button type="button" role="menuitemradio" data-theme="light" aria-checked="false">
-      <span class="tm-check" aria-hidden="true"></span><span class="tm-label">Light</span>
-    </button>
-    <button type="button" role="menuitemradio" data-theme="dark" aria-checked="false">
-      <span class="tm-check" aria-hidden="true"></span><span class="tm-label">Dark</span>
-    </button>
-    <button type="button" role="menuitemradio" data-theme="system" aria-checked="false">
-      <span class="tm-check" aria-hidden="true"></span><span class="tm-label">System (auto)</span>
-    </button>
-  </div>
-
   <div class="modal-backdrop" id="settings-modal">
     <div class="modal" role="dialog" aria-labelledby="settings-title">
       <h2 id="settings-title">Settings</h2>
@@ -246,10 +234,9 @@
         <button type="button" id="set-signout" class="ghost-btn">Sign out</button>
       </div>
       <label>Theme</label>
-      <div class="seg" id="set-theme">
-        <button type="button" data-theme="dark">Dark</button>
-        <button type="button" data-theme="light">Light</button>
-        <button type="button" data-theme="system">System</button>
+      <div class="seg" id="set-theme" role="group" aria-label="Theme">
+        <button type="button" data-theme="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme="light" aria-pressed="true">Light</button>
       </div>
       <label for="set-font">Chat font size</label>
       <div class="row">

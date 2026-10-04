@@ -2040,9 +2040,8 @@ kbd {
 }
 .task-card .cancel-btn:hover { background: var(--danger-soft); }
 
-/* Context / theme menus */
-.ctx-menu,
-.theme-menu {
+/* Context menu */
+.ctx-menu {
   position: fixed;
   z-index: 3100;
   min-width: 168px;
@@ -2053,7 +2052,7 @@ kbd {
   padding: 5px;
   display: none;
 }
-.ctx-menu.open, .theme-menu.open { display: block; animation: pop-in .14s var(--ease); }
+.ctx-menu.open { display: block; animation: pop-in .14s var(--ease); }
 .ctx-menu button {
   display: block;
   width: 100%;
@@ -2066,21 +2065,6 @@ kbd {
 .ctx-menu button:hover { background: var(--panel-2); }
 .ctx-menu button.danger { color: var(--danger); }
 .ctx-menu button.danger:hover { background: var(--danger-soft); }
-.theme-menu button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  text-align: left;
-  padding: 8px 12px 8px 8px;
-  border-radius: 8px;
-  font-size: 13px;
-  color: var(--text-dim);
-}
-.theme-menu button:hover { background: var(--panel-2); color: var(--text); }
-.theme-menu button.selected { color: var(--text); font-weight: 550; }
-.theme-menu .tm-check { display: inline-block; width: 1em; flex-shrink: 0; text-align: center; color: var(--brand-ink); }
-.theme-menu button.selected .tm-check::before { content: '✓'; }
 
 /* Modal / dialog */
 .modal-backdrop {

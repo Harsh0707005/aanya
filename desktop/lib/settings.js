@@ -34,19 +34,33 @@ function settingsPath(userDataPath) {
   return path.join(userDataPath, 'settings.json');
 }
 
-function load(userDataPath) {
+function load(userDataPath, opts) {
   const file = settingsPath(userDataPath);
+  let parsed = null;
   try {
     const raw = fs.readFileSync(file, 'utf8');
-    const parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && parsed.layoutVersion === undefined) {
       delete parsed.sidebarWidth;
       delete parsed.activityWidth;
     }
-    return { ...DEFAULTS, ...parsed, window: { ...DEFAULTS.window, ...(parsed.window || {}) } };
   } catch {
-    return { ...DEFAULTS, window: { ...DEFAULTS.window } };
+    parsed = null;
   }
+  const merged = {
+    ...DEFAULTS,
+    ...(parsed && typeof parsed === 'object' ? parsed : {}),
+    window: { ...DEFAULTS.window, ...((parsed && parsed.window) || {}) },
+  };
+  // 'system' (and anything else outside light|dark) is retired. Resolve it
+  // once to a concrete theme. preferDark is the OS appearance at migration
+  // time — main.js passes nativeTheme.shouldUseDarkColors. Callers that
+  // don't know it get light, matching DEFAULTS.
+  if (merged.theme !== 'light' && merged.theme !== 'dark') {
+    merged.theme = opts && opts.preferDark ? 'dark' : 'light';
+    merged.__themeMigrated = true;
+  }
+  return merged;
 }
 
 function save(userDataPath, settings) {

@@ -10,7 +10,6 @@
     settings: null,
     auth: null, // { mode, user, reachable, persisted, serverUrl }
     appBooted: false,
-    effectiveTheme: 'light',
     conversations: [],
     total: 0,
     hasMore: false,
@@ -141,7 +140,6 @@
 
     const auth = await window.aanya.authStatus();
     await applyAuthStatus(auth);
-    syncThemeMenuSelection();
 
     wireUpdateUi();
   }
@@ -311,7 +309,7 @@
     $('#signin-open-settings').addEventListener('click', () => openSettings());
     $('#signin-theme').addEventListener('click', (e) => {
       e.stopPropagation();
-      openThemeMenu($('#signin-theme'));
+      toggleTheme();
     });
   }
 
@@ -443,9 +441,53 @@
     if (s.mode === 'office') toggleOffice(true);
   }
 
+  function concreteTheme(theme) {
+    return theme === 'dark' ? 'dark' : 'light';
+  }
+
+  function themeToggleLabel(theme) {
+    return theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+  }
+
+  function syncThemeToggleUi(theme) {
+    const label = themeToggleLabel(theme);
+    for (const id of ['#btn-theme', '#signin-theme']) {
+      const el = $(id);
+      if (!el) continue;
+      el.title = label;
+      el.setAttribute('aria-label', label);
+      el.removeAttribute('aria-haspopup');
+      el.removeAttribute('aria-expanded');
+    }
+    $$('#set-theme button').forEach((b) => {
+      const on = b.dataset.theme === theme;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+
   function applyTheme(theme) {
-    const effective = theme === 'system' ? state.effectiveTheme : (theme || 'light');
-    document.documentElement.setAttribute('data-theme', effective === 'light' ? 'light' : 'dark');
+    const concrete = concreteTheme(theme);
+    document.documentElement.setAttribute('data-theme', concrete);
+    syncThemeToggleUi(concrete);
+  }
+
+  async function setTheme(theme) {
+    const concrete = concreteTheme(theme);
+    const prev = concreteTheme(document.documentElement.getAttribute('data-theme'));
+    applyTheme(concrete);
+    try {
+      const s = await window.aanya.settingsSet({ theme: concrete });
+      applySettings(s);
+    } catch (err) {
+      applyTheme(prev);
+      toast((err && err.message) || 'Could not change theme');
+    }
+  }
+
+  function toggleTheme() {
+    const cur = concreteTheme(document.documentElement.getAttribute('data-theme'));
+    return setTheme(cur === 'dark' ? 'light' : 'dark');
   }
 
 
@@ -663,7 +705,6 @@
     clearTimeout(profilePop.closeTimer);
     // Only one floating surface at a time.
     closeCtxMenu();
-    closeThemeMenu();
     if (state.updatePanelOpen) closeUpdatePanel();
     if (profilePop.anchor && profilePop.anchor !== anchor) {
       profilePop.anchor.setAttribute('aria-expanded', 'false');
@@ -730,7 +771,7 @@
     $('#btn-settings').addEventListener('click', () => openSettings());
     $('#btn-theme').addEventListener('click', (e) => {
       e.stopPropagation();
-      openThemeMenu($('#btn-theme'));
+      toggleTheme();
     });
     $('#btn-activity').addEventListener('click', () => toggleActivity());
     $('#btn-office').addEventListener('click', () => toggleOffice());
@@ -812,13 +853,6 @@
     $('#messages-inner').addEventListener('click', onMessagesClick);
     document.addEventListener('click', (e) => {
       if (!$('#ctx-menu').contains(e.target)) closeCtxMenu();
-      const tm = $('#theme-menu');
-      if (tm.classList.contains('open')
-          && !tm.contains(e.target)
-          && e.target !== tm._anchor
-          && !(tm._anchor && tm._anchor.contains(e.target))) {
-        closeThemeMenu();
-      }
     });
 
     // Settings modal
@@ -829,22 +863,12 @@
       await doSignOut();
     });
     $$('#set-theme button').forEach((b) => {
-      b.addEventListener('click', () => {
-        $$('#set-theme button').forEach((x) => x.classList.remove('active'));
-        b.classList.add('active');
-      });
+      b.addEventListener('click', () => setTheme(b.dataset.theme));
     });
     $('#font-dec').addEventListener('click', () => bumpFont(-1));
     $('#font-inc').addEventListener('click', () => bumpFont(1));
     $('#settings-modal').addEventListener('click', (e) => {
       if (e.target === $('#settings-modal')) closeSettings();
-    });
-
-    $('#theme-menu').addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-theme]');
-      if (!btn) return;
-      e.stopPropagation();
-      pickTheme(btn.dataset.theme);
     });
 
     $('#confirm-cancel').addEventListener('click', () => closeConfirm(false));
@@ -911,8 +935,8 @@
     });
     window.aanya.onServerHealth((h) => handleHealth(h));
     window.aanya.onThemeEffective((p) => {
-      state.effectiveTheme = p.effective;
-      if (state.settings && state.settings.theme === 'system') applyTheme('system');
+      const next = p && p.effective;
+      if (next === 'light' || next === 'dark') applyTheme(next);
     });
     window.aanya.onMenuAction((action) => handleMenu(action));
     window.aanya.onSettingsChanged((s) => applySettings(s));
@@ -963,7 +987,6 @@
         if ($('#settings-modal').classList.contains('open')) { closeSettings(); return; }
         if ($('#confirm-modal').classList.contains('open')) { closeConfirm(false); return; }
         if ($('#prompt-modal').classList.contains('open')) { closePrompt(null); return; }
-        if ($('#theme-menu').classList.contains('open')) { closeThemeMenu(); return; }
         if (state.updatePanelOpen) { closeUpdatePanel(); return; }
         closeCtxMenu();
       }
@@ -4275,10 +4298,8 @@
   }
 
   function openSettings() {
-    const s = state.settings;
-    $$('#set-theme button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.theme === s.theme);
-    });
+    const s = state.settings || {};
+    applyTheme(s.theme);
     $('#set-font-val').textContent = String(s.fontSize || 15);
 
     const notchCb = $('#set-voice-notch');
@@ -4355,8 +4376,9 @@
   }
 
   async function saveSettings() {
+    const activeThemeBtn = $('#set-theme button.active');
     const patch = {
-      theme: ($('#set-theme button.active') || {}).dataset.theme || 'light',
+      theme: concreteTheme(activeThemeBtn && activeThemeBtn.dataset.theme),
       fontSize: Number($('#set-font-val').textContent),
       voiceNotch: !!( $('#set-voice-notch') && $('#set-voice-notch').checked ),
       devMode: !!( $('#set-dev-mode') && $('#set-dev-mode').checked ),
@@ -4371,57 +4393,6 @@
       fillVoiceNotchHint();
       toast(err.message || 'Save failed');
     }
-  }
-
-  const THEME_LABELS = { light: 'Light', dark: 'Dark', system: 'System (auto)' };
-
-  function syncThemeMenuSelection() {
-    const cur = (state.settings && state.settings.theme) || 'light';
-    $$('#theme-menu button[data-theme]').forEach((b) => {
-      const on = b.dataset.theme === cur;
-      b.classList.toggle('selected', on);
-      b.setAttribute('aria-checked', on ? 'true' : 'false');
-    });
-  }
-
-  function openThemeMenu(anchorEl) {
-    const menu = $('#theme-menu');
-    if (menu.classList.contains('open') && menu._anchor === anchorEl) {
-      closeThemeMenu();
-      return;
-    }
-    closeCtxMenu();
-    syncThemeMenuSelection();
-    menu._anchor = anchorEl;
-    menu.classList.add('open');
-    // Measure after opening so offsetHeight is accurate.
-    const rect = anchorEl.getBoundingClientRect();
-    const mw = menu.offsetWidth || 160;
-    const mh = menu.offsetHeight || 120;
-    let left = rect.left;
-    let top = rect.top - mh - 6;
-    if (top < 8) top = rect.bottom + 6;
-    if (left + mw > window.innerWidth - 8) left = window.innerWidth - mw - 8;
-    if (left < 8) left = 8;
-    menu.style.left = left + 'px';
-    menu.style.top = top + 'px';
-  }
-
-  function closeThemeMenu() {
-    const menu = $('#theme-menu');
-    menu.classList.remove('open');
-    menu._anchor = null;
-  }
-
-  async function pickTheme(theme) {
-    closeThemeMenu();
-    const s = await window.aanya.settingsSet({ theme });
-    applySettings(s);
-    // Keep the Settings modal's segment control in sync if it's open.
-    $$('#set-theme button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.theme === theme);
-    });
-    toast(`Theme: ${THEME_LABELS[theme] || theme}`);
   }
 
   function toggleSidebar(forceOpen) {

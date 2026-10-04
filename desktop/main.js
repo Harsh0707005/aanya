@@ -142,7 +142,11 @@ function userDataPath() {
 
 function ensureSettings() {
   if (settings) return settings;
-  const existing = settingsLib.load(userDataPath());
+  const existing = settingsLib.load(userDataPath(), {
+    preferDark: nativeTheme.shouldUseDarkColors,
+  });
+  const themeMigrated = !!existing.__themeMigrated;
+  delete existing.__themeMigrated;
   const file = settingsLib.settingsPath(userDataPath());
   const firstRun = !fs.existsSync(file);
   if (firstRun || !existing.token) {
@@ -165,6 +169,9 @@ function ensureSettings() {
     existing.serverUrl = LIVE_SERVER_DEFAULT;
     settingsLib.save(userDataPath(), existing);
   }
+  // Persist a one-time resolution of a retired 'system' (or any other
+  // non-concrete) theme so the next launch does not migrate again.
+  if (themeMigrated) settingsLib.save(userDataPath(), existing);
   settings = existing;
   return settings;
 }
@@ -451,8 +458,11 @@ function bgForTheme(theme) {
 
 function resolveTheme(theme) {
   const t = theme || (settings && settings.theme) || 'light';
-  if (t === 'system') return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
-  return t === 'dark' ? 'dark' : 'light';
+  if (t === 'dark') return 'dark';
+  if (t === 'light') return 'light';
+  // Legacy 'system' (or anything else) must never reach the renderer as
+  // undefined. Map it to whatever the OS is using right now.
+  return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
 }
 
 function emitEffectiveTheme() {
@@ -557,7 +567,7 @@ function createWindow() {
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
-  const theme = (settings && settings.theme) || 'light';
+  const theme = resolveTheme(settings && settings.theme);
   const auth = authManager ? authManager.status() : { mode: 'none' };
   const signedIn = auth.mode === 'session' || auth.mode === 'legacy';
   const emailLabel = (auth.user && (auth.user.email || auth.user.display_name)) || '';
@@ -666,12 +676,6 @@ function buildMenu() {
               checked: theme === 'light',
               click: () => applyThemeSetting('light'),
             },
-            {
-              label: 'System',
-              type: 'radio',
-              checked: theme === 'system',
-              click: () => applyThemeSetting('system'),
-            },
           ],
         },
         { type: 'separator' },
@@ -734,11 +738,12 @@ function buildMenu() {
 }
 
 function applyThemeSetting(theme) {
-  nativeTheme.themeSource = theme;
-  settings.theme = theme;
+  const concrete = resolveTheme(theme);
+  nativeTheme.themeSource = concrete;
+  settings.theme = concrete;
   persistSettings();
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.setBackgroundColor(bgForTheme(theme));
+    mainWindow.setBackgroundColor(bgForTheme(concrete));
   }
   emitEffectiveTheme();
   buildMenu();
@@ -901,8 +906,9 @@ function registerIpc() {
       if (!allowed.includes(k)) throw new Error(`unknown field: ${k}`);
     }
     if (patch.theme !== undefined) {
-      if (!['dark', 'light', 'system'].includes(patch.theme)) throw new Error('bad theme');
+      if (patch.theme !== 'light' && patch.theme !== 'dark') throw new Error('bad theme');
       settings.theme = patch.theme;
+      nativeTheme.themeSource = patch.theme;
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.setBackgroundColor(bgForTheme(settings.theme));
       }
@@ -1654,7 +1660,7 @@ app.whenReady().then(async () => {
     /* ignore */
   }
 
-  nativeTheme.themeSource = (settings && settings.theme) || 'light';
+  nativeTheme.themeSource = resolveTheme(settings && settings.theme);
   if (process.platform === 'darwin' && fs.existsSync(ICON_PATH)) {
     try {
       app.dock.setIcon(ICON_PATH);
@@ -1711,14 +1717,6 @@ app.whenReady().then(async () => {
     updater = null;
   }
 
-  nativeTheme.on('updated', () => {
-    if (settings && settings.theme === 'system') {
-      emitEffectiveTheme();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.setBackgroundColor(bgForTheme('system'));
-      }
-    }
-  });
 });
 
 app.on('window-all-closed', () => {
