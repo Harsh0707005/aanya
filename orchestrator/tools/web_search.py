@@ -1,4 +1,4 @@
-"""Search the web using SerpAPI."""
+"""Search the web: Grok live search, then SerpAPI, then the HTML/browser chain."""
 
 from __future__ import annotations
 
@@ -14,10 +14,17 @@ from .base import Tool
 from .registry import register
 
 _SERPAPI_URL = "https://serpapi.com/search.json"
+_GROK_RESPONSES_URL = "https://api.x.ai/v1/responses"
+_GROK_SEARCH_MODEL = "grok-4.7"
+_GROK_SEARCH_TIMEOUT = 90
 _MAX_RESULTS = 100
 _DEFAULT_NUM_RESULTS = 10
 _DEFAULT_GOOGLE_DOMAIN = "google.com"
 _DEFAULT_LANGUAGE = "en"
+_SNIPPET_CHARS = 500
+_MD_LINK = re.compile(
+    r"!\[([^\]]*)\]\((https?://[^)\s]+)\)|\[([^\]]*)\]\((https?://[^)\s]+)\)"
+)
 
 
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
@@ -204,6 +211,183 @@ def _fallback_search(q: str, num: int, why: str) -> str:
     return "error: every search engine failed — " + "; ".join(errors)
 
 
+def _normalize_num(num_results) -> int:
+    try:
+        num = int(num_results)
+    except (TypeError, ValueError):
+        num = _DEFAULT_NUM_RESULTS
+    return max(1, min(num, _MAX_RESULTS))
+
+
+def _citation_title(url: str, title: str | None) -> str:
+    text = (title or "").strip()
+    # A bare citation number, or a title that is just the URL, is not a label.
+    if (
+        text
+        and not re.fullmatch(r"\d+", text)
+        and text.rstrip("/") != url.rstrip("/")
+        and not text.startswith(("http://", "https://"))
+    ):
+        return text
+    host = urllib.parse.urlparse(url).netloc
+    if host.startswith("www."):
+        host = host[4:]
+    return host or url
+
+
+def _remember_link(found: dict[str, str], order: list[str], url: str, title: str | None) -> None:
+    link = (url or "").strip()
+    if not link.startswith(("http://", "https://")):
+        return
+    nice = _citation_title(link, title)
+    if link not in found:
+        order.append(link)
+        found[link] = nice
+        return
+    host_only = _citation_title(link, None)
+    if found[link] == host_only and nice != host_only:
+        found[link] = nice
+
+
+def _grok_payload_to_results(data: dict, num: int) -> list[dict]:
+    """Map a Responses API web_search payload onto title/snippet/link rows.
+
+    Sources are the inline url_citation annotations, markdown links in the
+    answer (including [[n]](url)), and the top-level citations URL list.
+    A row is only emitted when it has a non-empty http(s) link.
+    """
+    if not isinstance(data, dict):
+        return []
+    found: dict[str, str] = {}
+    order: list[str] = []
+    texts: list[str] = []
+
+    def take_text(value) -> None:
+        if isinstance(value, str) and value.strip():
+            texts.append(value)
+
+    for item in data.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            take_text(content)
+            continue
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in (None, "output_text", "text"):
+                take_text(block.get("text"))
+            for ann in block.get("annotations") or []:
+                if isinstance(ann, dict):
+                    _remember_link(found, order, str(ann.get("url") or ""), ann.get("title"))
+
+    answer = "\n".join(texts)
+    for match in _MD_LINK.finditer(answer):
+        if match.group(2):
+            _remember_link(found, order, match.group(2), match.group(1))
+        elif match.group(4):
+            _remember_link(found, order, match.group(4), match.group(3))
+
+    citations = data.get("citations")
+    if isinstance(citations, list):
+        for cite in citations:
+            if isinstance(cite, str):
+                _remember_link(found, order, cite, None)
+            elif isinstance(cite, dict):
+                _remember_link(
+                    found, order,
+                    str(cite.get("url") or cite.get("link") or ""),
+                    cite.get("title") if isinstance(cite.get("title"), str) else None,
+                )
+
+    snippet = " ".join(answer.split())[:_SNIPPET_CHARS]
+    results = []
+    for position, link in enumerate(order[:num], 1):
+        results.append({
+            "title": found[link],
+            "snippet": snippet,
+            "link": link,
+            "position": position,
+        })
+    return results
+
+
+def _attempt_grok(q: str, num: int, domain: str, lang: str) -> tuple[str | None, str | None]:
+    """Try Grok live web search.
+
+    Returns (json, None) when Grok produced at least one linked result,
+    (None, None) when GROK_API_KEY is absent (caller behaves exactly as before),
+    or (None, reason) when the call was attempted and yielded nothing usable.
+    google_domain and language are echoed into the result and otherwise ignored.
+    """
+    key = os.environ.get("GROK_API_KEY", "").strip()
+    if not key:
+        return None, None
+    body = json.dumps({
+        "model": _GROK_SEARCH_MODEL,
+        "input": [{"role": "user", "content": q}],
+        "tools": [{"type": "web_search"}],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        _GROK_RESPONSES_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_GROK_SEARCH_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = getattr(resp, "status", 200)
+            try:
+                status = int(status)
+            except (TypeError, ValueError):
+                status = 200
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        return None, f"grok HTTP {exc.code}: {(detail or exc.reason)[:160]}"
+    except Exception as exc:  # noqa: BLE001 — a grok failure must not break search
+        return None, f"grok: {exc}"[:200]
+    if status < 200 or status >= 300:
+        return None, f"grok HTTP {status}: {raw[:160]}"
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, "grok returned invalid JSON"
+    if isinstance(data, dict) and data.get("error"):
+        return None, f"grok error: {str(data.get('error'))[:160]}"
+    results = _grok_payload_to_results(data, num)
+    if not results:
+        return None, "grok returned no usable results"
+    total = len(results)
+    # Honour num_results as a cap; total_results_count is how many links we
+    # actually extracted (Grok does not report a web-index total).
+    # Re-count before the slice: the helper already sliced to `num`.
+    unsliced = _grok_payload_to_results(data, max(num, _MAX_RESULTS))
+    payload = {
+        "search_results": results,
+        "search_parameters": {
+            "query": q,
+            "num_results": num,
+            "google_domain": domain,
+            "language": lang,
+            "engine": "grok",
+        },
+        "total_results_count": len(unsliced),
+        "note": "served by grok",
+    }
+    # `total` kept so a one-result answer still has an int, matching SerpAPI.
+    if payload["total_results_count"] < total:
+        payload["total_results_count"] = total
+    return json.dumps(payload, indent=2), None
+
+
 def _web_search(
     query: str,
     num_results: int = _DEFAULT_NUM_RESULTS,
@@ -214,27 +398,28 @@ def _web_search(
     if not q:
         return "error: query is required and cannot be empty"
 
-    api_key = os.environ.get("SERP_API_KEY", "").strip()
-    if not api_key:
-        try:
-            n = max(1, min(int(num_results), _MAX_RESULTS))
-        except (TypeError, ValueError):
-            n = _DEFAULT_NUM_RESULTS
-        return _fallback_search(q, n, "SERP_API_KEY is not set")
-
-    try:
-        num = int(num_results)
-    except (TypeError, ValueError):
-        num = _DEFAULT_NUM_RESULTS
-    num = max(1, min(num, _MAX_RESULTS))
-
+    num = _normalize_num(num_results)
     domain = str(google_domain).strip() if google_domain else _DEFAULT_GOOGLE_DOMAIN
     if not domain:
         domain = _DEFAULT_GOOGLE_DOMAIN
-
     lang = str(language).strip() if language else _DEFAULT_LANGUAGE
     if not lang:
         lang = _DEFAULT_LANGUAGE
+
+    # Grok first. No key, zero links, or any error falls through; google_domain
+    # and language are tolerated here and only applied on the SerpAPI route.
+    grok_json, grok_why = _attempt_grok(q, num, domain, lang)
+    if grok_json:
+        return grok_json
+
+    def _fall(why: str) -> str:
+        if grok_why:
+            why = f"{grok_why}; {why}"
+        return _fallback_search(q, num, why)
+
+    api_key = os.environ.get("SERP_API_KEY", "").strip()
+    if not api_key:
+        return _fall("SERP_API_KEY is not set")
 
     params = {
         "engine": "google",
@@ -255,20 +440,20 @@ def _web_search(
         detail = exc.read().decode("utf-8", errors="replace").strip()
         # 401/402/403/429 = key, billing or quota — the free engines still work.
         if exc.code in (401, 402, 403, 429) or exc.code >= 500:
-            return _fallback_search(q, num, f"SerpAPI HTTP {exc.code}: {(detail or exc.reason)[:120]}")
+            return _fall(f"SerpAPI HTTP {exc.code}: {(detail or exc.reason)[:120]}")
         return f"error: SerpAPI HTTP {exc.code}: {detail or exc.reason}"
     except urllib.error.URLError as exc:
-        return _fallback_search(q, num, f"SerpAPI unreachable: {exc.reason}")
+        return _fall(f"SerpAPI unreachable: {exc.reason}")
     except Exception as exc:  # noqa: BLE001 — never raise out of a tool handler
-        return _fallback_search(q, num, f"SerpAPI request failed: {exc}")
+        return _fall(f"SerpAPI request failed: {exc}")
 
     try:
         data = json.loads(body)
     except json.JSONDecodeError:
-        return _fallback_search(q, num, "SerpAPI returned invalid JSON")
+        return _fall("SerpAPI returned invalid JSON")
 
     if isinstance(data.get("error"), str):
-        return _fallback_search(q, num, f"SerpAPI error: {data['error'][:120]}")
+        return _fall(f"SerpAPI error: {data['error'][:120]}")
 
     organic = data.get("organic_results") or []
     search_results = []
@@ -309,9 +494,11 @@ register(
         aliases={'q': 'query', 'search': 'query', 'text': 'query'},
         description=(
             "Search the web. Returns search results with titles, snippets, and URLs. "
-            "Google via SerpAPI when available; otherwise Google in aanya's own Chrome, then Brave, Bing, DuckDuckGo "
-            "automatically when the key is missing, the quota is exhausted or SerpAPI "
-            "is down — so always call this rather than scraping a search engine with curl."
+            "Tries Grok live web search first when GROK_API_KEY is set, then Google via SerpAPI, "
+            "then Google in aanya's own Chrome, then Brave, Bing, and DuckDuckGo when a route "
+            "is missing, errors, or returns nothing — so always call this rather than scraping "
+            "a search engine with curl. google_domain and language apply to the SerpAPI route "
+            "and are ignored by Grok."
         ),
         parameters={
             "type": "object",
