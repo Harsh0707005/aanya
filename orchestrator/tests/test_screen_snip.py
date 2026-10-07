@@ -424,3 +424,17 @@ def test_trail_model_drops_pre_wake_path_at_wake():
     assert [p.t_ms for p in pts] == [0, 100], "last pre-wake position re-timed to 0, then speech"
     assert pts[0].x == 30
     assert all(p.t_ms >= 0 for p in pts)
+
+
+def test_single_point_trail_still_marks_the_spot():
+    """A hover followed by speech leaves one sample; it must still be annotated."""
+    from PIL import Image
+    from orchestrator.screen_trail import TrailModel, annotate_image
+
+    img = Image.new("RGB", (800, 500), (255, 255, 255))
+    mapping = {"scale": 2, "bounds": {"x": 0, "y": 0, "w": 400, "h": 250}, "width_px": 800, "height_px": 500}
+    m = TrailModel()
+    m.set_wake(0)
+    m.add(100, 100, 0, 1)
+    out = annotate_image(img.copy(), m, mapping, annotation="trail")
+    assert any(px != (255, 255, 255) for px in list(out.convert("RGB").getdata())[::7])

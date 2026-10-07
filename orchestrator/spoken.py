@@ -388,3 +388,44 @@ def spoken_summary(
     """
     spoken, _display = spoken_and_display(full_text, kind=kind, context=context, timeout_s=timeout_s)
     return spoken
+
+
+# ---------------------------------------------------------------------------
+# Deterministic spoken cap (no model call). With the second pass off, a long
+# written answer (a multi-section report, headings, bullets) would otherwise be
+# read aloud in full. This keeps the first few sentences of plain prose and
+# points to the screen for the rest. Short answers are returned untouched (None).
+_SPOKEN_CAP_CHARS = 450
+_SPOKEN_SOFT_LIMIT = 600   # answers at or under this are spoken as written
+
+
+def cap_for_speech(answer: str, *, cap_chars: int = _SPOKEN_CAP_CHARS) -> str | None:
+    """None when ``answer`` is short enough to speak as is, else a short spoken
+    version: leading plain sentences up to ``cap_chars`` plus a pointer to the screen."""
+    try:
+        from . import markdown_lite
+
+        text = (answer or "").strip()
+        if len(text) <= _SPOKEN_SOFT_LIMIT:
+            return None
+        plain = markdown_lite.to_plain_text(text)
+        # Drop heading-ish / bullet-ish lines: they read badly aloud and repeat what follows.
+        lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+        prose = [ln for ln in lines if len(ln) > 40 or ln.endswith((".", "?", "!"))]
+        flat = " ".join(prose or lines)
+        flat = re.sub(r"\b[0-9a-fA-F]{12,}\b", "", flat)   # ids read badly aloud
+        flat = re.sub(r"\s{2,}", " ", flat)
+        sentences = re.split(r"(?<=[.!?])\s+", flat)
+        out = ""
+        for sent in sentences:
+            if out and len(out) + 1 + len(sent) > cap_chars:
+                break
+            out = f"{out} {sent}".strip()
+            if len(out) >= cap_chars:
+                break
+        out = out[:cap_chars].rstrip()
+        if not out:
+            return None
+        return out + " The full details are on your screen."
+    except Exception:
+        return None

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>STT playground</title>
+<style>
+:root{--bg:#14130f;--panel:#1d1b16;--line:#33302a;--ink:#ece6d8;--dim:#9a9383;--amber:#edb561;--good:#8fbf7a;--bad:#d9806b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif}
+header{padding:16px 22px;border-bottom:1px solid var(--line);display:flex;gap:14px;align-items:baseline}
+h1{font-size:16px;margin:0;font-weight:600}header span{color:var(--dim)}
+main{display:grid;grid-template-columns:340px 1fr;gap:18px;padding:18px 22px;max-width:1500px}
+@media(max-width:980px){main{grid-template-columns:1fr}}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:0 0 10px;font-weight:600}
+button{background:#2a2720;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:7px 11px;font:inherit;cursor:pointer}
+button:hover{border-color:var(--amber)}button.primary{background:var(--amber);color:#1a1405;border-color:var(--amber);font-weight:600}
+button.rec{background:#8a2f22;border-color:#b34a3a}button:disabled{opacity:.5;cursor:default}
+textarea,input[type=text]{width:100%;background:#12110d;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:8px;font:inherit}
+textarea{resize:vertical;min-height:54px}label.f{display:block;margin:10px 0 4px;color:var(--dim);font-size:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.meter{height:6px;background:#12110d;border-radius:4px;overflow:hidden;flex:1;min-width:80px}
+.meter i{display:block;height:100%;width:0;background:var(--amber);transition:width .06s}
+.eng{display:flex;gap:8px;align-items:flex-start;padding:5px 0;border-bottom:1px solid #26231d}.eng:last-child{border:0}
+.eng small{color:var(--dim);display:block}.eng.off{opacity:.45}.grp{margin:12px 0 4px;color:var(--amber);font-size:12px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 8px;border-bottom:1px solid #26231d;vertical-align:top}
+th{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;font-weight:600}
+td.t{max-width:560px;word-break:break-word}td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+.best{color:var(--good);font-weight:600}.err{color:var(--bad)}.pill{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:10px;padding:1px 7px;margin-left:6px}
+.clip{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid #26231d}.clip b{flex:1;cursor:pointer;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.status{color:var(--dim);margin:8px 0 0;min-height:18px}.stack{display:grid;gap:18px}
+</style></head><body>
+<header><h1>STT playground</h1><span>record or upload audio, run it through every engine, compare text, speed and accuracy</span></header>
+<main>
+<div class="stack">
+ <section><h2>Audio</h2>
+  <div class="row"><button id="rec" class="primary">● Record</button><div class="meter"><i id="lvl"></i></div><span id="clock" class="pill">0.0s</span></div>
+  <div class="row" style="margin-top:8px"><input id="file" type="file" accept="audio/*,video/*"><span class="pill">or upload</span></div>
+  <audio id="player" controls style="width:100%;margin-top:10px;display:none"></audio>
+  <label class="f">What you said (optional, enables accuracy score)</label><textarea id="ref" placeholder="Type the exact words you spoke"></textarea>
+  <label class="f">Clip label</label><input type="text" id="label" placeholder="e.g. quiet, project names">
+ </section>
+ <section><h2>Vocabulary hint</h2>
+  <textarea id="hint" placeholder="Comma-separated words to bias toward: aanya, cadsynq, ..."></textarea>
+  <div class="row" style="margin-top:8px"><button id="loadHint">Load aanya's current hint</button><button id="clearHint">Clear</button></div>
+  <label class="f"><input type="checkbox" id="both"> Also run without the hint (compare)</label>
+ </section>
+ <section><h2>Engines</h2><div id="engines"></div>
+  <div class="row" style="margin-top:10px"><button id="warm">Warm up selected</button><button id="all">All</button><button id="none">None</button></div>
+  <div class="status" id="warmStatus"></div>
+ </section>
+ <section><h2>Saved clips</h2><div id="clips"></div>
+  <div class="row" style="margin-top:10px"><button id="runAll">Run all saved clips → summary</button></div>
+ </section>
+</div>
+<div class="stack">
+ <section><h2>Run</h2><div class="row"><button id="run" class="primary">Transcribe with selected engines</button><span id="status" class="status"></span></div></section>
+ <section id="resBox" style="display:none"><h2 id="resTitle">Results</h2><div style="overflow:auto"><table id="res"></table></div></section>
+ <section id="sumBox" style="display:none"><h2>Summary across saved clips</h2><div style="overflow:auto"><table id="sum"></table></div><div class="status">Accuracy counts only clips that have a typed reference. Speed is the average per clip, models already warm.</div></section>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);let engines=[],blob=null,blobName='clip.webm',curClip=null,mr=null,chunks=[],tick=null,audioCtx=null;
+const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+async function j(u,o){const r=await fetch(u,o);if(!r.ok)throw new Error(await r.text());return r.json()}
+const sel=()=>[...document.querySelectorAll('#engines input:checked')].map(i=>i.value);
+async function loadEngines(){engines=await j('/api/engines');const g={apple:'Apple on-device',local:'Local models (Apple Silicon)',cloud:'OpenAI cloud'};let h='';
+ for(const k of ['apple','local','cloud']){h+=`<div class="grp">${g[k]}</div>`;for(const e of engines.filter(x=>x.group==k)){
+  h+=`<label class="eng ${e.unavailable?'off':''}"><input type="checkbox" value="${e.id}" ${e.unavailable?'disabled':(k!='local'||e.id=='mlx_small'?'checked':'')}><span>${esc(e.label)}<small>${esc(e.unavailable||e.note)}${e.supports_hint?'':' · no hint'}</small></span></label>`}}
+ $('engines').innerHTML=h}
+async function loadClips(){const c=await j('/api/clips');$('clips').innerHTML=c.length?c.map(x=>`<div class="clip"><b data-id="${x.id}" title="load">${esc(x.label)}</b><span class="pill">${x.duration}s${x.reference?' · ref':''}</span><button data-run="${x.id}">Run</button><button data-del="${x.id}">✕</button></div>`).join(''):'<span class="status">None yet. Every transcription saves its clip so you can rerun it later.</span>';
+ $('clips').onclick=async e=>{const t=e.target;if(t.dataset.del){await j('/api/clips/'+t.dataset.del,{method:'DELETE'});loadClips()}
+  else if(t.dataset.run){const x=c.find(z=>z.id==t.dataset.run);$('ref').value=x.reference||'';await rerun(x.id,x.label)}
+  else if(t.dataset.id){const x=c.find(z=>z.id==t.dataset.id);curClip=x;$('ref').value=x.reference||'';$('label').value=x.label;$('player').src='/api/clips/'+x.id+'/audio';$('player').style.display='block';blob=null}}}
+function render(title,rows){$('resBox').style.display='block';$('resTitle').textContent=title;
+ const ok=rows.filter(r=>!r.error&&r.ms!=null);const fast=Math.min(...ok.map(r=>r.ms));const wers=ok.map(r=>r.wer).filter(w=>w!=null);const bw=wers.length?Math.min(...wers):null;
+ $('res').innerHTML='<tr><th>Engine</th><th>Transcript</th><th>Time</th><th>Word error</th></tr>'+rows.map(r=>r.error?`<tr><td>${esc(r.label||r.id)}${r.tag?`<span class="pill">${r.tag}</span>`:''}</td><td class="t err">${esc(r.error)}</td><td></td><td></td></tr>`:
+ `<tr><td>${esc(r.label)}${r.tag?`<span class="pill">${r.tag}</span>`:''}</td><td class="t">${esc(r.text)||'<span class="err">(empty)</span>'}</td><td class="n ${r.ms==fast?'best':''}">${r.ms} ms${r.cold_ms?`<span class="pill">first load ${r.cold_ms} ms</span>`:''}</td><td class="n ${r.wer!=null&&r.wer==bw?'best':''}">${r.wer==null?'–':(r.wer*100).toFixed(0)+'%'}</td></tr>`).join('')}
+async function rerun(id,label,hintOverride){$('status').textContent='running…';const hint=hintOverride??$('hint').value.trim();
+ try{let rows=[];const body=h=>JSON.stringify({engines:sel(),hint:h,reference:$('ref').value.trim()});const hd={'Content-Type':'application/json'};
+  const a=await j(`/api/clips/${id}/run`,{method:'POST',headers:hd,body:body(hint)});rows=a.results.map(r=>({...r,tag:$('both').checked&&hint?'with hint':''}));
+  if($('both').checked&&hint){const b=await j(`/api/clips/${id}/run`,{method:'POST',headers:hd,body:body('')});rows=rows.concat(b.results.map(r=>({...r,tag:'no hint'})))}
+  render(label||id,rows);$('status').textContent='done'}catch(e){$('status').textContent=e.message}loadClips()}
+$('run').onclick=async()=>{if(!sel().length){$('status').textContent='select at least one engine';return}
+ if(curClip&&!blob){return rerun(curClip.id,curClip.label)}
+ if(!blob){$('status').textContent='record or upload audio first';return}
+ $('status').textContent='running…';const fd=new FormData();fd.append('audio',blob,blobName);fd.append('engines_csv',sel().join(','));fd.append('hint',$('hint').value.trim());fd.append('reference',$('ref').value.trim());fd.append('label',$('label').value.trim());
+ try{const r=await j('/api/transcribe',{method:'POST',body:fd});curClip=r.clip;blob=null;let rows=r.results.map(x=>({...x,tag:$('both').checked&&$('hint').value.trim()?'with hint':''}));
+  if($('both').checked&&$('hint').value.trim()){const b=await j(`/api/clips/${r.clip.id}/run`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({engines:sel(),hint:'',reference:$('ref').value.trim()})});rows=rows.concat(b.results.map(x=>({...x,tag:'no hint'})))}
+  render(r.clip.label,rows);$('status').textContent='done';loadClips()}catch(e){$('status').textContent=e.message}}
+$('runAll').onclick=async()=>{const c=await j('/api/clips');if(!c.length||!sel().length)return;const agg={};$('sumBox').style.display='block';
+ for(const [i,x] of c.entries()){$('status').textContent=`clip ${i+1}/${c.length}…`;const r=await j(`/api/clips/${x.id}/run`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({engines:sel(),hint:$('hint').value.trim()})});
+  for(const e of r.results){const a=agg[e.id]??={label:e.label||e.id,ms:[],wer:[],err:0};if(e.error){a.err++;continue}a.ms.push(e.ms);if(e.wer!=null)a.wer.push(e.wer)}}
+ const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;const rows=Object.values(agg).map(a=>({...a,m:avg(a.ms),w:avg(a.wer)}));
+ const bm=Math.min(...rows.filter(r=>r.m!=null).map(r=>r.m)),bw=Math.min(...rows.filter(r=>r.w!=null).map(r=>r.w));
+ $('sum').innerHTML='<tr><th>Engine</th><th>Avg time</th><th>Avg word error</th><th>Clips scored</th><th>Errors</th></tr>'+rows.sort((a,b)=>(a.w??9)-(b.w??9)).map(r=>`<tr><td>${esc(r.label)}</td><td class="n ${r.m==bm?'best':''}">${r.m==null?'–':Math.round(r.m)+' ms'}</td><td class="n ${r.w!=null&&r.w==bw?'best':''}">${r.w==null?'–':(r.w*100).toFixed(1)+'%'}</td><td class="n">${r.wer.length}</td><td class="n ${r.err?'err':''}">${r.err}</td></tr>`).join('');$('status').textContent='done'}
+$('warm').onclick=async()=>{$('warmStatus').textContent='warming (first use downloads local models)…';try{const r=await j('/api/warmup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({engines:sel()})});$('warmStatus').textContent=r.map(x=>`${x.id}: ${x.error?'error':x.ms+' ms'}`).join(' · ')}catch(e){$('warmStatus').textContent=e.message}}
+$('all').onclick=()=>document.querySelectorAll('#engines input:not(:disabled)').forEach(i=>i.checked=true);$('none').onclick=()=>document.querySelectorAll('#engines input').forEach(i=>i.checked=false);
+$('loadHint').onclick=async()=>{const r=await j('/api/hint');$('hint').value=r.hint||'';if(r.error)$('status').textContent=r.error};$('clearHint').onclick=()=>$('hint').value='';
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;blob=f;blobName=f.name;curClip=null;$('label').value=$('label').value||f.name;$('player').src=URL.createObjectURL(f);$('player').style.display='block'};
+$('rec').onclick=async()=>{if(mr&&mr.state=='recording'){mr.stop();return}
+ const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+ audioCtx=new AudioContext();const an=audioCtx.createAnalyser();audioCtx.createMediaStreamSource(stream).connect(an);const buf=new Uint8Array(an.fftSize);
+ mr=new MediaRecorder(stream);chunks=[];mr.ondataavailable=e=>chunks.push(e.data);const t0=Date.now();
+ tick=setInterval(()=>{an.getByteTimeDomainData(buf);let m=0;for(const v of buf)m=Math.max(m,Math.abs(v-128));$('lvl').style.width=Math.min(100,m*1.6)+'%';$('clock').textContent=((Date.now()-t0)/1000).toFixed(1)+'s'},60);
+ mr.onstop=()=>{clearInterval(tick);stream.getTracks().forEach(t=>t.stop());audioCtx.close();$('lvl').style.width='0';$('rec').textContent='● Record';$('rec').classList.remove('rec');
+  blob=new Blob(chunks,{type:mr.mimeType});blobName='clip.webm';curClip=null;$('player').src=URL.createObjectURL(blob);$('player').style.display='block'};
+ mr.start();$('rec').textContent='■ Stop';$('rec').classList.add('rec')};
+loadEngines();loadClips();
+</script></body></html>

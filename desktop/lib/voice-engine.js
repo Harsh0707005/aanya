@@ -201,6 +201,15 @@ function createVoiceEngine(opts = {}) {
   let token = '';
   let scorer = null;
   let capture = null;
+  // Dev-terminal diagnostics: why a spoken "aanya" did or did not wake her.
+  // Printed to the same console as the rest of the app; nothing leaves the machine.
+  const vlog = (msg) => { try { console.log(`[voice] ${msg}`); } catch { /* ignore */ } };
+  let pcmBlocks = 0;
+  // Said just "aanya": listen once more for the command instead of giving up.
+  let followUp = false;
+  let startFollowUp = false;
+  let lastBeat = Date.now();
+  let lastCandidateLog = 0;
   let abortControllers = new Set();
   let utterance = null; // { endpointer, frames: Buffer[], speakerLevel }
   let speaking = false;
@@ -1043,6 +1052,14 @@ function createVoiceEngine(opts = {}) {
     // Same 2s ring for the wake lead-in and the barge lead-in. One stream,
     // so this is the audio the scorer just saw.
     pushPreRoll(block);
+    pcmBlocks += 1;
+    if (Date.now() - lastBeat >= 60000) {
+      const secs = Math.round((Date.now() - lastBeat) / 1000);
+      vlog(`mic alive: ${pcmBlocks} blocks in ${secs}s · phase ${phase}${speaking ? ' · speaking' : ''}${utterance ? ' · capturing' : ''}`
+        + (scorer ? ` · room level ${Math.round(scorer.ambient)} · wake needs peak ≥ ${Math.round(scorer.minPeak)}` : ''));
+      pcmBlocks = 0;
+      lastBeat = Date.now();
+    }
 
     if (speaking) {
       // Scorer stays muted for the whole playback (setSpeaking(true) when
@@ -1070,8 +1087,14 @@ function createVoiceEngine(opts = {}) {
     } catch {
       return;
     }
+    if (result && !result.fired && result.reason === 'too quiet' && Date.now() - lastCandidateLog > 1500) {
+      lastCandidateLog = Date.now();
+      vlog(`heard something wake-like (score ${result.score.toFixed(2)}) but too quiet: peak ${Math.round(result.peak)} < needed ${Math.round(result.floor)} — speak a bit louder or closer`);
+    }
     if (!result || !result.fired) return;
 
+    followUp = false;
+    vlog(`wake word: score ${result.score.toFixed(2)} · peak ${Math.round(result.peak)} (needed ${Math.round(result.floor)})`);
     await setPhase('capturing');
     try { screenTurn.onWake(); } catch { /* ignore */ }
     // Room seed, never result.peak. The pre-roll still carries the first word.
@@ -1088,6 +1111,7 @@ function createVoiceEngine(opts = {}) {
       if (running && !destroyed) {
         try { screenTurn.arm(); } catch { /* ignore */ }
       }
+      vlog('no speech after the wake word — back to waiting (say "aanya" and the command together, or pause briefly then speak)');
       await publish('notice', { text: 'heard the wake word but no command' });
       await setPhase('listening');
       return;
@@ -1132,11 +1156,21 @@ function createVoiceEngine(opts = {}) {
     }
     const stripped = stripWakeWord(text);
     const command = stripped != null ? stripped : text;
+    vlog(`heard: ${JSON.stringify(text)}${command !== text ? ` → command ${JSON.stringify(command)}` : ''}`);
     if (!command) {
+      if (stripped === '' && !followUp && running && !destroyed) {
+        // Only the wake word was heard (a pause before the command). Keep the
+        // microphone open for the command itself rather than dropping the turn.
+        followUp = true;
+        startFollowUp = true;
+        vlog('wake word only — listening for the command');
+        return;
+      }
       await publish('notice', { text: 'heard the wake word but no command' });
       await setPhase('listening');
       return;
     }
+    followUp = false;
     await publish('transcript', { text: command });
 
     // Snip fast path first: ONE annotated screenshot, no OCR/AX/windows. Any
@@ -1211,6 +1245,18 @@ function createVoiceEngine(opts = {}) {
       try { screenTurn.discard(); } catch { /* ignore */ }
       if (running && !destroyed) {
         try { screenTurn.arm(); } catch { /* ignore */ }
+      }
+      // Wake word heard alone: reopen capture for the command. Done here, not
+      // after the try/finally, because the early `return`s above skip anything
+      // that follows this block.
+      if (startFollowUp) {
+        startFollowUp = false;
+        if (running && !destroyed) {
+          await setPhase('capturing');
+          // The annotation trail starts with the command, like any other wake.
+          try { screenTurn.onWake(); } catch { /* ignore */ }
+          beginUtterance(null, 0);
+        }
       }
     }
   }

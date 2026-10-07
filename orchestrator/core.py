@@ -15,7 +15,7 @@ from .workflows import capture as workflow_capture
 from .workflows import retrieval as saved_workflows
 from .memory.consolidate import should_consolidate, trigger_background_consolidation
 from .providers.base import Message
-from . import tool_selection
+from . import stage_log, tool_selection
 from .system_prompt import datetime_block, load_stable_system_prompt, load_system_prompt  # noqa: F401
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute, load_tools
@@ -713,6 +713,8 @@ def run(
     # worker inside _gather_preflight — a bare ThreadPoolExecutor thread
     # would otherwise start empty and assemble the owner's context.
     tool_names = [s["name"] for s in (all_schemas() or []) if s["name"] not in excluded]
+    _stage_rt = stage_log.begin_run()
+    _pf0 = time.monotonic()
     (
         turns,
         memory_context,
@@ -726,6 +728,8 @@ def run(
     ) = _gather_preflight(
         query, tool_names, source=source, conversation_id=conversation_id
     )
+    _stage_rt.context_ms = (time.monotonic() - _pf0) * 1000
+    stage_log.emit("chat: context ready", "memory, history, projects", _stage_rt.context_ms)
 
     # ---- Prompt layout, built for prompt caching -------------------------
     # Providers cache the longest request prefix that is byte-identical to a
@@ -1152,6 +1156,23 @@ def _tools_for_turn(prev_tools, prev_key, unlocked: set[str], excluded: set[str]
     return _build_tool_list(unlocked, excluded, query), key
 
 
+def _log_model_call(response, ms: float) -> None:
+    rt = stage_log.current()
+    if rt is not None:
+        rt.model_ms += ms
+        rt.model_calls += 1
+    if not stage_log.enabled():
+        return
+    u = getattr(response, "usage", None) or {}
+    inp, hit, out = u.get("input"), u.get("cache_read"), u.get("output")
+    bits = [str(getattr(response, "model", "") or "model")]
+    if isinstance(inp, (int, float)) and inp:
+        pct = int(100 * (hit or 0) // inp)
+        bits.append(f"{int(inp):,} in ({pct}% cached) / {int(out or 0):,} out")
+    n = rt.model_calls if rt is not None else 1
+    stage_log.emit(f"chat: model call {n}", " · ".join(bits), ms)
+
+
 def _tally_usage(totals: dict, response) -> None:
     usage = getattr(response, "usage", None) or {}
     for k in ("input", "output", "cache_read", "cache_write"):
@@ -1232,9 +1253,11 @@ def _run_loop(
         if milestone:
             messages.append(Message(role="user", content=milestone))
         _status(f"thinking ({provider_name})...")
+        _m0 = time.monotonic()
         response = provider.complete(messages, tools=tools, system=system)
         last_model = response.model
         _tally_usage(usage_totals, response)
+        _log_model_call(response, (time.monotonic() - _m0) * 1000)
 
         if not response.tool_calls and not (response.content or "").strip():
             empty_replies += 1
@@ -1280,6 +1303,9 @@ def _run_loop(
             )
             if usage_totals.get("calls"):
                 _status(_usage_summary(usage_totals))
+                _rt_done = stage_log.current()
+                if _rt_done is not None:
+                    stage_log.emit("chat processing done", _rt_done.summary())
                 _quota_record(usage_totals)
                 if exchange_id is not None:
                     merge_exchange_trace(exchange_id, {"usage": usage_totals})
@@ -1361,6 +1387,14 @@ def _run_loop(
             else:
                 result, _duration_ms = batch[_index]
                 guard.note(call)
+            _rt = stage_log.current()
+            if _rt is not None:
+                # Parallel batches overlap, so count the batch once (its slowest call).
+                if batch is None:
+                    _rt.tool_ms += _duration_ms
+                elif _index == 0:
+                    _rt.tool_ms += max((d for _r, d in batch), default=0)
+                _rt.tool_calls += 1
             # get_tool_schema is bookkeeping, not a real action — don't record it.
             if call.name == "get_tool_schema":
                 unlocked_tools.update(call.arguments.get("tool_names") or [])
@@ -1408,7 +1442,8 @@ def _run_loop(
             if result.startswith("error:") or result.startswith("refused:"):
                 _status_failed(call.name, result)
             else:
-                _status(f"tool {call.name} done")
+                _status(f"tool {call.name} done · {stage_log.fmt_ms(_duration_ms)}" if stage_log.enabled()
+                        else f"tool {call.name} done")
             if on_tool_result:
                 on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=_cap_tool_result(result), tool_call_id=call.id))
@@ -1528,6 +1563,9 @@ def _run_loop(
             merge_exchange_trace(exchange_id, {"attachments": files})
         if usage_totals.get("calls"):
             _status(_usage_summary(usage_totals))
+            _rt_done = stage_log.current()
+            if _rt_done is not None:
+                stage_log.emit("chat processing failed", _rt_done.summary())
             _quota_record(usage_totals)
             if exchange_id is not None:
                 merge_exchange_trace(exchange_id, {"usage": usage_totals})

@@ -711,6 +711,14 @@ async def _startup() -> None:
     import anyio.to_thread
 
     anyio.to_thread.current_default_thread_limiter().total_tokens = _THREAD_POOL_CAPACITY
+    # VOICE_STT_ENGINE=apple: build/start the on-device speech helper now so the first
+    # spoken command does not pay for it. A no-op unless that flag is set on a Mac.
+    try:
+        from .voice import stt_apple
+
+        stt_apple.warm_in_background()
+    except Exception:
+        pass
     # Production only (a no-op in dev): give every non-owner caller their own
     # view of integration credentials — see orchestrator/credentials.py.
     try:
@@ -842,13 +850,30 @@ class SpeakRequest(BaseModel):
 
 
 def _spoken_and_display_for_voice(payload: AskRequest, answer: str) -> tuple[str | None, str | None]:
-    """Second pass for the spoken + display channels. Text callers skip it
-    entirely. One completion produces both — see spoken.spoken_and_display."""
+    """The spoken and display channels for a voice answer.
+
+    There is NO second model pass any more: the voice prompt already makes the
+    answer short enough to say aloud, so the client speaks the answer text as
+    is (markdown is stripped at synthesis) and the notch label is cut from it
+    deterministically. ``spoken`` is None for a short answer (clients then speak
+    the full text) and a capped few-sentence version for a long one. Set AANYA_SPOKEN_PASS=1 to bring the old pass
+    back (one extra model call that rewrites the answer into spoken form).
+    Text callers get nothing.
+    """
     if not payload.voice:
         return None, None
-    from .spoken import spoken_and_display
+    from . import stage_log
+    from .spoken import _fit_display, spoken_and_display
 
-    return spoken_and_display(answer, kind="answer")
+    if (os.environ.get("AANYA_SPOKEN_PASS") or "").strip().lower() not in ("1", "true", "yes", "on"):
+        from .spoken import cap_for_speech
+
+        return cap_for_speech(answer), (_fit_display(answer) or None)
+
+    _t0 = time.monotonic()
+    out = spoken_and_display(answer, kind="answer")
+    stage_log.emit("spoken form done", f"{len(answer)} chars → {len(out[0] or '')} chars", (time.monotonic() - _t0) * 1000)
+    return out
 
 
 @app.post(
@@ -947,13 +972,17 @@ def speak(payload: SpeakRequest) -> Response:
 
     from .voice import tts
 
+    from . import stage_log
+
+    _t0 = time.monotonic()
     try:
         data = tts.synthesize_wav_bytes(text, payload.instructions)
+        stage_log.emit("speech synthesis done", f"{tts.engine_label()} · {len(text)} chars", (time.monotonic() - _t0) * 1000)
     except Exception as exc:
         # Mirror /transcribe: a missing key is a configuration problem (503),
         # anything else about the call itself is an upstream failure (502).
         detail = str(exc)
-        code = 503 if "OPENAI_API_KEY" in detail else 502
+        code = 503 if ("OPENAI_API_KEY" in detail or "ELEVEN_LABS_API_KEY" in detail) else 502
         print(f"[server] /speak failed: {detail}", file=sys.stderr, flush=True)
         raise HTTPException(status_code=code, detail=f"speech synthesis failed: {detail}") from exc
 

@@ -130,10 +130,7 @@ _SYSTEM = (
     "The user is talking to a voice assistant while pointing at their Mac screen. "
     "You get a screenshot and their question; the answer is spoken aloud. "
     "Answer the question about the marked spot directly, in plain spoken sentences with no "
-    "markdown, no lists and no preamble. Judge from what they asked and what is on the screen how much they need, the way a knowledgeable "
-    "person sitting next to them would: a quick lookup gets a quick answer, while anything that calls for "
-    "understanding gets as full an explanation as it takes to actually be useful, covering the parts that matter and "
-    "how they relate. Never give a label or a one-line gist when they clearly want to understand something. "
+    "markdown, no lists and no preamble. Be short and concise, because the answer is spoken exactly as you write it: lead with the answer in 1 to 3 short sentences, and use at most about 5 short sentences for something that genuinely needs explaining. Never speak a long paragraph or a one-word label; if there is more worth saying, give the headline and let them ask for more. "
     "Read text exactly as shown rather than autocorrecting it. "
     "If the image does not contain what they ask about, say so briefly. "
     "If they want something DONE (send, open, book, change, search, run) rather than explained, "
@@ -298,6 +295,11 @@ def handle(question: str, snip: dict, conversation_id: str | None = None) -> Sni
         flush=True,
     )
 
+    from . import stage_log
+
+    stage_log.emit("screen snip answered", f"{provider_name}/{response.model} · {snip.get('mode')} crop, "
+                   f"{snip.get('annotation')} marks · {usage.get('input', 0)} in / {usage.get('output', 0)} out",
+                   call_ms)
     if text.upper().startswith(ESCALATE):
         desc = text[len(ESCALATE):].lstrip(" :\n").strip()
         augmented = question

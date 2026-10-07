@@ -234,3 +234,35 @@ def test_fit_display_never_clips_mid_word():
             last_token = body.split(" ")[-1] if body else ""
             source_tokens = s.split(" ")
             assert last_token in source_tokens, (s, out)
+
+
+def test_voice_answer_skips_the_second_model_pass_by_default(monkeypatch):
+    from orchestrator import server, spoken
+
+    monkeypatch.delenv("AANYA_SPOKEN_PASS", raising=False)
+    monkeypatch.setattr(spoken, "spoken_and_display", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no model pass")))
+    payload = server.AskRequest(text="hi", voice=True)
+    out_spoken, out_display = server._spoken_and_display_for_voice(payload, "The smallest dog breed is the Chihuahua.")
+    assert out_spoken is None                       # short: client speaks the answer text itself
+    assert out_display and len(out_display.split()) <= 6
+    assert server._spoken_and_display_for_voice(server.AskRequest(text="hi", voice=False), "x") == (None, None)
+
+
+def test_flag_brings_the_second_pass_back(monkeypatch):
+    from orchestrator import server, spoken
+
+    monkeypatch.setenv("AANYA_SPOKEN_PASS", "1")
+    monkeypatch.setattr(spoken, "spoken_and_display", lambda *a, **k: ("spoken text", "label"))
+    payload = server.AskRequest(text="hi", voice=True)
+    assert server._spoken_and_display_for_voice(payload, "long answer") == ("spoken text", "label")
+
+
+def test_long_voice_answer_is_capped_without_a_model(monkeypatch):
+    from orchestrator import server, spoken
+
+    monkeypatch.delenv("AANYA_SPOKEN_PASS", raising=False)
+    monkeypatch.setattr(spoken, "spoken_and_display", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no model pass")))
+    long = "## The unfinished work\n\n" + " ".join(f"This is finding number {i} about the deck and what changed." for i in range(40))
+    sp, disp = server._spoken_and_display_for_voice(server.AskRequest(text="x", voice=True), long)
+    assert sp and len(sp) < 520 and sp.endswith("on your screen.") and "##" not in sp
+    assert disp

@@ -46,3 +46,13 @@ def _restore_dev_schema_shape():
                 cur.execute("ALTER TABLE lessons ADD CONSTRAINT lessons_tool_name_lesson_key UNIQUE (tool_name, lesson)")
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def _default_stt_engine(monkeypatch):
+    """A developer's VOICE_STT_ENGINE (loaded from .env) must not change what tests exercise.
+    Tests that cover the native engine set it themselves."""
+    monkeypatch.delenv("VOICE_STT_ENGINE", raising=False)
+    monkeypatch.delenv("VOICE_STT_FALLBACK", raising=False)
+    monkeypatch.delenv("VOICE_TTS_ENGINE", raising=False)
+    monkeypatch.delenv("VOICE_TTS_FALLBACK", raising=False)

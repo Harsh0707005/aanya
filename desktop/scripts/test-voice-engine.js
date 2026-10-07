@@ -1132,6 +1132,53 @@ async function testScreenSignals() {
   pass('voice ask handles all four screen signals on SSE and the /ask fallback, one retry, one turn');
 }
 
+async function testWakeWordAloneKeepsListening() {
+  const texts = ['Anya', 'what time is it', 'Anya', 'Anya'];
+  let t = 0;
+  const asks = [];
+  const phases = [];
+  const tinyWav = tinySpeakWav();
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/transcribe')) {
+      const text = texts[Math.min(t, texts.length - 1)]; t += 1;
+      return { ok: true, status: 200, async json() { return { text }; }, async text() { return ''; } };
+    }
+    if (u.endsWith('/speak')) {
+      return { ok: true, status: 200, async arrayBuffer() { return tinyWav.buffer.slice(tinyWav.byteOffset, tinyWav.byteOffset + tinyWav.byteLength); }, async text() { return ''; }, async json() { return {}; } };
+    }
+    if (u.includes('/ask/stream')) { asks.push(JSON.parse(init.body).text); return oneChunkSse({ type: 'answer', answer: 'It is noon.', text: 'It is noon.' }); }
+    return { ok: false, status: 404, async text() { return 'nope'; }, async json() { return {}; } };
+  };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ve-follow-'));
+  const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(), userDataPath: tmp, fetchImpl,
+    onEvent: (kind, data) => { if (kind === 'state') phases.push(data && data.phase); },
+    createCapture: (handlers) => ({ play() { setTimeout(() => handlers.onPlaybackEnded({ ok: true }), 15); }, stopPlayback() {}, startMic() {}, stopMic() {}, destroy() {} }),
+  });
+  await engine.start({ serverUrl: 'http://127.0.0.1:9', token: 'tok', userDataPath: tmp });
+  // 1) only the wake word: the engine must reopen capture, not drop the turn.
+  await engine.processUtterance(oneSecondPcm());
+  assert.strictEqual(phases[phases.length - 1], 'capturing', 'still listening for the command');
+  assert.strictEqual(asks.length, 0);
+  // 2) the command arrives in the follow-up capture.
+  engine.finishUtterance(); // the endpointer closes the follow-up capture before it is processed
+  await engine.processUtterance(oneSecondPcm());
+  await until(() => asks.length >= 1, 3000, 'the command is sent');
+  assert.strictEqual(asks[0], 'what time is it');
+  await sleep(60);
+  // 3) wake word alone twice in a row gives up after ONE follow-up (no endless loop).
+  phases.length = 0;
+  await engine.processUtterance(oneSecondPcm());
+  assert.strictEqual(phases[phases.length - 1], 'capturing');
+  engine.finishUtterance();
+  await engine.processUtterance(oneSecondPcm());
+  assert.notStrictEqual(phases[phases.length - 1], 'capturing', 'second empty attempt ends the turn');
+  await engine.stop();
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+  pass('saying only the wake word keeps listening once for the command, then gives up');
+}
+
 (async () => {
   try {
     testWavHeader();
@@ -1156,6 +1203,7 @@ async function testScreenSignals() {
     await testDisplayPublishedAlongsideFullAnswer();
     await testScreenSignals();
     await testSnipOnWire();
+    await testWakeWordAloneKeepsListening();
     console.log(`\n${passed} passed`);
   } catch (err) {
     console.error('FAIL', err && err.stack ? err.stack : err);

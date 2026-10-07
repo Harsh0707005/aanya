@@ -807,6 +807,16 @@ def render_trail(base_rgb_image, trail: TrailModel, mapping, *, display_id=None)
         for run in runs:
             if _paint_path(draws, run, ratio=ratio, ss=ss):
                 drew = True
+            elif len(run) == 1:
+                # The cursor stayed put (a hover, then speech): a stroke needs two
+                # points, so mark the spot itself with a dot and a ring.
+                (cx, cy), _w, ph = run[0]
+                r = max(4.0, stroke_width_pt(1.0) * ratio * ss)
+                d = draws[ph]
+                d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=_DURING_ALPHA)
+                d.ellipse([cx - 3 * r, cy - 3 * r, cx + 3 * r, cy + 3 * r], outline=_DURING_ALPHA,
+                          width=max(2, int(r * 0.5)))
+                drew = True
 
         if not drew:
             return base_rgb_image

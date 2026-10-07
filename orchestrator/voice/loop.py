@@ -444,6 +444,13 @@ def _capture_watcher(esc: EscListener | None = None) -> None:
 
 
 def run_forever() -> None:
+    # VOICE_STT_ENGINE=apple: warm the on-device speech helper before the first command.
+    try:
+        from . import stt_apple
+
+        stt_apple.warm_in_background()
+    except Exception:
+        pass
     # Wire background-task events to spoken announcements, and start the
     # announcer thread that delivers them.
     runner.set_event_sink(_enqueue_announcement)

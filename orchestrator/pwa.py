@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import re
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
@@ -596,6 +597,25 @@ def _is_non_speech(result) -> bool:
 
 
 def _transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
+    # Native mode (VOICE_STT_ENGINE=apple, macOS host): on-device Apple SpeechAnalyzer
+    # instead of OpenAI. Anything it cannot read (e.g. browser WebM) or any failure
+    # falls through to the normal OpenAI path below. A WAV the engine failed on yields
+    # "" (nothing heard) instead, unless VOICE_STT_FALLBACK=whisper.
+    from .voice import stt_apple
+
+    from . import stage_log
+
+    _t0 = time.monotonic()
+    if stt_apple.enabled() and stt_apple.supported() and data[:4] == b"RIFF":
+        native = stt_apple.transcribe_wav_bytes(data)
+        if native is not None:
+            stage_log.emit("transcription done", f"Apple SpeechAnalyzer (on-device) · {len(data) // 1024} KB audio",
+                           (time.monotonic() - _t0) * 1000)
+            return native
+        stage_log.emit("transcription failed", "Apple SpeechAnalyzer", (time.monotonic() - _t0) * 1000)
+        if not stt_apple.fallback_to_whisper():
+            return ""
+    _t0 = time.monotonic()
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise HTTPException(
@@ -628,6 +648,8 @@ def _transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
             detail=f"transcription failed: {exc}",
         ) from exc
 
+    stage_log.emit("transcription done", f"OpenAI whisper-1 (cloud) · {len(data) // 1024} KB audio",
+                   (time.monotonic() - _t0) * 1000)
     text = (result.text or "").strip()
     if text and _is_non_speech(result):
         return ""

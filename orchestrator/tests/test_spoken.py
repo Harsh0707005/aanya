@@ -16,6 +16,12 @@ TOKEN = "unit-test-token"
 GOOD = {"Authorization": f"Bearer {TOKEN}"}
 
 
+@pytest.fixture(autouse=True)
+def _spoken_pass_on(monkeypatch):
+    """The second model pass is opt-in now (AANYA_SPOKEN_PASS); these tests cover it."""
+    monkeypatch.setenv("AANYA_SPOKEN_PASS", "1")
+
+
 class _FakeProvider:
     def __init__(self, content="The server is healthy.", *, raises=False, delay=0.0, sink=None):
         self.content = content

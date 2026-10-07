@@ -1,9 +1,11 @@
 import os
 import sys
+import time
 
 from openai import OpenAI
 
-from . import vocabulary
+from .. import stage_log
+from . import stt_apple, vocabulary
 from .audio import pcm16_to_wav_bytes
 
 _MODEL = "whisper-1"
@@ -68,6 +70,20 @@ def transcribe_pcm16(pcm: bytes) -> str:
     """
     if not pcm:
         return ""
+    # Native mode (VOICE_STT_ENGINE=apple): transcribe on-device and skip OpenAI
+    # entirely. Anything that goes wrong is the same "nothing was said" signal a
+    # failed network call already produces, unless VOICE_STT_FALLBACK=whisper.
+    audio_s = len(pcm) / 2 / 16000
+    if stt_apple.enabled():
+        _t0 = time.monotonic()
+        text = stt_apple.transcribe_pcm16(pcm)
+        if text is not None:
+            stage_log.emit("transcription done", f"Apple SpeechAnalyzer (on-device) · {audio_s:.1f}s audio",
+                           (time.monotonic() - _t0) * 1000)
+            return text
+        stage_log.emit("transcription failed", "Apple SpeechAnalyzer", (time.monotonic() - _t0) * 1000)
+        if not stt_apple.fallback_to_whisper():
+            return ""
     wav_bytes = pcm16_to_wav_bytes(pcm)
 
     # Bias decoding toward the proper nouns aanya actually deals with — project
@@ -82,6 +98,7 @@ def transcribe_pcm16(pcm: bytes) -> str:
     if language:
         options["language"] = language
 
+    _w0 = time.monotonic()
     try:
         result = _get_client().audio.transcriptions.create(
             model=_MODEL,
@@ -103,6 +120,8 @@ def transcribe_pcm16(pcm: bytes) -> str:
             flush=True,
         )
         return ""
+    stage_log.emit("transcription done", f"OpenAI {_MODEL} (cloud) · {audio_s:.1f}s audio",
+                   (time.monotonic() - _w0) * 1000)
     text = (result.text or "").strip()
     if text and _is_non_speech(result):
         print(

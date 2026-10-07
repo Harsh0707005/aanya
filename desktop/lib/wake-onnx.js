@@ -393,7 +393,7 @@ function createWakeScorer(opts = {}) {
       const floor = minPeak();
       if (peak < floor) {
         resetRun();
-        return { fired: false, leadIn: null, peak, score };
+        return { fired: false, leadIn: null, peak, floor, score, reason: 'too quiet' };
       }
       lastWakePeak = peak;
       // Same 2.0s tail voice-engine hands to beginUtterance. Copy BEFORE
@@ -414,6 +414,7 @@ function createWakeScorer(opts = {}) {
         fired: true,
         leadIn,
         peak,
+        floor,
         score,
       };
     } catch (err) {

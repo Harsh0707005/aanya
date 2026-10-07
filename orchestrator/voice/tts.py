@@ -92,6 +92,82 @@ def _prepare_text(text: str) -> str:
     return text
 
 
+# --- ElevenLabs (opt-in) ---------------------------------------------------
+# VOICE_TTS_ENGINE=elevenlabs switches the spoken voice to ElevenLabs; unset or
+# "openai" keeps the OpenAI path above exactly as it was. The API key is
+# ELEVEN_LABS_API_KEY. Everything else is optional:
+#   ELEVEN_LABS_VOICE_ID  default Sarah (a stock female voice every key can use)
+#   ELEVEN_LABS_MODEL     default eleven_flash_v2_5 (the low-latency model)
+#   ELEVEN_LABS_SPEED     default 1.1 (the API accepts 0.7 - 1.2)
+# ElevenLabs has no free-text delivery `instructions`, so those are ignored on
+# this path. VOICE_TTS_FALLBACK=openai lets a failed ElevenLabs call retry on OpenAI.
+_ELEVEN_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice}"
+_ELEVEN_DEFAULT_VOICE = "EXAVITQu4vr4xnSDxMaL"   # Sarah
+_ELEVEN_DEFAULT_MODEL = "eleven_flash_v2_5"
+_ELEVEN_DEFAULT_SPEED = 1.1
+_ELEVEN_TIMEOUT_S = 30.0
+
+
+def engine() -> str:
+    return "elevenlabs" if (os.environ.get("VOICE_TTS_ENGINE") or "").strip().lower() in (
+        "elevenlabs", "eleven_labs", "eleven", "11labs") else "openai"
+
+
+def engine_label() -> str:
+    """Human-readable name of the engine that will speak, for dev logs."""
+    if engine() == "elevenlabs":
+        return f"ElevenLabs {os.environ.get('ELEVEN_LABS_MODEL') or _ELEVEN_DEFAULT_MODEL}"
+    return f"OpenAI {_MODEL}"
+
+
+def _fallback_to_openai() -> bool:
+    return (os.environ.get("VOICE_TTS_FALLBACK") or "").strip().lower() == "openai"
+
+
+def _pcm_to_wav(pcm: bytes) -> bytes:
+    usable = len(pcm) - (len(pcm) % 2)  # whole int16 samples only
+    if not usable:
+        return b""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)  # int16
+        wav.setframerate(_SAMPLE_RATE)
+        wav.writeframes(pcm[:usable])
+    return out.getvalue()
+
+
+def _synthesize_elevenlabs(text: str) -> bytes:
+    import requests
+
+    key = os.environ.get("ELEVEN_LABS_API_KEY")
+    if not key:
+        raise RuntimeError("ELEVEN_LABS_API_KEY is not set (needed for ElevenLabs voice output)")
+    voice = (os.environ.get("ELEVEN_LABS_VOICE_ID") or _ELEVEN_DEFAULT_VOICE).strip()
+    model = (os.environ.get("ELEVEN_LABS_MODEL") or _ELEVEN_DEFAULT_MODEL).strip()
+    try:
+        speed = float(os.environ.get("ELEVEN_LABS_SPEED") or _ELEVEN_DEFAULT_SPEED)
+    except ValueError:
+        speed = _ELEVEN_DEFAULT_SPEED
+    speed = max(0.7, min(1.2, speed))
+    resp = requests.post(
+        _ELEVEN_URL.format(voice=voice),
+        params={"output_format": "pcm_24000"},   # raw 24 kHz mono PCM16, same shape as the OpenAI path
+        headers={"xi-api-key": key},
+        json={"text": text, "model_id": model, "voice_settings": {"speed": speed}},
+        timeout=_ELEVEN_TIMEOUT_S,
+    )
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            body = resp.json().get("detail")
+            detail = body.get("message") if isinstance(body, dict) else str(body)
+        except Exception:
+            detail = (resp.text or "")[:160]
+        raise RuntimeError(f"ElevenLabs TTS failed ({resp.status_code}): {detail}")
+    return _pcm_to_wav(resp.content)
+
+
 def synthesize_wav_bytes(text: str, instructions: str | None = None) -> bytes:
     """Synthesize `text` and return a complete 24 kHz mono PCM16 WAV.
 
@@ -106,6 +182,14 @@ def synthesize_wav_bytes(text: str, instructions: str | None = None) -> bytes:
     text = _prepare_text(text)
     if not text:
         return b""
+    if engine() == "elevenlabs":
+        try:
+            return _synthesize_elevenlabs(text)
+        except Exception as exc:
+            if not _fallback_to_openai():
+                raise
+            print(f"[voice] ElevenLabs failed ({str(exc)[:120]}) — falling back to OpenAI TTS",
+                  file=sys.stderr, flush=True)
     voice = os.environ.get("VOICE_TTS_VOICE", _DEFAULT_VOICE)
     instr = instructions or os.environ.get("VOICE_TTS_INSTRUCTIONS") or _DEFAULT_INSTRUCTIONS
     buf = bytearray()
@@ -121,17 +205,7 @@ def synthesize_wav_bytes(text: str, instructions: str | None = None) -> bytes:
             if chunk:
                 buf += chunk
 
-    usable = len(buf) - (len(buf) % 2)  # whole int16 samples only
-    if not usable:
-        return b""
-
-    out = io.BytesIO()
-    with wave.open(out, "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)  # int16
-        wav.setframerate(_SAMPLE_RATE)
-        wav.writeframes(bytes(buf[:usable]))
-    return out.getvalue()
+    return _pcm_to_wav(bytes(buf))
 
 
 def speak(text: str, instructions: str | None = None) -> bool:
