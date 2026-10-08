@@ -19,6 +19,7 @@
     "test:updater-cadence": "node scripts/test-updater-cadence.js",
     "test:device-bridge": "node scripts/test-device-bridge.js",
     "test:device-link": "node scripts/test-device-link.js",
+    "test:learn-mode": "node scripts/test-learn-mode.js",
     "test:device-tools": "node scripts/test-device-tools.js",
     "test:screen-context": "node scripts/test-screen-context.js",
     "test:screen-probe-client": "node scripts/test-screen-probe-client.js",

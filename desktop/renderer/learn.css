@@ -1,0 +1,112 @@
+/* "Teach aanya" surface (renderer/learn.js). Uses the app's own tokens
+   (--panel, --text, --text-dim, --line, --hover, --brand…) so it follows the
+   light/dark theme with the rest of the window. */
+
+.ln-nav { padding: 0 8px 8px; flex-shrink: 0; }
+.ln-nav-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 36px;
+  text-align: left; padding: 0 8px 0 12px; border-radius: 10px; color: var(--text-dim);
+  background: transparent; border: 0; font: inherit; cursor: pointer;
+}
+.ln-nav-item:hover { background: var(--hover); color: var(--text); }
+.ln-nav-item.is-active { background: var(--active-row, var(--hover)); color: var(--text); }
+.ln-nav-item:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.ln-nav-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+  border: 1.5px solid var(--text-faint, var(--text-dim));
+}
+.ln-nav-label { flex: 1; min-width: 0; }
+.ln-nav-rec {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.06em; color: #fff;
+  background: #c93a3f; border-radius: 6px; padding: 1px 6px;
+}
+
+#aanya-learn {
+  position: absolute; top: 0; right: 0; bottom: 0; left: var(--ln-left, 268px); z-index: 30;
+  display: flex; flex-direction: column; background: var(--panel); overflow: hidden;
+}
+#aanya-learn[hidden] { display: none; }
+
+.ln-head {
+  display: flex; align-items: flex-start; gap: 12px; padding: 18px 24px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.ln-head-titles { flex: 1; min-width: 0; }
+.ln-title { font-size: 17px; font-weight: 600; color: var(--text); }
+.ln-sub { margin-top: 4px; color: var(--text-dim); font-size: 13px; line-height: 1.45; max-width: 62ch; }
+.ln-iconbtn {
+  width: 30px; height: 30px; border-radius: 8px; border: 0; background: transparent;
+  color: var(--text-dim); font-size: 20px; line-height: 1; cursor: pointer;
+}
+.ln-iconbtn:hover { background: var(--hover); color: var(--text); }
+
+.ln-body { flex: 1; overflow-y: auto; padding: 18px 24px 32px; display: grid; gap: 14px; align-content: start; }
+.ln-h2 {
+  margin: 8px 0 0; font-size: 12px; font-weight: 600; letter-spacing: 0.06em;
+  text-transform: uppercase; color: var(--text-dim);
+}
+.ln-list { display: grid; gap: 10px; }
+
+.ln-card {
+  border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+  background: var(--bg, transparent); display: grid; gap: 8px;
+}
+.ln-label { font-size: 13px; font-weight: 600; color: var(--text); }
+.ln-opt { font-weight: 400; color: var(--text-dim); }
+.ln-start-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.ln-input {
+  flex: 1; min-width: 220px; height: 36px; padding: 0 12px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 13px;
+}
+.ln-input:focus { outline: 2px solid var(--brand); outline-offset: -1px; }
+
+.ln-btn {
+  height: 36px; padding: 0 16px; border-radius: 9px; border: 1px solid var(--line);
+  background: transparent; color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.ln-btn:hover { background: var(--hover); }
+.ln-btn:disabled { opacity: 0.55; cursor: default; }
+.ln-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.ln-btn-go { background: var(--brand); border-color: var(--brand); color: var(--brand-on, #1a1405); }
+.ln-btn-go:hover { filter: brightness(1.05); background: var(--brand); }
+.ln-btn-stop, .ln-btn-danger { background: #c93a3f; border-color: #c93a3f; color: #fff; }
+.ln-btn-stop:hover, .ln-btn-danger:hover { background: #d9474c; }
+.ln-linkbtn {
+  border: 0; background: transparent; color: var(--brand-ink, var(--brand)); font: inherit;
+  font-size: 13px; padding: 0; cursor: pointer;
+}
+.ln-linkbtn:hover { text-decoration: underline; }
+
+.ln-rec-row { display: flex; align-items: center; gap: 10px; }
+.ln-dot { width: 10px; height: 10px; border-radius: 50%; background: #e5484d; animation: ln-rec 1.6s ease-in-out infinite; }
+@keyframes ln-rec { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.ln-rec-label { flex: 1; font-weight: 600; color: var(--text); }
+.ln-rec-time { font-variant-numeric: tabular-nums; color: var(--text-dim); }
+
+.ln-hint, .ln-muted { margin: 0; font-size: 12.5px; color: var(--text-dim); line-height: 1.45; }
+.ln-status { margin: 0; font-size: 13px; color: var(--text); }
+.ln-ok { color: var(--good, #3f8f5a); }
+.ln-err { margin: 0; font-size: 13px; color: var(--danger, #c93a3f); }
+.ln-warn {
+  margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--text);
+  background: color-mix(in srgb, var(--warn, #c98a2e) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn, #c98a2e) 35%, transparent);
+  border-radius: 8px; padding: 8px 10px;
+}
+
+.ln-session-head { display: flex; align-items: center; gap: 10px; }
+.ln-session-title { flex: 1; min-width: 0; font-weight: 600; color: var(--text); }
+.ln-summary { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text); max-width: 75ch; }
+.ln-pill {
+  font-size: 11px; font-weight: 600; border-radius: 999px; padding: 2px 8px;
+  border: 1px solid var(--line); color: var(--text-dim);
+}
+.ln-learned { color: var(--good, #3f8f5a); border-color: color-mix(in srgb, var(--good, #3f8f5a) 40%, transparent); }
+.ln-processing, .ln-uploaded { color: var(--warn, #c98a2e); }
+.ln-failed { color: var(--danger, #c93a3f); }
+.ln-proc, .ln-places { border-top: 1px solid var(--line); padding-top: 8px; font-size: 13px; color: var(--text); }
+.ln-proc-title { font-weight: 600; margin-bottom: 2px; }
+.ln-proc ol, .ln-places ul { margin: 4px 0 0; padding-left: 20px; display: grid; gap: 2px; line-height: 1.45; }
+.ln-actions { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+
+@media (prefers-reduced-motion: reduce) { .ln-dot { animation: none; } }

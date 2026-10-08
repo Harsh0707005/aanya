@@ -1,0 +1,83 @@
+/* Learn-mode recording pill: a calm dark capsule; the only colour is the
+   recording dot, so "you are being recorded" reads at a glance. */
+html, body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
+}
+
+.pill {
+  -webkit-app-region: drag;
+  box-sizing: border-box;
+  height: 44px;
+  margin: 0;
+  padding: 0 6px 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 22px;
+  background: rgba(22, 20, 18, 0.92);
+  border: 1px solid rgba(255, 240, 220, 0.12);
+  color: rgba(247, 241, 230, 0.96);
+}
+
+.dot {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #e5484d;
+  animation: rec 1.6s ease-in-out infinite;
+}
+
+.pill[data-phase="stopping"] .dot,
+.pill[data-phase="starting"] .dot {
+  background: #edb561;
+}
+
+@keyframes rec {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.label {
+  font-size: 13px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.time {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(247, 241, 230, 0.7);
+}
+
+.stop {
+  -webkit-app-region: no-drag;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 16px;
+  border: 0;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  background: #c93a3f;
+  cursor: pointer;
+}
+
+.stop:hover { background: #d9474c; }
+.stop:focus-visible { outline: 2px solid #edb561; outline-offset: 2px; }
+.stop:disabled { opacity: 0.6; cursor: default; }
+
+@media (prefers-reduced-motion: reduce) {
+  .dot { animation: none; }
+}
