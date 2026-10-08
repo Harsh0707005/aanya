@@ -237,6 +237,7 @@ async function main() {
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-barge-'));
   const engine = createVoiceEngine({
+    bargeMode: 'energy', // these tests cover the legacy loud-speech barge-in (AANYA_VOICE_BARGE=energy)
     screenTurn: hermeticScreenTurn(),
     userDataPath: tmp,
     onEvent: (kind, data) => {

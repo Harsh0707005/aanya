@@ -334,7 +334,7 @@ function posFile(name) {
       const soft = scaleToPeak(raw, 600);
       const ck = clock(0);
       const scorer = createWakeScorer({ sessions, now: ck.now });
-      assert.strictEqual(scorer.minPeak, 500, `cold floor ${scorer.minPeak}, expected the absolute 500`);
+      assert.strictEqual(scorer.minPeak, MIN_PEAK_RMS, `cold floor ${scorer.minPeak}, expected the absolute ${MIN_PEAK_RMS}`);
       const r = await stream(scorer, soft);
       const peak = r.fires[0] ? Math.round(r.fires[0].peak) : 0;
       console.log(`  soft fires=${r.fires.length} peak=${peak} floor=${scorer.minPeak}`);
@@ -374,7 +374,7 @@ function posFile(name) {
       const ck = clock(0);
       const scorer = createWakeScorer({ sessions, now: ck.now });
       assert.strictEqual(scorer.minPeak, MIN_PEAK_RMS, `cold minPeak ${scorer.minPeak}`);
-      assert.ok(Math.abs(scorer.ambient - 20) < 1e-6, `cold ambient ${scorer.ambient}, expected 20`);
+      assert.ok(Math.abs(scorer.ambient - MIN_PEAK_RMS / wake.AMBIENT_MULTIPLIER) < 1e-6, `cold ambient ${scorer.ambient}, expected ${MIN_PEAK_RMS / wake.AMBIENT_MULTIPLIER}`);
 
       // Long enough to outlast AMBIENT_LOUD_HOLD_STEPS and then climb to the cap.
       const noise = makeNoise(Math.round(3.0 * SAMPLE_RATE), 200, 0xA11A);
@@ -383,18 +383,19 @@ function posFile(name) {
         `  after noise fires=${noisy.fires.length} ambient=${scorer.ambient.toFixed(1)} minPeak=${Math.round(scorer.minPeak)}`
       );
       assert.strictEqual(noisy.fires.length, 0, 'noise fired');
-      assert.ok(scorer.minPeak >= 1400, `floor only rose to ${scorer.minPeak}, expected near the 1500 cap`);
+      assert.ok(scorer.minPeak >= wake.MAX_PEAK_FLOOR * 0.93, `floor only rose to ${scorer.minPeak}, expected near the ${wake.MAX_PEAK_FLOOR} cap`);
 
       const raw = readWavPcm16(posFile('aanya_030.wav'));
       const clipPeak = peakEnergy(raw);
-      const under = scaleToPeak(raw, 800);
+      // Between the quiet-room floor (500) and the raised cap: rejected in noise, a wake in quiet.
+      const under = scaleToPeak(raw, (MIN_PEAK_RMS + wake.MAX_PEAK_FLOOR) / 2);
       // Drop the noise out of the window without touching the floor. A long
       // leading silence would also decay the floor (fall alpha 0.3) below
       // this clip's peak before the confirming frame, so the lead is 0.
       scorer.zeroBuffer();
       const rejected = await stream(scorer, under, { lead: 0, trail: 1.0 });
       console.log(
-        `  sub-floor (target peak 800, clipPeak ${Math.round(clipPeak)}) fires=${rejected.fires.length} `
+        `  sub-floor (target peak ${(MIN_PEAK_RMS + wake.MAX_PEAK_FLOOR) / 2}, clipPeak ${Math.round(clipPeak)}) fires=${rejected.fires.length} `
         + `highReject=${rejected.highReject ? JSON.stringify({
           score: Number(rejected.highReject.score.toFixed(3)),
           peak: Math.round(rejected.highReject.peak),
@@ -422,12 +423,12 @@ function posFile(name) {
       await stream(scorer, noise, { lead: 0, trail: 0 });
       scorer.zeroBuffer();
       console.log(`  floor re-pinned at ${Math.round(scorer.minPeak)}`);
-      assert.ok(scorer.minPeak >= 1400, `floor sagged to ${scorer.minPeak} before the normal-voice check`);
+      assert.ok(scorer.minPeak >= wake.MAX_PEAK_FLOOR * 0.93, `floor sagged to ${scorer.minPeak} before the normal-voice check`);
       const normal = await stream(scorer, raw, { lead: 0, trail: 1.0 });
       const np = normal.fires[0] ? Math.round(normal.fires[0].peak) : 0;
       console.log(`  normal voice fires=${normal.fires.length} peak=${np} floor=${Math.round(scorer.minPeak)}`);
       assert.strictEqual(normal.fires.length, 1, 'normal voice did not fire against the raised floor');
-      assert.ok(np > 1500, `normal peak ${np} did not clear the 1500 cap`);
+      assert.ok(np > wake.MAX_PEAK_FLOOR, `normal peak ${np} did not clear the ${wake.MAX_PEAK_FLOOR} cap`);
 
       ck.advance(REFRACTORY_MS + 1);
       const quiet = silence(Math.round(6 * SAMPLE_RATE));
@@ -460,7 +461,7 @@ function posFile(name) {
     // export the rest of the desktop already imports).
     await check('existing exports unchanged', async () => {
       assert.strictEqual(CONSECUTIVE_HITS, 2);
-      assert.strictEqual(MIN_PEAK_RMS, 500);
+      assert.strictEqual(MIN_PEAK_RMS, 400); // lowered from 500 (2026-10-08), see wake-onnx.js
       assert.strictEqual(SUSTAIN_THRESHOLD, 0.4);
       assert.strictEqual(typeof createWakeScorer, 'function');
     });

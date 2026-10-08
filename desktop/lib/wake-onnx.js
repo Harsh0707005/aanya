@@ -14,6 +14,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { looksLikeSpeech } = require('./voice-endpointer');
 
 const SAMPLE_RATE = 16000;
 const WINDOW_SECONDS = 3.0;
@@ -23,7 +24,9 @@ const STEP_SAMPLES = Math.floor(STEP_SECONDS * SAMPLE_RATE); // 4000
 const THRESHOLD = 0.8;
 const SUSTAIN_THRESHOLD = 0.4;
 const CONSECUTIVE_HITS = 2;
-const MIN_PEAK_RMS = 500.0;
+// 400, down from 500: a soft-but-deliberate near-field "aanya" measured ~450-500
+// and was rejected; a distant voice/TV (~267 at 10% volume) is still under it.
+const MIN_PEAK_RMS = 400.0;
 const ENERGY_CHUNK_SECONDS = 0.2;
 const LEAD_IN_SECONDS = 2.0;
 const LEAD_IN_SAMPLES = Math.floor(LEAD_IN_SECONDS * SAMPLE_RATE); // 32000
@@ -36,7 +39,20 @@ const LEAD_IN_SAMPLES = Math.floor(LEAD_IN_SECONDS * SAMPLE_RATE); // 32000
 // span that still fires on that third frame. 0.75s would need a 4th frame
 // and would miss every genuine wake in the set. At 0.50s the confirming
 // frames overlap by (3.0-0.5)/3.0 = 83.3%, down from 91.7%.
-const CONFIRM_SPAN_SECONDS = 0.5;
+// Re-measured 2026-10-08 with scripts/wake-sweep.js across 8 sub-step
+// alignments of all 30 real clips: requiring 3 hot frames (0.5s) missed real
+// wakes whenever the word straddled the scoring grid (93.8% wake rate); 2
+// frames (0.25s) caught every clip that was loud enough (95.4% before the
+// energy changes below) with 0 false fires on LibriSpeech speech. False accepts
+// are now also caught downstream: a wake whose transcript has no "aanya" in it
+// is dropped (desktop/lib/voice-engine.js, two-stage check).
+const CONFIRM_SPAN_SECONDS = 0.25;
+// Some real words light up exactly ONE scoring frame before the score cliffs
+// (the model's hot region can be narrower than the 0.25s step). A single frame
+// this confident is reported as a WEAK wake when the run ends: the caller must
+// confirm it from the transcript (voice-engine drops a weak wake whose words
+// do not contain "aanya"). Set opts.weakSingleFrame = false to disable.
+const SINGLE_FRAME_MIN_SCORE = 0.95;
 
 // After a fire the same 3s window used to stay in `buffer` and keep sliding.
 // On these clips the run is only 3 frames and resetRun() on the 2nd leaves a
@@ -57,10 +73,16 @@ const REFRACTORY_MS = REFRACTORY_SECONDS * 1000;
 // below MIN_PEAK_RMS, so a quiet room is unchanged and a distant voice
 // (measured ~267 at 10% volume) is still rejected. aanya_012 peaked at 494
 // and is rejected by this absolute floor, same as before.
-const AMBIENT_MULTIPLIER = 25.0;
+// Re-tuned 2026-10-08 from live logs: with the capture's noise suppression on,
+// a normal near-field "aanya" peaks ~1000-1100 RMS, and a quiet room sits at
+// 4-7. x25 with a 1500 cap let an ordinary bump in room level (45 -> floor
+// 1125) reject the user's normal voice. x12 capped at 800 still keeps a
+// distant voice/TV (~267 at 10% volume) out while never rising above a
+// normal near-field wake.
+const AMBIENT_MULTIPLIER = 12.0;
 const AMBIENT_RISE_ALPHA = 0.1;
 const AMBIENT_FALL_ALPHA = 0.3;
-const MAX_PEAK_FLOOR = 1500.0;
+const MAX_PEAK_FLOOR = 800.0;
 // A non-wake step is not automatically the room. The frames BEFORE the model
 // crosses 0.4 are still the talker — the word hasn't reached the end of the
 // window yet — and those steps are loud (measured step RMS 500–2300 on the
@@ -244,6 +266,12 @@ function createWakeScorer(opts = {}) {
   let scoring = false;
   let destroyed = false;
 
+  // Scoring cadence and the confirm rule are per-instance so they can be swept
+  // against real recordings (see scripts/wake-sweep.js); defaults below.
+  const stepSeconds = opts.stepSeconds || STEP_SECONDS;
+  const stepSamples = Math.floor(stepSeconds * SAMPLE_RATE);
+  const confirmSpan = opts.confirmSpanSeconds != null ? opts.confirmSpanSeconds : CONFIRM_SPAN_SECONDS;
+  const weakSingleFrame = opts.weakSingleFrame !== false;
   const buffer = new Int16Array(WINDOW_SAMPLES); // zero-filled
   let pending = new Int16Array(0); // accumulates 30ms blocks until a step
   let run = 0;
@@ -291,7 +319,13 @@ function createWakeScorer(opts = {}) {
     loudHold = 0;
   }
 
-  function noteAmbient(stepRms) {
+  function noteAmbient(stepRms, stepPcm) {
+    // Speech is never the room. Without this, a long run of talking (the user,
+    // a TV) slowly raised the floor until the next real wake was "too quiet".
+    if (stepPcm && looksLikeSpeech(stepPcm)) {
+      loudHold = 0;
+      return;
+    }
     // Louder than the room we've already accepted: could be the wake word
     // arriving. Don't fold it in until it has held long enough to be the
     // new room rather than one utterance.
@@ -327,7 +361,14 @@ function createWakeScorer(opts = {}) {
    * @returns {Promise<{fired:boolean, leadIn:Buffer|null, peak:number, score:number}|null>}
    *   null when the tick was skipped (speaking / already scoring / not enough samples).
    */
-  async function feed(block) {
+  /**
+   * @param {object} [feedOpts]
+   * @param {boolean} [feedOpts.learnAmbient=true] false while aanya is talking:
+   *   her own echo is not the room, and learning from it pushes the floor up
+   *   until a normal wake word is rejected as too quiet.
+   */
+  async function feed(block, feedOpts = {}) {
+    const learnAmbient = feedOpts.learnAmbient !== false;
     if (destroyed) return null;
     if (speaking) {
       // Drain and keep buffer clean — never score while she is speaking.
@@ -343,19 +384,19 @@ function createWakeScorer(opts = {}) {
     merged.set(incoming, pending.length);
     pending = merged;
 
-    if (pending.length < STEP_SAMPLES) return null;
+    if (pending.length < stepSamples) return null;
     if (scoring) {
       // Never let two scorings overlap — drop this step's advance? Spec says
       // skip the tick if previous still running. Keep pending growth capped.
-      if (pending.length > STEP_SAMPLES * 4) {
-        pending = pending.subarray(pending.length - STEP_SAMPLES);
+      if (pending.length > stepSamples * 4) {
+        pending = pending.subarray(pending.length - stepSamples);
       }
       return null;
     }
 
     // Take one step worth.
-    const step = pending.subarray(0, STEP_SAMPLES);
-    pending = pending.subarray(STEP_SAMPLES);
+    const step = pending.subarray(0, stepSamples);
+    pending = pending.subarray(stepSamples);
     pushSamples(step);
 
     // Refractory: the buffer has already slid (audio continuity), but do not
@@ -372,10 +413,18 @@ function createWakeScorer(opts = {}) {
       if (destroyed || speaking) return null;
 
       if (score < SUSTAIN_THRESHOLD) {
+        const endedRun = run;
+        const endedBest = runBest;
         // Noise floor tracks steps that are NOT the wake word. Updating
         // before the return means a rejected frame still teaches the room.
-        noteAmbient(_rms(step));
+        if (learnAmbient) noteAmbient(_rms(step), step);
         resetRun();
+        if (weakSingleFrame && endedRun === 1 && endedBest >= SINGLE_FRAME_MIN_SCORE) {
+          const peak = peakEnergy(buffer);
+          const floor = minPeak();
+          if (peak >= floor) return fire(peak, floor, endedBest, true);
+          return { fired: false, leadIn: null, peak, floor, score: endedBest, reason: 'too quiet' };
+        }
         return { fired: false, leadIn: null, peak: 0, score };
       }
       loudHold = 0;
@@ -384,8 +433,8 @@ function createWakeScorer(opts = {}) {
       // Span is the time from the first sustain frame of this run to now.
       // run >= CONSECUTIVE_HITS is kept (a 1-frame spike still cannot fire);
       // the span is what makes the two hits actually separated in time.
-      const span = (run - 1) * STEP_SECONDS;
-      if (run < CONSECUTIVE_HITS || runBest < THRESHOLD || span < CONFIRM_SPAN_SECONDS) {
+      const span = (run - 1) * stepSeconds;
+      if (run < CONSECUTIVE_HITS || runBest < THRESHOLD || span < confirmSpan - 1e-9) {
         return { fired: false, leadIn: null, peak: 0, score };
       }
 
@@ -395,6 +444,19 @@ function createWakeScorer(opts = {}) {
         resetRun();
         return { fired: false, leadIn: null, peak, floor, score, reason: 'too quiet' };
       }
+      return fire(peak, floor, score, false);
+    } catch (err) {
+      // Never let a scoring error kill the loop.
+      if (opts.onError) {
+        try { opts.onError(err); } catch { /* ignore */ }
+      }
+      return null;
+    } finally {
+      scoring = false;
+    }
+  }
+
+  function fire(peak, floor, score, weak) {
       lastWakePeak = peak;
       // Same 2.0s tail voice-engine hands to beginUtterance. Copy BEFORE
       // zeroBuffer — the view shares the Int16Array's memory, and clearing
@@ -416,16 +478,8 @@ function createWakeScorer(opts = {}) {
         peak,
         floor,
         score,
+        weak: !!weak,
       };
-    } catch (err) {
-      // Never let a scoring error kill the loop.
-      if (opts.onError) {
-        try { opts.onError(err); } catch { /* ignore */ }
-      }
-      return null;
-    } finally {
-      scoring = false;
-    }
   }
 
   /**

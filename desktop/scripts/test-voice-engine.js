@@ -14,6 +14,8 @@ const {
   createVoiceEngine,
   encodeWav,
   stripWakeWord,
+  findWakeWord,
+  speechMentionsName,
   saveConversationId,
   SAMPLE_RATE,
 } = require('../lib/voice-engine');
@@ -1179,6 +1181,183 @@ async function testWakeWordAloneKeepsListening() {
   pass('saying only the wake word keeps listening once for the command, then gives up');
 }
 
+function testFindWakeWord() {
+  assert.deepStrictEqual(findWakeWord('Anya, what time is it'), { command: 'what time is it' });
+  assert.deepStrictEqual(findWakeWord('okay so Anya what time is it'), { command: 'what time is it' });
+  assert.deepStrictEqual(findWakeWord('on ya stop that'), { command: 'stop that' });
+  assert.strictEqual(findWakeWord('what time is it'), null);
+  assert.ok(speechMentionsName('Hi, I am Aanya.') && !speechMentionsName('The total is six hours.'));
+  pass('wake word is found anywhere in the first words; her own name in a reply is detected');
+}
+
+/** A scripted brain for the interruption tests. */
+function scriptedBrain({ transcripts, holdFirstAsk = false, unconsumed = null, injectQueued = true }) {
+  const log = { asks: [], injects: [], speaks: [], stopPlayback: 0 };
+  let release = null;
+  const gate = holdFirstAsk ? new Promise((r) => { release = r; }) : null;
+  let t = 0;
+  const tinyWav = tinySpeakWav();
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/transcribe')) {
+      const text = transcripts[Math.min(t, transcripts.length - 1)]; t += 1;
+      return { ok: true, status: 200, async json() { return { text }; }, async text() { return ''; } };
+    }
+    if (u.endsWith('/conversations')) {
+      return { ok: true, status: 200, async json() { return { id: 'conv-int' }; }, async text() { return ''; } };
+    }
+    if (u.endsWith('/ask/inject')) {
+      log.injects.push(JSON.parse(init.body).text);
+      return { ok: true, status: 200, async json() { return { queued: injectQueued }; }, async text() { return ''; } };
+    }
+    if (u.endsWith('/speak')) {
+      try { log.speaks.push(JSON.parse(init.body).text); } catch { /* ignore */ }
+      return { ok: true, status: 200, async arrayBuffer() { return tinyWav.buffer.slice(tinyWav.byteOffset, tinyWav.byteOffset + tinyWav.byteLength); }, async text() { return ''; }, async json() { return {}; } };
+    }
+    if (u.includes('/ask/stream')) {
+      const q = JSON.parse(init.body).text;
+      log.asks.push(q);
+      if (gate && log.asks.length === 1) await gate;
+      const ev = { type: 'answer', answer: `answer to ${q}` };
+      if (unconsumed && log.asks.length === 1) ev.unconsumed = unconsumed;
+      return oneChunkSse(ev);
+    }
+    return { ok: false, status: 404, async text() { return 'nope'; }, async json() { return {}; } };
+  };
+  return { log, fetchImpl, release: () => release && release() };
+}
+
+async function startScripted(brain, extra = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ve-int-'));
+  const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(), userDataPath: tmp, fetchImpl: brain.fetchImpl,
+    micWatchdog: false,
+    createCapture: (handlers) => ({
+      play() { setTimeout(() => handlers.onPlaybackEnded({ ok: true }), 15); },
+      stopPlayback() { brain.log.stopPlayback += 1; },
+      startMic() {}, stopMic() {}, destroy() {},
+    }),
+    ...extra,
+  });
+  await engine.start({ serverUrl: 'http://127.0.0.1:9', token: 'tok', userDataPath: tmp });
+  return { engine, tmp };
+}
+
+async function testFalseWakeIsDropped() {
+  const brain = scriptedBrain({ transcripts: ['what time is it'] });
+  const { engine, tmp } = await startScripted(brain);
+  await engine.processUtterance(oneSecondPcm(), { score: 0.85, during: 'idle' });
+  assert.strictEqual(brain.log.asks.length, 0, 'an unsure wake with no "aanya" in the transcript must not start a turn');
+  await engine.processUtterance(oneSecondPcm(), { score: 0.97, during: 'speaking' });
+  assert.strictEqual(brain.log.asks.length, 0, 'a wake during her reply needs the word in the transcript');
+  await engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'idle', weak: true });
+  assert.strictEqual(brain.log.asks.length, 0, 'a weak single-frame wake always needs the word in the transcript');
+  await engine.processUtterance(oneSecondPcm(), { score: 0.98, during: 'idle' });
+  await until(() => brain.log.asks.length === 1, 3000, 'trusted wake proceeds');
+  await engine.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('two-stage wake: a wake without "aanya" in what was said is dropped unless the model was certain and idle');
+}
+
+async function testMicLoopDoesNotWaitForTheTurn() {
+  const brain = scriptedBrain({ transcripts: ['Anya what is two plus two'], holdFirstAsk: true });
+  const { engine, tmp } = await startScripted(brain, { maxUtteranceMs: 50 });
+  const voiced = new Int16Array(480);
+  for (let j = 0; j < 480; j++) {
+    const tt = j / 16000;
+    voiced[j] = Math.round(4000 * Math.sin(2 * Math.PI * 220 * tt) + 2500 * Math.sin(2 * Math.PI * 440 * tt)
+      + 800 * Math.sin(2 * Math.PI * 880 * tt));
+  }
+  engine.beginUtterance(null, 0, { score: 0.99, during: 'idle' });
+  for (let i = 0; i < 10; i++) await engine.handlePcm(voiced, Date.now()); // speech starts
+  await sleep(80); // past the (test) utterance cap
+  await engine.handlePcm(voiced, Date.now()); // closes the utterance and starts the turn
+  await until(() => brain.log.asks.length === 1, 3000, 'turn asked the brain');
+  assert.strictEqual(engine.activeAsks, 1, 'the brain request is still in flight');
+  const t0 = Date.now();
+  for (let i = 0; i < 20; i++) await engine.handlePcm(new Int16Array(480), Date.now());
+  assert.ok(Date.now() - t0 < 500, `mic blocks waited on the turn (${Date.now() - t0} ms)`);
+  brain.release();
+  await until(() => brain.log.speaks.length >= 1, 3000, 'answer spoken after release');
+  await engine.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('the mic loop keeps handling audio live while a turn is still waiting on the brain');
+}
+
+async function testInterjectionJoinsTheRunningTurn() {
+  const brain = scriptedBrain({ transcripts: ['Anya check my email', 'Anya and also the calendar'], holdFirstAsk: true });
+  const { engine, tmp } = await startScripted(brain);
+  const first = engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'idle' });
+  await until(() => brain.log.asks.length === 1, 3000, 'first ask');
+  await engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'processing' });
+  assert.deepStrictEqual(brain.log.injects, ['and also the calendar'], 'the interjection went to the running turn');
+  assert.strictEqual(brain.log.asks.length, 1, 'no competing second turn');
+  brain.release();
+  await first;
+  await engine.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('speaking again while she works adds to the running request instead of starting another');
+}
+
+async function testInterjectionFallsBackToNewTurn() {
+  const brain = scriptedBrain({ transcripts: ['Anya check my email', 'Anya and also the calendar'], holdFirstAsk: true, injectQueued: false });
+  const { engine, tmp } = await startScripted(brain);
+  const first = engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'idle' });
+  await until(() => brain.log.asks.length === 1, 3000, 'first ask');
+  const second = engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'processing' });
+  await until(() => brain.log.asks.length === 2, 3000, 'second ask when nothing could take the interjection');
+  assert.strictEqual(brain.log.asks[1], 'and also the calendar');
+  brain.release();
+  await Promise.all([first, second]);
+  await engine.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('an interjection the brain could not take becomes the next turn');
+}
+
+async function testLeftoversBecomeTheNextTurn() {
+  const brain = scriptedBrain({ transcripts: ['Anya check my email'], unconsumed: ['and the calendar'] });
+  const { engine, tmp } = await startScripted(brain);
+  await engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'idle' });
+  await until(() => brain.log.asks.length === 2, 3000, 'leftover sent as the next turn');
+  assert.strictEqual(brain.log.asks[1], 'and the calendar');
+  await engine.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('text added too late for the running turn is sent right after it, not lost');
+}
+
+async function testInterruptReleasesTheReplyImmediately() {
+  const brain = scriptedBrain({ transcripts: ['Anya tell me a long story'] });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ve-int2-'));
+  const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(), userDataPath: tmp, fetchImpl: brain.fetchImpl, micWatchdog: false,
+    // A clip that never reports "ended" by itself: only the interruption can end it.
+    createCapture: () => ({ play() {}, stopPlayback() { brain.log.stopPlayback += 1; }, startMic() {}, stopMic() {}, destroy() {} }),
+  });
+  await engine.start({ serverUrl: 'http://127.0.0.1:9', token: 'tok', userDataPath: tmp });
+  const turn = engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'idle' });
+  await until(() => engine.speakingNow, 3000, 'reply playing');
+  const t0 = Date.now();
+  engine.interruptSpeech();
+  await turn;
+  assert.ok(Date.now() - t0 < 1000, `turn waited ${Date.now() - t0} ms after the interruption`);
+  assert.strictEqual(brain.log.stopPlayback, 1);
+  await engine.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('cutting her off releases the reply at once instead of waiting out the clip');
+}
+
+async function testInterruptStopsSpeech() {
+  const brain = scriptedBrain({ transcripts: ['x'] });
+  const { engine, tmp } = await startScripted(brain);
+  engine._setSpeaking(true);
+  engine.interruptSpeech();
+  assert.strictEqual(brain.log.stopPlayback, 1, 'playback was cut');
+  assert.strictEqual(engine.speakingNow, false);
+  await engine.stop();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  pass('saying her name mid-reply cuts the reply');
+}
+
 (async () => {
   try {
     testWavHeader();
@@ -1204,6 +1383,14 @@ async function testWakeWordAloneKeepsListening() {
     await testScreenSignals();
     await testSnipOnWire();
     await testWakeWordAloneKeepsListening();
+    testFindWakeWord();
+    await testFalseWakeIsDropped();
+    await testMicLoopDoesNotWaitForTheTurn();
+    await testInterjectionJoinsTheRunningTurn();
+    await testInterjectionFallsBackToNewTurn();
+    await testLeftoversBecomeTheNextTurn();
+    await testInterruptStopsSpeech();
+    await testInterruptReleasesTheReplyImmediately();
     console.log(`\n${passed} passed`);
   } catch (err) {
     console.error('FAIL', err && err.stack ? err.stack : err);

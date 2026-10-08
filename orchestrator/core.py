@@ -1233,14 +1233,25 @@ def _run_loop(
                 thoughts = []
             if thoughts:
                 block = "\n".join(f"{i+1}. {t}" for i, t in enumerate(thoughts))
-                messages.append(Message(role="user", content=(
-                    "THOUGHT(S) FROM THE USER — delivered mid-task while you were working:\n\n"
-                    + block
-                    + "\n\nThis is fresh guidance from the user for the CURRENT task, not a new "
-                    "task. Incorporate it now: acknowledge it in your live progress (call the "
-                    "task_progress tool with a short 'got your note, adjusting plan' update) and "
-                    "adjust your plan if needed, then continue."
-                )))
+                if _is_worker_source(source):
+                    messages.append(Message(role="user", content=(
+                        "THOUGHT(S) FROM THE USER — delivered mid-task while you were working:\n\n"
+                        + block
+                        + "\n\nThis is fresh guidance from the user for the CURRENT task, not a new "
+                        "task. Incorporate it now: acknowledge it in your live progress (call the "
+                        "task_progress tool with a short 'got your note, adjusting plan' update) and "
+                        "adjust your plan if needed, then continue."
+                    )))
+                else:
+                    # Foreground turn: the user spoke (or typed) again while you were
+                    # still working on their request — like talking over someone mid-sentence.
+                    messages.append(Message(role="user", content=(
+                        "The user added this while you were still working on their request:\n\n"
+                        + block
+                        + "\n\nTreat it as part of the same conversation: it may be a forgotten detail, "
+                        "a correction, a change of mind, or a separate extra ask. Fold it into what you "
+                        "are doing (drop work it makes unnecessary), then answer everything together."
+                    )))
 
         # The tool list is reused across turns unless the registry changed
         # (a tool built/edited mid-run still appears on the very next turn).

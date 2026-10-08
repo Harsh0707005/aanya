@@ -85,7 +85,7 @@ from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, auth_store, coding_concurrency, connectors as connectors_api, device_link, inflight, pending_turns, ui, user_scope, ws_hub
+from . import activity, auth_store, coding_concurrency, connectors as connectors_api, device_link, inflight, pending_turns, turn_inbox, ui, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -1008,6 +1008,34 @@ class SummarizeResponse(BaseModel):
     display: str | None = None
 
 
+class InjectRequest(BaseModel):
+    conversation_id: str = Field(description="The conversation whose running turn should hear this.")
+    text: str = Field(description="What the user added mid-turn.")
+
+
+@app.post("/ask/inject", dependencies=[Depends(_require_auth)])
+def ask_inject(payload: InjectRequest) -> dict:
+    """Add to a turn that is still running instead of starting a competing one.
+
+    ``queued: true`` means the running answer will read it before its next step.
+    ``queued: false`` means nothing is running for that conversation (or the turn
+    has no agent loop, e.g. a screen-snip answer): send it as a normal /ask/stream
+    turn instead. Text left unread when the run ends comes back on that run's
+    answer event as ``unconsumed``.
+    """
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="empty text")
+    queued = turn_inbox.post(payload.conversation_id, text, user_scope.current_user_id())
+    try:
+        from . import stage_log
+
+        stage_log.emit("interjection", "added to the running turn" if queued else "no turn running — send as a new turn")
+    except Exception:
+        pass
+    return {"queued": queued}
+
+
 @app.post("/summarize", dependencies=[Depends(_require_auth)])
 def summarize_for_speech(payload: SummarizeRequest) -> SummarizeResponse:
     """Short spoken form + display label of text the client already has in full.
@@ -1186,14 +1214,24 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     try:
                         query, screen_outcome_holder["outcome"] = _augmented_query_and_screen_outcome(payload)
                         snip_answer = getattr(screen_outcome_holder["outcome"], "answer", None)
-                        result["answer"] = snip_answer if snip_answer is not None else core_run(
-                            query,
-                            manager=True,
-                            voice=payload.voice,
-                            source="api",
-                            exclude_tools=headless_excluded_tools() | (getattr(screen_outcome_holder["outcome"], "exclude_tools", None) or set()),
-                            conversation_id=payload.conversation_id,
-                        )
+                        if snip_answer is not None:
+                            result["answer"] = snip_answer
+                        else:
+                            # Interjections: the user may add to this turn while it runs
+                            # (POST /ask/inject); the loop reads them before each step.
+                            inbox_token = turn_inbox.open(payload.conversation_id, caller_user_id)
+                            try:
+                                result["answer"] = core_run(
+                                    query,
+                                    manager=True,
+                                    voice=payload.voice,
+                                    source="api",
+                                    exclude_tools=headless_excluded_tools() | (getattr(screen_outcome_holder["outcome"], "exclude_tools", None) or set()),
+                                    conversation_id=payload.conversation_id,
+                                    thought_source=(lambda: turn_inbox.drain(inbox_token)) if inbox_token else None,
+                                )
+                            finally:
+                                result["unconsumed"] = turn_inbox.close(inbox_token)
                     except Exception as exc:
                         print(f"[server] /ask/stream failed: {exc}", file=sys.stderr, flush=True)
                         result["error"] = str(exc)
@@ -1274,6 +1312,9 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                             "screen_context_signal": screen_outcome.signal if screen_outcome else None,
                             "screen_context_candidates": screen_outcome.candidates if screen_outcome else None,
                             "screen_snip_ms": getattr(screen_outcome, "ms", None),
+                            # Interjections posted too late for this run to read: the client
+                            # sends them as the next turn so nothing the user said is lost.
+                            "unconsumed": result.get("unconsumed") or None,
                         })
                         _persist_stream_trace(exchange_id, session)
                         # Keep streaming activity from tasks this request

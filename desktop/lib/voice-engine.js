@@ -46,6 +46,29 @@ const ASK_TIMEOUT_MS = 15 * 60 * 1000;
 const TRANSCRIBE_TIMEOUT_MS = 60 * 1000;
 const SPEAK_TIMEOUT_MS = 120 * 1000;
 const SUMMARIZE_TIMEOUT_MS = 20 * 1000;
+const INJECT_TIMEOUT_MS = 8 * 1000;
+// Audio older than this when it reaches the scorer is not "live" any more (the
+// pipeline fell behind). Scoring it would wake on the past — including her own
+// voice from a reply that already finished — so it only feeds the pre-roll.
+const STALE_BLOCK_MS = 600;
+// A wake whose own transcript has no "aanya" in it is accepted only when the
+// acoustic model was this sure AND nothing else was happening. Otherwise it is
+// treated as a false wake and dropped silently.
+const TRUSTED_WAKE_SCORE = 0.95;
+// While she is talking, her own echo is in the mic. A wake then has to score
+// at least this and be louder than her echo by ECHO_WAKE_MULT.
+const SPEAKING_WAKE_MIN_SCORE = 0.9;
+const ECHO_WAKE_MULT = 2.5;
+// No mic audio for this long while running: restart the mic; after
+// MIC_RESTART_LIMIT restarts in a row, rebuild the capture window.
+const MIC_SILENT_MS = 4000;
+const MIC_RESTART_LIMIT = 3;
+// Level meter updates for the notch: every Nth 30ms block is plenty.
+const LEVEL_EVERY_N_BLOCKS = 2;
+
+const WAKE_VARIANTS = new Set([
+  'aanya', 'anya', 'ania', 'onya', 'arnia', 'anaya', 'aniya', 'anja', 'enya', 'ahnya', 'aniyah', 'anyah', 'ann-ya',
+]);
 
 const DESKTOP_DIR = path.join(__dirname, '..');
 const VOICE_CONV_FILE = 'voice_conversation_id.json';
@@ -104,6 +127,38 @@ function stripWakeWord(transcript) {
   }
   if (ratio(head, 'aanya') >= 0.7) return rest;
   return null;
+}
+
+/**
+ * Find the wake word anywhere in the first few words, not only as the first
+ * word: the 2s lead-in often carries the tail of something said before it
+ * ("...okay Anya, what's the time"). Returns { command } (text after the wake
+ * word, possibly empty) or null when no wake word is there.
+ */
+function findWakeWord(transcript) {
+  const text = String(transcript || '').trim();
+  if (!text) return null;
+  const head = stripWakeWord(text);
+  if (head != null) return { command: head };
+  const words = text.split(/\s+/);
+  const norm = (w) => String(w || '').toLowerCase().replace(/[^a-z-]/g, '');
+  const limit = Math.min(words.length, 8);
+  for (let i = 0; i < limit; i++) {
+    const one = norm(words[i]);
+    const two = i + 1 < words.length ? one + norm(words[i + 1]) : '';
+    if (WAKE_VARIANTS.has(one)) {
+      return { command: words.slice(i + 1).join(' ').replace(/^[,.!?\s]+/, '').trim() };
+    }
+    if (two && WAKE_VARIANTS.has(two)) {
+      return { command: words.slice(i + 2).join(' ').replace(/^[,.!?\s]+/, '').trim() };
+    }
+  }
+  return null;
+}
+
+/** True when the text she is about to say contains her own name. */
+function speechMentionsName(text) {
+  return /\b(a+nya|ania|anaya)\b/i.test(String(text || ''));
 }
 
 function resolveUserData() {
@@ -210,6 +265,20 @@ function createVoiceEngine(opts = {}) {
   let startFollowUp = false;
   let lastBeat = Date.now();
   let lastCandidateLog = 0;
+  // Interruption / conversation state.
+  const bargeMode = String(opts.bargeMode || process.env.AANYA_VOICE_BARGE || 'wake').toLowerCase();
+  let currentSpeech = null;      // text being played right now
+  let currentSpeechEpoch = 0;    // turn epoch that text belongs to
+  let supersededThrough = 0;     // acks of turns up to this epoch are skipped (interrupted)
+  let activeAsks = 0;            // brain requests still waiting for their answer
+  let activeAskCid = null;
+  const askingEpochs = new Set(); // turns whose brain request is still in flight
+  let levelTick = 0;
+  let backlogNoted = false;
+  let lastPcmAt = 0;
+  let micRestarts = 0;
+  let micWatch = null;
+  let finishCurrentSpeech = null; // resolves the reply being played (used when it is cut off)
   let abortControllers = new Set();
   let utterance = null; // { endpointer, frames: Buffer[], speakerLevel }
   let speaking = false;
@@ -333,6 +402,19 @@ function createVoiceEngine(opts = {}) {
     }
   }
 
+  /** Add `text` to the brain's still-running turn. Resolves true when it was queued there. */
+  async function injectIntoRunning(cid, text) {
+    if (!fetchImpl || !cid || !text) return false;
+    try {
+      const res = await httpJson('POST', '/ask/inject', { conversation_id: cid, text }, INJECT_TIMEOUT_MS);
+      if (!res || !res.ok) return false;
+      const j = await res.json();
+      return !!(j && j.queued);
+    } catch {
+      return false;
+    }
+  }
+
   async function ensureConversation(firstMessage) {
     // One conversation per app boot: never resume the id a previous run saved.
     // The id lives only in memory, so each launch starts a fresh voice session.
@@ -369,8 +451,10 @@ function createVoiceEngine(opts = {}) {
         continue;
       }
       const mine = meta && meta.epoch ? meta.epoch : 0;
-      const newer = mine && turnEpoch > mine;
-      if (newer && (phase === 'capturing' || phase === 'processing' || phase === 'speaking')) {
+      // Hold back only while a NEWER question is actually still being asked —
+      // never on the notch phase alone, which can rest on 'processing'.
+      const newerInFlight = mine && [...askingEpochs].some((e) => e > mine);
+      if (newerInFlight) {
         await sleep(40);
         continue;
       }
@@ -382,6 +466,10 @@ function createVoiceEngine(opts = {}) {
     const completion = !!(meta && meta.completion);
     await waitUntilCanSpeak(meta);
     if (destroyed) return;
+    if (meta && meta.ack && meta.epoch && meta.epoch <= supersededThrough) {
+      vlog('skipping a reply you interrupted');
+      return;
+    }
     if (!text) {
       if (completion) await publish('notice', { text: 'Could not speak the result' });
       return;
@@ -396,7 +484,15 @@ function createVoiceEngine(opts = {}) {
       return;
     }
     speaking = true;
-    if (scorer) scorer.setSpeaking(true);
+    currentSpeech = text;
+    currentSpeechEpoch = (meta && meta.epoch) || 0;
+    if (scorer) {
+      // Energy barge-in mutes the wake model for the whole reply. Wake barge-in
+      // keeps it listening (that is how "aanya" interrupts her) but starts from
+      // a clean window so nothing said before the reply is scored.
+      if (bargeMode === 'energy' || bargeMode === 'off') scorer.setSpeaking(true);
+      else scorer.zeroBuffer();
+    }
     armBarge();
     if (completion) {
       const shown = (meta && meta.displayText) || text;
@@ -408,10 +504,16 @@ function createVoiceEngine(opts = {}) {
       const done = () => {
         if (settled) return;
         settled = true;
+        finishCurrentSpeech = null;
         speaking = false;
-        if (scorer) scorer.setSpeaking(false);
+        currentSpeech = null;
+        if (scorer) {
+          if (bargeMode === 'energy' || bargeMode === 'off') scorer.setSpeaking(false);
+          else scorer.zeroBuffer(); // the reply's echo tail must not be scored afterwards
+        }
         resolve();
       };
+      finishCurrentSpeech = done;
       const prev = capture._onPlaybackEnded;
       capture._onPlaybackEnded = () => {
         if (typeof prev === 'function') prev();
@@ -574,6 +676,7 @@ function createVoiceEngine(opts = {}) {
       text: value.text,
       spoken: value.spoken || null,
       display: value.display || null,
+      unconsumed: Array.isArray(value.unconsumed) ? value.unconsumed.filter((t) => typeof t === 'string' && t.trim()) : [],
       signal: screenMeta.signal,
       candidates: screenMeta.candidates,
     });
@@ -675,7 +778,7 @@ function createVoiceEngine(opts = {}) {
               ? ev.display.trim()
               : null;
             attachScreen(ev);
-            deliver({ text: full, spoken, display });
+            deliver({ text: full, spoken, display, unconsumed: ev.unconsumed });
             return;
           }
           if (typ === 'error') {
@@ -919,7 +1022,7 @@ function createVoiceEngine(opts = {}) {
 
   // ---- utterance / wake loop -------------------------------------------
 
-  function beginUtterance(leadIn, speakerLevel) {
+  function beginUtterance(leadIn, speakerLevel, meta) {
     // Default seed is 0. Callers must not pass the wake-word peak: that peak
     // floors the endpointer for the whole utterance and a quieter command
     // after it is classified as silence.
@@ -946,8 +1049,11 @@ function createVoiceEngine(opts = {}) {
       endpointer,
       frames,
       startedAt: Date.now(),
-      maxMs: MAX_UTTERANCE_S * 1000,
+      maxMs: opts.maxUtteranceMs || MAX_UTTERANCE_S * 1000,
       seed,
+      // How this capture started: { score, during: 'idle'|'processing'|'speaking' }
+      // for a wake, { followUp: true } for the listen-again after a bare "aanya".
+      meta: meta || {},
     };
   }
 
@@ -1009,6 +1115,8 @@ function createVoiceEngine(opts = {}) {
     try {
       if (capture && typeof capture.stopPlayback === 'function') capture.stopPlayback();
     } catch { /* ignore */ }
+    const fin = finishCurrentSpeech;
+    if (fin) fin();
     resetBarge();
   }
 
@@ -1041,14 +1149,52 @@ function createVoiceEngine(opts = {}) {
    */
   function enqueuePcm(samples) {
     const block = new Int16Array(samples);
-    const run = pcmChain.then(() => handlePcm(block));
+    const enqueuedAt = Date.now();
+    const run = pcmChain.then(() => handlePcm(block, enqueuedAt));
     pcmChain = run.then(() => {}, () => {});
     return run;
   }
 
-  async function handlePcm(samples) {
+  /** Notch level meter — fire-and-forget and thinned, never awaited by the mic loop. */
+  function publishLevel(block) {
+    levelTick += 1;
+    if (levelTick % LEVEL_EVERY_N_BLOCKS !== 0) return;
+    publish('level', { rms: rms(block) }).catch(() => {});
+  }
+
+  /** Echo bar while she talks: her own residual, measured on this stream. */
+  function echoWakeBar() {
+    const floor = bargeResiduals.length ? percentile(bargeResiduals, BARGE_RESIDUAL_PERCENTILE) : 0;
+    return floor * ECHO_WAKE_MULT;
+  }
+
+  /** Stop her mid-sentence because the user said "aanya". The reply is not replayed. */
+  function interruptSpeech() {
+    if (!speaking) return;
+    vlog('interrupted — stopping her reply');
+    supersededThrough = Math.max(supersededThrough, currentSpeechEpoch || 0);
+    speaking = false;
+    currentSpeech = null;
+    resetBarge();
+    try {
+      if (capture && typeof capture.stopPlayback === 'function') capture.stopPlayback();
+    } catch { /* ignore */ }
+    // The capture window does not report "ended" for a stopped clip; release
+    // the waiting reply now so the next one is not held for the old clip's length.
+    const fin = finishCurrentSpeech;
+    if (fin) fin();
+  }
+
+  /**
+   * The mic loop. It must never wait on a turn (brain request, speech): a turn
+   * runs on its own, and every 30ms block here is handled live. Waiting on the
+   * turn used to queue seconds of audio and replay it afterwards, which woke on
+   * her own voice and pushed the noise floor above the user's voice.
+   */
+  async function handlePcm(samples, enqueuedAt) {
     if (!running || destroyed) return;
     const block = samples instanceof Int16Array ? samples : new Int16Array(samples);
+    lastPcmAt = Date.now();
     // Same 2s ring for the wake lead-in and the barge lead-in. One stream,
     // so this is the audio the scorer just saw.
     pushPreRoll(block);
@@ -1056,34 +1202,45 @@ function createVoiceEngine(opts = {}) {
     if (Date.now() - lastBeat >= 60000) {
       const secs = Math.round((Date.now() - lastBeat) / 1000);
       vlog(`mic alive: ${pcmBlocks} blocks in ${secs}s · phase ${phase}${speaking ? ' · speaking' : ''}${utterance ? ' · capturing' : ''}`
+        + (activeAsks ? ` · ${activeAsks} turn(s) thinking` : '')
         + (scorer ? ` · room level ${Math.round(scorer.ambient)} · wake needs peak ≥ ${Math.round(scorer.minPeak)}` : ''));
       pcmBlocks = 0;
       lastBeat = Date.now();
     }
-
-    if (speaking) {
-      // Scorer stays muted for the whole playback (setSpeaking(true) when
-      // speech starts). Barge-in runs on this same echo-cancelled stream.
-      await maybeBarge(block);
-      return;
-    }
+    publishLevel(block);
 
     if (utterance) {
-      try {
-        await publish('level', { rms: rms(block) });
-      } catch { /* ignore */ }
       await feedOpenUtterance(block);
       return;
     }
 
-    try {
-      await publish('level', { rms: rms(block) });
-    } catch { /* ignore */ }
+    if (speaking) {
+      if (bargeMode === 'energy') {
+        // Legacy: any loud speech interrupts. AANYA_VOICE_BARGE=energy.
+        await maybeBarge(block);
+        return;
+      }
+      const energy = rms(block);
+      noteResidual(energy);
+      if (bargeMode === 'off') return;
+      // She is saying her own name: her voice and yours can't be told apart.
+      if (speechMentionsName(currentSpeech)) return;
+    }
 
     if (!scorer) return;
+    const stale = enqueuedAt && (Date.now() - enqueuedAt) > STALE_BLOCK_MS;
+    if (stale) {
+      if (!backlogNoted) {
+        backlogNoted = true;
+        vlog('mic audio arrived late — not scoring stale audio for the wake word');
+      }
+      return;
+    }
+    backlogNoted = false;
+
     let result;
     try {
-      result = await scorer.feed(block);
+      result = await scorer.feed(block, { learnAmbient: !speaking });
     } catch {
       return;
     }
@@ -1093,12 +1250,29 @@ function createVoiceEngine(opts = {}) {
     }
     if (!result || !result.fired) return;
 
+    const during = speaking ? 'speaking' : (activeAsks > 0 ? 'processing' : 'idle');
+    if (speaking) {
+      const bar = echoWakeBar();
+      if (result.score < SPEAKING_WAKE_MIN_SCORE || result.peak < bar) {
+        vlog(`ignored a wake during her reply (score ${result.score.toFixed(2)}, peak ${Math.round(result.peak)} vs echo bar ${Math.round(bar)})`);
+        return;
+      }
+      interruptSpeech();
+    }
+
     followUp = false;
-    vlog(`wake word: score ${result.score.toFixed(2)} · peak ${Math.round(result.peak)} (needed ${Math.round(result.floor)})`);
+    vlog(`wake word${result.weak ? ' (single frame — will confirm from the words)' : ''}: score ${result.score.toFixed(2)} · peak ${Math.round(result.peak)} (needed ${Math.round(result.floor || 0)})${during !== 'idle' ? ` · while ${during}` : ''}`);
     await setPhase('capturing');
     try { screenTurn.onWake(); } catch { /* ignore */ }
     // Room seed, never result.peak. The pre-roll still carries the first word.
-    beginUtterance(preRollBuffer(), 0);
+    beginUtterance(preRollBuffer(), 0, { score: result.score, during, weak: !!result.weak });
+  }
+
+  /** Run one finished utterance as its own task. The mic loop does not wait for it. */
+  function startTurn(pcm, meta) {
+    processUtterance(pcm, meta).catch((err) => {
+      vlog(`turn failed: ${err && err.message ? err.message : err}`);
+    });
   }
 
   async function feedOpenUtterance(samples) {
@@ -1121,8 +1295,9 @@ function createVoiceEngine(opts = {}) {
     ));
     const elapsed = Date.now() - utterance.startedAt;
     if (d === Endpointer.STOP || elapsed >= utterance.maxMs) {
+      const meta = utterance.meta;
       const pcm = finishUtterance();
-      await processUtterance(pcm);
+      startTurn(pcm, meta);
     }
   }
 
@@ -1134,131 +1309,255 @@ function createVoiceEngine(opts = {}) {
     }
   }
 
-  async function processUtterance(pcm) {
+  /** Where the notch rests when this turn has nothing more to show. */
+  function restingPhase() {
+    const working = turns.turns.some((t) => t.sawTask && !turnAllTerminal(t) && !t.completionQueued);
+    if (working) return 'working';
+    if (activeAsks > 0) return 'processing';
+    return 'listening';
+  }
+
+  async function settle() {
+    if (!running || destroyed) return;
+    if (phase === 'capturing' || phase === 'speaking') return;
+    await setPhase(restingPhase());
+  }
+
+  /**
+   * One spoken utterance → transcript → (verify the wake) → a turn.
+   * `meta` says how the capture began; see beginUtterance. Direct callers
+   * (tests, the follow-up) may omit it and are treated as trusted.
+   */
+  async function processUtterance(pcm, meta = {}) {
+    let ownsScreenTurn = true;
     try {
-    if (!pcm || pcm.length < Math.floor(SAMPLE_RATE * MIN_UTTERANCE_S) * 2) {
-      await publish('notice', { text: 'heard the wake word but no command' });
-      await setPhase('listening');
-      return;
-    }
-    await setPhase('processing');
-    const wav = encodeWav(pcm);
-    let text = '';
-    try {
-      text = await transcribe(wav);
-    } catch (err) {
-      const msg = err && err.code === 'AUTH'
-        ? 'Not signed in — sign in to talk to aanya.'
-        : `Transcription failed: ${err && err.message ? err.message : err}`;
-      await publish('notice', { text: msg });
-      await setPhase('listening');
-      return;
-    }
-    const stripped = stripWakeWord(text);
-    const command = stripped != null ? stripped : text;
-    vlog(`heard: ${JSON.stringify(text)}${command !== text ? ` → command ${JSON.stringify(command)}` : ''}`);
-    if (!command) {
-      if (stripped === '' && !followUp && running && !destroyed) {
-        // Only the wake word was heard (a pause before the command). Keep the
-        // microphone open for the command itself rather than dropping the turn.
-        followUp = true;
-        startFollowUp = true;
-        vlog('wake word only — listening for the command');
+      if (!pcm || pcm.length < Math.floor(SAMPLE_RATE * MIN_UTTERANCE_S) * 2) {
+        await publish('notice', { text: 'heard the wake word but no command' });
+        await settle();
         return;
       }
-      await publish('notice', { text: 'heard the wake word but no command' });
-      await setPhase('listening');
-      return;
-    }
-    followUp = false;
-    await publish('transcript', { text: command });
-
-    // Snip fast path first: ONE annotated screenshot, no OCR/AX/windows. Any
-    // failure (or snip mode off) falls back to the card path; a card is
-    // never sent alongside a snip.
-    let snip = null;
-    try {
-      if (typeof screenTurn.onUtteranceEndSnip === 'function') {
-        snip = await screenTurn.onUtteranceEndSnip(command);
+      await setPhase('processing');
+      const wav = encodeWav(pcm);
+      let text = '';
+      try {
+        text = await transcribe(wav);
+      } catch (err) {
+        const msg = err && err.code === 'AUTH'
+          ? 'Not signed in — sign in to talk to aanya.'
+          : `Transcription failed: ${err && err.message ? err.message : err}`;
+        await publish('notice', { text: msg });
+        await settle();
+        return;
       }
-    } catch { snip = null; }
-    let card = null;
-    if (!snip) {
-      try { card = await screenTurn.onUtteranceEnd(command); } catch { card = null; }
-    }
 
-    turnEpoch += 1;
-    const epoch = turnEpoch;
-    let answer = '';
-    let spoken = null;
-    let display = null;
-    try {
-      const got = await askStream(command, { screenContext: card, screenSnip: snip });
-      if (got && typeof got === 'object') {
-        answer = String(got.text || '');
-        spoken = got.spoken || null;
-        display = got.display || null;
+      const found = findWakeWord(text);
+      let command;
+      if (found) {
+        command = found.command;
+      } else if (meta.followUp || meta.score == null) {
+        command = text;
+      } else if (!meta.weak && meta.score >= TRUSTED_WAKE_SCORE && (meta.during || 'idle') === 'idle') {
+        // A confident acoustic wake whose transcript simply missed the word.
+        command = text;
       } else {
-        answer = String(got || '');
+        // Two-stage check failed: the detector fired, but what was actually said
+        // has no "aanya" in it. Treat it as a false wake and say nothing.
+        vlog(`ignored a likely false wake (score ${Number(meta.score).toFixed(2)}${meta.during && meta.during !== 'idle' ? `, while ${meta.during}` : ''}): heard ${JSON.stringify(text)}`);
+        await settle();
+        return;
       }
-    } catch (err) {
-      const msg = err && err.code === 'AUTH'
-        ? 'Not signed in — sign in to talk to aanya.'
-        : (err && err.message ? err.message : 'Something went wrong');
-      await publish('notice', { text: msg });
-      answer = 'Sorry, something went wrong.';
-      spoken = null;
-      display = null;
-    }
+      vlog(`heard: ${JSON.stringify(text)}${command !== text ? ` → command ${JSON.stringify(command)}` : ''}`);
 
-    // The turn askStream opened is the newest one. Queue the acknowledgment
-    // BEFORE any completion so a worker that already finished cannot speak
-    // over "On it". The published answer is the full text. TTS gets the
-    // brain's spoken form when it produced one.
-    const turn = turns.turns[turns.turns.length - 1];
-    if (turn) turn.epoch = epoch;
-    const early = turn ? turns.markAckQueued(turn) : null;
+      if (!command) {
+        if (found && !followUp && running && !destroyed) {
+          // Only the wake word was heard (a pause before the command). Keep the
+          // microphone open for the command itself rather than dropping the turn.
+          followUp = true;
+          startFollowUp = true;
+          vlog('wake word only — listening for the command');
+          return;
+        }
+        await publish('notice', { text: 'heard the wake word but no command' });
+        await settle();
+        return;
+      }
+      followUp = false;
 
-    if (answer) {
-      await publish('answer', { text: answer, ...(display ? { display } : {}) });
-      const ackJob = enqueueSpeech(speechForAnswer(answer, spoken), { ack: true, epoch });
-      if (early && early.action === 'complete') handleTurnDecision(early);
-      await ackJob;
-    } else if (early && early.action === 'complete') {
-      handleTurnDecision(early);
-    }
-
-    if (running && turn && turn.sawTask && (!turnAllTerminal(turn) || turn.completionQueued)) {
-      if (phase !== 'speaking' && phase !== 'capturing') await setPhase('working');
-    } else if (
-      running && (!turn || !turn.sawTask)
-      && phase !== 'speaking' && phase !== 'capturing' && phase !== 'processing'
-    ) {
-      // A barge-in during this answer has already moved the notch to
-      // 'capturing'. Don't pull it back to 'listening' when playback ends.
-      await setPhase('listening');
-    }
+      // Interruption while the brain is still working on an earlier request:
+      // add it to that turn (like typing into Claude Code while it works)
+      // rather than starting a second, competing one.
+      if (activeAsks > 0 && activeAskCid) {
+        const queued = await injectIntoRunning(activeAskCid, command);
+        if (queued) {
+          vlog('added to the request already in progress');
+          await publish('transcript', { text: command });
+          await publish('notice', { text: 'Got it — adding that' });
+          await settle();
+          return;
+        }
+      }
+      ownsScreenTurn = false;
+      await runCommand(command, { fromVoice: true });
     } finally {
-      // Every path, including transcription failure, empty audio, "no
-      // command", and a throw. Frames are zero-filled here; the next wake
-      // gets a fresh pre-wake ring.
-      try { screenTurn.discard(); } catch { /* ignore */ }
-      if (running && !destroyed) {
-        try { screenTurn.arm(); } catch { /* ignore */ }
+      // Every path, including transcription failure, empty audio, "no command",
+      // a dropped false wake and a throw. Leave the screen state alone when a
+      // NEWER capture has already started (an interruption mid-turn).
+      if (ownsScreenTurn && !utterance) {
+        try { screenTurn.discard(); } catch { /* ignore */ }
+        if (running && !destroyed) {
+          try { screenTurn.arm(); } catch { /* ignore */ }
+        }
       }
       // Wake word heard alone: reopen capture for the command. Done here, not
       // after the try/finally, because the early `return`s above skip anything
       // that follows this block.
       if (startFollowUp) {
         startFollowUp = false;
-        if (running && !destroyed) {
+        if (running && !destroyed && !utterance) {
           await setPhase('capturing');
           // The annotation trail starts with the command, like any other wake.
           try { screenTurn.onWake(); } catch { /* ignore */ }
-          beginUtterance(null, 0);
+          beginUtterance(null, 0, { followUp: true });
         }
       }
     }
+  }
+
+  /** A command that becomes a brain turn: screen context, ask, speak, leftovers. */
+  async function runCommand(command, cmdOpts = {}) {
+    let askCounted = false;
+    try {
+      await publish('transcript', { text: command });
+
+      // Snip fast path first: ONE annotated screenshot, no OCR/AX/windows. Any
+      // failure (or snip mode off) falls back to the card path; a card is
+      // never sent alongside a snip. Only for what was just spoken.
+      let snip = null;
+      let card = null;
+      if (cmdOpts.fromVoice) {
+        try {
+          if (typeof screenTurn.onUtteranceEndSnip === 'function') {
+            snip = await screenTurn.onUtteranceEndSnip(command);
+          }
+        } catch { snip = null; }
+        if (!snip) {
+          try { card = await screenTurn.onUtteranceEnd(command); } catch { card = null; }
+        }
+      }
+
+      turnEpoch += 1;
+      const epoch = turnEpoch;
+      let answer = '';
+      let spoken = null;
+      let display = null;
+      let leftovers = [];
+      try {
+        const cid = await ensureConversation(command);
+        activeAsks += 1;
+        askCounted = true;
+        askingEpochs.add(epoch);
+        activeAskCid = cid;
+        const got = await askStream(command, { screenContext: card, screenSnip: snip });
+        if (got && typeof got === 'object') {
+          answer = String(got.text || '');
+          spoken = got.spoken || null;
+          display = got.display || null;
+          leftovers = Array.isArray(got.unconsumed) ? got.unconsumed : [];
+        } else {
+          answer = String(got || '');
+        }
+      } catch (err) {
+        const msg = err && err.code === 'AUTH'
+          ? 'Not signed in — sign in to talk to aanya.'
+          : (err && err.message ? err.message : 'Something went wrong');
+        await publish('notice', { text: msg });
+        answer = 'Sorry, something went wrong.';
+        spoken = null;
+        display = null;
+      } finally {
+        askingEpochs.delete(epoch);
+        if (askCounted) {
+          activeAsks = Math.max(0, activeAsks - 1);
+          askCounted = false;
+          if (activeAsks === 0) activeAskCid = null;
+        }
+      }
+
+      // The turn askStream opened is the newest one. Queue the acknowledgment
+      // BEFORE any completion so a worker that already finished cannot speak
+      // over "On it". The published answer is the full text. TTS gets the
+      // brain's spoken form when it produced one.
+      const turn = turns.turns[turns.turns.length - 1];
+      if (turn) turn.epoch = epoch;
+      const early = turn ? turns.markAckQueued(turn) : null;
+
+      if (answer) {
+        await publish('answer', { text: answer, ...(display ? { display } : {}) });
+        const ackJob = enqueueSpeech(speechForAnswer(answer, spoken), { ack: true, epoch });
+        if (early && early.action === 'complete') handleTurnDecision(early);
+        await ackJob;
+      } else if (early && early.action === 'complete') {
+        handleTurnDecision(early);
+      }
+
+      // Things the user added mid-turn that the brain never got to read: send
+      // them now as the next turn, so nothing said is dropped.
+      if (leftovers.length && running && !destroyed) {
+        vlog(`following up with what you added while it was finishing (${leftovers.length})`);
+        await runCommand(leftovers.join('\n'), {});
+        return;
+      }
+
+      if (running && turn && turn.sawTask && (!turnAllTerminal(turn) || turn.completionQueued)) {
+        if (phase !== 'speaking' && phase !== 'capturing') await setPhase('working');
+      } else if (
+        running && (!turn || !turn.sawTask)
+        && phase !== 'speaking' && phase !== 'capturing'
+      ) {
+        // A barge-in during this answer has already moved the notch to
+        // 'capturing'. Don't pull it back to 'listening' when playback ends.
+        await setPhase(restingPhase());
+      }
+    } finally {
+      if (cmdOpts.fromVoice && !utterance) {
+        try { screenTurn.discard(); } catch { /* ignore */ }
+        if (running && !destroyed) {
+          try { screenTurn.arm(); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  /** Watchdog: the mic stream must keep delivering audio while voice is on. */
+  function checkMic() {
+    if (!running || destroyed || !capture) return;
+    if (!lastPcmAt) { lastPcmAt = Date.now(); return; }
+    if (Date.now() - lastPcmAt < MIC_SILENT_MS) { micRestarts = 0; return; }
+    micRestarts += 1;
+    lastPcmAt = Date.now();
+    if (micRestarts <= MIC_RESTART_LIMIT) {
+      vlog(`no microphone audio for ${MIC_SILENT_MS / 1000}s — restarting the mic (${micRestarts}/${MIC_RESTART_LIMIT})`);
+      try { capture.stopMic && capture.stopMic(); } catch { /* ignore */ }
+      try { capture.startMic && capture.startMic(); } catch { /* ignore */ }
+      return;
+    }
+    vlog('mic still silent — rebuilding the capture window');
+    micRestarts = 0;
+    rebuildCapture();
+  }
+
+  let captureHandlers = null;
+  function rebuildCapture() {
+    if (!captureHandlers) return;
+    try {
+      if (capture) {
+        try { capture.stopMic && capture.stopMic(); } catch { /* ignore */ }
+        try { capture.destroy && capture.destroy(); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    const createCap = opts.createCapture || defaultCreateCapture;
+    capture = createCap(captureHandlers);
+    try { capture && capture.startMic && capture.startMic(); } catch { /* ignore */ }
   }
 
   // ---- public API ------------------------------------------------------
@@ -1289,16 +1588,34 @@ function createVoiceEngine(opts = {}) {
     }
 
     setStatus('connecting', 'starting voice engine');
+    const modelsDirForScorer = startOpts.modelsDir || opts.modelsDir;
+    let scorerErrors = [];
+    const makeScorer = () => createWakeScorer({
+      modelsDir: modelsDirForScorer,
+      onError: (err) => {
+        // Keep looping. A scorer that keeps failing would leave her silently
+        // deaf, so after a burst of errors it is rebuilt from the model files.
+        const now = Date.now();
+        scorerErrors = scorerErrors.filter((t) => now - t < 30000);
+        scorerErrors.push(now);
+        vlog(`wake model error: ${err && err.message ? err.message : err}`);
+        if (scorerErrors.length >= 5 && running && !destroyed) {
+          scorerErrors = [];
+          vlog('wake model keeps failing — reloading it');
+          const fresh = makeScorer();
+          fresh.ensureSessions().then(() => {
+            const old = scorer;
+            scorer = fresh;
+            try { if (old) old.destroy(); } catch { /* ignore */ }
+          }).catch((e2) => vlog(`wake model reload failed: ${e2 && e2.message ? e2.message : e2}`));
+        }
+        if (state === 'connected') {
+          setStatus('connected', `wake scorer warning: ${err && err.message ? err.message : err}`);
+        }
+      },
+    });
     try {
-      scorer = createWakeScorer({
-        modelsDir: startOpts.modelsDir || opts.modelsDir,
-        onError: (err) => {
-          /* keep looping; surface once */
-          if (state === 'connected') {
-            setStatus('connected', `wake scorer warning: ${err && err.message ? err.message : err}`);
-          }
-        },
-      });
+      scorer = makeScorer();
       await scorer.ensureSessions();
     } catch (err) {
       const code = err && err.code;
@@ -1335,6 +1652,7 @@ function createVoiceEngine(opts = {}) {
       onReady: () => {},
     };
 
+    captureHandlers = handlers;
     const createCap = opts.createCapture || defaultCreateCapture;
     capture = createCap(handlers);
     if (!capture) {
@@ -1353,12 +1671,22 @@ function createVoiceEngine(opts = {}) {
     if (capture && typeof capture.startMic === 'function') {
       try { capture.startMic(); } catch { /* ignore */ }
     }
+    lastPcmAt = 0;
+    micRestarts = 0;
+    if (!micWatch && opts.micWatchdog !== false) {
+      micWatch = setInterval(checkMic, 1000);
+      if (micWatch && typeof micWatch.unref === 'function') micWatch.unref();
+    }
     return status();
   }
 
   async function stop() {
     running = false;
     speaking = false;
+    currentSpeech = null;
+    activeAsks = 0;
+    activeAskCid = null;
+    if (micWatch) { clearInterval(micWatch); micWatch = null; }
     resetBarge();
     preRoll.length = 0;
     try { screenTurn.stop(); } catch { /* ignore */ }
@@ -1409,6 +1737,8 @@ function createVoiceEngine(opts = {}) {
     beginUtterance,
     finishUtterance,
     processUtterance,
+    runCommand,
+    interruptSpeech,
     ingestWsEvent,
     setPhase,
     _setSpeaking(v) {
@@ -1442,6 +1772,8 @@ function createVoiceEngine(opts = {}) {
       };
     },
     get phase() { return phase; },
+    get activeAsks() { return activeAsks; },
+    get speakingNow() { return speaking; },
     get _turnCount() { return turns.turns.length; },
     get scorer() { return scorer; },
     get conversationId() { return conversationId; },
@@ -1464,6 +1796,8 @@ module.exports = {
   createVoiceEngine,
   encodeWav,
   stripWakeWord,
+  findWakeWord,
+  speechMentionsName,
   resolveCredentials,
   loadConversationId,
   saveConversationId,

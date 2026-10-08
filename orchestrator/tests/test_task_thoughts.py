@@ -261,7 +261,7 @@ def test_run_loop_injects_thoughts_as_user_message(monkeypatch):
         messages,
         "system",
         "original request",
-        None,  # source
+        "task:t1:test",  # source: a background worker
         False,  # voice
         None,  # on_tool_start
         None,  # on_tool_result
@@ -281,6 +281,26 @@ def test_run_loop_injects_thoughts_as_user_message(monkeypatch):
         c.startswith("THOUGHT(S) FROM THE USER") and "turn left at the fork" in c
         for c in contents
     )
+
+
+def test_foreground_turn_gets_conversational_interjection_wording(monkeypatch):
+    """A spoken follow-up during a foreground answer is not a 'task' note."""
+    from orchestrator import core
+
+    monkeypatch.setattr(core, "_build_tool_list", lambda *a, **k: [])
+    monkeypatch.setattr(core, "_status", lambda *a, **k: None)
+    monkeypatch.setattr(core, "log_exchange", lambda *a, **k: None)
+    monkeypatch.setattr(core, "should_consolidate", lambda: False)
+    monkeypatch.setattr(core, "_flush_lessons", lambda *a, **k: None)
+    provider = _FakeProvider()
+    core._run_loop(
+        provider, "FakeProvider", [Message(role="user", content="check my email")], "system",
+        "check my email", "api", True, None, None, None, set(), set(), [], [], "scratch:fg", {},
+        thought_source=lambda: ["and the calendar too"],
+    )
+    contents = [m.content for m in provider.seen_messages[0] if m.role == "user"]
+    assert any(c.startswith("The user added this while you were still working") and "calendar" in c for c in contents)
+    assert not any("task_progress" in c for c in contents)
 
 
 def test_run_loop_unchanged_without_thought_source(monkeypatch):
