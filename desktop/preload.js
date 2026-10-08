@@ -66,4 +66,9 @@ contextBridge.exposeInMainWorld('aanya', {
   updateInstall: () => invoke('update:install', {}),
   onUpdateStatus: (handler) => on('update:status', handler),
   deviceStatus: () => invoke('device:status', {}),
+  // Learn mode (teach by demonstration): start/stop the recording, live state.
+  learnStart: (payload) => invoke('learn:start', payload || {}),
+  learnStop: () => invoke('learn:stop', {}),
+  learnStatus: () => invoke('learn:status', {}),
+  onLearnState: (handler) => on('learn:state', handler),
 });

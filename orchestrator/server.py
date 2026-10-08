@@ -101,6 +101,7 @@ from . import limits as ask_limits
 from .usage_api import router as usage_router
 from .logs import router as logs_router
 from .pwa import router as pwa_router
+from .learn.api import router as learn_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
 from .tasks.registry import TaskStatus
@@ -650,6 +651,8 @@ async def _user_scope_middleware(request: Request, call_next):
 
 
 app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
+# Learn mode (teach by demonstration): upload / list / delete recordings. Same auth.
+app.include_router(learn_router, dependencies=[Depends(_require_auth)])
 
 # No blanket auth dependency here, unlike pwa_router above — signup/login
 # must be reachable with no token at all, and logout/whoami need the

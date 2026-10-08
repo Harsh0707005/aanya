@@ -10,6 +10,7 @@ const {
   nativeTheme,
   screen,
   powerMonitor,
+  globalShortcut,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -19,6 +20,7 @@ const profile = require('./lib/profile');
 const updaterLib = require('./lib/updater');
 const { createDeviceBridge } = require('./lib/device-bridge');
 const { createDeviceLink } = require('./lib/device-link');
+const { installLearnMode } = require('./lib/learn-window');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
@@ -77,6 +79,7 @@ let healthTimer = null;
 let updater = null;
 let deviceBridge = null;
 let deviceLink = null;
+let learnMode = null; // learn mode (teach by demonstration) — lib/learn-window.js
 let notchController = null;
 let quitting = false;
 const streams = new Map(); // requestId -> AbortController
@@ -1621,12 +1624,28 @@ app.whenReady().then(async () => {
   };
 
   try {
+    // Learn mode: the recorder, its on-screen pill, ⌘⇧L and learn:* IPC. Created
+    // before the device link so the link can advertise the learn_mode tool.
+    learnMode = installLearnMode({
+      ipcMain, BrowserWindow, globalShortcut, screen,
+      getAuth: () => ({ baseUrl: sharedDeviceAuth.getServerUrl(), token: sharedDeviceAuth.getToken() }),
+      sendToRenderer,
+      desktopDir: __dirname,
+      appVersion: app.getVersion(),
+    });
+  } catch (err) {
+    console.error('[learn] failed to install:', err && err.message ? err.message : err);
+    learnMode = null;
+  }
+
+  try {
     // Default path: outbound WS /device/ws — starts on sign-in (incl. cold
     // start with a restored session). No SSH / key / Remote Login required.
     deviceLink = createDeviceLink({
       ...sharedDeviceAuth,
       userDataDir: userDataPath(),
       appVersion: app.getVersion(),
+      learnImpl: learnMode ? learnMode.controller : null,
     });
   } catch (err) {
     console.error('[device-link] failed to create:', err && err.message ? err.message : err);
@@ -1751,6 +1770,7 @@ app.on('before-quit', () => {
     if (updater) updater.stop();
   } catch { /* ignore */ }
   stopDeviceBridgeOnQuit();
+  try { if (learnMode) learnMode.dispose(); } catch { /* ignore */ }
   abortAllStreams();
   abortAllLogStreams();
   if (wsClient) wsClient.disconnect();

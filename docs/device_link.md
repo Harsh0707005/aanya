@@ -71,6 +71,7 @@ decides which wire tools it calls.
 | `browser_ensure` | `{relaunch?}` — make the automation Chrome + MCP bridge reachable | TEXT |
 | `browser_cookies` | `{host}` | COOKIES |
 | `http_request` | `{method, url, headers, body, timeout}` — the request is **made from the Mac** | HTTP |
+| `learn_mode` | `{action: start\|stop\|status, topic?}` — learn mode recording on the Mac (only advertised when the app has the learn controller; see docs/learn_mode.md) | TEXT |
 | `local_tool` | `{name, arguments}` — runs a `runs_on="device"` orchestrator tool's handler with the Mac's own Python (`python -m orchestrator.local_tool_exec`) | TEXT |
 
 ### Result payload shapes

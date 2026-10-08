@@ -1,0 +1,372 @@
+'use strict';
+
+/**
+ * Learn mode controller (Electron main): teach aanya by demonstration.
+ *
+ *   start({topic}) → spawns the Swift recorder (orchestrator/learn/recorder,
+ *                    built once into ~/.aanya/bin/aanya_learn_rec) which records
+ *                    the screen at ~2 fps with the microphone, plus an event log
+ *   stop()         → stops the recorder, then uploads the bundle to the brain
+ *                    (POST /learn/sessions) and polls until it is learned
+ *
+ * One recording at a time. State changes are pushed through onChange so the
+ * main window, the recording pill and the notch can show them. Every seam
+ * (spawn, fetch, fs, clock) is injectable for tests.
+ *
+ * The recorder never writes text typed into a password field; the brain filters
+ * the event log again before anything is stored (orchestrator/learn/privacy.py).
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const childProcess = require('child_process');
+
+const DEFAULT_MAX_SECONDS = 30 * 60;
+const READY_TIMEOUT_MS = 45 * 1000;   // first run may sit on a permission prompt
+const STOP_TIMEOUT_MS = 25 * 1000;
+const BUILD_TIMEOUT_MS = 5 * 60 * 1000;
+const POLL_MS = 3000;
+const POLL_LIMIT_MS = 20 * 60 * 1000;
+
+function defaultBin() {
+  return path.join(os.homedir(), '.aanya', 'bin', 'aanya_learn_rec');
+}
+
+function sourceDir(repoRoot) {
+  return repoRoot ? path.join(repoRoot, 'orchestrator', 'learn', 'recorder') : null;
+}
+
+function sourceHash(dir, fsImpl = fs) {
+  const h = crypto.createHash('sha256');
+  for (const name of ['main.swift', 'Info.plist']) {
+    try { h.update(fsImpl.readFileSync(path.join(dir, name))); } catch { /* missing */ }
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+function fmtDuration(ms) {
+  const s = Math.max(0, Math.round((ms || 0) / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/**
+ * @param {{
+ *   repoRoot?: string|null, binPath?: string, dataDir?: string,
+ *   spawn?: Function, fetchImpl?: Function, fsImpl?: object, now?: Function,
+ *   getAuth: () => ({ baseUrl: string, token: string }),
+ *   deviceName?: string, appVersion?: string,
+ *   onChange?: (state) => void, log?: (msg) => void,
+ *   keepLocal?: boolean, maxSeconds?: number, pollMs?: number,
+ * }} opts
+ */
+function createLearnMode(opts = {}) {
+  const spawn = opts.spawn || childProcess.spawn;
+  const fetchImpl = opts.fetchImpl || globalThis.fetch;
+  const fsImpl = opts.fsImpl || fs;
+  const now = opts.now || (() => Date.now());
+  const binPath = opts.binPath || defaultBin();
+  const dataDir = opts.dataDir || path.join(os.homedir(), '.aanya', 'learn_local');
+  const log = opts.log || ((m) => { try { console.error(`[learn] ${m}`); } catch { /* ignore */ } });
+  const onChange = typeof opts.onChange === 'function' ? opts.onChange : () => {};
+  const keepLocal = opts.keepLocal != null ? !!opts.keepLocal
+    : ['1', 'true', 'yes'].includes(String(process.env.AANYA_LEARN_KEEP_LOCAL || '').toLowerCase());
+  const maxSeconds = opts.maxSeconds || Number(process.env.AANYA_LEARN_MAX_SECONDS) || DEFAULT_MAX_SECONDS;
+  const pollMs = opts.pollMs || POLL_MS;
+
+  let child = null;
+  let stopWaiters = [];
+  let state = {
+    phase: 'idle',      // idle | starting | recording | stopping | uploading | processing | learned | failed
+    topic: '',
+    startedAt: 0,
+    durationMs: 0,
+    dir: '',
+    sessionId: null,
+    title: '',
+    summary: '',
+    stage: '',
+    error: '',
+    warnings: [],
+    permissions: null,
+  };
+
+  function emit(patch) {
+    state = { ...state, ...patch };
+    try { onChange(snapshot()); } catch { /* ignore */ }
+  }
+
+  function snapshot() {
+    const elapsed = state.phase === 'recording' && state.startedAt ? now() - state.startedAt : state.durationMs;
+    return { ...state, elapsedMs: elapsed };
+  }
+
+  // ---- recorder binary -------------------------------------------------
+
+  function runBuild(srcDir) {
+    return new Promise((resolve, reject) => {
+      log('building the learn recorder (one time, about 30 seconds)…');
+      const p = spawn('sh', [path.join(srcDir, 'build.sh'), binPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let err = '';
+      const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, BUILD_TIMEOUT_MS);
+      if (p.stderr) p.stderr.on('data', (d) => { err += String(d); });
+      p.on('error', (e) => { clearTimeout(timer); reject(e); });
+      p.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error(`recorder build failed: ${err.slice(-300) || `exit ${code}`}`));
+      });
+    });
+  }
+
+  async function ensureBinary() {
+    const src = sourceDir(opts.repoRoot);
+    const stamp = `${binPath}.src`;
+    if (!src || !fsImpl.existsSync(path.join(src, 'main.swift'))) {
+      if (fsImpl.existsSync(binPath)) return;
+      throw new Error('the learn recorder is not installed on this Mac');
+    }
+    const want = sourceHash(src, fsImpl);
+    let have = '';
+    try { have = String(fsImpl.readFileSync(stamp, 'utf8')).trim(); } catch { /* none */ }
+    if (fsImpl.existsSync(binPath) && have === want) return;
+    await runBuild(src);
+    try { fsImpl.writeFileSync(stamp, want); } catch { /* ignore */ }
+  }
+
+  // ---- start / stop ------------------------------------------------------
+
+  async function start({ topic } = {}) {
+    if (child || ['starting', 'recording', 'stopping'].includes(state.phase)) {
+      return { ok: true, text: `Already recording${state.topic ? ` (${state.topic})` : ''} — ${fmtDuration(snapshot().elapsedMs)} so far.` };
+    }
+    const cleanTopic = String(topic || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    emit({ phase: 'starting', topic: cleanTopic, error: '', warnings: [], sessionId: null, title: '', summary: '', stage: '' });
+    try {
+      await ensureBinary();
+    } catch (err) {
+      emit({ phase: 'failed', error: err.message || String(err) });
+      return { ok: false, error: state.error };
+    }
+    const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-');
+    const dir = path.join(dataDir, stamp);
+    try { fsImpl.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+
+    let p;
+    try {
+      p = spawn(binPath, ['--out', dir, '--fps', '2', '--max-edge', '1440', '--max-seconds', String(maxSeconds)],
+        { stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (err) {
+      emit({ phase: 'failed', error: `could not start the recorder: ${err.message || err}` });
+      return { ok: false, error: state.error };
+    }
+    child = p;
+    emit({ dir });
+
+    const ready = await new Promise((resolve) => {
+      let buf = '';
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+      const timer = setTimeout(() => done({ event: 'error', error: 'the recorder did not start in time' }), READY_TIMEOUT_MS);
+      p.stdout.on('data', (d) => {
+        buf += String(d);
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (!line) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          if (msg.event === 'ready' || msg.event === 'error') done(msg);
+          if (msg.event === 'stopped' || msg.event === 'error') {
+            const waiters = stopWaiters; stopWaiters = [];
+            waiters.forEach((w) => w(msg));
+          }
+        }
+      });
+      if (p.stderr) p.stderr.on('data', () => { /* swift noise */ });
+      p.on('error', (e) => done({ event: 'error', error: e.message || String(e) }));
+      p.on('close', (code) => {
+        done({ event: 'error', error: `the recorder exited (${code})` });
+        const wasRecording = state.phase === 'recording';
+        child = null;
+        const waiters = stopWaiters; stopWaiters = [];
+        waiters.forEach((w) => w({ event: 'exit', code }));
+        // Hit --max-seconds (or crashed) while recording: keep what was captured.
+        if (wasRecording) finishAndUpload('the recording reached its time limit').catch(() => {});
+      });
+    });
+
+    if (ready.event !== 'ready') {
+      try { p.kill('SIGKILL'); } catch { /* ignore */ }
+      child = null;
+      emit({ phase: 'failed', error: ready.error || 'the recorder failed to start', permissions: ready.permissions || null });
+      return { ok: false, error: state.error };
+    }
+    const perms = ready.permissions || {};
+    const warnings = [];
+    if (perms.event_tap === false) {
+      warnings.push('Clicks and typing are not being captured — allow aanya under System Settings > Privacy & Security > Accessibility and Input Monitoring.');
+    }
+    if (perms.microphone && perms.microphone !== 'granted') {
+      warnings.push('Your narration is not being recorded — allow the microphone for aanya in System Settings > Privacy & Security > Microphone.');
+    }
+    emit({ phase: 'recording', startedAt: now(), permissions: perms, warnings });
+    const tip = cleanTopic ? ` "${cleanTopic}"` : '';
+    return {
+      ok: true,
+      text: `Recording started${tip}. I'm watching your screen and listening — narrate as you go, `
+        + `then say "stop" or press Stop when you're done.${warnings.length ? ` Note: ${warnings.join(' ')}` : ''}`,
+    };
+  }
+
+  function stopRecorder() {
+    return new Promise((resolve) => {
+      if (!child) { resolve({ event: 'none' }); return; }
+      const p = child;
+      const timer = setTimeout(() => {
+        try { p.kill('SIGKILL'); } catch { /* ignore */ }
+        resolve({ event: 'killed' });
+      }, STOP_TIMEOUT_MS);
+      stopWaiters.push((msg) => { clearTimeout(timer); resolve(msg); });
+      try { p.stdin.write('stop\n'); } catch { try { p.kill('SIGINT'); } catch { /* ignore */ } }
+    });
+  }
+
+  async function stop() {
+    if (state.phase !== 'recording' && state.phase !== 'starting') {
+      return { ok: true, text: 'Not recording right now.' };
+    }
+    emit({ phase: 'stopping' });
+    const msg = await stopRecorder();
+    const durationMs = (msg && msg.duration_ms) || (state.startedAt ? now() - state.startedAt : 0);
+    emit({ durationMs });
+    // Upload in the background — the caller (a voice turn) should not wait on it.
+    finishAndUpload().catch((err) => log(`upload failed: ${err.message || err}`));
+    return { ok: true, text: `Stopped after ${fmtDuration(durationMs)}. I'm processing what you showed me now — I'll have learned it in a minute or two.` };
+  }
+
+  // ---- upload + poll -------------------------------------------------------
+
+  function readFile(p) {
+    try { return fsImpl.readFileSync(p); } catch { return null; }
+  }
+
+  async function finishAndUpload(reason) {
+    const dir = state.dir;
+    if (!dir) return;
+    if (reason) log(reason);
+    emit({ phase: 'uploading', stage: 'uploading the recording' });
+    const events = readFile(path.join(dir, 'events.jsonl'));
+    const video = readFile(path.join(dir, 'screen.mp4'));
+    if (!events) {
+      emit({ phase: 'failed', error: 'the recording produced no event log' });
+      return;
+    }
+    let eventCount = 0;
+    try { eventCount = String(events).split('\n').filter(Boolean).length; } catch { /* ignore */ }
+    const meta = {
+      topic: state.topic,
+      duration_ms: state.durationMs,
+      event_count: eventCount,
+      started_at: state.startedAt ? new Date(state.startedAt).toISOString() : null,
+      permissions: state.permissions,
+      app_version: opts.appVersion || '',
+      platform: process.platform,
+    };
+    const { baseUrl, token } = opts.getAuth ? opts.getAuth() : {};
+    if (!baseUrl) {
+      emit({ phase: 'failed', error: 'not signed in to aanya — the recording is kept on this Mac' });
+      return;
+    }
+    const form = new FormData();
+    form.append('topic', state.topic || '');
+    form.append('meta', JSON.stringify(meta));
+    form.append('device', opts.deviceName || os.hostname());
+    form.append('events', new Blob([events]), 'events.jsonl');
+    if (video) form.append('video', new Blob([video], { type: 'video/mp4' }), 'screen.mp4');
+    let res;
+    try {
+      res = await fetchImpl(`${String(baseUrl).replace(/\/+$/, '')}/learn/sessions`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+    } catch (err) {
+      emit({ phase: 'failed', error: `could not reach aanya to upload: ${err.message || err} — the recording is kept on this Mac` });
+      return;
+    }
+    if (!res.ok) {
+      let detail = '';
+      try { detail = (await res.json()).detail || ''; } catch { /* ignore */ }
+      emit({ phase: 'failed', error: `upload failed (${res.status}) ${detail}`.trim() });
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    emit({ phase: 'processing', sessionId: body.id || null, stage: 'processing' });
+    if (!keepLocal) {
+      try { fsImpl.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    if (body.id) await poll(body.id, baseUrl, token);
+  }
+
+  async function poll(id, baseUrl, token) {
+    const until = now() + POLL_LIMIT_MS;
+    while (now() < until) {
+      await new Promise((r) => setTimeout(r, pollMs));
+      let row;
+      try {
+        const res = await fetchImpl(`${String(baseUrl).replace(/\/+$/, '')}/learn/sessions/${id}`, {
+          headers: token ? { Authorization: `Bearer ${token}`, Accept: 'application/json' } : { Accept: 'application/json' },
+        });
+        if (!res.ok) continue;
+        row = await res.json();
+      } catch { continue; }
+      if (row.status === 'learned') {
+        emit({ phase: 'learned', title: row.title || '', summary: row.summary || '', stage: '' });
+        return;
+      }
+      if (row.status === 'failed') {
+        emit({ phase: 'failed', error: row.error || 'processing failed', stage: '' });
+        return;
+      }
+      if (row.stage && row.stage !== state.stage) emit({ stage: row.stage });
+    }
+  }
+
+  // ---- status / device-link wire tool ------------------------------------
+
+  function statusText() {
+    const s = snapshot();
+    switch (s.phase) {
+      case 'recording': return `Recording${s.topic ? ` "${s.topic}"` : ''} — ${fmtDuration(s.elapsedMs)} so far.`;
+      case 'starting': return 'Starting the recording.';
+      case 'stopping': return 'Stopping the recording.';
+      case 'uploading': return 'Uploading the recording.';
+      case 'processing': return `Learning from the recording${s.stage ? ` — ${s.stage}` : ''}.`;
+      case 'learned': return `Learned: ${s.title || s.topic || 'the last session'}. ${s.summary || ''}`.trim();
+      case 'failed': return `The last learn session failed: ${s.error}`;
+      default: return 'Not recording.';
+    }
+  }
+
+  /** The device-link wire tool `learn_mode` (args: {action, topic}). */
+  async function handleWireCall(args = {}) {
+    const action = String(args.action || '').toLowerCase();
+    let r;
+    if (action === 'start') r = await start({ topic: args.topic });
+    else if (action === 'stop') r = await stop();
+    else if (action === 'status') r = { ok: true, text: statusText() };
+    else r = { ok: false, error: `unknown learn_mode action '${action}'` };
+    return r.ok ? { ok: true, payload: { text: r.text } } : { ok: false, error: r.error };
+  }
+
+  function dispose() {
+    if (child) { try { child.kill('SIGINT'); } catch { /* ignore */ } }
+  }
+
+  return { start, stop, status: snapshot, statusText, handleWireCall, dispose, _ensureBinary: ensureBinary };
+}
+
+module.exports = { createLearnMode, fmtDuration, sourceHash, defaultBin };

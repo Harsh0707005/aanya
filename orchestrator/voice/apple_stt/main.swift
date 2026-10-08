@@ -31,18 +31,18 @@ func runModern(file: String, locale: Locale, hints: [String], dictation: Bool) a
     do {
         let audio = try AVAudioFile(forReading: URL(fileURLWithPath: file))
         let module: any SpeechModule
-        let results: AsyncThrowingStream<String, Error>
+        let results: AsyncThrowingStream<(String, Double, Double), Error>
         if dictation {
             let m = DictationTranscriber(locale: locale, contentHints: [], transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
             module = m
             results = AsyncThrowingStream { c in
-                Task { do { for try await r in m.results { c.yield(String(r.text.characters)) }; c.finish() } catch { c.finish(throwing: error) } }
+                Task { do { for try await r in m.results { c.yield((String(r.text.characters), r.range.start.seconds, r.range.end.seconds)) }; c.finish() } catch { c.finish(throwing: error) } }
             }
         } else {
             let m = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
             module = m
             results = AsyncThrowingStream { c in
-                Task { do { for try await r in m.results { c.yield(String(r.text.characters)) }; c.finish() } catch { c.finish(throwing: error) } }
+                Task { do { for try await r in m.results { c.yield((String(r.text.characters), r.range.start.seconds, r.range.end.seconds)) }; c.finish() } catch { c.finish(throwing: error) } }
             }
         }
         let key = "\(dictation)-\(locale.identifier)"
@@ -60,18 +60,27 @@ func runModern(file: String, locale: Locale, hints: [String], dictation: Bool) a
         }
         let setup = nowMs() - t0
         let t1 = nowMs()
-        let collector = Task { () -> String in
+        // Each result is one finalized phrase with its time range in the audio;
+        // `segments` carries them for callers that need timestamps (learn mode).
+        let collector = Task { () -> (String, [[String: Any]]) in
             var s = ""
-            for try await piece in results { s += piece }
-            return s
+            var segs: [[String: Any]] = []
+            for try await (piece, start, end) in results {
+                s += piece
+                let t = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty {
+                    segs.append(["start": start.isFinite ? start : 0, "end": end.isFinite ? end : 0, "text": t])
+                }
+            }
+            return (s, segs)
         }
         if let last = try await analyzer.analyzeSequence(from: audio) {
             try await analyzer.finalizeAndFinish(through: last)
         } else {
             await analyzer.cancelAndFinishNow()
         }
-        let text = try await collector.value
-        return ["text": text.trimmingCharacters(in: .whitespacesAndNewlines),
+        let (text, segments) = try await collector.value
+        return ["text": text.trimmingCharacters(in: .whitespacesAndNewlines), "segments": segments,
                 "engine": dictation ? "dictation" : "analyzer", "ms": nowMs() - t1, "setup_ms": setup]
     } catch {
         return ["error": "\(error)"]

@@ -96,6 +96,9 @@ const IMPLEMENTED_TOOLS = Object.freeze([
   'browser_cookies',
   'http_request',
   'local_tool',
+  // Learn mode (teach by demonstration). Advertised only when the app passes
+  // a learnImpl — see createDeviceLink.
+  'learn_mode',
 ]);
 
 const MEDIA_TOOLS = new Set([
@@ -303,6 +306,7 @@ async function executeCall(frame, {
   browserImpl,
   httpImpl,
   localImpl,
+  learnImpl,
 } = {}) {
   const id = String((frame && frame.id) || '');
   const tool = String((frame && frame.tool) || '').trim();
@@ -410,6 +414,13 @@ async function executeCall(frame, {
     if (tool === 'http_request') {
       const http = httpImpl || createHttpTools();
       return toResultFrame(id, await http.http_request(args, { timeoutS }));
+    }
+
+    if (tool === 'learn_mode') {
+      if (!learnImpl || typeof learnImpl.handleWireCall !== 'function') {
+        return { type: 'result', id, ok: false, error: 'learn mode is not available in this app' };
+      }
+      return toResultFrame(id, await learnImpl.handleWireCall(args));
     }
 
     if (tool === 'local_tool') {
@@ -569,6 +580,10 @@ function createDeviceLink(opts = {}) {
   const caps = Array.isArray(opts.capabilities)
     ? opts.capabilities.slice()
     : CAPABILITIES.slice();
+  // Learn mode lives in the app (it owns the recorder and the on-screen
+  // indicator); only advertise it when the app actually wired a controller.
+  const learnImpl = opts.learnImpl || null;
+  if (learnImpl && !caps.includes('learn_mode')) caps.push('learn_mode');
   const spawnImpl = opts.spawnImpl || defaultSpawn;
   const runShellImpl = opts.runShellImpl || runShellCommand;
   const mediaImpl = opts.mediaImpl || createMediaTools({ spawn: spawnImpl, env });
@@ -758,6 +773,7 @@ function createDeviceLink(opts = {}) {
       browserImpl,
       httpImpl,
       localImpl,
+      learnImpl,
     });
     send(result);
   }
@@ -1071,6 +1087,7 @@ function createDeviceLink(opts = {}) {
         browserImpl,
         httpImpl,
         localImpl,
+        learnImpl,
       }),
       getSocket: () => socket,
       getPhase: () => phase,

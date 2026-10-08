@@ -140,6 +140,10 @@ def _ensure_proc() -> subprocess.Popen:
 
 
 def _ask(wav_path: str, locale: str) -> str:
+    return (_ask_raw(wav_path, locale).get("text") or "").strip()
+
+
+def _ask_raw(wav_path: str, locale: str, timeout_s: float = _REQUEST_TIMEOUT_S) -> dict:
     global _proc
     with _proc_lock:
         proc = _ensure_proc()
@@ -153,7 +157,7 @@ def _ask(wav_path: str, locale: str) -> str:
 
             t = threading.Thread(target=read, daemon=True)
             t.start()
-            t.join(_REQUEST_TIMEOUT_S)
+            t.join(timeout_s)
             if t.is_alive() or not box.get("line"):
                 raise TimeoutError("Apple speech helper did not answer")
             data = json.loads(box["line"])
@@ -166,7 +170,7 @@ def _ask(wav_path: str, locale: str) -> str:
             raise
     if data.get("error"):
         raise RuntimeError(str(data["error"])[:300])
-    return (data.get("text") or "").strip()
+    return data
 
 
 def transcribe_wav_path(wav_path: str) -> str | None:
@@ -202,3 +206,23 @@ def transcribe_wav_bytes(data: bytes) -> str | None:
 def transcribe_pcm16(pcm: bytes) -> str | None:
     from .audio import pcm16_to_wav_bytes
     return transcribe_wav_bytes(pcm16_to_wav_bytes(pcm))
+
+
+def transcribe_segments(wav_path: str, timeout_s: float = 600.0) -> list[dict] | None:
+    """Timestamped phrases ``[{start, end, text}]`` (seconds) for a WAV, or None when
+    the Apple engine is not usable here. Unlike the other entry points this does
+    not require VOICE_STT_ENGINE=apple: callers (learn mode) choose it explicitly."""
+    if not supported():
+        return None
+    locale = _locale() or "en-US"
+    try:
+        data = _ask_raw(wav_path, locale, timeout_s=timeout_s)
+    except Exception as exc:
+        _log(f"Apple speech (segments) failed ({type(exc).__name__}: {str(exc)[:100]})")
+        return None
+    segs = data.get("segments")
+    if isinstance(segs, list):
+        return [{"start": float(x.get("start") or 0), "end": float(x.get("end") or 0),
+                 "text": str(x.get("text") or "").strip()} for x in segs if str(x.get("text") or "").strip()]
+    text = (data.get("text") or "").strip()
+    return [{"start": 0.0, "end": 0.0, "text": text}] if text else []
