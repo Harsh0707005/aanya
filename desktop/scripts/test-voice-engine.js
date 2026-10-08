@@ -1253,10 +1253,12 @@ async function testFalseWakeIsDropped() {
   await engine.processUtterance(oneSecondPcm(), { score: 0.99, during: 'idle', weak: true });
   assert.strictEqual(brain.log.asks.length, 0, 'a weak single-frame wake always needs the word in the transcript');
   await engine.processUtterance(oneSecondPcm(), { score: 0.98, during: 'idle' });
-  await until(() => brain.log.asks.length === 1, 3000, 'trusted wake proceeds');
+  assert.strictEqual(brain.log.asks.length, 0, 'no score is trusted without the word in the transcript');
+  await engine.processUtterance(oneSecondPcm(), {});
+  await until(() => brain.log.asks.length === 1, 3000, 'a direct (unscored) call still proceeds');
   await engine.stop();
   fs.rmSync(tmp, { recursive: true, force: true });
-  pass('two-stage wake: a wake without "aanya" in what was said is dropped unless the model was certain and idle');
+  pass('two-stage wake: a wake without "aanya" in what was said is always dropped');
 }
 
 async function testMicLoopDoesNotWaitForTheTurn() {
@@ -1274,9 +1276,10 @@ async function testMicLoopDoesNotWaitForTheTurn() {
   await engine.handlePcm(voiced, Date.now()); // closes the utterance and starts the turn
   await until(() => brain.log.asks.length === 1, 3000, 'turn asked the brain');
   assert.strictEqual(engine.activeAsks, 1, 'the brain request is still in flight');
-  const t0 = Date.now();
+  // The brain request is held open until release(): if the mic loop waited on
+  // the turn, these calls would never return.
   for (let i = 0; i < 20; i++) await engine.handlePcm(new Int16Array(480), Date.now());
-  assert.ok(Date.now() - t0 < 500, `mic blocks waited on the turn (${Date.now() - t0} ms)`);
+  assert.strictEqual(engine.activeAsks, 1, 'mic blocks were handled while the request was still in flight');
   brain.release();
   await until(() => brain.log.speaks.length >= 1, 3000, 'answer spoken after release');
   await engine.stop();

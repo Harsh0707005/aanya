@@ -50,8 +50,8 @@ async function fires(sessions, cfg, pcm, leadS, weakOut) {
   const neg = negFiles.map((f) => readWav(path.join(NEG, f)));
   const configs = [
     { name: 'old: span 0.50 s, no weak', stepSeconds: 0.25, confirmSpanSeconds: 0.5, weakSingleFrame: false },
-    { name: 'span 0.25 s, no weak', stepSeconds: 0.25, confirmSpanSeconds: 0.25, weakSingleFrame: false },
-    { name: 'new default: span 0.25 s + weak', stepSeconds: 0.25, confirmSpanSeconds: 0.25 },
+    { name: 'default: span 0.25 s', stepSeconds: 0.25, confirmSpanSeconds: 0.25, weakSingleFrame: false },
+    { name: 'span 0.25 s + weak single frames', stepSeconds: 0.25, confirmSpanSeconds: 0.25, weakSingleFrame: true },
   ];
   const aligns = [1.0, 1.03, 1.06, 1.09, 1.12, 1.15, 1.18, 1.21];
   for (const cfg of configs) {

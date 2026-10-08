@@ -51,7 +51,7 @@ const CONFIRM_SPAN_SECONDS = 0.25;
 // (the model's hot region can be narrower than the 0.25s step). A single frame
 // this confident is reported as a WEAK wake when the run ends: the caller must
 // confirm it from the transcript (voice-engine drops a weak wake whose words
-// do not contain "aanya"). Set opts.weakSingleFrame = false to disable.
+// do not contain "aanya"). Off by default; see weakSingleFrame below.
 const SINGLE_FRAME_MIN_SCORE = 0.95;
 
 // After a fire the same 3s window used to stay in `buffer` and keep sliding.
@@ -271,7 +271,11 @@ function createWakeScorer(opts = {}) {
   const stepSeconds = opts.stepSeconds || STEP_SECONDS;
   const stepSamples = Math.floor(stepSeconds * SAMPLE_RATE);
   const confirmSpan = opts.confirmSpanSeconds != null ? opts.confirmSpanSeconds : CONFIRM_SPAN_SECONDS;
-  const weakSingleFrame = opts.weakSingleFrame !== false;
+  // Off by default: on the sweep it added no wakes (240/240 either way) and two
+  // more false fires per 120 speech clips. AANYA_WAKE_WEAK=1 turns it on.
+  const weakSingleFrame = opts.weakSingleFrame != null
+    ? !!opts.weakSingleFrame
+    : /^(1|true|yes|on)$/i.test(String(process.env.AANYA_WAKE_WEAK || ''));
   const buffer = new Int16Array(WINDOW_SAMPLES); // zero-filled
   let pending = new Int16Array(0); // accumulates 30ms blocks until a step
   let run = 0;

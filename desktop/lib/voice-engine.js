@@ -51,10 +51,12 @@ const INJECT_TIMEOUT_MS = 8 * 1000;
 // pipeline fell behind). Scoring it would wake on the past — including her own
 // voice from a reply that already finished — so it only feeds the pre-roll.
 const STALE_BLOCK_MS = 600;
-// A wake whose own transcript has no "aanya" in it is accepted only when the
-// acoustic model was this sure AND nothing else was happening. Otherwise it is
-// treated as a false wake and dropped silently.
-const TRUSTED_WAKE_SCORE = 0.95;
+// A wake whose own transcript has no "aanya" in it is treated as a false wake
+// and dropped silently. Measured (scripts/wake-sweep.js): the detector fires on
+// ~3% of ordinary speech clips, often at scores above 0.95, so no score is
+// trusted on its own any more. Set AANYA_WAKE_TRUST_SCORE (e.g. 0.97) to let a
+// very confident wake through when the transcript misses the word.
+const TRUSTED_WAKE_SCORE = Number(process.env.AANYA_WAKE_TRUST_SCORE) || 1.01;
 // While she is talking, her own echo is in the mic. A wake then has to score
 // at least this and be louder than her echo by ECHO_WAKE_MULT.
 const SPEAKING_WAKE_MIN_SCORE = 0.9;
