@@ -72,9 +72,7 @@ def _list() -> str:
 
 
 def _forget(session_id) -> str:
-    from .. import app_memory, site_memory
     from ..learn import store
-    from ..workflows import store as wf_store
 
     try:
         sid = int(session_id)
@@ -83,19 +81,11 @@ def _forget(session_id) -> str:
     row = store.get(sid)
     if row is None:
         return f"error: no learn session #{sid}"
-    k = row.get("knowledge") or {}
-    removed = 0
-    for site in k.get("sites") or []:
-        for lm in site.get("landmarks") or []:
-            removed += site_memory.forget(site.get("host", ""), lm.get("note"))
-    for app in k.get("apps") or []:
-        for n in app.get("notes") or []:
-            removed += app_memory.forget(app.get("app", ""), n.get("note"))
-    for wf in (k.get("saved") or {}).get("workflows") or []:
-        if wf.get("id") and wf_store.delete(int(wf["id"])):
-            removed += 1
+    from ..learn import persist
+
+    removed = persist.unlearn(row.get("knowledge"))
     store.delete(sid)
-    return f"Forgot learn session #{sid} and {removed} landmark(s)/workflow(s) it had taught."
+    return f"Forgot learn session #{sid} and {removed} landmark(s), workflow(s) and memories it had taught."
 
 
 def _learn_mode(action: str, topic: str = "", session_id=None) -> str:

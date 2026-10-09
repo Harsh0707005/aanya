@@ -33,7 +33,8 @@ def persist(knowledge: dict, *, session_id: int | None = None) -> dict:
     from .. import app_memory, site_memory
     from ..tools import memory_self, workflow_manage
 
-    saved = {"site_landmarks": 0, "app_notes": 0, "workflows": [], "memories": 0, "hosts": [], "apps": []}
+    saved = {"site_landmarks": 0, "app_notes": 0, "workflows": [], "memories": 0, "memory_ids": [],
+             "hosts": [], "apps": []}
     topic = knowledge.get("topic") or knowledge.get("title") or ""
 
     for site in knowledge.get("sites") or []:
@@ -96,4 +97,33 @@ def persist(knowledge: dict, *, session_id: int | None = None) -> dict:
         res = memory_self._remember(fact, type="reference", entities=entities[:4])
         if res.startswith("Saved"):
             saved["memories"] += 1
+            m = re.search(r"#(\d+)", res)
+            if m:
+                saved["memory_ids"].append(int(m.group(1)))
     return saved
+
+
+def unlearn(knowledge: dict | None) -> int:
+    """Remove what a previous run of a session taught: its landmarks, app
+    notes, workflows and memories. Used by forget and before a re-learn, so a
+    corrected run replaces the old one instead of piling on top of it."""
+    from .. import app_memory, site_memory
+    from ..memory import store as mem_store
+    from ..workflows import store as wf_store
+
+    k = knowledge or {}
+    removed = 0
+    for site in k.get("sites") or []:
+        for lm in site.get("landmarks") or []:
+            removed += site_memory.forget(site.get("host", ""), lm.get("note"))
+    for app in k.get("apps") or []:
+        for n in app.get("notes") or []:
+            removed += app_memory.forget(app.get("app", ""), n.get("note"))
+    saved = k.get("saved") or {}
+    for wf in saved.get("workflows") or []:
+        if wf.get("id") and wf_store.delete(int(wf["id"])):
+            removed += 1
+    for mid in saved.get("memory_ids") or []:
+        if mem_store.delete_memory(int(mid)):
+            removed += 1
+    return removed

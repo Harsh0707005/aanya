@@ -49,6 +49,13 @@ _SYSTEM = (
     "things are (exact URLs/paths, menu routes, button and link labels), step-by-step procedures, and the tips, "
     "warnings and facts the person narrated. The person's narration is the most important signal: when they say "
     "'if you want X, go here', record exactly where 'here' is from the clicks, URLs and frames around that moment. "
+    "People correct themselves while talking: when they say something and then take it back ('sorry, not that', "
+    "'no wait', 'I mean', 'actually it's', 'just a second... it's'), the LATER statement replaces the earlier one "
+    "and the earlier one is discarded entirely, exactly as a person listening would understand it. Never record "
+    "both versions, and never offer the misspoken one as an alternative ('X or Y'). When narration and the "
+    "timeline disagree about an address, the URLs the browser actually visited are the truth. "
+    "Return ONE procedure per distinct task the person showed; different wordings, partial versions or extra "
+    "detail about the same task are merged into that single procedure, never returned as separate procedures. "
     "Rules: never include passwords, codes, personal data values (grades, marks, balances, names of other people) "
     "or anything shown as <redacted> — record WHERE something is, not its current value. Use real URLs and labels "
     "from the timeline; do not invent pages. Learn only what the person deliberately DEMONSTRATED or SAID: text "
@@ -64,7 +71,8 @@ _MERGE_SYSTEM = (
     "You merge partial notes extracted from consecutive parts of ONE teaching recording into a single final "
     "result. Combine duplicates, keep every distinct landmark, procedure and fact, join procedures that were "
     "split across parts into one complete procedure in order, and write one title and summary for the whole "
-    "recording. Same privacy rules: no secrets or personal values. Reply with ONE JSON object only, in exactly "
+    "recording. A later self-correction by the person replaces what they said before it; keep only the corrected "
+    "version. Same privacy rules: no secrets or personal values. Reply with ONE JSON object only, in exactly "
     "this shape:\n" + SCHEMA_TEXT
 )
 

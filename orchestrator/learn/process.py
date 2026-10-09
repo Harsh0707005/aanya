@@ -26,6 +26,7 @@ from pathlib import Path
 
 from .. import user_scope
 from . import extract as _extract
+from . import ground as _ground
 from . import persist as _persist
 from . import privacy, store, timeline
 
@@ -132,6 +133,19 @@ def grab_frames(video: Path, frames: list[dict], out_dir: Path) -> dict[int, str
     return result
 
 
+def _saved_frames(frames_dir: Path) -> dict[int, str]:
+    """{t_ms: base64 jpeg} from the keyframes a previous run kept on disk."""
+    out: dict[int, str] = {}
+    if not frames_dir.is_dir():
+        return out
+    for f in sorted(frames_dir.glob("*.jpg")):
+        try:
+            out[int(f.stem)] = base64.b64encode(f.read_bytes()).decode("ascii")
+        except (ValueError, OSError):
+            continue
+    return out
+
+
 def process_session(session_id: int, *, provider=None) -> dict | None:
     """Run the whole pipeline synchronously. Returns the stored knowledge or None."""
     d = store.session_dir(session_id)
@@ -149,10 +163,22 @@ def process_session(session_id: int, *, provider=None) -> dict | None:
             for ev in events:
                 fh.write(json.dumps(ev) + "\n")
 
+        # A re-learn replaces what this session taught before.
+        previous = (store.get(session_id) or {}).get("knowledge")
+        if previous:
+            _persist.unlearn(previous)
+
         video = d / VIDEO
         audio_src = d / AUDIO if (d / AUDIO).exists() else (video if _has_audio(video) else None)
         segments: list[dict] = []
-        if audio_src is not None:
+        if audio_src is None and (d / "narration.json").exists():
+            # Re-learning after the raw recording was deleted: reuse the
+            # narration already transcribed for it.
+            try:
+                segments = json.loads((d / "narration.json").read_text()) or []
+            except Exception:
+                segments = []
+        elif audio_src is not None:
             store.update(session_id, stage="transcribing your narration")
             wav = d / "narration.wav"
             if _extract_wav(audio_src, wav):
@@ -175,12 +201,17 @@ def process_session(session_id: int, *, provider=None) -> dict | None:
         items = timeline.merge(events, segments)
         frames = timeline.select_keyframes(items, duration)
         store.update(session_id, stage=f"looking at {len(frames)} key moments")
-        images = grab_frames(video, frames, d / "keyframes")
+        images = grab_frames(video, frames, d / "keyframes") if video.exists() else _saved_frames(d / "keyframes")
+        if not video.exists():
+            frames = [f for f in frames if f["t_ms"] in images] or [
+                {"t_ms": t, "reason": "saved keyframe"} for t in sorted(images)]
         chunk_list = timeline.chunks(items, [f for f in frames if f["t_ms"] in images])
         (d / "timeline.txt").write_text(timeline.render(items))
 
         store.update(session_id, stage="working out what you taught")
         knowledge = _extract.extract(chunk_list, images, topic=topic, provider=provider)
+        # Addresses are checked against what the browser actually visited.
+        knowledge = _ground.ground(knowledge, events)
         store.update(session_id, stage="saving what was learned")
         saved = _persist.persist(knowledge, session_id=session_id)
         knowledge["saved"] = saved

@@ -132,6 +132,8 @@ _SYSTEM = (
     "Answer the question about the marked spot directly, in plain spoken sentences with no "
     "markdown, no lists and no preamble. Be short and concise, because the answer is spoken exactly as you write it: lead with the answer in 1 to 3 short sentences, and use at most about 5 short sentences for something that genuinely needs explaining. Never speak a long paragraph or a one-word label; if there is more worth saying, give the headline and let them ask for more. "
     "Read text exactly as shown rather than autocorrecting it. "
+    "The question is a speech transcript: if they correct themselves ('sorry, not that', 'I mean', 'no wait'), "
+    "answer only the corrected version. "
     "Answer ONLY from what is visible in the image. If the image does not show what they ask "
     "about, or answering needs anything not on screen (checking a website, an account or an app, "
     "current or live data, something they taught or told the assistant before), do not say it is "
