@@ -93,17 +93,28 @@ function main() {
     }
   }
 
-  // 3. every step target must exist in the renderer markup
+  // 3. every step target must exist in the renderer markup, or be created by
+  //    one of the renderer's own scripts (the Monitors, Connectors and Teach
+  //    aanya sidebar entries are built by monitors.js / connectors.js /
+  //    learn.js, not written into index.html).
   const html = fs.existsSync(INDEX_HTML) ? fs.readFileSync(INDEX_HTML, 'utf8') : '';
   if (!html) fail(`missing ${INDEX_HTML}`);
+  const rendererDir = path.dirname(INDEX_HTML);
+  const scripts = fs.readdirSync(rendererDir)
+    .filter((f) => f.endsWith('.js'))
+    .map((f) => fs.readFileSync(path.join(rendererDir, f), 'utf8'))
+    .join('\n');
+  const esc = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   for (const [version, tour] of Object.entries(data.versions)) {
     for (const step of tour.steps) {
       if (!step.target) continue;
-      const name = step.target.slice(1);
+      const name = esc(step.target.slice(1));
       const found = step.target.startsWith('#')
-        ? new RegExp(`id="${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(html)
-        : new RegExp(`class="[^"]*\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(html);
-      if (!found) fail(`${version} step "${step.id}": target ${step.target} is not in renderer/index.html`);
+        ? new RegExp(`id="${name}"`).test(html)
+          || new RegExp(`\\.id\\s*=\\s*['"]${name}['"]`).test(scripts)
+        : new RegExp(`class="[^"]*\\b${name}\\b`).test(html)
+          || new RegExp(`className\\s*=\\s*['"][^'"]*\\b${name}\\b`).test(scripts);
+      if (!found) fail(`${version} step "${step.id}": target ${step.target} is not in renderer/index.html or created by a renderer script`);
     }
   }
 

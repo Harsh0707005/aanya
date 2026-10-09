@@ -2,6 +2,107 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.25": {
+      "title": "what's new in 1.0.25",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "you're on a new version",
+          "body": "aanya updated to 1.0.25. this one is a big one: you can talk to her, show her how you do things, and keep an eye on things with monitors and connectors. twelve steps, and you can skip from any of them.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "voice-on",
+          "title": "talk to aanya",
+          "body": "open settings and turn on voice notch. the first time, your mac asks for the microphone. after that, say \"aanya\" followed by what you want, like \"aanya, what's on my calendar today\". you can also say \"aanya\", pause, and then ask.",
+          "target": "#btn-settings",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "voice-notch",
+          "title": "the notch shows what she's doing",
+          "body": "while you talk, the notch at the top of the screen grows and shows she's listening, then thinking, then answering. she speaks a sentence or two, and the full answer is saved as a conversation in the sidebar. if your mac's volume is low or muted, the notch tells you.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "voice-interrupt",
+          "title": "talk over her, like a person",
+          "body": "say \"aanya\" while she's talking and she stops and listens. say it while she's still working and what you add joins what she's doing. you can correct yourself mid-sentence too, \"check the users, no wait, the requests\", and she goes with the correction.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "pointing",
+          "title": "point and ask",
+          "body": "move your pointer over something on screen while you ask, \"aanya, what is this\". a light trail follows your pointer while she listens, so you can see what she'll look at, and she answers about that spot. if the screen doesn't show the answer, she goes and finds it.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "learn",
+          "title": "teach aanya by showing her",
+          "body": "open teach aanya here, or press ⌘⇧L anywhere, or say \"aanya, learn this\". a red pill means she's recording your screen, your voice and your clicks. use the site or app the way you normally do, say out loud what you're doing, and press stop. passwords are never recorded.",
+          "target": ".ln-nav-item",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "learn-after",
+          "title": "she remembers what you showed her",
+          "body": "after you stop, she works out where things are, the steps, and which browser you were signed into, and uses them the next time you ask. everything she's learned is listed in teach aanya, where you can delete any of it. macos asks for screen recording, accessibility and input monitoring the first time.",
+          "target": ".ln-nav-item",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "monitors",
+          "title": "monitors",
+          "body": "watchers and scheduled checks live here, not in your conversations. press + and describe what to watch for, like \"tell me when a new email arrives from my bank\". open one to see each time it ran, and enable, disable or remove it.",
+          "target": ".mon-nav-item",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "connectors",
+          "title": "connect your accounts",
+          "body": "connect google, outlook, notion, trello, github, render, godaddy or aws with your own account, right from the app. each card shows whether it's connected and which account, and you can search the list or disconnect any time.",
+          "target": ".cx-nav-item",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "tasks",
+          "title": "background work, in plain english",
+          "body": "when aanya hands something off to work in the background, the tasks tab describes it in plain english and updates live as it goes. when it finishes she tells you, out loud if you're using voice.",
+          "target": "#btn-activity",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "smarter",
+          "title": "sharper and faster",
+          "body": "aanya now brings up only the memories your question is about, and replies come back faster. when she gets an answer a different way than you'd expect, for example from a database because a page wasn't signed in, she tells you where it came from.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "your-corner",
+          "title": "light, dark, and connection",
+          "body": "the theme icon down here now switches between light and dark in one click. if aanya goes offline or your sign-in expires, a banner at the top says so and she reconnects on her own. and yes, that's a new logo.",
+          "target": "#btn-theme",
+          "placement": "auto",
+          "demo": null
+        }
+      ]
+    },
     "1.0.24": {
       "title": "what's new in 1.0.24",
       "steps": [
