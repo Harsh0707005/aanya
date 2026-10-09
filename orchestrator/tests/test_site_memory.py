@@ -133,3 +133,14 @@ def test_everything_degrades_without_a_database(monkeypatch):
     assert sm.known_hosts() == []
     assert sm.forget("www.x.test") == 0
     sm.note_visit("https://www.x.test/a")  # must not raise
+
+
+def test_brand_matches_whole_words_and_skips_second_level_suffix():
+    from orchestrator import site_memory
+
+    assert site_memory._brand("scet.ac.in") == "scet"
+    assert site_memory._brand("www.linkedin.com") == "linkedin"
+    assert site_memory._has_word("check my linkedin inbox", "linkedin")
+    # 'ac' must not match inside "access".
+    assert not site_memory._has_word("any new access requests", "ac")
+    assert not site_memory._has_word("my linkedinfoo", "linkedin")

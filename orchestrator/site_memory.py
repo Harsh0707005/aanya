@@ -31,6 +31,8 @@ example; the mechanism is generic over any host.
 
 from __future__ import annotations
 
+import re
+
 import sys
 import threading
 import urllib.parse
@@ -318,7 +320,9 @@ def maps_for_query(query: str, *, cap: int = _RECALL_CAP) -> str:
     blocks = []
     for h in known_hosts():
         brand = _brand(h)
-        if h in q or (brand and brand in q):
+        # Whole words only: a substring match let 'ac' (scet.ac.in) match
+        # "access" and pulled unrelated maps into the prompt.
+        if _has_word(q, h) or (len(brand) >= 3 and _has_word(q, brand)):
             m = render_map(h, cap=cap)
             if m:
                 blocks.append(m)
@@ -338,8 +342,18 @@ def _brand(host: str) -> str:
         parts = parts[1:]
     if len(parts) < 2:
         return parts[0]
-    # For a.b.com -> 'b'; for b.com -> 'b'. Take the label before the TLD.
+    # For a.b.com -> 'b'; for b.com -> 'b'. Take the label before the TLD,
+    # skipping a second-level suffix (scet.ac.in -> 'scet', not 'ac').
+    if len(parts) >= 3 and parts[-2] in _SECOND_LEVEL and len(parts[-1]) == 2:
+        return parts[-3]
     return parts[-2]
+
+
+_SECOND_LEVEL = {"ac", "co", "com", "edu", "gov", "net", "org", "ltd", "plc", "nic", "res", "gen"}
+
+
+def _has_word(text: str, term: str) -> bool:
+    return bool(term) and re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text) is not None
 
 
 # ---------------------------------------------------------------------------

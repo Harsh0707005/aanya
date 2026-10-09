@@ -438,3 +438,14 @@ def test_single_point_trail_still_marks_the_spot():
     m.add(100, 100, 0, 1)
     out = annotate_image(img.copy(), m, mapping, annotation="trail")
     assert any(px != (255, 255, 255) for px in list(out.convert("RGB").getdata())[::7])
+
+
+def test_off_screen_questions_escalate_instead_of_answering_not_shown():
+    # A question about an account/website the screen doesn't show must go to the
+    # full agent (memory, learned workflows, browser), not get "not shown here".
+    from orchestrator import screen_snip
+
+    system = screen_snip.build_system({"annotation": "none", "mode": "full"})
+    assert "does not show what they ask" in system
+    assert "ESCALATE" in system
+    assert "say so briefly" not in system
