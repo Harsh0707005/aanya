@@ -62,3 +62,41 @@ def test_voice_prompt_follows_the_corrected_request():
     from orchestrator.system_prompt import load_stable_system_prompt
 
     assert "the later version REPLACES the earlier one" in load_stable_system_prompt(voice=True)
+
+
+def test_browser_used_is_recorded_per_site_and_procedure():
+    events = [
+        {"type": "app", "bundle_id": "com.apple.Safari", "name": "Safari", "t_ms": 1},
+        {"type": "url", "bundle_id": "com.apple.Safari", "url": "favorites://", "t_ms": 2},
+        {"type": "url", "bundle_id": "com.apple.Safari", "url": "https://doitaanya.com/admin/", "t_ms": 3},
+    ]
+    assert ground.observed_browsers(events) == {"doitaanya.com": "Safari"}
+    k = {"sites": [{"host": "doitaanya.com", "landmarks": [{"kind": "page", "note": "Admin: /admin"}]}],
+         "procedures": [{"title": "Check requests", "description": "d", "where": "doitaanya.com", "params": [],
+                         "steps": [{"tool": "browser_navigate", "arguments": {"url": "https://doitaanya.com/admin"}}],
+                         "steps_text": ["Open admin"]}],
+         "facts": [], "summary": ""}
+    out = ground.ground(k, events)
+    assert out["sites"][0]["browser"] == "Safari"
+    assert out["procedures"][0]["browser"] == "Safari"
+
+
+def test_browser_note_names_the_browser_and_the_automation_profile():
+    from orchestrator.learn import persist
+
+    note = persist.browser_note("Safari", "doitaanya.com")
+    assert "Safari" in note and "doitaanya.com" in note and "automation browser" in note
+
+
+def test_completion_summary_keeps_a_fallback_source():
+    from orchestrator import spoken
+
+    assert "say where the answer came from" in spoken._SYSTEM_COMPLETION
+
+
+def test_manager_reports_the_route_instead_of_redoing_finished_work():
+    from orchestrator.system_prompt import load_stable_system_prompt
+
+    text = load_stable_system_prompt(voice=True, manager=True)
+    assert "A note about HOW, after the work already got its answer" in text
+    assert "do NOT call start_task in that turn" in text

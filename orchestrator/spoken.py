@@ -66,6 +66,11 @@ _SYSTEM_COMPLETION = (
     "phrase what was asked and what actually happened, and whether it "
     "succeeded, in one or two plain sentences — do not narrate steps, "
     "tools, workers, or task ids, and do not end on an acknowledgement. "
+    "One exception: when the full answer says it got the result some other "
+    "way than the obvious or requested one (a fallback because the first way "
+    "was blocked, e.g. the browser was not signed in so the database was "
+    "read instead), say where the answer came from in a few plain words, so "
+    "the user knows it is verified and nothing is stuck. "
     "DISPLAY should name the outcome (e.g. \"done\", \"3 unread\", "
     "\"deploy failed\")."
 )

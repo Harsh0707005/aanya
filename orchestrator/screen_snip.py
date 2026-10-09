@@ -294,8 +294,9 @@ def handle(question: str, snip: dict, conversation_id: str | None = None) -> Sni
     usage = response.usage or {}
     ms = {"model": call_ms, "total": int((time.monotonic() - t0) * 1000)}
     provider_name = type(provider).__name__.replace("Provider", "").lower()
+    escalated = text.upper().startswith(ESCALATE)
     print(
-        f"[screen_snip] {provider_name}/{response.model} {call_ms}ms "
+        f"[screen_snip] {'escalated' if escalated else 'answered'} {provider_name}/{response.model} {call_ms}ms "
         f"mode={snip.get('mode')} ann={snip.get('annotation')} in={usage.get('input', 0)} out={usage.get('output', 0)}",
         file=sys.stderr,
         flush=True,
@@ -303,10 +304,11 @@ def handle(question: str, snip: dict, conversation_id: str | None = None) -> Sni
 
     from . import stage_log
 
-    stage_log.emit("screen snip answered", f"{provider_name}/{response.model} · {snip.get('mode')} crop, "
+    stage_log.emit("screen snip handed to the full agent" if escalated else "screen snip answered",
+                   f"{provider_name}/{response.model} · {snip.get('mode')} crop, "
                    f"{snip.get('annotation')} marks · {usage.get('input', 0)} in / {usage.get('output', 0)} out",
                    call_ms)
-    if text.upper().startswith(ESCALATE):
+    if escalated:
         desc = text[len(ESCALATE):].lstrip(" :\n").strip()
         augmented = question
         if desc:

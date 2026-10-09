@@ -449,3 +449,27 @@ def test_off_screen_questions_escalate_instead_of_answering_not_shown():
     assert "does not show what they ask" in system
     assert "ESCALATE" in system
     assert "say so briefly" not in system
+
+
+def test_an_escalated_snip_is_not_logged_as_answered(monkeypatch):
+    import base64, io
+    from PIL import Image
+    from orchestrator import screen_snip
+    from orchestrator.providers.base import Response
+
+    buf = io.BytesIO(); Image.new("RGB", (40, 30), "white").save(buf, "PNG")
+    snip = {"kind": "screen_snip", "v": 1, "mode": "full", "annotation": "none",
+            "image_b64": base64.b64encode(buf.getvalue()).decode(), "mime": "image/png"}
+
+    class P:
+        def complete(self, messages, tools=None, system=None):
+            return Response(content="ESCALATE: a code editor", model="m")
+
+    stages = []
+    monkeypatch.setattr(screen_snip, "_load_provider", lambda skip=(): P())
+    monkeypatch.setattr(screen_snip, "_recent_text_turns", lambda n=2: [])
+    from orchestrator import stage_log
+    monkeypatch.setattr(stage_log, "emit", lambda stage, *a, **k: stages.append(stage))
+    out = screen_snip.handle("how many users are there", snip)
+    assert out.signal == screen_snip.SIGNAL_ESCALATED
+    assert stages == ["screen snip handed to the full agent"]

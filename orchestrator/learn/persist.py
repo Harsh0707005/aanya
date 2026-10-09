@@ -28,6 +28,13 @@ def _host_ok(host: str) -> bool:
     return bool(re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?$", (host or "").lower().removeprefix("www.")))
 
 
+def browser_note(browser: str, host: str) -> str:
+    """Where the user's login for a site lives, phrased as an instruction."""
+    return (f"Shown in {browser}, where the user is signed in: open {host} in {browser} "
+            f"(open -a \"{browser}\" \"<url>\") and read or drive it with desktop_control. "
+            f"The automation browser is a separate profile and is not signed in there.")
+
+
 def persist(knowledge: dict, *, session_id: int | None = None) -> dict:
     """Returns counts of what was saved (shown in the app and the tool result)."""
     from .. import app_memory, site_memory
@@ -42,7 +49,10 @@ def persist(knowledge: dict, *, session_id: int | None = None) -> dict:
         if not host or not _host_ok(host):
             continue
         n = 0
-        for lm in site["landmarks"]:
+        landmarks = list(site["landmarks"])
+        if site.get("browser"):
+            landmarks.append({"kind": "gotcha", "note": browser_note(site["browser"], host)})
+        for lm in landmarks:
             if site_memory.add(host, lm["note"], kind=lm["kind"], source=SOURCE):
                 n += 1
         if n:
@@ -67,6 +77,8 @@ def persist(knowledge: dict, *, session_id: int | None = None) -> dict:
         if steps_text:
             full_desc += " Taught by demonstration. Steps: " + " ".join(
                 f"{i + 1}) {s}" for i, s in enumerate(steps_text))
+        if proc.get("browser"):
+            full_desc += " " + browser_note(proc["browser"], where or "this site")
         steps = proc.get("steps") or []
         if steps:
             params = _fix_params(steps, proc.get("params") or [])
@@ -116,6 +128,9 @@ def unlearn(knowledge: dict | None) -> int:
     for site in k.get("sites") or []:
         for lm in site.get("landmarks") or []:
             removed += site_memory.forget(site.get("host", ""), lm.get("note"))
+        if site.get("browser"):
+            removed += site_memory.forget(site_memory.host_of(site.get("host", "")),
+                                          browser_note(site["browser"], site_memory.host_of(site.get("host", ""))))
     for app in k.get("apps") or []:
         for n in app.get("notes") or []:
             removed += app_memory.forget(app.get("app", ""), n.get("note"))

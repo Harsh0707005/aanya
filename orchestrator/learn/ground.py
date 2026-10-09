@@ -58,6 +58,40 @@ def observed_hosts(events: list[dict]) -> list[str]:
     return seen
 
 
+_KNOWN_BROWSERS = {
+    "com.apple.safari": "Safari",
+    "com.google.chrome": "Google Chrome",
+    "company.thebrowser.browser": "Arc",
+    "org.mozilla.firefox": "Firefox",
+    "com.microsoft.edgemac": "Microsoft Edge",
+    "com.brave.browser": "Brave Browser",
+    "com.operasoftware.operagx": "Opera GX",
+    "com.operasoftware.opera": "Opera",
+}
+
+
+def observed_browsers(events: list[dict]) -> dict[str, str]:
+    """{host: browser app name} — the browser each site was shown in. The
+    user's logins live in THAT browser, so a later visit should use it rather
+    than the automation browser, which is signed into nothing of theirs."""
+    names: dict[str, str] = {}
+    for e in events or []:
+        bid = str(e.get("bundle_id") or "").lower()
+        if e.get("type") == "app" and bid and e.get("name"):
+            names[bid] = str(e["name"])
+    out: dict[str, str] = {}
+    for e in events or []:
+        url = str(e.get("url") or "")
+        bid = str(e.get("bundle_id") or "").lower()
+        if e.get("type") != "url" or not bid or not url.lower().startswith(("http://", "https://")):
+            continue
+        name = names.get(bid) or _KNOWN_BROWSERS.get(bid)
+        h = _host(url)
+        if h and name and h not in out:
+            out[h] = name
+    return out
+
+
 class _Mapper:
     def __init__(self, observed: list[str]):
         self.observed = observed
@@ -222,4 +256,19 @@ def ground(knowledge: dict, events: list[dict]) -> dict:
             facts.append(text)
     out["facts"] = facts
     out["summary"] = m.text(knowledge.get("summary") or "")[0]
+
+    browsers = observed_browsers(events)
+    if browsers:
+        for site in out["sites"]:
+            if site["host"] in browsers:
+                site["browser"] = browsers[site["host"]]
+        for p in out["procedures"]:
+            hosts = [_host(str(s["arguments"].get("url") or "")) for s in p.get("steps") or []
+                     if s.get("tool") == "browser_navigate"]
+            hosts += [p.get("where") or ""]
+            for h in hosts:
+                h = m.host(h) if h else None
+                if h and h in browsers:
+                    p["browser"] = browsers[h]
+                    break
     return out
