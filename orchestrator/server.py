@@ -97,6 +97,7 @@ from .logging_store import (
 )
 from .auth import router as auth_router
 from .admin import router as admin_router
+from .waitlist import router as waitlist_router
 from . import limits as ask_limits
 from .usage_api import router as usage_router
 from .logs import router as logs_router
@@ -714,6 +715,8 @@ app.include_router(auth_router)
 # Admin user-approval endpoints — admin.py applies its own per-route auth
 # (owner/master token OR an is_admin session).
 app.include_router(admin_router)
+# Public join (rate-limited, no auth) + admin-only list; see waitlist.py.
+app.include_router(waitlist_router)
 # Per-user quota / worker-slot visibility (/usage, /admin/usage) and the 429
 # handlers for rate-limit + quota refusals (production only — see limits.py).
 app.include_router(usage_router)

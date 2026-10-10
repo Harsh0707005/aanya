@@ -590,6 +590,88 @@ def send_new_version(
     return send_email(email, subject, html, text=text, account_name=account_name)
 
 
+_OS_LABELS = {"mac": "macOS", "windows": "Windows", "linux": "Linux"}
+
+
+def _os_phrase(systems) -> str:
+    names = [_OS_LABELS.get(str(x), str(x)) for x in (systems or [])]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _render_waitlist_joined(entry: dict) -> tuple[str, str, str]:
+    name = _greeting_name({"display_name": entry.get("name"), "email": entry.get("email")})
+    name_html = html_lib.escape(name, quote=False)
+    systems = _os_phrase(entry.get("os"))
+    subject = "you're on the aanya waitlist"
+    on_line = (
+        f"you're on the list, and we noted that you use {systems}."
+        if systems else "you're on the list."
+    )
+    body = (
+        _p(f"hi {name_html},")
+        + _p(html_lib.escape(on_line, quote=False))
+        + _p(
+            "aanya is a personal assistant that lives on your computer. she talks with you, "
+            "learns how you work by watching you do it once, keeps an eye on the things you "
+            "care about, and gets the work done in your apps."
+        )
+        + _p(
+            "we're letting people in a few at a time. we'll write to you at this address "
+            "as soon as she's ready for you. there's nothing else you need to do."
+        )
+        + _signoff()
+    )
+    text = (
+        f"hi {name},\n\n{on_line}\n\n"
+        "aanya is a personal assistant that lives on your computer. she talks with you, "
+        "learns how you work by watching you do it once, keeps an eye on the things you "
+        "care about, and gets the work done in your apps.\n\n"
+        "we're letting people in a few at a time. we'll write to you at this address "
+        "as soon as she's ready for you. there's nothing else you need to do.\n\n"
+        "aanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
+def _render_waitlist_admin(entry: dict, total: int | None = None) -> tuple[str, str, str]:
+    name = re.sub(r"[\r\n]+", " ", str(entry.get("name") or "")).strip() or "(no name)"
+    email = str(entry.get("email") or "").strip()
+    systems = _os_phrase(entry.get("os")) or "not given"
+    subject = f"new on the waitlist: {name}"
+    rows = [("name", name), ("email", email), ("uses", systems)]
+    if total:
+        rows.append(("people on the list", str(total)))
+    table = "".join(
+        f'<tr><td style="padding:6px 16px 6px 0;color:#8a8474;font-size:14px;">{k}</td>'
+        f'<td style="padding:6px 0;color:#1b1812;font-size:15px;">{html_lib.escape(v, quote=False)}</td></tr>'
+        for k, v in rows
+    )
+    body = (
+        _p("someone just joined the waitlist.")
+        + f'<table role="presentation" cellspacing="0" cellpadding="0" border="0">{table}</table>'
+        + _cta_button("https://doitaanya.com/admin/waitlist/", "see the waitlist")
+    )
+    text = "someone just joined the waitlist.\n\n" + "\n".join(f"{k}: {v}" for k, v in rows)
+    return subject, _wrap_html(subject, body), text
+
+
+def send_waitlist_joined(entry: dict, account_name: str | None = None) -> dict:
+    """Thank-you note to the person who joined. Never raises."""
+    subject, html, text = _render_waitlist_joined(entry)
+    return send_email(str(entry.get("email") or ""), subject, html, text=text, account_name=account_name)
+
+
+def send_waitlist_admin(entry: dict, to: str, total: int | None = None,
+                        account_name: str | None = None) -> dict:
+    """Tell the operator someone joined. Never raises."""
+    subject, html, text = _render_waitlist_admin(entry, total)
+    return send_email(to, subject, html, text=text, account_name=account_name)
+
+
 # ---------------------------------------------------------------------------
 # Event dispatch
 # ---------------------------------------------------------------------------
