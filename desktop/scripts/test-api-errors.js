@@ -1,0 +1,117 @@
+'use strict';
+// node scripts/test-api-errors.js — how lib/api.js reacts to 401/403/429.
+// A rate-limit 429 must never lock the client; only a sign-in lockout does.
+// A policy 403 must never sign the person out; only 401 (or a marked 403) does.
+
+const assert = require('assert');
+const { createApiClient, createAuthState } = require('../lib/api');
+
+function fakeResponse(status, body, headers = {}) {
+  const lower = {};
+  for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    statusText: '',
+    headers: { get: (n) => lower[String(n).toLowerCase()] ?? null },
+    text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+  };
+}
+
+function client(res) {
+  const authState = createAuthState();
+  const api = createApiClient({
+    getSettings: () => ({ serverUrl: 'https://example.test', token: 't' }),
+    authState,
+    fetchImpl: async () => res,
+  });
+  return { api, authState };
+}
+
+async function failure(api, path = '/x') {
+  try {
+    await api.request({ method: 'GET', path });
+  } catch (err) {
+    return err;
+  }
+  throw new Error('expected the request to fail');
+}
+
+async function main() {
+  // rate limit 429 → busy message with Retry-After, never locked
+  {
+    const { api, authState } = client(
+      fakeResponse(429, { detail: 'Too many requests', error: 'rate_limited', retry_after_s: 7 }, { 'Retry-After': '7' }),
+    );
+    const err = await failure(api);
+    assert.strictEqual(err.kind, 'rate-limited');
+    assert.match(err.message, /aanya is busy — try again in 7 seconds/);
+    assert.strictEqual(err.retryAfter, 7);
+    assert.strictEqual(authState.status, 'ok', 'a rate limit must not lock the client');
+  }
+  // quota 429 → the server's own sentence, never locked
+  {
+    const detail = "You've used today's aanya allowance (10 of 10 units). It resets in about 3 hours (midnight UTC).";
+    const { api, authState } = client(
+      fakeResponse(429, { detail, error: 'quota_exceeded', retry_after_s: 9000 }, { 'Retry-After': '9000' }),
+    );
+    const err = await failure(api);
+    assert.strictEqual(err.kind, 'quota');
+    assert.strictEqual(err.message, detail);
+    assert.strictEqual(authState.status, 'ok');
+  }
+  // sign-in lockout 429 (marked by the server) → locked
+  {
+    const { api, authState } = client(
+      fakeResponse(429, { detail: 'rate limited: too many invalid token attempts; retry in 600 seconds' },
+        { 'Retry-After': '600', 'X-Aanya-Auth': 'locked' }),
+    );
+    const err = await failure(api);
+    assert.strictEqual(err.kind, 'locked');
+    assert.strictEqual(authState.status, 'locked');
+    assert.match(err.message, /10 minutes/);
+  }
+  // older server: lockout recognised from the detail text alone
+  {
+    const { api, authState } = client(
+      fakeResponse(429, { detail: 'rate limited: too many invalid token attempts; retry in 60 seconds' }),
+    );
+    await failure(api);
+    assert.strictEqual(authState.status, 'locked');
+  }
+  // policy 403 → plain message, still signed in
+  {
+    const { api, authState } = client(fakeResponse(403, { detail: 'admin required' }));
+    const err = await failure(api);
+    assert.strictEqual(err.kind, 'forbidden');
+    assert.strictEqual(err.message, 'You don’t have permission to do that.');
+    assert.strictEqual(authState.status, 'ok', 'a policy 403 must not sign the person out');
+  }
+  // 403 marked as an invalid sign-in → signed out
+  {
+    const { api, authState } = client(fakeResponse(403, { detail: 'session invalid' }, { 'X-Aanya-Auth': 'invalid' }));
+    const err = await failure(api);
+    assert.strictEqual(err.kind, 'auth');
+    assert.strictEqual(authState.status, 'auth-failed');
+  }
+  // 401 → signed out
+  {
+    const { api, authState } = client(fakeResponse(401, { detail: 'invalid or missing bearer token' }));
+    const err = await failure(api);
+    assert.strictEqual(err.kind, 'auth');
+    assert.strictEqual(authState.status, 'auth-failed');
+  }
+  // 503 (store unreachable) → not signed out, humanized
+  {
+    const { api, authState } = client(fakeResponse(503, { detail: "aanya can't check your sign-in right now." }));
+    const err = await failure(api);
+    assert.strictEqual(err.kind, 'http');
+    assert.strictEqual(authState.status, 'ok');
+  }
+  console.log('test-api-errors: ok');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
