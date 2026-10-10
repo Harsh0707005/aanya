@@ -4,8 +4,8 @@ Mirrors orchestrator/tools/__init__.py's own auto-discovery pattern on
 purpose (same skip rules, same "one bad plugin doesn't take down the
 others" isolation) so a brand-new watcher source is added by dropping one
 file into orchestrator/watchers/sources/ — nothing here or in the daemon
-needs to change. That's the whole point: Gmail and X DMs are the first two
-sources, not the only two "watch this website for me" / "tell me when this
+needs to change. That's the whole point: web pages and X DMs are the first
+sources, not the only ones "watch this website for me" / "tell me when this
 element appears" work by writing a new BaseWatcher subclass and registering
 it with @register_watcher_type, same as everything else.
 """
@@ -152,7 +152,6 @@ class BaseWatcher(ABC):
     @classmethod
     def preflight(cls, config: dict) -> "str | None":
         """Optional hook run once, synchronously, before a watcher is first
-        started — for anything that needs an interactive step (e.g. Gmail's
-        one-time IMAP-scope sign-in). Returns an error message to abort
+        started — for anything that needs an interactive step (e.g. a one-time sign-in). Returns an error message to abort
         creation, or None to proceed. Default: nothing to do."""
         return None

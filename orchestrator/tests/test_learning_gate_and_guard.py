@@ -42,7 +42,7 @@ def test_repeating_source_learns_first_run_then_only_on_errors():
 
 def test_precheck_suffix_does_not_change_the_hash():
     base = "Watch the thing and act"
-    with_pre = base + "\n\nPrecheck result (already fetched by google_integration, new items):\n{...live ids...}"
+    with_pre = base + "\n\nPrecheck result (already fetched by composio_multi_execute_tool, new items):\n{...live ids...}"
     assert learning_gate.request_hash(base) == learning_gate.request_hash(with_pre)
     assert learning_gate.request_hash(base) != learning_gate.request_hash(base + " differently")
 

@@ -175,9 +175,8 @@ Done. Still worth checking by hand:
   * The owner account(s) in AANYA_OWNER_EMAILS must already be registered and
     ACTIVE (approved) — sign in with that email in the desktop app and confirm
     /auth/whoami reports is_owner=true.
-  * Platform OAuth apps for the Connectors tab: GOOGLE_CLIENT_ID /
-    GOOGLE_CLIENT_SECRET, the Outlook/Microsoft app vars, NOTION_* — without
-    them non-owners cannot connect those services.
+  * COMPOSIO_API_KEY must be set in the server's .env — without it the
+    Connectors tab shows no apps (Slack, Gmail, Notion, ...).
   * pgvector is optional (memory search falls back to a full scan without it).
   * Caddy: deploy/Caddyfile must be the one in /etc/caddy (monitors*,
     connectors*, usage routed; 404 for unknown API-host paths). Reload with

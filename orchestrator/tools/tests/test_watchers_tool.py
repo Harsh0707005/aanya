@@ -206,7 +206,7 @@ def test_list_formats_rows_with_error_and_last_event(monkeypatch):
             "watchers": [
                 {"id": 1, "name": "a", "type": "web_page", "alive": True, "status": "running"},
                 {
-                    "id": 2, "name": "b", "type": "gmail_imap", "alive": False, "status": "error",
+                    "id": 2, "name": "b", "type": "browser_dom", "alive": False, "status": "error",
                     "last_error": "boom", "last_event_at": "t1",
                 },
             ]

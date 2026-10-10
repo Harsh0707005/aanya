@@ -15,7 +15,6 @@ import openai
 import pytest
 
 from orchestrator.config import _VISION_CAPABLE, resolve_provider_name
-from orchestrator.connectors import _probe_models, connector_view
 from orchestrator.providers.base import Message, ToolCall
 from orchestrator.providers.grok_provider import GrokProvider
 
@@ -295,79 +294,3 @@ def test_complete_stream_assembles_tool_call_deltas(mock_openai_cls):
 
     final = events[-1]
     assert final.tool_calls == [ToolCall(id="call_1", name="read_file", arguments={"path": "x.txt"})]
-
-
-class _FakeResp:
-    def __init__(self, body: bytes, status: int = 200):
-        self.status = status
-        self._body = body
-
-    def read(self, _n):
-        return self._body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
-def _models_spec():
-    from orchestrator.connectors import _by_id
-
-    return _by_id()["models"]
-
-
-@patch("orchestrator.connectors.urllib.request.urlopen")
-@patch.dict("os.environ", {"MODEL_PROVIDER": "claude"}, clear=True)
-def test_grok_absent_when_key_unset(mock_urlopen):
-    view = _probe_models(_models_spec())
-    assert all(account["name"] != "grok" for account in view["accounts"])
-    mock_urlopen.assert_not_called()
-    envs = {field["env"] for field in view["fields"]}
-    assert {"GROK_API_KEY", "GROK_MODEL", "GROK_BASE_URL"} <= envs
-
-
-@patch("orchestrator.connectors.urllib.request.urlopen")
-@patch.dict(
-    "os.environ",
-    {"GROK_API_KEY": "test-key", "MODEL_PROVIDER": "grok"},
-    clear=True,
-)
-def test_grok_connected_when_models_probe_succeeds(mock_urlopen):
-    mock_urlopen.return_value = _FakeResp(b'{"data":[{"id":"grok-4.7"}]}')
-    view = connector_view("models")
-    grok = next(account for account in view["accounts"] if account["name"] == "grok")
-    assert grok["state"] == "ok"
-    assert grok["identity"] == "grok-4.7"
-    assert view["status"] == "connected"
-    assert view["status_detail"] is None
-    req = mock_urlopen.call_args.args[0]
-    assert req.full_url == "https://api.x.ai/v1/models"
-    assert req.get_header("Authorization") == "Bearer test-key"
-
-
-@patch("orchestrator.connectors.urllib.request.urlopen")
-@patch.dict(
-    "os.environ",
-    {"GROK_API_KEY": "test-key-should-not-leak", "MODEL_PROVIDER": "grok", "GROK_BASE_URL": "https://proxy.example/v1"},
-    clear=True,
-)
-def test_grok_error_when_models_probe_fails(mock_urlopen):
-    import urllib.error
-
-    mock_urlopen.side_effect = urllib.error.HTTPError(
-        "https://proxy.example/v1/models",
-        401,
-        "Unauthorized",
-        hdrs=None,
-        fp=io.BytesIO(b'{"error":"bad key test-key-should-not-leak"}'),
-    )
-    view = connector_view("models")
-    grok = next(account for account in view["accounts"] if account["name"] == "grok")
-    assert grok["state"] == "error"
-    assert grok["detail"] == "Grok models probe failed: HTTP 401."
-    assert view["status"] == "error"
-    assert view["status_detail"] == "Grok models probe failed: HTTP 401."
-    blob = json.dumps(view)
-    assert "test-key-should-not-leak" not in blob

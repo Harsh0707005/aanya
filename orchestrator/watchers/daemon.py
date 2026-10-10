@@ -4,8 +4,7 @@ ONLY, never exposed beyond this machine. It owns the live watcher threads
 watchers.py's `manage_watchers` tool talks to over plain HTTP.
 
 Why a separate process rather than a thread inside aanya-voice/aanya-chat/
-aanya-server: watcher sources like Gmail IMAP IDLE (a long-lived push
-connection) and the browser DOM observer need to keep running even when no
+aanya-server: watcher sources like the browser DOM observer and the web page diff need to keep running even when no
 interactive aanya session is open — the exact same reasoning `aanya-
 scheduler` already exists for as its own standalone process alongside the
 in-process schedules/runner.py thread (see orchestrator/scheduler_cli.py).

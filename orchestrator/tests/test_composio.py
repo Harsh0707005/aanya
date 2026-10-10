@@ -69,3 +69,128 @@ def test_errors_and_large_results():
     assert composio_tools._render({"data": None, "error": "boom"}) == "error: boom"
     big = composio_tools._render({"data": "x" * 50_000, "error": None})
     assert len(big) < 31_000 and "truncated" in big
+
+
+# ----------------------------------------------------- Connectors tab apps API
+def _fake_composio(monkeypatch, accounts=(), toolkits=(), api_key_only=(), unavailable=()):
+    """A stand-in Composio client recording what the API asked for. The catalog
+    is ``toolkits`` in popularity order. Apps in ``api_key_only`` connect with a
+    key typed on Composio's page; apps in ``unavailable`` only sign in through
+    an OAuth app the operator would have to register, so they are hidden."""
+    calls = {"authorize": [], "deleted": [], "catalog": 0}
+
+    def kit(t):
+        managed = [] if t in api_key_only or t in unavailable or t == "composio" else ["OAUTH2"]
+        schemes = ["API_KEY"] if t in api_key_only else (["NO_AUTH"] if t == "composio" else ["OAUTH2"])
+        return types.SimpleNamespace(
+            slug=t, name=t.title(), no_auth=(t == "composio"), composio_managed_auth_schemes=managed,
+            auth_schemes=schemes, auth_guide_url=f"https://docs.example/{t}" if t in api_key_only else None,
+            meta=types.SimpleNamespace(logo=f"https://logos.example/{t}", description=f"{t} app",
+                                       categories=[types.SimpleNamespace(name="email")]))
+
+    items = [kit(t) for t in toolkits]
+
+    def toolkits_list(**kw):
+        calls["catalog"] += 1
+        return types.SimpleNamespace(items=items, next_cursor=None)
+
+    class _Session:
+        def authorize(self, slug):
+            calls["authorize"].append(slug)
+            return types.SimpleNamespace(redirect_url=f"https://connect.example/{slug}")
+
+    accs = [types.SimpleNamespace(id=f"ca_{t}", toolkit=types.SimpleNamespace(slug=t), status=s) for t, s in accounts]
+    fake = types.SimpleNamespace(
+        sessions=types.SimpleNamespace(create=lambda user_id: _Session()),
+        toolkits=types.SimpleNamespace(list=toolkits_list),
+        connected_accounts=types.SimpleNamespace(
+            list=lambda **kw: types.SimpleNamespace(items=[a for a in accs if not kw.get("toolkit_slugs")
+                                                           or a.toolkit.slug in kw["toolkit_slugs"]]),
+            delete=lambda cid: calls["deleted"].append(cid),
+        ),
+    )
+    monkeypatch.setenv("COMPOSIO_API_KEY", "test")
+    monkeypatch.setattr(composio_link, "client", lambda: fake)
+    composio_link.reset_cache()
+    composio_link._catalog_cache.update(at=0.0, items=[])
+    return calls
+
+
+def test_every_connectable_app_is_listed_connected_first_and_paged(monkeypatch):
+    calls = _fake_composio(monkeypatch, accounts=[("linear", "ACTIVE"), ("slack", "EXPIRED")],
+                           toolkits=("gmail", "composio", "openai", "twitter", "github", "slack", "notion", "linear"),
+                           api_key_only=("openai",), unavailable=("twitter",))
+    seen, cursor, first = [], None, None
+    while True:
+        out = composio_link.list_apps(cursor=cursor, limit=2)
+        first = first or out
+        seen += [a["slug"] for a in out["apps"]]
+        cursor = out["next_cursor"]
+        if not cursor:
+            break
+    # API-key apps are listed too; Composio itself and operator-setup-only apps are not.
+    assert seen == ["linear", "slack", "gmail", "openai", "github", "notion"]
+    assert first["total"] == 6
+    status = {a["slug"]: a["status"] for a in first["apps"]}
+    assert status == {"linear": "connected", "slack": "expired"}
+    assert first["apps"][0]["category"] == "email" and first["apps"][0]["logo"].startswith("https://")
+    assert calls["catalog"] == 1                                       # the catalog is fetched once, then cached
+    composio_link._catalog_cache.update(at=0.0, items=[])
+
+
+def test_api_key_apps_say_so_and_kind_filters(monkeypatch):
+    _fake_composio(monkeypatch, accounts=[("gmail", "ACTIVE")], toolkits=("gmail", "openai", "github"),
+                   api_key_only=("openai",))
+    key = composio_link.list_apps(kind="api_key")
+    assert [a["slug"] for a in key["apps"]] == ["openai"]              # the user's sign-in app is not mixed in
+    app = key["apps"][0]
+    assert app["connect"] == "api_key" and "API key from Openai" in app["connect_hint"]
+    assert app["key_help_url"] == "https://docs.example/openai"
+    sign = composio_link.list_apps(kind="sign_in")
+    assert [a["slug"] for a in sign["apps"]] == ["gmail", "github"]
+    assert all(a["connect"] == "sign_in" and a["connect_hint"] is None for a in sign["apps"])
+    composio_link._catalog_cache.update(at=0.0, items=[])
+
+
+def test_apps_search_and_unconfigured(monkeypatch):
+    _fake_composio(monkeypatch, toolkits=("gmail", "outlook", "github", "mailchimp"), api_key_only=("mailchimp",))
+    out = composio_link.list_apps(search="mail")
+    assert [a["slug"] for a in out["apps"]] == ["gmail", "mailchimp"] and out["next_cursor"] is None
+    monkeypatch.delenv("COMPOSIO_API_KEY")
+    assert composio_link.list_apps() == {"configured": False, "apps": [], "next_cursor": None}
+    composio_link._catalog_cache.update(at=0.0, items=[])
+
+
+def test_connect_and_disconnect(monkeypatch):
+    calls = _fake_composio(monkeypatch, accounts=[("gmail", "ACTIVE"), ("slack", "ACTIVE")], toolkits=("gmail",))
+    assert composio_link.app("gmail")["status"] == "connected"
+    assert composio_link.connect("Gmail") == {"slug": "gmail", "redirect_url": "https://connect.example/gmail"}
+    assert composio_link.disconnect("gmail") == {"slug": "gmail", "removed": 1}
+    assert calls["deleted"] == ["ca_gmail"]                      # slack left alone
+    composio_link.reset_cache()
+
+
+def test_apps_routes_need_auth_and_answer(monkeypatch):
+    import importlib
+
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("AANYA_API_TOKEN", "unit-test-token")
+    import orchestrator.server as srv
+
+    importlib.reload(srv)
+    srv._auth_failures.clear()
+    srv._locked_until.clear()
+    _fake_composio(monkeypatch, toolkits=("gmail",))
+    api = TestClient(srv.app)
+    hdr = {"Authorization": "Bearer unit-test-token"}
+    assert api.get("/connectors/apps").status_code == 401
+    assert api.get("/connectors/apps", headers=hdr).json()["configured"] is True
+    assert api.get("/connectors/apps?kind=nope", headers=hdr).status_code == 400
+    assert api.get("/connectors/apps/gmail", headers=hdr).json()["status"] == "disconnected"
+    assert api.get("/connectors/apps/nope", headers=hdr).status_code == 404
+    r = api.post("/connectors/apps/gmail/connect", headers=hdr, json={})
+    assert r.status_code == 200 and r.json()["redirect_url"].startswith("https://")
+    monkeypatch.delenv("COMPOSIO_API_KEY")
+    assert api.post("/connectors/apps/gmail/connect", headers=hdr, json={}).status_code == 503
+    composio_link.reset_cache()

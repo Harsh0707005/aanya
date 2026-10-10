@@ -15,7 +15,7 @@ Soft-fail invite / approval / decline / download emails via Resend
 Resolution order (`resolve_api_key`): explicit `account_name` →
 `RESEND_API_KEY` → exactly one `RESEND_<ACCOUNT>_API_KEY` → otherwise
 `not_configured`. Blank / whitespace values are treated as unset. Same
-multi-account convention as `render_integration.py`.
+multi-account convention as `aws_integration.py`.
 
 This is the dedicated **doitaanya.com** Resend account. Leave keys blank
 until that account exists — email is then a logged no-op.

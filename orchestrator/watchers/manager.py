@@ -11,7 +11,7 @@ daemon.py) — the aanya-facing tool (orchestrator/tools/watchers.py) talks to
 that process over HTTP and never imports this module, so the main
 voice/chat/server process stays free of this package's heavier imports
 (the full core/tasks stack, and whichever watcher source needs a browser or
-an IMAP connection).
+a long-lived connection).
 """
 
 from __future__ import annotations

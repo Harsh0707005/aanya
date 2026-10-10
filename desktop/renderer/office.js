@@ -985,8 +985,10 @@
     cursor_agent: 'writing code with Cursor', claude_code: 'writing code with Claude Code', create_tool: 'building a new tool',
     consult: 'asking the other models', remember: 'saving a note to memory', search_memory: 'checking memory',
     task_progress: 'posting an update', send_file: 'sending a file', wait_for: 'waiting for something to finish',
-    google_integration: 'going through Gmail', outlook_integration: 'going through Outlook', trello_integration: 'updating Trello',
-    aws_integration: 'talking to AWS', github_integration: 'working with GitHub', screen_capture: 'looking at the screen',
+    aws_integration: 'talking to AWS', screen_capture: 'looking at the screen',
+    composio_search_tools: 'looking up the right app action', composio_get_tool_schemas: 'checking what the app needs',
+    composio_manage_connections: 'connecting an app', composio_multi_execute_tool: 'working in your apps',
+    composio_remote_bash_tool: 'working through the results', composio_remote_workbench: 'working through the results',
     start_task: 'delegating a task', list_tasks: 'checking on the team', task_status: 'checking a task',
   };
   const humanTool = (name) => TOOL_WORDS[name] || ('using ' + String(name || '').replace(/_/g, ' '));

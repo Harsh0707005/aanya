@@ -11,7 +11,7 @@ def test_watcher_source_is_replayed_as_an_attributed_note():
     exchanges = [
         {
             "source": "watcher:7:boss's emails",
-            "query": "A watcher you set up ('boss's emails', type 'gmail_imap') just fired...",
+            "query": "A watcher you set up ('boss's emails', type 'web_page') just fired...",
             "response": "Summarized the new email — no action needed.",
             "actions": None,
         }

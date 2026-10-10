@@ -438,12 +438,13 @@ function testRendererUsesTheSameModule() {
   }
   assert.strictEqual(typeof ctx.AanyaText.stripAnsi, 'function');
   assert.strictEqual(ctx.AanyaText.stripAnsi('\x1b[31mx\x1b[0m'), 'x');
-  // The CSP is EXACTLY the original one: no frame-src / object-src (so no
-  // <iframe>/<embed>/<object> at all), no remote origins, no inline script.
+  // The CSP is EXACTLY this one: no frame-src / object-src (so no
+  // <iframe>/<embed>/<object> at all), no inline script, and the only remote
+  // origin is Composio's logo host, for app logos in Connectors (img-src only).
   const csp = html.match(/Content-Security-Policy"\s+content="([^"]+)"/)[1];
   assert.strictEqual(
     csp,
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://logos.composio.dev; font-src 'self'; connect-src 'none'",
     'CSP unchanged',
   );
   pass('renderer loads the same lib modules (UMD), CSP unchanged');

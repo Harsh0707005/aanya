@@ -19,10 +19,8 @@ belongs to exactly one class:
                 a shared server only because credentials.py isolates the
                 process environment and token files per user (a non-owner can
                 never see the owner's secrets; with nothing connected the
-                tool just reports "not configured"). Interactive `login`
-                actions that open a browser or a callback port ON the server
-                are refused for non-owners — they connect from the desktop's
-                Connectors tab (paste-back flow) instead.
+                tool just reports "not configured"). Apps connect through
+                Composio links the user opens in their own browser.
   DEVICE        runs on the user's own Mac via the device link. Already
                 routed by device_routing; `either` tools (run_shell,
                 terminal) must NEVER fall back to the server for a non-owner.
@@ -68,8 +66,7 @@ _PLATFORM = {
     "wait_for",
 }
 _CREDENTIALED = {
-    "aws_integration", "github_integration", "godaddy_dns", "google_integration",
-    "notion_integration", "outlook_integration", "render_integration", "trello_integration",
+    "aws_integration", "godaddy_dns",
     # Composio: every call runs as the caller's own Composio user (composio_link)
     "composio_search_tools", "composio_get_tool_schemas", "composio_manage_connections",
     "composio_multi_execute_tool", "composio_remote_bash_tool", "composio_remote_workbench",
@@ -87,15 +84,6 @@ _OWNER_ONLY = {
     # owner's cloud storage settings; device_remote falls back to the master token.
     "zerodha_integration", "entity_research", "device_remote",
 }
-
-# Actions that open a browser or a callback PORT on the server host: fine for
-# the owner (it IS their machine), never for a shared-server user.
-_SERVER_SIDE_LOGIN = {"login"}
-_LOGIN_TOOLS = {
-    "google_integration", "outlook_integration", "notion_integration",
-    "zerodha_integration",
-}
-
 
 def classify(tool) -> str:
     name = getattr(tool, "name", "")
@@ -138,14 +126,6 @@ def refusal(tool, arguments: dict | None = None) -> str | None:
             "Do not try to achieve the same thing another way on the server; if this is a task on "
             "the user's own computer, use their device (run_shell / terminal) instead."
         )
-    if cls == CREDENTIALED and name in _LOGIN_TOOLS:
-        action = str((arguments or {}).get("action") or "").strip().lower()
-        if action in _SERVER_SIDE_LOGIN:
-            return (
-                f"error: `{name}` sign-in cannot be started from chat on a shared server (it would "
-                "open a browser on the server). Tell the user to open the Connectors tab in the aanya "
-                "desktop app and connect the account there. Nothing was run."
-            )
     return None
 
 

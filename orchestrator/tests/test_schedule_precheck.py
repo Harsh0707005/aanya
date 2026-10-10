@@ -86,7 +86,7 @@ def test_error_output_never_fires_and_keeps_the_previous_fingerprint():
 # ---------------------------------------------------------------- validation
 
 def _names():
-    return {"google_integration", "run_shell"}
+    return {"composio_multi_execute_tool", "run_shell"}
 
 
 def _validate(tool, args):
@@ -230,7 +230,7 @@ def test_schedule_task_rejects_bad_precheck_and_stores_good_one(monkeypatch):
     created = {}
     monkeypatch.setattr(st.store, "create", lambda t, r, k, s, n: created.update(spec=s) or 42)
     bad = st._schedule_task("m", "Check mail.", "interval", every_seconds=600,
-                            check_tool="google_integration", check_args={"bogus": 1}, fire_when="changed")
+                            check_tool="composio_multi_execute_tool", check_args={"bogus": 1}, fire_when="changed")
     assert bad.startswith("error:") and "unknown parameter" in bad
     bad2 = st._schedule_task("m", "Check mail.", "interval", every_seconds=600,
                              check_tool="run_shell", check_args={"command": "ls"}, fire_when="matches")

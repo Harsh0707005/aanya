@@ -177,7 +177,7 @@ class BrowserDomWatcher(BaseWatcher):
     def _run(self) -> None:
         # Local import: browser_mcp mounts its whole tool set on import and
         # launches nothing until first use, but there's no reason for a
-        # daemon running only a gmail_imap/web_page watcher to pay for it.
+        # daemon running only a web_page watcher to pay for it.
         from ...tools import browser_mcp
 
         url = str(self.config.get("url", "")).strip()

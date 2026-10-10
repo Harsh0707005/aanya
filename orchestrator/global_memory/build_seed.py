@@ -185,12 +185,19 @@ def _conflicted(text: str) -> bool:
     return any(p.search(text) for p in _CONFLICTED)
 
 
+# Tools that no longer exist (replaced by Composio). Facts about them would
+# only ever be filtered out at runtime, so they are not shipped.
+_REMOVED_TOOLS = re.compile(
+    r"\b(google|outlook|notion|trello|github|render)_integration\b|\bgmail_imap\b"
+)
+
+
 def build(review_dir: Path) -> dict:
     items = (behaviour(review_dir / "MERGED_behaviour.md") + tools(review_dir / "MERGED_tools.md")
              + sites(review_dir / "MERGED_sites_apps.md") + recipes(review_dir / "MERGED_recipes.md"))
     seen, unique = set(), []
     for it in items:
-        if _conflicted(it["text"]):
+        if _conflicted(it["text"]) or _REMOVED_TOOLS.search(it["text"]):
             continue
         if it["id"] not in seen:
             seen.add(it["id"])

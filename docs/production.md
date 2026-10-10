@@ -21,7 +21,7 @@ aanya has two deployment modes, chosen by one explicit setting:
 Every tool belongs to one class (`orchestrator/tools/policy.py`):
 
 - **platform** — any user: memory, notes, tasks, schedules, workflows, web search, public lookups, `wait_for` (each check runs on the user's device).
-- **credentialed** — any user, with their *own* account: AWS, GitHub, Google, Notion, Outlook, Render, Trello, GoDaddy. Safe because the process environment and token files are isolated per user. An interactive `login` that would open a browser on the server is refused; users connect from the desktop app's Connectors tab.
+- **credentialed** — any user, with their *own* account: AWS, GoDaddy, and the Composio tools (Slack, Gmail, Notion, GitHub and the rest). Safe because the process environment and token files are isolated per user. An interactive `login` that would open a browser on the server is refused; users connect from the desktop app's Connectors tab.
 - **device** — runs on the user's own Mac through the desktop app (shell, terminal, browser, screen, desktop control, local chats). With no device connected the call is refused; it never falls back to the server.
 - **owner-only** — acts on the server itself or spends unmetered platform money: server file tools, `create_tool`, the coding agents, watchers, Zerodha, image/Instagram harvesters, captcha solving, `entity_research`, `device_remote`.
 
@@ -52,23 +52,9 @@ Generate the key once and back it up (losing it makes every stored user credenti
 
 ### Connectors
 
-The Connectors tab lists eight services a user signs into with their own account: **Google** (Gmail, Calendar, Meet), **Outlook**, **Notion**, **Trello**, **GitHub**, **Render**, **GoDaddy** and **AWS**. Everything else (research helpers, WhatsApp/Teams/Contacts/meetings on the user's own computer, Zerodha) is a tool, not a connector, and does not appear there. The platform's model keys appear as a Models card for the server's owner only.
+The Connectors tab lists every app a person can connect, about 1,500 (`orchestrator/composio_link.py`, routes `/connectors/apps*`). About 220 are **sign-in** apps (Gmail, Google Calendar/Drive/Sheets/Docs, Slack, Outlook, Teams, Notion, GitHub, Linear, Jira, Trello, HubSpot, Salesforce…): the user clicks **Connect** and approves on the app's own page. The rest are **API-key** apps: the tab says so up front ("You'll need an API key from X"), and Composio's connect page asks for the key. aanya's app never has a key field and never sees the key. Apps that would need the operator to register an OAuth app with that company (Twitter/X, Xero, DocuSign…) are not listed. The operator sets `COMPOSIO_API_KEY` once, and each aanya user is a separate Composio user, so one person's accounts are never visible to another.
 
-| Connector | What a user does | Asked for | Sign-in |
-|---|---|---|---|
-| Google | click **Connect** | nothing | paste-back via the operator's Google app |
-| Outlook | click **Connect** | nothing | paste-back via the operator's Microsoft app |
-| Notion, Trello, GitHub, Render, GoDaddy | paste their own API token | the token(s) | none; stored encrypted in their vault |
-| AWS | paste an access key (any number of named accounts) | key id + secret per account | none; stored encrypted in their vault |
-
-**Google and Outlook use ONE OAuth app that the operator registers**, so users never create a cloud project or see a client secret. Set these in the server's `.env` (they are platform credentials: visible to every user's requests, never user-settable, never in the vault):
-
-    GOOGLE_CLIENT_ID=...        GOOGLE_CLIENT_SECRET=...        # GOOGLE_REDIRECT_URI optional
-    OUTLOOK_PLATFORM_CLIENT_ID=...                              # OUTLOOK_PLATFORM_CLIENT_SECRET / _REDIRECT_URI optional
-
-Register `http://localhost:8080/callback` as the redirect URI in both apps. Sign-in is paste-back: the user approves, their browser lands on an address that does not load, and they paste it back; that address only has to be a registered redirect URI, so it works against any server. For Microsoft, register a multi-tenant app ("accounts in any organizational directory and personal Microsoft accounts") with delegated `User.Read`, `Mail.Read`, `Calendars.Read` and `offline_access`; leave the secret unset for a public client. Until the operator sets an app the card reads "Sign-in isn't enabled on this server yet" and offers no button. Each user's tokens live under `~/.aanya/users/<user-id>/`, never in the shared `.env`. (Google may require its app verification before more than a handful of users can grant Gmail scopes.)
-
-The token connectors need nothing from the operator. The owner's own accounts (named `OUTLOOK_<ACCOUNT>_*`, `AWS_<ACCOUNT>_*`, and so on in `.env`) keep working exactly as in dev.
+AWS, GoDaddy and Zerodha are not in the tab. They read keys from the owner's `.env`, as in dev.
 
 ## Limits
 
@@ -109,7 +95,7 @@ Existing server: `deploy/switch_to_production.sh --owner-emails you@example.com`
 It is idempotent. Not done by the script, check by hand:
 
 - pgvector (optional): install it for your Postgres version and `CREATE EXTENSION vector;` as the superuser; without it memory retrieval is a slower full scan.
-- Platform OAuth apps for the Connectors tab: `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, `OUTLOOK_PLATFORM_CLIENT_ID`/secret, Notion's OAuth app vars. Without them non-owners cannot connect those services.
+- `COMPOSIO_API_KEY` is set in the server's `.env`; without it the Connectors tab shows no apps.
 - `/etc/caddy/Caddyfile` must match `deploy/Caddyfile` (`/monitors*`, `/connectors*`, `/usage` routed; unknown API-host paths answer 404). `caddy validate` then reload.
 - The owner account in `AANYA_OWNER_EMAILS` is registered and active; signing in with it reports `is_owner: true` from `/auth/whoami`.
 

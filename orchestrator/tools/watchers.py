@@ -10,13 +10,13 @@ autonomously with the full tool set, no special-casing anywhere else in the
 agent loop.
 
 Kept as a separate process (not a thread inside aanya-voice/aanya-chat/
-aanya-server) because watchers like Gmail IMAP IDLE and the browser DOM
+aanya-server) because watchers like the browser DOM
 observer need to keep running even when no interactive aanya session is
 open — same reasoning `aanya-scheduler` already exists for as its own
 process. This tool module itself stays deliberately light (just `requests`
 + `subprocess`) — it never imports orchestrator.watchers, so the main aanya
 process never pays for that package's heavier imports (core/tasks, a live
-browser connection, an IMAP connection); only the daemon subprocess does.
+browser connection); only the daemon subprocess does.
 """
 
 from __future__ import annotations
@@ -275,10 +275,7 @@ register(
             "'daemon_status'/'daemon_start' (the daemon auto-starts itself on any action "
             "that needs it, so these are rarely needed directly).\n\n"
             "Built-in watcher types (call list_types for the live/full list — new types can "
-            "be added as plugins without changing this tool): 'gmail_imap' (push "
-            "notification the instant new mail arrives — config: account_name, optional "
-            "folder; needs IMAP enabled on the Gmail account and a one-time browser sign-in "
-            "aanya opens itself), 'browser_dom' (watches a page in aanya's own automation "
+            "be added as plugins without changing this tool): 'browser_dom' (watches a page in aanya's own automation "
             "browser for DOM changes — config: url, container_selector, optional "
             "item_selector; pass config={'preset': 'x_dm'} for a ready-made X/Twitter DM "
             "watcher), 'web_page' (lightweight periodic fetch + text-diff for a URL, no "
@@ -294,7 +291,7 @@ register(
                 },
                 "watcher_type": {
                     "type": "string",
-                    "description": "For action='create': the watcher type name, e.g. 'gmail_imap', 'browser_dom', 'web_page'. See list_types.",
+                    "description": "For action='create': the watcher type name, e.g. 'browser_dom', 'web_page'. See list_types.",
                 },
                 "name": {
                     "type": "string",

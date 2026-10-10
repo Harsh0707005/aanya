@@ -152,59 +152,27 @@ _SECRET_MARKERS = (
     "PRIVATE_KEY", "CREDENTIAL", "CLIENT_ID", "TENANT_ID", "KEY_ID", "SESSION_KEY",
 )
 
-# The PLATFORM'S OAuth apps — the operator registers ONE Google app and ONE
-# Microsoft app for the whole server, so a user connecting Gmail or Outlook only
-# authorizes THEIR account and never creates a cloud project or pastes a client
-# secret. These are the app's identity, not anyone's tokens (tokens live in each
-# user's private token directory), so they are PLATFORM names: never masked from
-# non-owners, never user-settable, and never in a user's vault. Everything
-# else in these families (GOOGLE_*, OUTLOOK_<ACCOUNT>_* ...) stays a per-user /
-# owner integration credential. Keyed by connector id for the Connectors layer.
-PLATFORM_OAUTH_APPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    # connector id: (required names, optional names)
-    "google": (("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"), ("GOOGLE_REDIRECT_URI",)),
-    # Microsoft: a multi-tenant app; a public client needs no secret.
-    "outlook": (("OUTLOOK_PLATFORM_CLIENT_ID",), ("OUTLOOK_PLATFORM_CLIENT_SECRET", "OUTLOOK_PLATFORM_REDIRECT_URI")),
-}
-_PLATFORM_OAUTH_NAMES = frozenset(
-    n for required, optional in PLATFORM_OAUTH_APPS.values() for n in (*required, *optional)
+
+# Integration credentials the key-based tools read (AWS, GoDaddy, Zerodha,
+# research and image-harvest keys). Hidden from non-owners like every other
+# integration secret. Apps connected through Composio need none of these.
+_CATALOG_NAMES = frozenset("""
+    GODADDY_API_KEY GODADDY_API_SECRET
+    AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+    AWS_PERSONAL_ACCESS_KEY_ID AWS_PERSONAL_SECRET_ACCESS_KEY
+    ZERODHA_AANYA_API_KEY ZERODHA_AANYA_API_SECRET ZERODHA_AANYA_REDIRECT_URL
+    HIBP_API_KEY INTELX_API_KEY
+    IMAGE_HARVEST_S3_BUCKET IMAGE_HARVEST_STORE_BACKEND IMAGE_HARVEST_LOCAL_DIR
+    IMAGE_HARVEST_AWS_ACCOUNT IMAGE_HARVEST_OPENVERSE_CLIENT_ID IMAGE_HARVEST_OPENVERSE_CLIENT_SECRET
+    IMAGE_HARVEST_EUROPEANA_API_KEY IMAGE_HARVEST_SMITHSONIAN_API_KEY IMAGE_HARVEST_NYPL_API_KEY
+    IMAGE_HARVEST_FLICKR_API_KEY
+    GROK_MODEL GROK_BASE_URL
+""".split())
+_CATALOG_PATTERNS = (
+    re.compile(r"^GODADDY_[A-Z0-9]+_API_(KEY|SECRET)$", re.I),
+    re.compile(r"^AWS_[A-Z0-9]+_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|REGION|ROLE_ARN|EXTERNAL_ID)$", re.I),
+    re.compile(r"^ZERODHA_[A-Z0-9]+_(API_KEY|API_SECRET|REDIRECT_URL)$", re.I),
 )
-
-
-def platform_oauth_configured(connector_id: str) -> bool:
-    """Whether the operator has set this connector's platform OAuth app (every
-    required name has a value). Reads the real process environment: these
-    names are platform names, visible to every user's requests."""
-    spec = PLATFORM_OAUTH_APPS.get(connector_id)
-    if spec is None:
-        return False
-    return all((os.environ.get(n) or "").strip() for n in spec[0])
-
-
-_catalog_names: frozenset[str] | None = None
-_catalog_patterns: list[re.Pattern] | None = None
-
-
-def _load_catalog() -> None:
-    """Derive the connector catalog's env names and patterns once. Failure to
-    read the catalog only narrows the explicit list; the prefix and marker rules
-    still apply, so isolation never gets weaker."""
-    global _catalog_names, _catalog_patterns
-    if _catalog_names is not None:
-        return
-    names: list[str] = []
-    pats: list[re.Pattern] = []
-    try:
-        from . import connectors
-
-        for spec in connectors._all_specs():
-            for field in spec.fields:
-                names.append(field.env.upper())
-            if spec.env_pattern:
-                pats.append(re.compile(spec.env_pattern, re.I))
-    except Exception:
-        pass
-    _catalog_names, _catalog_patterns = frozenset(names), pats
 
 
 def classify(name: str) -> str:
@@ -214,14 +182,11 @@ def classify(name: str) -> str:
         return PLAIN
     if upper in _NEVER_VISIBLE:
         return INTEGRATION  # hidden from non-owners like an integration secret
-    if upper in _PLATFORM_OAUTH_NAMES:
-        return PLATFORM  # the operator's shared OAuth app, see PLATFORM_OAUTH_APPS
     if upper in _PLATFORM_EXACT or upper.startswith(_PLATFORM_PREFIXES):
         return PLATFORM
-    _load_catalog()
-    if upper in (_catalog_names or ()):
+    if upper in _CATALOG_NAMES:
         return INTEGRATION
-    if any(p.match(upper) for p in (_catalog_patterns or ())):
+    if any(p.match(upper) for p in _CATALOG_PATTERNS):
         return INTEGRATION
     if upper.startswith(_INTEGRATION_PREFIXES):
         return INTEGRATION

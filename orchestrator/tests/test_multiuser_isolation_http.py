@@ -196,8 +196,8 @@ _AUTHED = [
     ("POST", "/transcribe"), ("POST", "/speak"), ("POST", "/summarize"), ("POST", "/ask"),
     ("POST", "/ask/stream"), ("GET", "/device/list"), ("POST", "/device/register"),
     ("POST", "/device/heartbeat"), ("POST", "/device/unregister"), ("GET", "/connectors"),
-    ("POST", "/connectors/trello/credentials"), ("POST", "/connectors/trello/disconnect"),
-    ("POST", "/connectors/google/auth/start"), ("POST", "/connectors/google/auth/complete"),
+    ("GET", "/connectors/apps"), ("GET", "/connectors/apps/gmail"),
+    ("POST", "/connectors/apps/gmail/connect"), ("POST", "/connectors/apps/gmail/disconnect"),
     ("GET", "/usage"), ("GET", "/admin/usage"), ("GET", "/admin/users"), ("GET", "/logs/events"),
     ("GET", "/admin/logs"), ("POST", "/sync"), ("GET", "/sync/status"), ("GET", "/auth/whoami"),
 ]
@@ -614,45 +614,19 @@ def test_platform_settings_are_admin_only_in_production(world, abc):  # regressi
 
 
 # ================================================================== connectors
-def test_connectors_never_show_another_users_accounts(world, abc, monkeypatch):
-    """With the owner's Trello credentials in the server environment, a second
-    user's connector probe must report 'not connected', not the owner's board."""
-    (_, hdr_a, _), _ = abc
-    from orchestrator import credentials
-
-    monkeypatch.setenv("TRELLO_API_KEY", "owner-fake-key")
-    monkeypatch.setenv("TRELLO_API_TOKEN", "owner-fake-token")
-    monkeypatch.setattr(os, "environ", credentials.IsolatedEnviron(os.environ))  # what server startup installs
-    monkeypatch.setattr("orchestrator.connectors._probe_named_json", lambda *a, **k: {"status": "connected"}, raising=False)
-
-    def trello_status(hdr):
-        items = world.c.get("/connectors", headers=hdr).json()
-        items = items.get("connectors", items) if isinstance(items, dict) else items
-        row = next(c for c in items if c.get("id") == "trello")
-        return row, json.dumps(row)
-
-    row_a, raw_a = trello_status(hdr_a)
-    assert "owner-fake-key" not in raw_a and "owner-fake-token" not in raw_a
-    assert row_a.get("status") != "connected", row_a
-    row_o, raw_o = trello_status(OWNER)
-    assert "owner-fake-key" not in raw_o and "owner-fake-token" not in raw_o
-
-
-def test_connector_credentials_go_to_the_callers_own_vault_not_the_server_env(world, abc, monkeypatch):
+def test_connector_apps_run_as_each_caller(world, abc, monkeypatch):
+    """Composio apps are listed and connected as the CALLER's own Composio user."""
     (_, hdr_a, _), (_, hdr_b, _) = abc
-    from cryptography.fernet import Fernet
+    from orchestrator import composio_link
 
-    monkeypatch.setenv("AANYA_VAULT_KEY", Fernet.generate_key().decode())
-    r = world.c.post("/connectors/trello/credentials", headers=hdr_a,
-                     json={"values": {"TRELLO_API_KEY": "a-fake-key", "TRELLO_API_TOKEN": "a-fake-token"}})
-    assert r.status_code in (200, 503), r.text
-    assert "a-fake-key" not in r.text and "a-fake-token" not in r.text
-    assert os.environ.get("TRELLO_API_KEY") != "a-fake-key"          # never written to the shared environment
-    if r.status_code == 200:
-        from orchestrator import credentials
-
-        with user_scope.acting_as(uuid.UUID(world.c.get("/auth/whoami", headers=hdr_b).json()["user"]["id"])):
-            assert credentials.get("TRELLO_API_KEY") in (None, "")  # B cannot see A's vault entry
+    seen = []
+    monkeypatch.setattr(composio_link, "configured", lambda: True)
+    monkeypatch.setattr(composio_link, "catalog", lambda force=False: [])
+    monkeypatch.setattr(composio_link, "_account_states", lambda uid=None: seen.append(composio_link.composio_user_id()) or {})
+    assert world.c.get("/connectors/apps", headers=hdr_a).status_code == 200
+    assert world.c.get("/connectors/apps", headers=hdr_b).status_code == 200
+    assert len(seen) == 2 and seen[0] != seen[1] and "owner" not in seen[0] and "owner" not in seen[1]
+    assert world.c.get("/connectors", headers=hdr_a).json()["connectors"] == []
 
 
 # ===================================================================== sync

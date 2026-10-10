@@ -137,7 +137,7 @@ register(
             "\n\nPRECHECK (strongly preferred for any recurring MONITOR): if the job's purpose is to "
             "notice new or changed state — new mail from someone, a page/file/API/queue changing, a "
             "status flipping, something appearing — ALWAYS attach a precheck: `check_tool` (a "
-            "registered tool, e.g. google_integration / run_shell / web_api_call / read_file) + "
+            "registered tool, e.g. composio_multi_execute_tool / run_shell / web_api_call / read_file) + "
             "`check_args` (its exact arguments, same names as calling it directly) + `fire_when`. "
             "The scheduler runs that ONE tool call itself with no model involved, and only "
             "dispatches the full worker when the condition holds, handing it the check output "
@@ -165,7 +165,7 @@ register(
                 "time": {"type": "string", "description": "For daily/weekly/monthly: 24-hour time HH:MM, e.g. '09:00'."},
                 "weekday": {"type": "string", "description": "For kind='weekly': day name like 'monday' (or 0-6, 0=Monday)."},
                 "day": {"type": "integer", "description": "For kind='monthly': day of month 1-31 (clamped to the month's length)."},
-                "check_tool": {"type": "string", "description": "Optional precheck: the registered tool to run WITHOUT a model each tick (e.g. 'google_integration', 'run_shell', 'web_api_call', 'read_file'). The worker is dispatched only when fire_when holds on its output."},
+                "check_tool": {"type": "string", "description": "Optional precheck: the registered tool to run WITHOUT a model each tick (e.g. 'composio_multi_execute_tool', 'run_shell', 'web_api_call', 'read_file'). The worker is dispatched only when fire_when holds on its output."},
                 "check_args": {"type": "object", "description": "Arguments for check_tool, exactly as you would call it directly (validated against its schema). Put any time window here (e.g. a Gmail query 'from:x@y.com newer_than:2d')."},
                 "fire_when": {"type": "string", "enum": ["new_items", "changed", "nonempty", "matches"], "description": "When the precheck fires the worker. new_items: a new item appeared (use check_fingerprint_regex to extract ids; disappearing items don't fire). changed: output differs from last run. nonempty: output has content. matches: check_expect found. Default 'changed'."},
                 "check_expect": {"type": "string", "description": "For fire_when='matches': substring or regex to look for in the precheck output."},

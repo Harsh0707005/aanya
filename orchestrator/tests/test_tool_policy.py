@@ -74,14 +74,6 @@ def test_default_deny_for_unknown_and_runtime_created_tools(prod):
         registry._REGISTRY.pop("brand_new_generated_tool", None)
 
 
-def test_interactive_login_refused_for_non_owner_but_status_allowed(prod):
-    tool = registry._REGISTRY["google_integration"]
-    with _as(OTHER):
-        assert policy.refusal(tool, {"action": "login"})
-        assert "Connectors" in policy.refusal(tool, {"action": "login"})
-        assert policy.refusal(tool, {"action": "list_accounts"}) is None
-
-
 def test_either_tools_never_fall_back_to_the_server_for_non_owner(prod, monkeypatch):
     from orchestrator import device_routing
 

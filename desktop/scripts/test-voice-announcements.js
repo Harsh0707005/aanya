@@ -60,8 +60,8 @@ function testMirrorsManager() {
     'Now reviewing the work on check mail.',
   );
   assert.strictEqual(
-    formatAnnouncement('tool_failed', { title: 'check mail', detail: 'render_integration' }),
-    "Quick note on check mail — render integration didn't work, trying a different approach.",
+    formatAnnouncement('tool_failed', { title: 'check mail', detail: 'aws_integration' }),
+    "Quick note on check mail — aws integration didn't work, trying a different approach.",
   );
   assert.strictEqual(formatAnnouncement('started', { title: 'x' }), null);
   pass('formatAnnouncement matches manager.py wording');

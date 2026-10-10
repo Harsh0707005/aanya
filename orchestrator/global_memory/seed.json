@@ -2322,14 +2322,6 @@
    "weight": 2
   },
   {
-   "id": "f57f9fd34c53526a",
-   "kind": "tool",
-   "category": "Other tools",
-   "key": "github_integration",
-   "text": "github_integration: create a repo with `name` (not `repo_name`); GitHub search caps ~1000 results, split ranges",
-   "weight": 5
-  },
-  {
    "id": "fcf045937d59b24c",
    "kind": "tool",
    "category": "Other tools",
@@ -2392,14 +2384,6 @@
    "key": "whatsapp_local",
    "text": "whatsapp_local: find chats by contact name via list_chats (fuzzy), read with a large limit",
    "weight": 2
-  },
-  {
-   "id": "29012eb582e76395",
-   "kind": "tool",
-   "category": "Other tools",
-   "key": "trello_integration",
-   "text": "trello_integration: find boards by listing and matching names (never stored ids), then lists, then cards",
-   "weight": 5
   },
   {
    "id": "6d9c8a9734be2441",
@@ -2512,78 +2496,6 @@
    "key": "create_tool",
    "text": "create_tool: build a new tool with a full spec and example requests, then call it once to confirm registration; editing an existing tool goes through a coding agent, not create_tool",
    "weight": 4
-  },
-  {
-   "id": "4f32dbbfb0b78f77",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: `send_email` always starts a new thread; to reply in an existing thread use the Gmail web Reply flow",
-   "weight": 62
-  },
-  {
-   "id": "1af4916398ced5c2",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: pass `action` and `account_name`; use `list_accounts` and `get_profile` to map an address to its account label; an unauthenticated account needs `login` first",
-   "weight": 8
-  },
-  {
-   "id": "a8730c496bb154a7",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: `search_emails` takes a raw Gmail query and returns metadata only; use `get_message` (with `download_dir`) for bodies and attachments",
-   "weight": 15
-  },
-  {
-   "id": "14e1c5e48ed92c2b",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: `search_emails` silently caps at `limit`; a count equal to the limit means truncated",
-   "weight": 3
-  },
-  {
-   "id": "18cb9bfc39cbb3d2",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: Gmail search doesn't fuzzy-match names; search each variant",
-   "weight": 2
-  },
-  {
-   "id": "0f7935674e24a125",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: has no delete/trash action; bulk delete through the Gmail web UI",
-   "weight": 1
-  },
-  {
-   "id": "837572bcf1879e79",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: after adding a scope, linked accounts must log in again; in headless login a failing localhost callback page is expected — ask for the full callback URL; free the callback port if busy",
-   "weight": 5
-  },
-  {
-   "id": "ebdfd421cef076bd",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: a 403 \"API has not been used/disabled\" or generic OAuth \"Something went wrong\" means enable that API in the OAuth client's Cloud project",
-   "weight": 6
-  },
-  {
-   "id": "148769880512f6fb",
-   "kind": "tool",
-   "category": "Gmail (google_integration + Gmail web UI)",
-   "key": "google_integration",
-   "text": "google_integration: before replying, check `in:sent to:<address>` so you never reply twice; after sending confirm it is in Sent on the expected thread (with `has:attachment` if relevant) and verify an attachment by downloading it and comparing hash/size",
-   "weight": 79
   },
   {
    "id": "8d1021aa5e4c68d7",

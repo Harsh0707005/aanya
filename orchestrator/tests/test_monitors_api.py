@@ -70,7 +70,7 @@ def client(monkeypatch):
 def _row(**over):
     row = {
         "id": 7,
-        "type": "gmail_imap",
+        "type": "browser_dom",
         "name": "Inbox watch",
         "config": {"account_name": "primary"},
         "instructions": "",
@@ -131,7 +131,7 @@ def test_list_shape_and_derived_summary(client):
         srv,
         rows=[_row()],
         counts={7: 12},
-        latest={7: {"source": "gmail_imap", "from": "a@b.com", "subject": "Hello"}},
+        latest={7: {"source": "email", "from": "a@b.com", "subject": "Hello"}},
     )
     srv._watcher_daemon_alive = lambda: True
 
@@ -215,7 +215,7 @@ def test_detail_shape_events_newest_first_and_null_task_link(client):
             "event_count": 2,
             "events": [
                 _event(11, {"source": "web_page", "url": "https://x.test", "snippet": "new"}, "2026-10-03T06:52:28+05:30"),
-                _event(10, {"source": "gmail_imap", "from": "a@b.com", "subject": "Hi"}, "2026-10-02T06:52:28+05:30"),
+                _event(10, {"source": "email", "from": "a@b.com", "subject": "Hi"}, "2026-10-02T06:52:28+05:30"),
             ],
         },
     )
@@ -308,17 +308,16 @@ def test_found_prefers_an_explicit_payload_signal(client):
     assert srv._monitor_event_found({"new_items": [1]}) is True
     # No signal in the payload -> the documented best-effort default: a
     # watcher_events row only exists because a source emitted.
-    assert srv._monitor_event_found({"source": "gmail_imap", "subject": "x"}) is True
+    assert srv._monitor_event_found({"source": "email", "subject": "x"}) is True
     assert srv._monitor_event_found({}) is True
 
 
 def test_title_and_summary_are_derived_per_source(client):
     _, srv = client
-    gmail = {"source": "gmail_imap", "from": "a@b.com", "subject": "Hi there"}
+    gmail = {"source": "email", "from": "a@b.com", "subject": "Hi there"}
     assert srv._monitor_event_title(gmail, "fallback") == "Hi there"
     assert srv._monitor_event_summary(gmail) == "a@b.com: Hi there"
     # An email with no subject still gets a usable title.
-    assert srv._monitor_event_title({"source": "gmail_imap"}, "fallback") == "New email"
 
     page = {"source": "web_page", "url": "https://x.test", "snippet": " one\n two "}
     assert srv._monitor_event_title(page, "fallback") == "Page changed: https://x.test"

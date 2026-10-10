@@ -773,40 +773,6 @@ async function main() {
       list.notice && /may be incomplete/.test(list.notice) && list.notice.indexOf('watcher store') < 0, J(list.notice));
     }
 
-    // connectors back duplicate
-    await app.cdp.evaluate(() => { window.AanyaMonitors.close(); window.AanyaConnectors.open(); });
-    const t0 = Date.now();
-    let cxReady = false;
-    while (Date.now() - t0 < 8000) {
-      cxReady = await app.cdp.evaluate(() => {
-        const d = window.AanyaConnectors._debug();
-        return d.open && d.listStatus === 'ready' && document.querySelectorAll('#aanya-connectors .cx-row').length > 0;
-      });
-      if (cxReady) break;
-      await L.sleep(120);
-    }
-    check('connectors list loaded', cxReady);
-    await clickEl(app.cdp, '#aanya-connectors .cx-row');
-    await L.sleep(300);
-    const cxBacks = await app.cdp.evaluate(() => {
-      const ids = ['aanya-cx-back', 'aanya-cx-back2'];
-      return ids.map((id) => {
-        const e = document.getElementById(id);
-        if (!e) return { id, present: false, visible: false, text: '' };
-        const r = e.getBoundingClientRect();
-        const cs = getComputedStyle(e);
-        const visible = cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-        return { id, present: true, visible, text: (e.textContent || '').replace(/\s+/g, ' ').trim(), aria: e.getAttribute('aria-label'), display: cs.display };
-      });
-    });
-    report.observed.cxBacks = cxBacks;
-    log(`cx backs ${J(cxBacks)}`);
-    await shot(app.cdp, 'connectors-detail-back');
-    const visCx = cxBacks.filter((b) => b.visible);
-    check('Connectors detail has exactly one visible back control', visCx.length === 1, J(cxBacks));
-    check('the remaining Connectors back control reads as the way back',
-      visCx.length === 1 && /All connectors/.test(visCx[0].text + ' ' + (visCx[0].aria || '')), J(visCx));
-
     check('no renderer exceptions', app.errors.length === 0, app.errors.slice(0, 4).join(' | '));
   } catch (err) {
     failed = true;

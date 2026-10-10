@@ -33,13 +33,12 @@ def test_unknown_type_returns_none():
     assert base.get_watcher_type("does_not_exist_xyz") is None
 
 
-def test_load_watcher_sources_discovers_the_three_builtins():
+def test_load_watcher_sources_discovers_the_builtins():
     # Importing the real source modules is exactly what the daemon does at
     # startup — this proves the auto-discovery wiring, not just the
     # decorator in isolation.
     base.load_watcher_sources()
     types = base.all_watcher_types()
-    assert "gmail_imap" in types
     assert "browser_dom" in types
     assert "web_page" in types
 

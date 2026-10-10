@@ -901,7 +901,7 @@ def test_local_tool_exec_cli_protocol_end_to_end():
     # desktop_control's own imports may pull in a couple of siblings, but the
     # ~80-tool registry (and anything that acts on the server) must not load.
     assert len(loaded) <= 6, loaded
-    for heavy in ("run_shell", "terminal", "cursor_agent", "browser_mcp", "google_integration"):
+    for heavy in ("run_shell", "terminal", "cursor_agent", "browser_mcp", "aws_integration"):
         assert f"orchestrator.tools.{heavy}" not in loaded, heavy
     assert "orchestrator.server" not in ok.stderr
 

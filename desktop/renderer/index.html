@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'" />
+    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://logos.composio.dev; font-src 'self'; connect-src 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>aanya</title>
   <link rel="stylesheet" href="styles.css" />
@@ -375,6 +375,8 @@
        as monitors.js: its own sidebar entry, its own surface, its own CSS).
        It loads after monitors.js because it slots its sidebar entry directly
        beneath the Monitors one. -->
+  <!-- connectors-apps.js: pure helpers for the Apps (Composio) section. -->
+  <script src="connectors-apps.js"></script>
   <script src="connectors.js"></script>
   <!-- learn.js: the "Teach aanya" (learn mode) surface — same self-contained pattern. -->
   <script src="learn.js"></script>

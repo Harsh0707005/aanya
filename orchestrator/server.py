@@ -24,11 +24,10 @@ Endpoints:
     POST /monitors/scheduled/{id}/enable|disable|cancel — control a schedule
     POST /monitors/create — {"prompt", "attachments"} -> a background task that
                             sets the monitor up with manage_watchers / schedule_task
-    GET  /connectors      — every integration, its live status, and how to connect it
-    POST /connectors/{id}/auth/start    — begin a paste-back browser sign-in
-    POST /connectors/{id}/auth/complete — finish that sign-in with the pasted URL
-    POST /connectors/{id}/credentials   — set declared env credentials
-    POST /connectors/{id}/disconnect    — drop one account's cached session
+    GET  /connectors/apps — Composio apps (sign in, or enter that app's key on Composio's page); ?search=&cursor=&kind=
+    GET  /connectors/apps/{slug}             — one app and the caller's status
+    POST /connectors/apps/{slug}/connect     — a sign-in link to open in the browser
+    POST /connectors/apps/{slug}/disconnect  — remove the caller's account for it
     GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
     POST /settings/coding-concurrency — update that limit
     GET  /conversations           — list durable chat threads (see pwa.py)
@@ -85,7 +84,7 @@ from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, auth_store, coding_concurrency, connectors as connectors_api, device_link, inflight, pending_turns, turn_inbox, ui, user_scope, ws_hub
+from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, turn_inbox, ui, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -837,6 +836,22 @@ async def _startup() -> None:
             threading.Thread(target=_sync_global, name="global-memory-sync", daemon=True).start()
     except Exception as exc:
         print(f"[server] global memory sync failed to start: {exc}", file=sys.stderr, flush=True)
+    try:
+        # Composio's app catalog is the same for every user: fetch it once in
+        # the background so the Connectors tab's first open is fast.
+        from . import composio_link
+
+        if composio_link.configured():
+            def _warm_composio() -> None:
+                try:
+                    n = len(composio_link.catalog())
+                    print(f"[server] composio catalog cached: {n} apps", file=sys.stderr, flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[server] composio catalog warm failed: {exc}", file=sys.stderr, flush=True)
+
+            threading.Thread(target=_warm_composio, name="composio-catalog", daemon=True).start()
+    except Exception as exc:
+        print(f"[server] composio catalog warm failed to start: {exc}", file=sys.stderr, flush=True)
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)
@@ -1661,7 +1676,7 @@ def _collapse(text, limit: int = 300) -> str:
 def _monitor_event_summary(payload: dict) -> str:
     """A short human line for one run, from whatever the source actually put
     in the payload. Each source in orchestrator/watchers/sources/ carries
-    different fields (gmail_imap: from/subject, web_page: snippet,
+    different fields (web_page: snippet,
     browser_dom: text) — this picks the most informative one that is really
     there instead of assuming a single schema, and returns "" if none is."""
     sender = _collapse(payload.get("from"), 120)
@@ -1685,8 +1700,6 @@ def _monitor_event_title(payload: dict, fallback: str) -> str:
     source = str(payload.get("source") or "").strip()
     subject = _collapse(payload.get("subject"), 160)
     url = _collapse(payload.get("url"), 200)
-    if source == "gmail_imap":
-        return subject or "New email"
     if source == "web_page":
         return f"Page changed: {url}" if url else "Page changed"
     if source == "browser_dom":
@@ -1698,8 +1711,7 @@ def _monitor_event_found(payload: dict) -> bool:
     """Did this run surface something NEW?
 
     A watcher_events row only ever exists because a source called emit(), and
-    every source emits ONLY on a real change — gmail_imap on a new message,
-    web_page when the page's text hash moved, browser_dom on a matching DOM
+    every source emits ONLY on a real change — web_page when the page's text hash moved, browser_dom on a matching DOM
     mutation. manager._on_event logs the event and dispatches the task in the
     same breath, and nothing anywhere logs a "nothing happened" row, so for
     the payloads this system actually writes TODAY the honest answer is
@@ -1869,7 +1881,7 @@ def list_monitors() -> dict:
     """aanya's monitors: what each one is and how much it has found.
 
     Covers BOTH halves of the monitors system — `monitors` is the watchers
-    (orchestrator/watchers/: gmail_imap / browser_dom / web_page) and
+    (orchestrator/watchers/: browser_dom / web_page) and
     `scheduled` is the scheduled jobs (orchestrator/schedules/). Harsh's
     "Ishita email monitor" exists as one of EACH, and they are exposed as
     two separate entries: different mechanism, id, cadence and coverage, so
@@ -2648,91 +2660,68 @@ def device_unregister(
     return {"ok": True, "removed": removed}
 
 
-def _connector_payload(request_body: bytes, *, allow_empty: bool) -> dict:
-    """Parse a connector POST body into an object.
-
-    FastAPI's default validation answers a bad body with 422. These routes
-    promise 400, and an empty body is a valid "start with the default
-    account" on auth/start.
-    """
-    if not request_body or not request_body.strip():
-        if allow_empty:
-            return {}
-        raise connectors_api.ConnectorError(400, "malformed body")
-    try:
-        payload = json.loads(request_body)
-    except json.JSONDecodeError:
-        raise connectors_api.ConnectorError(400, "malformed body")
-    if not isinstance(payload, dict):
-        raise connectors_api.ConnectorError(400, "malformed body")
-    return payload
+@app.get("/connectors", dependencies=[Depends(_require_auth)])
+def connectors_list() -> dict:
+    """Compat stub for desktop builds before the Composio Connectors tab: there
+    are no key-based connector cards any more, so the list is always empty.
+    Apps are listed by GET /connectors/apps."""
+    return {"connectors": [], "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
-def _connector_http(exc: connectors_api.ConnectorError) -> HTTPException:
+def _apps_http(exc) -> HTTPException:
     return HTTPException(status_code=exc.status, detail=exc.message)
 
 
-@app.get("/connectors", dependencies=[Depends(_require_auth)])
-def connectors_list() -> dict:
-    """Every integration and whether it is usable right now.
+@app.get("/connectors/apps", dependencies=[Depends(_require_auth)])
+def connectors_apps(search: str | None = None, cursor: str | None = None, limit: int = 50,
+                    kind: str | None = None) -> dict:
+    """Every Composio app for the Connectors tab, the caller's own first and
+    then the whole catalog by popularity, paged by ``cursor``; ``search``
+    narrows it."""
+    from . import composio_link
 
-    Status is computed per connector with a deadline, so one slow upstream
-    cannot hold the tab. The list itself never raises.
-    """
-    return connectors_api.list_connectors()
-
-
-@app.post("/connectors/{connector_id}/auth/start", dependencies=[Depends(_require_auth)])
-async def connectors_auth_start(connector_id: str, request: Request) -> dict:
     try:
-        payload = _connector_payload(await request.body(), allow_empty=True)
-        account = payload.get("account_name")
-        if account is not None and not isinstance(account, str):
-            raise connectors_api.ConnectorError(400, "malformed body")
-        return connectors_api.start_auth(connector_id, account)
-    except connectors_api.ConnectorError as exc:
-        raise _connector_http(exc) from exc
+        if kind not in (None, "", "sign_in", "api_key"):
+            raise HTTPException(status_code=400, detail="kind must be sign_in or api_key")
+        return composio_link.list_apps(search=search, cursor=cursor, limit=limit, kind=kind or None)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — the tab must not break on an upstream hiccup
+        print(f"[composio] list failed: {exc}", file=sys.stderr)
+        raise HTTPException(status_code=502, detail="Couldn't load apps right now. Try again in a moment.")
 
 
-@app.post("/connectors/{connector_id}/auth/complete", dependencies=[Depends(_require_auth)])
-async def connectors_auth_complete(connector_id: str, request: Request) -> dict:
+@app.get("/connectors/apps/{slug}", dependencies=[Depends(_require_auth)])
+def connectors_app(slug: str) -> dict:
+    from . import composio_link
+
     try:
-        payload = _connector_payload(await request.body(), allow_empty=False)
-        callback = payload.get("callback")
-        account = payload.get("account_name")
-        if account is not None and not isinstance(account, str):
-            raise connectors_api.ConnectorError(400, "malformed body")
-        if callback is not None and not isinstance(callback, str):
-            raise connectors_api.ConnectorError(400, "malformed body")
-        return connectors_api.complete_auth(connector_id, callback, account)
-    except connectors_api.ConnectorError as exc:
-        raise _connector_http(exc) from exc
+        return composio_link.app(slug)
+    except composio_link.AppsError as exc:
+        raise _apps_http(exc)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[composio] app {slug} failed: {exc}", file=sys.stderr)
+        raise HTTPException(status_code=502, detail="Couldn't check that app right now.")
 
 
-@app.post("/connectors/{connector_id}/credentials", dependencies=[Depends(_require_auth)])
-async def connectors_set_credentials(connector_id: str, request: Request) -> dict:
+@app.post("/connectors/apps/{slug}/connect", dependencies=[Depends(_require_auth)])
+def connectors_app_connect(slug: str) -> dict:
+    from . import composio_link
+
     try:
-        payload = _connector_payload(await request.body(), allow_empty=False)
-        values = payload.get("values")
-        if not isinstance(values, dict):
-            raise connectors_api.ConnectorError(400, "malformed body")
-        return connectors_api.set_credentials(connector_id, values)
-    except connectors_api.ConnectorError as exc:
-        raise _connector_http(exc) from exc
-    except Exception as exc:  # noqa: BLE001 — a failed write must not echo the value
-        raise HTTPException(status_code=502, detail="could not save credentials") from exc
+        return composio_link.connect(slug)
+    except composio_link.AppsError as exc:
+        raise _apps_http(exc)
 
 
-@app.post("/connectors/{connector_id}/disconnect", dependencies=[Depends(_require_auth)])
-async def connectors_disconnect(connector_id: str, request: Request) -> dict:
+@app.post("/connectors/apps/{slug}/disconnect", dependencies=[Depends(_require_auth)])
+def connectors_app_disconnect(slug: str) -> dict:
+    from . import composio_link
+
     try:
-        payload = _connector_payload(await request.body(), allow_empty=False)
-        account = payload.get("account_name")
-        if account is not None and not isinstance(account, str):
-            raise connectors_api.ConnectorError(400, "malformed body")
-        return connectors_api.disconnect(connector_id, account)
-    except connectors_api.ConnectorError as exc:
-        raise _connector_http(exc) from exc
+        return composio_link.disconnect(slug)
+    except composio_link.AppsError as exc:
+        raise _apps_http(exc)
 
 
 @app.exception_handler(HTTPException)

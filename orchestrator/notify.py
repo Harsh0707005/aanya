@@ -5,8 +5,8 @@ using only the standard library (`urllib.request` + `json`). No third-party
 SDK, so a missing key or a network blip can never take production down via
 a dependency install failure.
 
-**Env-var scheme** (mirrors `render_integration.py`'s multi-account
-convention):
+**Env-var scheme** (the same multi-account convention as
+`aws_integration.py`):
 
 - Preferred/default: ``RESEND_API_KEY``
 - Per-account: ``RESEND_<ACCOUNT>_API_KEY`` (e.g. ``RESEND_DOITAANYA_API_KEY``)

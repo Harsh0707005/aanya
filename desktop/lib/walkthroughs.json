@@ -133,7 +133,7 @@
         {
           "id": "connectors",
           "title": "connect your accounts",
-          "body": "connect google, outlook, notion, trello, github, render, godaddy or aws with your own account, right from the app. each card shows whether it's connected and which account, and you can search the list or disconnect any time.",
+          "body": "connect gmail, calendar, slack, notion, github and hundreds more apps right from the app: search for one, tap connect, and finish signing in in your browser. each one shows whether it's connected, and you can disconnect any time.",
           "target": ".cx-nav-item",
           "placement": "auto",
           "demo": null

@@ -6,7 +6,7 @@ autonomously, exactly like any other task.
 
 This package is intentionally heavier than orchestrator/tools/watchers.py
 (the aanya-facing control tool): it pulls in the task runner, the Postgres
-store, and whichever watcher sources need a live browser or an IMAP
+store, and whichever watcher sources need a live browser or a long-lived
 connection. Only the DAEMON process (`python -m orchestrator.watchers.daemon`,
 or console script `aanya-watchers`) imports this package for real; the
 control tool talks to that process over plain HTTP on 127.0.0.1, so the main

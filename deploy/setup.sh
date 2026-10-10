@@ -572,8 +572,8 @@ write_env_file() {
         # Pass through everything else. write_env_file only knows how to emit
         # the fixed KNOWN_KEYS above — but ENV_VALUES (loaded from the
         # existing deployed .env) can hold ANY key at all: every per-service
-        # integration a tool reads via os.environ (AWS_*, GITHUB_*,
-        # GOOGLE_CLIENT_*, TRELLO_*, NOTION_*, GEMINI_*, RENDER_*, etc.),
+        # integration a tool reads via os.environ (AWS_*, GODADDY_*,
+        # COMPOSIO_*, GEMINI_*, etc.),
         # none of which this script knows the name of in advance. Without
         # this, a re-run silently DROPS every such key from the written
         # .env — a real incident: re-running for a domain/TLS change alone
