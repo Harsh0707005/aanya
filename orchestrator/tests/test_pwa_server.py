@@ -665,6 +665,7 @@ def test_get_conversation_messages(client, monkeypatch):
     c, _srv = client
     exchanges = [{"query": "hi", "response": "hello!", "created_at": None, "source": "pwa", "actions": None}]
     monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: exchanges)
+    monkeypatch.setattr(conversations, "get_conversation", lambda cid: {"id": cid})
     r = c.get("/conversations/abc/messages", headers={**GOOD, **_ip(6)})
     assert r.status_code == 200
     body = r.json()
@@ -683,6 +684,7 @@ def test_get_conversation_messages_processing_flag(client, monkeypatch):
 
     c, _srv = client
     monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: [])
+    monkeypatch.setattr(conversations, "get_conversation", lambda cid: {"id": cid})
     inflight.reset_for_tests()
     try:
         r = c.get("/conversations/conv-x/messages", headers={**GOOD, **_ip(61)})
