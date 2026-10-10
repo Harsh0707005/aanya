@@ -48,8 +48,9 @@ const CHROMIUM_APPS = new Set([
 
 const PERMISSION_ERROR =
   "error: couldn't capture the screen — macOS needs Screen Recording "
-  + 'permission. Grant it to the aanya desktop app in System Settings > '
-  + 'Privacy & Security > Screen Recording, then try again.';
+  + 'permission. The user must allow Screen Recording for aanya: System '
+  + 'Settings > Privacy & Security > Screen Recording, turn on aanya, then '
+  + 'quit and reopen aanya and try again. Tell the user exactly this.';
 const CANCELLED_ERROR =
   'cancelled: no region was selected (screen capture was dismissed).';
 const NOT_MAC_ERROR = (what) =>
@@ -262,8 +263,24 @@ function firstLine(s) {
 // ── Handlers ─────────────────────────────────────────────────────
 
 /**
+ * macOS Screen Recording permission for this app, from the main process:
+ * 'granted' | 'denied' | 'restricted' | 'not-determined' | 'unknown'.
+ * Outside Electron (unit tests, plain node) there is no answer: 'unknown'.
+ */
+function defaultScreenAccessStatus() {
+  try {
+    const sp = require('electron').systemPreferences;
+    if (sp && typeof sp === 'object' && typeof sp.getMediaAccessStatus === 'function') {
+      return String(sp.getMediaAccessStatus('screen') || 'unknown');
+    }
+  } catch { /* not in Electron */ }
+  return 'unknown';
+}
+
+/**
  * @param {{
  *   spawn?, fsp?, platform?, hostname?, homedir?, tmpdir?, env?, now?: () => Date,
+ *   screenAccessStatus?: () => string,
  * }} opts  every seam is injectable so tests never touch the real screen.
  */
 function createMediaTools(opts = {}) {
@@ -275,6 +292,9 @@ function createMediaTools(opts = {}) {
   const tmpdir = opts.tmpdir || os.tmpdir();
   const env = opts.env || process.env;
   const now = opts.now || (() => new Date());
+  const screenAccessStatus = typeof opts.screenAccessStatus === 'function'
+    ? opts.screenAccessStatus
+    : defaultScreenAccessStatus;
   const cenv = childEnv(env);
 
   const run = (cmd, args, o) => runCmd(spawn, cmd, args, { env: cenv, ...o });
@@ -420,6 +440,12 @@ function createMediaTools(opts = {}) {
   // ── screen_capture ──
   async function screen_capture(args = {}, ctx = {}) {
     if (!isMac()) return fail(NOT_MAC_ERROR('screen capture'));
+    // Ask macOS first. Without permission, recent macOS versions don't fail
+    // screencapture — they hand back a picture of just the wallpaper, which
+    // the brain would then describe as if it were the user's screen.
+    let access = 'unknown';
+    try { access = String(screenAccessStatus() || 'unknown'); } catch { access = 'unknown'; }
+    if (access === 'denied' || access === 'restricted') return fail(PERMISSION_ERROR);
     const regionArg = String(args.region || 'full').trim().toLowerCase();
     const interactive = ['region', 'interactive', 'selection', 'part', 'area'].includes(regionArg);
     // The interactive crosshair waits on a human; a plain capture is instant.
@@ -691,5 +717,6 @@ module.exports = {
   VIDEO_EXT,
   CHROMIUM_APPS,
   PERMISSION_ERROR,
+  defaultScreenAccessStatus,
   CANCELLED_ERROR,
 };

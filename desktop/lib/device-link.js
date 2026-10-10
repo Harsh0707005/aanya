@@ -36,11 +36,18 @@ const {
 const { createMediaTools } = require('./device-media');
 const { createBrowserTools } = require('./device-browser');
 const { createHttpTools } = require('./device-http');
-const { createLocalTools } = require('./device-local');
+const { createLocalTools, localToolsAvailable, learnRecorderAvailable } = require('./device-local');
 
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
+// The server pings every 20s. Nothing at all from it for this long means the
+// socket is half-open (sleep, a Wi-Fi change, a NAT that forgot us): drop it
+// and reconnect instead of believing a dead link is up.
+const SILENCE_TIMEOUT_MS = 45_000;
+const SILENCE_CHECK_MS = 5_000;
+// A handshake that never completes is abandoned (then retried with backoff).
+const HANDSHAKE_TIMEOUT_MS = 15_000;
 // Bounded reconnects. After this many CONSECUTIVE failed connects the link
 // PARKS: no fast retries, only one slow probe per PARKED_PROBE_MS. Tradeoff
 // (deliberate): a long outage costs at most 1 connect / 5 min instead of one
@@ -171,6 +178,19 @@ function isAuthStopCloseCode(code) {
 /** True for a handshake-rejection HTTP status that must latch the link. */
 function isAuthStopStatus(status) {
   return AUTH_STOP_STATUSES.includes(Number(status));
+}
+
+/**
+ * What this Mac can actually do. desktop_control runs the repo's own Python
+ * (device-local.js): advertise it only when that checkout is here — a
+ * downloaded app has none, and advertising it would make the brain route
+ * native-app control to a Mac that can only answer with an error.
+ */
+function defaultCapabilities({ env = process.env, localAvailable } = {}) {
+  const canLocal = typeof localAvailable === 'function'
+    ? !!localAvailable()
+    : localToolsAvailable({ env });
+  return CAPABILITIES.filter((c) => c !== 'desktop_control' || canLocal);
 }
 
 function buildHelloFrame({
@@ -577,12 +597,17 @@ function createDeviceLink(opts = {}) {
   };
   const randomFn = opts.randomFn || Math.random;
   const env = opts.env || process.env;
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const caps = Array.isArray(opts.capabilities)
     ? opts.capabilities.slice()
-    : CAPABILITIES.slice();
+    : defaultCapabilities({ env, localAvailable: opts.localAvailable });
   // Learn mode lives in the app (it owns the recorder and the on-screen
-  // indicator); only advertise it when the app actually wired a controller.
-  const learnImpl = opts.learnImpl || null;
+  // indicator); only advertise it when the app actually wired a controller
+  // AND this Mac can record (the recorder is installed or buildable here).
+  const learnAvailable = typeof opts.learnAvailable === 'function'
+    ? opts.learnAvailable
+    : () => learnRecorderAvailable({ env });
+  const learnImpl = opts.learnImpl && learnAvailable() ? opts.learnImpl : null;
   if (learnImpl && !caps.includes('learn_mode')) caps.push('learn_mode');
   const spawnImpl = opts.spawnImpl || defaultSpawn;
   const runShellImpl = opts.runShellImpl || runShellCommand;
@@ -601,6 +626,8 @@ function createDeviceLink(opts = {}) {
   let attempt = 0;
   let retryTimer = null;
   let heartbeatTimer = null;
+  let silenceTimer = null;
+  let lastFrameAt = 0;
   let phase = 'idle'; // idle | connecting | connected | auth-failed | locked | disabled | closed
   let lastError = null;
   let connectedAt = null;
@@ -688,6 +715,31 @@ function createDeviceLink(opts = {}) {
       timers.clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
+    if (silenceTimer) {
+      timers.clearInterval(silenceTimer);
+      silenceTimer = null;
+    }
+  }
+
+  /** Drop the current socket as dead; its close handler reconnects. */
+  function dropDeadSocket(reason) {
+    const s = socket;
+    if (!s) return;
+    lastError = reason;
+    log(`[device-link] ${reason} — reconnecting`);
+    try {
+      if (typeof s.terminate === 'function') s.terminate();
+      else s.close();
+    } catch { /* ignore */ }
+  }
+
+  function checkSilence() {
+    if (!socket || intentionalClose) return;
+    if (!lastFrameAt) return;
+    if (now() - lastFrameAt > SILENCE_TIMEOUT_MS) {
+      lastFrameAt = 0;
+      dropDeadSocket(`no word from the server for ${Math.round(SILENCE_TIMEOUT_MS / 1000)}s`);
+    }
   }
 
   function clearTimers() {
@@ -762,6 +814,7 @@ function createDeviceLink(opts = {}) {
     heartbeatTimer = timers.setInterval(() => {
       send({ type: 'heartbeat' });
     }, HEARTBEAT_INTERVAL_MS);
+    silenceTimer = timers.setInterval(checkSilence, SILENCE_CHECK_MS);
   }
 
   async function onCall(frame) {
@@ -779,6 +832,7 @@ function createDeviceLink(opts = {}) {
   }
 
   function onMessage(data) {
+    lastFrameAt = now();
     let frame;
     try {
       frame = JSON.parse(String(data));
@@ -898,6 +952,7 @@ function createDeviceLink(opts = {}) {
     try {
       socket = new WsCtor(wsUrl, {
         headers: { Authorization: `Bearer ${token}` },
+        handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
       });
     } catch (err) {
       lastError = (err && err.message) || String(err);
@@ -906,6 +961,7 @@ function createDeviceLink(opts = {}) {
     }
 
     socket.on('open', () => {
+      lastFrameAt = now();
       const hello = buildHelloFrame({
         deviceId: resolveDeviceId(),
         name: opts.hostname || os.hostname() || 'device',
@@ -1068,11 +1124,30 @@ function createDeviceLink(opts = {}) {
     return status();
   }
 
+  /**
+   * The Mac just woke from sleep. The socket may be half-open and a retry may
+   * be parked for minutes: drop it and connect again now. Auth latches stay.
+   */
+  function nudge() {
+    if (!started || !enabled || hardOff()) return status();
+    if (isAuthLatched()) return status();
+    attempt = 0;
+    parked = false;
+    if (socket) {
+      dropDeadSocket('woke from sleep');
+      return status();
+    }
+    clearRetry();
+    connect();
+    return status();
+  }
+
   return {
     start,
     stop,
     stopNow,
     reload,
+    nudge,
     status,
     // Test seams
     _internals: {
@@ -1091,6 +1166,7 @@ function createDeviceLink(opts = {}) {
       }),
       getSocket: () => socket,
       getPhase: () => phase,
+      checkSilence,
       setAuthStop: (v) => {
         authStop = v;
         authToken = v ? currentToken() : null;
@@ -1113,10 +1189,12 @@ module.exports = {
   isAuthStopStatus,
   isToolSupported,
   CAPABILITIES,
+  defaultCapabilities,
   IMPLEMENTED_TOOLS,
   MIN_BACKOFF_MS,
   MAX_BACKOFF_MS,
   HEARTBEAT_INTERVAL_MS,
+  SILENCE_TIMEOUT_MS,
   MAX_RECONNECT_ATTEMPTS,
   PARKED_PROBE_MS,
   AUTH_STOP_STATUSES,

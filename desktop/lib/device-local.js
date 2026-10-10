@@ -18,6 +18,7 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn: defaultSpawn } = require('child_process');
 
@@ -53,6 +54,29 @@ function resolvePython(repoRoot, { env = process.env, existsSync = fs.existsSync
   const venv = path.join(repoRoot, '.venv', 'bin', 'python3');
   if (existsSync(venv)) return venv;
   return 'python3';
+}
+
+/**
+ * Can local_tool work on THIS Mac? It needs the aanya repo checkout (a
+ * downloaded app bundle has none). Used to decide whether to advertise
+ * desktop_control over the device link at all.
+ */
+function localToolsAvailable({ env = process.env, existsSync = fs.existsSync, baseDir = __dirname } = {}) {
+  const repo = resolveRepoRoot({ env, existsSync, baseDir });
+  if (!repo) return false;
+  return existsSync(path.join(repo, MODULE_FILE));
+}
+
+/**
+ * Can learn mode record on THIS Mac? Its recorder is either already built at
+ * ~/.aanya/bin/aanya_learn_rec, or buildable from a repo checkout's source.
+ */
+function learnRecorderAvailable({
+  env = process.env, existsSync = fs.existsSync, baseDir = __dirname, homedir = os.homedir(),
+} = {}) {
+  if (existsSync(path.join(homedir, '.aanya', 'bin', 'aanya_learn_rec'))) return true;
+  const repo = resolveRepoRoot({ env, existsSync, baseDir });
+  return !!repo && existsSync(path.join(repo, 'orchestrator', 'learn', 'recorder', 'main.swift'));
 }
 
 /**
@@ -161,6 +185,8 @@ function createLocalTools(opts = {}) {
 
 module.exports = {
   createLocalTools,
+  localToolsAvailable,
+  learnRecorderAvailable,
   resolveRepoRoot,
   resolvePython,
   DEFAULT_TIMEOUT_S,
