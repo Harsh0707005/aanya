@@ -48,21 +48,57 @@ console.log('# formatDispatchDigest — live multi-worker status text');
     app.formatDispatchDigest([{ id: 't1', title: 'one', status: 'done', result: '42' }]) === '42',
     'single done → raw result',
   );
+  // Developer mode keeps the original wording (counts, raw status, raw error).
+  const DEV = { dev: true };
   const progress = app.formatDispatchDigest([
     { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
     { id: 't2', title: 'beta', status: 'started' },
     { id: 't3', title: 'gamma', status: 'queued' },
-  ]);
-  check(progress.includes('2 running, 1 finished (of 3).'), 'progress header counts');
-  check(progress.includes('✓ **alpha** — done'), 'progress lists finished');
-  check(progress.includes('… **beta** — started'), 'progress lists running');
+  ], DEV);
+  check(progress.includes('2 running, 1 finished (of 3).'), 'dev: progress header counts');
+  check(progress.includes('✓ **alpha** — done'), 'dev: progress lists finished');
+  check(progress.includes('… **beta** — started'), 'dev: progress lists running');
   const final = app.formatDispatchDigest([
     { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
     { id: 't2', title: 'beta', status: 'failed', error: 'nope' },
+  ], DEV);
+  check(final.includes('**alpha** — done'), 'dev: final consolidates done');
+  check(final.includes('**beta** — failed: nope'), 'dev: final consolidates failed');
+  check(!final.includes('running,'), 'dev: final has no progress header');
+}
+
+console.log('# formatDispatchDigest — default (plain) wording');
+{
+  const progress = app.formatDispatchDigest([
+    { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
+    { id: 't2', title: 'beta', status: 'started', current_step: 'using tool: web_search(query=x)' },
+    { id: 't3', title: 'gamma', status: 'queued' },
   ]);
-  check(final.includes('**alpha** — done'), 'final consolidates done');
-  check(final.includes('**beta** — failed: nope'), 'final consolidates failed');
-  check(!final.includes('running,'), 'final has no progress header');
+  check(progress.includes('1 of 3 finished so far'), 'plain: progress says how many are done');
+  check(progress.includes('**alpha** — Done') && progress.includes('ok A'), 'plain: finished item and its result');
+  check(progress.includes('**beta** — Working · Searching the web…'), 'plain: running item says what it is doing');
+  check(progress.includes('**gamma** — Working'), 'plain: queued item reads as Working');
+  const final = app.formatDispatchDigest([
+    { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
+    { id: 't2', title: 'beta', status: 'failed', error: 'ECONNREFUSED 127.0.0.1' },
+    { id: 't3', title: 'delta', status: 'interrupted' },
+    { id: 't4', title: 'eps', status: 'cancelled' },
+  ]);
+  check(final.includes('**beta** — Didn’t finish'), 'plain: failed reads as Didn’t finish');
+  check(final.includes('**delta** — Didn’t finish'), 'plain: interrupted reads as Didn’t finish');
+  check(final.includes('**eps** — Stopped'), 'plain: cancelled reads as Stopped');
+  for (const banned of ['ECONNREFUSED', 'worker', 't2', 'failed', 'interrupted', 'running', 'queued', 'process restarted']) {
+    check(!(progress + final).includes(banned), `plain digest never says "${banned}"`);
+  }
+  check(
+    app.formatDispatchDigest([{ id: 't9', title: 'one', status: 'failed', error: 'Traceback boom' }]) ===
+      '**one** didn’t finish. You can ask me to try it again.',
+    'plain: a single failed item, no raw error',
+  );
+  check(app.taskChipLabel({ id: 't3', title: 'Check mail', status: 'running' }) === 'Check mail — Working…',
+    'plain chip label: no id, plain status');
+  check(app.taskChipLabel({ id: 't3', title: 'Check mail', status: 'failed' }) === 'Check mail — Didn’t finish',
+    'plain chip label: failed');
 }
 
 console.log('# taskBelongsElsewhere — the reused-local-id-across-a-restart guard');

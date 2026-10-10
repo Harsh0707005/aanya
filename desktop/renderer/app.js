@@ -106,7 +106,7 @@
     }
     if (!kind) {
       kind = /sign-in expired/i.test(message) ? 'auth'
-        : /Can't reach|unreachable|fetch failed/i.test(message) ? 'unreachable'
+        : /Can't reach|Couldn.t reach|unreachable|fetch failed/i.test(message) ? 'unreachable'
         : /locked/i.test(message) ? 'locked'
         : 'http';
     }
@@ -170,7 +170,9 @@
     await loadConversations(true);
     if (state.settings.lastConversationId) {
       const found = state.conversations.find((c) => c.id === state.settings.lastConversationId);
-      if (found) await openConversation(found.id);
+      // Restoring the last conversation at boot must not pull the user out
+      // of Office mode, which they may have left the app in.
+      if (found) await openConversation(found.id, { keepMode: true });
       else showEmptyChat();
     } else {
       showEmptyChat();
@@ -414,6 +416,19 @@
   // devMode is a persisted user setting that decides whether the Live tab
   // exists. settingsSet does not touch the DOM, so this has to.
   function applyDevMode(on) {
+    // body.dev-mode is what the stylesheet keys every developer-only surface
+    // off (step lists, raw logs, error details, ids). Toggling it re-shows or
+    // re-hides those live, without re-rendering the conversation.
+    const was = document.body.classList.contains('dev-mode');
+    document.body.classList.toggle('dev-mode', on);
+    if (was !== on) {
+      if (profilePop.open) fillProfilePop();
+      updateConnUi();
+      if (window.AanyaOffice && typeof AanyaOffice.refresh === 'function') {
+        try { AanyaOffice.refresh(); } catch { /* optional */ }
+      }
+      refreshVisibleTaskChrome();
+    }
     const tab = $('#tab-live');
     if (tab) tab.hidden = !on;
     if (!on && state.activityTab === 'live') setActivityTab('tasks');
@@ -638,15 +653,15 @@
       const status = String(u.status || 'active').toLowerCase();
       if (status === 'active') addBadge('ok', '<span class="dot"></span>Active');
       else addBadge('warn', `<span class="dot"></span>${escapeHtml(status.replace(/_/g, ' '))}`);
-      if (u.is_admin) addBadge('brand', `${Icons.shield(12)}Admin`);
+      if (u.is_admin && isDevMode()) addBadge('brand', `${Icons.shield(12)}Admin`);
       const since = u.created_at ? fmtMonthYear(u.created_at) : '';
       if (since) addRow('Member since', since);
       const c = connectionLabel();
       addRow('Connection', c.text, c.tone);
-      addRow('This Mac', deviceLabel(), state.device && deviceLabel() === 'Linked' ? 'ok' : '');
+      if (isDevMode()) addRow('This Mac', deviceLabel(), state.device && deviceLabel() === 'Linked' ? 'ok' : '');
     }
     const v = state.update && state.update.currentVersion;
-    if (v) addRow('Version', v);
+    if (v && isDevMode()) addRow('Version', v);
 
     const actions = $('#pp-actions');
     actions.innerHTML = '';
@@ -914,7 +929,7 @@
         }
         // session expiry is handled via auth:changed from main
       }
-      if (s.state === 'locked') showBanner('locked', 'Too many failed attempts — the server locked this address for 15 minutes.', 'OK');
+      if (s.state === 'locked') showBanner('locked', 'Too many tries — please wait 15 minutes.', 'OK');
       // Reconnect / open: re-check live tasks so a label that was lit when the
       // socket dropped (and whose terminal event we therefore missed) can
       // clear itself from the fresh snapshot that follows.
@@ -999,7 +1014,28 @@
     });
   }
 
+  // The Monitors / Connectors / Teach surfaces sit on top of the chat. A
+  // menu command that means "show me the chat" (or Office) has to take them
+  // away, or the command runs behind a surface the user can still see.
+  function closeOverlaySurfaces() {
+    for (const name of ['AanyaMonitors', 'AanyaConnectors', 'AanyaLearn']) {
+      const mod = window[name];
+      if (mod && typeof mod.close === 'function') {
+        try { mod.close(); } catch { /* optional surface */ }
+      }
+    }
+  }
+
+  // Opening or starting a conversation from Office mode has to show the chat,
+  // otherwise it loads behind the office canvas (same as jumpToOrigin).
+  function leaveOfficeForChat() {
+    if (document.getElementById('app').classList.contains('mode-office')) toggleOffice(false);
+  }
+
   function handleMenu(action) {
+    if (action === 'new-chat' || action === 'toggle-office' || action === 'focus-composer') {
+      closeOverlaySurfaces();
+    }
     switch (action) {
       case 'new-chat': newChat(); break;
       case 'settings': openSettings(); break;
@@ -1008,7 +1044,7 @@
       case 'toggle-activity': toggleActivity(); break;
       case 'toggle-office': toggleOffice(); break;
       case 'focus-search': $('#convo-filter').focus(); break;
-      case 'focus-composer': $('#composer-input').focus(); break;
+      case 'focus-composer': leaveOfficeForChat(); $('#composer-input').focus(); break;
       case 'rename-current': if (state.currentId) renameConversation(state.currentId); break;
       case 'delete-current': if (state.currentId) deleteConversation(state.currentId); break;
       case 'check-updates': openUpdatePanelAndCheck(); break;
@@ -1723,12 +1759,17 @@
 
   // Shared error surface: icon, message, optional Retry button. `retryAttrs`
   // is a pre-escaped attribute string (e.g. data-retry-text="...").
-  function errorBubbleHtml(msg, { title, retry = true, retryAttrs = '' } = {}) {
-    const t = title ? ` title="${escapeHtml(title)}"` : '';
-    return `<div class="error-bubble"${t}>` +
+  // `detail` is the raw error text. It is only ever shown in Developer mode
+  // (behind "Details"); everyone else sees the one friendly sentence.
+  function errorBubbleHtml(msg, { detail, retry = true, retryAttrs = '' } = {}) {
+    const raw = detail && String(detail).trim() && String(detail).trim() !== String(msg).trim()
+      ? `<details class="eb-detail dev-only"><summary>Details</summary><pre>${escapeHtml(String(detail).slice(0, 4000))}</pre></details>`
+      : '';
+    return `<div class="error-bubble">` +
       `<span class="eb-icon">${Icons.alert(16)}</span>` +
       `<span class="eb-text">${escapeHtml(msg)}</span>` +
       (retry ? `<button type="button" class="retry" ${retryAttrs}>${Icons.refresh(13)}Retry</button>` : '') +
+      raw +
       `</div>`;
   }
 
@@ -1785,6 +1826,7 @@
 
   // ── Open / new / rename / delete ─────────────────────────────
   async function newChat() {
+    leaveOfficeForChat();
     state.viewToken += 1;
     state.currentId = null;
     state.messages = [];
@@ -1841,8 +1883,9 @@
     updateSendEnabled();
   }
 
-  async function openConversation(id) {
+  async function openConversation(id, opts = {}) {
     if (!id) return;
+    if (!opts.keepMode) leaveOfficeForChat();
     state.viewToken += 1;
     state.currentId = id;
     window.aanya.settingsSet({ lastConversationId: id });
@@ -1942,8 +1985,8 @@
       if (err && err.kind === 'auth') setAuthRejected(true);
       const fk = failureKind(err);
       inner.innerHTML = errorBubbleHtml(
-        fk ? connSentence(fk) : (err.message || "Couldn't load this conversation."),
-        { retryAttrs: `data-retry-load="${escapeHtml(id)}"` },
+        fk ? connSentence(fk) : humanizeClient(err && err.message, "Couldn't load this conversation."),
+        { retryAttrs: `data-retry-load="${escapeHtml(id)}"`, detail: err && (err.raw || err.message) },
       );
     } finally {
       if (state.viewToken === requestToken && state.currentId === id) {
@@ -2100,7 +2143,7 @@
     const msgTasks = (m.tasks || []).filter((t) => !isMonitorSourced(t));
     const answerText = (() => {
       if (msgTasks.length) {
-        const digest = formatDispatchDigest(msgTasks);
+        const digest = formatDispatchDigest(msgTasks, { dev: isDevMode() });
         if (digest) return digest;
       }
       return m.outcome || m.response || '';
@@ -2691,10 +2734,14 @@
       `<button type="button" class="thoughts-summary">` +
       `<span class="spin"></span><span class="label">Working… <span class="typing-dots"><span></span><span></span><span></span></span></span>` +
       `<span class="chev">${Icons.chevron()}</span></button>` +
-      `<div class="thoughts-body"></div>`;
+      `<div class="thoughts-body"></div>` +
+      // What the default (non-developer) view shows instead of the step list:
+      // one line of what she is doing, gone once the answer lands.
+      `<div class="thoughts-plain" aria-live="polite"><span class="spin"></span><span class="tp-text">Thinking…</span></div>`;
     panel.querySelector('.thoughts-summary').addEventListener('click', () => panel.classList.toggle('open'));
     panel._body = panel.querySelector('.thoughts-body');
     panel._summary = panel.querySelector('.thoughts-summary');
+    panel._plain = panel.querySelector('.tp-text');
     asst.appendChild(panel);
     asst._thoughtsEl = panel;
     const ans = document.createElement('div');
@@ -2749,7 +2796,10 @@
     } catch (err) {
       state.streams.delete(requestId);
       if (state.currentId === conversationId) {
-        asst._answerEl.innerHTML = errorBubbleHtml(err.message || 'Stream failed', { retryAttrs: `data-retry-text="${escapeHtml(text)}"` });
+        asst._answerEl.innerHTML = errorBubbleHtml(humanizeClient(err && err.message, 'aanya couldn’t send that — please try again.'), {
+          retryAttrs: `data-retry-text="${escapeHtml(text)}"`,
+          detail: err && (err.raw || err.message),
+        });
         finishThoughts(asst, true);
         state.processing = false;
         $('#processing-label').classList.remove('show');
@@ -2833,7 +2883,7 @@
       updateSendEnabled();
       if (failedBeforeAnswer && asst && asst._answerEl) {
         const msg = event.error || 'Error';
-        asst._answerEl.innerHTML = errorBubbleHtml(humanizeClient(msg), { title: msg });
+        asst._answerEl.innerHTML = errorBubbleHtml(humanizeClient(msg), { detail: msg });
       }
       finishThoughts(asst, true);
       if (event.status === 401) showBanner('auth', 'Your sign-in expired. Please sign in again.', 'OK');
@@ -2845,7 +2895,10 @@
         // Harmless post-answer tail drop — nothing to show.
       } else if (event.type === 'closed' && !stream.answered && event.reason !== 'abort') {
         if (asst && asst._answerEl && !asst._answerEl.textContent) {
-          asst._answerEl.innerHTML = errorBubbleHtml(event.message || 'Connection closed');
+          asst._answerEl.innerHTML = errorBubbleHtml(
+            humanizeClient(event.message, 'The reply was cut off — please try again.'),
+            { detail: event.message },
+          );
         }
         finishThoughts(asst, true);
       }
@@ -2863,7 +2916,7 @@
     for (const [id, s] of state.streams) {
       if (s.conversationId === state.currentId) {
         window.aanya.streamAbort({ requestId: id });
-        toast('Stopped watching this stream');
+        toast('Stopped');
       }
     }
   }
@@ -2895,6 +2948,11 @@
     asst._thoughtsEl._body.appendChild(renderThoughtStep(step));
     asst._thoughts.steps = (asst._thoughts.steps || 0) + 1;
     asst._thoughts.live = true;
+    const plain = asst._thoughtsEl._plain;
+    const phrase = step.kind === 'tool' && step.name
+      ? AanyaPlain.toolPhrase(step.name)
+      : AanyaPlain.stepPhrase(text);
+    if (plain && phrase && plain.textContent !== phrase) plain.textContent = phrase;
   }
 
   // ── Activity parse/render (ported) ───────────────────────────
@@ -3131,8 +3189,15 @@
   }
 
   // The pill's text: the work and what it is doing, never "t2 · title · running".
-  function taskChipLabel(t) {
+  function taskChipLabel(t, opts = {}) {
     const src = t || {};
+    if (!opts.dev) {
+      const title = String(src.title || 'Background work').trim() || 'Background work';
+      const word = AanyaPlainSafe().statusWord(src.status, src.fromHistory);
+      if (word !== 'Working') return `${title} — ${word}`;
+      const doing = AanyaPlainSafe().stepPhrase(src.current_step || src.currentStep);
+      return doing ? `${title} — ${doing.replace(/…$/, '')}…` : `${title} — Working…`;
+    }
     const title = String(src.title || src.id || src.task_id || 'background work').trim() || 'background work';
     const verb = taskStateVerb(src.status);
     if (verb !== 'working' && verb !== 'starting') return `${title} — ${verb}`;
@@ -3698,8 +3763,13 @@
     const provisional = !!t.fromHistory;
     const pill = card.querySelector('.status-pill');
     if (pill) {
-      const pillCls = 'status-pill' + (status ? ' ' + status : '');
-      const pillTxt = (status || '?') + (provisional ? ' (last known)' : '');
+      const dev = isDevMode();
+      const pillCls = 'status-pill' + (dev
+        ? (status ? ' ' + status : '')
+        : ' ' + AanyaPlain.statusClass(status, provisional));
+      const pillTxt = dev
+        ? (status || '?') + (provisional ? ' (last known)' : '')
+        : AanyaPlain.statusWord(status, provisional);
       // Compare before writing: setting an attribute to its current value still
       // emits a MutationRecord, and there is one pill per card.
       if (pill.className !== pillCls) { pill.className = pillCls; changed = true; }
@@ -3721,7 +3791,7 @@
       cancel = document.createElement('button');
       cancel.type = 'button';
       cancel.className = 'cancel-btn';
-      cancel.textContent = 'Cancel';
+      cancel.textContent = 'Stop';
       cancel.addEventListener('click', () => cancelTaskFromCard(card));
       body.appendChild(cancel);
       changed = true;
@@ -3789,55 +3859,34 @@
       else body.appendChild(desc);
     }
     desc.replaceChildren();
-    const title = String(t.title || id || 'this work').trim();
     const status = (t.status || 'unknown').toLowerCase();
-    const stepText = t.current_step ? stripAnsi(String(t.current_step)) : '';
+    const word = AanyaPlain.statusWord(status, t.fromHistory);
+    const line = (text) => {
+      const d = document.createElement('div');
+      d.className = 'tc-desc-meta';
+      d.textContent = text;
+      desc.appendChild(d);
+      return d;
+    };
 
-    const about = document.createElement('div');
-    about.className = 'tc-desc-about';
-    about.textContent = 'Background work: ' + title + '.';
-    desc.appendChild(about);
-
-    // One plain sentence saying where this is — not a bare status token.
-    const describe = describeStep(stepText);
-    const stage = document.createElement('div');
-    stage.className = 'tc-desc-meta';
-    stage.textContent = statusSentence(status, describe, t.fromHistory);
-    desc.appendChild(stage);
-
-    if (t.error) {
-      const head = document.createElement('div');
-      head.className = 'tc-desc-meta';
-      head.textContent = 'What went wrong:';
-      desc.appendChild(head);
-      desc.appendChild(outputBlock(String(t.error), 'tc-md tc-err'));
-    } else if (isTerminal(status)) {
+    // One plain sentence for where this stands. Never a raw status, a raw
+    // step, a task id, or the raw error — Developer mode shows those.
+    if (word === 'Working') {
+      const doing = AanyaPlain.stepPhrase(t.current_step);
+      line(doing || 'Working on it…');
+    } else if (word === 'Done') {
       if (t.result) {
-        const head = document.createElement('div');
-        head.className = 'tc-desc-meta';
-        head.textContent = 'What it came back with:';
-        desc.appendChild(head);
-        // The whole result, markdown-rendered (the card used to cut it at 500
-        // characters of escaped plain text).
+        // The whole result, markdown-rendered: this is the answer itself.
         desc.appendChild(outputBlock(String(t.result), 'tc-md'));
       } else {
-        const none = document.createElement('div');
-        none.className = 'tc-desc-meta';
-        none.textContent = 'It finished without a written result.';
-        desc.appendChild(none);
+        line('Done.');
       }
+    } else if (word === 'Stopped') {
+      line(t.fromHistory && !isTerminal(status)
+        ? 'This was still going when aanya was last open.'
+        : 'This was stopped before it finished.');
     } else {
-      const working = document.createElement('div');
-      working.className = 'tc-desc-meta';
-      working.textContent = t.fromHistory
-        ? 'This is the last state the app saw before it closed.'
-        : 'Still working — the card updates as it goes.';
-      desc.appendChild(working);
-      if (stepText) {
-        // The raw step, markdown-rendered: a JSON status update shows up as a
-        // code block instead of a stray brace-y paragraph.
-        desc.appendChild(outputBlock(stepText, 'tc-md tc-step-raw'));
-      }
+      line('This didn’t finish. You can ask aanya to try it again.');
     }
   }
 
@@ -3845,16 +3894,16 @@
     const id = card.dataset.taskId;
     const t = card._task || {};
     const ok = await confirmDialog(
-      'Cancel task?',
-      `Cancel “${t.title || id}”?`,
-      'Cancel task'
+      'Stop this?',
+      `Stop “${t.title || 'this'}”? aanya won’t finish it.`,
+      'Stop'
     );
     if (!ok) return;
     try {
       await api('POST', `/tasks/${id}/cancel`);
-      toast('Cancel requested');
+      toast('Stopping…');
     } catch (err) {
-      toast(err.message || 'Cancel failed');
+      toast(err.message || 'Couldn’t stop it — please try again.');
     }
   }
 
@@ -3865,9 +3914,10 @@
     chip.type = 'button';
     chip.className = `task-chip ${status}`;
     chip.dataset.taskId = id;
-    const label = taskChipLabel(t);
-    // The id stays available (tooltip + data attribute) without being shouted.
-    chip.title = `${label} (task ${id} — click for the full log)`;
+    const label = taskChipLabel(t, { dev: isDevMode() });
+    // The id stays on the data attribute; the tooltip only names it in
+    // Developer mode.
+    chip.title = chipTooltip(label, id);
     chip.innerHTML = `<span class="dot"></span><span class="chip-text">${escapeHtml(label)}</span>`;
     chip.addEventListener('click', () => {
       toggleActivity(true);
@@ -3879,6 +3929,27 @@
       }
     });
     return chip;
+  }
+
+  function chipTooltip(label, id) {
+    return isDevMode() ? `${label} (task ${id} — click for the full log)` : `${label} — click for details`;
+  }
+
+  // Developer mode flipped: re-word every on-screen chip and dispatch digest.
+  function refreshVisibleTaskChrome() {
+    for (const asst of $$('#messages-inner .msg-assistant')) {
+      if (!asst._tasks || !asst._tasks.size) continue;
+      for (const [id, t] of asst._tasks) {
+        const chip = asst._chipsEl && asst._chipsEl.querySelector(`[data-task-id="${id}"]`);
+        if (!chip) continue;
+        const label = taskChipLabel(t, { dev: isDevMode() });
+        chip.title = chipTooltip(label, id);
+        const txt = chip.querySelector('.chip-text');
+        if (txt) txt.textContent = label;
+      }
+      if (asst._answerEl) refreshDispatchAnswer(asst);
+    }
+    if ($('#activity-tasks')) renderTasks();
   }
 
   function updateTaskChip(asst, event) {
@@ -3907,13 +3978,13 @@
       asst._chipsEl = chips;
     }
     let chip = chips.querySelector(`[data-task-id="${id}"]`);
-    const label = taskChipLabel(next);
+    const label = taskChipLabel(next, { dev: isDevMode() });
     if (!chip) {
       chip = taskChipEl(next);
       chips.appendChild(chip);
     } else {
       chip.className = `task-chip ${(next.status || '').toLowerCase()}`;
-      chip.title = `${label} (task ${id} — click for the full log)`;
+      chip.title = chipTooltip(label, id);
       chip.innerHTML = `<span class="dot"></span><span class="chip-text">${escapeHtml(label)}</span>`;
     }
     refreshDispatchAnswer(asst);
@@ -3927,7 +3998,7 @@
     if (!asst || !asst._tasks || asst._tasks.size === 0) return;
     const visible = [...asst._tasks.values()].filter((t) => !isMonitorSourced(t));
     if (!visible.length) return;
-    const digest = formatDispatchDigest(visible);
+    const digest = formatDispatchDigest(visible, { dev: isDevMode() });
     if (!digest) return;
     if (!asst._answerEl) {
       const ans = document.createElement('div');
@@ -4291,9 +4362,9 @@
       available = false;
     }
     if (available) {
-      hint.textContent = 'appears at the top of the screen while you talk with aanya';
+      hint.textContent = 'Shows while you talk to aanya.';
     } else {
-      hint.textContent = 'voice engine isn’t running on this machine — the notch will show an unavailable state';
+      hint.textContent = 'Voice isn’t set up on this Mac yet.';
     }
   }
 
@@ -4308,6 +4379,9 @@
 
     const devCb = $('#set-dev-mode');
     if (devCb) devCb.checked = !!(s && s.devMode);
+    // Keep Advanced folded away unless it is already in use.
+    const adv = $('#set-advanced');
+    if (adv) adv.open = !!(s && s.devMode);
 
     const acct = $('#set-account');
     const auth = state.auth;
@@ -4350,7 +4424,7 @@
         el.textContent = 'Connected to aanya';
         el.hidden = false;
       } else if (err && phase !== 'idle' && phase !== 'disabled') {
-        el.textContent = String(err);
+        el.textContent = isDevMode() ? String(err) : 'Connecting this Mac to aanya…';
         el.hidden = false;
       } else if (phase === 'connecting' || phase === 'closed') {
         el.textContent = 'Connecting to aanya…';
@@ -4395,9 +4469,16 @@
     }
   }
 
+  // Flip local state + the CSS class at once, then persist. Reading
+  // state.settings only after settingsSet resolved made two quick presses
+  // both read the same old value (the second press undid nothing / redid
+  // the first), and a failed save left the UI out of step with no error.
   function toggleSidebar(forceOpen) {
     const open = forceOpen === true ? true : !state.settings.sidebarOpen;
-    window.aanya.settingsSet({ sidebarOpen: open }).then(applySettings);
+    state.settings = { ...state.settings, sidebarOpen: open };
+    document.getElementById('app').classList.toggle('sidebar-collapsed', !open);
+    if (window.AanyaSidebars) AanyaSidebars.apply();
+    window.aanya.settingsSet({ sidebarOpen: open }).catch(() => {});
   }
 
   // ── Office mode ──────────────────────────────────────────────
@@ -4413,17 +4494,18 @@
 
   function toggleActivity(forceOpen) {
     const open = forceOpen === true ? true : !state.settings.activityOpen;
-    window.aanya.settingsSet({ activityOpen: open }).then((s) => {
-      applySettings(s);
-      if (open) {
-        state.activityUnread = 0;
-        updateActivityBadge();
-        if (state.activityTab === 'tasks') ensureTasksHydrated();
-        if (state.activityTab === 'live') requestAnimationFrame(() => refreshLiveJump());
-      } else {
-        setLiveJump(false);
-      }
-    });
+    state.settings = { ...state.settings, activityOpen: open };
+    document.getElementById('app').classList.toggle('activity-collapsed', !open);
+    if (window.AanyaSidebars) AanyaSidebars.apply();
+    if (open) {
+      state.activityUnread = 0;
+      updateActivityBadge();
+      if (state.activityTab === 'tasks') ensureTasksHydrated();
+      if (state.activityTab === 'live') requestAnimationFrame(() => refreshLiveJump());
+    } else {
+      setLiveJump(false);
+    }
+    window.aanya.settingsSet({ activityOpen: open }).catch(() => {});
   }
 
   // ── Connection state ─────────────────────────────────────────
@@ -4446,7 +4528,7 @@
     unreachable: {
       icon: 'alert',
       title: "Can't reach aanya",
-      body: 'The server may be down or restarting.',
+      body: 'aanya will reconnect on her own — this usually takes a minute.',
       stale: "Can't reach aanya — showing your last loaded chats.",
     },
     expired: {
@@ -4648,21 +4730,21 @@
       dot.title = 'No internet connection';
     } else if (cs === 'unreachable') {
       dot.classList.add('bad');
-      dot.title = "Can't reach aanya — the server may be down";
+      dot.title = 'Reconnecting…';
     } else if (cs === 'expired') {
       dot.classList.add('auth');
       dot.title = 'Sign-in expired';
     } else if (state.serverOk === true) {
       dot.classList.add('ok');
       const commit = (state.serverInfo && (state.serverInfo.commit || state.serverInfo.git_commit)) || '';
-      dot.title = commit ? `Connected · build ${commit}` : 'Connected';
+      dot.title = commit && isDevMode() ? `Connected · build ${commit}` : 'Connected';
     } else {
-      dot.title = state.wsState || '…';
+      dot.title = isDevMode() && state.wsState ? `Connecting… (${state.wsState})` : 'Reconnecting…';
     }
   }
 
   function unreachableMsg() {
-    return "Can't reach aanya. Check your connection.";
+    return "Can't reach aanya right now — she'll reconnect on her own.";
   }
 
   function showBanner(kind, text, actionLabel) {
@@ -4897,11 +4979,72 @@
     return kind === 'schedule' || kind === 'watcher';
   }
 
+  // The default (non-developer) wording of a turn that started background
+  // work: what each thing is and where it stands, in the plain vocabulary
+  // (Working / Done / Didn't finish / Stopped). No task ids, no "worker",
+  // no raw status values, no raw errors — Developer mode keeps those.
+  function plainDispatchDigest(visible, active, finished, { titleOf, shortKeepLines }) {
+    const resultBlock = (text, limit) => {
+      const body = shortKeepLines(text, limit);
+      if (!body) return '';
+      if (/^```/m.test(body) || looksLikeMarkdown(body)) return body;
+      if (looksLikeJson(body.replace(/\s*…$/, '').trim())) {
+        return '```json\n' + body.replace(/\s*…$/, '').trim() + '\n```';
+      }
+      return body;
+    };
+    const outcome = (t) => {
+      const st = String(t.status || '').toLowerCase();
+      const title = titleOf(t);
+      if (st === 'done') return { word: 'Done', text: resultBlock(t.result, 2000) };
+      if (st === 'cancelled' || st === 'canceled') return { word: 'Stopped', text: '' };
+      return { word: 'Didn’t finish', text: 'You can ask me to try it again.', title };
+    };
+
+    if (!active.length) {
+      if (visible.length === 1) {
+        const only = visible[0];
+        const st = String(only.status || '').toLowerCase();
+        if (st === 'done' && only.result) return String(only.result);
+        const o = outcome(only);
+        if (st === 'done') return `**${titleOf(only)}** is done.`;
+        if (o.word === 'Stopped') return `**${titleOf(only)}** was stopped.`;
+        return `**${titleOf(only)}** didn’t finish. You can ask me to try it again.`;
+      }
+      const blocks = visible.map((t) => {
+        const o = outcome(t);
+        return `**${titleOf(t)}** — ${o.word}` + (o.text ? `\n\n${o.text}` : '');
+      });
+      return `All ${visible.length} are finished.\n\n` + blocks.join('\n\n');
+    }
+
+    const lines = [];
+    lines.push(visible.length === 1
+      ? 'Working on it — I’ll post the result here when it’s ready.'
+      : `Working on ${active.length === visible.length ? 'these' : 'the rest'} — ${finished.length} of ${visible.length} finished so far.`);
+    for (const t of finished) {
+      const o = outcome(t);
+      lines.push(`**${titleOf(t)}** — ${o.word}` + (o.text && o.word === 'Done' ? `\n\n${resultBlock(t.result, 700)}` : ''));
+    }
+    for (const t of active) {
+      const doing = AanyaPlainSafe().stepPhrase(t.current_step || t.currentStep);
+      lines.push(`**${titleOf(t)}** — Working` + (doing ? ` · ${doing}` : ''));
+    }
+    return lines.join('\n\n');
+  }
+
+  // plain-words.js in the renderer; required directly under the Node harness.
+  function AanyaPlainSafe() {
+    if (typeof window !== 'undefined' && window.AanyaPlain) return window.AanyaPlain;
+    // eslint-disable-next-line global-require
+    return require('./plain-words.js');
+  }
+
   // Live / final text for a manager turn that dispatched background workers.
   // Pure (no DOM) so the Node routing harness can lock the shape. While any
   // worker is still going it reports counts + per-task lines; once every
   // worker is terminal it consolidates each outcome into one message.
-  function formatDispatchDigest(tasks) {
+  function formatDispatchDigest(tasks, opts = {}) {
     const list = [];
     if (tasks && typeof tasks.values === 'function') {
       for (const t of tasks.values()) list.push(t);
@@ -4930,6 +5073,7 @@
     };
     const active = visible.filter((t) => t && t.status && !isTerminal(t.status));
     const finished = visible.filter((t) => t && isTerminal(t.status));
+    if (!opts.dev) return plainDispatchDigest(visible, active, finished, { titleOf, shortKeepLines });
     // A finished worker's own output, as markdown: a fenced block survives into
     // the bubble, and a bare JSON result becomes a ```json block instead of a
     // wall of paragraphs. Kept whole up to the limit (the old 160-char budget is
@@ -5020,14 +5164,12 @@
     return lines.join('\n');
   }
 
-  function humanizeClient(raw) {
-    const s = String(raw || '').trim();
-    if (!s) return 'Something went wrong. Please try again.';
-    if (/\b429\b|rate.?limit/i.test(s))
-      return 'aanya is temporarily rate-limited — please try again in a little while.';
-    if (/\b401\b|\b403\b|unauthorized|sign-in expired/i.test(s))
-      return 'Your sign-in expired. Please sign in again.';
-    return s.length > 200 ? 'Something went wrong — please try again.' : s;
+  // Friendly sentence for an error (allow-list in plain-words.js, the same
+  // shapes as lib/api.js humanizeError). The raw text is never shown from
+  // here — callers put it behind a Developer-mode "Details" (errorBubbleHtml's
+  // `detail`).
+  function humanizeClient(raw, fallback) {
+    return AanyaPlainSafe().friendlyError(raw, fallback);
   }
 
   // Test-only escape hatch: expose the pure, DOM-free routing helpers to a

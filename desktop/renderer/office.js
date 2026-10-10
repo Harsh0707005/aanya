@@ -38,6 +38,14 @@
 
   const $ = (sel, el = document) => el.querySelector(sel);
   const esc = (s) => (window.AanyaMarkdown ? AanyaMarkdown.escapeHtml(String(s == null ? '' : s)) : String(s));
+  // Developer mode shows raw status values, task ids, tool names and log
+  // lines; the default view speaks the plain vocabulary from plain-words.js
+  // (Working / Done / Didn't finish / Stopped, and "helpers", not workers).
+  const devMode = () => !window.AanyaPlain || AanyaPlain.isDevMode();
+  const plainStatus = (status) => (window.AanyaPlain ? AanyaPlain.statusWord(status) : String(status || ''));
+  const plainStatusClass = (status) => (window.AanyaPlain ? AanyaPlain.statusClass(status) : String(status || ''));
+  const plainStep = (line) => (window.AanyaPlain ? AanyaPlain.stepPhrase(line) : '');
+  const plainError = (raw, fallback) => (window.AanyaPlain ? AanyaPlain.friendlyError(raw, fallback) : String(raw || fallback || ''));
   const now = () => performance.now() / 1000;
   // Shared with app.js (markdown.js → window.AanyaText). Strip at every
   // entry point so already-stored rows with escapes never render literally.
@@ -1013,16 +1021,16 @@
     const p = parseStep(line);
     switch (p.kind) {
       case 'tool': {
-        if (p.tool === 'run_shell' && p.arg) return 'running ' + trunc(p.arg, 40);
+        if (p.tool === 'run_shell' && p.arg && devMode()) return 'running ' + trunc(p.arg, 40);
         if (p.tool === 'web_search' && p.arg) return 'searching “' + trunc(p.arg, 34) + '”';
         if (p.tool === 'browser_navigate' && p.arg) return 'opening ' + trunc(p.arg, 34);
         if (p.tool === 'read_file' && p.arg) return 'reading ' + trunc(p.arg.split('/').pop(), 30);
         return humanTool(p.tool) + '…';
       }
-      case 'fail': return pick(['hmm, that didn’t work', 'that failed — trying another way', 'not quite… retrying']) + (p.tool ? ` (${p.tool.replace(/_/g, ' ')})` : '');
+      case 'fail': return pick(['hmm, that didn’t work', 'that failed — trying another way', 'not quite… retrying']) + (p.tool && devMode() ? ` (${p.tool.replace(/_/g, ' ')})` : '');
       case 'done': return pick(['okay, that worked', 'got it', 'next step…']);
       case 'think': return pick(['thinking…', 'let me think…', 'hmm…']);
-      case 'note': return 'got a note from Harsh';
+      case 'note': return 'got a note from you';
       case 'parallel': return 'doing a few things at once';
       default: return p.text ? trunc(p.text, 60) : '';
     }
@@ -1036,7 +1044,7 @@
     const steps = log.length;
     const last = [...log].reverse().map(parseStep).find((p) => p.kind === 'tool') || null;
     const doing = last ? summarizeStep('using tool: ' + last.tool + '(' + (last.arg ? (KEY_ARGS[0] + '=' + last.arg) : '') + ')') : '';
-    const toolName = last ? last.tool.replace(/_/g, ' ') : '';
+    const toolName = last && devMode() ? last.tool.replace(/_/g, ' ') : '';
     const title = trunc((t && t.title) || 'this', 40);
     let mood = 'starting';
     if (fails >= 2) mood = 'stuck';
@@ -1110,17 +1118,25 @@
     if (!c || (panel.mode && panel.anchor === c)) { el.hidden = true; return; }
     let html;
     if (c.isAanya) {
-      const st = c.state === 'nap' ? 'napping — nothing running' : c.state === 'work' ? 'working on a reply' : c.state === 'visit' ? 'checking in on a worker' : c.state === 'walk' ? 'walking' : 'free';
+      const st = c.state === 'nap' ? 'napping — nothing running' : c.state === 'work' ? 'working on a reply' : c.state === 'visit' ? 'checking in on a helper' : c.state === 'walk' ? 'walking' : 'free';
       html = `<div class="oh-name">aanya</div><div class="oh-state">${esc(st)}</div>`;
-      if (activeCount()) html += `<div class="oh-lines"><div>${activeCount()} worker${activeCount() === 1 ? '' : 's'} on the floor</div></div>`;
+      if (activeCount()) html += `<div class="oh-lines"><div>${activeCount()} helper${activeCount() === 1 ? '' : 's'} working</div></div>`;
     } else {
       const t = world.tasks.get(c.id) || {};
       const status = String(t.status || c.status || '').toLowerCase();
       const info = describeWork(t);
-      html = `<div class="oh-name"><span class="status-pill ${esc(status)}">${esc(status || '?')}</span>${esc(t.title || c.id)}</div>` +
-        `<div class="oh-state">${esc(info.doing ? info.doing : status === 'queued' ? 'waiting for a free desk' : 'no progress yet')}${info.fails ? ' · ' + info.fails + ' recent error' + (info.fails > 1 ? 's' : '') : ''}</div>`;
-      const lines = (t.log || []).slice(-3);
-      if (lines.length) html += `<div class="oh-lines">${lines.map((l) => `<div>${esc(stripAnsi(l))}</div>`).join('')}</div>`;
+      if (devMode()) {
+        html = `<div class="oh-name"><span class="status-pill ${esc(status)}">${esc(status || '?')}</span>${esc(t.title || c.id)}</div>` +
+          `<div class="oh-state">${esc(info.doing ? info.doing : status === 'queued' ? 'waiting for a free desk' : 'no progress yet')}${info.fails ? ' · ' + info.fails + ' recent error' + (info.fails > 1 ? 's' : '') : ''}</div>`;
+        const lines = (t.log || []).slice(-3);
+        if (lines.length) html += `<div class="oh-lines">${lines.map((l) => `<div>${esc(stripAnsi(l))}</div>`).join('')}</div>`;
+      } else {
+        const lastLine = (t.log || [])[(t.log || []).length - 1] || t.current_step || '';
+        const word = plainStatus(status);
+        const doing = word === 'Working' ? (plainStep(lastLine) || 'Working on it…') : '';
+        html = `<div class="oh-name"><span class="status-pill ${esc(plainStatusClass(status))}">${esc(word)}</span>${esc(t.title || 'A helper')}</div>` +
+          (doing ? `<div class="oh-state">${esc(doing)}</div>` : '');
+      }
     }
     el.innerHTML = html;
     el.hidden = false;
@@ -1282,26 +1298,39 @@
     }
     const t = world.tasks.get(panel.taskId);
     const c = world.employees.get(panel.taskId);
-    if (!t) { head.textContent = panel.taskId; sub.textContent = 'gone'; body.innerHTML = '<div class="office-hint">This worker has left.</div>'; return; }
+    const dev = devMode();
+    if (!t) {
+      head.textContent = dev ? panel.taskId : 'Helper';
+      sub.textContent = dev ? 'gone' : '';
+      body.innerHTML = '<div class="office-hint">This helper has left.</div>';
+      return;
+    }
     const status = String(t.status || '').toLowerCase();
-    head.textContent = t.title || t.id;
-    sub.innerHTML = `<span class="status-pill ${esc(status)}">${esc(status)}</span> <span class="office-id">${esc(t.id)}</span>` +
+    head.textContent = t.title || (dev ? t.id : 'Helper');
+    sub.innerHTML = (dev
+      ? `<span class="status-pill ${esc(status)}">${esc(status)}</span> <span class="office-id">${esc(t.id)}</span>`
+      : `<span class="status-pill ${esc(plainStatusClass(status))}">${esc(plainStatus(status))}</span>`) +
       (t.elapsed_seconds ? ` <span class="office-elapsed">${fmtElapsed(t.elapsed_seconds)}</span>` : '');
     tellBtn.hidden = isTerminal(status);
     cancelBtn.hidden = isTerminal(status);
     $('#office-input').placeholder = isTerminal(status) ? 'Ask aanya about this task…' : 'Ask what it is doing, or direct it…';
     body.innerHTML = '';
-    if (t.current_step) {
+    const stepText = dev ? (t.current_step ? stripAnsi(t.current_step) : '')
+      : (isTerminal(status) ? '' : (plainStep(t.current_step || (t.log || [])[t.log.length - 1]) || 'Working on it…'));
+    if (stepText) {
       const step = document.createElement('div'); step.className = 'office-step';
-      step.innerHTML = `<span class="spin"></span>${esc(stripAnsi(t.current_step))}`;
+      step.innerHTML = `<span class="spin"></span>${esc(stepText)}`;
       if (isTerminal(status)) step.querySelector('.spin').remove();
       body.appendChild(step);
     }
     if (isTerminal(status) && (t.result || t.error)) {
       const out = document.createElement('div'); out.className = 'office-outcome ' + (t.error ? 'is-error' : '');
-      out.innerHTML = t.error ? esc(t.error) : (window.AanyaMarkdown ? AanyaMarkdown.renderMarkdownLite(String(t.result)) : esc(t.result));
+      out.innerHTML = t.error
+        ? esc(dev ? t.error : 'This didn’t finish. You can ask aanya to try it again.')
+        : (window.AanyaMarkdown ? AanyaMarkdown.renderMarkdownLite(String(t.result)) : esc(t.result));
       body.appendChild(out);
     }
+    if (dev) {
     const logWrap = document.createElement('details'); logWrap.className = 'office-log'; logWrap.open = !isTerminal(status);
     logWrap.innerHTML = `<summary>Live progress <span class="office-count">${t.log.length}</span></summary><div class="office-log-lines"></div>`;
     const lines = logWrap.querySelector('.office-log-lines');
@@ -1312,6 +1341,7 @@
       lines.appendChild(d);
     }
     body.appendChild(logWrap);
+    }
     const qa = document.createElement('div'); qa.className = 'office-msgs office-qa';
     for (const m of t.qa) qa.appendChild(m.el);
     body.appendChild(qa);
@@ -1321,6 +1351,13 @@
 
   function appendPanelLogLine(line) {
     line = stripAnsi(line);
+    if (!devMode()) {
+      // The default view has no log, just the one "what it's doing" line.
+      const phrase = plainStep(line);
+      const step = $('#office-panel-body .office-step');
+      if (phrase && step) step.innerHTML = `<span class="spin"></span>${esc(phrase)}`;
+      return;
+    }
     const lines = $('#office-panel-body .office-log-lines');
     if (!lines) return;
     const d = document.createElement('div'); d.className = 'log-line'; d.textContent = line;
@@ -1361,11 +1398,11 @@
         const res = await window.aanya.apiRequest({ method: 'POST', path: `/tasks/${encodeURIComponent(id)}/thought`, body: { text } });
         const t = world.tasks.get(id);
         const note = document.createElement('div'); note.className = 'office-note';
-        note.textContent = res && res.terminal ? 'The task had already finished; your note is kept as undelivered.' : 'Sent to the worker — it will pick this up before its next step.';
+        note.textContent = res && res.terminal ? 'That had already finished, so your note wasn’t delivered.' : 'Sent — it will read this before its next step.';
         if (t) { t.qa.push({ el: note }); }
         refreshPanel();
       } catch (err) {
-        bridge.toast((err && err.message) || 'Could not reach the task');
+        bridge.toast((err && err.message) || 'Couldn’t send that — please try again.');
       }
       return;
     }
@@ -1398,7 +1435,7 @@
       await window.aanya.streamStart({ requestId, conversationId, text: prompt });
     } catch (err) {
       panel.streams.delete(requestId);
-      pair.answer.innerHTML = `<div class="error-bubble">${esc((err && err.message) || 'Stream failed')}</div>`;
+      pair.answer.innerHTML = `<div class="error-bubble">${esc(devMode() ? ((err && err.message) || 'Stream failed') : plainError(err && err.message, 'aanya couldn’t send that — please try again.'))}</div>`;
       world.localBusy = false;
     }
   }
@@ -1411,7 +1448,10 @@
     const { pair } = s;
     if (event.type === 'activity') {
       if (event.task_id) return; // the scene shows worker activity; keep the panel to aanya's own steps
-      const d = document.createElement('div'); d.className = 'office-step-line'; d.textContent = event.text || '';
+      const text = devMode() ? (event.text || '') : plainStep(event.text);
+      if (!text) return;
+      if (!devMode() && pair.steps.lastChild && pair.steps.lastChild.textContent === text) return;
+      const d = document.createElement('div'); d.className = 'office-step-line'; d.textContent = text;
       pair.steps.appendChild(d);
       while (pair.steps.children.length > 12) pair.steps.removeChild(pair.steps.firstChild);
       return;
@@ -1426,13 +1466,13 @@
       return;
     }
     if (event.type === 'error') {
-      if (!pair.answered) pair.answer.innerHTML = `<div class="error-bubble">${esc(event.error || 'Error')}</div>`;
+      if (!pair.answered) pair.answer.innerHTML = `<div class="error-bubble">${esc(devMode() ? (event.error || 'Error') : plainError(event.error))}</div>`;
       world.localBusy = false;
       return;
     }
     if (event.type === 'done' || event.type === 'closed') {
       if (!pair.answered && event.type === 'closed' && event.reason !== 'abort') {
-        pair.answer.innerHTML = `<div class="error-bubble">${esc(event.message || 'Connection closed')}</div>`;
+        pair.answer.innerHTML = `<div class="error-bubble">${esc(devMode() ? (event.message || 'Connection closed') : plainError(event.message, 'The reply was cut off — please try again.'))}</div>`;
       }
       panel.streams.delete(requestId);
       world.localBusy = false;
@@ -1451,7 +1491,7 @@
     const n = activeCount();
     const a = world.aanya ? world.aanya.state : 'idle';
     const aanyaText = a === 'nap' ? 'aanya is napping' : a === 'work' ? 'aanya is working' : a === 'visit' || (a === 'walk') ? 'aanya is checking in' : 'aanya is free';
-    el.textContent = `${n === 0 ? 'no workers' : n === 1 ? '1 worker' : `${n} workers`} · ${aanyaText}`;
+    el.textContent = n === 0 ? aanyaText : `${n === 1 ? '1 helper' : `${n} helpers`} working · ${aanyaText}`;
   }
 
   // ── Public API ───────────────────────────────────────────────
@@ -1488,8 +1528,8 @@
       if (panel.mode !== 'task') return;
       try {
         await window.aanya.apiRequest({ method: 'POST', path: `/tasks/${encodeURIComponent(panel.taskId)}/cancel` });
-        bridge.toast('Cancel requested');
-      } catch (err) { bridge.toast((err && err.message) || 'Cancel failed'); }
+        bridge.toast('Stopping…');
+      } catch (err) { bridge.toast((err && err.message) || 'Couldn’t stop it — please try again.'); }
     });
     const ta = $('#office-input');
     ta.addEventListener('keydown', (e) => {
@@ -1513,6 +1553,12 @@
     }
   }
 
-  window.AanyaOffice = { init, setVisible, handleWsEvent, handleStreamEvent, ownsRequest, setLocalBusy, closePanel,
+  // Developer mode flipped: re-word the open panel and the header line.
+  function refresh() {
+    if (panel.mode) refreshPanel();
+    updateHeader();
+  }
+
+  window.AanyaOffice = { init, setVisible, handleWsEvent, handleStreamEvent, ownsRequest, setLocalBusy, closePanel, refresh,
     _debug: { world, scene, talk, now } };   // test/inspection hook only
 })();

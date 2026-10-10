@@ -79,12 +79,6 @@
   </div>
 
   <div id="app" hidden>
-    <button type="button" class="sidebar-toggle" id="btn-sidebar-toggle"
-            title="Show sidebar" aria-label="Show sidebar"></button>
-    <button type="button" class="header-btn activity-toggle" id="btn-activity"
-            title="Activity (⇧⌘A)" aria-label="Toggle activity panel (⇧⌘A)">
-      <span id="activity-badge" class="badge" hidden>0</span>
-    </button>
     <aside id="sidebar">
       <div class="sidebar-header">
         <span class="wordmark">aanya</span>
@@ -145,7 +139,7 @@
           <button type="button" class="attach-btn" id="btn-attach" title="Attach files" aria-label="Attach files"></button>
           <textarea id="composer-input" rows="1" placeholder="Message aanya…" autocomplete="off"></textarea>
           <button type="button" class="send-btn" id="btn-send" title="Send" disabled></button>
-          <button type="button" class="stop-btn" id="btn-stop" title="Stop watching"></button>
+          <button type="button" class="stop-btn" id="btn-stop" title="Stop" aria-label="Stop"></button>
         </div>
         <div class="composer-hint" id="composer-hint"><span><kbd>↵</kbd> send</span><span><kbd>⇧</kbd><kbd>↵</kbd> new line</span></div>
       </div>
@@ -154,13 +148,13 @@
     <main id="office">
       <div class="chat-header office-header">
         <div class="chat-title">Office</div>
-        <span class="office-status" id="office-status">no workers · aanya is free</span>
+        <span class="office-status" id="office-status">aanya is free</span>
         <button type="button" class="header-btn office-back" id="btn-office-back" title="Back to chat (⇧⌘O)">Chat</button>
       </div>
       <div class="office-body">
         <div class="office-scene" id="office-scene">
-          <canvas id="office-canvas" aria-label="aanya's office: click a character to talk to it"></canvas>
-          <div class="office-legend">Click aanya or a worker to talk to them</div>
+          <canvas id="office-canvas" aria-label="aanya's office: click someone to talk to them"></canvas>
+          <div class="office-legend">Click aanya or a helper to talk to them</div>
           <div class="office-hover" id="office-hover" hidden></div>
         <aside class="office-panel office-pop" id="office-panel" hidden>
           <div class="office-panel-head">
@@ -168,14 +162,14 @@
               <div class="office-panel-title" id="office-panel-title">aanya</div>
               <div class="office-panel-sub" id="office-panel-sub"></div>
             </div>
-            <button type="button" class="office-cancel" id="office-cancel" title="Cancel this task" hidden>Cancel</button>
+            <button type="button" class="office-cancel" id="office-cancel" title="Stop this" hidden>Stop</button>
             <button type="button" class="office-close" id="office-panel-close" title="Close">×</button>
           </div>
           <div class="office-panel-body" id="office-panel-body"></div>
           <div class="office-composer-wrap">
             <div class="composer office-composer">
               <textarea id="office-input" rows="1" placeholder="Message aanya…" autocomplete="off"></textarea>
-              <button type="button" class="tell-btn" id="office-tell" title="Send as a direction to the worker (it reads it before its next step)" hidden>Tell worker</button>
+              <button type="button" class="tell-btn" id="office-tell" title="Send this as a note to the helper (it reads it before its next step)" hidden>Tell helper</button>
               <button type="button" class="send-btn" id="office-send" title="Ask"></button>
             </div>
           </div>
@@ -211,6 +205,17 @@
       </div>
     </aside>
 
+    <!-- The two floating panel toggles sit over the header drag regions
+         (-webkit-app-region: drag on .chat-header / .office-header). Electron
+         applies drag/no-drag regions in DOM order and the LATER one wins,
+         whatever the z-index — so these must come after every header, or the
+         OS takes the click as a window drag and the sidebar never reopens. -->
+    <button type="button" class="sidebar-toggle" id="btn-sidebar-toggle"
+            title="Show sidebar" aria-label="Show sidebar"></button>
+    <button type="button" class="header-btn activity-toggle" id="btn-activity"
+            title="Activity (⇧⌘A)" aria-label="Toggle activity panel (⇧⌘A)">
+      <span id="activity-badge" class="badge" hidden>0</span>
+    </button>
     <div class="resize-handle" id="resize-sidebar" role="separator" aria-orientation="vertical"
       aria-label="Resize conversations sidebar" tabindex="0" title="Drag to resize · double-click to reset"></div>
     <div class="resize-handle" id="resize-activity" role="separator" aria-orientation="vertical"
@@ -245,7 +250,7 @@
         <span id="set-font-val" class="stepper-val">15</span>
         <button type="button" id="font-inc" class="stepper-btn" aria-label="Larger">+</button>
       </div>
-      <label for="set-voice-notch">Voice notch</label>
+      <label for="set-voice-notch">Show voice bar at the top of the screen</label>
       <div class="row">
         <label class="switch" for="set-voice-notch">
           <input type="checkbox" id="set-voice-notch">
@@ -253,14 +258,17 @@
         </label>
       </div>
       <p class="hint" id="set-voice-notch-hint"></p>
-      <label for="set-dev-mode">Developer mode</label>
-      <div class="row">
-        <label class="switch" for="set-dev-mode">
-          <input type="checkbox" id="set-dev-mode">
-          <span class="switch-track" aria-hidden="true"></span>
-        </label>
-      </div>
-      <p class="hint" id="set-dev-mode-hint">Shows the Live activity tab.</p>
+      <details class="set-advanced" id="set-advanced">
+        <summary>Advanced</summary>
+        <label for="set-dev-mode">Developer mode</label>
+        <div class="row">
+          <label class="switch" for="set-dev-mode">
+            <input type="checkbox" id="set-dev-mode">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <p class="hint" id="set-dev-mode-hint">Shows technical details: each step aanya takes, raw logs and errors, task ids, the Live tab and the version.</p>
+      </details>
       <div class="actions">
         <button type="button" id="set-cancel">Cancel</button>
         <button type="button" class="primary" id="set-save">Save</button>
@@ -354,6 +362,7 @@
   <script src="../lib/viewer.js"></script>
   <script src="icons.js"></script>
   <script src="markdown.js"></script>
+  <script src="plain-words.js"></script>
   <script src="files-panel.js"></script>
   <script src="sidebars.js"></script>
   <script src="office.js"></script>
