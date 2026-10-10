@@ -78,6 +78,15 @@ See `docs/multi_user_limits.md`. Summary: 2,000,000 cost units per user per day 
 
 What one user's aanya learns about a website, a desktop app, or how to call a tool can help everyone, without leaking anything private. Each save stays private first; a sanitized copy is promoted to a shared tier only if it passes a deterministic privacy filter (ids and emails stripped or rejected, no names, no paths, no instruction-like text) and, for free text, either two distinct users agree or a cheap model confirms it is not personal. Shared entries are shown to other users as unverified hints. Admins can hide or delete one, and three user flags hide it automatically. `AANYA_SHARED_KNOWLEDGE=0` turns it off.
 
+### Global memory (shared general know-how)
+
+`orchestrator/global_memory/` holds general know-how that every user's aanya reads: how to work (verify before saying done, ask before outward actions, task shape), how tools must be called, how common websites behave, and generic procedures. It was distilled from the owner's months of use and reviewed so it contains nothing personal. Users cannot write to it.
+
+- Source of truth: `orchestrator/global_memory/seed.json`, built by `python -m orchestrator.global_memory.build_seed <review-dir>` from the reviewed lists. It keeps only confident items: nothing that takes a side in an open conflict, nothing already in the system prompt, nothing seen only once.
+- At server start (production), `sync_from_seed` upserts the seed into the `global_memory` table, deactivates rows no longer in it, and embeds new rows (needs `OPENAI_API_KEY`).
+- Every run gets a fixed block of the strongest rules in the system prompt (same for everyone with the same tools, so it stays in the cached prefix) and, per request, the items closest to what is asked. The `global_knowledge` tool searches it. Items that name a tool the caller cannot use are skipped. The user's own instructions and memories win.
+- `python -m orchestrator.global_memory stats|search "<q>"|core|sync`. `AANYA_GLOBAL_MEMORY=0` turns it off; `=1` turns it on in dev.
+
 Seed the tier from the owner's existing maps (dry-run first, then apply):
 
     python -m orchestrator.shared_knowledge seed-from-owner --dry-run

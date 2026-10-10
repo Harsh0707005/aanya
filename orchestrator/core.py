@@ -508,12 +508,12 @@ def _gather_preflight(
     *,
     source: str | None = None,
     conversation_id: str | None = None,
-) -> tuple[list, str, str, str, str, str, str, str, str]:
+) -> tuple[list, str, str, str, str, str, str, str, str, str]:
     """Gather the independent pre-flight context blocks concurrently.
 
     Returns
     ``(turns, memory_context, workflows, lessons, project_block, work_block,
-    saved_workflow_block, sitemap_block, appmap_block)``.
+    saved_workflow_block, sitemap_block, appmap_block, global_block)``.
 
     Each submission runs under a *fresh* ``contextvars.copy_context()`` so
     ``user_scope`` (and any other ContextVar bound on this thread) reaches the
@@ -524,6 +524,7 @@ def _gather_preflight(
     threads at once, so every submit gets its own copy.
     """
     from . import app_memory as _app_memory
+    from . import global_memory as _global_memory
     from . import projects as _projects
     from . import site_memory as _site_memory
 
@@ -556,6 +557,7 @@ def _gather_preflight(
         f_saved_workflows = _submit(saved_workflows.relevant_workflows, query)
         f_sitemaps = _submit(_site_memory.maps_for_query, query)
         f_appmaps = _submit(_app_memory.maps_for_query, query)
+        f_global = _submit(_global_memory.relevant_block, query, set(tool_names))
         turns = f_turns.result() if f_turns is not None else []
         memory_context = f_memory.result()
         workflows = f_workflows.result()
@@ -565,6 +567,7 @@ def _gather_preflight(
         saved_workflow_block = f_saved_workflows.result()
         sitemap_block = f_sitemaps.result()
         appmap_block = f_appmaps.result()
+        global_block = f_global.result()
 
     return (
         turns,
@@ -576,6 +579,7 @@ def _gather_preflight(
         saved_workflow_block,
         sitemap_block,
         appmap_block,
+        global_block,
     )
 
 
@@ -735,6 +739,7 @@ def run(
         saved_workflow_block,
         sitemap_block,
         appmap_block,
+        global_block,
     ) = _gather_preflight(
         query, tool_names, source=source, conversation_id=conversation_id
     )
@@ -770,6 +775,17 @@ def run(
         "granted automatically while you are clearly making progress). You will be "
         "told in the conversation when you are near the cap; until then, just work."
     )
+    # Shared global know-how (production; see orchestrator/global_memory).
+    # Right after the stable prompt and before any per-user block, so the
+    # cached prefix is still shared by every user with the same tool set.
+    try:
+        from . import global_memory as _global_memory
+
+        _core_global = _global_memory.core_block(set(tool_names))
+    except Exception:
+        _core_global = ""
+    if _core_global:
+        system += "\n\n" + _core_global
     if project_block:
         system += (
             "\n\nKnown projects (registered code bases you work on — when a request "
@@ -881,6 +897,8 @@ def run(
             "works), save it with site_note so the map keeps growing:\n"
             + sitemap_block
         )
+    if global_block:
+        context_parts.append(global_block)
     if appmap_block:
         context_parts.append(
             "What you already know about CONTROLLING the app(s) this request touches "

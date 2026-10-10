@@ -260,6 +260,7 @@ def test_gather_preflight_pool_isolates_owner_content(fake_embed):
             _saved,
             _site,
             _app,
+            _global,
         ) = _gather_preflight(query, tool_names=[])
         assert marker in owner_memory
         assert work_marker in owner_work
@@ -276,6 +277,7 @@ def test_gather_preflight_pool_isolates_owner_content(fake_embed):
                 _saved,
                 _site,
                 _app,
+                _global,
             ) = _gather_preflight(query, tool_names=[])
             assert marker not in other_memory
             assert work_marker not in other_work

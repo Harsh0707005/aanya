@@ -236,7 +236,7 @@ class _R:
 def _patch_core(monkeypatch, core, provider):
     monkeypatch.setattr(core, "load_provider", lambda *a, **k: provider)
     monkeypatch.setattr(core, "detect_provider_override", lambda q: None)
-    monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: ([], "", "", "", "", "", "", "", ""))
+    monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: ([], "", "", "", "", "", "", "", "", ""))
     monkeypatch.setattr(core, "log_exchange", lambda *a, **k: None)
     monkeypatch.setattr(core, "merge_exchange_trace", lambda *a, **k: None)
     monkeypatch.setattr(core, "should_consolidate", lambda: False)

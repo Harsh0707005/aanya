@@ -1,9 +1,18 @@
 import os
+import threading
+from collections import OrderedDict
 
 from openai import OpenAI
 
 _MODEL = "text-embedding-3-small"
 _client: OpenAI | None = None
+
+# The same request text is embedded by more than one pre-flight lookup (the
+# user's memories, the shared global memory). Remember recent successes so
+# that is one API call, not several. Failures are never cached.
+_CACHE_MAX = 128
+_cache: "OrderedDict[str, list[float]]" = OrderedDict()
+_cache_lock = threading.Lock()
 
 
 def _get_client() -> OpenAI | None:
@@ -23,11 +32,35 @@ def embed(text: str) -> list[float] | None:
     so this always goes through OpenAI regardless of MODEL_PROVIDER — every
     caller must treat None as "skip this gracefully", never as an error,
     since users on Claude-only setups may not have this key at all."""
+    with _cache_lock:
+        hit = _cache.get(text)
+        if hit is not None:
+            _cache.move_to_end(text)
+            return hit
     client = _get_client()
     if client is None:
         return None
     try:
         result = client.embeddings.create(model=_MODEL, input=text)
-        return result.data[0].embedding
+        vec = result.data[0].embedding
+    except Exception:
+        return None
+    with _cache_lock:
+        _cache[text] = vec
+        while len(_cache) > _CACHE_MAX:
+            _cache.popitem(last=False)
+    return vec
+
+
+def embed_many(texts: list[str]) -> list[list[float]] | None:
+    """Embeddings for several texts in one request (same order), or None."""
+    if not texts:
+        return []
+    client = _get_client()
+    if client is None:
+        return None
+    try:
+        result = client.embeddings.create(model=_MODEL, input=list(texts))
+        return [d.embedding for d in sorted(result.data, key=lambda d: d.index)]
     except Exception:
         return None

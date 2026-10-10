@@ -822,6 +822,21 @@ async def _startup() -> None:
             print(f"[server] marked {n} interrupted learn session(s) as failed", file=sys.stderr, flush=True)
     except Exception as exc:
         print(f"[server] learn-session sweep failed: {exc}", file=sys.stderr, flush=True)
+    try:
+        # Shared global know-how (production): load the reviewed seed into
+        # its table and embed new items. Background, so a slow embedding call
+        # never delays the server coming up; until it finishes, aanya simply
+        # runs without the shared block.
+        from . import global_memory as _global_memory
+
+        if _global_memory.enabled():
+            def _sync_global() -> None:
+                stats = _global_memory.sync_from_seed()
+                print(f"[server] global memory synced: {stats}", file=sys.stderr, flush=True)
+
+            threading.Thread(target=_sync_global, name="global-memory-sync", daemon=True).start()
+    except Exception as exc:
+        print(f"[server] global memory sync failed to start: {exc}", file=sys.stderr, flush=True)
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)

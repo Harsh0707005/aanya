@@ -125,7 +125,7 @@ def test_request_context_lives_in_the_user_message_not_the_system(hermetic, monk
     monkeypatch.setattr(core, "load_provider", lambda *a, **k: P())
     monkeypatch.setattr(core, "detect_provider_override", lambda q: None)
     monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: (
-        [], "MEMORY-LINE", "", "", "", "WORK-LINE", "", "", ""))
+        [], "MEMORY-LINE", "", "", "", "WORK-LINE", "", "", "", ""))
     # Fully hermetic: no exchange row, no learning post-steps. (An earlier
     # version logged a real exchange here, which broke the state-sync
     # watermark tests that run later in the same suite.)

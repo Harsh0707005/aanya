@@ -51,6 +51,8 @@ OWNER_ONLY = "owner_only"
 _PLATFORM = {
     # memory + notes
     "remember", "search_memory", "update_memory", "forget", "site_note", "app_note", "query_actions",
+    # read-only shared know-how (orchestrator/global_memory), the same for everyone
+    "global_knowledge",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped
     "learn_mode",
     # tasks, schedules, workflows (steps are re-checked individually)
