@@ -13,20 +13,29 @@ function createAuthState() {
   };
 }
 
+// The ONE sentence a person sees for a failed request. Allow-list based: a
+// known shape of failure gets a friendly sentence, and anything else gets the
+// same calm fallback. Raw text (stack traces, "ECONNREFUSED 127.0.0.1",
+// provider JSON) is never passed through here — callers keep it on the
+// error's `raw` field, which the app only shows in Developer mode.
+const GENERIC_ERROR = 'Something went wrong — please try again.';
+
 function humanizeError(raw) {
   const s = String(raw || '').trim();
-  if (!s) return 'Something went wrong. Please try again.';
+  if (!s) return GENERIC_ERROR;
   if (/\b429\b|rate.?limit|resource_exhausted|\bquota\b|prepayment credits|too many requests|overloaded|insufficient.*(credit|balance)/i.test(s))
-    return 'aanya is temporarily rate-limited or out of model quota — please try again in a little while.';
+    return 'aanya is busy right now — please try again in a little while.';
   if (/\b401\b|\b403\b|unauthorized|forbidden|invalid api key|authentication|permission denied|api key/i.test(s))
-    return "aanya couldn't authenticate with its language model — the server's API key may need attention.";
+    return 'aanya couldn’t finish that just now — please try again in a moment.';
+  if (/failed to fetch|load failed|networkerror|network error|err_|econnrefused|enotfound|eai_again|getaddrinfo|socket hang up|fetch failed/i.test(s))
+    return 'Couldn’t reach aanya right now — please try again in a moment.';
   if (/\b5\d\d\b|internal server error|timed?\s?out|timeout|bad gateway|service unavailable|connection reset|econnreset/i.test(s))
-    return 'aanya hit a temporary server problem — please try again.';
-  if (/failed to fetch|load failed|networkerror|network error|err_/i.test(s))
-    return "Couldn't reach aanya — check your connection and try again.";
-  if (/^error code:\s*\d+/i.test(s) || /\{\s*['"]error['"]\s*:/.test(s) || /traceback|exception:/i.test(s))
-    return 'aanya ran into a problem reaching its language model — please try again.';
-  return s.length > 200 ? 'Something went wrong — please try again.' : s;
+    return 'aanya hit a temporary problem — please try again.';
+  if (/\b413\b|too large|payload too large/i.test(s))
+    return 'That file is too large to send.';
+  if (/\b404\b|not found/i.test(s))
+    return 'That couldn’t be found — it may have been deleted.';
+  return GENERIC_ERROR;
 }
 
 class ApiError extends Error {
@@ -89,7 +98,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
         throw new ApiError({
           kind: 'locked',
           status: 429,
-          message: `Too many failed attempts — the server locked this address for ${left}s.`,
+          message: `Too many tries — please wait ${Math.max(1, Math.ceil(left / 60))} min and try again.`,
           raw: 'locked',
         });
       }
@@ -163,7 +172,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
       throw new ApiError({
         kind: 'locked',
         status: 429,
-        message: 'Too many failed attempts — the server locked this address for 15 minutes.',
+        message: 'Too many tries — please wait 15 minutes.',
         raw: text,
       });
     }
@@ -218,6 +227,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
 }
 
 module.exports = {
+  GENERIC_ERROR,
   createApiClient,
   createAuthState,
   humanizeError,

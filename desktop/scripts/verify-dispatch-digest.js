@@ -178,9 +178,11 @@ async function shot(cdp, file) {
 function pureChecks() {
   const app = require(path.join(DESKTOP_DIR, 'renderer', 'app.js'));
 
+  // Developer mode keeps this wording; the default view is checked below.
+  const DEV = { dev: true };
   const single = app.formatDispatchDigest([
     { id: 't1', title: T_ACTIVE, status: 'running', current_step: 'thinking (DeepSeekProvider)...', elapsed_seconds: 134 },
-  ]);
+  ], DEV);
   check('pure: single running task reads as a sentence, not a count', /^Still working on this one/.test(single), single);
   check('pure: single running task says what it is doing',
     /thinking the request through with DeepSeek/.test(single), single);
@@ -192,7 +194,14 @@ function pureChecks() {
   const allDone = app.formatDispatchDigest([
     { id: 't1', title: T_DONE, status: 'done', result: LONG_RESULT },
     { id: 't2', title: T_FAIL, status: 'failed', error: 'boom' },
+  ], DEV);
+  const plainDone = app.formatDispatchDigest([
+    { id: 't1', title: T_DONE, status: 'done', result: LONG_RESULT },
+    { id: 't2', title: T_FAIL, status: 'failed', error: 'boom' },
   ]);
+  check('pure (default view): all-finished digest keeps the result and says Didn’t finish, never the raw error',
+    plainDone.includes(SENTINEL) && plainDone.includes(`**${T_FAIL}** — Didn’t finish`) && !plainDone.includes('boom'),
+    plainDone.slice(0, 200));
   check('pure: all-finished digest opens with a plain sentence',
     /^All 2 background jobs have finished/.test(allDone), allDone.slice(0, 120));
   check('pure: all-finished digest keeps a long result whole',
@@ -230,7 +239,8 @@ function pureChecks() {
     return;
   }
   check('pure: chip label names the work and the state',
-    app.taskChipLabel({ title: T_DONE, status: 'done' }) === `${T_DONE} — finished`,
+    app.taskChipLabel({ title: T_DONE, status: 'done' }, { dev: true }) === `${T_DONE} — finished`
+      && app.taskChipLabel({ title: T_DONE, status: 'done' }) === `${T_DONE} — Done`,
     app.taskChipLabel({ title: T_DONE, status: 'done' }));
   check('pure: chip label never contains a task id',
     !/^t\d+ ·/.test(app.taskChipLabel({ id: 't2', title: T_ACTIVE, status: 'running' })),
@@ -332,10 +342,10 @@ function pureChecks() {
       [T_ACTIVE, T_JSON, T_DONE, T_FAIL].every((t) => ui.digest.includes(t)), ui.digest);
     check('digest does not dump a raw task id',
       !/(^|\n)t\d+ · /.test(ui.digest), ui.digest.slice(0, 200));
-    check('digest says the running work has a structured (JSON) status update',
-      /task card|structured|JSON/i.test(ui.digest), ui.digest);
-    check('digest mentions the failed task as failed',
-      /failed/i.test(ui.digest), ui.digest);
+    check('digest (default view) reads running work as Working',
+      /— Working/.test(ui.digest), ui.digest);
+    check('digest (default view) says the failed task didn’t finish, without its raw error',
+      /Didn’t finish/.test(ui.digest) && !/\bfailed\b/i.test(ui.digest), ui.digest);
 
     // ── 2. the chip ──────────────────────────────────────────────────────
     check('one chip per real task', ui.chips.length === 4, JSON.stringify(ui.chipIds));
@@ -348,8 +358,8 @@ function pureChecks() {
       JSON.stringify(ui.chips.map((c) => c.text)));
     check('chip tells you what the running work is up to',
       ui.chips.some((c) => /thinking|DeepSeek/i.test(c.text)), JSON.stringify(ui.chips.map((c) => c.text)));
-    check('chip keeps the task id reachable (tooltip, not shouted)',
-      ui.chips.filter((c) => (c.title || '').includes(c.id)).length === ui.chips.length,
+    check('chip (default view) never shows the task id, not even in its tooltip',
+      ui.chips.every((c) => !(c.title || '').includes(`task ${c.id}`)),
       JSON.stringify(ui.chips.map((c) => c.title)));
 
     // ── 3. thought-step output ───────────────────────────────────────────
@@ -395,8 +405,8 @@ function pureChecks() {
       card && card.pre > 0 && card.codeWrap > 0, JSON.stringify(card && { pre: card.pre }));
     check('card body leaves no literal fence markers',
       card && !card.text.includes('```'), card ? card.text.slice(0, 200) : 'no card');
-    check('card body explains the work in prose',
-      card && /Background work|It is |It finished/.test(card.text), card ? card.text.slice(0, 200) : 'no card');
+    check('card body (default view) is the result itself, no status jargon',
+      card && !/Background work|worker|running|\(last known\)/.test(card.text), card ? card.text.slice(0, 200) : 'no card');
 
     // ── 6. a further live status change, and the monitor guard ───────────
     stub.push({ type: 'task', conversation_id: CONV_ID, task_id: ID_ACTIVE, title: T_ACTIVE, status: 'done', result: 'LIVE-UPDATE-MARKER: the statements are downloaded into ~/Downloads/SNCB_Statements.' });
@@ -448,6 +458,9 @@ function pureChecks() {
       { key: 'out', sel: '.thought-step[open]', child: '.ts-output' },
       { key: 'card', sel: '#activity-tasks .task-card[data-task-id="t3"].open', child: '.tc-md' },
     ];
+    // The step list (tool output) is a Developer-mode surface; show it for the
+    // pixel sampling (CSS-only toggle, same as flipping the setting).
+    await cdp.evaluate(() => { document.body.classList.add('dev-mode'); return true; });
     for (const theme of ['dark', 'light']) {
       await cdp.evaluate((t) => { document.documentElement.dataset.theme = t; return true; }, theme);
       await L.sleep(250);
