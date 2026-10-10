@@ -171,9 +171,19 @@ def test_best_coffee_shops_in_london_english_results():
 
 @patch.dict("os.environ", {}, clear=True)
 def test_missing_api_key():
-    result = _web_search(query="anything")
+    # With every free fallback engine failing too, the error names the missing key.
+    with patch("orchestrator.tools.web_search._FALLBACKS", ()):
+        result = _web_search(query="anything")
     assert result.startswith("error:")
     assert "SERP_API_KEY" in result
+
+
+def test_searches_run_in_parallel_and_the_browser_is_the_last_resort():
+    from orchestrator.tools import registry, web_search
+
+    assert registry.parallel_safe("web_search")
+    names = [name for name, _ in web_search._FALLBACKS]
+    assert names[-1] == "google-chrome", names
 
 
 def test_empty_query():

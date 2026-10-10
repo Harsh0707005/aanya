@@ -184,9 +184,11 @@ def _google_via_chrome(q: str, num: int) -> list[dict]:
     return results[:num]
 
 
-# Order: a real Google search in the automation Chrome first (best relevance,
-# hard to block), then the engines that answer plain HTTP without JS.
-_FALLBACKS = (("google-chrome", _google_via_chrome), ("brave", _brave_html), ("bing", _bing_html), ("duckduckgo", _ddg_html))
+# Order: the engines that answer plain HTTP first (fast, and they run in
+# parallel), and a real Google search in the automation Chrome only as the last
+# resort — it is slow, serialised through one browser, and in production it
+# runs on the user's own Mac.
+_FALLBACKS = (("brave", _brave_html), ("bing", _bing_html), ("duckduckgo", _ddg_html), ("google-chrome", _google_via_chrome))
 
 
 def _fallback_search(q: str, num: int, why: str) -> str:
@@ -531,6 +533,8 @@ register(
             "required": ["query"],
         },
         handler=_web_search,
-        parallel_safe=False,  # may borrow the shared automation browser
+        # Several searches in one turn run at once. The last-resort browser
+        # fallback serialises itself through _browser_lock.
+        parallel_safe=True,
     )
 )
