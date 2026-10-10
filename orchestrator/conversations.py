@@ -681,9 +681,12 @@ def maybe_generate_title(conversation_id: str) -> None:
                 return
             _title_inflight.add(conversation_id)
         try:
+            # copy_context: a new thread starts with no bound user, so its
+            # scoped reads/writes would run as the owner — another user's
+            # conversation would be invisible and never get a title.
             threading.Thread(
-                target=_generate_title_worker,
-                args=(conversation_id,),
+                target=contextvars.copy_context().run,
+                args=(_generate_title_worker, conversation_id),
                 daemon=True,
             ).start()
         except Exception:
