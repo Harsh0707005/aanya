@@ -2087,7 +2087,7 @@
       if (silent) {
         // Keep what he is reading, but never let a failed re-read pass as fresh.
         state.listError = err;
-        showBanner('Couldn\u2019t recheck just now \u2014 this is the last status aanya read. ' + errInfo(err).message, true);
+        showBanner('Couldn\u2019t recheck just now \u2014 this is the last status aanya read.' + (devMode() ? ' ' + errInfo(err).message : ''), true);
         return null;
       }
       state.listStatus = 'error';

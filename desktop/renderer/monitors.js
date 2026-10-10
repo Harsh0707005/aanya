@@ -2090,8 +2090,13 @@
     var title = newest.title && newest.title !== newest.summary
       ? '<div class="mon-group-title">' + escapeHtml(prettyType(newest.kind)) + ' \u2014 ' + escapeHtml(newest.title) + '</div>'
       : '';
-    var status = devMode() && newest.status
-      ? '<span class="mon-run-status">' + escapeHtml(String(newest.status)) + '</span>'
+    // Raw run status for developers; everyone else only hears about a run
+    // that did not finish.
+    var statusText = devMode()
+      ? String(newest.status || '')
+      : (/^(failed|error|cancelled)$/.test(String(newest.status || '')) ? 'Couldn’t check' : '');
+    var status = statusText
+      ? '<span class="mon-run-status">' + escapeHtml(statusText) + '</span>'
       : '';
 
     return '<article class="mon-group" data-index="' + index + '">' +
