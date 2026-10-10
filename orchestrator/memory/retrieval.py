@@ -33,6 +33,7 @@ than ranked normally. Everything degrades gracefully: no embeddings key, no
 DB, or no entities each just drops that signal.
 """
 
+import contextvars
 import math
 from datetime import datetime, timezone
 
@@ -529,7 +530,9 @@ def llm_filter(query: str, hits: list[dict], timeout_s: float = _RERANK_TIMEOUT_
         except Exception as exc:  # best-effort
             out["err"] = exc
 
-    t = threading.Thread(target=_work, daemon=True)
+    # copy_context: a new thread starts with no bound user, which would make
+    # anything it reads fall back to the owner's data.
+    t = threading.Thread(target=contextvars.copy_context().run, args=(_work,), daemon=True)
     t.start()
     t.join(timeout=timeout_s)
     text = out.get("text")
@@ -570,7 +573,10 @@ def relevant_memories(query: str, max_tokens: int | None = None) -> str:
         except Exception:
             ep_box["v"] = []
 
-    ep_thread = _threading.Thread(target=_eps, daemon=True)
+    # copy_context carries the caller's identity into the thread; without it
+    # the episode query runs as the owner and returns the owner's episodes
+    # to every other user.
+    ep_thread = _threading.Thread(target=contextvars.copy_context().run, args=(_eps,), daemon=True)
     ep_thread.start()
     if hits and rerank_enabled():
         hits = llm_filter(query, hits)
