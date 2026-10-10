@@ -66,12 +66,19 @@ CREATE TABLE IF NOT EXISTS site_landmarks (
     last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- A UNIQUE table-constraint can't use an expression, so the case-insensitive
--- uniqueness lives in a dedicated index; the ON CONFLICT below targets it.
-CREATE UNIQUE INDEX IF NOT EXISTS site_landmarks_uniq_idx
-    ON site_landmarks (host, kind, lower(note));
 CREATE INDEX IF NOT EXISTS site_landmarks_host_idx ON site_landmarks (host);
 """
+
+# A UNIQUE table-constraint can't use an expression, so the case-insensitive
+# uniqueness lives in a dedicated index; the ON CONFLICT targets it. Dev only:
+# production replaces it with a per-user index (shared_knowledge.
+# production_schema), and re-creating this one there fails on rows two users
+# legitimately share.
+_DEV_UNIQUE = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS site_landmarks_uniq_idx "
+    "ON site_landmarks (host, kind, lower(note))"
+)
+
 
 # Shared with every other self-migrating module in this project on purpose:
 # schema DDL is rare and fast, so one process-wide mutex + one advisory-lock
@@ -99,6 +106,8 @@ def _connect():
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
                         cur.execute(_SCHEMA)
+                        if not deployment.is_production():
+                            cur.execute(_DEV_UNIQUE)
                         # Per-user scoping foundation — see
                         # orchestrator/user_scope.py. Schema-only for now:
                         # landmarks are typically written from a dispatched

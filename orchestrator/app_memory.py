@@ -55,10 +55,19 @@ CREATE TABLE IF NOT EXISTS app_landmarks (
     last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS app_landmarks_uniq_idx
-    ON app_landmarks (app, kind, lower(note));
 CREATE INDEX IF NOT EXISTS app_landmarks_app_idx ON app_landmarks (app);
 """
+
+# A UNIQUE table-constraint can't use an expression, so the case-insensitive
+# uniqueness lives in a dedicated index; the ON CONFLICT targets it. Dev only:
+# production replaces it with a per-user index (shared_knowledge.
+# production_schema), and re-creating this one there fails on rows two users
+# legitimately share.
+_DEV_UNIQUE = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS app_landmarks_uniq_idx "
+    "ON app_landmarks (app, kind, lower(note))"
+)
+
 
 # Shared with every other self-migrating module in this project (see
 # memory/store.py for the deadlock incident this one-mutex pattern fixes).
@@ -84,6 +93,8 @@ def _connect():
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
                         cur.execute(_SCHEMA)
+                        if not deployment.is_production():
+                            cur.execute(_DEV_UNIQUE)
                         # Per-user scoping foundation — see
                         # orchestrator/user_scope.py. Schema-only for now,
                         # same reasoning as site_memory.py (its sibling
