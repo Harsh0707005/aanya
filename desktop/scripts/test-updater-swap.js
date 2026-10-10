@@ -153,7 +153,14 @@ async function assertFailedSwapKeepsOldInstall() {
     mode = fs.statSync(appsDir).mode;
     fs.chmodSync(appsDir, 0o500);
 
-    const res = updater.install({ relaunch: false });
+    // relaunch:true — the helper must put the EXISTING app back up when the
+    // swap fails. `open` is swapped for a recorder so no real app launches.
+    const opened = path.join(root, 'opened.txt');
+    const recorder = path.join(root, 'rec.sh');
+    fs.writeFileSync(recorder, `#!/bin/sh\necho "$1" > "${opened}"\n`, { mode: 0o755 });
+    process.env.AANYA_UPDATE_OPEN_CMD = recorder;
+
+    const res = updater.install({ relaunch: true });
     assert.strictEqual(res.ok, true, 'prep is still ok — the helper is what fails');
     await waitFor(() => fs.existsSync(path.join(appsDir, '.aanya-update-locked', 'backup')) || true, { timeoutMs: 4000 });
     // give the helper time to bail out
@@ -167,8 +174,11 @@ async function assertFailedSwapKeepsOldInstall() {
     mode = null;
     assert.strictEqual(fs.readFileSync(path.join(bundle, 'VERSION'), 'utf8'), '1.0.8\n', 'old install survived');
     assert.ok(fs.existsSync(stagedApp), 'staged app left behind for a retry');
-    pass('failed swap: old install survives untouched, helper logs the failure');
+    assert.ok(/relaunched existing version after failed update/.test(log), 'helper relaunched the old app');
+    assert.strictEqual(fs.readFileSync(opened, 'utf8').trim(), bundle, 'the existing install was opened');
+    pass('failed swap: old install survives untouched, is relaunched, helper logs the failure');
   } finally {
+    delete process.env.AANYA_UPDATE_OPEN_CMD;
     if (mode !== null) { try { fs.chmodSync(path.join(root, 'Applications'), mode); } catch { /* ignore */ } }
     fs.rmSync(root, { recursive: true, force: true });
   }

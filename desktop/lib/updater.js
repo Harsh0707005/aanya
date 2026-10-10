@@ -340,13 +340,25 @@ RELAUNCH="$5"
 STAGING_ROOT="$6"
 LOGFILE="$7"
 
+OPEN_CMD="\${AANYA_UPDATE_OPEN_CMD:-open}"
+
 log() {
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
   echo "$ts $*" >> "$LOGFILE" 2>/dev/null || true
 }
 
+# The user clicked "Restart & install" and the app quit. Whatever went wrong,
+# they must not be left with no aanya running: put the existing app back up.
+relaunch_existing() {
+  if [ "$RELAUNCH" = "1" ] && [ -d "$TARGET" ]; then
+    $OPEN_CMD "$TARGET" 2>/dev/null || log "warning: relaunch of existing app failed"
+    log "relaunched existing version after failed update"
+  fi
+}
+
 if [ ! -d "$TARGET" ] || [ ! -d "$STAGED" ]; then
   log "error: TARGET or STAGED missing — aborting without changes"
+  relaunch_existing
   exit 2
 fi
 
@@ -356,16 +368,18 @@ while [ "$PID" != "none" ] && kill -0 "$PID" 2>/dev/null; do
   i=$((i + 1))
   if [ "$i" -ge 600 ]; then
     log "error: pid still alive after 120s — aborting without changes"
+    # The app is still running, so there is nothing to relaunch.
     exit 3
   fi
   sleep 0.2
 done
 log "app process exited"
 
-mkdir -p "$BACKUP" || { log "error: mkdir backup failed"; exit 4; }
+mkdir -p "$BACKUP" || { log "error: mkdir backup failed"; relaunch_existing; exit 4; }
 
 if ! mv "$TARGET" "$BACKUP/aanya.app"; then
   log "error: failed to move TARGET to backup — existing install untouched"
+  relaunch_existing
   exit 5
 fi
 log "backed up existing app"
@@ -375,6 +389,7 @@ if ! mv "$STAGED" "$TARGET"; then
   if [ ! -e "$TARGET" ]; then
     mv "$BACKUP/aanya.app" "$TARGET" 2>/dev/null || log "error: restore also failed"
   fi
+  relaunch_existing
   exit 6
 fi
 log "swap complete"
@@ -385,7 +400,7 @@ xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
 log "cleared quarantine attributes"
 
 if [ "$RELAUNCH" = "1" ]; then
-  open "$TARGET" 2>/dev/null || log "warning: open failed"
+  $OPEN_CMD "$TARGET" 2>/dev/null || log "warning: open failed"
   log "relaunched"
 fi
 
@@ -395,6 +410,22 @@ log "cleaned staging and backup"
 exit 0
 `;
 }
+
+/**
+ * Is the running app somewhere an update can't replace it? Opened straight
+ * from the downloaded disk image (/Volumes/…), or run from the read-only
+ * random copy macOS makes of an app that was never moved out of Downloads
+ * (App Translocation). Returns 'dmg' | 'translocated' | null.
+ */
+function installLocationProblem(bundlePath) {
+  const p = String(bundlePath || '');
+  if (!p) return null;
+  if (p.startsWith('/Volumes/')) return 'dmg';
+  if (p.includes('/AppTranslocation/')) return 'translocated';
+  return null;
+}
+
+const MOVE_TO_APPLICATIONS_MESSAGE = 'Move aanya to your Applications folder, then try again.';
 
 // ── createUpdater ──────────────────────────────────────────────
 
@@ -687,6 +718,9 @@ function createUpdater(deps) {
       if (!bundlePath) {
         throw new Error('no_bundle');
       }
+      if (installLocationProblem(bundlePath)) {
+        throw Object.assign(new Error('not_installed'), { userMessage: MOVE_TO_APPLICATIONS_MESSAGE });
+      }
 
       const parentDir = path.dirname(bundlePath);
       _cleanupStaleStagingDirs(parentDir);
@@ -776,7 +810,11 @@ function createUpdater(deps) {
       }
       _clearStagedState();
       // Keep stagedDmgPath — retry can re-stage without re-downloading.
-      const calm = "Couldn't prepare the update. Your current version is unchanged.";
+      // A read-only location (the disk image, a translocated copy) is the one
+      // failure the user can fix themselves — say how.
+      const readOnly = e && e.code === 'EROFS';
+      const calm = (e && e.userMessage) || (readOnly ? MOVE_TO_APPLICATIONS_MESSAGE
+        : "Couldn't prepare the update. Your current version is unchanged.");
       setState({
         phase: 'failed',
         message: calm,
@@ -1124,6 +1162,8 @@ module.exports = {
   formatBytes,
   computeCheckDelay,
   createUpdater,
+  installLocationProblem,
+  MOVE_TO_APPLICATIONS_MESSAGE,
   CHECK_INTERVAL_MS,
   MAX_BACKOFF_MS,
   ACTIVE_CHECK_MIN_GAP_MS,

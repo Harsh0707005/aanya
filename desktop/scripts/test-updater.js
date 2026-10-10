@@ -154,7 +154,16 @@ function assertHelperScriptSafety() {
     /if \[ "\$RELAUNCH" = "1" \]/.test(body),
     'open must be gated on RELAUNCH=1',
   );
-  assert.ok(body.includes('open "$TARGET"'), 'must open TARGET when relaunching');
+  assert.ok(body.includes('$OPEN_CMD "$TARGET"'), 'must open TARGET when relaunching');
+  assert.ok(body.includes('OPEN_CMD="${AANYA_UPDATE_OPEN_CMD:-open}"'), 'opens with `open` unless a test overrides it');
+  // Every failure after the app quit relaunches the existing version (the
+  // user clicked Restart & install — they must not be left with no app).
+  for (const code of ['exit 2', 'exit 4', 'exit 5', 'exit 6']) {
+    const at = body.indexOf(code);
+    assert.ok(at > 0, `helper has ${code}`);
+    const before = body.slice(Math.max(0, at - 160), at);
+    assert.ok(before.includes('relaunch_existing'), `${code} relaunches the existing app first`);
+  }
 
   // Logging every step (g) — at least the key milestones.
   assert.ok(body.includes('log "waiting for pid'));
@@ -187,8 +196,23 @@ function assertNoElectronRequire() {
   pass('updater.js has zero require("electron") occurrences');
 }
 
+function assertInstallLocation() {
+  const { installLocationProblem, MOVE_TO_APPLICATIONS_MESSAGE } = require('../lib/updater');
+  assert.strictEqual(installLocationProblem('/Applications/aanya.app'), null);
+  assert.strictEqual(installLocationProblem('/Users/a/Applications/aanya.app'), null);
+  assert.strictEqual(installLocationProblem('/Volumes/aanya 1.0.25/aanya.app'), 'dmg');
+  assert.strictEqual(
+    installLocationProblem('/private/var/folders/x/T/AppTranslocation/ABC-123/d/aanya.app'),
+    'translocated',
+  );
+  assert.strictEqual(installLocationProblem(''), null);
+  assert.ok(/Applications folder/.test(MOVE_TO_APPLICATIONS_MESSAGE));
+  pass('installLocationProblem: disk image and translocated copies are refused with a plain fix');
+}
+
 async function main() {
   assertVersions();
+  assertInstallLocation();
   assertIsUpgrade();
   assertManifest();
   assertBundlePath();
