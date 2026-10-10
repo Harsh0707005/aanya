@@ -107,7 +107,16 @@ else
     TS="$(date -u +%Y%m%d_%H%M%S)"
     DUMP="$BACKUP_DIR/agent_${TS}.dump"
     log "dumping the database to $DUMP"
-    PGCONNECT_TIMEOUT=10 pg_dump --format=custom --no-owner --file="$DUMP" "$DB_URL"
+    # The app's role may not be able to read every table (other roles own
+    # some), so a local database is dumped as the postgres superuser when
+    # that works, and through the app's URL otherwise.
+    DB_NAME="$(python3 -c 'import sys,urllib.parse as u; print(u.urlsplit(sys.argv[1]).path.lstrip("/"))' "$DB_URL")"
+    if [[ -n "$DB_NAME" ]] && id postgres >/dev/null 2>&1 \
+        && sudo -u postgres psql -Atqc 'select 1' -d "$DB_NAME" >/dev/null 2>&1; then
+        sudo -u postgres pg_dump --format=custom --no-owner -d "$DB_NAME" > "$DUMP"
+    else
+        PGCONNECT_TIMEOUT=10 pg_dump --format=custom --no-owner --file="$DUMP" "$DB_URL"
+    fi
     chmod 600 "$DUMP"
     TABLES="$(pg_restore --list "$DUMP" | grep -c ' TABLE ' || true)"
     [[ "$TABLES" -gt 0 ]] || die "backup $DUMP does not list any tables — not continuing"
