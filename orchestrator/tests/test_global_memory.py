@@ -305,3 +305,14 @@ def test_tool_returns_matches(fake_rows, monkeypatch):
     out = gk._global_knowledge("how do I prove it is done")
     assert "Check the real artifact" in out
     assert gk._global_knowledge("x", kind="bogus").startswith("error")
+
+
+def test_knowledge_list_is_read_as_facts_and_skips_stats(tmp_path):
+    from orchestrator.global_memory import build_seed
+
+    f = tmp_path / "MERGED_knowledge.md"
+    f.write_text("# k\n## deploy & infra\n- A reverse proxy reload keeps open connections. | seen 3 | ev: 1, 2\n"
+                 "## stats\n- items read: 10\n")
+    items = build_seed.knowledge(f)
+    assert [(i["kind"], i["category"], i["weight"]) for i in items] == [("fact", "deploy & infra", 3)]
+    assert build_seed.knowledge(tmp_path / "absent.md") == []

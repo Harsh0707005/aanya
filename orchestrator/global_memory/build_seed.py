@@ -4,7 +4,9 @@
 
 REVIEW_DIR defaults to ~/.aanya/global_memory_review and must hold the four
 reviewed lists (MERGED_behaviour.md, MERGED_tools.md, MERGED_sites_apps.md,
-MERGED_recipes.md). Only confident items are kept:
+MERGED_recipes.md), plus an optional fifth, MERGED_knowledge.md (general
+knowledge the owner explained: how technologies and workflows behave). Only
+confident items are kept:
 
   behaviour  status new/partly (a rule already in the system prompt adds
              nothing), not part of a flagged conflict, seen at least twice
@@ -12,6 +14,7 @@ MERGED_recipes.md). Only confident items are kept:
   sites      every fact except those marked fragile (CSS selectors and other
              fast-changing UI details)
   recipes    every recipe (the dropped section is skipped)
+  knowledge  every item outside the stats/dropped sections (already reviewed)
 
 Each item gets a stable id (hash of kind + key + text), so re-running the
 builder after an edit replaces just the changed items.
@@ -170,6 +173,23 @@ def recipes(path: Path) -> list[dict]:
     return out
 
 
+def knowledge(path: Path) -> list[dict]:
+    """``## <category>`` then ``- <text> | seen N | ev: …`` lines."""
+    out, cat = [], ""
+    if not path.exists():
+        return out
+    for line in path.read_text().splitlines():
+        if line.startswith("## "):
+            cat = line[3:].strip().lower()
+            continue
+        if not cat or cat.startswith(("stats", "dropped", "totals")) or not line.startswith("- "):
+            continue
+        text = line[2:].split(" | ")[0].strip()
+        if text:
+            out.append(_item("fact", cat, "", text, _seen(line)))
+    return out
+
+
 # Facts outside the behaviour list that take one side of a conflict the
 # review left open (tab re-selection by URL, the React native setter,
 # browser_wait_for reliability, captcha solving, whose browser holds the
@@ -194,7 +214,8 @@ _REMOVED_TOOLS = re.compile(
 
 def build(review_dir: Path) -> dict:
     items = (behaviour(review_dir / "MERGED_behaviour.md") + tools(review_dir / "MERGED_tools.md")
-             + sites(review_dir / "MERGED_sites_apps.md") + recipes(review_dir / "MERGED_recipes.md"))
+             + sites(review_dir / "MERGED_sites_apps.md") + recipes(review_dir / "MERGED_recipes.md")
+             + knowledge(review_dir / "MERGED_knowledge.md"))
     seen, unique = set(), []
     for it in items:
         if _conflicted(it["text"]) or _REMOVED_TOOLS.search(it["text"]):

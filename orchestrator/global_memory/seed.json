@@ -850,11 +850,11 @@
    "weight": 87
   },
   {
-   "id": "4c18d62221f271d4",
+   "id": "835c2da2efbd7592",
    "kind": "rule",
    "category": "tool use",
    "key": "",
-   "text": "When the web search backend reports quota exhausted (HTTP 429), treat it as a hard stop for the run: don't retry it and don't cycle curl against search engines; switch to a real-browser search or primary-source APIs, and tell the user if coverage was narrowed.",
+   "text": "web_search already tries Grok live search, then Google results, then free search engines, then Google in your own Chrome; if it still fails or comes back empty, don't call it again and don't cycle curl against search engines — research directly in your own Chrome with the browser tools (search Google or Bing there, open the result pages and read them), or use a primary source's API, and tell the user if coverage was narrowed",
    "weight": 77
   },
   {
@@ -2850,11 +2850,11 @@
    "weight": 3
   },
   {
-   "id": "46f421dcbdd5f794",
+   "id": "e9319212b2b9325e",
    "kind": "tool",
    "category": "web_search / wikipedia_revision / web_api_call",
    "key": "web_search",
-   "text": "web_search: on quota/429 don't retry; search in the real browser or use a primary source's API",
+   "text": "web_search: tries Grok live search, then Google results, then free engines, then Google in your own Chrome by itself; if it still fails, don't retry it — search and read pages in your own Chrome with the browser tools, or use a primary source's API",
    "weight": 29
   },
   {
@@ -3122,11 +3122,11 @@
    "weight": 5
   },
   {
-   "id": "b7546d6e2fd75f3f",
+   "id": "540ed47b75376a95",
    "kind": "site",
    "category": "sites",
    "key": "Cross-site: fetching, blocks, search fallbacks",
-   "text": "If `web_search` returns 429 \"out of searches\", it stays down for the run; switch at once to Bing/Google in the browser or the source's own API.",
+   "text": "If `web_search` still fails after its built-in fallbacks, search Google or Bing yourself in the automation Chrome (browser tools) and read the result pages, or use the source's own API.",
    "weight": 6
   },
   {
