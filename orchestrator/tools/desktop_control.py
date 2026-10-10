@@ -533,14 +533,21 @@ def _activate_via_applescript(name: str | None, bundle_id: str | None = None) ->
 
 
 def _launch_app(name: str) -> bool:
+    """Start an app WITHOUT bringing it to the front (`open -g`): aanya works in
+    the background and must not pull the user out of what they are doing.
+    Reading it (AX) needs no focus; activate_app is the explicit step when a
+    keystroke or click really needs the app frontmost."""
     try:
-        if NSWorkspace.sharedWorkspace().launchApplication_(name):
+        proc = subprocess.run(["open", "-g", "-a", name], capture_output=True, text=True, timeout=20)
+        if proc.returncode == 0:
             return True
     except Exception:
         pass
+    from .. import macos_focus
+
     try:
-        proc = subprocess.run(["open", "-a", name], capture_output=True, text=True, timeout=20)
-        return proc.returncode == 0
+        with macos_focus.user_keeps_focus():
+            return bool(NSWorkspace.sharedWorkspace().launchApplication_(name))
     except Exception:
         return False
 
@@ -1320,13 +1327,13 @@ def _wait_for_app(name: str, timeout: float = _LAUNCH_WAIT_S) -> dict | None:
         time.sleep(0.25)
 
 
-def _activate_or_launch(app_name: str | None, dry_run: bool, launch_if_missing: bool = True) -> str:
+def _activate_or_launch(app_name: str | None, dry_run: bool, launch_if_missing: bool = True, resolved=None) -> str:
     fw = _require_frameworks()
     if fw:
         return fw
     if not app_name:
         return "error: app_name is required."
-    app = _resolve_app(app_name)
+    app = resolved if resolved is not None else _resolve_app(app_name)
     if isinstance(app, dict):
         if dry_run:
             return f"dry run: would activate {app['name']} (pid {app['pid']}); nothing was done."
@@ -1359,7 +1366,18 @@ def _act_activate_app(app_name: str | None = None, dry_run: bool = False, **_) -
 
 
 def _act_launch_app(app_name: str | None = None, dry_run: bool = False, **_) -> str:
-    return _activate_or_launch(app_name, dry_run)
+    """Make sure an app is running, in the background. A running app is left
+    where it is — bringing it forward is activate_app's job, used only when a
+    keystroke or click really needs it frontmost."""
+    fw = _require_frameworks()
+    if fw:
+        return fw
+    if not app_name:
+        return "error: app_name is required."
+    app = _resolve_app(app_name)
+    if isinstance(app, dict):
+        return _json_dump({"ok": True, "action": "already running (left in the background)", **app})
+    return _activate_or_launch(app_name, dry_run, resolved=app)
 
 
 def _act_read_ui_tree(
@@ -2079,7 +2097,10 @@ register(
             "events and screen+vision as fallbacks. Accessibility-first: read_ui_tree / find_element "
             "show exactly what an app exposes (roles, titles, positions), click_element / "
             "type_into_element act on those elements precisely, key_combo posts shortcuts "
-            "('cmd+s', 'cmd+shift+p', 'return'), activate_app / launch_app bring an app forward. "
+            "('cmd+s', 'cmd+shift+p', 'return'). launch_app starts an app in the BACKGROUND (a running "
+            "app is left where it is); activate_app brings one to the front — use it only when a "
+            "keystroke or click really needs focus, because it interrupts what the user is doing, and "
+            "reading an app (read_ui_tree, find_element, look_at_window) never needs it. "
             "When an app exposes nothing useful to AX (Zoom's meeting UI, games, custom dialogs), "
             "look_at_screen / look_at_region answer questions from a screenshot; and to CLICK a "
             "text-labelled control there, use click_text (on-device OCR finds the label's EXACT box "

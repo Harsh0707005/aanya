@@ -293,7 +293,8 @@ def launch_instance() -> None:
     profile_dir().mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
-            "open", "-na", browser_app(), "--args",
+            # -g: open behind whatever the user is working in.
+            "open", "-g", "-na", browser_app(), "--args",
             f"--remote-debugging-port={_cdp_port()}",
             f"--user-data-dir={profile_dir()}",
             "--no-first-run", "--no-default-browser-check",
@@ -445,8 +446,13 @@ def _make_handler(tool_name: str):
         problem = ensure_browser_reachable()
         if problem:
             return problem
+        from .. import macos_focus
+
         try:
-            outcome = _server().call(tool_name, arguments)
+            # Playwright brings Chrome forward on new/selected tabs; aanya works
+            # in the background, so the user's app gets focus straight back.
+            with macos_focus.user_keeps_focus():
+                outcome = _server().call(tool_name, arguments)
         except mcp_client.MCPServerError as exc:
             return f"error: browser automation unavailable: {exc}"
         return decorate_result(tool_name, arguments, outcome.text, outcome.is_error)

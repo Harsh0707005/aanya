@@ -290,7 +290,7 @@ function testBrowserPure() {
   });
   assert.deepStrictEqual([cfg2.app, cfg2.profileDir, cfg2.cdp, cfg2.port], ['Brave Browser', '/Users/t/p', 'http://127.0.0.1:9333', 9333]);
   assert.deepStrictEqual(browser.buildLaunchArgs(cfg), [
-    '-na', 'Google Chrome', '--args', '--remote-debugging-port=9222',
+    '-g', '-na', 'Google Chrome', '--args', '--remote-debugging-port=9222',
     '--user-data-dir=/Users/t/.aanya/chrome-profile', '--no-first-run',
     '--no-default-browser-check', 'about:blank',
   ]);
@@ -799,6 +799,53 @@ async function testBrowserBridgeRunsBundledOnElectronNode() {
     env.cleanup();
   }
   console.log('PASS  browser bridge runs bundled on Electron Node');
+}
+
+async function testBrowserGivesFocusBack() {
+  // Playwright brings Chrome forward on a new/selected tab; aanya must hand
+  // focus straight back to the app the user was working in.
+  const env = makeEnv();
+  try {
+    const mcp = {};
+    const mcpSpawn = fakeMcpSpawn(mcp);
+    // Frontmost pid as read before and after each call: the user's app (501),
+    // then Chrome (777) after it stole focus during the tool call.
+    const reads = [501, 777];
+    let front = 501;
+    const ran = [];
+    const spawn = (cmd, args, options) => {
+      if (cmd === 'npx') return mcpSpawn(cmd, args, options);
+      ran.push([cmd, ...args]);
+      return fakeSpawn((c, a) => {
+        if (c === 'lsappinfo' && a[0] === 'front') return { code: 0, stdout: 'ASN:0x0-0x1:\n' };
+        if (c === 'lsappinfo') { front = reads.length ? reads.shift() : front; return { code: 0, stdout: `"pid"=${front}\n` }; }
+        if (c === 'osascript') { front = 501; return { code: 0, stdout: 'ok\n' }; }
+        return { code: 0 };
+      })(cmd, args, options);
+    };
+    const tools = browser.createBrowserTools({
+      spawn, env: { PATH: '/usr/bin' }, homedir: env.home, platform: 'darwin',
+      httpGet: async () => ({ status: 200, body: '{"webSocketDebuggerUrl":"ws://x/y"}' }),
+      sleep: async () => {}, version: '9.9.9', keepFocus: true,
+    });
+    const r = await tools.browser_mcp({ name: 'browser_tabs', arguments: { action: 'new' } }, { timeoutS: 30 });
+    assert.strictEqual(r.ok, true);
+    const osa = ran.find((c) => c[0] === 'osascript');
+    assert.ok(osa, 'focus was handed back');
+    assert.ok(osa.join(' ').includes('runningApplicationWithProcessIdentifier(501)'), 'to the app the user was in');
+    assert.strictEqual(front, 501);
+
+    // Nothing changed hands: no activation at all.
+    ran.length = 0;
+    const r2 = await tools.browser_mcp({ name: 'browser_snapshot' }, { timeoutS: 30 });
+    assert.strictEqual(r2.ok, true);
+    // (the fake bridge is already started, so focus stays put this time)
+    assert.ok(!ran.some((c) => c[0] === 'osascript'), 'no needless activation');
+  } finally {
+    env.cleanup();
+  }
+  assert.strictEqual(browser.activatePidScript('1; rm -rf /'), null, 'pid must be an integer');
+  console.log('PASS  browser hands focus back to the user\'s app');
 }
 
 async function testBrowserMcp() {
@@ -1515,6 +1562,7 @@ function testAdvertisedCapabilitiesAreImplemented() {
   await testLocalToolDispatch();
   testAdvertisedCapabilitiesAreImplemented();
   await testBrowserBridgeRunsBundledOnElectronNode();
+  await testBrowserGivesFocusBack();
   console.log(`\n${passed} tests passed`);
 })().catch((err) => {
   console.error(err);

@@ -69,10 +69,11 @@ function browserConfig({ env = process.env, homedir = os.homedir() } = {}) {
   };
 }
 
-/** argv for launching our own Chrome (detached, via `open -na`). */
+/** argv for launching our own Chrome (detached, via `open -gna`): -g keeps it
+    behind whatever the user is working in. */
 function buildLaunchArgs(cfg) {
   return [
-    '-na', cfg.app,
+    '-g', '-na', cfg.app,
     '--args',
     `--remote-debugging-port=${cfg.port}`,
     `--user-data-dir=${cfg.profileDir}`,
@@ -107,6 +108,29 @@ function bundledBridge({ execPath = process.execPath, electron = process.version
   if (unpacked !== cli && fs.existsSync(unpacked)) cli = unpacked;
   if (!fs.existsSync(cli)) return null;
   return { command: execPath, prefix: [cli], env: { ELECTRON_RUN_AS_NODE: '1' } };
+}
+
+/**
+ * aanya works in the background: Playwright brings Chrome to the front when it
+ * opens or selects a tab (Page.bringToFront), which would pull the user out of
+ * whatever they were doing. These read the frontmost app's pid (lsappinfo, no
+ * permission needed) and hand focus back to it by pid through the AppKit
+ * bridge in osascript — no Apple Events, so no Automation prompt.
+ */
+async function frontmostPid(run) {
+  const asn = await run('lsappinfo', ['front']);
+  const id = String((asn && asn.stdout) || '').trim();
+  if (!id) return null;
+  const info = await run('lsappinfo', ['info', '-only', 'pid', id]);
+  const m = /=\s*(\d+)/.exec(String((info && info.stdout) || ''));
+  return m ? Number(m[1]) : null;
+}
+
+function activatePidScript(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return `ObjC.import('AppKit'); var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${n}); `
+    + "if (a) a.activateWithOptions($.NSApplicationActivateIgnoringOtherApps); 'ok'";
 }
 
 /** argv for the Playwright MCP server (after `npx`). */
@@ -465,6 +489,31 @@ function createBrowserTools(opts = {}) {
   });
   const cenv = childEnv(env);
   const fail = (error) => ({ ok: false, error });
+  // On by default on a real Mac; tests that inject spawn opt in explicitly.
+  // AANYA_BROWSER_FOREGROUND=1 lets the automation browser come forward.
+  const keepFocus = (opts.keepFocus !== undefined ? opts.keepFocus : (platform === 'darwin' && !opts.spawn))
+    && String(env.AANYA_BROWSER_FOREGROUND || '').trim() !== '1';
+  const quickRun = (cmd, argv) => runCmd(spawn, cmd, argv, { timeoutMs: 3000, env: cenv });
+
+  /** Run fn, then give focus back to the app the user was in if fn took it. */
+  async function withUserFocus(fn) {
+    if (!keepFocus) return fn();
+    let before = null;
+    try { before = await frontmostPid(quickRun); } catch { before = null; }
+    try {
+      return await fn();
+    } finally {
+      if (before) {
+        try {
+          const now = await frontmostPid(quickRun);
+          if (now && now !== before) {
+            const script = activatePidScript(before);
+            if (script) await quickRun('osascript', ['-l', 'JavaScript', '-e', script]);
+          }
+        } catch { /* best-effort: never fail a browser call over focus */ }
+      }
+    }
+  }
 
   async function cdpAlive() {
     const r = await httpGet(`${cfg.cdp}/json/version`, CDP_PROBE_TIMEOUT_MS);
@@ -563,7 +612,7 @@ function createBrowserTools(opts = {}) {
     try {
       const result = await bridge.serialize(async () => {
         await bridge.ensureStarted(timeoutMs);
-        return bridge.callTool(args.name, callArgs || {}, timeoutMs);
+        return withUserFocus(() => bridge.callTool(args.name, callArgs || {}, timeoutMs));
       });
       return { ok: true, payload: formatMcpResult(result) };
     } catch (err) {
@@ -646,6 +695,8 @@ module.exports = {
   buildKillArgs,
   buildMcpArgs,
   bundledBridge,
+  frontmostPid,
+  activatePidScript,
   cookieDomainMatches,
   normalizeHost,
   pickCookies,
