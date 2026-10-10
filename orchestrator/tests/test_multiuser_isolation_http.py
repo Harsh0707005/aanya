@@ -622,7 +622,7 @@ def test_connector_apps_run_as_each_caller(world, abc, monkeypatch):
     seen = []
     monkeypatch.setattr(composio_link, "configured", lambda: True)
     monkeypatch.setattr(composio_link, "catalog", lambda force=False: [])
-    monkeypatch.setattr(composio_link, "_account_states", lambda uid=None: seen.append(composio_link.composio_user_id()) or {})
+    monkeypatch.setattr(composio_link, "_accounts", lambda uid=None: seen.append(composio_link.composio_user_id()) or {})
     assert world.c.get("/connectors/apps", headers=hdr_a).status_code == 200
     assert world.c.get("/connectors/apps", headers=hdr_b).status_code == 200
     assert len(seen) == 2 and seen[0] != seen[1] and "owner" not in seen[0] and "owner" not in seen[1]

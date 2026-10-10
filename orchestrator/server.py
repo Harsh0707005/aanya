@@ -26,8 +26,9 @@ Endpoints:
                             sets the monitor up with manage_watchers / schedule_task
     GET  /connectors/apps — Composio apps (sign in, or enter that app's key on Composio's page); ?search=&cursor=&kind=
     GET  /connectors/apps/{slug}             — one app and the caller's status
-    POST /connectors/apps/{slug}/connect     — a sign-in link to open in the browser
-    POST /connectors/apps/{slug}/disconnect  — remove the caller's account for it
+    POST /connectors/apps/{slug}/connect     — a sign-in link for one more account ({name}) or to reconnect one ({account_id})
+    POST /connectors/apps/{slug}/disconnect  — remove one account ({account_id}) or all of them
+    POST /connectors/apps/{slug}/accounts/{id}/rename — rename one account ({name})
     GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
     POST /settings/coding-concurrency — update that limit
     GET  /conversations           — list durable chat threads (see pwa.py)
@@ -2704,22 +2705,57 @@ def connectors_app(slug: str) -> dict:
         raise HTTPException(status_code=502, detail="Couldn't check that app right now.")
 
 
+async def _apps_body(request: Request) -> dict:
+    """An optional JSON object body; anything else is a 400."""
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return {}
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="malformed body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="malformed body")
+    for key in ("name", "account_id"):
+        if body.get(key) is not None and not isinstance(body[key], str):
+            raise HTTPException(status_code=400, detail="malformed body")
+    return body
+
+
 @app.post("/connectors/apps/{slug}/connect", dependencies=[Depends(_require_auth)])
-def connectors_app_connect(slug: str) -> dict:
+async def connectors_app_connect(slug: str, request: Request) -> dict:
+    """Start connecting one more account of this app. Body (optional):
+    ``{"name": "Work"}`` for a new account under the person's own name, or
+    ``{"account_id": "..."}`` to reconnect an expired or unfinished one."""
     from . import composio_link
 
+    body = await _apps_body(request)
     try:
-        return composio_link.connect(slug)
+        return await asyncio.to_thread(composio_link.connect, slug, body.get("name"), body.get("account_id"))
     except composio_link.AppsError as exc:
         raise _apps_http(exc)
 
 
 @app.post("/connectors/apps/{slug}/disconnect", dependencies=[Depends(_require_auth)])
-def connectors_app_disconnect(slug: str) -> dict:
+async def connectors_app_disconnect(slug: str, request: Request) -> dict:
+    """Remove one account (``{"account_id": "..."}``) or, with no body, all of them."""
     from . import composio_link
 
+    body = await _apps_body(request)
     try:
-        return composio_link.disconnect(slug)
+        return await asyncio.to_thread(composio_link.disconnect, slug, body.get("account_id"))
+    except composio_link.AppsError as exc:
+        raise _apps_http(exc)
+
+
+@app.post("/connectors/apps/{slug}/accounts/{account_id}/rename", dependencies=[Depends(_require_auth)])
+async def connectors_app_rename(slug: str, account_id: str, request: Request) -> dict:
+    """Give one account a new name: ``{"name": "Personal"}``."""
+    from . import composio_link
+
+    body = await _apps_body(request)
+    try:
+        return await asyncio.to_thread(composio_link.rename, slug, account_id, body.get("name"))
     except composio_link.AppsError as exc:
         raise _apps_http(exc)
 

@@ -70,6 +70,7 @@ _CREDENTIALED = {
     # Composio: every call runs as the caller's own Composio user (composio_link)
     "composio_search_tools", "composio_get_tool_schemas", "composio_manage_connections",
     "composio_multi_execute_tool", "composio_remote_bash_tool", "composio_remote_workbench",
+    "app_accounts",
 }
 # Device-class tools are discovered from Tool.runs_on ("device" / "either"),
 # not listed here, so a new Mac tool needs no edit in this file.

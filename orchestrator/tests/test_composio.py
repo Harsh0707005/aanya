@@ -55,7 +55,7 @@ def test_calls_run_as_the_current_user_and_render(monkeypatch):
             return types.SimpleNamespace(data={"ok": True}, error=None)
 
     monkeypatch.setattr(composio_link, "client", lambda: types.SimpleNamespace(
-        sessions=types.SimpleNamespace(create=lambda user_id: _Session(user_id))))
+        sessions=types.SimpleNamespace(create=lambda user_id, **kw: _Session(user_id))))
     composio_link.reset_cache()
     uid = "33333333-3333-3333-3333-333333333333"
     with user_scope.acting_as(uid):
@@ -94,20 +94,46 @@ def _fake_composio(monkeypatch, accounts=(), toolkits=(), api_key_only=(), unava
         calls["catalog"] += 1
         return types.SimpleNamespace(items=items, next_cursor=None)
 
-    class _Session:
-        def authorize(self, slug):
-            calls["authorize"].append(slug)
-            return types.SimpleNamespace(redirect_url=f"https://connect.example/{slug}")
+    # accounts: (toolkit, status) or (toolkit, status, alias); each belongs to "user" (default: the caller).
+    accs = []
+    for n, row in enumerate(accounts):
+        t, st = row[0], row[1]
+        alias = row[2] if len(row) > 2 else None
+        owner = row[3] if len(row) > 3 else None
+        accs.append(types.SimpleNamespace(id=f"ca_{t}_{n}", toolkit=types.SimpleNamespace(slug=t), status=st,
+                                          alias=alias, owner=owner))
 
-    accs = [types.SimpleNamespace(id=f"ca_{t}", toolkit=types.SimpleNamespace(slug=t), status=s) for t, s in accounts]
+    class _Session:
+        def __init__(self, user_id):
+            self.user_id = user_id
+
+        def authorize(self, slug, alias=None):
+            calls["authorize"].append((slug, alias, self.user_id))
+            accs.append(types.SimpleNamespace(id=f"ca_new_{len(accs)}", toolkit=types.SimpleNamespace(slug=slug),
+                                              status="INITIATED", alias=alias, owner=self.user_id))
+            return types.SimpleNamespace(redirect_url=f"https://connect.example/{slug}", id=accs[-1].id)
+
+    def _list(**kw):
+        users = kw.get("user_ids") or []
+        mine = [a for a in accs if a.owner is None or a.owner in users]
+        return types.SimpleNamespace(items=[a for a in mine if not kw.get("toolkit_slugs")
+                                            or a.toolkit.slug in kw["toolkit_slugs"]])
+
+    def _delete(cid):
+        calls["deleted"].append(cid)
+        accs[:] = [a for a in accs if a.id != cid]
+
+    def _update(cid, alias=None):
+        calls.setdefault("renamed", []).append((cid, alias))
+        for a in accs:
+            if a.id == cid:
+                a.alias = alias
+
     fake = types.SimpleNamespace(
-        sessions=types.SimpleNamespace(create=lambda user_id: _Session()),
+        sessions=types.SimpleNamespace(create=lambda user_id, **kw: (calls.setdefault("session_kw", []).append(kw),
+                                                                     _Session(user_id))[1]),
         toolkits=types.SimpleNamespace(list=toolkits_list),
-        connected_accounts=types.SimpleNamespace(
-            list=lambda **kw: types.SimpleNamespace(items=[a for a in accs if not kw.get("toolkit_slugs")
-                                                           or a.toolkit.slug in kw["toolkit_slugs"]]),
-            delete=lambda cid: calls["deleted"].append(cid),
-        ),
+        connected_accounts=types.SimpleNamespace(list=_list, delete=_delete, update=_update),
     )
     monkeypatch.setenv("COMPOSIO_API_KEY", "test")
     monkeypatch.setattr(composio_link, "client", lambda: fake)
@@ -164,9 +190,77 @@ def test_apps_search_and_unconfigured(monkeypatch):
 def test_connect_and_disconnect(monkeypatch):
     calls = _fake_composio(monkeypatch, accounts=[("gmail", "ACTIVE"), ("slack", "ACTIVE")], toolkits=("gmail",))
     assert composio_link.app("gmail")["status"] == "connected"
-    assert composio_link.connect("Gmail") == {"slug": "gmail", "redirect_url": "https://connect.example/gmail"}
-    assert composio_link.disconnect("gmail") == {"slug": "gmail", "removed": 1}
-    assert calls["deleted"] == ["ca_gmail"]                      # slack left alone
+    out = composio_link.connect("Gmail")
+    assert out["redirect_url"] == "https://connect.example/gmail" and out["name"] == "Account 2"
+    assert composio_link.disconnect("gmail")["removed"] == 2       # both gmail accounts, slack left alone
+    assert composio_link._account_states() == {"slack": "connected"}
+    composio_link.reset_cache()
+
+
+def test_sessions_allow_several_accounts_and_require_choosing_one():
+    assert composio_link.MULTI_ACCOUNT["enable"] is True
+    assert composio_link.MULTI_ACCOUNT["require_explicit_selection"] is True
+
+
+def test_named_accounts_listed_connected_renamed_and_removed_one_at_a_time(monkeypatch):
+    calls = _fake_composio(monkeypatch, accounts=[("gmail", "ACTIVE", "Work"), ("gmail", "EXPIRED", "Personal")],
+                           toolkits=("gmail", "slack"))
+    gmail = composio_link.app("gmail")
+    assert [(a["name"], a["status"]) for a in gmail["accounts"]] == [("Work", "connected"), ("Personal", "expired")]
+    assert gmail["status"] == "connected"                                   # the best of its accounts
+    # A third account under the person's own name.
+    out = composio_link.connect("gmail", name="  Side   project ")
+    assert out["name"] == "Side project" and calls["authorize"][-1][:2] == ("gmail", "Side project")
+    # A name already connected is refused; an expired one is started again under the same name.
+    try:
+        composio_link.connect("gmail", name="work")
+        raise AssertionError("duplicate name accepted")
+    except composio_link.AppsError as exc:
+        assert exc.status == 409
+    personal = next(a for a in gmail["accounts"] if a["name"] == "Personal")
+    again = composio_link.connect("gmail", account_id=personal["id"])
+    assert again["name"] == "Personal" and personal["id"] in calls["deleted"]
+    # Rename and remove one account; the other stays.
+    work = next(a for a in gmail["accounts"] if a["name"] == "Work")
+    assert composio_link.rename("gmail", work["id"], "Office")["name"] == "Office"
+    assert composio_link.disconnect("gmail", account_id=work["id"])["removed"] == 1
+    names = [a["name"] for a in composio_link.app("gmail")["accounts"]]
+    assert "Office" not in names and "Side project" in names and "Personal" in names
+    # Bad names never reach Composio.
+    for bad in ("", "x" * 41, "<script>"):
+        try:
+            composio_link.connect("gmail", name=bad or None) if bad else composio_link.rename("gmail", names and composio_link.app("gmail")["accounts"][0]["id"], bad)
+            raise AssertionError(f"bad name accepted: {bad!r}")
+        except composio_link.AppsError as exc:
+            assert exc.status == 400 or (bad == "" and exc.status == 400)
+    composio_link.reset_cache()
+
+
+def test_another_users_account_can_never_be_touched(monkeypatch):
+    _fake_composio(monkeypatch, accounts=[("gmail", "ACTIVE", "Theirs", "aanya-someone-else")], toolkits=("gmail",))
+    assert composio_link.app("gmail")["accounts"] == []                     # not listed for the caller
+    for fn in (lambda: composio_link.disconnect("gmail", account_id="ca_gmail_0"),
+               lambda: composio_link.rename("gmail", "ca_gmail_0", "Mine"),
+               lambda: composio_link.connect("gmail", account_id="ca_gmail_0")):
+        try:
+            fn()
+            raise AssertionError("acted on another user's account")
+        except composio_link.AppsError as exc:
+            assert exc.status == 404
+    composio_link.reset_cache()
+
+
+def test_app_accounts_tool(monkeypatch):
+    _fake_composio(monkeypatch, accounts=[("gmail", "ACTIVE", "Work")], toolkits=("gmail",))
+    import json as _json
+    listed = _json.loads(registry.execute("app_accounts", {"action": "list"}))
+    assert listed == {"gmail": [{"name": "Work", "status": "connected"}]}
+    out = _json.loads(registry.execute("app_accounts", {"action": "connect", "app": "gmail", "name": "Personal"}))
+    assert out["name"] == "Personal" and out["link"].startswith("https://")
+    assert "renamed" in registry.execute("app_accounts", {"action": "rename", "app": "gmail", "account": "work", "name": "Office"})
+    assert "disconnected" in registry.execute("app_accounts", {"action": "disconnect", "app": "gmail", "account": "Office"})
+    assert registry.execute("app_accounts", {"action": "rename", "app": "gmail", "account": "nope", "name": "x"}).startswith("error:")
+    assert policy.classify(registry._REGISTRY["app_accounts"]) == policy.CREDENTIALED
     composio_link.reset_cache()
 
 
@@ -189,8 +283,40 @@ def test_apps_routes_need_auth_and_answer(monkeypatch):
     assert api.get("/connectors/apps?kind=nope", headers=hdr).status_code == 400
     assert api.get("/connectors/apps/gmail", headers=hdr).json()["status"] == "disconnected"
     assert api.get("/connectors/apps/nope", headers=hdr).status_code == 404
-    r = api.post("/connectors/apps/gmail/connect", headers=hdr, json={})
-    assert r.status_code == 200 and r.json()["redirect_url"].startswith("https://")
+    r = api.post("/connectors/apps/gmail/connect", headers=hdr, json={"name": "Work"})
+    assert r.status_code == 200 and r.json()["redirect_url"].startswith("https://") and r.json()["name"] == "Work"
+    acct = api.get("/connectors/apps/gmail", headers=hdr).json()["accounts"][0]
+    assert acct["name"] == "Work"
+    assert api.post(f"/connectors/apps/gmail/accounts/{acct['id']}/rename", headers=hdr, json={"name": "Office"}).json()["name"] == "Office"
+    assert api.post("/connectors/apps/gmail/connect", headers=hdr, json={"name": 5}).status_code == 400
+    assert api.post("/connectors/apps/gmail/connect", headers=hdr, content=b"[1]").status_code == 400
+    assert api.post("/connectors/apps/gmail/disconnect", headers=hdr, json={"account_id": acct["id"]}).json()["removed"] == 1
     monkeypatch.delenv("COMPOSIO_API_KEY")
     assert api.post("/connectors/apps/gmail/connect", headers=hdr, json={}).status_code == 503
+    composio_link.reset_cache()
+
+
+# ------------------------------------------------- showing app work in chat
+def test_actions_and_connect_requests_become_chat_lines(monkeypatch):
+    calls = _fake_composio(monkeypatch, toolkits=("gmail", "microsoft_teams", "googlecalendar"))
+    lines = []
+    from orchestrator import ui
+
+    monkeypatch.setattr(ui, "write_line", lambda line, *a, **k: lines.append(line))
+    assert composio_link.describe_action("MICROSOFT_TEAMS_SEND_MESSAGE") == ("microsoft_teams", "Microsoft_Teams", "Send message")
+    assert composio_link.describe_action("GOOGLECALENDAR_CREATE_EVENT")[0] == "googlecalendar"
+    # Running an app action announces it, with the account when one is named.
+    import types as _t
+    monkeypatch.setattr(composio_link, "execute", lambda slug, args: {"data": {"ok": 1}, "error": None})
+    registry.execute("composio_multi_execute_tool", {"tools": [{"tool_slug": "GMAIL_SEND_EMAIL", "arguments": {}, "account": "Work"}],
+                                                     "sync_response_to_workbench": False})
+    assert any("using app gmail: Gmail · Send email · Work" in l for l in lines)
+    # A connections call that leaves an app waiting shows a Connect card and tells aanya not to paste the link.
+    monkeypatch.setattr(composio_link, "execute", lambda slug, args: {"data": {"results": {"gmail": {"status": "initiated", "redirect_url": "https://x"}}}, "error": None})
+    out = registry.execute("composio_manage_connections", {"toolkits": ["gmail"]})
+    assert any("connect app gmail: Gmail" in l for l in lines) and "Connect button for Gmail" in out
+    # So does app_accounts connect, under the account's name.
+    lines.clear()
+    registry.execute("app_accounts", {"action": "connect", "app": "gmail", "name": "Personal"})
+    assert any("connect app gmail: Gmail · Personal" in l for l in lines)
     composio_link.reset_cache()

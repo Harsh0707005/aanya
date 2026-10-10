@@ -19,6 +19,7 @@ Best-effort like the rest of aanya: no key → every call returns a clear
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 
@@ -27,6 +28,14 @@ from . import user_scope
 _lock = threading.Lock()
 _client = None
 _sessions: dict[str, object] = {}  # composio user id -> session (per process)
+
+
+# A person may connect several accounts of one app ("work" and "personal"
+# Gmail). With more than one, every app action must name the account, so aanya
+# never acts on the wrong one by default.
+MAX_ACCOUNTS_PER_APP = 10
+MULTI_ACCOUNT = {"enable": True, "max_accounts_per_toolkit": MAX_ACCOUNTS_PER_APP,
+                 "require_explicit_selection": True}
 
 
 def configured() -> bool:
@@ -61,7 +70,7 @@ def session(uid=None, *, fresh: bool = False):
         s = None if fresh else _sessions.get(cuid)
     if s is not None:
         return s
-    s = client().sessions.create(user_id=cuid)
+    s = client().sessions.create(user_id=cuid, multi_account=MULTI_ACCOUNT)
     with _lock:
         _sessions[cuid] = s
     return s
@@ -121,22 +130,42 @@ class AppsError(Exception):
         self.message = message
 
 
-def _account_states(uid=None) -> dict[str, str]:
-    """{toolkit_slug: best status} for the user's accounts (ACTIVE wins)."""
-    rank = {"connected": 4, "pending": 3, "expired": 2, "failed": 1, "disconnected": 0}
-    out: dict[str, str] = {}
+_RANK = {"connected": 4, "pending": 3, "expired": 2, "failed": 1, "disconnected": 0}
+
+
+def _accounts(uid=None) -> dict[str, list[dict]]:
+    """{toolkit_slug: [{id, name, status}]} for the user's accounts, oldest
+    first. ``name`` is the alias the user chose (or was given by default)."""
+    out: dict[str, list[dict]] = {}
     try:
-        res = client().connected_accounts.list(user_ids=[composio_user_id(uid)], limit=200)
+        res = client().connected_accounts.list(user_ids=[composio_user_id(uid)], limit=200,
+                                               order_by="created_at", order_direction="asc")
     except Exception:
         return out
     for it in getattr(res, "items", None) or []:
         tk = getattr(getattr(it, "toolkit", None), "slug", None)
         if not tk:
             continue
-        st = _STATUS_MAP.get(str(getattr(it, "status", "") or "").upper(), "disconnected")
-        if rank[st] > rank.get(out.get(tk, "disconnected"), 0) or tk not in out:
-            out[tk] = st
+        status = _STATUS_MAP.get(str(getattr(it, "status", "") or "").upper(), "disconnected")
+        if status == "disconnected":
+            continue
+        rows = out.setdefault(tk, [])
+        rows.append({"id": getattr(it, "id", None), "name": getattr(it, "alias", None) or f"Account {len(rows) + 1}",
+                     "status": status})
     return out
+
+
+def _best(rows: list[dict]) -> str:
+    best = "disconnected"
+    for r in rows:
+        if _RANK.get(r["status"], 0) > _RANK[best]:
+            best = r["status"]
+    return best
+
+
+def _account_states(uid=None) -> dict[str, str]:
+    """{toolkit_slug: best status} for the user's accounts (connected wins)."""
+    return {tk: _best(rows) for tk, rows in _accounts(uid).items()}
 
 
 _CATALOG_TTL_S = 6 * 3600
@@ -189,7 +218,7 @@ def catalog(force: bool = False) -> list:
     return items
 
 
-def _app_view(item, states: dict[str, str]) -> dict:
+def _app_view(item, states: dict[str, str], accounts: dict[str, list[dict]] | None = None) -> dict:
     meta = getattr(item, "meta", None)
     cats = [getattr(c, "name", None) for c in (getattr(meta, "categories", None) or [])]
     slug = getattr(item, "slug", None) or ""
@@ -211,6 +240,9 @@ def _app_view(item, states: dict[str, str]) -> dict:
             if kind == "api_key" else None
         ),
         "key_help_url": getattr(item, "auth_guide_url", None) if kind == "api_key" else None,
+        # Every account connected for this app, oldest first: [{id, name, status}].
+        "accounts": list((accounts or {}).get(slug, [])),
+        "max_accounts": MAX_ACCOUNTS_PER_APP,
     }
 
 
@@ -226,7 +258,8 @@ def list_apps(search: str | None = None, cursor: str | None = None, limit: int =
     if not configured():
         return {"configured": False, "apps": [], "next_cursor": None}
     limit = max(1, min(int(limit or 50), 100))
-    states = _account_states()
+    accounts = _accounts()
+    states = {tk: _best(rows) for tk, rows in accounts.items()}
     items = catalog()
     by_slug = {getattr(i, "slug", None): i for i in items}
     mine = [k for k, v in states.items()
@@ -247,7 +280,7 @@ def list_apps(search: str | None = None, cursor: str | None = None, limit: int =
         start = 0
     page = rows[start:start + limit]
     nxt = str(start + limit) if start + limit < len(rows) else None
-    return {"configured": True, "apps": [_app_view(i, states) for i in page], "next_cursor": nxt,
+    return {"configured": True, "apps": [_app_view(i, states, accounts) for i in page], "next_cursor": nxt,
             "total": len(rows)}
 
 
@@ -258,36 +291,177 @@ def app(slug: str) -> dict:
     item = next((i for i in catalog() if getattr(i, "slug", None) == slug), None)
     if item is None:
         raise AppsError(404, "That app wasn't found.")
-    return _app_view(item, _account_states())
+    accounts = _accounts()
+    return _app_view(item, {tk: _best(r) for tk, r in accounts.items()}, accounts)
 
 
-def connect(slug: str) -> dict:
+_ALIAS_RE = re.compile(r"^[\w .@'&+-]{1,40}$", re.UNICODE)
+
+
+def clean_name(name) -> str:
+    """A person's own name for an account ("Work", "personal gmail"). Plain
+    words only, up to 40 characters."""
+    text = " ".join(str(name or "").split())
+    if not text:
+        raise AppsError(400, "Give the account a name.")
+    if not _ALIAS_RE.match(text):
+        raise AppsError(400, "Use up to 40 letters, numbers or spaces for the name.")
+    return text
+
+
+def _require_configured() -> None:
     if not configured():
         raise AppsError(503, "App connections aren't set up on this server yet.")
+
+
+def _own_account(slug: str, account_id: str) -> dict:
+    """The caller's own account of this app, or a 404. Account ids are checked
+    against the caller's own Composio user, never trusted from the request."""
+    for row in _accounts().get(slug, []):
+        if row["id"] == account_id:
+            return row
+    raise AppsError(404, "That account wasn't found.")
+
+
+def _default_name(rows: list[dict]) -> str:
+    taken = {r["name"].lower() for r in rows}
+    n = len(rows) + 1
+    while f"account {n}" in taken:
+        n += 1
+    return f"Account {n}"
+
+
+def connect(slug: str, name: str | None = None, account_id: str | None = None) -> dict:
+    """A sign-in link for one more account of this app, under the name the
+    person chose. With ``account_id`` it reconnects that account (an expired
+    or unfinished one) under its existing name."""
+    _require_configured()
     slug = (slug or "").strip().lower()
+    rows = _accounts().get(slug, [])
+    c = client()
+    if account_id:
+        old = _own_account(slug, account_id)
+        alias = old["name"]
+        if old["status"] == "connected":
+            raise AppsError(409, f"{alias} is already connected.")
+        try:
+            c.connected_accounts.delete(account_id)
+        except Exception as exc:
+            print(f"[composio] reconnect cleanup {slug} failed: {exc}", file=sys.stderr)
+    else:
+        alias = clean_name(name) if name not in (None, "") else _default_name(rows)
+        clash = next((r for r in rows if r["name"].lower() == alias.lower()), None)
+        if clash and clash["status"] == "connected":
+            raise AppsError(409, f"You already have an account named {alias}. Pick another name.")
+        live = [r for r in rows if r["status"] in ("connected", "pending")]
+        if not clash and len(live) >= MAX_ACCOUNTS_PER_APP:
+            raise AppsError(409, f"You can connect up to {MAX_ACCOUNTS_PER_APP} accounts of one app.")
+        if clash:                      # an unfinished or expired one with this name: start it again
+            try:
+                c.connected_accounts.delete(clash["id"])
+            except Exception as exc:
+                print(f"[composio] replace {slug} failed: {exc}", file=sys.stderr)
     try:
-        req = session().authorize(slug)
+        req = session().authorize(slug, alias=alias)
     except Exception as exc:
         print(f"[composio] connect {slug} failed: {exc}", file=sys.stderr)
         raise AppsError(502, "Couldn't start connecting that app. Try again in a moment.")
     url = getattr(req, "redirect_url", None)
     if not isinstance(url, str) or not url.startswith("http"):
         raise AppsError(502, "The app didn't return a sign-in link.")
-    return {"slug": slug, "redirect_url": url}
+    return {"slug": slug, "redirect_url": url, "name": alias, "account_id": getattr(req, "id", None)}
 
 
-def disconnect(slug: str) -> dict:
-    if not configured():
-        raise AppsError(503, "App connections aren't set up on this server yet.")
+def disconnect(slug: str, account_id: str | None = None) -> dict:
+    """Remove one account (``account_id``) or every account of this app."""
+    _require_configured()
     slug = (slug or "").strip().lower()
     c = client()
+    targets = [_own_account(slug, account_id)] if account_id else _accounts().get(slug, [])
     removed = 0
     try:
-        res = c.connected_accounts.list(user_ids=[composio_user_id()], toolkit_slugs=[slug], limit=50)
-        for it in getattr(res, "items", None) or []:
-            c.connected_accounts.delete(it.id)
+        for row in targets:
+            c.connected_accounts.delete(row["id"])
             removed += 1
     except Exception as exc:
         print(f"[composio] disconnect {slug} failed: {exc}", file=sys.stderr)
         raise AppsError(502, "Couldn't disconnect that app. Try again in a moment.")
     return {"slug": slug, "removed": removed}
+
+
+def rename(slug: str, account_id: str, name) -> dict:
+    """Give one of the person's accounts a new name."""
+    _require_configured()
+    slug = (slug or "").strip().lower()
+    row = _own_account(slug, account_id)
+    alias = clean_name(name)
+    if any(r["name"].lower() == alias.lower() and r["id"] != account_id for r in _accounts().get(slug, [])):
+        raise AppsError(409, f"You already have an account named {alias}. Pick another name.")
+    try:
+        client().connected_accounts.update(account_id, alias=alias)
+    except Exception as exc:
+        print(f"[composio] rename {slug} failed: {exc}", file=sys.stderr)
+        raise AppsError(502, "Couldn't rename that account. Try again in a moment.")
+    return {"slug": slug, "account_id": row["id"], "name": alias}
+
+
+# --------------------------------------------- showing app work in the chat
+# Two activity lines the desktop chat renders as more than text (they reach
+# every client as plain lines, and are saved with the message, so a reopened
+# conversation shows them too):
+#   "using app gmail: Gmail · Send email · Work"  → a step with the app's logo
+#   "connect app gmail: Gmail · Work"             → a Connect card under the reply
+# The word after "app" is the app's id; the rest is for people.
+
+def app_name(slug: str) -> str:
+    slug = (slug or "").strip().lower()
+    try:
+        for item in catalog():
+            if getattr(item, "slug", None) == slug:
+                return getattr(item, "name", None) or slug
+    except Exception:
+        pass
+    return slug.replace("_", " ").title()
+
+
+def describe_action(tool_slug: str) -> tuple[str, str, str]:
+    """(app id, app name, action in words) for a Composio action id such as
+    GOOGLECALENDAR_CREATE_EVENT → ("googlecalendar", "Google Calendar",
+    "Create event"). The app is the longest catalog id the action starts
+    with, since app ids can contain underscores (microsoft_teams)."""
+    upper = (tool_slug or "").strip().upper()
+    best = ""
+    try:
+        for item in catalog():
+            slug = str(getattr(item, "slug", "") or "")
+            if slug and upper.startswith(slug.upper() + "_") and len(slug) > len(best):
+                best = slug
+    except Exception:
+        pass
+    if not best:
+        best = upper.split("_", 1)[0].lower()
+    rest = upper[len(best) + 1:] if upper.lower().startswith(best + "_") else upper
+    words = rest.replace("_", " ").strip().lower()
+    action = words[:1].upper() + words[1:] if words else "Action"
+    return best.lower(), app_name(best), action
+
+
+def _announce(text: str) -> None:
+    try:
+        from . import ui
+
+        ui.write_line(ui.sub_status_line(ui.current_label(), text))
+    except Exception:
+        pass
+
+
+def announce_action(tool_slug: str, account: str | None = None) -> None:
+    slug, name, action = describe_action(tool_slug)
+    tail = f" · {account}" if account else ""
+    _announce(f"using app {slug}: {name} · {action}{tail}")
+
+
+def announce_connect(slug: str, name: str | None = None) -> None:
+    slug = (slug or "").strip().lower()
+    tail = f" · {name}" if name else ""
+    _announce(f"connect app {slug}: {app_name(slug)}{tail}")

@@ -45,11 +45,47 @@ def _render(out: dict) -> str:
     return text
 
 
+_CARD_NOTE = (
+    "\n[note: the user's app shows a Connect button for {apps} under your reply. Ask them to click "
+    "Connect and tell you when they are done; do not paste the link unless they cannot see the button.]"
+)
+
+
+def _announce_before(slug: str, arguments: dict) -> None:
+    """Say which app action is about to run, so the chat can show it."""
+    if slug != "COMPOSIO_MULTI_EXECUTE_TOOL":
+        return
+    for item in arguments.get("tools") or []:
+        if isinstance(item, dict) and item.get("tool_slug"):
+            composio_link.announce_action(str(item["tool_slug"]), item.get("account") or None)
+
+
+def _connect_cards(slug: str, out: dict) -> list[str]:
+    """Apps a connections call left waiting for the user's sign-in: each gets
+    a Connect card in the chat. Returns their names."""
+    if slug != "COMPOSIO_MANAGE_CONNECTIONS" or out.get("error"):
+        return []
+    results = (out.get("data") or {}).get("results") or {}
+    names = []
+    if isinstance(results, dict):
+        for toolkit, row in results.items():
+            if isinstance(row, dict) and str(row.get("status", "")).lower() == "initiated":
+                composio_link.announce_connect(toolkit)
+                names.append(composio_link.app_name(toolkit))
+    return names
+
+
 def _make_handler(slug: str):
     def handler(**arguments) -> str:
         if not composio_link.configured():
             return "error: Composio is not configured on this aanya (COMPOSIO_API_KEY is not set)."
-        return _render(composio_link.execute(slug, arguments))
+        _announce_before(slug, arguments)
+        out = composio_link.execute(slug, arguments)
+        text = _render(out)
+        cards = _connect_cards(slug, out)
+        if cards:
+            text += _CARD_NOTE.format(apps=", ".join(cards))
+        return text
 
     return handler
 
@@ -77,7 +113,9 @@ def refresh() -> int:
     """Re-fetch the meta tool schemas from Composio into the cache file."""
     from composio import Composio
 
-    s = Composio().sessions.create(user_id="aanya-schema-refresh")
+    # Same multi-account setting as real sessions, so the schemas carry the
+    # per-action "account" field aanya uses to pick between accounts.
+    s = Composio().sessions.create(user_id="aanya-schema-refresh", multi_account=composio_link.MULTI_ACCOUNT)
     out = []
     for t in s.tools():
         f = t["function"]
