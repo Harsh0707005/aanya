@@ -625,19 +625,19 @@ async function main() {
     check('list shows the watcher', titles.includes('Ishita inbox'), J(titles));
     check('list shows the scheduled monitor', titles.includes('Ishita email monitor (every 10 min)'), J(titles));
     const sched = list.rows.find((r) => r.kind === 'schedule');
-    check('scheduled row is labelled scheduled and shows the server cadence',
-      !!sched && /Scheduled/.test(sched.meta) && /every 10 minute\(s\)/.test(sched.meta),
+    check('scheduled row says how often it checks, in plain words',
+      !!sched && /Checks every 10 minutes/.test(sched.meta) && !/\(s\)|Scheduled/.test(sched.meta),
       sched ? sched.meta : 'no schedule row');
-    check('scheduled row shows enabled status, next run, last run, and run count',
-      !!sched && /Enabled/.test(sched.meta) && /next /.test(sched.meta) && /ran /.test(sched.meta) && sched.count === '48 runs',
+    check('scheduled row shows on/paused, next check, last checked, and check count',
+      !!sched && /^On/.test(sched.meta) && /next check /.test(sched.meta) && /last checked /.test(sched.meta) && sched.count === '48 checks',
       sched ? J({ meta: sched.meta, count: sched.count }) : 'no schedule row');
     const watch = list.rows.find((r) => r.kind === 'watcher');
-    check('watcher row is labelled as an instant-push watcher',
-      !!watch && /Watcher/.test(watch.meta) && /instant push/.test(watch.meta),
+    check('watcher row says it alerts right away (no watcher / push jargon)',
+      !!watch && /Alerts you right away/.test(watch.meta) && !/watcher|instant push/i.test(watch.meta),
       watch ? watch.meta : 'no watcher row');
     check('sidebar badge counts both halves', list.badge === '2', J(list.badge));
-    check('list header names both mechanisms',
-      /watcher/.test(list.headSub) && /scheduled/.test(list.headSub), J(list.headSub));
+    check('list header counts monitors in plain words',
+      /^2 monitors$/.test(list.headSub), J(list.headSub));
 
     stub.paths.length = 0;
     await clickEl(app.cdp, '#aanya-monitors .mon-row');
@@ -672,8 +672,8 @@ async function main() {
     check('scheduled detail title is the schedule name',
       detail.cardName === 'Ishita email monitor (every 10 min)' && detail.headTitle === detail.cardName,
       J({ card: detail.cardName, head: detail.headTitle }));
-    check('scheduled detail copy names the mechanism and the cadence',
-      /Scheduled/.test(detail.cardMeta) && /every 10 minute\(s\)/.test(detail.headSub + detail.cardMeta),
+    check('scheduled detail says how often it checks',
+      /Checks every 10 minutes/.test(detail.headSub + detail.cardMeta),
       J({ meta: detail.cardMeta, sub: detail.headSub }));
     const factText = detail.facts.map((f) => `${f.n} ${f.l}`).join(' | ');
     check('scheduled detail facts include the real run count (48), not just the page of runs',
@@ -684,9 +684,9 @@ async function main() {
       J({ days: detail.days, first: detail.groups[0] }));
     check('each run shows outcome status, found-or-not, a time, and a summary',
       detail.groups.length >= 3
-      && detail.groups.some((g) => g.status === 'done' && g.verdict === 'Found something' && g.ago && g.abs && /2 new emails/.test(g.summary))
-      && detail.groups.some((g) => g.status === 'done' && g.verdict === 'Nothing new')
-      && detail.groups.some((g) => g.status === 'failed' && /Could not reach/.test(g.summary)),
+      && detail.groups.some((g) => !g.status && g.verdict === 'Found something' && g.ago && g.abs && /2 new emails/.test(g.summary))
+      && detail.groups.some((g) => !g.status && g.verdict === 'Nothing new')
+      && detail.groups.some((g) => /Couldn.t check/.test(g.status) && /Could not reach/.test(g.summary)),
       J(detail.groups));
 
     // ── defect 2: one back control ──
@@ -755,8 +755,8 @@ async function main() {
     check('when the schedule store is down, the watcher still renders',
       list.rows.length === 1 && list.rows[0].kind === 'watcher' && list.rows[0].title === 'Ishita inbox',
       J(list.rows));
-    check('schedule-store outage surfaces the server note and degraded state',
-      list.notice && list.notice.indexOf(NOTE_SCHED) >= 0, J(list.notice));
+    check('schedule-store outage says the list may be incomplete (plain words)',
+      list.notice && /may be incomplete/.test(list.notice) && list.notice.indexOf(NOTE_SCHED) < 0, J(list.notice));
     check('badge counts only the half that loaded', list.badge === '1', J(list.badge));
 
     stub.scenario = 'watch-down';
@@ -767,10 +767,10 @@ async function main() {
     log(`WATCH DOWN ${J(list)}`);
     check('when the watcher store is down, the scheduled monitor still renders',
       list.rows.length === 1 && list.rows[0].kind === 'schedule'
-      && /every 10 minute\(s\)/.test(list.rows[0].meta) && list.rows[0].count === '48 runs',
+      && /Checks every 10 minutes/.test(list.rows[0].meta) && list.rows[0].count === '48 checks',
       J(list.rows));
-    check('watcher-store outage surfaces the server note',
-      list.notice && list.notice.indexOf('watcher store unreachable') >= 0, J(list.notice));
+    check('watcher-store outage says the list may be incomplete (plain words)',
+      list.notice && /may be incomplete/.test(list.notice) && list.notice.indexOf('watcher store') < 0, J(list.notice));
     }
 
     // connectors back duplicate

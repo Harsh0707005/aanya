@@ -481,6 +481,8 @@ async function clickEl(cdp, sel) {
   const r = await cdp.evaluate((s) => {
     const e = document.querySelector(s);
     if (!e) return null;
+    // Developer connectors (AWS, GitHub…) are grouped last, often below the fold.
+    e.scrollIntoView({ block: 'center' });
     const b = e.getBoundingClientRect();
     if (!b.width || !b.height) return null;
     return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
@@ -823,7 +825,7 @@ async function scenarioStates(env, stub, app, theme) {
   check(`[${theme}] two-accounts: accounts read as "Account"/"Accounts" with a connect action`,
     d.sections.includes('Accounts') && d.actions.some((a) => a.id === 'cx-connect'), `${J(d.sections)} ${J(d.actions.map((a) => a.id))}`);
   check(`[${theme}] two-accounts: the card states category, sign-in kind and account count`,
-    d.facts.length === 3 && d.facts[0].value === 'Email & Calendar' && d.facts[1].value === 'Signs in with the provider' && d.facts[2].value === '2',
+    d.facts.length === 3 && d.facts[0].value === 'Email & Calendar' && d.facts[1].value === 'Signs in with your account' && d.facts[2].value === '2',
     J(d.facts));
   png = await shot(cdp, `cx-03-detail-two-accounts-${theme}`, 'detail: two accounts');
   sampleAndRecord(png, theme, 'detail card', await rect(cdp, '#aanya-connectors .cx-card'), 4);
@@ -953,10 +955,10 @@ async function scenarioStates(env, stub, app, theme) {
   report.observed['server-404'] = s;
   log(`404 state: ${J(s.stateTitle)} / ${J(s.stateText)}`);
   check(`[${theme}] server-404: an honest "not available yet" state, not an empty list`,
-    s.emptyState && s.stateTitle === 'Connectors aren\u2019t available on this server yet' && s.rows.length === 0,
+    s.emptyState && s.stateTitle === 'Not available yet' && s.rows.length === 0,
     `${J(s.stateTitle)} rows=${s.rows.length}`);
-  check(`[${theme}] server-404: the state carries the server's own error text`,
-    !!s.stateText && s.stateText.indexOf('no such route: GET /connectors') >= 0, J(s.stateText));
+  check(`[${theme}] server-404: plain words, no server / route / status code`,
+    !!s.stateText && !/server|route|404|\/connectors/i.test(s.stateText), J(s.stateText));
   png = await shot(cdp, `cx-05-server-404-${theme}`, 'server has no /connectors');
   sampleAndRecord(png, theme, 'the degraded state block', await rect(cdp, '#aanya-connectors .cx-state'), 6);
 }
@@ -990,19 +992,22 @@ async function scenarioPasteBack(env, stub, app, theme) {
   d = await cdp.evaluate(readDetail);
   report.observed['oauth-paste-panel'] = { authUrl: d.authUrl, hints: d.hints, instructions: d.ledes, actions: d.actions.map((a) => a.id), inputs: d.inputs.map((i) => i.id) };
   log(`paste panel url: ${J(d.authUrl)}`);
-  check(`[${theme}] oauth paste_back: instructions, the URL in a monospace field, Copy / Open, and a paste field`,
-    !!d.authUrl && /^https:\/\/accounts\.google\.com/.test(d.authUrl)
-    && d.inputs.some((i) => i.id === 'cx-auth-url' && i.value === d.authUrl)
+  // Plain mode: two steps (open the page, paste the address back), no raw URL
+  // field and no localhost placeholder — those are Developer-mode only.
+  const plainPaste = await cdp.evaluate(() => {
+    const p = document.getElementById('cx-paste');
+    const help = [...document.querySelectorAll('#aanya-connectors .cx-help')].map((e) => e.textContent).join(' ');
+    return { placeholder: p ? p.getAttribute('placeholder') : null, help };
+  });
+  check(`[${theme}] oauth paste_back: plain steps — Open / Copy link, a paste field, no raw URL field`,
+    !d.authUrl
     && d.actions.some((a) => a.id === 'cx-copy')
     && d.actions.some((a) => a.id === 'cx-open')
     && d.inputs.some((i) => i.id === 'cx-paste')
-    && d.ledes.some((t) => /paste the address/i.test(t)),
-    J({ url: d.authUrl, actions: d.actions.map((a) => a.id), inputs: d.inputs.map((i) => i.id) }));
-  const mono = await cdp.evaluate(() => {
-    const i = document.getElementById('cx-auth-url');
-    return i ? getComputedStyle(i).fontFamily : null;
-  });
-  check(`[${theme}] oauth: the sign-in URL uses the monospace token`, /mono|SF Mono|Menlo|Consolas/i.test(String(mono)), J(mono));
+    && d.ledes.some((t) => /address bar/i.test(t)),
+    J({ url: d.authUrl, actions: d.actions.map((a) => a.id), inputs: d.inputs.map((i) => i.id), ledes: d.ledes }));
+  check(`[${theme}] oauth: no localhost placeholder, and a reassuring note about the page that won't load`,
+    !/localhost/.test(String(plainPaste.placeholder)) && /normal/i.test(plainPaste.help), J(plainPaste));
 
   // the failure path — a bad paste must be reported in place, and kept
   await typeInto(cdp, '#cx-paste', 'http://localhost:8080/callback?code=BAD&state=stub-state');
@@ -1154,7 +1159,7 @@ async function scenarioSidebar(env, stub, app, theme) {
   }));
   report.observed['failed-recheck'] = after;
   check(`[${theme}] a failed recheck keeps what is on screen and says so, rather than blanking`,
-    after.rows === rowsBefore && after.rows > 0 && !!after.banner && after.banner.indexOf('no such route') >= 0,
+    after.rows === rowsBefore && after.rows > 0 && !!after.banner && /Couldn.t recheck/.test(after.banner) && after.banner.indexOf('no such route') < 0,
     J(after));
 
   // typing survives a background re-read

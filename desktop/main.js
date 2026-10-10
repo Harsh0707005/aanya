@@ -718,7 +718,7 @@ function buildMenu() {
         },
         {
           label: 'Focus Composer',
-          accelerator: 'Shift+CmdOrCtrl+L',
+          accelerator: 'CmdOrCtrl+L',
           click: () => sendToRenderer('menu:action', 'focus-composer'),
         },
       ],

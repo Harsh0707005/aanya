@@ -11,7 +11,19 @@
  * inherited), and never appends anything to #messages-inner or otherwise
  * touches the conversation rendering owned by app.js.
  *
- * Public surface: window.AanyaMonitors = { init, open, close, refresh }
+ * Public surface: window.AanyaMonitors = { init, open, close, refresh }.
+ * open() closes Connectors and Teach aanya, so only one surface is ever up.
+ *
+ * WORDING: plain words by default ("Alerts you right away", "Checks every
+ * hour", Pause / Resume / Delete). Watcher/schedule, raw cadence, HTTP status
+ * codes and raw server errors appear only with Settings → Developer mode on.
+ *
+ * CREATING: POST /monitors/create hands the request to a background task and
+ * answers with its id. The surface follows that task (GET /tasks/{id}) until
+ * it finishes, then re-reads the list and says plainly whether a monitor
+ * appeared. A create answer with no task and no monitor is a failure, never a
+ * silent success (an empty 200 is what a proxy that does not route /monitors*
+ * returns).
  *
  * NOTE ON CSS: index.html ships a strict Content-Security-Policy
  * (style-src 'self', no 'unsafe-inline'), which BLOCKS both <style> elements
@@ -75,10 +87,37 @@
     staged: [],             // compose attachments, same shape as the chat composer
     created: [],            // monitors this session created, kept if a refresh omits them
     busyKey: null,          // kind:id while a toggle request is in flight
+    controlTone: 'warn',    // 'warn' | 'ok' | 'error' — how controlNote is painted
+    controlDetail: null,    // raw reason behind controlNote (Developer mode only)
+    pending: null,          // { taskId, prompt, before, token, startedAt, misses, timer } while a create runs
   };
 
   var MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-  var CONTROL_MISSING = 'These controls aren\u2019t on this server yet (404). Start, stop, remove, and create didn\u2019t run, so nothing was changed.';
+  var CONTROL_MISSING = 'That isn\u2019t available yet, so nothing was changed.';
+  var CONTROL_MISSING_DEV = 'These controls aren\u2019t on this server yet (404). Start, stop, remove, and create didn\u2019t run, so nothing was changed.';
+  var CREATE_POLL_MS = 2500;
+  var CREATE_LIMIT_MS = 10 * 60 * 1000;
+
+  // ── Developer mode (read-only; app.js owns the setting) ──────────────
+  // settingsGet for the starting value, then two live signals: settings:changed
+  // pushes, and app.js toggling #tab-live's `hidden` when the setting changes.
+  var dev = { on: false, watching: false };
+  function devMode() { return dev.on; }
+  function watchDevMode(onChange) {
+    var set = function (v) { v = !!v; if (v === dev.on) return; dev.on = v; try { onChange(); } catch (e) { /* ignore */ } };
+    if (window.aanya && typeof window.aanya.settingsGet === 'function') {
+      window.aanya.settingsGet().then(function (st) { set(st && st.devMode); }).catch(function () {});
+    }
+    if (dev.watching) return;
+    dev.watching = true;
+    if (window.aanya && typeof window.aanya.onSettingsChanged === 'function') {
+      window.aanya.onSettingsChanged(function (st) { if (st && 'devMode' in st) set(st.devMode); });
+    }
+    var tab = document.getElementById('tab-live');
+    if (tab && typeof MutationObserver === 'function') {
+      new MutationObserver(function () { set(!tab.hidden); }).observe(tab, { attributes: true, attributeFilter: ['hidden'] });
+    }
+  }
   var attachSeq = 0;
 
   var els = {};
@@ -182,17 +221,42 @@
     return s.replace(/[_-]+/g, ' ').replace(/\b\w/g, function (c) { return c.toUpperCase(); });
   }
 
+  // Plain labels for everyone; the raw server status is the tooltip in
+  // Developer mode.
   var STATUS = {
-    running: { label: 'Running', cls: 'is-running' },
+    running: { label: 'On', cls: 'is-running' },
     starting: { label: 'Starting', cls: 'is-running' },
-    stopped: { label: 'Stopped', cls: 'is-stopped' },
-    error: { label: 'Error', cls: 'is-error' },
-    enabled: { label: 'Enabled', cls: 'is-running' },
-    disabled: { label: 'Disabled', cls: 'is-stopped' },
+    stopped: { label: 'Paused', cls: 'is-stopped' },
+    error: { label: 'Problem', cls: 'is-error' },
+    enabled: { label: 'On', cls: 'is-running' },
+    disabled: { label: 'Paused', cls: 'is-stopped' },
   };
 
   function statusOf(status) {
-    return STATUS[status] || { label: String(status || 'idle').replace(/[_-]+/g, ' '), cls: 'is-idle' };
+    if (STATUS[status]) return STATUS[status];
+    if (devMode()) return { label: String(status || 'idle').replace(/[_-]+/g, ' '), cls: 'is-idle' };
+    return { label: 'Waiting', cls: 'is-idle' };
+  }
+
+  // "every 1 hour(s)" → "Checks every hour"; "daily at 08:00" → "Checks daily at 8:00 AM".
+  function plainCadence(c) {
+    var s = String(c || '').replace(/^\s+|\s+$/g, '');
+    if (!s) return 'Checks on a schedule';
+    if (s === 'once') return 'Checks once';
+    s = s.replace(/\b(\d{1,2}):(\d{2})\b/g, function (_m, h, mi) {
+      var d = new Date(2000, 0, 1, Number(h), Number(mi));
+      try { return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); } catch (e) { return h + ':' + mi; }
+    });
+    s = s.replace(/\bevery 1 (day|hour|minute)\(s\)/, 'every $1');
+    s = s.replace(/\b(day|hour|minute)\(s\)/, '$1s');
+    return 'Checks ' + s;
+  }
+
+  // Mechanism line under a monitor's name.
+  function mechanismText(m, schedule) {
+    if (schedule) return plainCadence(m && m.cadence);
+    var t = m && m.type ? prettyType(m.type) : '';
+    return 'Alerts you right away' + (t && t !== 'Monitor' ? ' \u00B7 ' + t : '');
   }
 
   function typeIcon(type) {
@@ -204,8 +268,8 @@
   }
 
   function agoText(iso) {
-    if (!iso) return 'never ran';
-    return 'ran ' + relLong(iso);
+    if (!iso) return 'not checked yet';
+    return 'last checked ' + relLong(iso);
   }
 
   // next_run_at is in the future. relLong clamps that to "just now".
@@ -263,19 +327,25 @@
 
   function friendlyError(err) {
     var i = errInfo(err);
-    if (i.status === 404) {
-      return { title: 'Monitors aren\u2019t available yet', text: 'This server doesn\u2019t expose /monitors (404). It may not be updated to a build that carries the monitors API.' };
+    var dm = devMode();
+    if (i.status === 404 || i.kind === 'shape') {
+      return {
+        title: 'Monitors aren\u2019t available yet',
+        text: dm
+          ? 'This server doesn\u2019t expose /monitors (404, or an empty answer from a proxy that does not route /monitors*). The server said: ' + i.message
+          : 'They\u2019ll be ready after aanya\u2019s next update. Please check back soon.',
+      };
     }
     if (i.status === 401 || i.status === 403 || i.kind === 'auth') {
-      return { title: 'Sign-in expired', text: 'aanya couldn\u2019t authenticate this request. Sign in again and retry.' };
+      return { title: 'Sign-in expired', text: 'Please sign in again, then try once more.' };
     }
     if (i.kind === 'unreachable' || i.kind === 'offline') {
-      return { title: 'Can\u2019t reach aanya', text: 'The server didn\u2019t answer. Check the connection and retry.' };
+      return { title: 'Can\u2019t reach aanya', text: 'Check your internet connection and try again.' + (dm ? ' (' + i.message + ')' : '') };
     }
     if (i.kind === 'locked') {
-      return { title: 'aanya is locked', text: 'Unlock aanya and retry.' };
+      return { title: 'aanya is locked', text: 'Unlock aanya and try again.' };
     }
-    return { title: 'Couldn\u2019t load monitors', text: i.message };
+    return { title: 'Couldn\u2019t load your monitors', text: dm ? i.message : 'Please try again in a moment.' };
   }
 
   // ── CSS ────────────────────────────────────────────────────────────────
@@ -404,6 +474,17 @@
     '.mon-notice{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.45;color:var(--text-dim);',
     'background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin-bottom:12px;}',
     '.mon-notice svg{flex-shrink:0;margin-top:1px;color:var(--text-faint);}',
+    '.mon-notice.is-ok{color:var(--text);}',
+    '.mon-notice.is-ok svg{color:var(--good, #3f8f5a);}',
+    '.mon-notice.is-error{color:var(--text);border-color:color-mix(in srgb, var(--danger) 35%, transparent);}',
+    '.mon-notice.is-error svg{color:var(--danger);}',
+    '.mon-notice.is-pending svg{animation:mon-spin 1.4s linear infinite;color:var(--brand);}',
+    '.mon-notice .mon-notice-body{display:flex;flex-direction:column;gap:4px;min-width:0;}',
+    '.mon-notice .mon-dev{font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text-faint);',
+    'white-space:pre-wrap;word-break:break-word;}',
+    '.mon-notice .mon-notice-x{margin-left:auto;flex-shrink:0;color:var(--text-faint);font-size:12px;}',
+    '.mon-notice .mon-notice-x:hover{color:var(--text);}',
+    '.mon-note .mon-dev{display:block;margin-top:4px;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;opacity:.85;}',
     '.mon-note{margin-top:14px;display:flex;gap:8px;align-items:flex-start;font-size:12px;color:var(--danger);',
     'background:var(--danger-soft);border:1px solid var(--danger-soft);border-radius:10px;padding:9px 11px;}',
     '.mon-note[hidden]{display:none;}',
@@ -626,7 +707,7 @@
 
   function requestJson(method, path, body) {
     if (!hasApi()) {
-      return Promise.reject(Object.assign(new Error('aanya\u2019s API bridge is unavailable in this window.'), { kind: 'offline' }));
+      return Promise.reject(Object.assign(new Error('aanya isn\u2019t ready in this window yet (no API bridge).'), { kind: 'offline' }));
     }
     var payload = { method: method || 'GET', path: path };
     if (body !== undefined) payload.body = body;
@@ -648,6 +729,11 @@
 
   function fetchMonitors() {
     return request('/monitors').then(function (data) {
+      // An empty 200 (or any answer without either list) is not "no monitors":
+      // it is what a proxy that does not route /monitors* sends back.
+      if (!data || typeof data !== 'object' || (!Array.isArray(data.monitors) && !Array.isArray(data.scheduled))) {
+        throw Object.assign(new Error('GET /monitors answered without a monitors list (empty response)'), { kind: 'shape' });
+      }
       return {
         monitors: (data && Array.isArray(data.monitors)) ? data.monitors : [],
         scheduled: (data && Array.isArray(data.scheduled)) ? data.scheduled : [],
@@ -687,7 +773,7 @@
     btn.className = 'mon-nav-item';
     btn.id = NAV_ITEM_ID;
     btn.setAttribute('aria-pressed', 'false');
-    btn.title = 'Monitors \u2014 watchers (instant push) and scheduled checks';
+    btn.title = 'Monitors \u2014 aanya keeps an eye on things and tells you when they change';
     btn.innerHTML =
       '<span class="mon-nav-icon">' + icon('activity', 16) + '</span>' +
       '<span class="mon-nav-label">Monitors</span>' +
@@ -853,8 +939,20 @@
   // The API reports its own health (watcher store reachable? daemon alive?) in
   // an optional top-level `note`/`degraded`. Surface it rather than silently
   // showing a stale or empty list.
+  // The server's own health note is written for operators ("watcher daemon is
+  // not reachable on 127.0.0.1:8791"). Say what it means instead, unless
+  // Developer mode is on.
+  function plainNote(note, degraded) {
+    if (!note && !degraded) return '';
+    if (devMode()) return note || 'Monitor data may be out of date.';
+    var n = String(note || '');
+    if (/daemon/i.test(n)) return 'Instant alerts are paused right now, so nothing new is being caught until they\u2019re back.';
+    if (/unreachable|could not be read/i.test(n)) return 'Couldn\u2019t read every monitor right now, so this list may be incomplete.';
+    return 'Some of this may be out of date.';
+  }
+
   function noticeHtml(note, degraded) {
-    var txt = note || (degraded ? 'Monitor data may be out of date.' : '');
+    var txt = plainNote(note, degraded);
     if (!txt) return '';
     return '<div class="mon-notice" role="status">' + icon('alert', 15) +
       '<span>' + escapeHtml(txt) + '</span></div>';
@@ -864,7 +962,9 @@
     if (state.listStatus !== 'ready' || !state.monitors) return '';
     var w = state.monitors.length;
     var s = (state.scheduled || []).length;
-    return w + ' watcher' + (w === 1 ? '' : 's') + ' \u00B7 ' + s + ' scheduled';
+    if (devMode()) return w + ' watcher' + (w === 1 ? '' : 's') + ' \u00B7 ' + s + ' scheduled';
+    var n = w + s;
+    return n + (n === 1 ? ' monitor' : ' monitors');
   }
 
   function monitorTotal() {
@@ -875,15 +975,39 @@
     return !!(state.open && state.monitorId === null && !state.compose && !state.setup && !state.confirm);
   }
 
+  function setControl(text, tone, detail) {
+    state.controlNote = text || null;
+    state.controlTone = tone || 'warn';
+    state.controlDetail = detail || null;
+  }
+
+  function pendingBanner() {
+    var p = state.pending;
+    if (!p) return '';
+    return '<div class="mon-notice is-pending" id="aanya-mon-pending" role="status">' + icon('refresh', 15) +
+      '<span class="mon-notice-body"><span>Setting up \u201C' + escapeHtml(p.prompt.length > 90 ? p.prompt.slice(0, 87) + '\u2026' : p.prompt) +
+      '\u201D\u2026 It will show up here when it\u2019s ready.</span>' +
+      (devMode() ? '<span class="mon-dev">task ' + escapeHtml(String(p.taskId)) + '</span>' : '') +
+      '</span></div>';
+  }
+
   function controlBanner() {
-    if (!state.controlNote) return '';
-    return '<div class="mon-notice" id="aanya-mon-control-note" role="status">' + icon('alert', 15) +
-      '<span>' + escapeHtml(state.controlNote) + '</span></div>';
+    var html = pendingBanner();
+    if (!state.controlNote) return html;
+    var tone = state.controlTone || 'warn';
+    var cls = tone === 'ok' ? ' is-ok' : (tone === 'error' ? ' is-error' : '');
+    return html + '<div class="mon-notice' + cls + '" id="aanya-mon-control-note" role="status">' +
+      icon(tone === 'ok' ? 'check' : 'alert', 15) +
+      '<span class="mon-notice-body"><span>' + escapeHtml(state.controlNote) + '</span>' +
+      (devMode() && state.controlDetail ? '<span class="mon-dev">' + escapeHtml(state.controlDetail) + '</span>' : '') +
+      '</span>' +
+      '<button type="button" class="mon-notice-x" data-mon-dismiss-note="1" aria-label="Dismiss">' + icon('x', 13) + '</button>' +
+      '</div>';
   }
 
   function noteFailure(err) {
-    if (isNotFound(err)) state.controlNote = CONTROL_MISSING;
-    else state.controlNote = (errInfo(err).message) || 'That didn\u2019t work.';
+    if (isNotFound(err)) setControl(devMode() ? CONTROL_MISSING_DEV : CONTROL_MISSING, 'warn', errInfo(err).message);
+    else setControl('That didn\u2019t work. Please try again.', 'error', errInfo(err).message);
   }
 
   function kindOf(kind) {
@@ -1089,12 +1213,12 @@
     if (!els.inner || !state.confirm) return;
     var c = state.confirm;
     var schedule = c.kind === 'schedule';
-    setHeader({ title: c.name, sub: schedule ? 'Scheduled' : 'Watcher', icon: 'alert', back: true });
-    var title = schedule ? 'Cancel this schedule?' : 'Remove this watcher?';
+    setHeader({ title: c.name, sub: devMode() ? (schedule ? 'Scheduled' : 'Watcher') : '', icon: 'alert', back: true });
+    var title = 'Delete this monitor?';
     var rest = schedule
-      ? ' will be cancelled and deleted. It will not run again.'
-      : ' will be stopped and deleted, including the events it has already recorded. This can\u2019t be undone.';
-    var yes = schedule ? 'Cancel schedule' : 'Remove watcher';
+      ? ' will stop checking and be deleted. This can\u2019t be undone.'
+      : ' will stop and be deleted, along with what it has found so far. This can\u2019t be undone.';
+    var yes = 'Delete';
     els.inner.innerHTML =
       '<div class="mon-confirm" role="alertdialog" aria-labelledby="aanya-mon-confirm-title" aria-describedby="aanya-mon-confirm-text">' +
         '<h2 class="mon-confirm-title" id="aanya-mon-confirm-title">' + escapeHtml(title) + '</h2>' +
@@ -1115,13 +1239,11 @@
     var st = statusOf(m && m.status);
     var on = isLive(m, k);
     var busy = state.busyKey === k + ':' + (m && m.id);
-    var verb = k === 'schedule'
-      ? (on ? 'Disable this schedule' : 'Enable this schedule')
-      : (on ? 'Stop this watcher' : 'Start this watcher');
+    var verb = on ? 'Pause this monitor' : 'Resume this monitor';
     return '<span class="mon-act mon-toggle' + (busy ? ' is-busy' : '') + '" role="button" tabindex="0" data-mon-action="toggle"' +
       ' data-mon-id="' + escapeHtml(String(m && m.id != null ? m.id : '')) + '" data-mon-kind="' + k + '"' +
       ' aria-pressed="' + (on ? 'true' : 'false') + '"' +
-      ' title="' + escapeHtml(verb) + '" aria-label="' + escapeHtml(st.label + '. ' + verb) + '">' +
+      ' title="' + escapeHtml(verb + (devMode() && m && m.status ? ' (' + m.status + ')' : '')) + '" aria-label="' + escapeHtml(st.label + '. ' + verb) + '">' +
       '<span class="mon-dot ' + st.cls + '"></span>' +
       '<span class="mon-toggle-label">' + escapeHtml(st.label) + '</span>' +
     '</span>';
@@ -1129,7 +1251,7 @@
 
   function removeHtml(m, kind) {
     var k = kindOf(kind);
-    var label = k === 'schedule' ? 'Cancel this schedule' : 'Remove this watcher';
+    var label = 'Delete this monitor';
     return '<span class="mon-act mon-remove" role="button" tabindex="0" data-mon-action="remove"' +
       ' data-mon-id="' + escapeHtml(String(m && m.id != null ? m.id : '')) + '" data-mon-kind="' + k + '"' +
       ' title="' + escapeHtml(label) + '" aria-label="' + escapeHtml(label) + '">' + icon('trash', 14) + '</span>';
@@ -1530,12 +1652,18 @@
 
   function renderSetup() {
     if (!els.inner) return;
-    setHeader({ title: 'Monitors', sub: 'Setting this up', icon: 'activity', back: true });
+    setHeader({ title: 'Monitors', sub: 'Setting it up', icon: 'activity', back: true });
+    var following = !!state.pending;
     els.inner.innerHTML = stateBlock({
       icon: 'sparkle',
-      title: 'Setting this up',
-      text: 'aanya is turning that into a monitor. It will show up here as soon as it\u2019s ready.',
+      title: 'Setting it up\u2026',
+      text: following
+        ? 'aanya is turning that into a monitor. This usually takes under a minute. You can go back to the list \u2014 it will show up there when it\u2019s ready.'
+        : 'Sending that to aanya\u2026',
+      action: following ? { id: 'aanya-mon-setup-back', label: 'Back to monitors', icon: 'chevronLeft' } : null,
     });
+    var b = els.inner.querySelector('#aanya-mon-setup-back');
+    if (b) b.addEventListener('click', function () { showList(); });
   }
 
   function renderCompose() {
@@ -1544,11 +1672,11 @@
     els.inner.innerHTML =
       '<div class="mon-compose">' +
         '<p class="mon-compose-lead">What should I watch?</p>' +
-        '<p class="mon-compose-hint">Describe it the way you\u2019d say it. aanya will set the monitor up.</p>' +
+        '<p class="mon-compose-hint">Say it the way you\u2019d tell a friend \u2014 what to watch, and when to tell you. aanya sets it up.</p>' +
         controlBanner() +
         '<div class="mon-compose-box" id="aanya-mon-compose-box">' +
           '<div class="mon-chips" id="aanya-mon-chips">' + chipsHtml() + '</div>' +
-          '<textarea class="mon-compose-input" id="aanya-mon-prompt" rows="3" placeholder="Watch my inbox and tell me when a new email arrives"></textarea>' +
+          '<textarea class="mon-compose-input" id="aanya-mon-prompt" rows="3" placeholder="Tell me when a new email comes from my bank"></textarea>' +
           '<div class="mon-compose-bar">' +
             '<button type="button" class="mon-iconbtn" id="aanya-mon-attach" title="Attach files" aria-label="Attach files">' + icon('paperclip', 16) + '</button>' +
             '<button type="button" class="mon-compose-send" id="aanya-mon-send" aria-label="Send" title="Send">' + icon('send', 16) + '</button>' +
@@ -1616,16 +1744,32 @@
     for (var j = 0; j < state.staged.length; j++) {
       if (state.staged[j].meta) attachments.push(state.staged[j].meta);
     }
+    if (state.pending) {
+      state.composeError = 'aanya is still setting up your last one. Give it a moment, then try again.';
+      renderCompose();
+      return;
+    }
     state.setupToken += 1;
     var token = state.setupToken;
     state.compose = false;
     state.composeError = null;
+    setControl(null);
     state.setup = { phase: 'working', token: token };
     renderSetup();
+    var before = knownIds();
     requestJson('POST', '/monitors/create', { prompt: text, attachments: attachments }).then(function (data) {
       if (state.setupToken !== token) return;
       var mon = monitorFromCreate(data);
       var taskId = taskFromCreate(data);
+      var own = state.setup && state.setup.token === token;
+      if (!mon && !taskId) {
+        // Nothing to show and nothing to follow: an empty 200 (a proxy that
+        // does not route /monitors*) or a server too old to answer properly.
+        createFailed(own, 'Couldn\u2019t set that up right now. Please try again in a moment.',
+          'POST /monitors/create returned neither a task id nor a monitor: ' +
+          (data == null || data === '' ? 'empty response \u2014 is /monitors* routed to the app?' : JSON.stringify(data).slice(0, 300)));
+        return;
+      }
       if (mon) {
         if (!mon.kind) mon.kind = 'watcher';
         if (!state.monitors) state.monitors = [];
@@ -1634,19 +1778,24 @@
         rememberCreated(mon);
         state.listStatus = 'ready';
         setNavCount(monitorTotal());
+        setControl('Your monitor is set up.', 'ok');
       }
-      var own = state.setup && state.setup.token === token;
+      clearStaged();
+      state.composeDraft = '';
+      if (!mon && taskId) {
+        // Without a loaded list there is nothing to compare against yet; the
+        // first poll takes the baseline (the task is not done in 400ms).
+        state.pending = { taskId: String(taskId), prompt: text, before: before, baselined: !!state.monitors,
+          token: token, startedAt: Date.now(), misses: 0, timer: null };
+        schedulePendingPoll(400);
+        if (own) { renderSetup(); return; }
+        if (listIsShowing()) renderList();
+        return;
+      }
       if (own) {
         state.setup = null;
-        clearStaged();
-        state.composeDraft = '';
         state.monitorId = null;
         state.monitorKind = null;
-        if (!mon && taskId) {
-          state.controlNote = 'aanya is setting this up. It\u2019ll show up in this list when it\u2019s ready.';
-        } else if (mon) {
-          state.controlNote = null;
-        }
         renderList();
         if (state.monitors) loadList({ silent: true });
         else loadList();
@@ -1656,20 +1805,135 @@
     }).catch(function (err) {
       if (state.setupToken !== token) return;
       var own = state.setup && state.setup.token === token;
-      if (!own) {
-        if (isNotFound(err)) state.controlNote = CONTROL_MISSING;
-        return;
+      var i = errInfo(err);
+      if (isNotFound(err)) {
+        createFailed(own, 'Adding monitors isn\u2019t available yet. Please check back after aanya\u2019s next update.',
+          'POST /monitors/create: ' + i.message);
+      } else if (i.status === 401 || i.status === 403 || i.kind === 'auth') {
+        createFailed(own, 'Your sign-in expired. Please sign in again, then try once more.', i.message);
+      } else if (i.kind === 'unreachable' || i.kind === 'offline') {
+        createFailed(own, 'Couldn\u2019t reach aanya. Check your internet connection and try again.', i.message);
+      } else if (i.status === 429) {
+        createFailed(own, 'aanya is busy right now. Please try again in a minute.', i.message);
+      } else {
+        createFailed(own, 'Couldn\u2019t set that up. Please try again.', i.message);
       }
+    });
+  }
+
+  // A create that did not start: back to the compose box with the words kept
+  // (when the user is still there), or a note on the list (when they left).
+  function createFailed(own, text, detail) {
+    if (own) {
       state.setup = null;
       state.compose = true;
-      if (isNotFound(err)) {
-        state.controlNote = CONTROL_MISSING;
-        state.composeError = null;
-      } else {
-        state.composeError = (errInfo(err).message) || 'That didn\u2019t send.';
-      }
+      state.composeError = text + (devMode() && detail ? ' (' + detail + ')' : '');
       renderCompose();
+      return;
+    }
+    setControl(text, 'error', detail);
+    if (listIsShowing()) renderList();
+  }
+
+  function knownIds() {
+    var ids = {};
+    (state.monitors || []).forEach(function (m) { if (m && m.id != null) ids['watcher:' + m.id] = true; });
+    (state.scheduled || []).forEach(function (m) { if (m && m.id != null) ids['schedule:' + m.id] = true; });
+    return ids;
+  }
+
+  function newSince(before) {
+    var out = [];
+    (state.monitors || []).forEach(function (m) { if (m && m.id != null && !before['watcher:' + m.id]) out.push(m); });
+    (state.scheduled || []).forEach(function (m) { if (m && m.id != null && !before['schedule:' + m.id]) out.push(m); });
+    return out;
+  }
+
+  function schedulePendingPoll(ms) {
+    var p = state.pending;
+    if (!p) return;
+    if (p.timer) clearTimeout(p.timer);
+    p.timer = setTimeout(pollPending, ms == null ? CREATE_POLL_MS : ms);
+  }
+
+  // Follow the create task until it finishes (it keeps going while the
+  // surface is closed, so the result is never lost).
+  function pollPending() {
+    var p = state.pending;
+    if (!p) return;
+    p.timer = null;
+    if (!p.baselined) {
+      var take = function () {
+        if (state.pending !== p) return;
+        p.before = knownIds();
+        p.baselined = true;
+        schedulePendingPoll();
+      };
+      loadList({ silent: !!state.monitors }).then(take, take);
+      return;
+    }
+    if (Date.now() - p.startedAt > CREATE_LIMIT_MS) {
+      finishPending(null, 'timeout');
+      return;
+    }
+    requestJson('GET', '/tasks/' + encodeURIComponent(p.taskId)).then(function (task) {
+      if (state.pending !== p) return;
+      p.misses = 0;
+      var st = task && task.status;
+      if (st === 'done' || st === 'failed' || st === 'cancelled') { finishPending(task, st); return; }
+      schedulePendingPoll();
+    }).catch(function (err) {
+      if (state.pending !== p) return;
+      p.misses += 1;
+      // The task is gone (the server restarted) or keeps failing: stop
+      // following it and look at the list instead.
+      if (isNotFound(err) || p.misses >= 6) { finishPending(null, 'lost', errInfo(err).message); return; }
+      schedulePendingPoll(CREATE_POLL_MS * 2);
     });
+  }
+
+  function finishPending(task, how, detail) {
+    var p = state.pending;
+    if (!p) return;
+    if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+    var onSetup = !!(state.setup && state.setup.token === p.token);
+    var resultText = task && task.result ? String(task.result) : '';
+    var errText = task && task.error ? String(task.error) : '';
+    var finish = function () {
+      state.pending = null;
+      var made = newSince(p.before);
+      if (made.length) {
+        var name = made[0].name ? '\u201C' + made[0].name + '\u201D' : 'Your monitor';
+        setControl(name + ' is set up' + (made.length > 1 ? ' (and ' + (made.length - 1) + ' more)' : '') + '.', 'ok');
+      } else if (how === 'done') {
+        // Finished without adding anything: say what aanya said, in her words.
+        var said = resultText.replace(/\s+/g, ' ').trim();
+        if (said.length > 320) said = said.slice(0, 317) + '\u2026';
+        setControl(said
+          ? 'aanya couldn\u2019t add that monitor. She said: ' + said
+          : 'aanya finished, but no new monitor showed up. Please try describing it another way.', 'error',
+        'task ' + p.taskId + ' done with no new monitor');
+      } else if (how === 'failed' || how === 'cancelled') {
+        setControl('aanya couldn\u2019t set that up. Please try again.', 'error',
+          'task ' + p.taskId + ' ' + how + (errText ? ': ' + errText : ''));
+      } else if (how === 'timeout') {
+        setControl('This is taking longer than usual. If it doesn\u2019t show up in a few minutes, please try again.', 'warn',
+          'stopped following task ' + p.taskId + ' after ' + Math.round(CREATE_LIMIT_MS / 60000) + ' min');
+      } else {
+        setControl('Lost track of the setup. If it doesn\u2019t show up in a minute, please try again.', 'warn',
+          'task ' + p.taskId + ': ' + (detail || 'unreachable'));
+      }
+      if (onSetup) {
+        state.setup = null;
+        state.monitorId = null;
+        state.monitorKind = null;
+        // A failure brings the words back so they can be tried again.
+        if (!made.length && how !== 'done' && how !== 'timeout' && !state.composeDraft) state.composeDraft = p.prompt;
+      }
+      if (onSetup || listIsShowing()) renderList();
+    };
+    // Read the list first so "set up" / "couldn't" is judged on what exists.
+    loadList({ silent: !!state.monitors }).then(finish, finish);
   }
 
   function rowHtml(m, kind) {
@@ -1678,14 +1942,17 @@
     var count = schedule
       ? (typeof m.run_count === 'number' ? m.run_count : null)
       : (typeof m.event_count === 'number' ? m.event_count : null);
-    var mechanism = schedule ? 'Scheduled' : 'Watcher \u00B7 instant push';
-    var cadence = schedule ? (m.cadence || '') : prettyType(m.type);
+    var mechanism = mechanismText(m, schedule);
+    // Developer mode adds the mechanism and raw cadence/type the server uses.
+    var cadence = devMode()
+      ? (schedule ? 'scheduled' + (m.cadence ? ' \u00B7 ' + m.cadence : '') : 'watcher' + (m.type ? ' \u00B7 ' + m.type : ''))
+      : '';
     var whenIso = schedule ? (m.last_run_at || '') : (m.last_event_at || '');
-    var whenText = whenIso ? agoText(whenIso) : 'never ran';
+    var whenText = agoText(whenIso);
     var nextBit = (schedule && m.next_run_at)
       ? '<span class="mon-sep">\u00B7</span>' +
         '<span class="mon-next" data-mon-at="' + escapeHtml(m.next_run_at) + '" data-mon-future="1">' +
-        escapeHtml('next ' + relFuture(m.next_run_at)) + '</span>'
+        escapeHtml('next check ' + relFuture(m.next_run_at)) + '</span>'
       : '';
     return '<button type="button" class="mon-row" data-mon-id="' + escapeHtml(String(m.id)) + '" data-mon-kind="' + kind + '"' +
       ' title="' + escapeHtml((m.name || 'Monitor') + ' \u00B7 ' + st.label) + '">' +
@@ -1703,7 +1970,7 @@
         '</span>' +
       '</span>' +
       '<span class="mon-row-right">' +
-        (count !== null ? '<span class="mon-row-count">' + count + (count === 1 ? ' run' : ' runs') + '</span>' : '') +
+        (count !== null ? '<span class="mon-row-count">' + count + (schedule ? (count === 1 ? ' check' : ' checks') : (count === 1 ? ' alert' : ' alerts')) + '</span>' : '') +
         removeHtml(m, kind) +
         '<span class="mon-row-chev">' + icon('chevron', 15) + '</span>' +
       '</span>' +
@@ -1740,12 +2007,13 @@
       els.inner.innerHTML = controlBanner() + noticeHtml(state.note, state.degraded) + stateBlock({
         icon: 'sparkle',
         title: 'No monitors yet',
-        text: 'Watchers report the moment something happens. Scheduled monitors check on a timer and show up here too.',
-        hint: '<span class="mon-hint">Ask aanya to set one up, e.g. <code>\u201Cwatch my inbox and tell me when a new email arrives\u201D</code> or <code>\u201Ccheck this page every hour\u201D</code>.</span>',
+        text: 'aanya can keep an eye on things for you and tell you when something changes.',
+        hint: '<span class="mon-hint">For example: <code>\u201CTell me when a new email comes from my bank\u201D</code>.</span>',
         action: { id: 'aanya-mon-empty-add', label: 'Add monitor', icon: 'plus' },
       });
       var emptyAdd = els.inner.querySelector('#aanya-mon-empty-add');
       if (emptyAdd) emptyAdd.addEventListener('click', function () { openCompose(); });
+      wireNoteDismiss();
       return;
     }
 
@@ -1753,6 +2021,7 @@
     for (var i = 0; i < watchers.length; i++) html += rowHtml(watchers[i] || {}, 'watcher');
     for (var k = 0; k < scheduled.length; k++) html += rowHtml(scheduled[k] || {}, 'schedule');
     els.inner.innerHTML = html;
+    wireNoteDismiss();
 
     Array.prototype.forEach.call(els.inner.querySelectorAll('.mon-row'), function (row) {
       row.addEventListener('click', function (e) {
@@ -1814,15 +2083,20 @@
       : '';
     var span = n > 1
       ? '<div class="mon-group-span" title="' + escapeHtml(allTimes) + '">' +
-          '<span class="mon-group-count">' + n + ' runs</span>' +
+          '<span class="mon-group-count">' + n + ' checks</span>' +
           '<span>' + escapeHtml(absDate(oldest.at)) + ' \u2192 ' + escapeHtml(absDate(newest.at)) + '</span>' +
         '</div>'
       : '';
     var title = newest.title && newest.title !== newest.summary
       ? '<div class="mon-group-title">' + escapeHtml(prettyType(newest.kind)) + ' \u2014 ' + escapeHtml(newest.title) + '</div>'
       : '';
-    var status = newest.status
-      ? '<span class="mon-run-status">' + escapeHtml(String(newest.status)) + '</span>'
+    // Raw run status for developers; everyone else only hears about a run
+    // that did not finish.
+    var statusText = devMode()
+      ? String(newest.status || '')
+      : (/^(failed|error|cancelled)$/.test(String(newest.status || '')) ? 'Couldn’t check' : '');
+    var status = statusText
+      ? '<span class="mon-run-status">' + escapeHtml(statusText) + '</span>'
       : '';
 
     return '<article class="mon-group" data-index="' + index + '">' +
@@ -1845,9 +2119,9 @@
     var events = d.events || [];
 
     var schedule = isSchedule(m) || state.monitorKind === 'schedule';
-    var mechanism = schedule
-      ? ('Scheduled' + (m.cadence ? ' \u00B7 ' + m.cadence : ''))
-      : ('Watcher \u00B7 instant push' + (m.type ? ' \u00B7 ' + prettyType(m.type) : ''));
+    var mechanism = mechanismText(m, schedule) + (devMode()
+      ? (schedule ? ' \u00B7 scheduled' + (m.cadence ? ' (' + m.cadence + ')' : '') : ' \u00B7 watcher' + (m.type ? ' (' + m.type + ')' : ''))
+      : '');
 
     setHeader({
       compact: true,
@@ -1882,18 +2156,17 @@
 
     var lastRan = schedule ? m.last_run_at : m.last_event_at;
     var runTotal = schedule && typeof m.run_count === 'number' ? m.run_count : events.length;
-    var facts = fact(String(runTotal), runTotal === 1 ? 'run' : 'runs');
+    var facts = fact(String(runTotal), schedule ? (runTotal === 1 ? 'check' : 'checks') : (runTotal === 1 ? 'alert' : 'alerts'));
     if (schedule) {
-      if (m.cadence) facts += fact(escapeHtml(String(m.cadence)), 'cadence');
       if (m.next_run_at) {
-        facts += fact(escapeHtml(relFuture(m.next_run_at)), 'next run',
+        facts += fact(escapeHtml(relFuture(m.next_run_at)), 'next check',
           ' data-mon-at="' + escapeHtml(m.next_run_at) + '" data-mon-future="1"',
           absFull(m.next_run_at));
       }
     } else {
-      facts += fact(String(foundRun), 'found');
+      facts += fact(String(foundRun), 'found something');
     }
-    facts += fact(escapeHtml((lastRan ? relLong(lastRan) : '') || '\u2014'), 'last ran',
+    facts += fact(escapeHtml((lastRan ? relLong(lastRan) : '') || '\u2014'), 'last checked',
       lastRan ? ' data-mon-at="' + escapeHtml(lastRan) + '"' : '',
       absFull(lastRan));
 
@@ -1909,7 +2182,8 @@
         '</div>' +
       '</div>' +
       '<div class="mon-facts">' + facts + '</div>' +
-      (m.last_error ? '<div class="mon-note">' + icon('alert', 15) + '<span>' + escapeHtml(m.last_error) + '</span></div>' : '') +
+      (m.last_error ? '<div class="mon-note">' + icon('alert', 15) + '<span>This monitor ran into a problem the last time it checked.' +
+        (devMode() ? '<span class="mon-dev">' + escapeHtml(m.last_error) + '</span>' : '') + '</span></div>' : '') +
       '<div class="mon-actions">' +
         toggleHtml(m, schedule ? 'schedule' : 'watcher') +
         removeHtml(m, schedule ? 'schedule' : 'watcher') +
@@ -1920,8 +2194,8 @@
     if (!events.length) {
       main = stateBlock({
         icon: 'activity',
-        title: 'Hasn\u2019t fired yet',
-        text: 'This monitor hasn\u2019t reported a run yet. Its results will appear here, newest first, the moment it checks.',
+        title: 'Nothing yet',
+        text: 'This monitor hasn\u2019t checked yet. What it finds will show up here, newest first.',
       });
     } else {
       // Newest first, grouped under day headings.
@@ -1948,6 +2222,17 @@
         '<div class="mon-detail-main">' + noticeHtml(d.note, d.degraded) + main + '</div>' +
       '</div>';
     wireActs(els.inner);
+    wireNoteDismiss();
+  }
+
+  function wireNoteDismiss() {
+    if (!els.inner) return;
+    var x = els.inner.querySelector('[data-mon-dismiss-note]');
+    if (x) x.addEventListener('click', function () {
+      setControl(null);
+      var n = els.inner.querySelector('#aanya-mon-control-note');
+      if (n) n.remove();
+    });
   }
 
   function wireRetry(sel, fn) {
@@ -1969,6 +2254,8 @@
     setRefreshSpinning(true);
 
     return fetchMonitors().then(function (res) {
+      // A refresh after an earlier failure clears that failure's note.
+      if (state.controlTone === 'warn' && state.controlNote === CONTROL_MISSING) setControl(null);
       state.monitors = applyCreated(res.monitors, 'watcher');
       state.scheduled = applyCreated(res.scheduled, 'schedule');
       state.note = res.note;
@@ -2059,6 +2346,11 @@
   function open() {
     init();
     if (!els.surface) return;
+    // One surface at a time: Connectors and Teach aanya sit on the same layer.
+    ['AanyaConnectors', 'AanyaLearn'].forEach(function (n) {
+      if (window[n] && typeof window[n].close === 'function') { try { window[n].close(); } catch (e) { /* ignore */ } }
+    });
+    watchDevMode(rerenderForDevMode);
     state.open = true;
     positionSurface();
     els.surface.hidden = false;
@@ -2078,6 +2370,15 @@
     stopTicker();
   }
 
+  function rerenderForDevMode() {
+    if (!state.open) return;
+    if (state.confirm) renderConfirm();
+    else if (state.setup) renderSetup();
+    else if (state.compose) return;          // keep what is being typed
+    else if (state.monitorId !== null) renderDetail();
+    else renderList();
+  }
+
   function startTicker() {
     stopTicker();
     state.ticker = setInterval(tickTimes, TICK_MS);
@@ -2095,7 +2396,7 @@
       var next;
       if (el.getAttribute('data-mon-future') === '1') {
         var fut = relFuture(iso);
-        next = el.className.indexOf('mon-next') >= 0 ? ('next ' + fut) : fut;
+        next = el.className.indexOf('mon-next') >= 0 ? ('next check ' + fut) : fut;
       } else {
         next = el.className.indexOf('mon-ago') >= 0 ? agoText(iso) : relLong(iso);
       }

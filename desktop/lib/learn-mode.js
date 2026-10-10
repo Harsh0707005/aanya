@@ -46,6 +46,48 @@ function sourceHash(dir, fsImpl = fs) {
   return h.digest('hex').slice(0, 16);
 }
 
+/**
+ * macOS privacy permissions the recorder can lack, in plain words, with the
+ * System Settings pane that grants each one. The renderer shows `label` and
+ * `why`; the pane id goes to x-apple.systempreferences: (see settingsUrl).
+ */
+const PERMISSIONS = {
+  screen_recording: { label: 'Screen Recording', why: 'so she can see your screen', pane: 'Privacy_ScreenCapture' },
+  accessibility: { label: 'Accessibility', why: 'so she can see what you click', pane: 'Privacy_Accessibility' },
+  input_monitoring: { label: 'Input Monitoring', why: 'so she can see what you type', pane: 'Privacy_ListenEvent' },
+  microphone: { label: 'Microphone', why: 'so she can hear you explain', pane: 'Privacy_Microphone' },
+};
+
+/** The System Settings URL for one permission key, or null for an unknown key. */
+function settingsUrl(key) {
+  const p = PERMISSIONS[key];
+  return p ? `x-apple.systempreferences:com.apple.preference.security?${p.pane}` : null;
+}
+
+/**
+ * Which permissions are missing, from the recorder's own report.
+ *  - on a failed start: Screen Recording when the recorder says so (it exits
+ *    before anything else is checked);
+ *  - on a started recording: Accessibility / Input Monitoring when the event
+ *    tap could not start, and the microphone when it is not granted.
+ */
+function missingPermissions(perms, { failed = false, errorText = '' } = {}) {
+  const p = perms || {};
+  const out = [];
+  if (failed) {
+    if (p.screen_recording === false || /screen recording/i.test(String(errorText || ''))) out.push('screen_recording');
+    return out;
+  }
+  if (p.event_tap === false) {
+    const ax = p.accessibility === false;
+    const im = p.input_monitoring === false;
+    if (ax || !im) out.push('accessibility');
+    if (im || !ax) out.push('input_monitoring');
+  }
+  if (p.microphone && p.microphone !== 'granted') out.push('microphone');
+  return out;
+}
+
 function fmtDuration(ms) {
   const s = Math.max(0, Math.round((ms || 0) / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -87,8 +129,10 @@ function createLearnMode(opts = {}) {
     title: '',
     summary: '',
     stage: '',
-    error: '',
+    error: '',          // plain words, safe to show anyone
+    errorDetail: '',    // the technical reason, for Developer mode / the model
     warnings: [],
+    missing: [],        // permission keys from PERMISSIONS that are not granted
     permissions: null,
   };
 
@@ -115,7 +159,8 @@ function createLearnMode(opts = {}) {
       p.on('close', (code) => {
         clearTimeout(timer);
         if (code === 0) resolve();
-        else reject(new Error(`recorder build failed: ${err.slice(-300) || `exit ${code}`}`));
+        else reject(Object.assign(new Error('Couldn\u2019t get the recorder ready on this Mac.'),
+          { detail: `recorder build failed: ${err.slice(-300) || `exit ${code}`}` }));
       });
     });
   }
@@ -125,7 +170,7 @@ function createLearnMode(opts = {}) {
     const stamp = `${binPath}.src`;
     if (!src || !fsImpl.existsSync(path.join(src, 'main.swift'))) {
       if (fsImpl.existsSync(binPath)) return;
-      throw new Error('the learn recorder is not installed on this Mac');
+      throw new Error('The part of aanya that records your screen is not installed on this Mac.');
     }
     const want = sourceHash(src, fsImpl);
     let have = '';
@@ -142,11 +187,12 @@ function createLearnMode(opts = {}) {
       return { ok: true, text: `Already recording${state.topic ? ` (${state.topic})` : ''} — ${fmtDuration(snapshot().elapsedMs)} so far.` };
     }
     const cleanTopic = String(topic || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-    emit({ phase: 'starting', topic: cleanTopic, error: '', warnings: [], sessionId: null, title: '', summary: '', stage: '' });
+    emit({ phase: 'starting', topic: cleanTopic, error: '', errorDetail: '', warnings: [], missing: [],
+      sessionId: null, title: '', summary: '', stage: '' });
     try {
       await ensureBinary();
     } catch (err) {
-      emit({ phase: 'failed', error: err.message || String(err) });
+      emit({ phase: 'failed', error: err.message || String(err), errorDetail: err.detail || '' });
       return { ok: false, error: state.error };
     }
     const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-');
@@ -158,7 +204,8 @@ function createLearnMode(opts = {}) {
       p = spawn(binPath, ['--out', dir, '--fps', '2', '--max-edge', '1440', '--max-seconds', String(maxSeconds)],
         { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (err) {
-      emit({ phase: 'failed', error: `could not start the recorder: ${err.message || err}` });
+      emit({ phase: 'failed', error: 'Recording couldn\u2019t start. Please try again.',
+        errorDetail: `could not start the recorder: ${err.message || err}` });
       return { ok: false, error: state.error };
     }
     child = p;
@@ -201,18 +248,24 @@ function createLearnMode(opts = {}) {
     if (ready.event !== 'ready') {
       try { p.kill('SIGKILL'); } catch { /* ignore */ }
       child = null;
-      emit({ phase: 'failed', error: ready.error || 'the recorder failed to start', permissions: ready.permissions || null });
+      const detail = ready.error || 'the recorder failed to start';
+      const missing = missingPermissions(ready.permissions, { failed: true, errorText: detail });
+      const error = missing.includes('screen_recording')
+        ? 'aanya needs Screen Recording permission to watch you. Turn it on in System Settings, then try again.'
+        : 'Recording couldn\u2019t start. Please try again.';
+      emit({ phase: 'failed', error, errorDetail: detail, missing, permissions: ready.permissions || null });
       return { ok: false, error: state.error };
     }
     const perms = ready.permissions || {};
+    const missing = missingPermissions(perms);
     const warnings = [];
     if (perms.event_tap === false) {
-      warnings.push('Clicks and typing are not being captured — allow aanya under System Settings > Privacy & Security > Accessibility and Input Monitoring.');
+      warnings.push('Your clicks and typing are not being captured — turn on aanya under Accessibility and Input Monitoring in System Settings.');
     }
     if (perms.microphone && perms.microphone !== 'granted') {
-      warnings.push('Your narration is not being recorded — allow the microphone for aanya in System Settings > Privacy & Security > Microphone.');
+      warnings.push('Your voice is not being recorded — turn on the microphone for aanya in System Settings.');
     }
-    emit({ phase: 'recording', startedAt: now(), permissions: perms, warnings });
+    emit({ phase: 'recording', startedAt: now(), permissions: perms, warnings, missing });
     const tip = cleanTopic ? ` "${cleanTopic}"` : '';
     return {
       ok: true,
@@ -261,7 +314,8 @@ function createLearnMode(opts = {}) {
     const events = readFile(path.join(dir, 'events.jsonl'));
     const video = readFile(path.join(dir, 'screen.mp4'));
     if (!events) {
-      emit({ phase: 'failed', error: 'the recording produced no event log' });
+      emit({ phase: 'failed', error: 'Nothing was recorded. Please try again.',
+        errorDetail: 'the recording produced no event log' });
       return;
     }
     let eventCount = 0;
@@ -277,7 +331,8 @@ function createLearnMode(opts = {}) {
     };
     const { baseUrl, token } = opts.getAuth ? opts.getAuth() : {};
     if (!baseUrl) {
-      emit({ phase: 'failed', error: 'not signed in to aanya — the recording is kept on this Mac' });
+      emit({ phase: 'failed', error: 'Sign in to aanya to finish teaching. Your recording is kept on this Mac.',
+        errorDetail: 'no server URL — not signed in' });
       return;
     }
     const form = new FormData();
@@ -294,13 +349,15 @@ function createLearnMode(opts = {}) {
         body: form,
       });
     } catch (err) {
-      emit({ phase: 'failed', error: `could not reach aanya to upload: ${err.message || err} — the recording is kept on this Mac` });
+      emit({ phase: 'failed', error: 'Couldn\u2019t reach aanya to send the recording. It is kept on this Mac.',
+        errorDetail: `upload: ${err.message || err}` });
       return;
     }
     if (!res.ok) {
       let detail = '';
       try { detail = (await res.json()).detail || ''; } catch { /* ignore */ }
-      emit({ phase: 'failed', error: `upload failed (${res.status}) ${detail}`.trim() });
+      emit({ phase: 'failed', error: 'Couldn\u2019t send the recording to aanya. It is kept on this Mac.',
+        errorDetail: `upload failed (${res.status}) ${detail}`.trim() });
       return;
     }
     const body = await res.json().catch(() => ({}));
@@ -328,7 +385,8 @@ function createLearnMode(opts = {}) {
         return;
       }
       if (row.status === 'failed') {
-        emit({ phase: 'failed', error: row.error || 'processing failed', stage: '' });
+        emit({ phase: 'failed', error: 'aanya couldn\u2019t learn from that recording. Try showing her again.',
+          errorDetail: row.error || 'processing failed', stage: '' });
         return;
       }
       if (row.stage && row.stage !== state.stage) emit({ stage: row.stage });
@@ -346,7 +404,7 @@ function createLearnMode(opts = {}) {
       case 'uploading': return 'Uploading the recording.';
       case 'processing': return `Learning from the recording${s.stage ? ` — ${s.stage}` : ''}.`;
       case 'learned': return `Learned: ${s.title || s.topic || 'the last session'}. ${s.summary || ''}`.trim();
-      case 'failed': return `The last learn session failed: ${s.error}`;
+      case 'failed': return `The last learn session failed: ${s.error}${s.errorDetail ? ` (${s.errorDetail})` : ''}`;
       default: return 'Not recording.';
     }
   }
@@ -359,7 +417,9 @@ function createLearnMode(opts = {}) {
     else if (action === 'stop') r = await stop();
     else if (action === 'status') r = { ok: true, text: statusText() };
     else r = { ok: false, error: `unknown learn_mode action '${action}'` };
-    return r.ok ? { ok: true, payload: { text: r.text } } : { ok: false, error: r.error };
+    if (r.ok) return { ok: true, payload: { text: r.text } };
+    const detail = r.error === state.error && state.errorDetail ? ` (${state.errorDetail})` : '';
+    return { ok: false, error: `${r.error}${detail}` };
   }
 
   function dispose() {
@@ -369,4 +429,6 @@ function createLearnMode(opts = {}) {
   return { start, stop, status: snapshot, statusText, handleWireCall, dispose, _ensureBinary: ensureBinary };
 }
 
-module.exports = { createLearnMode, fmtDuration, sourceHash, defaultBin };
+module.exports = {
+  createLearnMode, fmtDuration, sourceHash, defaultBin, PERMISSIONS, settingsUrl, missingPermissions,
+};
