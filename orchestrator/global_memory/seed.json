@@ -1106,6 +1106,14 @@
    "weight": 2
   },
   {
+   "id": "c48ced2d425fee2e",
+   "kind": "rule",
+   "category": "tool use",
+   "key": "",
+   "text": "For live flight prices and availability, skip web_search (it returns encyclopedia and marketing pages); load Google Flights in the browser and read the itineraries there.",
+   "weight": 2
+  },
+  {
    "id": "99389d1858fe5f8d",
    "kind": "rule",
    "category": "browser",
@@ -1490,14 +1498,6 @@
    "weight": 4
   },
   {
-   "id": "6e538843cef696e3",
-   "kind": "rule",
-   "category": "integrations",
-   "key": "",
-   "text": "The mail integration's send action always starts a NEW thread: to reply on an existing thread, use the web mail UI's Reply flow, then confirm the sent item's thread id matches the original.",
-   "weight": 38
-  },
-  {
    "id": "7711bc7068bcf08d",
    "kind": "rule",
    "category": "integrations",
@@ -1522,11 +1522,11 @@
    "weight": 15
   },
   {
-   "id": "57bfabbc48578fe9",
+   "id": "7dfd7eafebf62bec",
    "kind": "rule",
    "category": "integrations",
    "key": "",
-   "text": "Mail search results are capped (often ~10, newest first): pass an explicit `limit`, and treat a result count equal to the limit as possibly truncated before relying on it.",
+   "text": "Mail search results are capped (newest first): set the result limit explicitly, and treat a result count equal to the limit as possibly truncated before relying on it.",
    "weight": 15
   },
   {
@@ -1570,11 +1570,11 @@
    "weight": 4
   },
   {
-   "id": "eeeed954c01d2a2f",
+   "id": "d23d49529965e25c",
    "kind": "rule",
    "category": "integrations",
    "key": "",
-   "text": "OAuth integrations: adding a scope means earlier-linked accounts must sign in once more; \"Something went wrong\" often means the API isn't enabled for the client; in a workspace app a member-level role may be unable to create integrations (an admin must).",
+   "text": "In a workspace app (Notion and similar), a member-level role may be unable to create or approve integrations; an admin must.",
    "weight": 4
   },
   {
@@ -1616,14 +1616,6 @@
    "key": "",
    "text": "Wayback Machine: fetch raw bytes with `web.archive.org/web/<ts>id_/<url>` (browser UA, follow redirects), list captures via the exact-URL CDX form (prefix wildcards hang; retry with matchType=domain), space calls (archive.org 429s fast), and when the needed date has no capture check the neighbours are identical; for a blocked, dead or redesigned page read a dated snapshot and say which one.",
    "weight": 33
-  },
-  {
-   "id": "a4653fa29e3941d9",
-   "kind": "fact",
-   "category": "other",
-   "key": "",
-   "text": "Gmail web UI: open the thread, click the last \"Reply\" link (it renders late — retry once), type into the \"Message Body\" textbox with execCommand insertText, attach via the Files control then upload immediately and wait for the chip, confirm the thread subject, send with the Send button and wait for the composer to close; synthetic el.click() fails on toolbar actions (use a real click); attachments over ~25 MB silently become Drive links.",
-   "weight": 27
   },
   {
    "id": "9242bb042615f71f",
@@ -3202,19 +3194,11 @@
    "weight": 1
   },
   {
-   "id": "02562271bd9dbcc2",
+   "id": "48653186aa6f97df",
    "kind": "site",
    "category": "sites",
    "key": "mail.google.com (Gmail web UI and Gmail API)",
-   "text": "Replies sent from the web UI stay in the thread; the Gmail API send action starts a new thread (no In-Reply-To/References). For in-thread replies use the web UI Reply flow.",
-   "weight": 18
-  },
-  {
-   "id": "3d4c6b3f131419ff",
-   "kind": "site",
-   "category": "sites",
-   "key": "mail.google.com (Gmail web UI and Gmail API)",
-   "text": "Gmail API search accepts Gmail operators (`from:`, `in:sent`, `newer_than:`, `has:attachment`) and returns ~10 results unless `limit` is set.",
+   "text": "Gmail search accepts Gmail operators (`from:`, `in:sent`, `newer_than:`, `has:attachment`); results are capped, so set the result limit explicitly.",
    "weight": 15
   },
   {
@@ -3226,11 +3210,11 @@
    "weight": 1
   },
   {
-   "id": "2c0afc662c31e8c6",
+   "id": "238ce8c1fc406528",
    "kind": "site",
    "category": "sites",
    "key": "mail.google.com (Gmail web UI and Gmail API)",
-   "text": "If the mail API has no delete action, bulk-delete in the web UI. To stop notification floods, turn email off in the sending service's own settings and confirm the mailbox search is empty.",
+   "text": "To stop notification floods, turn email off in the sending service's own settings and confirm the mailbox search is empty.",
    "weight": 1
   },
   {
@@ -3239,6 +3223,46 @@
    "category": "sites",
    "key": "mail.google.com (Gmail web UI and Gmail API)",
    "text": "Open a specific account when another is signed in via Google's account switcher.",
+   "weight": 1
+  },
+  {
+   "id": "02a5ddaa7bea264c",
+   "kind": "site",
+   "category": "sites",
+   "key": "www.google.com/travel/flights (Google Flights)",
+   "text": "Load any route and date directly: `https://www.google.com/travel/flights?q=Flights%20from%20<ORIGIN>%20to%20<DEST>%20one%20way%20on%20<YYYY-MM-DD>&curr=<CURRENCY>&hl=en` (the q= text also accepts \"on <Weekday>, <Month> <D>, <YYYY>\"); no form filling or clicks needed.",
+   "weight": 4
+  },
+  {
+   "id": "8055748e7465672e",
+   "kind": "site",
+   "category": "sites",
+   "key": "www.google.com/travel/flights (Google Flights)",
+   "text": "A snapshot of a results page is huge and truncates; read the itineraries with browser_evaluate instead (each result's accessible label carries times, airlines, stops, layovers and the price).",
+   "weight": 2
+  },
+  {
+   "id": "3ecb7f908a70e771",
+   "kind": "site",
+   "category": "sites",
+   "key": "www.google.com/travel/flights (Google Flights)",
+   "text": "Zero itineraries plus a \"no results\" / \"couldn't find\" message for a date means the date is outside the airlines' bookable window, not a failed load; probe other dates to find the edge.",
+   "weight": 2
+  },
+  {
+   "id": "1cd97aa1fa9d9666",
+   "kind": "site",
+   "category": "sites",
+   "key": "amazon.in",
+   "text": "Search (`/s?k=`) and product (`/dp/<ASIN>`) pages load logged-out in the automation browser with no sign-in wall or bot check.",
+   "weight": 1
+  },
+  {
+   "id": "9c4ae6acafcd4afc",
+   "kind": "site",
+   "category": "sites",
+   "key": "amazon.in",
+   "text": "Clicking a pack or size variant does not reliably update the title and price; confirm by the variant's own URL/ASIN. Bank offers on festival/event pages live only in banner images (the wide image with alt \"bank\"), so read the image; the product page's offers block is often empty when logged out.",
    "weight": 1
   },
   {
@@ -4711,14 +4735,6 @@
    "category": "browser and sites",
    "key": "",
    "text": "**Weather with no city given** — \"what's the weather\". 1) Approximate city from IP geolocation. 2) wttr.in JSON.",
-   "weight": 1
-  },
-  {
-   "id": "22aae332bd6e5809",
-   "kind": "recipe",
-   "category": "browser and sites",
-   "key": "",
-   "text": "**Reply inside a Gmail thread** — when the API send would start a new thread. 1) Open the thread in the web UI; confirm by subject/body. 2) Click Reply, fill the body via `insertText`. 3) Attach (keep <25 MB, wait for the chip). 4) Send, keep the \"Re:\" subject. 5) Confirm via `in:sent`.",
    "weight": 1
   },
   {
