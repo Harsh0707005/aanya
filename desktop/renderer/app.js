@@ -2141,13 +2141,16 @@
     // Monitors / scheduled runs are never a conversation's tasks — even if an
     // older record persisted one onto this message.
     const msgTasks = (m.tasks || []).filter((t) => !isMonitorSourced(t));
-    const answerText = (() => {
+    // "connect app …" lines in this message's activity → Connect cards.
+    const connectReqs = appCardsLib() ? appCardsLib().collectConnectRequests(thoughtsData) : [];
+    let answerText = (() => {
       if (msgTasks.length) {
         const digest = formatDispatchDigest(msgTasks, { dev: isDevMode() });
         if (digest) return digest;
       }
       return m.outcome || m.response || '';
     })();
+    if (connectReqs.length) answerText = appCardsLib().stripConnectLinks(answerText);
     if (answerText) {
       const ans = document.createElement('div');
       ans.className = 'answer';
@@ -2156,6 +2159,7 @@
       asst.appendChild(ans);
       asst._answerEl = ans;
     }
+    for (const req of connectReqs) addConnectCard(asst, req, { fromHistory: true });
 
     if (msgTasks.length) {
       const chips = document.createElement('div');
@@ -2637,9 +2641,14 @@
   }
   // </send-guard>
 
-  async function sendMessage() {
-    const text = $('#composer-input').value.trim();
-    const guard = evaluateSend(text, state.staged);
+  // `opts.text` sends that text instead of the composer's (used by a Connect
+  // card's Continue): the composer, its draft and any staged files are left
+  // exactly as they are.
+  async function sendMessage(opts) {
+    const override = !!(opts && typeof opts.text === 'string');
+    const text = override ? opts.text.trim() : $('#composer-input').value.trim();
+    const staged = override ? [] : state.staged;
+    const guard = evaluateSend(text, staged);
     if (!guard.ok) {
       if (guard.message) toast(guard.message);
       return;
@@ -2647,7 +2656,7 @@
     const attachmentMeta = guard.attachmentMeta;
     // Which chips belong to THIS send — cleared by id once it has started,
     // so anything staged for the next message in the meantime survives.
-    const sentStagedIds = new Set(state.staged.map((a) => a.localId));
+    const sentStagedIds = new Set(staged.map((a) => a.localId));
     // Mirrors web/src/components/App.tsx's `displayText` — a typed message
     // wins; an attachment-only send shows/sends this instead of blank text.
     const displayText = text || '(attached files)';
@@ -2755,8 +2764,10 @@
       exchange.appendChild(asst);
       $('#messages-inner').appendChild(exchange);
       scrollToBottom(true);
-      $('#composer-input').value = '';
-      autosize($('#composer-input'));
+      if (!override) {
+        $('#composer-input').value = '';
+        autosize($('#composer-input'));
+      }
     }
 
     const requestId = 'r' + Date.now() + Math.random().toString(36).slice(2, 8);
@@ -2857,7 +2868,7 @@
       if (asst && asst._tasks && asst._tasks.size > 0) {
         refreshDispatchAnswer(asst);
       } else if (asst && asst._answerEl) {
-        setAnswer(asst._answerEl, answer);
+        showAnswerText(asst, answer);
       }
       const stillRunning = [...(asst && asst._tasks ? asst._tasks.values() : [])]
         .some((t) => t.status && !isTerminal(t.status));
@@ -2949,10 +2960,396 @@
     asst._thoughts.steps = (asst._thoughts.steps || 0) + 1;
     asst._thoughts.live = true;
     const plain = asst._thoughtsEl._plain;
-    const phrase = step.kind === 'tool' && step.name
-      ? AanyaPlain.toolPhrase(step.name)
-      : AanyaPlain.stepPhrase(text);
+    const lib = appCardsLib();
+    if (step.kind === 'app-connect') addConnectCard(asst, step.app);
+    const phrase = step.app && lib
+      ? (step.kind === 'app-use' ? lib.usePhrase(step.app) : lib.connectPhrase(step.app))
+      : step.kind === 'tool' && step.name
+        ? AanyaPlain.toolPhrase(step.name)
+        : AanyaPlain.stepPhrase(text);
     if (plain && phrase && plain.textContent !== phrase) plain.textContent = phrase;
+  }
+
+  // ── App work in the chat: "using app" steps + "Connect X?" cards ──────
+  // The pure part (parsing, dedupe, link stripping, which connect call, the
+  // card's states) lives in renderer/app-cards.js; the connect poller and app
+  // normalizing are shared with the Connectors tab (renderer/connectors-apps.js).
+
+  function appCardsLib() {
+    return (typeof window !== 'undefined' && window.AanyaAppCards) || null;
+  }
+  function connectorAppsLib() {
+    return (typeof window !== 'undefined' && window.AanyaConnectorApps) || null;
+  }
+
+  // A small app logo; a failed load falls back to the plug glyph (no inline
+  // handlers — the CSP forbids them).
+  function appLogoEl(slug, size) {
+    const span = document.createElement('span');
+    span.className = 'app-logo';
+    const lib = appCardsLib();
+    const url = lib ? lib.logoUrl(slug) : '';
+    const plug = () => {
+      span.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" ` +
+        'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0V8zM12 17v4"/></svg>';
+    };
+    if (!url) { plug(); return span; }
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = '';
+    img.width = size;
+    img.height = size;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    img.draggable = false;
+    img.addEventListener('error', plug, { once: true });
+    span.appendChild(img);
+    return span;
+  }
+
+  // One thoughts-panel row for an app line: logo, **App**, the action, and a
+  // muted account chip.
+  function renderAppStep(step) {
+    const p = step.app;
+    const row = document.createElement('div');
+    row.className = `thought-step kind-${step.kind}`;
+    if (step.taskId) row.dataset.taskId = step.taskId;
+    row.appendChild(appLogoEl(p.slug, 14));
+    const text = document.createElement('span');
+    text.className = 'ts-app';
+    const name = document.createElement('strong');
+    name.textContent = p.app;
+    text.appendChild(name);
+    const what = document.createElement('span');
+    what.className = 'ts-app-action';
+    what.textContent = p.type === 'use' ? (p.action || 'Working in it') : 'needs connecting';
+    text.appendChild(what);
+    if (p.account) {
+      const chip = document.createElement('span');
+      chip.className = 'ts-app-acct';
+      chip.textContent = p.account;
+      text.appendChild(chip);
+    }
+    if (isDevMode()) {
+      const dev = document.createElement('span');
+      dev.className = 'ts-args';
+      dev.textContent = p.slug;
+      text.appendChild(dev);
+    }
+    row.appendChild(text);
+    return row;
+  }
+
+  // Each app's status is read once per session for cards shown from history.
+  const appStatusCache = new Map();
+  function readApp(slug, { fresh = false } = {}) {
+    const CA = connectorAppsLib();
+    if (!fresh && appStatusCache.has(slug)) return appStatusCache.get(slug);
+    const p = api('GET', `/connectors/apps/${encodeURIComponent(slug)}`)
+      .then((d) => (CA ? CA.normalizeApp(d) : null))
+      .catch((err) => {
+        appStatusCache.delete(slug);   // a failed read is retried next time
+        throw err;
+      });
+    appStatusCache.set(slug, p.catch(() => null));
+    return p;
+  }
+
+  // The cards under one assistant message (created on demand, right below
+  // the answer).
+  function appCardsHost(asst) {
+    if (asst._appCardsEl) return asst._appCardsEl;
+    const host = document.createElement('div');
+    host.className = 'app-cards';
+    if (asst._answerEl && asst._answerEl.parentNode === asst) asst._answerEl.after(host);
+    else asst.appendChild(host);
+    asst._appCardsEl = host;
+    asst._appCards = asst._appCards || new Map();
+    return host;
+  }
+
+  // Add a "Connect X?" card once per app + account. Live cards also take the
+  // raw connect links out of an answer that is already on screen.
+  function addConnectCard(asst, req, { fromHistory = false } = {}) {
+    const lib = appCardsLib();
+    if (!lib || !asst) return;
+    asst._appCards = asst._appCards || new Map();
+    const key = lib.cardKey(req);
+    if (asst._appCards.has(key)) return;
+    const card = buildConnectCard(req, { fromHistory });
+    asst._appCards.set(key, card);
+    appCardsHost(asst).appendChild(card.el);
+    if (!fromHistory && asst._answerRaw && asst._answerEl) showAnswerText(asst, asst._answerRaw);
+  }
+
+  // An answer that has a Connect card loses the raw Composio links it replaces.
+  function answerForDisplay(asst, text) {
+    const lib = appCardsLib();
+    return lib && asst && asst._appCards && asst._appCards.size ? lib.stripConnectLinks(text) : text;
+  }
+
+  function showAnswerText(asst, text) {
+    asst._answerRaw = text;
+    const shown = answerForDisplay(asst, text);
+    setAnswer(asst._answerEl, shown);
+    asst._answerEl.hidden = !String(shown || '').trim();
+  }
+
+  const CARD_BUTTON = {
+    connect: { label: 'Connect', primary: true },
+    dismiss: { label: 'Not now' },
+    continue: { label: 'Continue', primary: true },
+    cancel: { label: 'Cancel' },
+    reopen: { label: 'Open sign-in again' },
+    retry: { label: 'Try again', primary: true },
+    'continue-chat': { label: 'Continue', primary: true },
+  };
+
+  function buildConnectCard(req, { fromHistory }) {
+    const lib = appCardsLib();
+    const CA = connectorAppsLib();
+    const card = {
+      req,
+      phase: 'offer',
+      app: null,       // the app as last read (normalized)
+      plan: null,      // planConnect() result
+      target: null,    // { accountId, name } being polled
+      url: null,
+      poller: null,
+      error: null,
+      continued: false,
+      el: document.createElement('div'),
+    };
+    card.el.className = 'app-card';
+    card.el.setAttribute('role', 'group');
+    card.el.setAttribute('aria-label', lib.cardTitle(req));
+
+    const go = (event) => {
+      const was = card.phase;
+      card.phase = lib.next(card.phase, event);
+      if (card.phase !== was) render();
+    };
+
+    const needsKey = () => !!(CA && card.app && CA.needsKey(card.app));
+
+    function subLine() {
+      const who = req.app + (req.account ? ` (${req.account})` : '');
+      switch (card.phase) {
+        case 'checking': return `Checking ${req.app}…`;
+        case 'opening': return 'Opening the sign-in page…';
+        case 'waiting': return needsKey()
+          ? `Finish connecting ${who} on the connect page in your browser.`
+          : `Finish signing in to ${who} in your browser.`;
+        case 'timeout': return 'Didn’t finish? Try again.';
+        case 'failed': return `${who} didn’t connect. Try again.`;
+        case 'error': return card.error || 'That didn’t work. Please try again.';
+        case 'connected': return card.continued ? 'Told aanya to carry on.' : 'aanya can use it now.';
+        default: return lib.cardNeedLine(req);
+      }
+    }
+
+    function render() {
+      const el = card.el;
+      const focusAct = el.contains(document.activeElement)
+        ? (document.activeElement.getAttribute('data-act') || '') : null;
+      el.dataset.phase = card.phase;
+      el.innerHTML = '';
+      el.classList.toggle('is-collapsed', card.phase === 'dismissed');
+      el.classList.toggle('is-connected', card.phase === 'connected');
+
+      if (card.phase === 'dismissed') {
+        const line = document.createElement('span');
+        line.className = 'ac-muted';
+        line.textContent = lib.dismissedLine(req);
+        const sep = document.createElement('span');
+        sep.className = 'ac-muted';
+        sep.textContent = ' · ';
+        const btn = cardButton('reopen', 'Connect', 'ac-link');
+        el.append(appLogoEl(req.slug, 14), line, sep, btn);
+        restoreFocus(focusAct);
+        return;
+      }
+
+      const head = document.createElement('div');
+      head.className = 'ac-head';
+      head.appendChild(appLogoEl(req.slug, 26));
+      const text = document.createElement('div');
+      text.className = 'ac-text';
+      const title = document.createElement('div');
+      title.className = 'ac-title';
+      if (card.phase === 'connected') {
+        title.innerHTML = `<span class="ac-check">${Icons.check()}</span>`;
+        title.appendChild(document.createTextNode(lib.connectedLine(req)));
+      } else {
+        title.textContent = lib.cardTitle(req);
+      }
+      text.appendChild(title);
+      const sub = document.createElement('div');
+      sub.className = 'ac-sub' + (card.phase === 'error' || card.phase === 'failed' ? ' is-error' : '');
+      sub.setAttribute('aria-live', 'polite');
+      if (card.phase === 'checking' || card.phase === 'opening' || card.phase === 'waiting') {
+        const spin = document.createElement('span');
+        spin.className = 'spin';
+        sub.appendChild(spin);
+      }
+      sub.appendChild(document.createTextNode(subLine()));
+      text.appendChild(sub);
+      if (isDevMode()) {
+        const dev = document.createElement('div');
+        dev.className = 'ac-dev';
+        dev.textContent = req.slug + (req.account ? ` · ${req.account}` : '');
+        text.appendChild(dev);
+      }
+      head.appendChild(text);
+      el.appendChild(head);
+
+      if (card.phase === 'keyhint' && CA && card.app) {
+        const hint = document.createElement('div');
+        hint.className = 'ac-hint';
+        hint.textContent = CA.keyHint(card.app);
+        el.appendChild(hint);
+      }
+
+      const acts = lib.buttonsFor(card.phase).filter((a) => !(a === 'continue-chat' && card.continued));
+      if (acts.length || (card.phase === 'keyhint' && card.app && card.app.key_help_url)) {
+        const row = document.createElement('div');
+        row.className = 'ac-actions';
+        for (const a of acts) row.appendChild(cardButton(a));
+        if (card.phase === 'keyhint' && card.app && card.app.key_help_url) {
+          const help = cardButton('key-help', 'Where do I find it?', 'ac-link');
+          help.insertAdjacentHTML('afterbegin', Icons.external(12));
+          row.insertBefore(help, row.lastChild);
+        }
+        el.appendChild(row);
+      }
+      restoreFocus(focusAct);
+    }
+
+    function cardButton(act, label, cls) {
+      const spec = CARD_BUTTON[act] || {};
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = cls || ('ac-btn' + (spec.primary ? ' is-primary' : ''));
+      b.setAttribute('data-act', act);
+      b.textContent = label || spec.label || act;
+      if (act === 'connect' || act === 'retry') b.setAttribute('aria-label', `${b.textContent}: ${req.app}`);
+      return b;
+    }
+
+    function restoreFocus(act) {
+      if (act === null) return;
+      const el = (act && card.el.querySelector(`[data-act="${act}"]`)) || card.el.querySelector('button');
+      if (el) { try { el.focus({ preventScroll: true }); } catch { /* ignore */ } }
+    }
+
+    function failText(err) {
+      const status = err && err.status;
+      if ((status === 400 || status === 409) && err.message) return err.message;
+      if (isDevMode() && err && (err.raw || err.message)) return `That didn’t work. (${err.raw || err.message})`;
+      return humanizeClient(err && err.message, 'That didn’t work. Please try again.');
+    }
+
+    async function startConnect(event) {
+      go(event);                                 // → checking
+      if (card.phase !== 'checking') return;
+      let app;
+      try {
+        app = await readApp(req.slug, { fresh: true });
+      } catch (err) {
+        card.error = failText(err);
+        go('error');
+        return;
+      }
+      card.app = app;
+      card.plan = lib.planConnect(app, req.account);
+      if (card.plan.kind === 'already') { go('already'); return; }
+      if (needsKey()) { go('keyhint'); return; }
+      openConnect();
+    }
+
+    async function openConnect() {
+      go('open');                                 // → opening
+      if (card.phase !== 'opening' || !CA) return;
+      const app = card.app;
+      const plan = card.plan || { kind: 'first' };
+      let data;
+      try {
+        data = await api('POST', `/connectors/apps/${encodeURIComponent(req.slug)}/connect`, { body: lib.planBody(plan) });
+      } catch (err) {
+        if (card.phase !== 'opening') return;
+        card.error = failText(err);
+        go('error');
+        return;
+      }
+      if (card.phase !== 'opening') return;      // cancelled meanwhile
+      const url = data && typeof data.redirect_url === 'string' ? data.redirect_url : '';
+      if (!/^https:\/\//i.test(url)) {
+        card.error = 'That didn’t work. Please try again.';
+        go('error');
+        return;
+      }
+      card.url = url;
+      card.target = {
+        accountId: (data && data.account_id) || plan.accountId || null,
+        name: (data && data.name) || plan.name || null,
+      };
+      window.aanya.openExternal(url);
+      go('waiting');
+      const before = card.target.accountId ? CA.pickAccount(app, card.target.accountId, null) : null;
+      const watch = !!(card.target.accountId || card.target.name);
+      card.poller = CA.createConnectPoller({
+        initialStatus: before ? before.status : (plan.kind === 'first' ? app.status : 'disconnected'),
+        pick: watch ? (fresh) => CA.pickAccount(fresh, card.target.accountId, card.target.name) : null,
+        fetchStatus: () => readApp(req.slug, { fresh: true }),
+        onChange: (phase, fresh) => {
+          if (fresh) { card.app = fresh; appStatusCache.set(req.slug, Promise.resolve(fresh)); }
+          if (phase === 'waiting' || phase === 'cancelled') return;
+          card.poller = null;
+          go(phase);                               // connected | timeout | failed
+        },
+      });
+      card.poller.start();
+    }
+
+    function stopPoll() {
+      if (card.poller) { card.poller.cancel(); card.poller = null; }
+    }
+
+    card.el.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-act]');
+      if (!b || !card.el.contains(b) || b.disabled) return;
+      const act = b.getAttribute('data-act');
+      if (act === 'connect') startConnect('connect');
+      else if (act === 'retry') { stopPoll(); startConnect('retry'); }
+      else if (act === 'continue') openConnect();
+      else if (act === 'key-help') { if (card.app && card.app.key_help_url) window.aanya.openExternal(card.app.key_help_url); }
+      else if (act === 'cancel') { stopPoll(); go('cancel'); }
+      else if (act === 'dismiss') { stopPoll(); go('dismiss'); }
+      else if (act === 'reopen') {
+        if (card.phase === 'waiting') { if (card.url) window.aanya.openExternal(card.url); }
+        else go('reopen');
+      } else if (act === 'continue-chat') {
+        const replying = [...state.streams.values()].some((st) => st.conversationId === state.currentId && !st.answered);
+        if (replying) { toast('aanya is still replying — try again in a moment.'); return; }
+        card.continued = true;
+        render();
+        sendMessage({ text: lib.continueText(req) });
+      }
+    });
+
+    render();
+
+    // A card shown from history opens already Connected when it is.
+    if (fromHistory) {
+      readApp(req.slug).then((app) => {
+        if (app && lib.isConnectedFor(app, req.account) && (card.phase === 'offer' || card.phase === 'dismissed')) {
+          card.app = app;
+          go('already');
+        }
+      }).catch(() => { /* stays an offer */ });
+    }
+    return card;
   }
 
   // ── Activity parse/render (ported) ───────────────────────────
@@ -2968,6 +3365,15 @@
 
   function parseActivityStep(text, taskId) {
     const raw = stripAnsi(text).replace(/\s+$/, '');
+    // "using app gmail: Gmail · Send email · Work" / "connect app gmail: Gmail"
+    const appLine = appCardsLib() ? appCardsLib().parseAppLine(raw) : null;
+    if (appLine) {
+      return {
+        kind: appLine.type === 'use' ? 'app-use' : 'app-connect',
+        name: '', args: '', icon: '', raw, app: appLine,
+        taskId: taskId || (raw.match(/┃\s*(t\d+)/) || [])[1] || null,
+      };
+    }
     const cleaned = raw
       .replace(/^\s*[→➜]\s*/, '')
       .replace(/^\s*┃\s*t\d+\s+[^\s]*\s+/, '')
@@ -3208,6 +3614,7 @@
   }
 
   function renderThoughtStep(step) {
+    if (step.app) return renderAppStep(step);
     const isTool = step.kind === 'tool' || step.kind === 'tool-done' || step.kind === 'tool-fail';
     const row = document.createElement(isTool ? 'details' : 'div');
     row.className = `thought-step kind-${step.kind}`;

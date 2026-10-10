@@ -223,7 +223,9 @@ const readApps = () => {
     subs: Array.from(document.querySelectorAll('#aanya-cx-list .cx-sub')).filter((e) => !e.hidden).map((e) => e.textContent),
     more: (() => { const w = document.getElementById('aanya-cx-more-wrap'); return !!w && !w.hidden; })(),
     empty: (document.querySelector('#aanya-cx-list .cx-empty') || {}).textContent || null,
-    inputs: Array.from(document.querySelectorAll('#aanya-connectors input, #aanya-connectors textarea')).map((i) => i.id),
+    inputs: Array.from(document.querySelectorAll('#aanya-connectors input, #aanya-connectors textarea')).map((i) => ({
+      id: i.id, type: i.type, nameField: i.classList.contains('cx-name-input'),
+    })),
     searchVisible: !document.getElementById('aanya-cx-search-wrap').hidden,
   };
 };
@@ -338,7 +340,11 @@ async function main() {
     check('no built-in connectors, and GET /connectors is never called', !stub.log.some((l) => /^GET \/connectors(\?|$)/.test(l)) &&
       !(await cdp.evaluate(() => !!document.querySelector('#aanya-connectors .cx-row'))), J(stub.log));
     check('search box visible', s.searchVisible);
-    check('the only input in the tab is the search box (never a key field)', J(s.inputs) === J(['aanya-cx-search']), J(s.inputs));
+    // Besides search, the only inputs allowed are account-name fields (a
+    // label the person picks, e.g. "Work") — never a key, secret or token.
+    check('only the search box and account-name fields are inputs (never a key field)',
+      s.inputs.filter((i) => i.id === 'aanya-cx-search').length === 1 &&
+      s.inputs.every((i) => i.id === 'aanya-cx-search' || (i.nameField && i.type === 'text')), J(s.inputs));
     check('description shown as a second line', s.cards[0].desc === 'Gmail for your work.', s.cards[0].desc);
     const px = s.cards.find((c) => c.slug === 'perplexity');
     check('a key app is labelled "Needs an API key"; sign-in apps are not', px && px.tag === 'Needs an API key' && s.cards[0].tag === null, J(px));

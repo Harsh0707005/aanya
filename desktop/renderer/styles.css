@@ -3422,3 +3422,67 @@ body:not(.dev-mode) .status-pill {
 }
 .modal .set-advanced[open] > summary::before { transform: rotate(90deg); }
 .modal .set-advanced > label:first-of-type { margin-top: 10px; }
+
+/* ── App work in the chat (renderer/app-cards.js + app.js) ─────────────
+   A "using app" step in the thoughts panel: small logo, **App**, the action,
+   a muted account chip. A "Connect X?" card under the answer. */
+.app-logo { display: inline-grid; place-items: center; flex-shrink: 0; color: var(--text-faint); }
+.app-logo img { display: block; object-fit: contain; }
+.thought-step.kind-app-use,
+.thought-step.kind-app-connect { align-items: center; font-family: var(--font-sans, inherit); }
+.thought-step .ts-app { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.thought-step .ts-app strong { color: var(--text); font-weight: 600; }
+.thought-step .ts-app-action { color: var(--text-dim); }
+.thought-step .ts-app-acct {
+  font-size: 11px; line-height: 1; color: var(--text-faint);
+  border: 1px solid var(--line); border-radius: 20px; padding: 2px 7px 3px; background: var(--panel-2);
+}
+.thought-step.kind-app-connect .ts-app-action { color: var(--warn); }
+
+.app-cards { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 2px; max-width: 520px; }
+.app-card {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--bg-elevated, var(--panel)); box-shadow: var(--shadow-sm, none);
+  animation: fade-in .25s var(--ease);
+}
+.app-card.is-connected { border-color: color-mix(in srgb, var(--success) 35%, var(--line)); }
+.app-card .ac-head { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.app-card .ac-head > .app-logo {
+  width: 40px; height: 40px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line);
+}
+.app-card .ac-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.app-card .ac-title { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; color: var(--text); }
+.app-card .ac-check { display: inline-grid; color: var(--success); }
+.app-card .ac-check svg { width: 15px; height: 15px; }
+.app-card .ac-sub { display: flex; align-items: center; gap: 7px; font-size: 12.5px; line-height: 1.45; color: var(--text-dim); }
+.app-card .ac-sub.is-error { color: var(--danger); }
+.app-card .ac-sub .spin {
+  width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--brand);
+  box-shadow: 0 0 0 0 var(--brand-line); animation: ping 1.5s ease-out infinite;
+}
+.app-card .ac-dev { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); }
+.app-card .ac-hint {
+  font-size: 12.5px; line-height: 1.5; color: var(--text-dim);
+  background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 10px; padding: 8px 10px;
+}
+.app-card .ac-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.app-card .ac-btn {
+  height: 30px; padding: 0 13px; border-radius: 9px; border: 1px solid var(--line-strong);
+  background: var(--panel); color: var(--text-dim); font-size: 12.5px; font-weight: 550;
+}
+.app-card .ac-btn:hover { background: var(--panel-2); color: var(--text); }
+.app-card .ac-btn.is-primary { border-color: var(--brand-line); background: var(--brand-soft); color: var(--brand-ink); }
+.app-card .ac-btn.is-primary:hover { background: color-mix(in srgb, var(--brand) 20%, transparent); color: var(--text); }
+.app-card .ac-link {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 2px;
+  font-size: 12px; color: var(--text-faint); text-decoration: underline; text-underline-offset: 2px;
+  text-decoration-color: var(--line-strong);
+}
+.app-card .ac-link:hover { color: var(--text-dim); }
+.app-card button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.app-card.is-collapsed {
+  flex-direction: row; align-items: center; gap: 6px; padding: 6px 10px;
+  background: transparent; box-shadow: none; border-style: dashed;
+}
+.app-card .ac-muted { font-size: 12px; color: var(--text-faint); }

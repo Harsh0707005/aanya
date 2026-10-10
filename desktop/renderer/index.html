@@ -366,6 +366,11 @@
   <script src="files-panel.js"></script>
   <script src="sidebars.js"></script>
   <script src="office.js"></script>
+  <!-- Pure helpers, no DOM: connectors-apps.js (app paging, connect poller;
+       shared by the Connectors tab and the chat's Connect cards) and
+       app-cards.js (app lines in the chat). Loaded before app.js. -->
+  <script src="connectors-apps.js"></script>
+  <script src="app-cards.js"></script>
   <script src="app.js"></script>
   <!-- monitors.js is a mount hook for another worker's widget. A missing or
        failing external script cannot abort app.js (already run) and carries
@@ -375,8 +380,6 @@
        as monitors.js: its own sidebar entry, its own surface, its own CSS).
        It loads after monitors.js because it slots its sidebar entry directly
        beneath the Monitors one. -->
-  <!-- connectors-apps.js: pure helpers for the Apps (Composio) section. -->
-  <script src="connectors-apps.js"></script>
   <script src="connectors.js"></script>
   <!-- learn.js: the "Teach aanya" (learn mode) surface — same self-contained pattern. -->
   <script src="learn.js"></script>

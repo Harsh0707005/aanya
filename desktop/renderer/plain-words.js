@@ -61,6 +61,7 @@
     composio_search_tools: 'Looking up the right app action…',
     composio_get_tool_schemas: 'Checking what the app needs…',
     composio_manage_connections: 'Connecting your app…',
+    app_accounts: 'Connecting your app…',
     composio_multi_execute_tool: 'Working in your apps…',
     composio_remote_bash_tool: 'Working through the results…',
     composio_remote_workbench: 'Working through the results…',

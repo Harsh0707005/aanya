@@ -38,6 +38,18 @@ function humanizeError(raw) {
   return GENERIC_ERROR;
 }
 
+// A 400 or 409 from aanya's own routes carries a sentence written for people
+// ("You already have an account named Work. Pick another name."), so it is
+// shown as it is. Anything that looks like machine output is not.
+function plainDetail(status, data) {
+  if (status !== 400 && status !== 409) return '';
+  const d = data && typeof data.detail === 'string' ? data.detail.trim() : '';
+  if (!d || d.length > 200) return '';
+  if (/traceback|exception|error:|[{}<>\[\]]|\bat \S+\.(js|py)\b|^\w+_\w+$/i.test(d)) return '';
+  if (!/[a-z]/.test(d) || !/[.!?]$/.test(d)) return '';
+  return d;
+}
+
 function headerValue(res, name) {
   try {
     const h = res && res.headers;
@@ -253,7 +265,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
       throw new ApiError({
         kind: 'http',
         status: res.status,
-        message: humanizeError(String(raw)),
+        message: plainDetail(res.status, data) || humanizeError(String(raw)),
         raw: String(raw),
       });
     }

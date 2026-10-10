@@ -144,6 +144,7 @@ function harness(answers, opts = {}) {
   const clearT = (h) => { queue = queue.filter((x) => x !== h); };
   const poller = A.createConnectPoller({
     initialStatus: opts.initialStatus,
+    pick: opts.pick,
     intervalMs: 3000,
     timeoutMs: opts.timeoutMs || 300000,
     setTimeout: setT,
@@ -244,6 +245,9 @@ function testWindowing() {
   assert.strictEqual(A.chunkPinned(['c'], { busy: { c: 'connect' } }), true);
   assert.strictEqual(A.chunkPinned(['c'], { focused: 'c' }), true);
   assert.strictEqual(A.chunkPinned(['c'], {}), false);
+  assert.strictEqual(A.chunkPinned(['c'], { editing: 'c' }), true, 'renaming an account pins its chunk');
+  assert.strictEqual(A.chunkPinned(['c'], { flows: { c: { phase: 'naming' } } }), true, 'naming a new account pins it');
+  assert.strictEqual(A.chunkPinned(['c'], { flows: { c: { phase: 'keyhint' } } }), true);
   // A blank chunk's height: rows x measured row height + gaps; a first guess before any measure.
   assert.strictEqual(A.estimateHeight(30, 3, 120, 12), 10 * 120 + 9 * 12);
   assert.strictEqual(A.estimateHeight(31, 3, 120, 12), 11 * 120 + 10 * 12);
@@ -257,6 +261,138 @@ function testWindowing() {
   pass('windowing: chunks, pinned chunks, blank heights');
 }
 
+function testAccounts() {
+  // normalize: oldest first, de-duped by id, unknown status → pending, max default 10.
+  const app = A.normalizeApp({
+    slug: 'gmail', name: 'Gmail', status: 'connected', max_accounts: 3,
+    accounts: [
+      { id: 'a1', name: 'Work', status: 'connected' },
+      { id: 'a2', name: 'Personal', status: 'expired' },
+      { id: 'a1', name: 'dup', status: 'failed' },
+      { name: 'no id' },
+      { id: 'a3', name: '', status: 'weird' },
+    ],
+  });
+  assert.deepStrictEqual(app.accounts, [
+    { id: 'a1', name: 'Work', status: 'connected' },
+    { id: 'a2', name: 'Personal', status: 'expired' },
+    { id: 'a3', name: 'Account', status: 'pending' },
+  ]);
+  assert.strictEqual(app.max_accounts, 3);
+  assert.strictEqual(A.normalizeApp({ slug: 'x' }).max_accounts, A.MAX_ACCOUNTS);
+  assert.deepStrictEqual(A.normalizeApp({ slug: 'x' }).accounts, []);
+
+  // status words for an account row
+  assert.strictEqual(A.accountStatusInfo('connected').label, 'Connected');
+  assert.strictEqual(A.accountStatusInfo('pending').label, 'Waiting for you');
+  assert.strictEqual(A.accountStatusInfo('expired').label, 'Expired');
+  assert.strictEqual(A.accountStatusInfo('failed').label, 'Didn\u2019t connect');
+  assert.strictEqual(A.accountStatusInfo('nonsense').label, 'Waiting for you');
+
+  // which actions a row gets
+  assert.deepStrictEqual(A.accountActions({ status: 'connected' }), ['rename', 'disconnect']);
+  for (const st of ['expired', 'failed', 'pending']) {
+    assert.deepStrictEqual(A.accountActions({ status: st }), ['rename', 'reconnect', 'disconnect'], st);
+  }
+
+  // the app's status is the best of its accounts
+  assert.strictEqual(A.bestStatus([{ status: 'failed' }, { status: 'expired' }]), 'expired');
+  assert.strictEqual(A.bestStatus([{ status: 'pending' }, { status: 'connected' }]), 'connected');
+  assert.strictEqual(A.bestStatus([]), 'disconnected');
+
+  // "Add another account": only with one or more accounts, and below the max
+  assert.strictEqual(A.canAddAccount({ accounts: [] }), false);
+  assert.strictEqual(A.canAddAccount(app), false, '3 of max 3');
+  assert.strictEqual(A.canAddAccount(Object.assign({}, app, { max_accounts: 10 })), true);
+
+  // name validation mirrors the server: 1-40 of letters, numbers, spaces and . @ ' & + - _
+  const v = A.validateAccountName;
+  assert.deepStrictEqual(v('  Work   Mail ', []), { ok: true, name: 'Work Mail' });
+  for (const ok of ["O'Brien & Co.", 'me@work.com', 'Team_2-B+', 'José', '工作', 'a'.repeat(40)]) {
+    assert.strictEqual(v(ok, []).ok, true, ok);
+  }
+  for (const bad of ['', '   ', 'a'.repeat(41), 'bad/name', 'semi;colon', 'tab\there? no', '<b>', 'emoji 😀']) {
+    const r = v(bad, []);
+    assert.strictEqual(r.ok, false, bad);
+    assert.ok(r.error && !/\b(400|409|regex|invalid)\b/i.test(r.error), 'plain sentence: ' + r.error);
+  }
+  assert.strictEqual(v('work', app.accounts).ok, false, 'taken, case-insensitive');
+  assert.ok(/already have an account named Work/.test(v('WORK', app.accounts).error));
+  assert.strictEqual(v('Work', app.accounts, 'a1').ok, true, 'a rename may keep its own name');
+  assert.strictEqual(v('Personal', app.accounts, 'a1').ok, false, '...but not take another one');
+
+  // picking the polled account out of a refreshed app: id first, then name
+  const fresh = A.normalizeApp({ slug: 'gmail', accounts: [
+    { id: 'a1', name: 'Work', status: 'connected' }, { id: 'n9', name: 'Side', status: 'pending' }] });
+  assert.strictEqual(A.pickAccount(fresh, 'n9', 'Other').id, 'n9');
+  assert.strictEqual(A.pickAccount(fresh, 'missing', 'side').id, 'n9', 'falls back to the name');
+  assert.strictEqual(A.pickAccount(fresh, 'missing', 'nope'), null);
+  assert.strictEqual(A.pickAccount(fresh, null, null), null);
+  assert.strictEqual(A.pickAccount({}, 'x', 'y'), null);
+
+  // the POST /connect body
+  assert.deepStrictEqual(A.connectBody({ mode: 'first' }), {});
+  assert.deepStrictEqual(A.connectBody(null), {});
+  assert.deepStrictEqual(A.connectBody({ mode: 'new', name: 'Work' }), { name: 'Work' });
+  assert.deepStrictEqual(A.connectBody({ mode: 'reconnect', accountId: 'a2', name: 'Personal' }), { account_id: 'a2' });
+
+  // local updates after disconnect / rename
+  const less = A.withoutAccount(app, 'a1');
+  assert.deepStrictEqual(less.accounts.map((a) => a.id), ['a2', 'a3']);
+  assert.strictEqual(less.status, 'pending');
+  assert.strictEqual(A.withoutAccount(less, 'a2').status, 'pending');
+  assert.strictEqual(A.withoutAccount(A.withoutAccount(less, 'a2'), 'a3').status, 'disconnected');
+  assert.strictEqual(app.accounts.length, 3, 'withoutAccount does not mutate');
+  const renamed = A.withAccountName(app, 'a2', 'Home');
+  assert.strictEqual(renamed.accounts[1].name, 'Home');
+  assert.strictEqual(app.accounts[1].name, 'Personal');
+
+  // the sidebar badge: accounts that are expired or failed, across apps
+  assert.strictEqual(A.needsAttention([app, A.normalizeApp({ slug: 'y', accounts: [{ id: 'b', name: 'B', status: 'failed' }] })]), 2);
+  assert.strictEqual(A.needsAttention([]), 0);
+
+  assert.strictEqual(A.accountPath('gmail', 'ac 1', 'rename'), '/connectors/apps/gmail/accounts/ac%201/rename');
+  pass('accounts: normalize / status words / row actions / name rules / pick / body / badge');
+}
+
+async function testAccountPoller() {
+  // Adding "Side" next to a connected "Work": the app reads connected the whole
+  // time, so the poller must watch the NEW account, not the app.
+  const work = { id: 'a1', name: 'Work', status: 'connected' };
+  const pick = (app) => A.pickAccount(app, 'n9', 'Side');
+  let h = harness([
+    { status: 'connected', accounts: [work] },
+    { status: 'connected', accounts: [work, { id: 'n9', name: 'Side', status: 'pending' }] },
+    { status: 'connected', accounts: [work, { id: 'n9', name: 'Side', status: 'connected' }] },
+  ], { initialStatus: 'disconnected', pick });
+  h.poller.start();
+  await h.advance(3000);
+  assert.strictEqual(h.poller.phase(), 'waiting', 'account not there yet → keep waiting');
+  await h.advance(3000);
+  assert.strictEqual(h.poller.phase(), 'waiting');
+  await h.advance(3000);
+  assert.strictEqual(h.poller.phase(), 'connected');
+
+  // Reconnecting a failed account keeps waiting through its old 'failed'.
+  h = harness([
+    { status: 'connected', accounts: [work, { id: 'a2', name: 'P', status: 'failed' }] },
+    { status: 'connected', accounts: [work, { id: 'a2', name: 'P', status: 'connected' }] },
+  ], { initialStatus: 'failed', pick: (app) => A.pickAccount(app, 'a2', 'P') });
+  h.poller.start();
+  await h.advance(3000);
+  assert.strictEqual(h.poller.phase(), 'waiting');
+  await h.advance(3000);
+  assert.strictEqual(h.poller.phase(), 'connected');
+
+  // A new account that fails is final.
+  h = harness([{ status: 'connected', accounts: [work, { id: 'n9', name: 'Side', status: 'failed' }] }],
+    { initialStatus: 'disconnected', pick });
+  h.poller.start();
+  await h.advance(3000);
+  assert.strictEqual(h.poller.phase(), 'failed');
+  pass('connect poller watches the account being connected');
+}
+
 (async () => {
   testStatus();
   testWindowing();
@@ -265,6 +401,8 @@ function testWindowing() {
   testMergeAndPaths();
   testLatest();
   testKeyApps();
+  testAccounts();
   await testPoller();
+  await testAccountPoller();
   console.log('test-connectors-apps: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

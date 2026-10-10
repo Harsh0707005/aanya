@@ -38,6 +38,22 @@ async function failure(api, path = '/x') {
 }
 
 async function main() {
+  // A 400 / 409 sentence from aanya's own routes reaches the screen as written;
+  // machine-looking detail still becomes the plain generic line.
+  {
+    let e = await failure(client(fakeResponse(409, { detail: 'You already have an account named Work. Pick another name.' })).api);
+    assert.strictEqual(e.message, 'You already have an account named Work. Pick another name.');
+    assert.strictEqual(e.status, 409);
+    e = await failure(client(fakeResponse(400, { detail: 'Use up to 40 letters, numbers or spaces for the name.' })).api);
+    assert.strictEqual(e.message, 'Use up to 40 letters, numbers or spaces for the name.');
+    for (const detail of ['Traceback (most recent call last): KeyError', 'malformed body', '{"x":1}', 'x'.repeat(250) + '.']) {
+      e = await failure(client(fakeResponse(400, { detail })).api);
+      assert.notStrictEqual(e.message, detail, detail.slice(0, 30));
+    }
+    e = await failure(client(fakeResponse(500, { detail: 'Something broke here.' })).api);
+    assert.notStrictEqual(e.message, 'Something broke here.');
+  }
+
   // rate limit 429 → busy message with Retry-After, never locked
   {
     const { api, authState } = client(

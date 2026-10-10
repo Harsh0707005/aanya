@@ -14,12 +14,14 @@
  *        page one starts with the user's connected / pending / expired apps.
  *        next_cursor is an offset string ("50", "100"), passed back as cursor.
  *   GET  /connectors/apps/{slug}                   → one app
- *   POST /connectors/apps/{slug}/connect            → { slug, redirect_url }
- *   POST /connectors/apps/{slug}/disconnect         → { slug, removed }
+ *   POST /connectors/apps/{slug}/connect            {name?|account_id?} → { slug, redirect_url, name, account_id }
+ *   POST /connectors/apps/{slug}/disconnect         {account_id?} → { slug, removed }
+ *   POST /connectors/apps/{slug}/accounts/{id}/rename {name} → { slug, account_id, name }
  *        Optional kind=sign_in|api_key narrows the list.
  *   app = { slug, name, logo, description, category,
  *           status: connected|disconnected|pending|expired|failed,
- *           connect: sign_in|api_key, connect_hint, key_help_url }
+ *           connect: sign_in|api_key, connect_hint, key_help_url,
+ *           accounts: [{ id, name, status }] (oldest first), max_accounts }
  */
 (function (root) {
   'use strict';
@@ -107,7 +109,120 @@
       connect_hint: a.connect_hint ? String(a.connect_hint).trim() : null,
       key_help_url: safeHttpsUrl(a.key_help_url),
       no_auth: !!a.no_auth,
+      accounts: normalizeAccounts(a.accounts),
+      max_accounts: a.max_accounts > 0 ? Math.floor(a.max_accounts) : MAX_ACCOUNTS,
     };
+  }
+
+  // ── accounts ──────────────────────────────────────────────────────────
+  // An app can hold several accounts, each under a name the person chose
+  // ("Work", "Personal"). Oldest first, as the server sends them.
+
+  var MAX_ACCOUNTS = 10;
+  var NAME_MAX = 40;
+  // Mirrors the server: 1-40 characters of letters, numbers, spaces and . @ ' & + - _
+  var NAME_RE = /^[\p{L}\p{N} .@'&+\-_]+$/u;
+  var ACCOUNT_STATUS = { connected: true, pending: true, expired: true, failed: true };
+  var REDO = { pending: true, expired: true, failed: true };
+  var BEST = ['connected', 'pending', 'expired', 'failed'];
+
+  function normalizeAccounts(list) {
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < (Array.isArray(list) ? list.length : 0); i++) {
+      var a = list[i];
+      if (!a || typeof a !== 'object') continue;
+      var id = String(a.id || '').trim();
+      if (!id || seen[id]) continue;
+      seen[id] = true;
+      var st = String(a.status || '').toLowerCase();
+      out.push({ id: id, name: String(a.name || '').trim() || 'Account', status: ACCOUNT_STATUS[st] ? st : 'pending' });
+    }
+    return out;
+  }
+
+  // An account's pill: Connected / Waiting for you / Expired / Didn't connect.
+  function accountStatusInfo(status) { return appStatusInfo(ACCOUNT_STATUS[status] ? status : 'pending'); }
+
+  // What a row offers: always Rename and Disconnect; Reconnect when it is
+  // expired, failed or never finished.
+  function accountActions(account) {
+    var out = ['rename'];
+    if (account && REDO[account.status]) out.push('reconnect');
+    out.push('disconnect');
+    return out;
+  }
+
+  // The app's own status is the best of its accounts.
+  function bestStatus(accounts) {
+    for (var b = 0; b < BEST.length; b++) {
+      for (var i = 0; i < (accounts || []).length; i++) if (accounts[i].status === BEST[b]) return BEST[b];
+    }
+    return 'disconnected';
+  }
+
+  function canAddAccount(app) {
+    var n = app && app.accounts ? app.accounts.length : 0;
+    return n > 0 && n < ((app && app.max_accounts) || MAX_ACCOUNTS);
+  }
+
+  // Check a name the way the server will, plus "already used on this app"
+  // (case-insensitive; `exceptId` lets a rename keep its own name). Returns
+  // { ok, name } or { ok:false, error } with a sentence written for people.
+  function validateAccountName(raw, accounts, exceptId) {
+    var name = String(raw === null || raw === undefined ? '' : raw).replace(/\s+/g, ' ').trim();
+    if (!name) return { ok: false, error: 'Give this account a name, like Work or Personal.' };
+    if (name.length > NAME_MAX) return { ok: false, error: 'Keep the name to ' + NAME_MAX + ' characters or fewer.' };
+    if (!NAME_RE.test(name)) {
+      return { ok: false, error: 'Use letters, numbers, spaces and . @ \' & + - _ only.' };
+    }
+    var lower = name.toLowerCase();
+    for (var i = 0; i < (accounts || []).length; i++) {
+      var a = accounts[i];
+      if (a.id !== exceptId && String(a.name).toLowerCase() === lower) {
+        return { ok: false, error: 'You already have an account named ' + a.name + '. Pick another name.' };
+      }
+    }
+    return { ok: true, name: name };
+  }
+
+  // The account being connected, out of a freshly polled app: by id, else by name.
+  function pickAccount(app, accountId, name) {
+    var list = (app && app.accounts) || [];
+    var i;
+    if (accountId) for (i = 0; i < list.length; i++) if (list[i].id === accountId) return list[i];
+    if (name) {
+      var lower = String(name).toLowerCase();
+      for (i = 0; i < list.length; i++) if (String(list[i].name).toLowerCase() === lower) return list[i];
+    }
+    return null;
+  }
+
+  // The POST /connect body for what is being connected.
+  function connectBody(target) {
+    if (target && target.accountId && target.mode === 'reconnect') return { account_id: target.accountId };
+    if (target && target.name) return { name: target.name };
+    return {};
+  }
+
+  function withoutAccount(app, accountId) {
+    var accounts = (app.accounts || []).filter(function (a) { return a.id !== accountId; });
+    return Object.assign({}, app, { accounts: accounts, status: bestStatus(accounts) });
+  }
+
+  function withAccountName(app, accountId, name) {
+    var accounts = (app.accounts || []).map(function (a) { return a.id === accountId ? Object.assign({}, a, { name: name }) : a; });
+    return Object.assign({}, app, { accounts: accounts });
+  }
+
+  // Accounts that need the person: expired or failed.
+  function needsAttention(apps) {
+    var n = 0;
+    for (var i = 0; i < (apps || []).length; i++) {
+      var acc = (apps[i] && apps[i].accounts) || [];
+      for (var j = 0; j < acc.length; j++) if (acc[j].status === 'expired' || acc[j].status === 'failed') n++;
+    }
+    return n;
   }
 
   // GET /connectors/apps → { configured, apps, nextCursor }. Anything that is
@@ -201,16 +316,17 @@
     return out;
   }
 
-  // A chunk must stay rendered while one of its cards is mid-connect, waiting
-  // on a Disconnect confirmation, busy, or holds keyboard focus — emptying it
-  // would throw away what the user is doing.
+  // A chunk must stay rendered while one of its cards is mid-connect (incl.
+  // naming a new account or reading a key hint), waiting on a Disconnect
+  // confirmation, renaming an account, busy, or holds keyboard focus —
+  // emptying it would throw away what the user is doing.
   function chunkPinned(slugs, ctx) {
     var c = ctx || {};
     for (var i = 0; i < slugs.length; i++) {
       var s = slugs[i];
       var f = c.flows && c.flows[s];
       if (f && f.phase && f.phase !== 'idle') return true;
-      if (c.confirm === s || (c.busy && c.busy[s]) || c.focused === s) return true;
+      if (c.confirm === s || (c.busy && c.busy[s]) || c.focused === s || c.editing === s) return true;
     }
     return false;
   }
@@ -243,6 +359,10 @@
     return '/connectors/apps/' + encodeURIComponent(String(slug)) + (action ? '/' + action : '');
   }
 
+  function accountPath(slug, accountId, action) {
+    return appPath(slug, 'accounts/' + encodeURIComponent(String(accountId)) + (action ? '/' + action : ''));
+  }
+
   // Only the newest search may paint: typing "gm", "gma", "gmail" sends three
   // requests and the answers can come back in any order.
   function createLatest() {
@@ -268,6 +388,9 @@
     var clearT = opts.clearTimeout || clearTimeout;
     var now = opts.now || function () { return Date.now(); };
     var initial = statusKey(opts.initialStatus);
+    // Which status to watch in a polled app: the app's own (default), or one
+    // account's — `pick(app)` returns { status } or null (not there yet).
+    var pick = opts.pick || function (app) { return app; };
 
     var phase = 'idle';
     var timer = null;
@@ -297,7 +420,8 @@
       p.then(function (app) {
         inFlight = false;
         if (phase !== 'waiting') return;
-        var k = statusKey(app && app.status);
+        var watched = app ? pick(app) : null;
+        var k = watched ? statusKey(watched.status) : 'pending';
         if (k === 'connected') { finish('connected', app); return; }
         if (k === 'failed' && initial !== 'failed') { finish('failed', app); return; }
         if (now() - startedAt >= timeout) { finish('timeout', app); return; }
@@ -344,11 +468,24 @@
     replaceApp: replaceApp,
     appsPath: appsPath,
     appPath: appPath,
+    accountPath: accountPath,
     createLatest: createLatest,
     createConnectPoller: createConnectPoller,
     chunkSlugs: chunkSlugs,
     chunkPinned: chunkPinned,
     estimateHeight: estimateHeight,
+    MAX_ACCOUNTS: MAX_ACCOUNTS,
+    normalizeAccounts: normalizeAccounts,
+    accountStatusInfo: accountStatusInfo,
+    accountActions: accountActions,
+    bestStatus: bestStatus,
+    canAddAccount: canAddAccount,
+    validateAccountName: validateAccountName,
+    pickAccount: pickAccount,
+    connectBody: connectBody,
+    withoutAccount: withoutAccount,
+    withAccountName: withAccountName,
+    needsAttention: needsAttention,
     WINDOW: WINDOW,
   };
   root.AanyaConnectorApps = api;
