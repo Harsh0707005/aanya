@@ -239,7 +239,38 @@ function testWordCapAloneNeverClipsMidWord() {
   pass('summarize: word-cap-only overflow drops whole words, never clips mid-word; already-fitting text is kept verbatim');
 }
 
+function testFriendlyErrors() {
+  const F = C.friendlyError;
+  const all = [
+    F('transcribe', new Error('/transcribe 500: Traceback (most recent call last) …')),
+    F('ask', new Error('/ask/stream 502: <html>Bad Gateway</html>')),
+    F('ask', Object.assign(new Error('not signed in (brain returned 401)'), { code: 'AUTH' })),
+    F('ask', Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } })),
+    F('ask', Object.assign(new Error('This operation was aborted'), { name: 'AbortError' })),
+    F('speak', 500),
+    F('speak', new Error('socket hang up')),
+    F('speak'),
+    F('ask', new Error('/ask 429: slow down')),
+    F('ask', 403),
+  ];
+  for (const t of all) {
+    assert.ok(t && t.length <= C.MAX_CHARS, `fits the notch: "${t}"`);
+    assert.ok(!/\/(transcribe|ask|speak)|\b[1-5]\d\d\b|fetch failed|Error|Traceback|html/i.test(t),
+      `no paths, codes or exception text: "${t}"`);
+  }
+  assert.strictEqual(F('ask', { code: 'AUTH' }), C.ERROR_TEXT.signedOut);
+  assert.strictEqual(F('ask', 403), C.ERROR_TEXT.signedOut);
+  assert.strictEqual(F('ask', new Error('/ask 429: x')), C.ERROR_TEXT.busy);
+  assert.strictEqual(F('ask', new TypeError('fetch failed')), C.ERROR_TEXT.offline);
+  assert.strictEqual(F('ask', { name: 'AbortError' }), C.ERROR_TEXT.timeout);
+  assert.strictEqual(F('transcribe', new Error('/transcribe 500: boom')), C.ERROR_TEXT.transcribe);
+  assert.strictEqual(F('speak', 500), C.ERROR_TEXT.speak);
+  assert.strictEqual(F('ask', new Error('brain error')), C.ERROR_TEXT.ask);
+  pass('friendlyError: every voice failure becomes a short plain line, never a status code or stack');
+}
+
 testConstants();
+testFriendlyErrors();
 testEmptyish();
 testLongAnswerIsShortSingleLine();
 testNeverExceedsBudgetForAnyInput();

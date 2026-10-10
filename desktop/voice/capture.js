@@ -33,12 +33,19 @@ let playingAudio = null;
 let playUrl = null;
 let micStarting = false;
 
-function reportError(err) {
+/**
+ * Report a failure to main. `source` separates the microphone from playback:
+ * audio.play() rejects with NotAllowedError under an autoplay policy, and that
+ * must never be read as "microphone access denied".
+ */
+function reportError(err, source) {
   const name = (err && err.name) || '';
   const msg = (err && err.message) || String(err || 'unknown error');
   let human = msg;
   let code = name || 'error';
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+  if (source === 'playback') {
+    code = 'PLAYBACK';
+  } else if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
     human = 'Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.';
     code = 'NotAllowedError';
   } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
@@ -164,13 +171,13 @@ function playWav(payload) {
     const p = audio.play();
     if (p && typeof p.catch === 'function') {
       p.catch((err) => {
-        reportError(err);
+        reportError(err, 'playback');
         stopPlayback();
         if (window.aanyaVoice) window.aanyaVoice.reportPlaybackEnded(false);
       });
     }
   } catch (err) {
-    reportError(err);
+    reportError(err, 'playback');
     if (window.aanyaVoice) window.aanyaVoice.reportPlaybackEnded(false);
   }
 }

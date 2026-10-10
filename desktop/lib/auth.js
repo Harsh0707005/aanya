@@ -9,6 +9,7 @@
  * app into auth-failed (that would block the next login attempt).
  */
 
+const crypto = require('crypto');
 const { humanizeError, ApiError } = require('./api');
 
 /** Opened externally for users who don't have an account yet. No signup form in-app. */
@@ -21,6 +22,19 @@ const PROTOCOL_SCHEME = 'aanya';
 // with no user-facing override.
 const LIVE_SERVER_DEFAULT = 'https://api.doitaanya.com';
 
+/**
+ * Every /auth/* call gives up after this long. A captive portal or a dead
+ * route must not keep the app on a blank window waiting for sign-in status.
+ */
+const AUTH_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a browser sign-in started from this app stays claimable by an
+ * `aanya://auth?…&state=…` link. Long enough to make an account; short
+ * enough that an old state can't be replayed later.
+ */
+const BROWSER_SIGNIN_TTL_MS = 30 * 60 * 1000;
+
 function createAuthManager({
   getServerUrl,
   getLegacyToken,
@@ -29,8 +43,12 @@ function createAuthManager({
   authState,
   onChanged,
   fetchImpl,
+  timeoutMs = AUTH_FETCH_TIMEOUT_MS,
+  now = () => Date.now(),
 }) {
   const doFetch = fetchImpl || globalThis.fetch;
+  /** state → expiresAt for browser sign-ins this app started. */
+  const pendingBrowserSignIns = new Map();
 
   function dataPath() {
     return typeof userDataPath === 'function' ? userDataPath() : userDataPath;
@@ -90,27 +108,38 @@ function createAuthManager({
     const url = _base() + path;
     const headers = { Accept: 'application/json' };
     if (token) headers.Authorization = `Bearer ${token}`;
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
     const init = { method, headers };
+    if (ac) init.signal = ac.signal;
     if (body !== null && body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
-
-    let res;
-    try {
-      res = await doFetch(url, init);
-    } catch (err) {
+    const timer = ac && timeoutMs > 0
+      ? setTimeout(() => { try { ac.abort(); } catch { /* ignore */ } }, timeoutMs)
+      : null;
+    const unreachable = (err) => {
       const msg = err && err.message ? err.message : String(err);
       const error = new ApiError({
         kind: 'unreachable',
-        message: `Couldn't reach aanya at ${_base() || '(no server URL)'}. Check your connection and try again.`,
+        message: "Couldn't reach aanya. Check your internet connection and try again.",
         raw: msg,
       });
       error.attemptFailed = false;
-      throw error;
+      return error;
+    };
+
+    let res;
+    let text;
+    try {
+      res = await doFetch(url, init);
+      text = await res.text();
+    } catch (err) {
+      throw unreachable(err);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
 
-    const text = await res.text();
     let data = null;
     if (text) {
       try {
@@ -188,6 +217,16 @@ function createAuthManager({
     if (mode === 'session') mode = 'none';
   }
 
+  function _keepStoredSession(stored) {
+    sessionToken = stored.token;
+    user = stored.user || null;
+    expiresAt = stored.expiresAt || null;
+    persisted = stored.persisted !== false;
+    mode = 'session';
+    reachable = false;
+    return status();
+  }
+
   async function resolve() {
     reachable = true;
     const stored = session.load(dataPath());
@@ -208,35 +247,20 @@ function createAuthManager({
           return status();
         }
         if (st === 401 || st === 403) {
+          // The ONLY answers that mean "this session is over".
           session.clear(dataPath());
           _clearSessionState();
           // fall through to legacy
-        } else if (st >= 500) {
-          // Server-side outage — keep the session, mark unreachable.
-          sessionToken = stored.token;
-          user = stored.user || null;
-          expiresAt = stored.expiresAt || null;
-          persisted = stored.persisted !== false;
-          mode = 'session';
-          reachable = false;
-          return status();
         } else {
-          // Other HTTP (404 endpoint missing, etc.): treat as dead session.
-          session.clear(dataPath());
-          _clearSessionState();
+          // Anything else — 5xx, 429 rate limit, 404, a captive portal's HTML
+          // page, a 200 without a user — says nothing about the session
+          // itself. Keep it, mark unreachable; the UI offers a retry and a
+          // later resolve() decides.
+          return _keepStoredSession(stored);
         }
       } catch (err) {
-        if (err && err.kind === 'unreachable') {
-          sessionToken = stored.token;
-          user = stored.user || null;
-          expiresAt = stored.expiresAt || null;
-          persisted = stored.persisted !== false;
-          mode = 'session';
-          reachable = false;
-          return status();
-        }
-        session.clear(dataPath());
-        _clearSessionState();
+        // Network failure, timeout, or anything unexpected: same reasoning.
+        return _keepStoredSession(stored);
       }
     }
 
@@ -363,11 +387,36 @@ function createAuthManager({
   }
 
   /**
-   * Deep-link handoff: validate token via whoami BEFORE persisting.
-   * @param {string} token
-   * @param {{ source?: string }} [_opts]
+   * Start a sign-in in the browser. Returns a one-time `state` to put in the
+   * URL the app opens; the website hands it back in the deep link
+   * (`aanya://auth?token=…&state=…`), which is how a link this app asked for
+   * is told apart from a link any web page could open.
    */
-  async function applyToken(token, _opts = {}) {
+  function beginBrowserSignIn() {
+    const t = now();
+    for (const [st, exp] of pendingBrowserSignIns) {
+      if (exp <= t) pendingBrowserSignIns.delete(st);
+    }
+    const state = crypto.randomBytes(24).toString('base64url');
+    pendingBrowserSignIns.set(state, t + BROWSER_SIGNIN_TTL_MS);
+    return state;
+  }
+
+  /** One-shot: true only for an unexpired state this app issued. */
+  function consumeBrowserSignIn(state) {
+    const st = String(state || '');
+    if (!st || !pendingBrowserSignIns.has(st)) return false;
+    const exp = pendingBrowserSignIns.get(st);
+    pendingBrowserSignIns.delete(st);
+    return exp > now();
+  }
+
+  /**
+   * Validate a handed-off token via whoami WITHOUT signing in with it.
+   * Lets the caller see whose account it is (and ask) before switching.
+   * @returns {Promise<{ user: object, expiresAt: string|null }>}
+   */
+  async function inspectToken(token) {
     const t = String(token || '').trim();
     if (!t || t.length < 8) {
       const err = new ApiError({
@@ -403,21 +452,29 @@ function createAuthManager({
       });
       throw err;
     }
+    return { user: data.user, expiresAt: (data.session && data.session.expires_at) || null };
+  }
 
-    const saveResult = session.save(dataPath(), {
-      token: t,
-      user: data.user,
-      expiresAt: (data.session && data.session.expires_at) || null,
-    });
-
-    _acceptSession({
-      token: t,
-      user: data.user,
-      expiresAt: (data.session && data.session.expires_at) || null,
-      persisted: saveResult.persisted,
-    });
+  /** Sign in with a token inspectToken() already validated. */
+  function acceptToken(token, info) {
+    const t = String(token || '').trim();
+    const u = (info && info.user) || null;
+    const exp = (info && info.expiresAt) || null;
+    const saveResult = session.save(dataPath(), { token: t, user: u, expiresAt: exp });
+    _acceptSession({ token: t, user: u, expiresAt: exp, persisted: saveResult.persisted });
     emit();
-    return { ok: true, user: data.user };
+    return { ok: true, user: u };
+  }
+
+  /**
+   * Validate then sign in (no confirmation). Callers handling a deep link
+   * should use inspectToken + acceptToken so the user can be asked first.
+   * @param {string} token
+   * @param {{ source?: string }} [_opts]
+   */
+  async function applyToken(token, _opts = {}) {
+    const info = await inspectToken(token);
+    return acceptToken(token, info);
   }
 
   /** Invalidate a dead session token (401 while mode==='session'). */
@@ -441,10 +498,39 @@ function createAuthManager({
     login,
     logout,
     applyToken,
+    inspectToken,
+    acceptToken,
+    beginBrowserSignIn,
+    consumeBrowserSignIn,
     clearSessionIfSession,
     getSessionToken,
     effectiveToken,
   };
+}
+
+/**
+ * Parse `aanya://auth?token=…[&state=…]`. Returns { token, state } (state is
+ * '' when absent) or null if this isn't an auth handoff URL.
+ */
+function parseAuthDeepLinkParams(urlString) {
+  const token = parseAuthDeepLink(urlString);
+  if (token === null) return null;
+  let state = '';
+  try {
+    state = String(new URL(urlString).searchParams.get('state') || '').trim();
+  } catch {
+    state = '';
+  }
+  return { token, state };
+}
+
+/** Same account? Compares ids when both have one, else emails. */
+function sameAccount(a, b) {
+  if (!a || !b) return false;
+  if (a.id != null && b.id != null) return String(a.id) === String(b.id);
+  const ea = String(a.email || '').trim().toLowerCase();
+  const eb = String(b.email || '').trim().toLowerCase();
+  return !!ea && ea === eb;
 }
 
 /**
@@ -472,6 +558,10 @@ function parseAuthDeepLink(urlString) {
 module.exports = {
   createAuthManager,
   parseAuthDeepLink,
+  parseAuthDeepLinkParams,
+  sameAccount,
+  AUTH_FETCH_TIMEOUT_MS,
+  BROWSER_SIGNIN_TTL_MS,
   WEBSITE_SIGNUP_URL,
   PROTOCOL_SCHEME,
   LIVE_SERVER_DEFAULT,

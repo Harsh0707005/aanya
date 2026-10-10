@@ -9,8 +9,15 @@
  * itself is not resized per phase.
  *
  * When enabled, starts the built-in voice engine (mic + wake + brain).
- * The Python socket relay stays as a secondary event source for users who
- * also run aanya-voice; the built-in engine is authoritative when running.
+ * The Python socket relay is a developer-only secondary event source for
+ * people who also run aanya-voice from the repo (opts.useRelay); packaged
+ * builds never start it. The built-in engine is authoritative when running.
+ *
+ * The engine runs only while signed in (opts.getAuth), and restarts when the
+ * token changes so it never talks to the brain as a stale or previous user.
+ * Before it opens the mic, macOS microphone permission is checked in the
+ * main process (and asked for once); a denial stops it and calls
+ * opts.onMicDenied instead of retrying a mic that cannot open.
  */
 
 const path = require('path');
@@ -39,21 +46,70 @@ const ACTIVE_PHASES = new Set([
   'working',
 ]);
 
+const SIGNED_OUT_REASON = 'Sign in to talk to aanya.';
+const MIC_OFF_REASON = 'Microphone access is off for aanya.';
+
+/** macOS microphone permission, read and requested in the MAIN process. */
+function defaultMicAccess() {
+  function prefs() {
+    try {
+      const sp = require('electron').systemPreferences;
+      return sp && typeof sp === 'object' ? sp : null;
+    } catch {
+      return null;
+    }
+  }
+  return {
+    /** 'granted' | 'denied' | 'restricted' | 'not-determined' | 'unknown' */
+    status() {
+      const sp = prefs();
+      if (!sp || typeof sp.getMediaAccessStatus !== 'function') return 'unknown';
+      try { return String(sp.getMediaAccessStatus('microphone') || 'unknown'); } catch { return 'unknown'; }
+    },
+    async ask() {
+      const sp = prefs();
+      if (!sp || typeof sp.askForMediaAccess !== 'function') return true;
+      try { return !!(await sp.askForMediaAccess('microphone')); } catch { return false; }
+    },
+  };
+}
+
 /**
- * @param {{ getEnabled: () => boolean, isQuitting?: () => boolean, onStatusChange?: function }} opts
+ * @param {{
+ *   getEnabled: () => boolean,
+ *   isQuitting?: () => boolean,
+ *   onStatusChange?: function,
+ *   getAuth?: () => ({ signedIn: boolean, token: string, serverUrl: string }),
+ *   useRelay?: boolean,
+ *   micAccess?: { status: () => string, ask: () => Promise<boolean> },
+ *   onMicDenied?: (info: { status: string }) => void,
+ *   createEngine?: function,
+ *   startEngine?: boolean,
+ * }} opts
  */
 function createNotchController(opts = {}) {
   const getEnabled = typeof opts.getEnabled === 'function' ? opts.getEnabled : () => false;
   const isQuitting = typeof opts.isQuitting === 'function' ? opts.isQuitting : () => false;
   const onStatusChange = typeof opts.onStatusChange === 'function' ? opts.onStatusChange : () => {};
   const startEngine = opts.startEngine !== false;
+  const getAuth = typeof opts.getAuth === 'function' ? opts.getAuth : null;
+  const useRelay = opts.useRelay !== false;
+  const micAccess = opts.micAccess || defaultMicAccess();
+  const onMicDenied = typeof opts.onMicDenied === 'function' ? opts.onMicDenied : () => {};
+  const makeEngine = typeof opts.createEngine === 'function' ? opts.createEngine : createVoiceEngine;
 
   let win = null;
   let relay = null;
   let engine = null;
-  let engineStarting = false;
-  let engineState = 'unavailable';
-  let engineReason = 'no voice engine on this machine';
+  let engineState = 'disconnected';
+  let engineReason = '';
+  // Why the engine is deliberately NOT running: 'signed-out' | 'mic' | null.
+  let blockedBy = null;
+  // serverUrl + token the running engine was started with.
+  let engineAuthKey = null;
+  // Engine start/stop run one at a time, in order: a stop requested while a
+  // start is still loading the wake model must land after it, not race it.
+  let engineOps = Promise.resolve();
   let displayInfo = { notched: false, reason: 'not probed' };
   let hideTimer = null;
   let destroyed = false;
@@ -212,23 +268,11 @@ function createNotchController(opts = {}) {
   function handleRelayStatus({ state, detail }) {
     // Built-in engine wins when it is running.
     if (builtinActive) return;
+    // A missing developer socket is the normal case, not a problem: it only
+    // updates status and never shows the notch. The surface is driven by the
+    // relay's EVENTS, which only arrive while it is genuinely connected.
     engineState = state || 'disconnected';
     engineReason = detail || '';
-    if (engineState === 'unavailable') {
-      engineReason = engineReason || 'no voice engine on this machine';
-      if (win && !win.isDestroyed() && getEnabled()) {
-        showInactive();
-        try {
-          win.webContents.send('notch:voice', {
-            kind: 'state',
-            data: { phase: 'unavailable' },
-          });
-        } catch {
-          /* ignore */
-        }
-        scheduleIdleHide();
-      }
-    }
     sendStatusToSurface();
     try {
       onStatusChange(status());
@@ -237,16 +281,28 @@ function createNotchController(opts = {}) {
     }
   }
 
-  function handleEngineStatus({ state, detail }) {
-    engineState = state || 'disconnected';
-    engineReason = detail || '';
-    builtinActive = state === 'connected' || state === 'connecting';
+  function notifyStatus() {
     sendStatusToSurface();
     try {
       onStatusChange(status());
     } catch {
       /* ignore */
     }
+  }
+
+  function handleEngineStatus({ state, detail, micDenied }) {
+    engineState = state || 'disconnected';
+    engineReason = detail || '';
+    builtinActive = state === 'connected' || state === 'connecting';
+    if (micDenied) {
+      // getUserMedia refused the mic. Stop instead of retrying forever; a
+      // later recheckMic() (app focus) starts it again once access is on.
+      serial(async () => {
+        await doStopEngine();
+        blockMic('denied');
+      }).catch(() => {});
+    }
+    notifyStatus();
   }
 
   function ensureWindow() {
@@ -319,7 +375,7 @@ function createNotchController(opts = {}) {
 
     win.webContents.on('did-finish-load', () => {
       sendStatusToSurface();
-      if (startEngine && engineState === 'unavailable' && getEnabled()) {
+      if (startEngine && engineState === 'unavailable' && !blockedBy && getEnabled()) {
         showInactive();
         try {
           win.webContents.send('notch:voice', {
@@ -353,34 +409,117 @@ function createNotchController(opts = {}) {
     relay.start();
   }
 
-  async function ensureEngine() {
-    if (engineStarting) return;
-    if (engine && engine.status().running) return;
-    engineStarting = true;
+  function serial(fn) {
+    const run = engineOps.then(fn, fn);
+    engineOps = run.catch(() => {});
+    return run;
+  }
+
+  /** null when no getAuth was given (legacy: the engine reads disk itself). */
+  function authNow() {
+    if (!getAuth) return null;
     try {
-      if (!engine) {
-        engine = createVoiceEngine({
-          onEvent: handleVoiceEvent,
-          onStatus: handleEngineStatus,
-        });
-      }
-      await engine.start();
-    } catch (err) {
-      engineState = 'unavailable';
-      engineReason = err && err.message ? err.message : 'voice engine failed to start';
-      builtinActive = false;
-      sendStatusToSurface();
-    } finally {
-      engineStarting = false;
+      const a = getAuth() || {};
+      const token = String(a.token || '').trim();
+      return {
+        signedIn: !!a.signedIn && !!token,
+        token,
+        serverUrl: String(a.serverUrl || '').replace(/\/+$/, ''),
+      };
+    } catch {
+      return { signedIn: false, token: '', serverUrl: '' };
     }
   }
 
-  async function stopEngine() {
+  function authKey(a) {
+    return a ? `${a.serverUrl}\n${a.token}` : 'disk';
+  }
+
+  /** { ok } — may the mic be opened? Asks macOS once if never decided. */
+  async function micAllowed() {
+    let st = 'unknown';
+    try { st = String(micAccess.status() || 'unknown'); } catch { st = 'unknown'; }
+    if (st === 'granted' || st === 'unknown') return { ok: true, status: st };
+    if (st === 'not-determined') {
+      let ok = false;
+      try { ok = !!(await micAccess.ask()); } catch { ok = false; }
+      return { ok, status: ok ? 'granted' : 'denied' };
+    }
+    return { ok: false, status: st };
+  }
+
+  function blockMic(st) {
+    blockedBy = 'mic';
+    engineState = 'unavailable';
+    engineReason = MIC_OFF_REASON;
+    hideWindow();
+    notifyStatus();
+    try { onMicDenied({ status: st || 'denied' }); } catch { /* ignore */ }
+  }
+
+  async function doStopEngine() {
     builtinActive = false;
+    engineAuthKey = null;
     if (!engine) return;
     try {
       await engine.stop();
     } catch { /* ignore */ }
+  }
+
+  async function doEnsureEngine() {
+    if (!getEnabled() || destroyed || isQuitting()) return;
+    const a = authNow();
+    if (a && !a.signedIn) {
+      // Never listen while signed out — there is nobody to answer as.
+      await doStopEngine();
+      blockedBy = 'signed-out';
+      engineState = 'disconnected';
+      engineReason = SIGNED_OUT_REASON;
+      hideWindow();
+      notifyStatus();
+      return;
+    }
+    const key = authKey(a);
+    if (engine && engine.status().running) {
+      if (key === engineAuthKey) return;
+      // Signed in as someone else, or the session was renewed: the running
+      // engine holds the old token. Restart it with the new one.
+      await doStopEngine();
+    }
+    const mic = await micAllowed();
+    if (!getEnabled() || destroyed || isQuitting()) return;
+    if (!mic.ok) {
+      await doStopEngine();
+      blockMic(mic.status);
+      return;
+    }
+    blockedBy = null;
+    try {
+      if (!engine) {
+        engine = makeEngine({
+          onEvent: handleVoiceEvent,
+          onStatus: handleEngineStatus,
+        });
+      }
+      engineAuthKey = key;
+      await engine.start(a ? { serverUrl: a.serverUrl, token: a.token } : {});
+      if (!engine.status().running) engineAuthKey = null;
+    } catch (err) {
+      engineAuthKey = null;
+      engineState = 'unavailable';
+      engineReason = err && err.message ? err.message : 'voice engine failed to start';
+      builtinActive = false;
+      sendStatusToSurface();
+    }
+  }
+
+  function ensureEngine() {
+    return serial(doEnsureEngine);
+  }
+
+  function stopEngine() {
+    builtinActive = false;
+    return serial(doStopEngine);
   }
 
   function ensure() {
@@ -391,7 +530,14 @@ function createNotchController(opts = {}) {
         destroyed = false;
         return;
       }
-      ensureRelay();
+      const a = authNow();
+      if (a && !a.signedIn) {
+        // Signed out: stop the mic, show nothing. syncAuth() brings it back.
+        if (startEngine) ensureEngine().catch(() => {});
+        hideWindow();
+        return;
+      }
+      if (useRelay) ensureRelay();
       ensureWindow();
       if (startEngine) {
         // Fire-and-forget — never throw into the app.
@@ -405,7 +551,7 @@ function createNotchController(opts = {}) {
   function destroy() {
     clearHideTimer();
     try {
-      stopEngine();
+      stopEngine().catch(() => {});
     } catch { /* ignore */ }
     try {
       if (relay) {
@@ -429,7 +575,7 @@ function createNotchController(opts = {}) {
     try {
       if (!getEnabled()) {
         clearHideTimer();
-        try { stopEngine(); } catch { /* ignore */ }
+        try { stopEngine().catch(() => {}); } catch { /* ignore */ }
         try {
           if (relay) {
             relay.stop();
@@ -446,6 +592,7 @@ function createNotchController(opts = {}) {
         builtinActive = false;
         engineState = 'disconnected';
         engineReason = 'voice notch off';
+        blockedBy = null;
         return;
       }
       ensure();
@@ -467,6 +614,16 @@ function createNotchController(opts = {}) {
       probeDisplay();
       let eng = engineState;
       let reason = engineReason;
+      if (blockedBy) {
+        return {
+          enabled: !!getEnabled(),
+          engine: 'unavailable',
+          reason: blockedBy === 'mic' ? MIC_OFF_REASON : SIGNED_OUT_REASON,
+          blockedBy,
+          windowOpen: !!(win && !win.isDestroyed() && win.isVisible && win.isVisible()),
+          display: { ...displayInfo },
+        };
+      }
 
       if (builtinActive && thisEngineRunning()) {
         const st = engine.status();
@@ -535,7 +692,45 @@ function createNotchController(opts = {}) {
     handleVoiceEvent(kind, data);
   }
 
-  return { ensure, destroy, refresh, status, ingestWs, pushEvent };
+  /**
+   * The signed-in user or their token changed (sign-in, sign-out, renewal,
+   * expiry). Stops a running engine that holds a stale token and, when voice
+   * is on and someone is signed in, starts it again with the current one.
+   */
+  function syncAuth() {
+    if (destroyed || isQuitting()) return;
+    if (!getEnabled()) return;
+    ensure();
+  }
+
+  /**
+   * App came to the front: if voice was held back only because macOS had the
+   * microphone off, and it is on now, start listening — no restart needed.
+   */
+  function recheckMic() {
+    if (blockedBy !== 'mic' || !getEnabled() || destroyed || isQuitting()) return false;
+    let st = 'unknown';
+    try { st = String(micAccess.status() || 'unknown'); } catch { st = 'unknown'; }
+    if (st !== 'granted') return false;
+    blockedBy = null;
+    engineState = 'disconnected';
+    engineReason = '';
+    ensure();
+    return true;
+  }
+
+  return {
+    ensure,
+    destroy,
+    refresh,
+    status,
+    ingestWs,
+    pushEvent,
+    syncAuth,
+    recheckMic,
+    /** Resolves once queued engine start/stop work has finished (tests). */
+    settled: () => engineOps,
+  };
 }
 
 module.exports = { createNotchController };

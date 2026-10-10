@@ -39,7 +39,10 @@
     "test:voice-announcements": "node scripts/test-voice-announcements.js",
     "test:voice-engine": "node scripts/test-voice-engine.js",
     "test:voice-bargein": "node scripts/test-voice-bargein.js",
-    "test": "npm run test:walkthroughs && npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link && npm run test:device-tools && npm run test:screen-context && npm run test:screen-probe-client && npm run test:screen-turn && npm run test:screen-snip && npm run test:panel-layout && npm run test:viewer && npm run test:attachments && npm run test:logs-scope && npm run test:ansi-clean && npm run test:notch-geometry && npm run test:notch-relay && npm run test:notch-settings && npm run test:wake-parity && npm run test:voice-endpointer && npm run test:voice-announcements && npm run test:voice-engine && npm run test:voice-bargein",
+    "test:auth": "node scripts/test-auth.js",
+    "test:notch-controller": "node scripts/test-notch-controller.js",
+    "test:notch-copy": "node scripts/test-notch-copy.js",
+    "test": "npm run test:walkthroughs && npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link && npm run test:device-tools && npm run test:screen-context && npm run test:screen-probe-client && npm run test:screen-turn && npm run test:screen-snip && npm run test:panel-layout && npm run test:viewer && npm run test:attachments && npm run test:logs-scope && npm run test:ansi-clean && npm run test:notch-geometry && npm run test:notch-relay && npm run test:notch-settings && npm run test:wake-parity && npm run test:voice-endpointer && npm run test:voice-announcements && npm run test:voice-engine && npm run test:voice-bargein && npm run test:auth && npm run test:notch-controller && npm run test:notch-copy",
     "test:updater-swap": "node scripts/test-updater-swap.js",
     "build:walkthroughs": "node scripts/build-walkthroughs.js",
     "check:release": "node scripts/check-release-walkthroughs.js",
@@ -64,6 +67,7 @@
       "main.js",
       "preload.js",
       "notch-preload.js",
+      "learn-pill-preload.js",
       "renderer/**/*",
       "lib/**/*",
       "voice/**/*",
@@ -108,7 +112,11 @@
       "hardenedRuntime": false,
       "minimumSystemVersion": "13.0",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "aanya listens for the wake word \u201caanya\u201d so you can talk to it."
+        "NSMicrophoneUsageDescription": "aanya listens for the wake word \u201caanya\u201d so you can talk to it.",
+        "NSAppleEventsUsageDescription": "aanya asks apps like your web browser which page is open, so it can understand what you're looking at when you ask about your screen.",
+        "NSCameraUsageDescription": "aanya doesn't use your camera.",
+        "NSBluetoothAlwaysUsageDescription": "aanya doesn't use Bluetooth.",
+        "NSBluetoothPeripheralUsageDescription": "aanya doesn't use Bluetooth."
       },
       "protocols": [
         {
