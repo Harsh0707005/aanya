@@ -21,16 +21,34 @@
   background: #c93a3f; border-radius: 6px; padding: 1px 6px;
 }
 
+/* Same layer and left edge as Monitors / Connectors; positionSurface() keeps
+   --ln-left on the sidebar's right edge (0 while the sidebar is collapsed).
+   Only one of the three is ever open — each open() closes the other two. */
 #aanya-learn {
   position: absolute; top: 0; right: 0; bottom: 0; left: var(--ln-left, 268px); z-index: 30;
   display: flex; flex-direction: column; background: var(--panel); overflow: hidden;
 }
 #aanya-learn[hidden] { display: none; }
 
+/* The header is the window's drag strip. With the sidebar collapsed the
+   surface starts at the window edge, so the title moves clear of the macOS
+   traffic lights and our own sidebar button takes the app's 84px slot (the
+   app's #btn-sidebar-toggle sits underneath this surface). */
 .ln-head {
   display: flex; align-items: flex-start; gap: 12px; padding: 18px 24px 12px;
   border-bottom: 1px solid var(--line);
+  -webkit-app-region: drag;
 }
+.ln-head > * { -webkit-app-region: no-drag; }
+.ln-head > .ln-head-titles { -webkit-app-region: drag; }
+#app.sidebar-collapsed .ln-head { padding-left: 84px; }
+.ln-sidebar-toggle { display: none; place-items: center; margin-top: -4px; }
+#app.sidebar-collapsed .ln-head .ln-sidebar-toggle { display: grid; }
+
+/* While Teach is up, no conversation row reads as selected. */
+#app.aanya-ln-open #convo-list .convo-item.active { background: transparent; }
+#app.aanya-ln-open #convo-list .convo-item.active::before { transform: scaleY(0); }
+#app.aanya-ln-open #convo-list .convo-item.active .ci-title { color: var(--text-dim); font-weight: 400; }
 .ln-head-titles { flex: 1; min-width: 0; }
 .ln-title { font-size: 17px; font-weight: 600; color: var(--text); }
 .ln-sub { margin-top: 4px; color: var(--text-dim); font-size: 13px; line-height: 1.45; max-width: 62ch; }
@@ -108,5 +126,18 @@
 .ln-proc-title { font-weight: 600; margin-bottom: 2px; }
 .ln-proc ol, .ln-places ul { margin: 4px 0 0; padding-left: 20px; display: grid; gap: 2px; line-height: 1.45; }
 .ln-actions { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+
+.ln-btn-small { height: 28px; padding: 0 10px; font-size: 12px; flex-shrink: 0; }
+.ln-errrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+/* Developer mode only: the raw reason behind a plain message. */
+.ln-dev {
+  margin: 0; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-dim);
+  white-space: pre-wrap; word-break: break-word;
+}
+.ln-perms { display: grid; gap: 8px; }
+.ln-perms-lead { margin: 0; }
+.ln-perms ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ln-perm { display: flex; align-items: center; gap: 10px; justify-content: space-between; flex-wrap: wrap; }
+.ln-perm-text { min-width: 0; flex: 1; }
 
 @media (prefers-reduced-motion: reduce) { .ln-dot { animation: none; } }

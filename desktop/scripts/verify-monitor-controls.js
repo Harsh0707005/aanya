@@ -64,6 +64,12 @@ function startStub(port) {
     controlDelayMs: 0,
     log: [],
     createDelayMs: 700,
+    // 'monitor' answers with the new row; 'empty' is a bare 200 (a proxy that
+    // does not route /monitors*); 'task' / 'task-nothing' answer with a task
+    // id that GET /tasks/{id} reports done (with / without a new monitor).
+    createMode: 'monitor',
+    tasks: {},
+    taskSeq: 0,
   };
   const wss = new WebSocket.Server({ noServer: true });
   const sse = new Set();
@@ -163,6 +169,34 @@ function startStub(port) {
       const send = () => act(stub.scheduled, id, m[2] === 'disable' ? 'disabled' : 'enabled');
       if (stub.controlDelayMs) return setTimeout(send, stub.controlDelayMs);
       return send();
+    }
+    if (url.pathname === '/monitors/create' && req.method === 'POST' && stub.createMode === 'empty') {
+      res.writeHead(200, { 'content-length': 0 });
+      return res.end();
+    }
+    if (url.pathname === '/monitors/create' && req.method === 'POST' && /^task/.test(stub.createMode)) {
+      stub.taskSeq += 1;
+      const tid = 't-' + stub.taskSeq;
+      stub.tasks[tid] = { polls: 0, nothing: stub.createMode === 'task-nothing', added: false };
+      return json(200, { ok: true, task_id: tid, status: 'queued', task: { id: tid, status: 'queued' } });
+    }
+    const taskMatch = url.pathname.match(/^\/tasks\/([^/]+)$/);
+    if (taskMatch && req.method === 'GET') {
+      const t = stub.tasks[taskMatch[1]];
+      if (!t) return json(404, { detail: 'no task' });
+      t.polls += 1;
+      if (t.polls < 2) return json(200, { id: taskMatch[1], status: 'running', result: null, error: null });
+      if (!t.nothing && !t.added) {
+        t.added = true;
+        stub.watchers.unshift({
+          id: 11, kind: 'watcher', name: 'Bank email alerts', type: 'gmail_imap', status: 'running',
+          created_at: new Date().toISOString(), last_event_at: null, last_error: null, event_count: 0,
+        });
+      }
+      return json(200, {
+        id: taskMatch[1], status: 'done', error: null,
+        result: t.nothing ? 'I can\u2019t watch that inbox because Gmail isn\u2019t connected yet.' : 'Set up a watcher.',
+      });
     }
     if (url.pathname === '/monitors/create' && req.method === 'POST') {
       const created = {
@@ -442,15 +476,15 @@ async function main() {
       watcher: (document.querySelector('.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-toggle-label') || {}).textContent || '',
       schedule: (document.querySelector('.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-toggle-label') || {}).textContent || '',
     }));
-    check('watcher toggle says Running', labels.watcher === 'Running', labels.watcher);
-    check('schedule toggle says Enabled', labels.schedule === 'Enabled', labels.schedule);
+    check('watcher toggle says On', labels.watcher === 'On', labels.watcher);
+    check('schedule toggle says On', labels.schedule === 'On', labels.schedule);
     await shot(app.cdp, 'list');
 
     let mark = stub.log.length;
     await clickSel(app.cdp, '.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-toggle');
     const stopped = await waitFor(app.cdp, () => {
       const t = document.querySelector('.mon-row[data-mon-kind="watcher"][data-mon-id="3"] .mon-toggle-label');
-      return t && t.textContent === 'Stopped' ? true : null;
+      return t && t.textContent === 'Paused' ? true : null;
     });
     const watcherPaths = pathsSince(stub, mark);
     check('watcher toggle updates the row from the response', !!stopped);
@@ -462,7 +496,7 @@ async function main() {
     await clickSel(app.cdp, '.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-toggle');
     const disabled = await waitFor(app.cdp, () => {
       const t = document.querySelector('.mon-row[data-mon-kind="schedule"][data-mon-id="3"] .mon-toggle-label');
-      return t && t.textContent === 'Disabled' ? true : null;
+      return t && t.textContent === 'Paused' ? true : null;
     });
     const schedPaths = pathsSince(stub, mark);
     check('schedule toggle updates the row from the response', !!disabled);
@@ -581,7 +615,7 @@ async function main() {
     check('busy state blocks a second and third fire', during.length === 1, during.join(', '));
     const started = await waitFor(app.cdp, () => {
       const t = document.querySelector('#aanya-monitors .mon-actions .mon-toggle-label');
-      return t && t.textContent === 'Running' ? true : null;
+      return t && t.textContent === 'On' ? true : null;
     }, 6000);
     stub.controlDelayMs = 0;
     const watcherDetailPaths = pathsSince(stub, mark);
@@ -599,7 +633,7 @@ async function main() {
     const afterReread = await app.cdp.evaluate(() => (
       (document.querySelector('.mon-actions .mon-toggle-label') || {}).textContent || ''
     ));
-    check('running state is still on screen after the re-read', afterReread === 'Running', afterReread);
+    check('running state is still on screen after the re-read', afterReread === 'On', afterReread);
 
     stub.controls404 = true;
     const labelBefore404 = await app.cdp.evaluate(() => (
@@ -615,10 +649,10 @@ async function main() {
       (document.querySelector('.mon-actions .mon-toggle-label') || {}).textContent || ''
     ));
     stub.controls404 = false;
-    check('detail 404 says the controls are missing',
-      !!detailNote && /404/.test(detailNote) && /nothing was changed/i.test(detailNote), detailNote || '');
+    check('detail 404 says plainly that nothing changed',
+      !!detailNote && !/404|server|API/i.test(detailNote) && /nothing was changed/i.test(detailNote), detailNote || '');
     check('detail 404 does not pretend the state changed',
-      labelBefore404 === labelAfter404 && labelAfter404 === 'Running',
+      labelBefore404 === labelAfter404 && labelAfter404 === 'On',
       JSON.stringify({ labelBefore404, labelAfter404 }));
 
     await clickSel(app.cdp, '#aanya-mon-back');
@@ -643,7 +677,7 @@ async function main() {
     await clickSel(app.cdp, '#aanya-monitors .mon-actions .mon-toggle');
     const enabled = await waitFor(app.cdp, () => {
       const t = document.querySelector('#aanya-monitors .mon-actions .mon-toggle-label');
-      return t && t.textContent === 'Enabled' ? true : null;
+      return t && t.textContent === 'On' ? true : null;
     });
     const schedDetailPaths = pathsSince(stub, mark);
     const schedPosts = schedDetailPaths.filter((p) => p.startsWith('POST'));
@@ -672,7 +706,7 @@ async function main() {
     const afterFirstRemoveClick = pathsSince(stub, mark);
     check('one click does not remove', !afterFirstRemoveClick.some((p) => /\/remove|\/cancel/.test(p)), afterFirstRemoveClick.join(', '));
     check('confirm names the watcher and what is destroyed',
-      !!confirmText && /Inbox watcher/.test(confirmText) && /stopped and deleted/.test(confirmText) && /events/.test(confirmText),
+      !!confirmText && /Inbox watcher/.test(confirmText) && /stop and be deleted/.test(confirmText) && /found so far/.test(confirmText),
       confirmText || '');
     await shot(app.cdp, 'confirm');
 
@@ -702,8 +736,8 @@ async function main() {
       const el = document.getElementById('aanya-mon-confirm-text');
       return el ? el.textContent : null;
     });
-    check('schedule confirm says it will not run again',
-      !!schedConfirm && /Hourly page check/.test(schedConfirm) && /will not run again/.test(schedConfirm),
+    check('schedule confirm says it will stop checking',
+      !!schedConfirm && /Hourly page check/.test(schedConfirm) && /stop checking/.test(schedConfirm),
       schedConfirm || '');
     await clickSel(app.cdp, '#aanya-mon-confirm-yes');
     const empty = await waitFor(app.cdp, () => {
@@ -720,7 +754,7 @@ async function main() {
       const ta = document.getElementById('aanya-mon-prompt');
       return ta ? (ta.getAttribute('placeholder') || '') : null;
     });
-    check('compose opens with a prompt field', !!prompt && /Watch my inbox/.test(prompt), prompt || '');
+    check('compose opens with a prompt field', !!prompt && /new email comes from my bank/.test(prompt), prompt || '');
 
     const doc = await app.cdp.send('DOM.getDocument', { depth: -1 });
     const found = await app.cdp.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#aanya-mon-file' });
@@ -779,7 +813,7 @@ async function main() {
     await clickSel(app.cdp, '#aanya-mon-send');
     const settingUp = await waitFor(app.cdp, () => {
       const t = document.querySelector('#aanya-monitors .mon-state-title');
-      return t && t.textContent === 'Setting this up' ? true : null;
+      return t && t.textContent === 'Setting it up\u2026' ? true : null;
     }, 1500);
     check('send shows that the monitor is being set up', !!settingUp);
     const created = await waitFor(app.cdp, () => {
@@ -809,8 +843,142 @@ async function main() {
       document.querySelector('.mon-row .mon-toggle-label') || {}
     ).textContent || '');
     const stillRow = await app.cdp.evaluate(() => !!document.querySelector('#aanya-monitors .mon-row'));
-    check('a 404 shows a clear degraded message', !!note && /404/.test(note) && /nothing was changed/i.test(note), note || '');
+    check('a 404 shows a clear degraded message', !!note && !/404|server|API/i.test(note) && /nothing was changed/i.test(note), note || '');
     check('a 404 leaves the list intact', !!stillRow && before === after, JSON.stringify({ before, after, stillRow }));
+    stub.controls404 = false;
+
+    // ── create: the failure and follow-through paths ────────────────────
+    const typePrompt = async (text) => {
+      await app.cdp.evaluate((t) => {
+        const ta = document.getElementById('aanya-mon-prompt');
+        ta.value = t;
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      }, text);
+    };
+
+    stub.createMode = 'empty';
+    await clickSel(app.cdp, '#aanya-mon-add');
+    await waitFor(app.cdp, () => (document.getElementById('aanya-mon-prompt') ? true : null));
+    await typePrompt('Tell me when a new email comes from my bank');
+    await clickSel(app.cdp, '#aanya-mon-send');
+    const emptyNote = await waitFor(app.cdp, () => {
+      const n = document.getElementById('aanya-mon-compose-note');
+      return n && !n.hidden && n.textContent ? n.textContent : null;
+    }, 5000);
+    check('an empty create answer is a failure, not a silent success',
+      !!emptyNote && /Couldn.t set that up/.test(emptyNote) && !/404|server|API|routed/i.test(emptyNote), emptyNote || '');
+    const kept = await app.cdp.evaluate(() => (document.getElementById('aanya-mon-prompt') || {}).value || '');
+    check('the words are kept to try again', /my bank/.test(kept), kept);
+    await shot(app.cdp, 'create-empty-200');
+
+    stub.createMode = 'task';
+    mark = stub.log.length;
+    await clickSel(app.cdp, '#aanya-mon-send');
+    const following = await waitFor(app.cdp, () => {
+      const t = document.querySelector('#aanya-monitors .mon-state-text');
+      return t && /under a minute/.test(t.textContent) ? true : null;
+    }, 3000);
+    check('a task-backed create says it is setting up', !!following);
+    await shot(app.cdp, 'create-following');
+    const ready = await waitFor(app.cdp, () => {
+      const n = document.getElementById('aanya-mon-control-note');
+      const row = [...document.querySelectorAll('#aanya-monitors .mon-row-title')].some((e) => e.textContent === 'Bank email alerts');
+      return n && /is set up/.test(n.textContent) && row ? n.textContent : null;
+    }, 15000);
+    check('when the task finishes, the new monitor is in the list with a plain confirmation', !!ready, ready || '');
+    const taskPaths = pathsSince(stub, mark);
+    check('the create task is followed via GET /tasks/{id}', taskPaths.some((p) => /^GET \/tasks\/t-/.test(p)), taskPaths.join(', '));
+    await shot(app.cdp, 'create-ready');
+
+    stub.createMode = 'task-nothing';
+    await clickSel(app.cdp, '#aanya-mon-add');
+    await waitFor(app.cdp, () => (document.getElementById('aanya-mon-prompt') ? true : null));
+    await typePrompt('Watch my work inbox');
+    await clickSel(app.cdp, '#aanya-mon-send');
+    await waitFor(app.cdp, () => (document.querySelector('#aanya-mon-setup-back') ? true : null), 3000);
+    await clickSel(app.cdp, '#aanya-mon-setup-back');
+    const pendingShown = await waitFor(app.cdp, () => (document.getElementById('aanya-mon-pending') ? true : null), 3000);
+    check('leaving the setup view keeps a "setting up" line on the list', !!pendingShown);
+    const nothingNote = await waitFor(app.cdp, () => {
+      const n = document.getElementById('aanya-mon-control-note');
+      return n && /couldn.t add/.test(n.textContent) ? n.textContent : null;
+    }, 15000);
+    check('a task that adds nothing says why, in aanya\u2019s words',
+      !!nothingNote && /Gmail isn.t connected/.test(nothingNote), nothingNote || '');
+    await shot(app.cdp, 'create-nothing');
+
+    // ── Developer mode adds the technical detail; it is off by default ───
+    const plainMeta = await app.cdp.evaluate(() => (document.querySelector('.mon-row[data-mon-kind="watcher"] .mon-row-meta') || {}).textContent || '');
+    check('plain row says "Alerts you right away", not watcher/push',
+      /Alerts you right away/.test(plainMeta) && !/watcher|instant push/i.test(plainMeta), plainMeta);
+    await app.cdp.evaluate(() => window.aanya.settingsSet({ devMode: true }));
+    await app.cdp.evaluate(() => { window.AanyaMonitors.close(); window.AanyaMonitors.open(); });
+    const devMeta = await waitFor(app.cdp, () => {
+      const m = document.querySelector('.mon-row[data-mon-kind="watcher"] .mon-row-meta');
+      return m && /watcher/.test(m.textContent) ? m.textContent : null;
+    }, 5000);
+    check('Developer mode shows the mechanism', !!devMeta, devMeta || '');
+    await app.cdp.evaluate(() => window.aanya.settingsSet({ devMode: false }));
+
+    // ── the three surfaces never stack; Teach follows the sidebar ───────
+    await app.cdp.evaluate(() => window.AanyaLearn.open());
+    const learnUp = await waitFor(app.cdp, () => {
+      const l = document.getElementById('aanya-learn');
+      const m = document.getElementById('aanya-monitors');
+      return l && !l.hidden && m && m.hidden ? true : null;
+    });
+    check('opening Teach closes Monitors', !!learnUp);
+    const learnErr = await waitFor(app.cdp, () => {
+      const e = document.querySelector('#aanya-learn .ln-err');
+      return e ? e.textContent : null;
+    }, 5000);
+    check('Teach list failure is plain (stub has no /learn)', !!learnErr && !/404|Not Found/.test(learnErr), learnErr || '');
+    await app.cdp.evaluate(() => window.AanyaMonitors.open());
+    const monUp = await waitFor(app.cdp, () => {
+      const l = document.getElementById('aanya-learn');
+      const m = document.getElementById('aanya-monitors');
+      return l && l.hidden && m && !m.hidden ? true : null;
+    });
+    check('opening Monitors closes Teach', !!monUp);
+    await app.cdp.evaluate(() => window.AanyaConnectors.open());
+    const cxUp = await waitFor(app.cdp, () => {
+      const c = document.getElementById('aanya-connectors');
+      const m = document.getElementById('aanya-monitors');
+      return c && !c.hidden && m && m.hidden ? true : null;
+    });
+    check('opening Connectors closes Monitors', !!cxUp);
+    await app.cdp.evaluate(() => window.AanyaLearn.open());
+    const learnOverCx = await waitFor(app.cdp, () => {
+      const c = document.getElementById('aanya-connectors');
+      const l = document.getElementById('aanya-learn');
+      return l && !l.hidden && c && c.hidden ? true : null;
+    });
+    check('opening Teach closes Connectors', !!learnOverCx);
+
+    const leftOpen = await app.cdp.evaluate(() => getComputedStyle(document.getElementById('aanya-learn')).left);
+    await clickSel(app.cdp, '#btn-sidebar-collapse');
+    const leftCollapsed = await waitFor(app.cdp, () => {
+      const l = getComputedStyle(document.getElementById('aanya-learn')).left;
+      return document.getElementById('app').classList.contains('sidebar-collapsed') && l === '0px' ? l : null;
+    }, 3000);
+    check('Teach follows the sidebar closing (no gap)', !!leftCollapsed, leftOpen + ' -> ' + leftCollapsed);
+    const lnHead = await app.cdp.evaluate(() => {
+      const t = document.getElementById('ln-sidebar');
+      const title = document.querySelector('#aanya-learn .ln-title').getBoundingClientRect();
+      return { display: getComputedStyle(t).display, titleLeft: Math.round(title.left) };
+    });
+    check('Teach shows its own sidebar button, and the title clears the traffic lights',
+      lnHead.display === 'grid' && lnHead.titleLeft >= 80, JSON.stringify(lnHead));
+    await shot(app.cdp, 'learn-collapsed');
+    await clickSel(app.cdp, '#ln-sidebar');
+    const lnReopened = await waitFor(app.cdp, () => {
+      const l = parseInt(getComputedStyle(document.getElementById('aanya-learn')).left, 10);
+      return !document.getElementById('app').classList.contains('sidebar-collapsed') && l > 100 ? l : null;
+    }, 3000);
+    check('Teach header button reopens the sidebar and the surface moves with it', !!lnReopened, String(lnReopened));
+    await clickSel(app.cdp, '.convo-item');
+    const lnGone = await waitFor(app.cdp, () => (document.getElementById('aanya-learn').hidden ? true : null), 3000);
+    check('clicking a conversation closes Teach', !!lnGone);
 
     check('no renderer exceptions', app.errors.length === 0, app.errors.join(' | '));
   } finally {

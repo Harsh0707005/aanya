@@ -11,7 +11,14 @@
  * window.aanya.apiRequest (so session/token handling is inherited from main),
  * adds its own sidebar entry, and never touches anything app.js owns.
  *
- * Public surface: window.AanyaConnectors = { init, open, close, refresh }
+ * Public surface: window.AanyaConnectors = { init, open, close, refresh }.
+ * open() closes Monitors and Teach aanya, so only one surface is ever up.
+ *
+ * WORDING: plain words by default — the developer categories (Code & Deploy,
+ * AI & Models) are grouped last as "For developers", fields never fall back to
+ * an env-var name, and a missing route reads "Not available yet". The raw
+ * server text, HTTP status, env names and redirect URLs show only with
+ * Settings → Developer mode on.
  *
  * NOTE ON CSS — index.html ships a strict Content-Security-Policy
  * (style-src 'self', no 'unsafe-inline') which blocks both <style> elements and
@@ -36,6 +43,9 @@
   // Singleton: a duplicate <script> tag must not build a second surface or
   // steal the public API while the first instance keeps the DOM.
   if (window.AanyaConnectors && window.AanyaConnectors.__installed) return;
+  // Loaded without a DOM (scripts/test-viewer.js runs every renderer script in
+  // one vm context to catch global-scope clashes): nothing to mount.
+  if (typeof document === 'undefined') return;
 
   var SURFACE_ID = 'aanya-connectors';
   var NAV_ID = 'aanya-cx-nav';
@@ -59,12 +69,64 @@
     'On this Mac',
   ];
 
+  // Non-developers see these two categories last, merged under one heading.
+  var DEV_CATEGORIES = { 'Code & Deploy': true, 'AI & Models': true };
+  var DEV_GROUP = 'For developers';
+
   var AUTH_LABEL = {
-    oauth: 'Signs in with the provider',
-    token: 'Uses an API key or token',
+    oauth: 'Signs in with your account',
+    token: 'Uses a key you paste in',
     local: 'Read on this Mac',
     browser: 'Signs in through a browser',
   };
+
+  // ── Developer mode (read-only; app.js owns the setting) ──────────────
+  // settingsGet for the starting value, then two live signals: settings:changed
+  // pushes, and app.js toggling #tab-live's `hidden` when the setting changes.
+  var dev = { on: false, watching: false };
+  function devMode() { return dev.on; }
+  function watchDevMode(onChange) {
+    var set = function (v) { v = !!v; if (v === dev.on) return; dev.on = v; try { onChange(); } catch (e) { /* ignore */ } };
+    if (window.aanya && typeof window.aanya.settingsGet === 'function') {
+      window.aanya.settingsGet().then(function (st) { set(st && st.devMode); }).catch(function () {});
+    }
+    if (dev.watching) return;
+    dev.watching = true;
+    if (window.aanya && typeof window.aanya.onSettingsChanged === 'function') {
+      window.aanya.onSettingsChanged(function (st) { if (st && 'devMode' in st) set(st.devMode); });
+    }
+    var tab = document.getElementById('tab-live');
+    if (tab && typeof MutationObserver === 'function') {
+      new MutationObserver(function () { set(!tab.hidden); }).observe(tab, { attributes: true, attributeFilter: ['hidden'] });
+    }
+  }
+
+  function displayCategory(cat) {
+    var c = String(cat || 'Other');
+    if (!devMode() && DEV_CATEGORIES[c]) return DEV_GROUP;
+    return c;
+  }
+
+  // A field's label — never an env-var name outside Developer mode.
+  function fieldLabel(fld) {
+    if (fld.label) return String(fld.label);
+    var env = String(fld.env || '');
+    if (devMode()) return env;
+    var words = env.replace(/^[A-Z0-9]+_/, '').toLowerCase().replace(/_+/g, ' ').trim();
+    if (!words) return 'Value';
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+
+  // An action that failed before the server could say why, in plain words.
+  function actionErrorText(err) {
+    var i = errInfo(err);
+    var text;
+    if (isMissingRoute(i)) text = 'That isn\u2019t available yet.';
+    else if (i.status === 401 || i.status === 403 || i.kind === 'auth') text = 'Your sign-in expired. Please sign in again, then try once more.';
+    else if (i.kind === 'unreachable' || i.kind === 'offline') text = 'Couldn\u2019t reach aanya. Check your internet connection and try again.';
+    else text = 'That didn\u2019t work. Please try again.';
+    return devMode() ? text + ' (' + i.message + ')' : text;
+  }
 
   var state = {
     ready: false,
@@ -349,22 +411,27 @@
 
   function friendlyError(err, what) {
     var i = errInfo(err);
-    if (isMissingRoute(i)) {
-      return {
-        title: 'Connectors aren\u2019t available on this server yet',
-        text: 'This server doesn\u2019t expose /connectors (404), so there is nothing to show. It is probably running a build from before the connectors API landed. The server said: ' + i.message,
-      };
+    var dm = devMode();
+    // A 404, or a 200 with no list (what a proxy that does not route
+    // /connectors* answers), both mean "not on this server".
+    if (isMissingRoute(i) || (err && err.kind === 'shape')) {
+      return dm
+        ? {
+          title: 'Connectors aren\u2019t available on this server yet',
+          text: 'This server doesn\u2019t expose /connectors (404, or an empty answer from a proxy that does not route /connectors*). The server said: ' + i.message,
+        }
+        : { title: 'Not available yet', text: 'Connecting your apps will be ready after aanya\u2019s next update. Please check back soon.' };
     }
     if (i.status === 401 || i.status === 403 || i.kind === 'auth') {
-      return { title: 'Sign-in expired', text: 'aanya couldn\u2019t authenticate this request. Sign in again and retry.' };
+      return { title: 'Sign-in expired', text: 'Please sign in again, then try once more.' };
     }
     if (i.kind === 'unreachable' || i.kind === 'offline') {
-      return { title: 'Can\u2019t reach aanya', text: 'The server didn\u2019t answer. Check the connection and retry.' };
+      return { title: 'Can\u2019t reach aanya', text: 'Check your internet connection and try again.' + (dm ? ' (' + i.message + ')' : '') };
     }
     if (i.kind === 'locked') {
-      return { title: 'aanya is locked', text: 'Unlock aanya and retry.' };
+      return { title: 'aanya is locked', text: 'Unlock aanya and try again.' };
     }
-    return { title: 'Couldn\u2019t load ' + (what || 'connectors'), text: i.message };
+    return { title: 'Couldn\u2019t load ' + (what || 'connectors'), text: dm ? i.message : 'Please try again in a moment.' };
   }
 
   // ── CSS ────────────────────────────────────────────────────────────────
@@ -575,6 +642,7 @@
     '.cx-input:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px;border-color:transparent;}',
     '.cx-input:disabled{opacity:.6;}',
     '.cx-input-mono{font-family:var(--font-mono);font-size:11.5px;}',
+    '.cx-env{margin-left:6px;font-family:var(--font-mono);font-size:10.5px;font-weight:400;color:var(--text-faint);}',
     '.cx-help{margin:6px 0 0;font-size:11.5px;line-height:1.5;color:var(--text-faint);max-width:64ch;',
     'overflow-wrap:anywhere;}',
     '.cx-urlrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}',
@@ -736,7 +804,7 @@
       if (!data || !Array.isArray(data.connectors)) {
         // A 200 with no list is still not a list we can show — say so rather
         // than rendering an empty surface that reads as "nothing connected".
-        throw Object.assign(new Error('The server answered, but the response had no "connectors" list.'), { kind: 'shape' });
+        throw Object.assign(new Error('GET /connectors answered without a "connectors" list (empty response)'), { kind: 'shape' });
       }
       return { connectors: data.connectors, generatedAt: data.generated_at || null };
     });
@@ -1043,15 +1111,24 @@
       groups.push(g);
       return index[cat];
     };
-    for (i = 0; i < CATEGORY_ORDER.length; i++) push(CATEGORY_ORDER[i]);
+    for (i = 0; i < CATEGORY_ORDER.length; i++) {
+      if (!devMode() && DEV_CATEGORIES[CATEGORY_ORDER[i]]) continue;
+      push(CATEGORY_ORDER[i]);
+    }
     for (i = 0; i < list.length; i++) {
       var c = list[i] || {};
-      var cat = String(c.category || 'Other');
+      var cat = displayCategory(c.category);
+      if (cat === DEV_GROUP) continue;  // added last, below
       push(cat);                       // ensure the group exists, even if new
       groups[index[cat]].items.push(c);
     }
+    var devGroup = { category: DEV_GROUP, items: [] };
+    for (i = 0; i < list.length; i++) {
+      if (displayCategory((list[i] || {}).category) === DEV_GROUP) devGroup.items.push(list[i]);
+    }
     var out = [];
     for (i = 0; i < groups.length; i++) if (groups[i].items.length) out.push(groups[i]);
+    if (devGroup.items.length) out.push(devGroup);
     return out;
   }
 
@@ -1150,9 +1227,11 @@
     if (!list.length) {
       els.inner.innerHTML = stateBlock({
         icon: 'plug',
-        title: 'No connectors on this server',
-        text: 'The server answered, but it listed nothing to connect. That is unusual \u2014 it usually reports every integration, even the ones that are not set up yet.',
-        action: { id: 'aanya-cx-retry', label: 'Recheck' },
+        title: devMode() ? 'No connectors on this server' : 'Nothing to connect yet',
+        text: devMode()
+          ? 'The server answered, but it listed nothing to connect. That is unusual \u2014 it usually reports every integration, even the ones that are not set up yet.'
+          : 'Please check back after aanya\u2019s next update.',
+        action: { id: 'aanya-cx-retry', label: 'Check again' },
       });
       wireAction('#aanya-cx-retry', function () { loadList(); });
       return;
@@ -1313,7 +1392,7 @@
   // survive a background re-read.
   function connectSignature(c) {
     var f = flowOf(c.id);
-    var parts = [f.phase, f.mode, f.error ? 'e' : '', f.ok ? 'k' : ''];
+    var parts = [f.phase, f.mode, f.error ? 'e' : '', f.ok ? 'k' : '', devMode() ? 'dev' : ''];
     var fields = c.fields || [];
     for (var i = 0; i < fields.length; i++) parts.push(String(fields[i].env) + ':' + (fields[i].is_set ? '1' : '0') + ':' + (fields[i].kind || ''));
     parts.push('a' + ((c.accounts || []).length));
@@ -1356,7 +1435,9 @@
     if (!acts.start_auth) {
       return sectionHtml('Connect',
         '<div class="cx-notice">' + icon('alert', 15) +
-          '<span>This server does not offer an in-app sign-in for ' + escapeHtml(c.name || 'this connector') + ' yet. It is configured elsewhere for now.</span>' +
+          '<span>' + (devMode()
+            ? 'This server does not offer an in-app sign-in for ' + escapeHtml(c.name || 'this connector') + ' yet. It is configured elsewhere for now.'
+            : 'Connecting ' + escapeHtml(c.name || 'this') + ' from the app isn\u2019t available yet.') + '</span>' +
         '</div>');
     }
 
@@ -1366,7 +1447,9 @@
     if (String(c.status) === 'unavailable' && f.phase !== 'paste' && f.phase !== 'completing') {
       return sectionHtml('Connect',
         '<div class="cx-notice">' + icon('alert', 15) +
-          '<span>' + escapeHtml(statusInfo(c).detail || ('Signing in to ' + (c.name || 'this connector') + ' is not enabled on this server yet.')) + '</span>' +
+          '<span>' + escapeHtml(devMode()
+            ? (statusInfo(c).detail || ('Signing in to ' + (c.name || 'this connector') + ' is not enabled on this server yet.'))
+            : ('Connecting ' + (c.name || 'this') + ' isn\u2019t available yet.')) + '</span>' +
         '</div>');
     }
 
@@ -1378,26 +1461,42 @@
     }
 
     if (f.phase === 'paste') {
+      var dmPaste = devMode();
+      var who = escapeHtml(c.name || 'this app');
+      // Plain mode shows two steps and no raw URL; Developer mode keeps the
+      // link field, the server's own instructions and the redirect placeholder.
+      var linkRow = dmPaste
+        ? '<div class="cx-field">' +
+            '<label class="cx-label" for="cx-auth-url">Sign-in link</label>' +
+            '<div class="cx-urlrow">' +
+              '<input id="cx-auth-url" class="cx-input cx-input-mono" type="text" readonly value="' + escapeHtml(f.authUrl || '') + '">' +
+              '<button type="button" class="cx-btn" id="cx-copy">' + icon('copy', 13) + '<span id="cx-copy-label">Copy</span></button>' +
+              '<button type="button" class="cx-btn" id="cx-open">' + icon('external', 13) + 'Open in browser</button>' +
+            '</div>' +
+          '</div>'
+        : '<div class="cx-field">' +
+            '<div class="cx-label">Step 1 \u2014 Sign in and approve</div>' +
+            '<div class="cx-actions">' +
+              '<button type="button" class="cx-btn cx-btn-primary" id="cx-open">' + icon('external', 13) + 'Open sign-in page</button>' +
+              '<button type="button" class="cx-btn" id="cx-copy">' + icon('copy', 13) + '<span id="cx-copy-label">Copy link</span></button>' +
+            '</div>' +
+          '</div>';
       return sectionHtml('Connect',
-        '<p class="cx-lede">' + escapeHtml(f.instructions ||
-          'Open the sign-in link, approve access for ' + (c.name || 'this connector') +
-          ', then paste the whole address you land on back here.') + '</p>' +
-        '<div class="cx-field">' +
-          '<label class="cx-label" for="cx-auth-url">Sign-in link</label>' +
-          '<div class="cx-urlrow">' +
-            '<input id="cx-auth-url" class="cx-input cx-input-mono" type="text" readonly value="' + escapeHtml(f.authUrl || '') + '">' +
-            '<button type="button" class="cx-btn" id="cx-copy">' + icon('copy', 13) + '<span id="cx-copy-label">Copy</span></button>' +
-            '<button type="button" class="cx-btn" id="cx-open">' + icon('external', 13) + 'Open in browser</button>' +
-          '</div>' +
-        '</div>' +
+        '<p class="cx-lede">' + (dmPaste
+          ? escapeHtml(f.instructions || 'Open the sign-in link, approve access for ' + (c.name || 'this connector') +
+              ', then paste the whole address you land on back here.')
+          : 'Your browser will open ' + who + '\u2019s sign-in page. After you approve, copy the address from your browser\u2019s address bar and paste it here.') + '</p>' +
+        linkRow +
         '<form class="cx-field" id="cx-paste-form" novalidate>' +
-          '<label class="cx-label" for="cx-paste">Address you land on</label>' +
+          '<label class="cx-label" for="cx-paste">' + (dmPaste ? 'Address you land on' : 'Step 2 \u2014 Paste the address from your browser') + '</label>' +
           '<div class="cx-urlrow">' +
-            '<input id="cx-paste" class="cx-input cx-input-mono" type="text" autocomplete="off" spellcheck="false" ' +
-              'placeholder="http://localhost:8080/callback?code=..." value="' + escapeHtml(f.pasted || '') + '">' +
+            '<input id="cx-paste" class="cx-input' + (dmPaste ? ' cx-input-mono' : '') + '" type="text" autocomplete="off" spellcheck="false" ' +
+              'placeholder="' + (dmPaste ? 'http://localhost:8080/callback?code=...' : 'Paste the address here') + '" value="' + escapeHtml(f.pasted || '') + '">' +
             '<button type="submit" class="cx-btn cx-btn-primary" id="cx-continue">Continue</button>' +
           '</div>' +
-          '<p class="cx-help">The page itself will probably fail to load \u2014 that is expected. Copy the whole address from the browser bar, including everything after the question mark.</p>' +
+          '<p class="cx-help">' + (dmPaste
+            ? 'The page itself will probably fail to load \u2014 that is expected. Copy the whole address from the browser bar, including everything after the question mark.'
+            : 'After you approve, your browser may show a page that can\u2019t load. That\u2019s normal \u2014 the address at the top is all aanya needs. Copy all of it.') + '</p>' +
         '</form>' +
         errorHtml(f.error) +
         okHtml(f.ok) +
@@ -1450,14 +1549,18 @@
     if (!acts.set_credentials) {
       return sectionHtml('Credentials',
         '<div class="cx-notice">' + icon('alert', 15) +
-          '<span>This server does not accept credentials for ' + escapeHtml(c.name || 'this connector') + ' from the app. It is configured elsewhere for now.</span>' +
+          '<span>' + (devMode()
+            ? 'This server does not accept credentials for ' + escapeHtml(c.name || 'this connector') + ' from the app. It is configured elsewhere for now.'
+            : 'Connecting ' + escapeHtml(c.name || 'this') + ' from the app isn\u2019t available yet.') + '</span>' +
         '</div>');
     }
 
     if (!fields.length) {
       return sectionHtml('Credentials',
         '<div class="cx-notice">' + icon('alert', 15) +
-          '<span>The server did not list any settings for this connector, so there is nothing to fill in here.</span>' +
+          '<span>' + (devMode()
+            ? 'The server did not list any settings for this connector, so there is nothing to fill in here.'
+            : 'Connecting ' + escapeHtml(c.name || 'this') + ' isn\u2019t available yet.') + '</span>' +
         '</div>');
     }
 
@@ -1471,11 +1574,12 @@
       var val = vals[env] !== undefined ? String(vals[env]) : '';
       rows += '<div class="cx-field">' +
         '<div class="cx-field-top">' +
-          '<label class="cx-label" for="' + escapeHtml(inputId) + '">' + escapeHtml(fld.label || env) + '</label>' +
+          '<label class="cx-label" for="' + escapeHtml(inputId) + '">' + escapeHtml(fieldLabel(fld)) +
+            (devMode() && fld.label ? ' <span class="cx-env">' + escapeHtml(env) + '</span>' : '') + '</label>' +
           '<span class="cx-set' + (fld.is_set ? ' is-set' : '') + '" data-cx-set-for="' + escapeHtml(env) + '">' +
             (fld.is_set ? 'Set' : (fld.required ? 'Not set' : 'Not set, optional')) + '</span>' +
         '</div>' +
-        '<input id="' + escapeHtml(inputId) + '" class="cx-input' + (secret ? '' : ' cx-input-mono') + '" ' +
+        '<input id="' + escapeHtml(inputId) + '" class="cx-input' + (secret || !devMode() ? '' : ' cx-input-mono') + '" ' +
           'type="' + (secret ? 'password' : 'text') + '" data-cx-env="' + escapeHtml(env) + '" ' +
           'autocomplete="off" autocapitalize="off" spellcheck="false" ' +
           'placeholder="' + escapeHtml(fld.placeholder || (fld.is_set ? 'Stored \u2014 leave blank to keep' : '')) + '" ' +
@@ -1489,8 +1593,12 @@
 
     return sectionHtml('Credentials',
       '<p class="cx-lede">' + (setCount
-        ? 'These values are stored on the server. Only the ones you type here are written \u2014 leave a field blank to keep what is already stored.'
-        : 'Fill these in and aanya will use them straight away, without editing any files by hand.') + '</p>' +
+        ? (devMode()
+            ? 'These values are stored on the server. Only the ones you type here are written \u2014 leave a field blank to keep what is already stored.'
+            : 'Kept private to your account. Leave a field blank to keep what\u2019s already saved.')
+        : (devMode()
+            ? 'Fill these in and aanya will use them straight away, without editing any files by hand.'
+            : 'Fill these in and aanya can use them right away. They\u2019re kept private to your account.')) + '</p>' +
       '<form id="cx-cred-form" novalidate>' + rows +
         '<div class="cx-actions">' +
           '<button type="submit" class="cx-btn cx-btn-primary" id="cx-save">Save</button>' +
@@ -1522,7 +1630,7 @@
         '</div>' +
       '</div>' +
       '<div class="cx-facts">' +
-        factHtml('Group', escapeHtml(String(c.category || '\u2014'))) +
+        factHtml('Group', escapeHtml(c.category ? displayCategory(c.category) : '\u2014')) +
         factHtml('Signs in by', escapeHtml(AUTH_LABEL[String(c.auth)] || String(c.auth || '\u2014'))) +
         factHtml('Accounts', escapeHtml(accounts.length ? String(accounts.length) : 'None')) +
       '</div>' +
@@ -1546,7 +1654,7 @@
     var st = statusInfo(c);
     setHeader({
       title: c.name || 'Connector',
-      sub: (c.category ? String(c.category) + ' \u00B7 ' : '') + st.text,
+      sub: (c.category ? displayCategory(c.category) + ' \u00B7 ' : '') + st.text,
       mark: brandLogo(c, 18),
       back: true,
     });
@@ -1588,7 +1696,7 @@
     }
     setHeader({
       title: c.name || 'Connector',
-      sub: (c.category ? String(c.category) + ' \u00B7 ' : '') + st.text,
+      sub: (c.category ? displayCategory(c.category) + ' \u00B7 ' : '') + st.text,
       mark: brandLogo(c, 18),
       back: true,
     });
@@ -1819,7 +1927,7 @@
       })
       .catch(function (err) {
         f.phase = 'failed';
-        f.error = errInfo(err).message;
+        f.error = actionErrorText(err);
         paintDetail();
         return null;
       });
@@ -1865,7 +1973,7 @@
       })
       .catch(function (err) {
         f.phase = 'paste';
-        f.error = errInfo(err).message;
+        f.error = actionErrorText(err);
         paintDetail();
         return null;
       });
@@ -1913,7 +2021,7 @@
         return loadList({ silent: true });
       })
       .catch(function (err) {
-        f.error = errInfo(err).message;
+        f.error = actionErrorText(err);
         paintDetail();
         return null;
       });
@@ -1946,7 +2054,7 @@
         return loadList({ silent: true });
       })
       .catch(function (err) {
-        f.error = errInfo(err).message;
+        f.error = actionErrorText(err);
         paintDetail();
         return null;
       });
@@ -2045,10 +2153,12 @@
   function open() {
     init();
     if (!els.surface) return;
-    // Two overlays must never stack — opening Connectors takes Monitors away.
-    if (window.AanyaMonitors && typeof window.AanyaMonitors.close === 'function') {
-      try { window.AanyaMonitors.close(); } catch (e) { /* ignore */ }
-    }
+    // Overlays must never stack — opening Connectors takes Monitors and
+    // Teach aanya away (they sit on the same layer).
+    ['AanyaMonitors', 'AanyaLearn'].forEach(function (n) {
+      if (window[n] && typeof window[n].close === 'function') { try { window[n].close(); } catch (e) { /* ignore */ } }
+    });
+    watchDevMode(rerenderForDevMode);
     state.open = true;
     positionSurface();
     els.surface.hidden = false;
@@ -2064,6 +2174,12 @@
     if (els.surface) els.surface.hidden = true;
     setNavActive(false);
     setConversationsDimmed(false);
+  }
+
+  function rerenderForDevMode() {
+    if (!state.open) return;
+    if (state.connectorId !== null) renderDetail();
+    else if (state.listStatus === 'ready' || state.listStatus === 'error') renderList();
   }
 
   function refresh() {
