@@ -395,6 +395,16 @@ async function testScreenCaptureRegionAndErrors() {
       assert.ok(r.error.includes('System Settings > Privacy & Security > Screen Recording'));
     }
 
+    // macOS says Screen Recording is off: refused up front — screencapture
+    // never runs (on recent macOS it would return just the wallpaper).
+    for (const status of ['denied', 'restricted']) {
+      ({ tools } = mediaTools(env, () => { throw new Error('must not spawn'); }, { screenAccessStatus: () => status }));
+      r = await tools.screen_capture({}, {});
+      assert.strictEqual(r.ok, false);
+      assert.ok(r.error.includes('The user must allow Screen Recording for aanya'));
+      assert.ok(r.error.includes('System Settings > Privacy & Security > Screen Recording'));
+    }
+
     // non-mac degrades to a loud error, never a throw
     ({ tools } = mediaTools(env, () => { throw new Error('must not spawn'); }, { platform: 'linux' }));
     r = await tools.screen_capture({}, {});

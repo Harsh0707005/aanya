@@ -18,6 +18,21 @@ const ENVELOPE_VERSION = 1;
 /** @type {{ token: string, user: object, expiresAt: string|null, savedAt: string } | null} */
 let memoryOnly = null;
 
+/**
+ * A session file that exists but this process cannot decrypt (key: its
+ * path + mtime). Remembered so one launch asks the keychain once, not on
+ * every load() — main, the voice engine and auth all read the session.
+ *
+ * WHY THE FILE IS KEPT, NOT DELETED: on an ad-hoc-signed build an update
+ * changes the code signature, and macOS may refuse (or ask before granting)
+ * the keychain key safeStorage encrypted with. That is not a corrupt file —
+ * the user may click "Always Allow" on the next launch and it decrypts fine.
+ * Deleting it would throw that away. Keeping it costs nothing: load() reports
+ * "no session" (the app shows sign-in, a clean sign-out), a new sign-in
+ * overwrites it atomically, and sign-out / clear() still removes it.
+ */
+let unreadableKey = null;
+
 function sessionPath(userDataPath) {
   return path.join(userDataPath, SESSION_FILENAME);
 }
@@ -66,9 +81,13 @@ function load(userDataPath) {
     return null;
   }
 
+  const key = _fileKey(file);
+  if (key && key === unreadableKey) return null;
+
   if (!isAvailable()) {
-    // Can't decrypt — treat as no session (don't leave a dead file forever).
-    _deleteQuiet(file);
+    // Encryption is unavailable right now (keychain locked / refused): the
+    // file is fine, this run just can't open it. Signed out, file kept.
+    unreadableKey = key;
     return null;
   }
 
@@ -77,7 +96,9 @@ function load(userDataPath) {
     const buf = Buffer.from(envelope.data, 'base64');
     plain = _safeStorage().decryptString(buf);
   } catch {
-    _deleteQuiet(file);
+    // The keychain would not give us the key (typically: an update changed
+    // the app's signature). Signed out, file kept — see unreadableKey.
+    unreadableKey = key;
     return null;
   }
 
@@ -135,6 +156,7 @@ function save(userDataPath, session) {
   }
 
   memoryOnly = null;
+  unreadableKey = null;
   let encrypted;
   try {
     encrypted = _safeStorage().encryptString(JSON.stringify(payload));
@@ -170,7 +192,25 @@ function save(userDataPath, session) {
 
 function clear(userDataPath) {
   memoryOnly = null;
+  unreadableKey = null;
   _deleteQuiet(sessionPath(userDataPath));
+}
+
+/** True when a session file exists that this run could not decrypt. */
+function hasUnreadable(userDataPath) {
+  const file = sessionPath(userDataPath);
+  if (!fs.existsSync(file)) return false;
+  if (load(userDataPath)) return false;
+  return !!unreadableKey && unreadableKey === _fileKey(file);
+}
+
+function _fileKey(file) {
+  try {
+    const st = fs.statSync(file);
+    return `${file}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
 }
 
 function _deleteQuiet(file) {
@@ -185,6 +225,7 @@ module.exports = {
   load,
   save,
   clear,
+  hasUnreadable,
   isAvailable,
   sessionPath,
 };

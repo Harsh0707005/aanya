@@ -25,6 +25,20 @@ const {
   speechForAnswer,
 } = require('./voice-announcements');
 const { createScreenTurn } = require('./screen-turn');
+const { friendlyError } = require('./notch-copy');
+
+/**
+ * Packaged builds go to people who never read a log: transcripts of what they
+ * said are kept out of the console there. AANYA_VOICE_DEBUG=1 brings them back.
+ */
+function shouldLogTranscripts() {
+  if (/^(1|true|yes|on)$/i.test(String(process.env.AANYA_VOICE_DEBUG || '').trim())) return true;
+  try {
+    const { app } = require('electron');
+    if (app && typeof app === 'object' && app.isPackaged) return false;
+  } catch { /* plain node */ }
+  return true;
+}
 
 const BLOCK_SAMPLES = 480; // 30 ms @ 16 kHz
 // ~2.0s of processed audio. 2000/30 = 66.67, so 67 blocks.
@@ -261,6 +275,7 @@ function createVoiceEngine(opts = {}) {
   // Dev-terminal diagnostics: why a spoken "aanya" did or did not wake her.
   // Printed to the same console as the rest of the app; nothing leaves the machine.
   const vlog = (msg) => { try { console.log(`[voice] ${msg}`); } catch { /* ignore */ } };
+  const logTranscripts = opts.logTranscripts != null ? !!opts.logTranscripts : shouldLogTranscripts();
   let pcmBlocks = 0;
   // Said just "aanya": listen once more for the command instead of giving up.
   let followUp = false;
@@ -280,6 +295,14 @@ function createVoiceEngine(opts = {}) {
   let lastPcmAt = 0;
   let micRestarts = 0;
   let micWatch = null;
+  // The mic itself is refused (permission denied / no device). Restarting it
+  // every few seconds cannot fix that, so the watchdog stands down until the
+  // capture window reports ready again.
+  let micBlocked = false;
+  // Bumped by every start() and stop(). A start() that awaited (wake model
+  // load) and comes back to a different generation was overtaken by a stop()
+  // — e.g. voice turned off, or signed out — and must not open the mic.
+  let startGen = 0;
   let finishCurrentSpeech = null; // resolves the reply being played (used when it is cut off)
   let abortControllers = new Set();
   let utterance = null; // { endpointer, frames: Buffer[], speakerLevel }
@@ -315,10 +338,10 @@ function createVoiceEngine(opts = {}) {
     try { bus.emit('event', kind, payload); } catch { /* ignore */ }
   }
 
-  function setStatus(next, detail) {
+  function setStatus(next, detail, extra) {
     state = next;
     reason = detail || '';
-    try { onStatus({ state, detail: reason }); } catch { /* ignore */ }
+    try { onStatus({ state, detail: reason, ...(extra || {}) }); } catch { /* ignore */ }
   }
 
   function newAbort() {
@@ -394,7 +417,9 @@ function createVoiceEngine(opts = {}) {
       }
       if (!res.ok) {
         const t = await res.text().catch(() => '');
-        throw new Error(`/transcribe ${res.status}: ${t.slice(0, 200)}`);
+        const e = new Error(`/transcribe ${res.status}: ${t.slice(0, 200)}`);
+        e.status = res.status;
+        throw e;
       }
       const j = await res.json();
       return String((j && j.text) || '').trim();
@@ -909,24 +934,21 @@ function createVoiceEngine(opts = {}) {
         body: JSON.stringify({ text }),
         signal: ac.signal,
       });
-      if (res.status === 404) {
-        await publish('notice', { text: 'Voice playback unavailable (no /speak on this server)' });
-        return false;
-      }
       if (!res.ok) {
-        await publish('notice', { text: `Could not speak the answer (${res.status})` });
+        vlog(`speak failed: HTTP ${res.status}`);
+        await publish('notice', { text: friendlyError('speak', res.status) });
         return false;
       }
       const ab = await res.arrayBuffer();
       if (!ab || ab.byteLength < 44) {
-        await publish('notice', { text: 'Could not speak the answer (empty audio)' });
+        vlog('speak failed: the server sent no audio');
+        await publish('notice', { text: friendlyError('speak') });
         return false;
       }
       return Buffer.from(ab);
     } catch (err) {
-      await publish('notice', {
-        text: `Could not speak the answer (${err && err.message ? err.message : 'error'})`,
-      });
+      vlog(`speak failed: ${err && err.message ? err.message : err}`);
+      await publish('notice', { text: friendlyError('speak', err) });
       return false;
     } finally {
       clearTimeout(timer);
@@ -957,6 +979,9 @@ function createVoiceEngine(opts = {}) {
         nodeIntegration: false,
         sandbox: true,
         backgroundThrottling: false,
+        // Hidden window, no user gesture ever reaches it: her replies must
+        // still be allowed to play.
+        autoplayPolicy: 'no-user-gesture-required',
       },
     });
     try { win.setMenuBarVisibility(false); } catch { /* ignore */ }
@@ -1344,10 +1369,8 @@ function createVoiceEngine(opts = {}) {
       try {
         text = await transcribe(wav);
       } catch (err) {
-        const msg = err && err.code === 'AUTH'
-          ? 'Not signed in — sign in to talk to aanya.'
-          : `Transcription failed: ${err && err.message ? err.message : err}`;
-        await publish('notice', { text: msg });
+        vlog(`transcription failed: ${err && err.message ? err.message : err}`);
+        await publish('notice', { text: friendlyError('transcribe', err) });
         await settle();
         return;
       }
@@ -1364,11 +1387,15 @@ function createVoiceEngine(opts = {}) {
       } else {
         // Two-stage check failed: the detector fired, but what was actually said
         // has no "aanya" in it. Treat it as a false wake and say nothing.
-        vlog(`ignored a likely false wake (score ${Number(meta.score).toFixed(2)}${meta.during && meta.during !== 'idle' ? `, while ${meta.during}` : ''}): heard ${JSON.stringify(text)}`);
+        vlog(`ignored a likely false wake (score ${Number(meta.score).toFixed(2)}${meta.during && meta.during !== 'idle' ? `, while ${meta.during}` : ''})${logTranscripts ? `: heard ${JSON.stringify(text)}` : ''}`);
         await settle();
         return;
       }
-      vlog(`heard: ${JSON.stringify(text)}${command !== text ? ` → command ${JSON.stringify(command)}` : ''}`);
+      if (logTranscripts) {
+        vlog(`heard: ${JSON.stringify(text)}${command !== text ? ` → command ${JSON.stringify(command)}` : ''}`);
+      } else {
+        vlog(`heard ${text.split(/\s+/).filter(Boolean).length} words`);
+      }
 
       if (!command) {
         if (found && !followUp && running && !destroyed) {
@@ -1469,10 +1496,8 @@ function createVoiceEngine(opts = {}) {
           answer = String(got || '');
         }
       } catch (err) {
-        const msg = err && err.code === 'AUTH'
-          ? 'Not signed in — sign in to talk to aanya.'
-          : (err && err.message ? err.message : 'Something went wrong');
-        await publish('notice', { text: msg });
+        vlog(`request failed: ${err && err.message ? err.message : err}`);
+        await publish('notice', { text: friendlyError('ask', err) });
         answer = 'Sorry, something went wrong.';
         spoken = null;
         display = null;
@@ -1532,7 +1557,7 @@ function createVoiceEngine(opts = {}) {
 
   /** Watchdog: the mic stream must keep delivering audio while voice is on. */
   function checkMic() {
-    if (!running || destroyed || !capture) return;
+    if (!running || destroyed || !capture || micBlocked) return;
     if (!lastPcmAt) { lastPcmAt = Date.now(); return; }
     if (Date.now() - lastPcmAt < MIC_SILENT_MS) { micRestarts = 0; return; }
     micRestarts += 1;
@@ -1566,7 +1591,10 @@ function createVoiceEngine(opts = {}) {
 
   async function start(startOpts = {}) {
     if (running) return status();
+    const gen = ++startGen;
+    const overtaken = () => gen !== startGen;
     destroyed = false;
+    micBlocked = false;
     userDataPath = startOpts.userDataPath || userDataPath || resolveUserData();
     // conversationId deliberately not restored from disk: a new boot is a new session.
 
@@ -1616,19 +1644,32 @@ function createVoiceEngine(opts = {}) {
         }
       },
     });
+    let freshScorer = null;
     try {
-      scorer = makeScorer();
-      await scorer.ensureSessions();
+      freshScorer = makeScorer();
+      scorer = freshScorer;
+      await freshScorer.ensureSessions();
     } catch (err) {
+      if (overtaken()) {
+        try { freshScorer && freshScorer.destroy(); } catch { /* ignore */ }
+        return status();
+      }
       const code = err && err.code;
       const msg = code === 'RUNTIME_MISSING'
         ? 'Wake-word runtime unavailable (onnxruntime-node failed to load).'
         : code === 'MODELS_MISSING'
           ? 'Wake-word models missing from the app bundle.'
           : `Wake-word failed to load: ${err && err.message ? err.message : err}`;
+      vlog(msg);
       setStatus('unavailable', msg);
       scorer = null;
       await publish('state', { phase: 'unavailable' });
+      return status();
+    }
+    if (overtaken()) {
+      // stop() ran while the wake model was loading: leave the mic closed.
+      try { freshScorer.destroy(); } catch { /* ignore */ }
+      if (scorer === freshScorer) scorer = null;
       return status();
     }
 
@@ -1636,14 +1677,26 @@ function createVoiceEngine(opts = {}) {
       onPcm: (samples) => enqueuePcm(samples),
       onError: async (payload) => {
         const code = payload && payload.code;
-        let detail = (payload && payload.message) || 'microphone error';
+        if (code === 'PLAYBACK') {
+          // Her reply could not play; playback-ended already released the
+          // turn. Not a microphone problem — the engine keeps listening.
+          vlog(`playback failed: ${(payload && payload.message) || 'unknown'}`);
+          return;
+        }
+        vlog(`microphone error (${code || 'unknown'}): ${(payload && payload.message) || ''}`);
+        let detail = 'The microphone stopped working.';
+        let notice = "Can't hear you \u00b7 check the mic";
         if (code === 'NotAllowedError') {
           detail = 'Microphone access denied. Enable it in System Settings → Privacy & Security → Microphone.';
+          notice = 'Microphone is off for aanya';
+          micBlocked = true;
         } else if (code === 'NotFoundError') {
           detail = 'No microphone found.';
+          notice = 'No microphone found';
+          micBlocked = true;
         }
-        setStatus('unavailable', detail);
-        await publish('notice', { text: detail });
+        setStatus('unavailable', detail, { micDenied: code === 'NotAllowedError', micMissing: code === 'NotFoundError' });
+        await publish('notice', { text: notice });
         await publish('state', { phase: 'unavailable' });
       },
       onPlaybackEnded: () => {
@@ -1651,7 +1704,15 @@ function createVoiceEngine(opts = {}) {
           try { capture._onPlaybackEnded(); } catch { /* ignore */ }
         }
       },
-      onReady: () => {},
+      onReady: () => {
+        // The capture window opened the mic: whatever went wrong before (a
+        // denial since fixed, a rebuilt window) is over.
+        micBlocked = false;
+        lastPcmAt = 0;
+        if (running && !destroyed && state !== 'connected') {
+          setStatus('connected', 'built-in voice engine');
+        }
+      },
     };
 
     captureHandlers = handlers;
@@ -1683,6 +1744,7 @@ function createVoiceEngine(opts = {}) {
   }
 
   async function stop() {
+    startGen += 1;
     running = false;
     speaking = false;
     currentSpeech = null;

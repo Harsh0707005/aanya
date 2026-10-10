@@ -1361,9 +1361,113 @@ async function testInterruptStopsSpeech() {
   pass('saying her name mid-reply cuts the reply');
 }
 
+async function testStopDuringStartKeepsMicClosed() {
+  let captures = 0;
+  const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(),
+    micWatchdog: false,
+    createCapture: () => { captures += 1; return { play() {}, stopPlayback() {}, startMic() {}, stopMic() {}, destroy() {} }; },
+    fetchImpl: async () => new Response('{}'),
+  });
+  // stop() lands while start() is still loading the wake model.
+  const starting = engine.start({ serverUrl: 'http://127.0.0.1:9', token: 'tok' });
+  await engine.stop();
+  await starting;
+  assert.strictEqual(captures, 0, 'the mic was never opened');
+  assert.strictEqual(engine.status().running, false);
+  pass('stop() during start(): the overtaken start never opens the mic');
+}
+
+async function testMicErrorsAreHandledPlainly() {
+  let handlers = null;
+  const statuses = [];
+  const notices = [];
+  const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(),
+    micWatchdog: false,
+    onStatus: (st) => statuses.push({ ...st }),
+    onEvent: (kind, data) => { if (kind === 'notice') notices.push(data.text); },
+    createCapture: (h) => { handlers = h; return { play() {}, stopPlayback() {}, startMic() {}, stopMic() {}, destroy() {} }; },
+    fetchImpl: async () => new Response('{}'),
+  });
+  const st = await engine.start({ serverUrl: 'http://127.0.0.1:9', token: 'tok' });
+  if (st.state !== 'connected') throw new Error(`expected connected, got ${JSON.stringify(st)}`);
+
+  // A playback failure (autoplay NotAllowedError) is NOT a microphone denial.
+  await handlers.onError({ code: 'PLAYBACK', message: 'play() failed' });
+  assert.strictEqual(engine.status().state, 'connected');
+  assert.strictEqual(notices.length, 0);
+
+  await handlers.onError({ code: 'NotAllowedError', message: 'Permission denied' });
+  assert.strictEqual(engine.status().state, 'unavailable');
+  const denied = statuses[statuses.length - 1];
+  assert.strictEqual(denied.micDenied, true, 'the controller is told it is a permission denial');
+  assert.strictEqual(notices[notices.length - 1], 'Microphone is off for aanya');
+
+  // The capture window opens the mic again (access granted): connected.
+  handlers.onReady();
+  assert.strictEqual(engine.status().state, 'connected');
+  await engine.stop();
+  pass('mic errors: playback ≠ denial; denial is flagged; ready restores connected');
+}
+
+async function testFailureNoticesArePlain() {
+  const notices = [];
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/transcribe')) {
+      return { ok: false, status: 500, async text() { return 'Traceback (most recent call last): KeyError'; }, async json() { return {}; } };
+    }
+    return { ok: false, status: 404, async text() { return 'nope'; }, async json() { return {}; } };
+  };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ve-plain-'));
+  const engine = createVoiceEngine({
+    screenTurn: hermeticScreenTurn(), userDataPath: tmp, fetchImpl, micWatchdog: false,
+    onEvent: (kind, data) => { if (kind === 'notice') notices.push(data.text); },
+    createCapture: () => ({ play() {}, stopPlayback() {}, startMic() {}, stopMic() {}, destroy() {} }),
+  });
+  await engine.start({ serverUrl: 'http://127.0.0.1:9', token: 'tok', userDataPath: tmp });
+  await engine.processUtterance(oneSecondPcm());
+  assert.ok(notices.length >= 1, 'a notice was shown');
+  for (const n of notices) {
+    assert.ok(!/transcribe|Traceback|\b5\d\d\b|Error/i.test(n), `plain notice: "${n}"`);
+  }
+  await engine.stop();
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+  pass('a failed transcription shows a short plain notice, details stay in the log');
+}
+
+async function testSystemVolumeIsThrottled() {
+  const vol = require('../lib/system-volume');
+  let runs = 0;
+  vol._setRunnerForTest(async () => { runs += 1; return { system_volume: 40 + runs, volume_muted: false }; });
+  try {
+    // Level events fire many times a second; only the first call runs osascript.
+    const first = await vol.getSystemVolume();
+    for (let i = 0; i < 50; i += 1) await vol.getSystemVolume();
+    assert.strictEqual(runs, 1, 'one osascript for a burst of reads');
+    assert.strictEqual(first.system_volume, 41);
+    // Older than the cache window: the caller gets the last reading at once,
+    // one refresh runs in the background.
+    vol._ageCacheForTest(vol.CACHE_MS + 1);
+    const stale = await vol.getSystemVolume();
+    assert.strictEqual(stale.system_volume, 41, 'stale reading returned without waiting');
+    await sleep(5);
+    assert.strictEqual(runs, 2, 'exactly one background refresh');
+    assert.strictEqual((await vol.getSystemVolume()).system_volume, 42);
+    assert.ok(vol.CACHE_MS >= 10_000, 'at most one osascript every ~10s');
+  } finally {
+    vol._setRunnerForTest(null);
+  }
+  pass('system volume: one osascript per ~10s while voice is on, never blocks an event');
+}
+
 (async () => {
   try {
     testWavHeader();
+    await testStopDuringStartKeepsMicClosed();
+    await testMicErrorsAreHandledPlainly();
+    await testFailureNoticesArePlain();
     testStripWake();
     await testVolumeFields();
     await testNoToken();
@@ -1394,6 +1498,7 @@ async function testInterruptStopsSpeech() {
     await testLeftoversBecomeTheNextTurn();
     await testInterruptStopsSpeech();
     await testInterruptReleasesTheReplyImmediately();
+    await testSystemVolumeIsThrottled();
     console.log(`\n${passed} passed`);
   } catch (err) {
     console.error('FAIL', err && err.stack ? err.stack : err);

@@ -4,14 +4,19 @@ const WebSocket = require('ws');
 
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
+// The server pings every 25s; nothing at all for this long means the socket
+// is half-open (common after sleep or a Wi-Fi change) and is dropped.
 const DEAD_MS = 40000;
+// A handshake that never completes (captive portal, dead route) is abandoned.
+const HANDSHAKE_TIMEOUT_MS = 15000;
 
 /**
  * Main-process WebSocket client for /ws.
  * Uses Bearer header (never query-string token).
  * Stops reconnecting on auth-failed / locked.
  */
-function createWsClient({ getSettings, authState, onState, onEvent }) {
+function createWsClient({ getSettings, authState, onState, onEvent, WebSocketImpl }) {
+  const WsCtor = WebSocketImpl || WebSocket;
   let socket = null;
   let intentionalClose = false;
   let attempt = 0;
@@ -111,8 +116,9 @@ function createWsClient({ getSettings, authState, onState, onEvent }) {
     emitState('connecting', { attempt });
 
     try {
-      socket = new WebSocket(wsUrl, {
+      socket = new WsCtor(wsUrl, {
         headers: { Authorization: `Bearer ${token}` },
+        handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
       });
     } catch (err) {
       scheduleReconnect();
@@ -219,6 +225,24 @@ function createWsClient({ getSettings, authState, onState, onEvent }) {
     connect();
   }
 
+  /**
+   * The Mac just woke (or the network changed). A socket that still looks
+   * open may be half-open, and a pending retry may be minutes of backoff away.
+   * Drop it and reconnect now — but never past an auth/lockout stop.
+   */
+  function nudge() {
+    if (!enabled) return;
+    if (authState.status === 'auth-failed' || authState.status === 'locked') return;
+    attempt = 0;
+    if (socket) {
+      try { socket.terminate(); } catch { /* ignore */ }
+      // 'close' fires and schedules the (now immediate-ish) reconnect.
+      return;
+    }
+    if (intentionalClose) return;
+    connect();
+  }
+
   function setEnabled(v) {
     enabled = !!v;
     if (!enabled) disconnect();
@@ -229,8 +253,9 @@ function createWsClient({ getSettings, authState, onState, onEvent }) {
     connect,
     disconnect,
     reconnectNow,
+    nudge,
     setEnabled,
   };
 }
 
-module.exports = { createWsClient };
+module.exports = { createWsClient, DEAD_MS, HANDSHAKE_TIMEOUT_MS };

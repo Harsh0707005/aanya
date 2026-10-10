@@ -236,7 +236,65 @@
     return null;
   }
 
+  // -------------------------------------------------------------- errors ----
+
+  /**
+   * Plain-language notch copy for a failed voice step. The notch is seen by
+   * people who never read a log: no status codes, no URL paths, no exception
+   * text. Every string here fits MAX_CHARS so summarize() never has to clip it.
+   */
+  const ERROR_TEXT = {
+    signedOut: 'Signed out · sign in to aanya',
+    offline: "Can't reach aanya · check internet",
+    timeout: 'That took too long · try again',
+    busy: 'aanya is busy · try again soon',
+    transcribe: "Couldn't catch that · try again",
+    speak: "Couldn't say the answer out loud",
+    ask: 'Something went wrong · try again',
+  };
+
+  /** The HTTP status a voice error carries, from .status or its message. */
+  function errorStatus(err) {
+    if (!err) return null;
+    const direct = Number(err.status || err.statusCode);
+    if (Number.isFinite(direct) && direct >= 100 && direct < 600) return direct;
+    const m = String(err.message || err || '').match(/(?:^|[\s/(:])([1-5]\d\d)(?=[\s:)]|$)/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function looksOffline(err) {
+    const code = String((err && (err.code || (err.cause && err.cause.code))) || '');
+    if (/^(ENOTFOUND|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)$/.test(code)) {
+      return true;
+    }
+    const msg = String((err && err.message) || err || '').toLowerCase();
+    return /fetch failed|network|getaddrinfo|socket hang up|econnre|enotfound|offline/.test(msg);
+  }
+
+  /**
+   * Map any voice-step failure to one short, friendly line.
+   * @param {'transcribe'|'ask'|'speak'} step
+   * @param {*} err  an Error, a {status} object, a bare status number, or nothing
+   */
+  function friendlyError(step, err) {
+    const e = typeof err === 'number' ? { status: err } : err;
+    if (e && (e.code === 'AUTH')) return ERROR_TEXT.signedOut;
+    const status = errorStatus(e);
+    if (status === 401 || status === 403) return ERROR_TEXT.signedOut;
+    if (status === 429) return ERROR_TEXT.busy;
+    if (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR' || e.name === 'TimeoutError')) {
+      return ERROR_TEXT.timeout;
+    }
+    if (status === 408 || status === 504) return ERROR_TEXT.timeout;
+    if (status == null && looksOffline(e)) return ERROR_TEXT.offline;
+    if (step === 'transcribe') return ERROR_TEXT.transcribe;
+    if (step === 'speak') return ERROR_TEXT.speak;
+    return ERROR_TEXT.ask;
+  }
+
   const api = {
+    ERROR_TEXT,
+    friendlyError,
     MAX_WORDS,
     MAX_CHARS,
     ELLIPSIS,

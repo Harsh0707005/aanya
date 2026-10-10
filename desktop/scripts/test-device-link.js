@@ -697,8 +697,105 @@ function assertLinkAuthStopStatusHelper() {
   pass('status() reports authStopped/parked; auth-status helper + constants exported');
 }
 
+function assertCapabilitiesMatchThisMac() {
+  const { defaultCapabilities, CAPABILITIES } = link;
+  const without = defaultCapabilities({ localAvailable: () => false });
+  assert.ok(!without.includes('desktop_control'), 'no repo checkout → no desktop_control');
+  assert.deepStrictEqual(without, CAPABILITIES.filter((c) => c !== 'desktop_control'));
+  assert.deepStrictEqual(defaultCapabilities({ localAvailable: () => true }), [...CAPABILITIES]);
+
+  const { localToolsAvailable, learnRecorderAvailable } = require('../lib/device-local');
+  const none = () => false;
+  assert.strictEqual(localToolsAvailable({ env: {}, existsSync: none, baseDir: '/Applications/aanya.app/Contents/Resources/app.asar/lib' }), false,
+    'a downloaded app bundle has no repo');
+  assert.strictEqual(learnRecorderAvailable({ env: {}, existsSync: none, homedir: '/nope', baseDir: '/x/y' }), false);
+  assert.strictEqual(
+    learnRecorderAvailable({ env: {}, existsSync: (p) => p === '/home/u/.aanya/bin/aanya_learn_rec', homedir: '/home/u', baseDir: '/x/y' }),
+    true, 'an installed recorder is enough',
+  );
+
+  const learnImpl = { handleWireCall: async () => ({ ok: true, payload: {} }) };
+  const mk = (learnAvailable) => link.createDeviceLink({
+    getServerUrl: () => 'http://127.0.0.1:8010', getToken: () => 't', isSignedIn: () => true,
+    learnImpl, learnAvailable, localAvailable: () => false,
+    timers: { setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} },
+  });
+  assert.ok(!mk(() => false)._internals.CAPABILITIES.includes('learn_mode'), 'no recorder → no learn_mode');
+  assert.ok(mk(() => true)._internals.CAPABILITIES.includes('learn_mode'));
+  assert.ok(!mk(() => true)._internals.CAPABILITIES.includes('desktop_control'));
+  pass('hello advertises desktop_control / learn_mode only when this Mac can run them');
+}
+
+async function assertSilentSocketIsDropped() {
+  let clock = 1_000;
+  const sockets = [];
+  class FakeWs extends EventEmitter {
+    constructor(_url, opts) {
+      super();
+      this.opts = opts;
+      this.readyState = 0;
+      this.sent = [];
+      this.terminated = false;
+      sockets.push(this);
+      process.nextTick(() => { this.readyState = 1; this.emit('open'); });
+    }
+    send(d) { this.sent.push(String(d)); }
+    close() { this.terminate(); }
+    terminate() {
+      if (this.terminated) return;
+      this.terminated = true;
+      this.readyState = 3;
+      process.nextTick(() => this.emit('close', 1006));
+    }
+  }
+  const timeouts = [];
+  const dl = link.createDeviceLink({
+    getServerUrl: () => 'http://127.0.0.1:8010',
+    getToken: () => 'tok',
+    isSignedIn: () => true,
+    userDataDir: tmpDir('aanya-link-silence-'),
+    wsFactory: FakeWs,
+    now: () => clock,
+    timers: {
+      setTimeout: (fn) => { timeouts.push(fn); return timeouts.length; },
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+    },
+  });
+  dl.start();
+  await new Promise((r) => setImmediate(r));
+  const first = sockets[0];
+  assert.strictEqual(first.opts.handshakeTimeout > 0, true, 'handshake has a timeout');
+  first.emit('message', JSON.stringify({ type: 'hello_ack' }));
+  assert.strictEqual(dl.status().phase, 'connected');
+
+  clock += 30_000;
+  dl._internals.checkSilence();
+  assert.strictEqual(first.terminated, false, 'quiet for 30s is fine (server pings every 20s)');
+  first.emit('message', JSON.stringify({ type: 'ping' }));
+  clock += link.SILENCE_TIMEOUT_MS + 1;
+  dl._internals.checkSilence();
+  assert.strictEqual(first.terminated, true, 'silent past the timeout → dropped as half-open');
+  await new Promise((r) => setImmediate(r));
+  assert.ok(timeouts.length >= 1, 'a reconnect is scheduled');
+
+  // Waking from sleep: drop and reconnect right away, no waiting on backoff.
+  timeouts.shift()();
+  await new Promise((r) => setImmediate(r));
+  const second = sockets[1];
+  assert.ok(second, 'reconnected');
+  second.emit('message', JSON.stringify({ type: 'hello_ack' }));
+  dl.nudge();
+  assert.strictEqual(second.terminated, true, 'resume drops the possibly half-open socket');
+  dl.stopNow();
+  pass('device link: a silent (half-open) socket is dropped after ~45s; resume reconnects');
+}
+
 async function main() {
   assertCapabilities();
+  assertCapabilitiesMatchThisMac();
+  await assertSilentSocketIsDropped();
   assertWsUrl();
   assertBackoff();
   assertAuthStopCodes();

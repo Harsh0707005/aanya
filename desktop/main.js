@@ -11,6 +11,7 @@ const {
   screen,
   powerMonitor,
   globalShortcut,
+  systemPreferences,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -44,11 +45,25 @@ try {
 }
 const {
   createAuthManager,
-  parseAuthDeepLink,
+  parseAuthDeepLinkParams,
+  sameAccount,
   WEBSITE_SIGNUP_URL,
   PROTOCOL_SCHEME,
   LIVE_SERVER_DEFAULT,
 } = require('./lib/auth');
+
+// A main-process exception must never put Electron's own error dialog (with a
+// stack trace) in front of a user. Log it and keep running; each subsystem
+// already degrades on its own.
+process.on('uncaughtException', (err) => {
+  try { console.error('[main] uncaught exception:', err && err.stack ? err.stack : err); } catch { /* ignore */ }
+});
+process.on('unhandledRejection', (reason) => {
+  try { console.error('[main] unhandled rejection:', reason && reason.stack ? reason.stack : reason); } catch { /* ignore */ }
+});
+
+/** System Settings → Privacy & Security → Microphone. */
+const MIC_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone';
 
 /** Public release feed — main-process only; never sent to the renderer. */
 const UPDATE_FEED_URL =
@@ -90,6 +105,23 @@ const authState = createAuthState();
 let pendingDeepLink = null;
 let authManager = null;
 /**
+ * Startup's first auth resolve. The window is shown BEFORE it finishes (a slow
+ * or captive network must not leave the app invisible); auth:status and deep
+ * links wait on it instead. Null until whenReady starts it.
+ * @type {Promise<void>|null}
+ */
+let authReady = null;
+let authResolved = false;
+/** IPC, menu and auth manager are wired: a window may be (re)created now. */
+let appStarted = false;
+/** createWindow() ran and its page has not shown yet. */
+let mainWindowLoading = false;
+/** Menu actions that arrived with no main window; replayed once it shows. */
+const pendingMenuActions = [];
+/** "aanya needs your microphone" was shown for the current denial. */
+let micDialogShown = false;
+let micDialogOpen = false;
+/**
  * Why the user is signed out, when it was NOT their own doing: 'expired' when a
  * stored/active session was rejected (401/403). lib/auth.js clears the session
  * silently, so without this the renderer just lands on the sign-in screen with
@@ -114,15 +146,21 @@ app.setPath('userData', profile.resolveUserDataPath(APP_DATA_DIR, app.isPackaged
 // has just updated onto this version". See lib/walkthrough-state.js.
 const PROFILE_EXISTED_AT_LAUNCH = fs.existsSync(settingsLib.settingsPath(app.getPath('userData')));
 
-// Register open-url at top level BEFORE whenReady — macOS can deliver the URL
-// before the app is ready on a cold start via aanya://…
-app.on('open-url', (event, url) => {
-  event.preventDefault();
-  if (app.isReady() && mainWindow) {
+/** Route a deep link: now if the window is up, else after it shows. */
+function routeDeepLink(url) {
+  if (appStarted && mainWindow && !mainWindow.isDestroyed() && !mainWindowLoading) {
     handleDeepLink(url);
   } else {
     pendingDeepLink = url;
   }
+  showMainWindow();
+}
+
+// Register open-url at top level BEFORE whenReady — macOS can deliver the URL
+// before the app is ready on a cold start via aanya://…
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  routeDeepLink(url);
 });
 
 const gotLock = app.requestSingleInstanceLock();
@@ -131,12 +169,27 @@ if (!gotLock) {
 } else {
   app.on('second-instance', (_event, argv) => {
     const urlArg = (argv || []).find((a) => typeof a === 'string' && a.startsWith(PROTOCOL_SCHEME + '://'));
-    if (urlArg) handleDeepLink(urlArg);
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    if (urlArg) routeDeepLink(urlArg);
+    else showMainWindow();
   });
+}
+
+/**
+ * Bring the main window to the front, creating it if it was closed.
+ *
+ * Do NOT decide this with BrowserWindow.getAllWindows(): with voice on, the
+ * hidden mic-capture window and the notch window always exist, so "no
+ * windows" never happens and a closed main window could never come back.
+ */
+function showMainWindow() {
+  if (!appStarted) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindowLoading && !mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
 }
 
 function userDataPath() {
@@ -276,7 +329,20 @@ const api = createApiClient({
 let wsClient = null;
 
 function sendToRenderer(channel, payload) {
-  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+  const ready = mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents;
+  if (channel === 'menu:action') {
+    // A menu item (Settings…, New Chat, Sign Out…) must still work after the
+    // main window was closed: bring it back and deliver once it has loaded.
+    if (ready && !mainWindowLoading) {
+      mainWindow.webContents.send(channel, payload);
+      showMainWindow();
+    } else {
+      pendingMenuActions.push(payload);
+      showMainWindow();
+    }
+    return;
+  }
+  if (ready) {
     mainWindow.webContents.send(channel, payload);
   }
 }
@@ -305,7 +371,12 @@ function storedSessionToken() {
  * was a stored session before, and now mode is none" is exactly "it expired".
  */
 async function resolveAuthTracked() {
-  const hadStoredSession = !!storedSessionToken();
+  // A session file the keychain would not open (typically after an update
+  // changed the app's signature) also counts: the user was signed in, and is
+  // now asked to sign in again with an explanation, not a silent blank form.
+  let unreadable = false;
+  try { unreadable = sessionStore.hasUnreadable(userDataPath()); } catch { unreadable = false; }
+  const hadStoredSession = !!storedSessionToken() || unreadable;
   const st = await authManager.resolve();
   if (st.mode === 'none') {
     if (hadStoredSession) sessionEndedReason = 'expired';
@@ -324,6 +395,74 @@ function onAuthChanged(status) {
   syncWsForAuth(status);
   syncDeviceLinkForAuth(status);
   syncDeviceBridgeForAuth(status);
+  syncVoiceForAuth();
+}
+
+/**
+ * Voice talks to the brain with the account's token. On sign-in, sign-out,
+ * expiry or a renewed token the engine is stopped and (if voice is on and
+ * someone is signed in) started again — never left running on a stale token,
+ * and never listening while signed out.
+ */
+function syncVoiceForAuth() {
+  try {
+    if (notchController) notchController.syncAuth();
+  } catch (err) {
+    try { console.error('[voice] auth sync failed:', err && err.message); } catch { /* ignore */ }
+  }
+}
+
+/** What the voice engine signs its requests with (see getNotch). */
+function voiceAuth() {
+  const st = authManager ? authManager.status() : { mode: 'none' };
+  const signedIn = authResolved && !!st && st.mode !== 'none';
+  let token = '';
+  if (signedIn && st.mode === 'session') token = authManager.getSessionToken() || '';
+  else if (signedIn && st.mode === 'legacy') token = getLegacyToken();
+  return {
+    signedIn,
+    token: String(token || '').trim(),
+    serverUrl: String((ensureSettings() && settings.serverUrl) || '').replace(/\/+$/, ''),
+  };
+}
+
+/**
+ * macOS has the microphone off for aanya. Said once per denial, in plain
+ * words, with a way to fix it; voice starts by itself once it is allowed
+ * (recheckMic on app focus).
+ */
+function onMicDenied(info) {
+  if (micDialogShown || micDialogOpen || quitting) return;
+  micDialogShown = true;
+  micDialogOpen = true;
+  const restricted = info && info.status === 'restricted';
+  const opts = {
+    type: 'warning',
+    message: 'aanya needs your microphone to hear you',
+    detail: restricted
+      ? 'Voice is on, but this Mac does not allow aanya to use the microphone (it may be managed by your organization or Screen Time).'
+      : 'Voice is on, but the microphone is turned off for aanya. Click Open Settings, turn on aanya in the list, then come back. aanya will start listening by itself.',
+    buttons: restricted ? ['OK'] : ['Open Settings', 'Not Now'],
+    defaultId: 0,
+    cancelId: restricted ? 0 : 1,
+    noLink: true,
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const shown = parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts);
+  Promise.resolve(shown).then((res) => {
+    if (!restricted && res && res.response === 0) {
+      shell.openExternal(MIC_SETTINGS_URL).catch(() => {});
+    }
+  }).catch(() => {}).finally(() => {
+    micDialogOpen = false;
+  });
+}
+
+/** Coming back to the app: maybe the microphone was just allowed. */
+function recheckVoiceMic() {
+  try {
+    if (notchController && notchController.recheckMic()) micDialogShown = false;
+  } catch { /* ignore */ }
 }
 
 /**
@@ -532,16 +671,23 @@ function createWindow() {
   }
 
   mainWindow = new BrowserWindow(winOpts);
+  mainWindowLoading = true;
   mainWindow.loadFile(path.join(DESKTOP_DIR, 'renderer', 'index.html'));
 
   mainWindow.once('ready-to-show', () => {
+    mainWindowLoading = false;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.show();
+    mainWindow.focus();
     emitEffectiveTheme();
     pushHealth();
     if (pendingDeepLink) {
       const url = pendingDeepLink;
       pendingDeepLink = null;
       handleDeepLink(url);
+    }
+    while (pendingMenuActions.length) {
+      sendToRenderer('menu:action', pendingMenuActions.shift());
     }
   });
 
@@ -555,6 +701,7 @@ function createWindow() {
   });
   mainWindow.on('closed', () => {
     mainWindow = null;
+    mainWindowLoading = false;
     // A second (notch) window would otherwise keep window-all-closed from
     // firing under AANYA_DESKTOP_QUIT_ON_CLOSE=1, leaving the app unquittable.
     if (process.platform !== 'darwin' || process.env.AANYA_DESKTOP_QUIT_ON_CLOSE === '1') {
@@ -728,9 +875,9 @@ function buildMenu() {
       role: 'help',
       submenu: [
         {
-          label: 'aanya on GitHub',
+          label: 'aanya Website',
           click: async () => {
-            await shell.openExternal('https://github.com');
+            await shell.openExternal('https://doitaanya.com');
           },
         },
       ],
@@ -943,6 +1090,8 @@ function registerIpc() {
     }
     if (patch.voiceNotch !== undefined) {
       if (typeof patch.voiceNotch !== 'boolean') throw new Error('voiceNotch must be boolean');
+      // Turning voice on again is a fresh request: explain a denied mic again.
+      if (patch.voiceNotch && !settings.voiceNotch) micDialogShown = false;
       settings.voiceNotch = patch.voiceNotch;
       try { getNotch().refresh(); } catch { /* best-effort */ }
     }
@@ -1007,6 +1156,11 @@ function registerIpc() {
 
   ipcMain.handle('auth:status', async () => {
     if (!authManager) return { mode: 'none', user: null, reachable: true, persisted: true, serverUrl: '' };
+    // The window shows before startup's auth check finishes; answer with the
+    // real status, not a premature "signed out" that would flash sign-in.
+    if (authReady) {
+      try { await authReady; } catch { /* resolve never throws */ }
+    }
     return authPayload(authManager.status());
   });
 
@@ -1038,7 +1192,14 @@ function registerIpc() {
   });
 
   ipcMain.handle('auth:openSignup', async () => {
-    await shell.openExternal(WEBSITE_SIGNUP_URL);
+    // A one-time state the website can hand back in aanya://auth?…&state=…,
+    // which marks the returning link as one THIS app asked for.
+    let url = WEBSITE_SIGNUP_URL;
+    try {
+      const state = authManager ? authManager.beginBrowserSignIn() : '';
+      if (state) url = `${WEBSITE_SIGNUP_URL}?desktop_state=${encodeURIComponent(state)}`;
+    } catch { /* plain signup URL */ }
+    await shell.openExternal(url);
     return { ok: true };
   });
 
@@ -1177,7 +1338,9 @@ function registerIpc() {
   ipcMain.handle('files:open', async (_e, payload) => {
     if (payload && typeof payload.path === 'string' && payload.path) {
       await statLocalPath(payload.path);
-      const name = viewerLib.safeFilename(payload.filename || path.basename(payload.path));
+      // Judge the file that will actually be opened — its own name — never a
+      // display name sent alongside it ("report.pdf" for /x/tool.command).
+      const name = viewerLib.safeFilename(path.basename(payload.path));
       if (!viewerLib.canOpenExternally(name)) return { opened: false, reason: 'not-allowed' };
       const err = await shell.openPath(payload.path);
       if (err) return { opened: false, reason: 'os-error', message: err };
@@ -1512,12 +1675,33 @@ function settingsForRenderer() {
   return masked;
 }
 
+/**
+ * The developer-only Python voice socket (~/.aanya/voice_events.sock) is only
+ * watched in a dev checkout, or when explicitly asked for. A packaged app
+ * never polls for it and never shows anything about it.
+ */
+function voiceRelayWanted() {
+  if (/^(1|true|yes|on)$/i.test(String(process.env.AANYA_VOICE_RELAY || '').trim())) return true;
+  return !app.isPackaged;
+}
+
 /** Lazy notch controller — created once after app is ready. */
 function getNotch() {
   if (!notchController) {
     notchController = createNotchController({
       getEnabled: () => !!(settings && settings.voiceNotch),
       isQuitting: () => quitting,
+      getAuth: voiceAuth,
+      useRelay: voiceRelayWanted(),
+      onMicDenied,
+      micAccess: {
+        status: () => {
+          try { return systemPreferences.getMediaAccessStatus('microphone'); } catch { return 'unknown'; }
+        },
+        ask: async () => {
+          try { return await systemPreferences.askForMediaAccess('microphone'); } catch { return false; }
+        },
+      },
     });
   }
   return notchController;
@@ -1530,13 +1714,53 @@ function abortAllStreams() {
   streams.clear();
 }
 
-async function handleDeepLink(urlString) {
-  const token = parseAuthDeepLink(urlString);
-  if (token === null) return; // ignore non-auth URLs
+/** "name@example.com" (or a display name) for a user object, or null. */
+function accountLabel(u) {
+  const label = u && (u.email || u.display_name);
+  return label ? String(label) : null;
+}
 
-  if (mainWindow) {
+/**
+ * Ask before an aanya://auth link this app did not start signs it in. Any web
+ * page can open such a link; signing in silently would let a stranger's
+ * account take over this Mac's aanya (and the device tools that come with it).
+ */
+async function confirmDeepLinkSignIn(current, newUser) {
+  const next = accountLabel(newUser) || 'another account';
+  const switching = !!(current && current.mode && current.mode !== 'none');
+  const now = switching ? (accountLabel(current.user) || 'your current account') : null;
+  const opts = {
+    type: 'question',
+    message: switching ? `Switch aanya to ${next}?` : `Sign in to aanya as ${next}?`,
+    detail: (switching ? `You're signed in as ${now}. ` : '')
+      + 'A link asked to sign this app in to that account. Only continue if you '
+      + 'just signed in on the aanya website yourself. That account would be '
+      + 'able to use aanya on this Mac.',
+    buttons: ['Cancel', switching ? 'Switch Account' : 'Sign In'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+  try {
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    const res = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts);
+    return !!(res && res.response === 1);
+  } catch {
+    return false;
+  }
+}
+
+async function handleDeepLink(urlString) {
+  const link = parseAuthDeepLinkParams(urlString);
+  if (!link) return; // ignore non-auth URLs
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
+  }
+
+  if (authReady) {
+    try { await authReady; } catch { /* resolve never throws */ }
   }
 
   if (!authManager) {
@@ -1546,15 +1770,38 @@ async function handleDeepLink(urlString) {
     return;
   }
 
+  let info;
   try {
-    await authManager.applyToken(token, { source: 'deep-link' });
-    sessionEndedReason = null;
-    syncWsForAuth(authManager.status());
-    buildMenu();
-    // applyToken already emitted auth:changed
+    // Validate first, without signing in: we need to know whose account it is.
+    info = await authManager.inspectToken(link.token);
   } catch (err) {
     const message = (err && err.message) || 'That sign-in link is invalid or has expired.';
     sendToRenderer('auth:deep-link-error', { message });
+    return;
+  }
+
+  // A link that carries the one-time state from a sign-in THIS app opened is
+  // trusted. So is a link for the account already signed in (a renewal).
+  // Anything else switches accounts only after the user says so.
+  const requested = authManager.consumeBrowserSignIn(link.state);
+  const current = authManager.status();
+  const sameUser = current.mode !== 'none' && sameAccount(current.user, info.user);
+  if (!requested && !sameUser) {
+    const ok = await confirmDeepLinkSignIn(current, info.user);
+    if (!ok) return;
+  }
+
+  try {
+    authManager.acceptToken(link.token, info);
+    sessionEndedReason = null;
+    syncWsForAuth(authManager.status());
+    buildMenu();
+    // acceptToken already emitted auth:changed
+  } catch (err) {
+    console.error('[auth] deep-link sign-in failed:', err && err.message ? err.message : err);
+    sendToRenderer('auth:deep-link-error', {
+      message: "Couldn't sign in with that link. Please try again.",
+    });
   }
 }
 
@@ -1660,25 +1907,6 @@ app.whenReady().then(async () => {
     deviceBridge = null;
   }
 
-  try {
-    await resolveAuthTracked();
-  } catch {
-    /* resolve never throws in practice; belt-and-suspenders */
-  }
-
-  // resolve() emits onChanged only on transitions; kick link + bridge once
-  // for the cold-start signed-in case (session restored from disk).
-  try {
-    syncDeviceLinkForAuth(authManager.status());
-  } catch {
-    /* ignore */
-  }
-  try {
-    syncDeviceBridgeForAuth(authManager.status());
-  } catch {
-    /* ignore */
-  }
-
   nativeTheme.themeSource = resolveTheme(settings && settings.theme);
   if (process.platform === 'darwin' && fs.existsSync(ICON_PATH)) {
     try {
@@ -1689,17 +1917,53 @@ app.whenReady().then(async () => {
   }
   registerIpc();
   buildMenu();
+  appStarted = true;
+  // Window first: checking the stored session can take up to the auth
+  // timeout on a bad network, and the app must not sit invisible meanwhile.
+  // auth:status waits for the check, so the renderer never sees a premature
+  // "signed out".
   createWindow();
   startWs();
 
-  // Voice notch surface — only when the setting is on. refresh() is idempotent.
-  try {
-    if (settings && settings.voiceNotch) {
-      getNotch().refresh();
+  authReady = (async () => {
+    try {
+      await resolveAuthTracked();
+    } catch {
+      /* resolve never throws in practice; belt-and-suspenders */
     }
-  } catch {
-    /* best-effort */
+    authResolved = true;
+    // resolve() does not emit; push the result to the renderer, ws, device
+    // link, bridge and voice once (cold start with a restored session).
+    try {
+      onAuthChanged(authManager.status());
+    } catch (err) {
+      console.error('[auth] startup sync failed:', err && err.message ? err.message : err);
+    }
+    // Voice notch surface — only when the setting is on, and only now that we
+    // know who is signed in. refresh() is idempotent.
+    try {
+      if (settings && settings.voiceNotch) {
+        getNotch().refresh();
+      }
+    } catch {
+      /* best-effort */
+    }
+  })();
+
+  // Back from sleep / a network change: sockets that looked open may be dead
+  // (half-open). Reconnect them now instead of waiting for a watchdog.
+  try {
+    powerMonitor.on('resume', () => {
+      try { if (wsClient && authManager && authManager.status().mode !== 'none') wsClient.nudge(); } catch { /* ignore */ }
+      try { if (deviceLink) deviceLink.nudge(); } catch { /* ignore */ }
+    });
+  } catch (err) {
+    console.error('[power] resume hook:', err && err.message ? err.message : err);
   }
+
+  // The user may have just turned the microphone on in System Settings.
+  app.on('did-become-active', recheckVoiceMic);
+  app.on('browser-window-focus', recheckVoiceMic);
 
   try {
     updater = updaterLib.createUpdater({
@@ -1749,11 +2013,10 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  } else if (mainWindow) {
-    mainWindow.focus();
-  }
+  // Dock icon click: bring back the main window even though the (hidden)
+  // voice windows still exist — see showMainWindow.
+  showMainWindow();
+  recheckVoiceMic();
 });
 
 app.on('before-quit', () => {
