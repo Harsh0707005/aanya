@@ -227,8 +227,39 @@ async function testPoller() {
   pass('connect poller: connected / timeout / cancel / failed / reconnect');
 }
 
+function testWindowing() {
+  const W = A.WINDOW;
+  // Chunks cover every slug once, in order, none larger than the chunk size.
+  const slugs = Array.from({ length: 1518 }, (_, i) => `a${i}`);
+  const chunks = A.chunkSlugs(slugs, W.chunkSize);
+  assert.strictEqual(chunks.length, Math.ceil(1518 / W.chunkSize));
+  assert.ok(chunks.every((c) => c.length >= 1 && c.length <= W.chunkSize));
+  assert.deepStrictEqual([].concat(...chunks), slugs);
+  assert.deepStrictEqual(A.chunkSlugs([], 30), []);
+  // A chunk is kept while one of its cards is mid-flow, confirming, busy or focused.
+  const ctx = { flows: { a: { phase: 'idle' }, b: { phase: 'waiting' } }, confirm: null, busy: {}, focused: null };
+  assert.strictEqual(A.chunkPinned(['a'], ctx), false);
+  assert.strictEqual(A.chunkPinned(['a', 'b'], ctx), true);
+  assert.strictEqual(A.chunkPinned(['c'], { confirm: 'c' }), true);
+  assert.strictEqual(A.chunkPinned(['c'], { busy: { c: 'connect' } }), true);
+  assert.strictEqual(A.chunkPinned(['c'], { focused: 'c' }), true);
+  assert.strictEqual(A.chunkPinned(['c'], {}), false);
+  // A blank chunk's height: rows x measured row height + gaps; a first guess before any measure.
+  assert.strictEqual(A.estimateHeight(30, 3, 120, 12), 10 * 120 + 9 * 12);
+  assert.strictEqual(A.estimateHeight(31, 3, 120, 12), 11 * 120 + 10 * 12);
+  assert.strictEqual(A.estimateHeight(30, 0, 0, 12), 30 * W.estCardPx + 29 * 12);
+  assert.strictEqual(A.estimateHeight(0, 3, 120, 12), 0);
+  // The page holds at most the chunks within the margin either side of the view:
+  // even a tall view keeps the card count well under the full list.
+  const viewPx = 1200;
+  const rowsInWindow = Math.ceil((viewPx + 2 * W.keepMarginPx) / W.estCardPx) + 2;
+  assert.ok(rowsInWindow * 3 < 1518 / 4, `window too large: ${rowsInWindow * 3} cards`);
+  pass('windowing: chunks, pinned chunks, blank heights');
+}
+
 (async () => {
   testStatus();
+  testWindowing();
   testLogo();
   testNormalize();
   testMergeAndPaths();

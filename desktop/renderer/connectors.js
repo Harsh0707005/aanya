@@ -33,10 +33,13 @@
  *   An older server (404) or one without Composio (configured:false / 503)
  *   gets a calm "not available yet" state, never an empty list.
  *
- * SIZE — pages are APPENDED as he scrolls (an IntersectionObserver on a
- * sentinel under the list, "Show more" as the fallback); the list is never
+ * SIZE — pages are APPENDED as the user scrolls (an IntersectionObserver on
+ * a sentinel under the list, "Show more" as the fallback); the list is never
  * rebuilt for a new page, and one card is repainted on its own when only that
- * app changed. Every click and logo error goes through one delegated listener.
+ * app changed. "All apps" is WINDOWED: it lives in chunks of ~30 cards, and a
+ * chunk far from the view is emptied to a same-height blank, so the page
+ * holds a few hundred cards and logos at most even after scrolling through
+ * all ~1,500. Every click and logo error goes through one delegated listener.
  *
  * WORDING — plain words by default: no slugs, no tool names, no server text.
  * Settings → Developer mode adds the slug / category on each card and the raw
@@ -98,6 +101,9 @@
       flows: {},            // slug => { phase, error, poller, url }
       confirm: null,        // slug awaiting a Disconnect confirmation
       busy: {},             // slug => 'connect' | 'disconnect'
+      chunks: [],           // "All apps" in windowed chunks: { slugs, el, live }
+      rowPx: 0,             // measured height of one card row (for blank chunks)
+      cols: 1,              // measured grid columns
     },
   };
 
@@ -341,6 +347,8 @@
     '.cx-empty{font-size:12.5px;color:var(--text-faint);margin:2px 0 0 2px;}',
     '.cx-more{display:flex;justify-content:center;margin-top:16px;}',
     '.cx-sentinel{height:1px;}',
+    '.cx-chunks{display:flex;flex-direction:column;gap:12px;min-width:0;}',
+    '.cx-chunks[hidden]{display:none !important;}',
 
     /* ── an app card ── */
     '.cx-app{display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px;border-radius:var(--r-lg);',
@@ -536,6 +544,7 @@
     state.apps.nextCursor = null;
     state.apps.loadingMore = false;
     state.apps.moreFailed = false;
+    dropChunks();
   }
 
   // Record a page; returns only the apps new on screen, split by section.
@@ -779,6 +788,7 @@
     setHeaderSub();
     updateSearchChrome();
     if (observer) observer.disconnect();
+    dropChunks();
 
     if (a.status === 'idle' || a.status === 'loading') {
       els.list.innerHTML = '<div class="cx-grid" aria-hidden="true">' +
@@ -804,7 +814,7 @@
       '<div class="cx-sub" id="aanya-cx-yours-head" hidden>Your apps</div>' +
       '<div class="cx-grid" id="aanya-cx-yours" hidden></div>' +
       '<div class="cx-sub" id="aanya-cx-all-head" hidden>' + (q ? 'Results' : 'All apps') + '</div>' +
-      '<div class="cx-grid" id="aanya-cx-all" hidden></div>' +
+      '<div class="cx-chunks" id="aanya-cx-all" hidden></div>' +
       '<p class="cx-empty" id="aanya-cx-empty" hidden>' +
         (q ? 'No apps match \u201C' + escapeHtml(q) + '\u201D.' : 'No apps to show yet.') + '</p>' +
       '<div class="cx-sentinel" id="aanya-cx-sentinel" aria-hidden="true"></div>' +
@@ -814,24 +824,160 @@
     var yours = [];
     var all = [];
     for (var i = 0; i < a.list.length; i++) (a.inYours[a.list[i].slug] ? yours : all).push(a.list[i]);
-    appendCards({ yours: yours, all: all });
+    appendCards({ yours: yours, all: all }, { rebuild: true });
     updateMore();
     rearmSentinel();
   }
 
-  // Many cards → one string → one insertAdjacentHTML per grid.
-  function appendCards(parts) {
+  // "Your apps" is small and stays fully rendered. "All apps" goes into
+  // windowed chunks (see the windowing section below).
+  function appendCards(parts, opts) {
     var yoursGrid = document.getElementById('aanya-cx-yours');
-    var allGrid = document.getElementById('aanya-cx-all');
-    if (!yoursGrid || !allGrid) return;
+    if (!yoursGrid) return;
     var html = '';
-    var i;
-    for (i = 0; i < parts.yours.length; i++) html += cardHtml(parts.yours[i]);
+    for (var i = 0; i < parts.yours.length; i++) html += cardHtml(parts.yours[i]);
     if (html) yoursGrid.insertAdjacentHTML('beforeend', html);
-    html = '';
-    for (i = 0; i < parts.all.length; i++) html += cardHtml(parts.all[i]);
-    if (html) allGrid.insertAdjacentHTML('beforeend', html);
+    if (parts.all.length) addChunks(parts.all.map(function (app) { return app.slug; }), opts);
     syncSections();
+  }
+
+  // ── windowing ──────────────────────────────────────────────────────────
+  // ~1,500 apps would be ~20,000 elements and every logo decoded in memory
+  // if each card stayed on the page. Instead "All apps" is cut into chunks;
+  // a chunk more than APPS.WINDOW.keepMarginPx from the view is emptied and
+  // left as a blank of the same height, and rebuilt from state when it comes
+  // back near. The page holds a few hundred cards at most, however long the
+  // list. Scroll position is kept by the browser's scroll anchoring.
+
+  function chunkHtml(c) {
+    var html = '';
+    for (var i = 0; i < c.slugs.length; i++) {
+      var app = appBySlug(c.slugs[i]);
+      if (app) html += cardHtml(app);
+    }
+    return html;
+  }
+
+  function measure(c) {
+    var el = c.el;
+    var cols = 1;
+    try {
+      var tpl = getComputedStyle(el).gridTemplateColumns || '';
+      cols = Math.max(1, tpl.split(' ').filter(Boolean).length);
+    } catch (e) { /* ignore */ }
+    var rows = Math.ceil(c.slugs.length / cols);
+    var h = el.getBoundingClientRect().height;
+    if (rows > 0 && h > 0) {
+      state.apps.cols = cols;
+      state.apps.rowPx = Math.max(40, (h - (rows - 1) * 12) / rows);
+    }
+  }
+
+  function mountChunk(c) {
+    if (c.live) return;
+    c.el.style.height = '';
+    c.el.innerHTML = chunkHtml(c);
+    c.live = true;
+    measure(c);
+  }
+
+  function unmountChunk(c) {
+    if (!c.live) return;
+    var active = document.activeElement;
+    var focused = active && c.el.contains(active) ? active.getAttribute('data-cx-app') : null;
+    var a = state.apps;
+    if (APPS.chunkPinned(c.slugs, { flows: a.flows, confirm: a.confirm, busy: a.busy, focused: focused })) return;
+    var h = c.el.getBoundingClientRect().height;
+    c.el.style.height = Math.max(1, Math.round(h)) + 'px';
+    c.el.textContent = '';              // drops the cards and their logo images
+    c.live = false;
+  }
+
+  // One pass over the chunks (about 50 at most): render the ones within
+  // keepMarginPx of the view, empty the rest. Driven by scroll (throttled to
+  // one pass per ~30 ms) and after every change to the list. A plain timer,
+  // not requestAnimationFrame or an observer: macOS pauses frame callbacks
+  // for a covered window, and a list that stops paging until the window is
+  // uncovered looks broken.
+  var windowQueued = false;
+  function scheduleWindow() {
+    if (windowQueued) return;
+    windowQueued = true;
+    setTimeout(function () { windowQueued = false; updateWindow(); }, 30);
+  }
+
+  function updateWindow() {
+    var body = els.body;
+    var a = state.apps;
+    if (!body || !state.open || a.status !== 'ready') return;
+    var view = body.getBoundingClientRect();
+    var m = APPS.WINDOW.keepMarginPx;
+    var top = view.top - m;
+    var bottom = view.bottom + m;
+    for (var i = 0; i < a.chunks.length; i++) {
+      var c = a.chunks[i];
+      var r = c.el.getBoundingClientRect();
+      if (r.bottom >= top && r.top <= bottom) mountChunk(c); else unmountChunk(c);
+    }
+    nearEndLoad();
+  }
+
+  // Near the bottom with more to fetch → the next page. Same check the
+  // observer makes, run from the scroll position as well so a missed observer
+  // callback can never stall the list.
+  function nearEndLoad() {
+    var body = els.body;
+    var a = state.apps;
+    if (!body || !state.open || a.status !== 'ready' || !a.nextCursor || a.loadingMore || a.moreFailed) return;
+    if (body.scrollTop + body.clientHeight >= body.scrollHeight - APPS.WINDOW.keepMarginPx) loadMore();
+  }
+
+  function newChunk(slugs, mountNow) {
+    var host = document.getElementById('aanya-cx-all');
+    if (!host) return null;
+    var c = { slugs: slugs, el: document.createElement('div'), live: false };
+    c.el.className = 'cx-grid cx-chunk';
+    c.el.setAttribute('data-cx-chunk', String(state.apps.chunks.length));
+    state.apps.chunks.push(c);
+    host.appendChild(c.el);
+    if (mountNow) mountChunk(c);
+    else c.el.style.height = APPS.estimateHeight(slugs.length, state.apps.cols, state.apps.rowPx, 12) + 'px';
+    return c;
+  }
+
+  // New apps go to the end. The last chunk is topped up first (rendered in
+  // place if it is live), then new chunks are added. A page that just arrived
+  // lands at the bottom, next to where the user is reading, so its chunks
+  // render at once; the observer empties them again once they are far away.
+  // A full re-render ({rebuild}) renders only the first two chunks and leaves
+  // the rest as blanks for the observer to fill as they come near.
+  function addChunks(slugs, opts) {
+    var rebuild = !!(opts && opts.rebuild);
+    var a = state.apps;
+    var size = APPS.WINDOW.chunkSize;
+    var last = a.chunks[a.chunks.length - 1];
+    var rest = slugs;
+    if (last && last.slugs.length < size) {
+      var room = size - last.slugs.length;
+      var head = rest.slice(0, room);
+      rest = rest.slice(room);
+      last.slugs = last.slugs.concat(head);
+      if (last.live) {
+        var html = '';
+        for (var i = 0; i < head.length; i++) { var app = appBySlug(head[i]); if (app) html += cardHtml(app); }
+        if (html) last.el.insertAdjacentHTML('beforeend', html);
+      } else {
+        last.el.style.height = APPS.estimateHeight(last.slugs.length, a.cols, a.rowPx, 12) + 'px';
+      }
+    }
+    var groups = APPS.chunkSlugs(rest, size);
+    for (var g = 0; g < groups.length; g++) newChunk(groups[g], !rebuild || a.chunks.length < 2);
+    scheduleWindow();
+  }
+
+  // Forget every chunk (a new search, filter or a full re-render).
+  function dropChunks() {
+    state.apps.chunks = [];
   }
 
   function syncSections() {
@@ -839,7 +985,7 @@
     var allGrid = document.getElementById('aanya-cx-all');
     if (!yoursGrid || !allGrid) return;
     var hasYours = !!yoursGrid.firstElementChild;
-    var hasAll = !!allGrid.firstElementChild;
+    var hasAll = state.apps.chunks.length > 0;
     yoursGrid.hidden = !hasYours;
     document.getElementById('aanya-cx-yours-head').hidden = !hasYours;
     allGrid.hidden = !hasAll;
@@ -905,6 +1051,7 @@
     if (!o) return;
     o.disconnect();
     if (s && state.apps.nextCursor) o.observe(s);
+    scheduleWindow();
   }
 
   // ── actions ────────────────────────────────────────────────────────────
@@ -1136,6 +1283,7 @@
 
     els.surface = surface;
     els.body = surface.querySelector('#aanya-cx-body');
+    els.body.addEventListener('scroll', scheduleWindow, { passive: true });
     els.list = surface.querySelector('#aanya-cx-list');
     els.headSub = surface.querySelector('#aanya-cx-head-sub');
     els.refreshBtn = surface.querySelector('#aanya-cx-refresh');
@@ -1474,6 +1622,11 @@
           query: a.query,
           kind: a.kind,
           count: (a.list || []).length,
+          slugs: (a.list || []).map(function (x) { return x.slug; }),
+          chunks: (a.chunks || []).length,
+          liveChunks: (a.chunks || []).filter(function (c) { return c.live; }).length,
+          loadingMore: a.loadingMore,
+          moreFailed: a.moreFailed,
           total: a.total,
           more: !!a.nextCursor,
           confirm: a.confirm,

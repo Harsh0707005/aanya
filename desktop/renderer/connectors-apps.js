@@ -183,6 +183,50 @@
     return out;
   }
 
+  // ── windowing ─────────────────────────────────────────────────────────
+  // The list can grow to ~1,500 cards. Cards are rendered in chunks; a chunk
+  // far from the visible area is emptied and replaced by a blank of the same
+  // height, so the page holds a few hundred cards (and their logos) at most,
+  // however far he scrolls. The data stays in memory; the DOM does not.
+  var WINDOW = {
+    chunkSize: 30,          // cards per chunk
+    keepMarginPx: 1600,     // render chunks within this distance of the view
+    estCardPx: 128,         // first guess at a card's height before one is measured
+  };
+
+  function chunkSlugs(slugs, size) {
+    var n = Math.max(1, size || WINDOW.chunkSize);
+    var out = [];
+    for (var i = 0; i < slugs.length; i += n) out.push(slugs.slice(i, i + n));
+    return out;
+  }
+
+  // A chunk must stay rendered while one of its cards is mid-connect, waiting
+  // on a Disconnect confirmation, busy, or holds keyboard focus — emptying it
+  // would throw away what the user is doing.
+  function chunkPinned(slugs, ctx) {
+    var c = ctx || {};
+    for (var i = 0; i < slugs.length; i++) {
+      var s = slugs[i];
+      var f = c.flows && c.flows[s];
+      if (f && f.phase && f.phase !== 'idle') return true;
+      if (c.confirm === s || (c.busy && c.busy[s]) || c.focused === s) return true;
+    }
+    return false;
+  }
+
+  // Height of a chunk that has never been on screen: rows × the measured
+  // height per row (or the first guess). Scroll anchoring absorbs the error
+  // when the real chunk renders.
+  function estimateHeight(count, columns, rowPx, gapPx) {
+    var cols = Math.max(1, columns || 1);
+    var rows = Math.ceil(Math.max(0, count) / cols);
+    if (!rows) return 0;
+    var row = rowPx > 0 ? rowPx : WINDOW.estCardPx;
+    var gap = gapPx >= 0 ? gapPx : 12;
+    return Math.round(rows * row + (rows - 1) * gap);
+  }
+
   function appsPath(opts) {
     opts = opts || {};
     var parts = [];
@@ -302,6 +346,10 @@
     appPath: appPath,
     createLatest: createLatest,
     createConnectPoller: createConnectPoller,
+    chunkSlugs: chunkSlugs,
+    chunkPinned: chunkPinned,
+    estimateHeight: estimateHeight,
+    WINDOW: WINDOW,
   };
   root.AanyaConnectorApps = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

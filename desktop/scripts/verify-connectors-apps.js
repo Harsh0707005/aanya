@@ -84,8 +84,23 @@ function catalog() {
   };
 }
 
+// The real catalog's size: windowing must hold the page to a few hundred cards
+// however far the user scrolls through all of these.
+function bigCatalog() {
+  return Object.fromEntries(Array.from({ length: 1518 }, (_, i) => {
+    const n = String(i + 1).padStart(4, '0');
+    const slug = `big${n}`;
+    return [slug, {
+      slug, name: `Big app ${n}`, logo: logo(slug), status: 'disconnected', description: `Big app ${n} for your work.`,
+      category: null, connect: i % 3 ? 'api_key' : 'sign_in',
+      connect_hint: i % 3 ? `You\u2019ll need an API key from Big app ${n}. You enter it on the connect page; aanya never sees it.` : null,
+      key_help_url: null,
+    }];
+  }));
+}
+
 function startStub(port) {
-  const stub = { mode: 'ok', apps: catalog(), pollsUntilConnected: 2, polls: 0, log: [], connectFails: false };
+  const stub = { mode: 'ok', apps: catalog(), pollsUntilConnected: 2, polls: 0, log: [], connectFails: false, big: false };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${port}`);
     const json = (code, obj, delay) => {
@@ -126,10 +141,10 @@ function startStub(port) {
           const ordered = yours.concat(rest);
           const cursor = Number(url.searchParams.get('cursor') || 0);
           let page = ordered.slice(cursor, cursor + 50);
-          if (cursor === 50 && !kind) page = [ordered[10]].concat(page.slice(0, 49));
-          const nextAt = cursor === 50 && !kind ? 99 : cursor + 50;
+          if (cursor === 50 && !kind && !stub.big) page = [ordered[10]].concat(page.slice(0, 49));
+          const nextAt = cursor === 50 && !kind && !stub.big ? 99 : cursor + 50;
           return json(200, { configured: true, apps: page, total: ordered.length,
-            next_cursor: nextAt < ordered.length ? String(nextAt) : null }, cursor ? 400 : 0);
+            next_cursor: nextAt < ordered.length ? String(nextAt) : null }, cursor ? (stub.big ? 30 : 400) : 0);
         }
         const hits = all.filter((a) => a.name.toLowerCase().includes(q));
         // "to" answers slowly so it lands AFTER the newer "goo" answer.
@@ -306,17 +321,20 @@ async function main() {
     await waitFor(cdp, () => window.AanyaConnectors._debug().apps.count >= 99 || null);
     await L.sleep(300);
     s = await cdp.evaluate(readApps);
-    const slugs = s.cards.map((c) => c.slug);
+    const slugs = s.debug.slugs;
     check('scroll: page two appended (99 unique, the repeated app shown once)', slugs.length === 99 && new Set(slugs).size === 99, slugs.length + '/' + new Set(slugs).size);
     check('scroll: one request per page, no overlapping loads', stub.log.filter((l) => l.startsWith('GET /connectors/apps?')).length === 2, J(stub.log.filter((l) => l.startsWith('GET /connectors/apps?'))));
-    const kept = await cdp.evaluate(() => { const c = document.querySelector('#aanya-cx-list .cx-app'); c.__mark = 1; return true; });
+    const kept = await cdp.evaluate(() => { const c = document.querySelector('#aanya-cx-all .cx-chunk'); c.__mark = 1; return true; });
     await cdp.evaluate(() => { const b = document.getElementById('aanya-cx-body'); b.scrollTop = b.scrollHeight; });
     await waitFor(cdp, () => window.AanyaConnectors._debug().apps.count >= 131 || null);
     await L.sleep(300);
     s = await cdp.evaluate(readApps);
-    check('scroll: last page appended, no more to load', s.cards.length === 131 && new Set(s.cards.map((c) => c.slug)).size === 131 && !s.more && !s.debug.more, s.cards.length + ' more=' + s.more);
-    check('scroll: earlier cards were not re-rendered (appended, not rebuilt)', kept && await cdp.evaluate(() => document.querySelector('#aanya-cx-list .cx-app').__mark === 1));
+    check('scroll: last page appended, no more to load', s.debug.count === 131 && new Set(s.debug.slugs).size === 131 && !s.more && !s.debug.more, s.debug.count + ' more=' + s.more);
+    check('scroll: earlier chunks were not rebuilt (appended, not re-rendered)', kept && await cdp.evaluate(() => document.querySelector('#aanya-cx-all .cx-chunk').__mark === 1));
     await cdp.evaluate(() => { document.getElementById('aanya-cx-body').scrollTop = 0; });
+    // Cards scrolled far away were windowed out; wait for the top to be rebuilt.
+    await waitFor(cdp, () => !!document.querySelector('[data-cx-app-card="perplexity"]') || null);
+    s = await cdp.evaluate(readApps);
     check('no built-in connectors, and GET /connectors is never called', !stub.log.some((l) => /^GET \/connectors(\?|$)/.test(l)) &&
       !(await cdp.evaluate(() => !!document.querySelector('#aanya-connectors .cx-row'))), J(stub.log));
     check('search box visible', s.searchVisible);
@@ -423,6 +441,51 @@ async function main() {
     await click(cdp, 'gmail', 'disconnect');
     s = await waitFor(cdp, () => { const c = document.querySelector('[data-cx-app-card="gmail"] .cx-pill'); return c && c.textContent === 'Not connected' ? c.textContent : null; });
     check('disconnect: POSTed and the card reads Not connected', s === 'Not connected' && stub.log.includes('POST /connectors/apps/gmail/disconnect'));
+
+    // Windowing at the real catalog's size: scroll through all 1,518 apps.
+    stub.big = true;
+    stub.apps = bigCatalog();
+    await cdp.evaluate(() => window.AanyaConnectors.close());
+    await cdp.evaluate(() => window.AanyaConnectors.open());
+    await waitFor(cdp, () => window.AanyaConnectors._debug().apps.count >= 50 || null);
+    const heap0 = await cdp.evaluate(() => (performance.memory || {}).usedJSHeapSize || 0);
+    const domCount = () => ({
+      cards: document.querySelectorAll('#aanya-cx-list .cx-app').length,
+      imgs: document.querySelectorAll('#aanya-cx-list img').length,
+      nodes: document.querySelectorAll('#aanya-cx-list *').length,
+      count: window.AanyaConnectors._debug().apps.count,
+    });
+    let maxCards = 0, maxImgs = 0, maxNodes = 0, d = null;
+    for (let i = 0; i < 200; i++) {
+      await cdp.evaluate(() => { const b = document.getElementById('aanya-cx-body'); b.scrollTop = b.scrollHeight; });
+      await L.sleep(120);
+      d = await cdp.evaluate(domCount);
+      maxCards = Math.max(maxCards, d.cards); maxImgs = Math.max(maxImgs, d.imgs); maxNodes = Math.max(maxNodes, d.nodes);
+      if (d.count >= 1518 && !(await cdp.evaluate(() => window.AanyaConnectors._debug().apps.more))) break;
+    }
+    const dbg = await cdp.evaluate(() => window.AanyaConnectors._debug().apps);
+    check('windowing: all 1,518 apps load as you scroll, each once', dbg.count === 1518 && new Set(dbg.slugs).size === 1518, J({ count: dbg.count, more: dbg.more, loadingMore: dbg.loadingMore, moreFailed: dbg.moreFailed, chunks: dbg.chunks, live: dbg.liveChunks }));
+    check('windowing: the page never holds more than ~250 cards', maxCards <= 250, `max cards on page ${maxCards}`);
+    check('windowing: logo images are dropped with their cards', maxImgs <= 250, `max imgs ${maxImgs}`);
+    check('windowing: most chunks are blanks once scrolled past', dbg.chunks >= 45 && dbg.liveChunks <= 8, `${dbg.liveChunks}/${dbg.chunks} live`);
+    const heap1 = await cdp.evaluate(() => (performance.memory || {}).usedJSHeapSize || 0);
+    console.log(`        (page elements max ${maxNodes}; JS heap ${(heap0 / 1e6).toFixed(1)} MB -> ${(heap1 / 1e6).toFixed(1)} MB)`);
+    // Back to the top: the first cards are rebuilt from state.
+    await cdp.evaluate(() => { document.getElementById('aanya-cx-body').scrollTop = 0; });
+    const back = await waitFor(cdp, () => !!document.querySelector('[data-cx-app-card="big0001"]') || null);
+    check('windowing: scrolling back up rebuilds the first cards', !!back);
+    // A card in the middle of connecting is never dropped while scrolled away.
+    if (replaced) {
+      await click(cdp, 'big0004', 'connect');
+      await waitFor(cdp, () => /Finish/.test((document.querySelector('[data-cx-app-card="big0004"] .cx-app-msg') || {}).textContent || '') || null);
+      await cdp.evaluate(() => { const b = document.getElementById('aanya-cx-body'); b.scrollTop = b.scrollHeight; });
+      await L.sleep(600);
+      check('windowing: a card mid-connect stays on the page while scrolled away',
+        await cdp.evaluate(() => !!document.querySelector('[data-cx-app-card="big0004"] [data-cx-app-act="cancel"]')));
+      await cdp.evaluate(() => document.querySelector('[data-cx-app-card="big0004"] [data-cx-app-act="cancel"]').click());
+    }
+    stub.big = false;
+    stub.apps = catalog();
 
     // Older server (404) and Composio not configured: section hidden, the rest works.
     for (const mode of ['404', 'unconfigured']) {
