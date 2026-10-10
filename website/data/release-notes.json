@@ -2,6 +2,76 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.26": {
+      "date": "2026-10-10",
+      "kind": "feature",
+      "notes": [
+        "a calmer, simpler look: the technical details are tucked away, and replies, errors and background work are described in plain words",
+        "people who like the details can turn them back on in settings, under advanced, then developer mode",
+        "the sidebar button works again: hide the sidebar and bring it back any time, or press ⌘\\",
+        "voice: turn on \"show voice bar at the top of the screen\" in settings. if your mac hasn't allowed the microphone yet, aanya asks and shows you where to turn it on, instead of quietly not hearing you",
+        "monitors you describe now get created, and show up in the list while aanya sets them up",
+        "aanya handles her own hiccups: she no longer tells you things like \"node isn't installed\", she finds another way or tells you plainly what she couldn't do",
+        "browser tasks work without installing anything, and when aanya opens a tab or an app she leaves it in the background, so whatever you're doing stays in front",
+        "web searches are faster, and several run at once",
+        "teach aanya: ⇧⌘L starts and stops a recording while the aanya window is in front, and if a permission is missing she shows the button to fix it",
+        "signing in from the website finishes in the app without an extra question, and the app reopens when you click its icon in the dock"
+      ],
+      "walkthrough": {
+        "title": "what's new in 1.0.26",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "a calmer aanya",
+            "body": "aanya updated to 1.0.26. this version is about making her easier to use: less technical detail, fewer things that can go wrong, and help when your mac needs a permission. seven short steps, skip whenever you like.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "sidebar",
+            "title": "hide and show the sidebar",
+            "body": "this button hides the sidebar and brings it back. you can also press ⌘\\. it works every time now.",
+            "target": "#btn-sidebar-toggle",
+            "placement": "auto"
+          },
+          {
+            "id": "plain",
+            "title": "plain words by default",
+            "body": "aanya now tells you what she did and what she found, not how. if you like seeing every step, open settings, then advanced, and turn on developer mode.",
+            "target": "#btn-settings",
+            "placement": "auto"
+          },
+          {
+            "id": "voice",
+            "title": "talking to aanya",
+            "body": "in settings, turn on \"show voice bar at the top of the screen\", then say \"aanya\" and ask. if your mac hasn't allowed the microphone yet, she asks for it and shows you exactly where to switch it on.",
+            "target": "#btn-settings",
+            "placement": "auto"
+          },
+          {
+            "id": "background",
+            "title": "she works in the background",
+            "body": "when aanya opens a web page or an app for you, it stays behind whatever you're doing, so she doesn't pull you away from your work. she also searches the web faster, several things at once.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "monitors",
+            "title": "monitors that stick",
+            "body": "press + here and describe what to keep an eye on, like \"tell me when a new email arrives from my bank\". it shows up in the list while she sets it up.",
+            "target": ".mon-nav-item",
+            "placement": "auto"
+          },
+          {
+            "id": "teach",
+            "title": "teaching, smoother",
+            "body": "open teach aanya here, or press ⇧⌘L while the aanya window is in front. if your mac needs to allow screen recording or accessibility, she shows a button that takes you straight there.",
+            "target": ".ln-nav-item",
+            "placement": "auto"
+          }
+        ]
+      }
+    },
     "1.0.25": {
       "date": "2026-10-09",
       "kind": "feature",

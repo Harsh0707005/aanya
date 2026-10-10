@@ -2,6 +2,67 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.26": {
+      "title": "what's new in 1.0.26",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "a calmer aanya",
+          "body": "aanya updated to 1.0.26. this version is about making her easier to use: less technical detail, fewer things that can go wrong, and help when your mac needs a permission. seven short steps, skip whenever you like.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "sidebar",
+          "title": "hide and show the sidebar",
+          "body": "this button hides the sidebar and brings it back. you can also press ⌘\\. it works every time now.",
+          "target": "#btn-sidebar-toggle",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "plain",
+          "title": "plain words by default",
+          "body": "aanya now tells you what she did and what she found, not how. if you like seeing every step, open settings, then advanced, and turn on developer mode.",
+          "target": "#btn-settings",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "voice",
+          "title": "talking to aanya",
+          "body": "in settings, turn on \"show voice bar at the top of the screen\", then say \"aanya\" and ask. if your mac hasn't allowed the microphone yet, she asks for it and shows you exactly where to switch it on.",
+          "target": "#btn-settings",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "background",
+          "title": "she works in the background",
+          "body": "when aanya opens a web page or an app for you, it stays behind whatever you're doing, so she doesn't pull you away from your work. she also searches the web faster, several things at once.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "monitors",
+          "title": "monitors that stick",
+          "body": "press + here and describe what to keep an eye on, like \"tell me when a new email arrives from my bank\". it shows up in the list while she sets it up.",
+          "target": ".mon-nav-item",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "teach",
+          "title": "teaching, smoother",
+          "body": "open teach aanya here, or press ⇧⌘L while the aanya window is in front. if your mac needs to allow screen recording or accessibility, she shows a button that takes you straight there.",
+          "target": ".ln-nav-item",
+          "placement": "auto",
+          "demo": null
+        }
+      ]
+    },
     "1.0.25": {
       "title": "what's new in 1.0.25",
       "steps": [
