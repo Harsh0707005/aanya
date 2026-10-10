@@ -2,6 +2,51 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.27": {
+      "date": "2026-10-11",
+      "kind": "feature",
+      "notes": [
+        "connect your apps in one place: gmail, google calendar, drive, sheets and docs, slack, outlook, teams, notion, github, linear, hubspot and over a thousand more",
+        "most apps connect with a click: tap connect, approve in your browser, done. apps that need a key say so first and tell you where to find it, and the key goes straight to the sign-in page, never into aanya",
+        "connect more than one account of the same app, like a work and a personal gmail, and name them yourself. rename or remove any of them later",
+        "when aanya needs an app you haven't connected, she asks right in the chat with a connect button, then carries on once you're done",
+        "you can see which app aanya is using and what she's doing in it, like \"gmail · send email · work\"",
+        "the connectors list stays quick however far you scroll"
+      ],
+      "walkthrough": {
+        "title": "what's new in 1.0.27",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "your apps, connected",
+            "body": "aanya updated to 1.0.27. she can now work in the apps you use, like gmail, slack, notion and github, once you connect them. four short steps, skip whenever you like.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "connectors",
+            "title": "connect an app",
+            "body": "open connectors here, search for an app and tap connect. you approve it in your browser and the card turns connected. apps that need a key tell you before anything opens.",
+            "target": ".cx-nav-item",
+            "placement": "auto"
+          },
+          {
+            "id": "accounts",
+            "title": "more than one account",
+            "body": "on an app you've connected, tap \"add another account\" and give it a name, like work or personal. ask aanya to use one by name, and she'll check with you if it's unclear.",
+            "target": ".cx-nav-item",
+            "placement": "auto"
+          },
+          {
+            "id": "chat",
+            "title": "connect from the chat",
+            "body": "if you ask for something in an app you haven't connected, aanya shows a connect button right under her reply. connect it, tap continue, and she picks up where she left off.",
+            "target": null,
+            "placement": "center"
+          }
+        ]
+      }
+    },
     "1.0.26": {
       "date": "2026-10-10",
       "kind": "feature",
