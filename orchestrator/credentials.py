@@ -129,6 +129,8 @@ _PLATFORM_EXACT = frozenset(
 _PLATFORM_PREFIXES = (
     "AANYA_", "VOICE_", "VISION_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_",
     "GEMINI_", "PICOVOICE_", "RESEND_",
+    # the operator's Composio project; per-user isolation is the Composio user id
+    "COMPOSIO_",
 )
 # Platform secrets the server needs in-process but a non-owner's child process
 # (or anything reading the environment on their behalf) must not inherit.
