@@ -2070,9 +2070,31 @@ _CREATE_MONITOR_PREAMBLE = (
     "Set up the monitor described below. Use your existing tools: "
     "manage_watchers when it should fire the moment something happens, "
     "or schedule_task when it should run on a clock. Do not edit the database "
-    "by hand. When it exists, report its id and whether it is a watcher or a schedule.\n\n"
+    "by hand. When it exists, report its id and whether it is a watcher or a schedule. "
+    "If it cannot be set up, end with ONE plain sentence saying why, written for "
+    "someone who is not technical (the desktop app shows it to them as-is).\n\n"
     "The user's request:\n"
 )
+
+# For a caller who may not use watchers (a non-owner on a production server:
+# manage_watchers is OWNER_ONLY and hidden from their worker), the preamble
+# must not send the worker after a tool it does not have — that run ends with
+# no monitor and nothing to show for it. A frequent schedule with a precheck is
+# the closest thing to "right away" they can have.
+_CREATE_MONITOR_PREAMBLE_SCHEDULES_ONLY = (
+    "Set up the monitor described below with schedule_task — instant watchers "
+    "are not available to this user, so do not try manage_watchers. For anything "
+    "meant to fire 'the moment' something happens, use a frequent interval (every "
+    "5-10 minutes) with a precheck so it only acts when something new appears. "
+    "Do not edit the database by hand. When it exists, report its id. If it cannot "
+    "be set up, end with ONE plain sentence saying why, written for someone who is "
+    "not technical (the desktop app shows it to them as-is).\n\n"
+    "The user's request:\n"
+)
+
+
+def _create_monitor_preamble() -> str:
+    return _CREATE_MONITOR_PREAMBLE if _watchers_allowed() else _CREATE_MONITOR_PREAMBLE_SCHEDULES_ONLY
 
 
 @app.post("/monitors/create", dependencies=[Depends(_require_auth)])
@@ -2095,7 +2117,7 @@ def create_monitor(payload: CreateMonitorRequest) -> dict:
     title = title_src if len(title_src) <= 80 else title_src[:77] + "..."
     task = task_runner.dispatch(
         title=title,
-        request=_CREATE_MONITOR_PREAMBLE + prompt,
+        request=_create_monitor_preamble() + prompt,
         voice=False,
         source_kind="task",
     )
