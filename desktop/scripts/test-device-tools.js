@@ -765,6 +765,42 @@ function browserTools(env, { mcp = {}, spawnFor, httpGet, ...rest } = {}) {
   return { tools, mcp, cmds };
 }
 
+async function testBrowserBridgeRunsBundledOnElectronNode() {
+  // A Mac without Node.js must still get the browser tools: the bridge ships in
+  // the app and runs on Electron's own Node, with no `npx -y <package>` prefix.
+  assert.strictEqual(browser.bundledBridge({ electron: undefined }), null, 'plain node keeps npx');
+  const real = browser.bundledBridge({ execPath: '/fake/Electron', electron: '37.0.0' });
+  assert.ok(real && real.command === '/fake/Electron', 'bundled bridge found in node_modules');
+  assert.ok(real.prefix[0].endsWith(path.join('@playwright', 'mcp', 'cli.js')));
+  assert.deepStrictEqual(real.env, { ELECTRON_RUN_AS_NODE: '1' });
+
+  const env = makeEnv();
+  try {
+    const mcp = {};
+    const mcpSpawn = fakeMcpSpawn(mcp);
+    const tools = browser.createBrowserTools({
+      spawn: (cmd, args, options) => mcpSpawn(cmd, args, options),
+      env: { PATH: '/usr/bin' },
+      homedir: env.home,
+      platform: 'darwin',
+      httpGet: async () => ({ status: 200, body: '{"webSocketDebuggerUrl":"ws://x/y"}' }),
+      sleep: async () => {},
+      version: '9.9.9',
+      bundled: { command: '/fake/Electron', prefix: ['/app/cli.js'], env: { ELECTRON_RUN_AS_NODE: '1' } },
+    });
+    const r = await tools.browser_mcp({ name: 'browser_navigate', arguments: { url: 'https://example.com' } }, { timeoutS: 30 });
+    assert.strictEqual(r.ok, true);
+    const sp = mcp.spawns[0];
+    assert.strictEqual(sp.cmd, '/fake/Electron');
+    assert.deepStrictEqual(sp.args, ['/app/cli.js', ...browser.buildMcpArgs(tools._config).slice(2)]);
+    assert.ok(!sp.args.includes('-y'), 'no npx install step');
+    assert.strictEqual(sp.options.env.ELECTRON_RUN_AS_NODE, '1');
+  } finally {
+    env.cleanup();
+  }
+  console.log('PASS  browser bridge runs bundled on Electron Node');
+}
+
 async function testBrowserMcp() {
   const env = makeEnv();
   try {
@@ -826,7 +862,10 @@ async function testBrowserMcpFailureModes() {
     let { tools } = browserTools(env, { mcp: { enoent: true } });
     let r = await tools.browser_mcp({ name: 'browser_snapshot' }, { timeoutS: 30 });
     assert.strictEqual(r.ok, false);
-    assert.ok(r.error.startsWith('error:') && r.error.includes('Node.js (npx)'));
+    assert.ok(r.error.startsWith('error:') && r.error.includes('browser tools could not start'));
+    // The message steers aanya away from asking the user to install anything.
+    assert.ok(r.error.includes('do not ask them to install'));
+    assert.ok(!/brew install/.test(r.error));
 
     // the bridge dies mid-call: that call fails (never silently replayed), the NEXT call restarts it
     let mcp;
@@ -1475,6 +1514,7 @@ function testAdvertisedCapabilitiesAreImplemented() {
   await testLocalToolFailures();
   await testLocalToolDispatch();
   testAdvertisedCapabilitiesAreImplemented();
+  await testBrowserBridgeRunsBundledOnElectronNode();
   console.log(`\n${passed} tests passed`);
 })().catch((err) => {
   console.error(err);

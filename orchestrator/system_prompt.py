@@ -45,6 +45,11 @@ def load_system_prompt(voice: bool = False, manager: bool = False) -> str:
     return f"{load_stable_system_prompt(voice=voice, manager=manager)}\n\n{datetime_block()}"
 
 
+def everyday_user_addendum() -> str:
+    """Plain-language rules for anyone who is not the owner (non-technical users)."""
+    return (Path(__file__).parent / "prompts" / "everyday_user_addendum.md").read_text(encoding="utf-8").strip()
+
+
 def production_addendum() -> str:
     """The shared-server instructions appended for non-owner users in
     production (see tools/policy.py). Read per call; the file is tiny."""

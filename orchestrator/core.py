@@ -628,6 +628,16 @@ _CONTEXT_OPEN = "[Context assembled by aanya's own memory system for this reques
 _CONTEXT_CLOSE = "[End of context]"
 
 
+def _speaks_to_everyday_user() -> bool:
+    """True when the caller is a signed-in user other than the owner. The
+    owner (and a run with no resolved user, e.g. the local CLI) keeps the
+    technical voice."""
+    from . import user_scope
+
+    uid = user_scope.current_user_id()
+    return uid is not None and not user_scope.is_owner(uid)
+
+
 def _with_request_context(query: str, context_parts: list[str]) -> str:
     """The current request with its per-request context attached IN the
     message, clearly fenced off from the user's own words.
@@ -803,6 +813,16 @@ def run(
             from .system_prompt import production_addendum
 
             system += "\n\n" + production_addendum()
+    except Exception:
+        pass
+    # Anyone who is not the owner is treated as a non-technical person, in
+    # every deployment mode: no tool names, internals or "install Node" in
+    # replies. Stable per class, so it does not disturb the cache prefix.
+    try:
+        if _speaks_to_everyday_user():
+            from .system_prompt import everyday_user_addendum
+
+            system += "\n\n" + everyday_user_addendum()
     except Exception:
         pass
     if profile == "code":

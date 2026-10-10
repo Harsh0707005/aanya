@@ -46,6 +46,7 @@
     "test:walkthroughs": "node scripts/test-walkthrough-state.js"
   },
   "dependencies": {
+    "@playwright/mcp": "0.0.79",
     "onnxruntime-node": "^1.23.0",
     "ws": "8.21.3"
   },
@@ -81,7 +82,10 @@
     ],
     "asar": true,
     "asarUnpack": [
-      "**/node_modules/onnxruntime-node/**"
+      "**/node_modules/onnxruntime-node/**",
+      "**/node_modules/@playwright/mcp/**",
+      "**/node_modules/playwright/**",
+      "**/node_modules/playwright-core/**"
     ],
     "extraResources": [
       {
@@ -108,7 +112,7 @@
       "hardenedRuntime": false,
       "minimumSystemVersion": "13.0",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "aanya listens for the wake word \u201caanya\u201d so you can talk to it."
+        "NSMicrophoneUsageDescription": "aanya listens for the wake word “aanya” so you can talk to it."
       },
       "protocols": [
         {

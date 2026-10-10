@@ -87,6 +87,28 @@ function buildKillArgs(cfg) {
   return ['-f', '--', `--user-data-dir=${cfg.profileDir}`];
 }
 
+/**
+ * The browser bridge shipped inside the app, run on Electron's own built-in
+ * Node, so a Mac without Node.js installed still has the browser tools (most
+ * people's Macs don't, and "install Node" is not something to ask a user).
+ * Returns {command, prefix, env} or null outside Electron / when the package is
+ * missing, in which case the bridge falls back to `npx`.
+ */
+function bundledBridge({ execPath = process.execPath, electron = process.versions.electron } = {}) {
+  if (!electron) return null;
+  let cli;
+  try {
+    cli = path.join(path.dirname(require.resolve('@playwright/mcp/package.json')), 'cli.js');
+  } catch {
+    return null;
+  }
+  // Packaged builds unpack the bridge next to app.asar so a child process can run it.
+  const unpacked = cli.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  if (unpacked !== cli && fs.existsSync(unpacked)) cli = unpacked;
+  if (!fs.existsSync(cli)) return null;
+  return { command: execPath, prefix: [cli], env: { ELECTRON_RUN_AS_NODE: '1' } };
+}
+
 /** argv for the Playwright MCP server (after `npx`). */
 function buildMcpArgs(cfg) {
   return [
@@ -214,13 +236,14 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * click or form-submit could otherwise run twice).
  */
 class McpBridge {
-  constructor({ spawn, env, cfg, homedir, version, command = 'npx' }) {
+  constructor({ spawn, env, cfg, homedir, version, command = 'npx', launcher = null }) {
     this.spawn = spawn;
-    this.env = childEnv(env);
+    this.env = launcher ? { ...childEnv(env), ...launcher.env } : childEnv(env);
+    this.launcher = launcher;
     this.cfg = cfg;
     this.homedir = homedir;
     this.version = version;
-    this.command = command;
+    this.command = launcher ? launcher.command : command;
     this.child = null;
     this.ready = false;
     this.starting = null;
@@ -331,7 +354,10 @@ class McpBridge {
     this.stop();
     this.buf = '';
     this.stderrTail = '';
-    const args = buildMcpArgs(this.cfg);
+    // The bundled bridge is run directly, so drop npx's `-y <package>` prefix.
+    const args = this.launcher
+      ? [...this.launcher.prefix, ...buildMcpArgs(this.cfg).slice(2)]
+      : buildMcpArgs(this.cfg);
     let child;
     try {
       child = this.spawn(this.command, args, {
@@ -382,7 +408,7 @@ class McpBridge {
 
   _spawnMessage(err) {
     if (err && err.code === 'ENOENT') {
-      return 'Node.js (npx) was not found on this Mac — install Node.js (e.g. `brew install node`) so the browser bridge can run';
+      return 'the browser tools could not start on this Mac (the bundled browser bridge is missing and Node.js is not installed). This is an app problem, not something the user can fix: do the task another way (web_search / fetching pages) and do not ask them to install anything';
     }
     return `could not start the browser bridge: ${(err && err.message) || err}`;
   }
@@ -435,6 +461,7 @@ function createBrowserTools(opts = {}) {
     homedir,
     version: opts.version || readPackageVersion(),
     command: opts.mcpCommand || 'npx',
+    launcher: opts.mcpCommand ? null : (opts.bundled !== undefined ? opts.bundled : bundledBridge()),
   });
   const cenv = childEnv(env);
   const fail = (error) => ({ ok: false, error });
@@ -618,6 +645,7 @@ module.exports = {
   buildLaunchArgs,
   buildKillArgs,
   buildMcpArgs,
+  bundledBridge,
   cookieDomainMatches,
   normalizeHost,
   pickCookies,
