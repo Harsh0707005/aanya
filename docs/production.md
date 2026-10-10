@@ -8,7 +8,7 @@ aanya has two deployment modes, chosen by one explicit setting:
 | tools that act on the host | everything on | owner-only (default-deny) |
 | `run_shell` / `terminal` | local, or the owner's connected Mac | only on the user's own device; never on the server |
 | integration credentials | the owner's `.env` | per-user encrypted vault; the owner's secrets are invisible to everyone else |
-| quotas, rate limits | none | per-user daily cost units, request rate, in-flight cap |
+| quotas, rate limits | none | none by default; per-user daily cost units, request rate and in-flight cap can be switched on |
 | background workers | 5 slots, FIFO | 32 global, 3 per user, fair across users |
 | database connections | one per call | pooled |
 | site/app/lesson knowledge | private | private + a sanitized shared tier |
@@ -72,7 +72,7 @@ The token connectors need nothing from the operator. The owner's own accounts (n
 
 ## Limits
 
-See `docs/multi_user_limits.md`. Summary: 2,000,000 cost units per user per day (uncached input ×1, cached ×0.1, output ×5), 20 requests per minute with a burst of 8, 3 concurrent requests, 3 background tasks per user of 32 total, 6-hour wall-clock cap per task. The owner and admins are exempt. `GET /usage` shows a user their own numbers; `GET /admin/usage` shows everyone.
+See `docs/multi_user_limits.md`. Per-user limits are off by default: no daily allowance, no request rate, no in-flight cap, no per-user task cap, no task time limit. Usage is still metered (cost units: uncached input ×1, cached ×0.1, output ×5) and the whole server still runs at most 32 background tasks at once. Each limit comes back by setting its env var (`AANYA_QUOTA_DAILY_UNITS`, `AANYA_RATE_ASK_PER_MIN`, `AANYA_MAX_INFLIGHT_PER_USER`, `AANYA_MAX_WORKERS_PER_USER`, `AANYA_WORKER_MAX_SECONDS`). The owner and admins are always exempt. `GET /usage` shows a user their own numbers; `GET /admin/usage` shows everyone.
 
 ## Shared knowledge
 

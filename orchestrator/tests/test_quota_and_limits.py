@@ -165,6 +165,16 @@ def test_default_limit_comes_from_env(prod, probe_users, monkeypatch):
         quota.check()
 
 
+def test_no_limits_by_default_in_production(monkeypatch):
+    monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
+    for k in ("AANYA_QUOTA_DAILY_UNITS", "AANYA_RATE_ASK_PER_MIN", "AANYA_MAX_INFLIGHT_PER_USER"):
+        monkeypatch.delenv(k, raising=False)
+    from orchestrator import limits
+    assert quota.default_limit() == 0
+    rate, _burst, cap = limits.AskLimiter()._cfg()
+    assert rate == 0 and cap == 0
+
+
 @requires_db
 def test_owner_and_admins_are_exempt(prod, probe_users, monkeypatch):
     monkeypatch.setenv("AANYA_QUOTA_DAILY_UNITS", "1")
@@ -604,7 +614,7 @@ def test_scheduler_production_defaults(monkeypatch):
     monkeypatch.delenv("AANYA_MAX_WORKERS", raising=False)
     monkeypatch.delenv("AANYA_MAX_WORKERS_PER_USER", raising=False)
     s = runner._Scheduler.from_env()
-    assert (s.global_cap, s.per_user_cap) == (32, 3)
+    assert (s.global_cap, s.per_user_cap) == (32, 32)  # no per-user cap by default
     monkeypatch.setenv("AANYA_MAX_WORKERS", "8")
     monkeypatch.setenv("AANYA_MAX_WORKERS_PER_USER", "2")
     s = runner._Scheduler.from_env()
@@ -664,7 +674,7 @@ def test_worker_max_seconds_defaults(monkeypatch):
     monkeypatch.delenv("AANYA_WORKER_MAX_SECONDS", raising=False)
     assert runner._worker_max_seconds() == 0  # dev: unlimited, the watchdog only notifies
     monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
-    assert runner._worker_max_seconds() == 6 * 3600
+    assert runner._worker_max_seconds() == 0  # no task time limit by default
     monkeypatch.setenv("AANYA_WORKER_MAX_SECONDS", "90")
     assert runner._worker_max_seconds() == 90
 

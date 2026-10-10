@@ -94,7 +94,7 @@ class _Scheduler:
         from .. import deployment
 
         g = deployment.env_int("AANYA_MAX_WORKERS", _MAX_PARALLEL, 32)
-        return cls(g, deployment.env_int("AANYA_MAX_WORKERS_PER_USER", g, 3))
+        return cls(g, deployment.env_int("AANYA_MAX_WORKERS_PER_USER", g, g))
 
     def acquire(self, user: str) -> None:
         with self._lock:
@@ -159,7 +159,7 @@ def _slot_user(task) -> str:
 def _worker_max_seconds() -> int:
     from .. import deployment
 
-    return deployment.env_int("AANYA_WORKER_MAX_SECONDS", 0, 6 * 3600)
+    return deployment.env_int("AANYA_WORKER_MAX_SECONDS", 0, 0)
 
 # Run once per process, on the first dispatch — not at bare module import, so
 # hermetic tests that merely import this module don't pay a DB round trip.
