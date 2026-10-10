@@ -11,7 +11,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { createLearnMode, fmtDuration } = require('../lib/learn-mode');
+const { createLearnMode, fmtDuration, missingPermissions, settingsUrl } = require('../lib/learn-mode');
+const { installLearnMode } = require('../lib/learn-window');
 const { executeCall, createDeviceLink } = require('../lib/device-link');
 
 let passed = 0;
@@ -126,6 +127,9 @@ async function testStartFailure() {
   assert.strictEqual(r.ok, false);
   assert.strictEqual(lm.status().phase, 'failed');
   assert.ok(/Screen Recording/.test(lm.status().error));
+  assert.deepStrictEqual(lm.status().missing, ['screen_recording'], 'the missing permission is named');
+  assert.ok(/not granted/.test(lm.status().errorDetail), 'the raw reason is kept for Developer mode');
+  assert.ok(!/recorder/.test(lm.status().error), 'the shown error has no jargon');
   const none = createLearnMode({ repoRoot: null, binPath: path.join(tmpDir(), 'missing'), getAuth: () => ({}), log: () => {} });
   const r2 = await none.start({});
   assert.ok(!r2.ok && /not installed/.test(r2.error));
@@ -173,6 +177,62 @@ async function testDeviceLinkRouting() {
   pass('device link: learn_mode is advertised only with a controller and dispatched to it');
 }
 
+function testMissingPermissions() {
+  assert.deepStrictEqual(missingPermissions({ event_tap: true, microphone: 'granted' }), []);
+  assert.deepStrictEqual(missingPermissions({ event_tap: false, accessibility: false, input_monitoring: true }),
+    ['accessibility']);
+  assert.deepStrictEqual(missingPermissions({ event_tap: false, accessibility: true, input_monitoring: false }),
+    ['input_monitoring']);
+  assert.deepStrictEqual(missingPermissions({ event_tap: false, microphone: 'denied' }),
+    ['accessibility', 'input_monitoring', 'microphone'], 'unknown which one → both');
+  assert.deepStrictEqual(missingPermissions({ screen_recording: false }, { failed: true }), ['screen_recording']);
+  assert.deepStrictEqual(missingPermissions({}, { failed: true, errorText: 'exited (1)' }), []);
+  assert.strictEqual(settingsUrl('screen_recording'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+  assert.strictEqual(settingsUrl('microphone'),
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone');
+  assert.strictEqual(settingsUrl('nope'), null);
+  pass('missing permissions are named, each with its System Settings pane');
+}
+
+async function testShortcutScopedAndSettingsPane() {
+  const registered = new Set();
+  const globalShortcut = {
+    register: (k) => { registered.add(k); return true; },
+    unregister: (k) => { registered.delete(k); },
+  };
+  let focused = null;
+  const BrowserWindow = { getFocusedWindow: () => focused };
+  const handlers = {};
+  const ipcMain = { handle: (ch, fn) => { handlers[ch] = fn; } };
+  const appEm = new EventEmitter();
+  const opened = [];
+  const shell = { openExternal: async (u) => { opened.push(u); } };
+  const lw = installLearnMode({
+    ipcMain, BrowserWindow, globalShortcut, screen: {}, getAuth: () => ({}), sendToRenderer: () => {},
+    desktopDir: __dirname, appVersion: 't', electronApp: appEm, shell,
+  });
+  const key = lw.SHORTCUT;
+  assert.ok(!registered.has(key), 'not registered while no aanya window is focused');
+  focused = { isDestroyed: () => false };
+  appEm.emit('browser-window-focus');
+  await sleep(5);
+  assert.ok(registered.has(key), 'registered while an aanya window is focused');
+  focused = null;
+  appEm.emit('browser-window-blur');
+  await sleep(5);
+  assert.ok(!registered.has(key), 'released when another app is in front');
+
+  const r = await handlers['learn:start']({}, { openSettings: 'accessibility' });
+  assert.ok(r.ok);
+  assert.deepStrictEqual(opened, ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility']);
+  const bad = await handlers['learn:open-settings']({}, { key: 'x' });
+  assert.strictEqual(bad.ok, false);
+  assert.strictEqual(opened.length, 1, 'only known panes open');
+  lw.dispose();
+  pass('⌘⇧L is held only while aanya is focused; permission buttons open the right pane');
+}
+
 function testFmt() {
   assert.strictEqual(fmtDuration(0), '0:00');
   assert.strictEqual(fmtDuration(65000), '1:05');
@@ -182,6 +242,8 @@ function testFmt() {
 (async () => {
   try {
     testFmt();
+    testMissingPermissions();
+    await testShortcutScopedAndSettingsPane();
     await testStartStopUploadLearned();
     await testPermissionWarnings();
     await testStartFailure();
