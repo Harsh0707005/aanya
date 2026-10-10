@@ -302,7 +302,7 @@
   // The list can grow to ~1,500 cards. Cards are rendered in chunks; a chunk
   // far from the visible area is emptied and replaced by a blank of the same
   // height, so the page holds a few hundred cards (and their logos) at most,
-  // however far he scrolls. The data stays in memory; the DOM does not.
+  // however far the user scrolls. The data stays in memory; the DOM does not.
   var WINDOW = {
     chunkSize: 30,          // cards per chunk
     keepMarginPx: 1600,     // render chunks within this distance of the view

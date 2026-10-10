@@ -648,7 +648,7 @@
           state.apps.configured = false;
           resetList();
         } else if (silent) {
-          // Keep the list he is reading; never let a failed re-read pass as fresh.
+          // Keep the list the user is reading; never let a failed re-read pass as fresh.
           showBanner('Couldn\u2019t recheck just now \u2014 this is the last list aanya read.' + (devMode() ? ' ' + i.message : ''));
           return null;
         } else {
@@ -685,7 +685,7 @@
       })
       .catch(function () {
         if (stale()) return null;
-        // Stop loading on scroll until he asks: "Show more" is the retry.
+        // Stop loading on scroll until the user asks: "Show more" is the retry.
         a.loadingMore = false;
         a.moreFailed = true;
         updateMore();
@@ -1412,7 +1412,7 @@
         delete state.apps.busy[slug];
         var said = peopleSentence(err);
         if (said && target.mode === 'new') {
-          // A taken or bad name: back to the name field, with what he typed.
+          // A taken or bad name: back to the name field, with what the user typed.
           f.phase = 'naming';
           f.draft = target.name || f.draft;
           f.draftError = said;
@@ -1538,9 +1538,9 @@
     }
   }
 
-  // Only something that genuinely needs him earns a chip: an expired or
-  // failed connection among his apps. "Not connected yet" would be noise.
-  // Only something that genuinely needs him earns a chip: accounts that are
+  // Only something that genuinely needs the user earns a chip: an expired or
+  // failed connection among their apps. "Not connected yet" would be noise.
+  // Only something that genuinely needs the user earns a chip: accounts that are
   // expired or failed. "Not connected yet" would be noise.
   function setNavCount() {
     if (!els.navCount) return;
