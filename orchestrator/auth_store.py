@@ -112,6 +112,18 @@ _DEFAULT_SESSION_TTL_SECONDS = int(
     os.environ.get("AANYA_SESSION_TTL_SECONDS", str(60 * 60 * 24 * 30))
 )
 
+# Sliding renewal: a session that is used within this window of its expiry
+# is pushed back out to a full TTL from now, so someone who opens the app
+# regularly is never signed out — while one that sits unused still dies on
+# schedule. Capped at an absolute lifetime from creation so a leaked token
+# that keeps being used cannot live forever.
+_SESSION_RENEW_WITHIN_SECONDS = int(
+    os.environ.get("AANYA_SESSION_RENEW_WITHIN_SECONDS", str(60 * 60 * 24 * 7))
+)
+_SESSION_MAX_LIFETIME_SECONDS = int(
+    os.environ.get("AANYA_SESSION_MAX_LIFETIME_SECONDS", str(60 * 60 * 24 * 365))
+)
+
 _hasher = PasswordHasher()
 
 # Memoized after the first successful DB read (see owner_resolved_user()) —
@@ -124,6 +136,12 @@ _owner_cache: dict | None = None
 _owner_cache_lock = threading.Lock()
 
 _VALID_STATUSES = frozenset({"pending", "active", "declined", "suspended"})
+
+
+class StoreUnavailable(Exception):
+    """The auth store could not be reached (or a query on it failed). Distinct
+    from "this session does not exist": a caller must answer 503 (try again),
+    never 401 (which makes a client sign the person out)."""
 
 
 class EmailTakenError(Exception):
@@ -308,6 +326,7 @@ def create_user(email: str, password: str, display_name: str = "") -> dict:
                 )
             row = cur.fetchone()
         conn.commit()
+        user_scope.clear_owner_cache()
         return _user_row_to_dict(row)
     except psycopg.errors.UniqueViolation:
         conn.rollback()
@@ -552,6 +571,7 @@ def set_user_status(
                     (user_id,),
                 )
         conn.commit()
+        user_scope.clear_owner_cache()
         return get_user_detail(user_id)
     except Exception as exc:
         print(f"[auth_store] warning: failed to set user status: {exc}", file=sys.stderr)
@@ -633,14 +653,22 @@ def create_session(
 def resolve_session(raw_token: str) -> ResolvedUser | None:
     """Resolve a raw session token to its user, iff the session is neither
     revoked nor expired and the owning account is active. Updates
-    last_seen_at as a side effect. Returns None on any miss (unknown token,
-    revoked, expired, inactive account, or the store being unreachable)."""
+    last_seen_at as a side effect, and slides the expiry forward when the
+    session is close to it (see _SESSION_RENEW_WITHIN_SECONDS).
+
+    Returns None ONLY for a genuine miss (unknown token, revoked, expired,
+    inactive account). Raises StoreUnavailable when the store is configured
+    but unreachable / the query fails — the caller must answer 503, because
+    a 401 makes the desktop app sign the person out. With no DATABASE_URL at
+    all no session can exist, so that is an ordinary miss (None)."""
     raw_token = (raw_token or "").strip()
     if not raw_token:
         return None
+    if not os.environ.get("DATABASE_URL") or psycopg is None:
+        return None
     conn = _connect()
     if conn is None:
-        return None
+        raise StoreUnavailable("auth store unreachable")
     try:
         token_hash = _hash_token(raw_token)
         with conn.cursor() as cur:
@@ -656,7 +684,15 @@ def resolve_session(raw_token: str) -> ResolvedUser | None:
             if row is None:
                 return None
             sid = row[0]
-            cur.execute("UPDATE sessions SET last_seen_at = now() WHERE id = %s", (sid,))
+            new_expiry = _renewed_expiry(row[2], row[3])
+            if new_expiry is not None:
+                cur.execute(
+                    "UPDATE sessions SET last_seen_at = now(), expires_at = %s WHERE id = %s",
+                    (new_expiry, sid),
+                )
+                row = (*row[:3], new_expiry, *row[4:])
+            else:
+                cur.execute("UPDATE sessions SET last_seen_at = now() WHERE id = %s", (sid,))
         conn.commit()
         (
             sid,
@@ -678,7 +714,9 @@ def resolve_session(raw_token: str) -> ResolvedUser | None:
             status=status,
             is_owner=user_scope.is_owner(uid),
             auth_method="session",
-            is_admin=bool(is_admin) if is_admin is not None else False,
+            # An account listed in AANYA_OWNER_EMAILS has owner powers, which
+            # include everything an admin may do.
+            is_admin=bool(is_admin) or user_scope.is_owner(uid),
             session_id=sid,
             created_at=user_created_at,
             session={
@@ -692,6 +730,54 @@ def resolve_session(raw_token: str) -> ResolvedUser | None:
         )
     except Exception as exc:
         print(f"[auth_store] warning: failed to resolve session: {exc}", file=sys.stderr)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise StoreUnavailable("auth store query failed") from exc
+    finally:
+        conn.close()
+
+
+def _renewed_expiry(created_at, expires_at):
+    """The new expiry for a session used now, or None to leave it alone."""
+    if expires_at is None:
+        return None
+    now = datetime.now(timezone.utc)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if (expires_at - now).total_seconds() > _SESSION_RENEW_WITHIN_SECONDS:
+        return None
+    target = now + timedelta(seconds=max(1, _DEFAULT_SESSION_TTL_SECONDS))
+    if created_at is not None:
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        cap = created_at + timedelta(seconds=max(1, _SESSION_MAX_LIFETIME_SECONDS))
+        target = min(target, cap)
+    if target <= expires_at:
+        return None
+    return target
+
+
+def user_ids_for_emails(emails) -> frozenset | None:
+    """Ids of ACTIVE accounts whose email (case-insensitive) is in `emails`.
+    None when the store is unreachable (callers keep their last answer).
+    Used by user_scope to resolve AANYA_OWNER_EMAILS."""
+    wanted = sorted({(e or "").strip().lower() for e in emails if (e or "").strip()})
+    if not wanted:
+        return frozenset()
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM users WHERE lower(email) = ANY(%s) AND status = 'active'",
+                (wanted,),
+            )
+            return frozenset(r[0] for r in cur.fetchall())
+    except Exception as exc:
+        print(f"[auth_store] warning: failed to resolve owner emails: {exc}", file=sys.stderr)
         return None
     finally:
         conn.close()

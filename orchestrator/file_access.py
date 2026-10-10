@@ -60,4 +60,14 @@ def may_access(file_id: str | None) -> bool:
         owner = _marker(file_id).read_text(encoding="utf-8").strip()
     except OSError:
         return user_scope.is_owner(caller)  # unmarked: the server owner's legacy file
-    return owner == str(caller)
+    if owner == str(caller):
+        return True
+    # The owner signs in under more than one identity (the master token, and
+    # an account listed in AANYA_OWNER_EMAILS): a file one of them saved is
+    # the owner's, so any owner identity may read it. Never a non-owner's file.
+    if user_scope.is_owner(caller):
+        try:
+            return user_scope.is_owner(user_scope._as_uuid(owner))
+        except (ValueError, TypeError):
+            return False
+    return False

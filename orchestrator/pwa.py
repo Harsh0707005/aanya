@@ -643,9 +643,16 @@ def _transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
             **options,
         )
     except Exception as exc:
+        from . import user_errors
+
+        detail = (
+            f"transcription failed: {exc}"
+            if user_errors.shows_details()
+            else user_errors.for_caller(exc, user_errors.TRANSCRIPTION, where="/transcribe failed")
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"transcription failed: {exc}",
+            detail=detail,
         ) from exc
 
     stage_log.emit("transcription done", f"OpenAI whisper-1 (cloud) · {len(data) // 1024} KB audio",

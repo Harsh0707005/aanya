@@ -29,6 +29,19 @@ A tool not listed in `policy.py`, including any created at runtime, is **owner-o
 
 The owner is `user_scope.is_owner()`, not "an admin": being an admin of the product is not being an operator of the host.
 
+### Who is the owner
+
+In production two identities have owner powers:
+
+- the master token (`AANYA_API_TOKEN`), which resolves to the built-in owner pseudo-user;
+- any signed-in account whose email is listed in `AANYA_OWNER_EMAILS` (comma-separated, case-insensitive), so the operator keeps owner powers when he signs into the desktop app with his email.
+
+Owner **powers** are everything `is_owner()` governs: tool policy (server-side tools allowed), reading the process environment and the owner's token files instead of the vault, quota/rate-limit exemption, watchers, admin-only logs, legacy unmarked files. Owner **data scope** is unchanged: a listed account still sees and writes only its own conversations, memories, tasks and schedules, keyed by its own user id. Its rows are not merged into the master token's (`user_id IS NULL` / owner) scope. Files saved by either owner identity can be read by the other.
+
+The listed account must already exist and be **active** — register and approve it first, then add the email. A pending or declined account never gets owner powers. Emails are resolved to user ids on first use and cached for a minute, so `is_owner()` stays a set lookup; a store outage keeps the last good answer.
+
+Admin approve/decline/demote endpoints still refuse to act on the built-in owner pseudo-user only (`user_scope.is_owner_identity`).
+
 ## Per-user credentials
 
 `orchestrator/credentials.py`: an encrypted vault (`user_credentials`, Fernet, key in `AANYA_VAULT_KEY`) plus an isolated view of `os.environ` installed at server start. A non-owner who asks for an integration credential gets their own vault value or "not set", never the owner's, including in child processes and in cached OAuth tokens. OAuth token files live under `~/.aanya/users/<user-id>/` for everyone but the owner.
@@ -74,11 +87,24 @@ Seed the tier from the owner's existing maps (dry-run first, then apply):
 
 New server: `deploy/setup.sh` installs pgvector (indexed memory retrieval) and, with `AANYA_DEPLOYMENT=production`, generates the vault key.
 
-Existing server (do these by hand; nothing here is automated against a live box):
+Existing server: `deploy/switch_to_production.sh --owner-emails you@example.com` (run as root on the box) does the switch in order and stops at the first problem:
 
-1. Install pgvector for your Postgres version, then `CREATE EXTENSION vector;` in the app database as the postgres superuser. Without it retrieval still works, just slower.
-2. Add to the server's `.env`: `AANYA_DEPLOYMENT=production` and `AANYA_VAULT_KEY=<generated key>`.
-3. `pip install -e .` (the pool dependency) and restart. The startup log prints the mode and warns about a missing vault key.
+1. `pg_dump`s the database to `/var/backups/aanya/agent_<ts>.dump` and checks the archive lists the core tables;
+2. adds `AANYA_VAULT_KEY` to `/opt/aanya/.env` if missing (generated, never printed — back it up);
+3. sets `AANYA_OWNER_EMAILS`;
+4. `pip install -e .` into `/opt/aanya/.venv` (brings `psycopg[pool]` for the connection pool);
+5. sets `AANYA_DEPLOYMENT=production`;
+6. runs `python -m orchestrator.file_access_backfill`, which gives files referenced by existing conversations (uploads and files aanya sent back) an owner marker, so non-owners keep access to their old attachments (files claimed by two users stay owner-only);
+7. restarts `aanya-server` and checks `/health` reports `"deployment":"production"`.
+
+It is idempotent. Not done by the script, check by hand:
+
+- pgvector (optional): install it for your Postgres version and `CREATE EXTENSION vector;` as the superuser; without it memory retrieval is a slower full scan.
+- Platform OAuth apps for the Connectors tab: `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, `OUTLOOK_PLATFORM_CLIENT_ID`/secret, Notion's OAuth app vars. Without them non-owners cannot connect those services.
+- `/etc/caddy/Caddyfile` must match `deploy/Caddyfile` (`/monitors*`, `/connectors*`, `/usage` routed; unknown API-host paths answer 404). `caddy validate` then reload.
+- The owner account in `AANYA_OWNER_EMAILS` is registered and active; signing in with it reports `is_owner: true` from `/auth/whoami`.
+
+Rolling back is setting `AANYA_DEPLOYMENT=dev` and restarting; the script never migrates or deletes data.
 
 Run **one server process** per box. The task registry, WebSocket hub and rate limiter live in process, so `uvicorn --workers N` would split a user's state across processes. One async process with a thread pool handles many mostly-idle users because the work is waiting on models and tools; grow vertically first.
 

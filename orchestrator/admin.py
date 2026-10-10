@@ -274,7 +274,7 @@ def approve_user(
     admin: "auth_store.ResolvedUser" = Depends(require_admin),
 ):
     uid = _parse_user_id(user_id)
-    if user_scope.is_owner(uid):
+    if user_scope.is_owner_identity(uid):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="cannot approve the owner pseudo-user",
@@ -310,7 +310,7 @@ def decline_user(
     admin: "auth_store.ResolvedUser" = Depends(require_admin),
 ):
     uid = _parse_user_id(user_id)
-    if user_scope.is_owner(uid):
+    if user_scope.is_owner_identity(uid):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="cannot decline the owner pseudo-user",
@@ -340,7 +340,7 @@ def set_admin_flag(
     admin: "auth_store.ResolvedUser" = Depends(require_admin),
 ):
     uid = _parse_user_id(user_id)
-    if user_scope.is_owner(uid) and not body.is_admin:
+    if user_scope.is_owner_identity(uid) and not body.is_admin:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="cannot clear is_admin on the owner pseudo-user",
