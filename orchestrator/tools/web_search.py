@@ -191,6 +191,35 @@ def _google_via_chrome(q: str, num: int) -> list[dict]:
 _FALLBACKS = (("brave", _brave_html), ("bing", _bing_html), ("duckduckgo", _ddg_html), ("google-chrome", _google_via_chrome))
 
 
+# Words that say nothing about WHAT is being searched for. An engine that
+# ignores the query (Bing answering "latest …" with news homepages) still
+# matches them, so they do not count as evidence of relevance.
+_FILLER = frozenset("""
+    a an and are as at be by can do does for from get has have how i in is it its
+    me my of on or the this to was what when where which who why will with you your
+    latest new news today now current best top vs about find show tell give list
+""".split())
+
+
+def _content_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"\w+", (text or "").lower()) if len(w) > 1 and w not in _FILLER}
+
+
+def _relevant(q: str, results: list[dict]) -> bool:
+    """Do these results actually concern the query? At least half of the
+    query's content words must appear somewhere in their titles, snippets or
+    links. A query with no content words is accepted as-is."""
+    words = _content_words(q)
+    if not words:
+        return True
+    seen = _content_words(" ".join(
+        f"{r.get('title', '')} {r.get('snippet', '')} {r.get('link', '')}" for r in results))
+    # Links carry words joined by punctuation (python.org, release-notes).
+    blob = " ".join(f"{r.get('title', '')} {r.get('snippet', '')} {r.get('link', '')}" for r in results).lower()
+    hits = sum(1 for w in words if w in seen or w in blob)
+    return hits * 2 >= len(words)
+
+
 def _fallback_search(q: str, num: int, why: str) -> str:
     """SerpAPI is unavailable (no key, quota, outage): try the free HTML engines
     in turn so a search never silently turns into hand-rolled curl in the model."""
@@ -200,6 +229,11 @@ def _fallback_search(q: str, num: int, why: str) -> str:
             results = fn(q, num)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{name}: {str(exc)[:120]}")
+            continue
+        if results and not _relevant(q, results):
+            # An engine that answered with unrelated pages (it ignored the
+            # query, or served a default page) is a failure, not a result.
+            errors.append(f"{name}: results unrelated to the query")
             continue
         if results:
             for i, r in enumerate(results, 1):

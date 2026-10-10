@@ -207,3 +207,31 @@ def test_num_results_capped_at_100():
     data = _parse_result(raw)
     assert data["search_parameters"]["num_results"] == 100
     assert "num=100" in captured["url"]
+
+
+def test_an_engine_that_ignores_the_query_is_skipped_for_the_next_one():
+    """A fallback engine that answers with unrelated pages (seen live: Bing
+    returning news homepages for a Python question) is a failure, so the next
+    engine is used instead of passing junk on as results."""
+    from orchestrator.tools import web_search
+
+    junk = [{"title": "Latest News : Today's big news headlines", "snippet": "Breaking news, politics, cricket",
+             "link": "https://www.example-news.com/latest"}]
+    good = [{"title": "Python Release Python 3.15.0 | Python.org", "snippet": "the stable release of Python",
+             "link": "https://www.python.org/downloads/latest/"}]
+    engines = (("bing", lambda q, n: junk), ("duckduckgo", lambda q, n: good))
+    with patch("orchestrator.tools.web_search._FALLBACKS", engines):
+        out = json.loads(web_search._fallback_search("latest stable Python release version", 5, "no grok"))
+    assert out["search_parameters"]["engine"] == "duckduckgo"
+    assert out["search_results"][0]["link"].startswith("https://www.python.org")
+    with patch("orchestrator.tools.web_search._FALLBACKS", engines[:1]):
+        failed = web_search._fallback_search("latest stable Python release version", 5, "no grok")
+    assert failed.startswith("error:") and "unrelated to the query" in failed
+
+
+def test_relevance_ignores_filler_words_and_reads_links():
+    from orchestrator.tools import web_search
+
+    assert web_search._relevant("what is the latest news today", [{"title": "anything"}])  # no content words
+    assert web_search._relevant("serpapi pricing", [{"title": "Plans", "link": "https://serpapi.com/pricing"}])
+    assert not web_search._relevant("serpapi pricing", [{"title": "Latest news", "snippet": "today"}])
