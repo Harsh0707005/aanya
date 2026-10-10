@@ -1,6 +1,28 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+
+const STATE_KEY = "aanya_desktop_state";
+
+/** Remember the one-time state the desktop app put on the URL that opened this
+ *  site, so the hand-back link can carry it: the app then signs in without
+ *  asking "Sign in to aanya as …?". Safe to call on any page. */
+export function rememberDesktopState(): void {
+  try {
+    const s = new URLSearchParams(window.location.search).get("desktop_state");
+    if (s && /^[A-Za-z0-9_-]{8,128}$/.test(s)) window.sessionStorage.setItem(STATE_KEY, s);
+  } catch {
+    /* storage unavailable: the app falls back to asking */
+  }
+}
+
+function desktopState(): string | null {
+  try {
+    return window.sessionStorage.getItem(STATE_KEY);
+  } catch {
+    return null;
+  }
+}
 
 type Props = {
   token: string;
@@ -12,8 +34,15 @@ type Props = {
  */
 export default function DesktopHandoff({ token }: Props) {
   const [copied, setCopied] = useState(false);
+  const [state, setState] = useState<string | null>(null);
 
-  const deepLink = `aanya://auth?token=${encodeURIComponent(token)}`;
+  useEffect(() => {
+    rememberDesktopState();
+    setState(desktopState());
+  }, []);
+
+  const deepLink = `aanya://auth?token=${encodeURIComponent(token)}`
+    + (state ? `&state=${encodeURIComponent(state)}` : "");
 
   const openDesktop = () => {
     window.location.href = deepLink;

@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import SiteHeader from "@/components/SiteHeader";
+import { rememberDesktopState } from "@/components/DesktopHandoff";
 import { looksLikeEmail, login, storeSession, useSession } from "@/lib/auth";
 
 type FieldErrors = {
@@ -19,6 +20,10 @@ export default function LoginPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    rememberDesktopState();
+  }, []);
 
   useEffect(() => {
     if (session.status === "signed_in") {

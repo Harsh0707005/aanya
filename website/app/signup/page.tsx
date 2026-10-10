@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import SiteHeader from "@/components/SiteHeader";
+import { rememberDesktopState } from "@/components/DesktopHandoff";
 import {
   MIN_PASSWORD_LENGTH,
   looksLikeEmail,
@@ -30,6 +31,10 @@ export default function SignupPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [done, setDone] = useState<DoneState | null>(null);
+
+  useEffect(() => {
+    rememberDesktopState();
+  }, []);
 
   useEffect(() => {
     if (session.status === "signed_in" && !done) {

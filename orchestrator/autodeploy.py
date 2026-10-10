@@ -311,6 +311,31 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
   else
     log "skipping web build (no web/package.json or npm missing)"
   fi
+  # Rebuild the public website's static export (website/out/, served by
+  # Caddy). Its built files aren't in git, so without this a pull never
+  # reaches the live site. A failure keeps the previous build in place and
+  # does not fail the deploy: the old site still works.
+  if [ -f "$REPO/website/package.json" ] && command -v npm >/dev/null 2>&1; then
+    log "building website/ (npm ci && npm run build)"
+    rm -rf "$REPO/website/out.prev"
+    if [ -d "$REPO/website/out" ]; then cp -a "$REPO/website/out" "$REPO/website/out.prev"; fi
+    set +e
+    (cd "$REPO/website" && npm ci && npm run build) >> "$LOG" 2>&1
+    site_rc=$?
+    set -e
+    if [ "$site_rc" -ne 0 ]; then
+      log "website build failed (rc=$site_rc); keeping the previous site"
+      if [ -d "$REPO/website/out.prev" ]; then
+        rm -rf "$REPO/website/out"
+        mv "$REPO/website/out.prev" "$REPO/website/out"
+      fi
+    else
+      rm -rf "$REPO/website/out.prev"
+      log "website build ok"
+    fi
+  else
+    log "skipping website build (no website/package.json or npm missing)"
+  fi
   after="$(mtime_of "$MARKER")"
   if [ "$before" = "$after" ]; then
     rm -f "$MARKER"

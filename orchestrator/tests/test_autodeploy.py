@@ -401,3 +401,15 @@ def test_production_cap_zero_means_pure_idle_gate(tmp_path, monkeypatch):
     monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
     monkeypatch.setenv("AANYA_DEPLOY_MAX_DEFER_S", "0")
     assert _busy_queue(tmp_path, monkeypatch, queued_age=99_999).may_deploy() is False
+
+
+def test_deploy_script_rebuilds_the_public_website(tmp_path):
+    import subprocess
+    q = _queue(tmp_path, home_dir="/home/aanya")
+    script = q._deploy_script()
+    assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
+    assert '(cd "$REPO/website" && npm ci && npm run build)' in script
+    # A failed website build restores the old site and does not fail the round.
+    block = script[script.index("building website/"):script.index("skipping website build")]
+    assert "out.prev" in block and "exit 1" not in block
+    assert script.index("import orchestrator.server") < script.index("building website/")
