@@ -1564,8 +1564,8 @@ def test_ask_stream_emits_structured_task_events(client, monkeypatch):
         ui_mod = srv.ui
         ui_mod.write_line("→ using tool: start_task(title=demo)")
         task = SimpleNamespace(id="t-stream-test", title="demo", result="42 files", error=None, review=None)
-        srv.task_runner._event_sink("started", task, "")
-        srv.task_runner._event_sink("done", task, "")
+        srv.task_runner._emit("started", task, "")
+        srv.task_runner._emit("done", task, "")
         return "Started that in the background."
 
     monkeypatch.setattr(srv, "core_run", fake_run)

@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import threading
 import uuid
 from collections.abc import Iterator
 
@@ -68,8 +69,117 @@ def owner_user_id() -> uuid.UUID:
     return OWNER_USER_ID
 
 
-def is_owner(user_id: uuid.UUID | None) -> bool:
+def is_owner_identity(user_id: uuid.UUID | None) -> bool:
+    """True only for the built-in owner pseudo-user (the master token's
+    identity). Use this where the question is "is this THE owner row / the
+    owner's legacy data scope", never for permissions."""
     return user_id == OWNER_USER_ID
+
+
+def is_owner(user_id: uuid.UUID | None) -> bool:
+    """Owner POWERS: the master-token identity, or a signed-in account whose
+    email is listed in ``AANYA_OWNER_EMAILS``.
+
+    This governs what a caller may DO (tool policy, reading the process
+    environment / owner token files, quota exemptions, watchers, legacy file
+    access). It never changes whose DATA a caller sees: `scope_clause()` and
+    every store keep scoping a listed account by its own user id."""
+    if user_id is None:
+        return False
+    if user_id == OWNER_USER_ID:
+        return True
+    if getattr(_in_is_owner, "active", False):
+        # Re-entered while resolving the email list (reading the env or the
+        # database can itself ask "is this the owner?" via the credential
+        # isolation view). Answer conservatively instead of recursing.
+        return False
+    _in_is_owner.active = True
+    try:
+        return _as_uuid(user_id) in _owner_email_user_ids()
+    except Exception:
+        return False
+    finally:
+        _in_is_owner.active = False
+
+
+# --- AANYA_OWNER_EMAILS -----------------------------------------------------
+# Resolved to user ids lazily and cached briefly, so is_owner() costs a dict
+# lookup on the hot path (it is consulted on every env-var read in production
+# via credentials' environ view) and at most one users-table read per TTL.
+OWNER_EMAILS_ENV = "AANYA_OWNER_EMAILS"
+_OWNER_IDS_TTL_S = 60.0
+_owner_ids_cache: tuple[float, str, frozenset] | None = None
+_owner_ids_lock = threading.RLock()  # re-entrant: the lookup may read env vars, which can call is_owner()
+_owner_ids_resolving = False
+
+
+_in_is_owner = threading.local()
+
+
+def owner_emails() -> frozenset[str]:
+    import os
+
+    # The real process environment, even when credentials' per-user view has
+    # replaced os.environ (that view itself consults is_owner()).
+    env = getattr(os.environ, "_base", None) or os.environ
+    raw = env.get(OWNER_EMAILS_ENV) or ""
+    return frozenset(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
+def _as_uuid(value) -> uuid.UUID:
+    return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+def _owner_email_user_ids() -> frozenset:
+    """User ids whose account email is listed in AANYA_OWNER_EMAILS. Empty
+    when the setting is unset (no DB access at all). On a store outage the
+    last good answer is kept (or empty — fail closed)."""
+    global _owner_ids_cache, _owner_ids_resolving
+    emails = owner_emails()
+    if not emails:
+        return frozenset()
+    import time
+
+    key = ",".join(sorted(emails))
+    now = time.monotonic()
+    cached = _owner_ids_cache
+    if cached is not None and cached[1] == key and now - cached[0] < _OWNER_IDS_TTL_S:
+        return cached[2]
+    with _owner_ids_lock:
+        cached = _owner_ids_cache
+        if cached is not None and cached[1] == key and now - cached[0] < _OWNER_IDS_TTL_S:
+            return cached[2]
+        if _owner_ids_resolving:  # re-entered from inside the lookup itself
+            return cached[2] if cached is not None and cached[1] == key else frozenset()
+        _owner_ids_resolving = True
+        try:
+            ids = _lookup_owner_ids(emails)
+        finally:
+            _owner_ids_resolving = False
+        if ids is None:
+            # Store unreachable: keep the last good set for this key, and
+            # retry soon rather than caching the failure for a whole TTL.
+            prev = cached[2] if cached is not None and cached[1] == key else frozenset()
+            _owner_ids_cache = (now - _OWNER_IDS_TTL_S + 5.0, key, prev)
+            return prev
+        _owner_ids_cache = (now, key, ids)
+        return ids
+
+
+def _lookup_owner_ids(emails: frozenset[str]) -> frozenset | None:
+    try:
+        from . import auth_store
+
+        return auth_store.user_ids_for_emails(emails)
+    except Exception:
+        return None
+
+
+def clear_owner_cache() -> None:
+    """Forget resolved owner-email ids (tests; after an account is created)."""
+    global _owner_ids_cache
+    with _owner_ids_lock:
+        _owner_ids_cache = None
 
 
 def set_current_user_id(user_id: uuid.UUID | None):

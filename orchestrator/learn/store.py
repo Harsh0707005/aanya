@@ -49,7 +49,82 @@ _schema_lock = threading.Lock()
 _SCHEMA_LOCK_KEY = 727001
 
 _COLS = ("id", "topic", "title", "status", "stage", "error", "summary", "knowledge",
-         "duration_ms", "event_count", "device", "created_at", "updated_at")
+         "duration_ms", "event_count", "device", "created_at", "updated_at",
+         "worker_pid", "worker_host")
+
+INTERRUPTED = "Interrupted — try again"
+
+
+def _host() -> str:
+    import socket
+
+    try:
+        return socket.gethostname()[:200]
+    except Exception:
+        return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def is_orphaned(row: dict) -> bool:
+    """A session marked processing whose worker process is gone (aanya was
+    restarted mid-processing). A session processed on another host is never
+    judged from here."""
+    if (row or {}).get("status") != "processing":
+        return False
+    pid = row.get("worker_pid")
+    host = row.get("worker_host")
+    if pid is None:
+        return True  # stamped before pids were recorded: no live owner can exist
+    if host and host != _host():
+        return False
+    if int(pid) == os.getpid():
+        return False
+    return not _pid_alive(int(pid))
+
+
+def mark_interrupted() -> int:
+    """Fail every orphaned 'processing' session, across ALL users (a startup
+    sweep — there is no caller). Returns how many were marked."""
+    conn = _connect()
+    if conn is None:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, worker_pid, worker_host FROM learn_sessions WHERE status = 'processing'"
+            )
+            stale = [
+                r[0] for r in cur.fetchall()
+                if is_orphaned({"status": "processing", "worker_pid": r[1], "worker_host": r[2]})
+            ]
+            if stale:
+                cur.execute(
+                    "UPDATE learn_sessions SET status = 'failed', stage = '', error = %s, "
+                    "updated_at = now() WHERE id = ANY(%s) AND status = 'processing'",
+                    (INTERRUPTED, stale),
+                )
+        conn.commit()
+        return len(stale)
+    except Exception as exc:
+        print(f"[learn] warning: interrupted-session sweep failed: {exc}", file=sys.stderr)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return 0
+    finally:
+        conn.close()
 
 
 def data_root() -> Path:
@@ -78,6 +153,10 @@ def _connect():
                         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
                         cur.execute(_SCHEMA)
                         user_scope.add_user_id_column(cur, "learn_sessions")
+                        # Which process is processing the session, so a
+                        # restart can tell a live job from an orphan.
+                        cur.execute("ALTER TABLE learn_sessions ADD COLUMN IF NOT EXISTS worker_pid INTEGER")
+                        cur.execute("ALTER TABLE learn_sessions ADD COLUMN IF NOT EXISTS worker_host TEXT")
                     conn.commit()
                     _schema_ready = True
                 except Exception as exc:
@@ -128,6 +207,10 @@ def update(session_id: int, **fields) -> bool:
     sets = {k: v for k, v in fields.items() if k in allowed}
     if not sets:
         return False
+    if sets.get("status") == "processing":
+        # Stamp the worker so a restart can recognise an orphaned job.
+        sets["worker_pid"] = os.getpid()
+        sets["worker_host"] = _host()
     if "knowledge" in sets and not isinstance(sets["knowledge"], (str, type(None))):
         sets["knowledge"] = json.dumps(sets["knowledge"])
     conn = _connect()

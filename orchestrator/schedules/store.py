@@ -543,16 +543,22 @@ def schedules_snapshot() -> dict:
             counts_by_title: dict[str, int] = {}
             latest_by_title: dict[str, dict] = {}
             try:
+                # Scoped like runs_for/_run_total: runs are matched to a
+                # schedule by TITLE, so without the clause another user's
+                # same-titled schedule would leak its run count and last
+                # result (status + first line) into this caller's list.
                 cur.execute(
                     "SELECT split_part(source, ':', 3) AS ttl, count(*) FROM tasks "
-                    "WHERE source LIKE 'schedule:%%' GROUP BY 1"
+                    f"WHERE source LIKE 'schedule:%%' AND ({scope_sql}) GROUP BY 1",
+                    scope_params,
                 )
                 counts_by_title = {ttl: int(n) for ttl, n in cur.fetchall()}
                 cur.execute(
                     "SELECT DISTINCT ON (split_part(source, ':', 3)) "
                     "       split_part(source, ':', 3), created_at, status, result "
-                    "FROM tasks WHERE source LIKE 'schedule:%%' "
-                    "ORDER BY 1 ASC, created_at DESC, id DESC"
+                    f"FROM tasks WHERE source LIKE 'schedule:%%' AND ({scope_sql}) "
+                    "ORDER BY 1 ASC, created_at DESC, id DESC",
+                    scope_params,
                 )
                 for ttl, created_at, status, result in cur.fetchall():
                     latest_by_title[ttl] = {

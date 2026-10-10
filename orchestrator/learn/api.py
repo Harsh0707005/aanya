@@ -117,7 +117,7 @@ def reprocess_session(session_id: int) -> dict:
     row = store.get(session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="no such learn session")
-    if row.get("status") == "processing":
+    if row.get("status") == "processing" and not store.is_orphaned(row):
         raise HTTPException(status_code=409, detail="already processing")
     if not (store.session_dir(session_id) / process.EVENTS).exists():
         raise HTTPException(status_code=410, detail="the recording for this session is gone")

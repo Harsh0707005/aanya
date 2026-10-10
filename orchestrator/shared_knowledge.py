@@ -651,7 +651,7 @@ def identity_tokens(user_id) -> frozenset | None:
     try:
         from . import auth_store
 
-        if user_scope.is_owner(user_id):
+        if user_scope.is_owner_identity(user_id):
             u = auth_store.owner_resolved_user()
             return _tokens_from(u.display_name, u.email)
         row = auth_store.get_user(user_id)

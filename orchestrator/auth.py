@@ -135,6 +135,8 @@ class WhoamiResponse(BaseModel):
     user: UserOut
     auth: str
     session: SessionOut | None = None
+    # Owner POWERS (the master token, or an AANYA_OWNER_EMAILS account).
+    is_owner: bool = False
 
 
 class LogoutResponse(BaseModel):
@@ -380,4 +382,5 @@ def whoami(resolved: "auth_store.ResolvedUser" = Depends(_resolved_user)) -> Who
         user=_user_out(user_row),
         auth=resolved.auth_method,
         session=_session_out(resolved.session),
+        is_owner=bool(resolved.is_owner),
     )

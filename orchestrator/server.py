@@ -275,7 +275,9 @@ def _check_lockout(key: str) -> None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"rate limited: too many invalid token attempts; retry in {left} seconds",
-            headers={"Retry-After": str(left)},
+            # Marks this 429 as a sign-in LOCKOUT, so a client can tell it
+            # from an ordinary rate-limit/quota 429 (which must never lock).
+            headers={"Retry-After": str(left), "X-Aanya-Auth": "locked"},
         )
 
 
@@ -317,7 +319,13 @@ def _resolve_token(ip: str, supplied: str) -> auth_store.ResolvedUser:
     if supplied and expected and secrets.compare_digest(supplied, expected):
         return auth_store.owner_resolved_user()
     if supplied:
-        resolved = auth_store.resolve_session(supplied)
+        try:
+            resolved = auth_store.resolve_session(supplied)
+        except auth_store.StoreUnavailable:
+            # The account store is down, so we cannot tell whether this
+            # session is valid. 503 (try again), never 401 — a 401 makes the
+            # desktop app sign the person out over a transient outage.
+            raise _auth_store_unavailable()
         if resolved is not None:
             return resolved
     if not expected:
@@ -342,6 +350,37 @@ def _resolve_token(ip: str, supplied: str) -> auth_store.ResolvedUser:
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="invalid or missing bearer token",
     )
+
+
+def _auth_store_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="aanya can't check your sign-in right now. Please try again in a moment.",
+        headers={"Retry-After": "5"},
+    )
+
+
+_SCOPE_STATE_ATTR = "aanya_scope_uid"
+_SCOPE_UNSET = object()
+
+
+def _check_scope_agrees(request: Request, resolved: auth_store.ResolvedUser) -> None:
+    """The scoping middleware and the auth dependency resolve the caller
+    separately. If they disagree (the store blipped between the two reads, a
+    session expired mid-request, or a token reached one but not the other),
+    the route would run with the WRONG identity bound — unbound means "the
+    owner". Refuse with 503 instead of ever running like that."""
+    bound = getattr(request.state, _SCOPE_STATE_ATTR, _SCOPE_UNSET)
+    if bound is _SCOPE_UNSET:
+        return  # middleware did not run (direct dependency call in a test)
+    if bound is None or str(bound) != str(resolved.user_id):
+        print(
+            f"[server] warning: auth/scope mismatch on {request.url.path} "
+            f"(middleware={bound}, auth={resolved.user_id}); refusing with 503",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise _auth_store_unavailable()
 
 
 def _authenticate(ip: str, supplied: str) -> None:
@@ -377,7 +416,8 @@ def _require_auth(
 ) -> None:
     ip = _client_ip(request)
     supplied = _supplied_token(request, credentials)
-    _authenticate(ip, supplied)
+    resolved = _resolve_token(ip, supplied)
+    _check_scope_agrees(request, resolved)
 
 
 def _resolved_user(
@@ -389,7 +429,9 @@ def _resolved_user(
     (whoami, logout), not just THAT the caller is authorized."""
     ip = _client_ip(request)
     supplied = _supplied_token(request, credentials)
-    return _resolve_token(ip, supplied)
+    resolved = _resolve_token(ip, supplied)
+    _check_scope_agrees(request, resolved)
+    return resolved
 
 
 def _ws_token(websocket: WebSocket) -> str:
@@ -603,7 +645,10 @@ def _bearer_from_request(request: Request) -> str:
     supplied = ""
     if auth.lower().startswith("bearer "):
         supplied = auth.split(" ", 1)[1].strip()
-    if not supplied and request.url.path.startswith("/files/"):
+    path = request.url.path
+    if not supplied and (
+        path.startswith("/files/") or path.startswith("/logs/") or path.startswith("/admin/logs")
+    ):
         supplied = (request.query_params.get("token") or "").strip()
     return supplied
 
@@ -642,7 +687,14 @@ async def _user_scope_middleware(request: Request, call_next):
             # Only a genuine unknown/session token pays a DB round trip —
             # the master-token hot path (the only thing production uses
             # today) never does.
-            resolved = await run_in_threadpool(auth_store.resolve_session, supplied)
+            try:
+                resolved = await run_in_threadpool(auth_store.resolve_session, supplied)
+            except auth_store.StoreUnavailable:
+                # Leave unbound; the route's own auth dependency hits the same
+                # outage and answers 503 (and _check_scope_agrees refuses any
+                # route that would otherwise run unbound = as the owner).
+                resolved = None
+    setattr(request.state, _SCOPE_STATE_ATTR, resolved.user_id if resolved else None)
     token = user_scope.set_current_user_id(resolved.user_id if resolved else None)
     try:
         return await call_next(request)
@@ -693,7 +745,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
     # The website (a different origin) reads Retry-After off a 429 to tell the
     # person how long to wait; browsers hide it from fetch() unless exposed.
-    expose_headers=["Retry-After"],
+    expose_headers=["Retry-After", "X-Aanya-Auth"],
 )
 
 
@@ -760,6 +812,16 @@ async def _startup() -> None:
             print("[server] deployment=dev (single-user: nothing metered or isolated)", file=sys.stderr, flush=True)
     except Exception as exc:
         print(f"[server] could not report deployment mode: {exc}", file=sys.stderr, flush=True)
+    try:
+        # A learn session that was mid-processing when the previous process
+        # died would otherwise say "processing" forever (and refuse reprocess).
+        from .learn import store as _learn_store
+
+        n = await anyio.to_thread.run_sync(_learn_store.mark_interrupted)
+        if n:
+            print(f"[server] marked {n} interrupted learn session(s) as failed", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"[server] learn-session sweep failed: {exc}", file=sys.stderr, flush=True)
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)
@@ -923,7 +985,10 @@ def ask(payload: AskRequest) -> AskResponse:
             # Log the exception type/message only — never the caller's token
             # (it isn't in scope here) or the full request body.
             print(f"[server] /ask failed: {exc}", file=sys.stderr, flush=True)
-            raise HTTPException(status_code=500, detail=f"agent error: {exc}") from exc
+            from . import user_errors
+
+            detail = f"agent error: {exc}" if user_errors.shows_details() else user_errors.for_caller(exc)
+            raise HTTPException(status_code=500, detail=detail) from exc
         # A send_file call this turn (foreground only — a dispatched
         # background task's attachments surface on conversation reload
         # instead, via pwa.format_pwa_messages' tasks_store catch-up) is
@@ -987,7 +1052,14 @@ def speak(payload: SpeakRequest) -> Response:
         detail = str(exc)
         code = 503 if ("OPENAI_API_KEY" in detail or "ELEVEN_LABS_API_KEY" in detail) else 502
         print(f"[server] /speak failed: {detail}", file=sys.stderr, flush=True)
-        raise HTTPException(status_code=code, detail=f"speech synthesis failed: {detail}") from exc
+        from . import user_errors
+
+        shown = (
+            f"speech synthesis failed: {detail}"
+            if user_errors.shows_details()
+            else user_errors.SPEECH
+        )
+        raise HTTPException(status_code=code, detail=shown) from exc
 
     if not data:
         raise HTTPException(status_code=503, detail="speech synthesis produced no audio")
@@ -1130,10 +1202,12 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     Auth / rate-limit / lockout are identical to ``/ask``. The plain ``/ask``
     endpoint is unchanged for the phone UI and any non-streaming clients.
     """
-    # Capture the prior sink so we can restore it — the server process may
-    # also be serving aanya-scheduler-style notifications and we must not
-    # leave a request-scoped sink installed after this stream ends.
-    previous_sink = task_runner._event_sink
+    # Each stream registers its OWN task-event listener (removed when the
+    # stream ends). It used to replace the process-wide sink and restore the
+    # one it found on exit, so two overlapping users' streams dropped each
+    # other's events: whichever ended first put back a sink that no longer
+    # included the other stream.
+    listener_handle: int | None = None
     # This handler's own body runs in the context the scoping middleware set
     # (verified — see _user_scope_middleware's docstring), but the plain
     # `threading.Thread` spawned below as `_run` does NOT inherit it, so the
@@ -1148,6 +1222,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     ask_ticket = ask_limits.admit()
 
     def generate() -> Iterator[str]:
+        nonlocal listener_handle
         _ask_enter()
         try:
             with activity.session() as session:
@@ -1161,18 +1236,13 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
 
                 def _sink(kind: str, task, detail: str = "") -> None:
                     # A monitor / scheduled run is NOT this conversation's work
-                    # — never let it into this stream (nor into the previous
-                    # sink, which may belong to another open conversation's
-                    # stream). It is surfaced by GET /monitors instead.
+                    # — never let it into this stream. It is surfaced by GET
+                    # /monitors instead.
                     if task_runner.task_is_monitor(task):
                         return
-                    # Another user's task is none of this stream's business —
-                    # but the chain must still run so its own stream gets it.
+                    # Another user's task is none of this stream's business;
+                    # that user's own stream has its own listener.
                     if not _task_belongs_to(task, caller_user_id):
-                        try:
-                            previous_sink(kind, task, detail)
-                        except Exception:
-                            pass
                         return
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
@@ -1180,12 +1250,8 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     session.put(_task_sse_event(kind, task))
                     if kind != "tool_failed":
                         ui.print_task_event(kind, task, stream=sys.stderr)
-                    try:
-                        previous_sink(kind, task, detail)
-                    except Exception:
-                        pass
 
-                task_runner.set_event_sink(_sink)
+                listener_handle = task_runner.add_event_listener(_sink)
 
                 result: dict = {}
                 exchange_id: int | None = None
@@ -1237,7 +1303,10 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                                 result["unconsumed"] = turn_inbox.close(inbox_token)
                     except Exception as exc:
                         print(f"[server] /ask/stream failed: {exc}", file=sys.stderr, flush=True)
-                        result["error"] = str(exc)
+                        from . import user_errors
+
+                        # Computed here, where the caller's identity is bound.
+                        result["error"] = user_errors.for_caller(exc)
                     finally:
                         # Decrement here (inside the worker), NOT in the SSE
                         # generator — the generator is abandoned when the
@@ -1361,7 +1430,9 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                 yield _sse({"type": "done"})
                 worker.join(timeout=5)
         finally:
-            task_runner.set_event_sink(previous_sink)
+            if listener_handle is not None:
+                task_runner.remove_event_listener(listener_handle)
+                listener_handle = None
             _ask_leave()
             ask_ticket.release()
 
@@ -1737,6 +1808,17 @@ def _monitors_note(*, store_ok: bool, error: str | None, daemon_alive: bool) -> 
     return None
 
 
+def _public_note(note: str | None) -> str | None:
+    """A monitors `note` as the caller should see it: the owner (and dev mode)
+    keep the technical detail (store errors, the daemon's port); a non-owner
+    on a production server gets one plain sentence, with the detail logged."""
+    if not note:
+        return note
+    from . import user_errors
+
+    return user_errors.for_caller(note, user_errors.MONITORS_UNAVAILABLE, where="monitors")
+
+
 def _scheduled_view(row: dict, run_count: int, latest_run: dict | None) -> dict:
     """One SCHEDULED monitor (a job in orchestrator/schedules/store.py) in the
     shape the desktop app renders in the Monitors tab. Mirrors _monitor_view's
@@ -1787,7 +1869,10 @@ def list_monitors() -> dict:
         else {"ok": True, "watchers": [], "event_counts": {}, "latest_events": {}}
     )
     sched = schedule_store.schedules_snapshot()
-    daemon_alive = _watcher_daemon_alive()
+    watchers_visible = _watchers_allowed()
+    # The watcher daemon is the owner's (see _watchers_allowed); whether it is
+    # up is none of a non-owner's business and must not raise a note for them.
+    daemon_alive = _watcher_daemon_alive() if watchers_visible else True
     monitors = [
         _monitor_view(
             row,
@@ -1819,7 +1904,7 @@ def list_monitors() -> dict:
         "scheduled": scheduled,
         "degraded": (not snapshot["ok"]) or (not sched["ok"]),
         "daemon": daemon_alive,
-        "note": " | ".join(notes) or None,
+        "note": _public_note(" | ".join(notes) or None),
     }
 
 
@@ -1838,7 +1923,7 @@ def get_scheduled_monitor(schedule_id: int, limit: int = _MONITORS_DEFAULT_EVENT
             "runs": [],
             "run_count": 0,
             "degraded": True,
-            "note": _scheduled_note(store_ok=False, error=detail.get("error")),
+            "note": _public_note(_scheduled_note(store_ok=False, error=detail.get("error"))),
         }
     if not detail["found"]:
         raise HTTPException(status_code=404, detail=f"no scheduled monitor '{schedule_id}'")
@@ -1889,7 +1974,7 @@ def get_monitor(monitor_id: int, limit: int = _MONITORS_DEFAULT_EVENTS) -> dict:
             "event_count": 0,
             "degraded": True,
             "daemon": _watcher_daemon_alive(),
-            "note": _monitors_note(store_ok=False, error=detail.get("error"), daemon_alive=True),
+            "note": _public_note(_monitors_note(store_ok=False, error=detail.get("error"), daemon_alive=True)),
         }
     if not detail["found"]:
         raise HTTPException(status_code=404, detail=f"no monitor '{monitor_id}'")
@@ -1924,7 +2009,7 @@ def get_monitor(monitor_id: int, limit: int = _MONITORS_DEFAULT_EVENTS) -> dict:
         "events": events,
         "degraded": False,
         "daemon": daemon_alive,
-        "note": _monitors_note(store_ok=True, error=None, daemon_alive=daemon_alive),
+        "note": _public_note(_monitors_note(store_ok=True, error=None, daemon_alive=daemon_alive)),
     }
 
 
@@ -1939,11 +2024,11 @@ def _watcher_state(monitor_id: int) -> dict:
             "ok": False,
             "monitor": None,
             "degraded": True,
-            "note": _monitors_note(
+            "note": _public_note(_monitors_note(
                 store_ok=False,
                 error=detail.get("error"),
                 daemon_alive=_watcher_daemon_alive(),
-            ),
+            )),
         }
     if not detail["found"]:
         raise HTTPException(status_code=404, detail=f"no monitor '{monitor_id}'")
@@ -1970,7 +2055,7 @@ def _mutate_watcher(monitor_id: int, method: str, path: str) -> dict:
             "ok": False,
             "monitor": current["monitor"],
             "degraded": True,
-            "note": str(result["error"]),
+            "note": _public_note(str(result["error"])),
         }
     refreshed = _watcher_state(monitor_id)
     message = result.get("message")
@@ -1988,7 +2073,7 @@ def _scheduled_state(schedule_id: int) -> dict:
             "ok": False,
             "monitor": None,
             "degraded": True,
-            "note": _scheduled_note(store_ok=False, error=detail.get("error")),
+            "note": _public_note(_scheduled_note(store_ok=False, error=detail.get("error"))),
         }
     if not detail["found"]:
         raise HTTPException(status_code=404, detail=f"no scheduled monitor '{schedule_id}'")
@@ -2013,7 +2098,7 @@ def _set_scheduled_enabled(schedule_id: int, enabled: bool) -> dict:
             "ok": False,
             "monitor": current["monitor"],
             "degraded": True,
-            "note": _scheduled_note(store_ok=False, error="could not update the schedule"),
+            "note": _public_note(_scheduled_note(store_ok=False, error="could not update the schedule")),
         }
     if not updated:
         raise HTTPException(status_code=404, detail=f"no scheduled monitor '{schedule_id}'")
@@ -2045,7 +2130,7 @@ def cancel_scheduled_monitor(schedule_id: int) -> dict:
         return {
             "ok": False,
             "degraded": True,
-            "note": _scheduled_note(store_ok=False, error=snap.get("error")),
+            "note": _public_note(_scheduled_note(store_ok=False, error=snap.get("error"))),
         }
     still = any(int(row["id"]) == schedule_id for row in snap["schedules"])
     if still:
@@ -2158,7 +2243,7 @@ def remove_monitor(monitor_id: int) -> dict:
             "ok": False,
             "monitor": current["monitor"],
             "degraded": True,
-            "note": str(result["error"]),
+            "note": _public_note(str(result["error"])),
         }
     return {"ok": True}
 
@@ -2349,9 +2434,14 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
             return
         await link.serve()
     finally:
-        if device_id:
-            device_link.hub.unregister(uid, device_id)
-            device_registry.unregister(uid, device_id)
+        # Only tear down what THIS socket owns. A reconnecting Mac opens its
+        # new socket (and re-registers) before this old one finishes closing;
+        # unregistering by (user, device) alone would drop the fresh link and
+        # its registry entry. When no link was ever registered here (a bad
+        # hello), the registry entry — if any — belongs to another socket.
+        if device_id and link is not None:
+            if device_link.hub.unregister(uid, device_id, link):
+                device_registry.unregister(uid, device_id)
 
 
 @app.get("/schedules", dependencies=[Depends(_require_auth)])

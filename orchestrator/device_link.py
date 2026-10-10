@@ -303,14 +303,24 @@ class LinkHub:
                 f"device '{device_id}' replaced by a newer connection"
             )
 
-    def unregister(self, user_id: str, device_id: str) -> bool:
+    def unregister(
+        self, user_id: str, device_id: str, link: "DeviceLink | None" = None
+    ) -> bool:
+        """Drop the live link for (user, device). With ``link`` given, only
+        drop it if it is STILL that link: when a Mac reconnects, the new
+        socket registers before the old socket's cleanup runs, and an
+        unconditional pop there would remove the fresh connection. Returns
+        True only when something was actually removed."""
         user_id = (user_id or "").strip()
         device_id = (device_id or "").strip()
         if not user_id or not device_id:
             return False
         key = (user_id, device_id)
         with self._lock:
-            link = self._links.pop(key, None)
+            current = self._links.get(key)
+            if current is None or (link is not None and current is not link):
+                return False
+            link = self._links.pop(key)
         if link is None:
             return False
         link.fail_all_pending(

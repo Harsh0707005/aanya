@@ -250,6 +250,40 @@ def set_event_sink(sink: EventSink) -> None:
     _event_sink = sink
 
 
+# Additional, concurrent listeners (each open /ask/stream registers one).
+# Unlike the single `_event_sink`, these never replace each other: two users'
+# overlapping streams each keep receiving their own tasks' events no matter
+# which stream ends first.
+_listeners: dict[int, EventSink] = {}
+_listeners_lock = threading.Lock()
+_listener_seq = 0
+
+
+def add_event_listener(listener: EventSink) -> int:
+    """Register a listener called for EVERY task event (after the main sink).
+    Returns a handle for remove_event_listener. Keep it quick + thread-safe."""
+    global _listener_seq
+    with _listeners_lock:
+        _listener_seq += 1
+        _listeners[_listener_seq] = listener
+        return _listener_seq
+
+
+def remove_event_listener(handle: int) -> None:
+    with _listeners_lock:
+        _listeners.pop(handle, None)
+
+
+def _notify_listeners(kind: str, task: Task, detail: str) -> None:
+    with _listeners_lock:
+        current = list(_listeners.values())
+    for listener in current:
+        try:
+            listener(kind, task, detail)
+        except Exception as exc:  # one bad listener must not starve the rest
+            print(f"[tasks] event listener error: {exc}", file=sys.stderr, flush=True)
+
+
 def registry() -> TaskRegistry:
     return _registry
 
@@ -326,6 +360,7 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
         _event_sink(kind, task, detail)
     except Exception as exc:  # a bad sink must never take down a worker
         print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
+    _notify_listeners(kind, task, detail)
     # Persistent WebSocket clients (the PWA) always get lifecycle events,
     # even when no /ask/stream sink is installed — that's the whole point
     # of replacing GET /tasks polling. Best-effort; never take down a worker.
@@ -335,6 +370,27 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
         ws_hub.broadcast_task(kind, task, detail)
     except Exception:
         pass
+
+
+def _task_error_text(exc: BaseException, task: Task) -> str:
+    """The error recorded on a failed task (shown in the app and read back by
+    the manager). The run's own "stopped: ..." / "ran out of tool calls ..."
+    reports (with DONE/REMAINING) are already written for
+    people and pass through; anything else is a raw exception, which a
+    non-owner on a production server sees as one plain sentence (the detail
+    goes to the server log)."""
+    text = str(exc) or exc.__class__.__name__
+    if text.lstrip().lower().startswith(("stopped", "ran out of tool calls")):
+        return text
+    try:
+        from .. import user_errors, user_scope
+
+        uid = getattr(task, "user_id", None) or user_scope.OWNER_USER_ID
+        return user_errors.for_caller(
+            exc, user_errors.TASK_FAILED, user_id=uid, where=f"task {task.id} failed"
+        )
+    except Exception:
+        return text
 
 
 def _surface_undelivered(task: Task) -> str:
@@ -831,7 +887,8 @@ def _run_task_body(
             if max_timer is not None:
                 max_timer.cancel()
             _registry.update(
-                task.id, status=TaskStatus.FAILED, error=str(exc), finished_at=time.time()
+                task.id, status=TaskStatus.FAILED, error=_task_error_text(exc, task),
+                finished_at=time.time(),
             )
             _persist(task, source)
             _emit_terminal("failed", task, source, conversation_id)

@@ -232,7 +232,7 @@ def test_ask_stream_never_streams_monitor_events(client, monkeypatch):
 
     def fake_run(text, **kw):
         # a scheduled run fires while this conversation's stream is open...
-        sink = srv.task_runner._event_sink
+        sink = srv.task_runner._emit
         sink("started", ev("m", id="m1", title="Ishita email monitor",
                            source_kind="schedule"), "")
         sink("done", ev("m", id="m1", title="Ishita email monitor",

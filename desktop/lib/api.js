@@ -38,11 +38,49 @@ function humanizeError(raw) {
   return GENERIC_ERROR;
 }
 
+function headerValue(res, name) {
+  try {
+    const h = res && res.headers;
+    if (!h) return '';
+    if (typeof h.get === 'function') return String(h.get(name) || '');
+    const key = Object.keys(h).find((k) => k.toLowerCase() === name.toLowerCase());
+    return key ? String(h[key] || '') : '';
+  } catch {
+    return '';
+  }
+}
+
+// Seconds to wait from a 429: the Retry-After header (seconds), else the
+// body's retry_after_s. 0 when neither is usable.
+function retryAfterSeconds(res, data) {
+  const fromHeader = parseInt(headerValue(res, 'retry-after'), 10);
+  if (Number.isFinite(fromHeader) && fromHeader > 0) return fromHeader;
+  const fromBody = data && Number(data.retry_after_s);
+  if (Number.isFinite(fromBody) && fromBody > 0) return Math.ceil(fromBody);
+  return 0;
+}
+
+function formatWait(seconds) {
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  const mins = Math.ceil(seconds / 60);
+  if (mins < 60) return `${mins} minute${mins === 1 ? '' : 's'}`;
+  const hours = Math.ceil(mins / 60);
+  return `${hours} hour${hours === 1 ? '' : 's'}`;
+}
+
+// A 429 that means "too many failed sign-in attempts" (the server marks these
+// with X-Aanya-Auth: locked; older servers only say so in the detail text).
+function isLoginLockout(authHeader, raw) {
+  if (authHeader === 'locked') return true;
+  return /invalid token attempts|too many (failed|invalid|wrong)|login attempts/i.test(String(raw || ''));
+}
+
 class ApiError extends Error {
-  constructor({ kind, status, message, raw }) {
+  constructor({ kind, status, message, raw, retryAfter }) {
     super(message);
     this.name = 'ApiError';
     this.kind = kind;
+    if (retryAfter) this.retryAfter = retryAfter;
     this.status = status;
     this.message = message;
     this.raw = raw;
@@ -54,6 +92,7 @@ class ApiError extends Error {
       status: this.status,
       message: this.message,
       raw: this.raw,
+      ...(this.retryAfter ? { retryAfter: this.retryAfter } : {}),
     };
   }
 }
@@ -157,7 +196,11 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
       }
     }
 
-    if (res.status === 401 || res.status === 403) {
+    const authHeader = headerValue(res, 'x-aanya-auth').toLowerCase();
+    // Only a 401 (or a 403 the server explicitly marks as an invalid sign-in)
+    // means the session is gone. Any other 403 is a policy refusal ("you
+    // can't do that") and must never sign the person out.
+    if (res.status === 401 || (res.status === 403 && authHeader === 'invalid')) {
       markAuthFailed();
       const raw = (data && (data.error || data.detail)) || text || res.statusText;
       throw new ApiError({
@@ -167,13 +210,42 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
         raw: String(raw),
       });
     }
-    if (res.status === 429) {
-      markLocked(900);
+    if (res.status === 403) {
+      const raw = (data && (data.error || data.detail)) || text || res.statusText;
       throw new ApiError({
-        kind: 'locked',
+        kind: 'forbidden',
+        status: 403,
+        message: 'You don’t have permission to do that.',
+        raw: String(raw),
+      });
+    }
+    if (res.status === 429) {
+      const raw = (data && (data.error || data.detail)) || text || res.statusText;
+      const retryAfter = retryAfterSeconds(res, data);
+      if (isLoginLockout(authHeader, raw)) {
+        // Too many wrong sign-in attempts: the server refuses this address
+        // for a while, so stop sending until then.
+        markLocked(retryAfter || 900);
+        throw new ApiError({
+          kind: 'locked',
+          status: 429,
+          message: `Too many tries — please wait ${formatWait(retryAfter || 900)}.`,
+          raw: String(raw),
+        });
+      }
+      // A rate limit or daily allowance: never lock the client — the very
+      // next request may well succeed.
+      const quota = !!(data && data.error === 'quota_exceeded');
+      throw new ApiError({
+        kind: quota ? 'quota' : 'rate-limited',
         status: 429,
-        message: 'Too many tries — please wait 15 minutes.',
-        raw: text,
+        message: quota && data.detail
+          ? String(data.detail)
+          : retryAfter
+            ? `aanya is busy — try again in ${formatWait(retryAfter)}.`
+            : 'aanya is busy — try again in a moment.',
+        raw: String(raw),
+        retryAfter,
       });
     }
     if (!res.ok) {
@@ -229,6 +301,8 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
 module.exports = {
   GENERIC_ERROR,
   createApiClient,
+  isLoginLockout,
+  retryAfterSeconds,
   createAuthState,
   humanizeError,
   ApiError,
