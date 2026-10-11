@@ -10,7 +10,7 @@ export const OS_OPTIONS: { id: OsId; label: string; note: string }[] = [
 ];
 
 export type JoinResult =
-  | { ok: true; already: boolean; name: string }
+  | { ok: true; already: boolean; name: string; founding: boolean }
   | { ok: false; message: string; field?: "name" | "email" | "os" };
 
 export async function joinWaitlist(input: {
@@ -36,8 +36,8 @@ export async function joinWaitlist(input: {
     body = null;
   }
   if (res.ok) {
-    const b = (body || {}) as { already?: boolean; name?: string };
-    return { ok: true, already: Boolean(b.already), name: b.name || input.name };
+    const b = (body || {}) as { already?: boolean; name?: string; founding?: boolean };
+    return { ok: true, already: Boolean(b.already), name: b.name || input.name, founding: Boolean(b.founding) };
   }
   if (res.status === 429) {
     return { ok: false, message: "Lots of sign-ups from this network. Try again in a little while." };

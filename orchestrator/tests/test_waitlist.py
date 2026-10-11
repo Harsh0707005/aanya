@@ -66,7 +66,7 @@ def test_hidden_field_is_dropped_quietly(client, sent):
 def test_join_once_then_rejoin_sends_nothing(client, sent, email):
     r = client.post("/waitlist", json={"name": "  Ana  Lopez ", "email": email.upper(),
                                        "os": ["linux", "mac", "mac"]})
-    assert r.status_code == 200 and r.json() == {"ok": True, "already": False, "name": "Ana Lopez"}
+    assert r.status_code == 200 and {k: v for k, v in r.json().items() if k != "founding"} == {"ok": True, "already": False, "name": "Ana Lopez"}
     assert len(sent) == 1 and sent[0]["os"] == ["mac", "linux"] and sent[0]["email"] == email
     r = client.post("/waitlist", json={"name": "Ana", "email": email, "os": ["windows"]})
     assert r.json()["already"] is True
@@ -122,3 +122,31 @@ def test_both_emails_go_out(monkeypatch):
     monkeypatch.setattr(waitlist.threading, "Thread", Sync)
     waitlist._send_emails({"name": "Ana", "email": "ana@example.com", "os": ["windows"]})
     assert [c[0] for c in calls] == ["ana@example.com", "owner@example.com"]
+
+
+@needs_db
+def test_founding_place_and_offer(client, sent, monkeypatch):
+    base = waitlist.count() or 0
+    monkeypatch.setenv("AANYA_WAITLIST_FOUNDING_LIMIT", str(base + 1))
+    first = f"wl-founding-{uuid.uuid4().hex[:8]}@example.com"
+    second = f"wl-founding-{uuid.uuid4().hex[:8]}@example.com"
+    try:
+        r1 = client.post("/waitlist", json={"name": "First", "email": first, "os": ["mac"]})
+        assert r1.status_code == 200 and r1.json()["founding"] is True
+        assert client.get("/waitlist/offer").json() == {"limit": base + 1, "open": False}
+        r2 = client.post("/waitlist", json={"name": "Second", "email": second, "os": ["mac"]})
+        assert r2.json()["founding"] is False
+    finally:
+        conn = waitlist._connect()
+        with conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM waitlist WHERE email = ANY(%s)", ([first, second],))
+        conn.close()
+
+
+def test_founding_email_mentions_offer():
+    _s, _h, text = notify._render_waitlist_joined(
+        {"name": "Riya", "email": "r@x.com", "os": ["mac"], "position": 7,
+         "founding": True, "founding_limit": 200})
+    assert "number 7" in text and "first month free and 30% off for life" in text
+    _s, _h, text = notify._render_waitlist_joined({"name": "Bo", "email": "b@x.com", "founding": False})
+    assert "30% off" not in text

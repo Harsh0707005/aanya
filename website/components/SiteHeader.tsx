@@ -1,6 +1,8 @@
 "use client";
 
 import { useSession } from "@/lib/auth";
+import { PRELAUNCH } from "@/lib/launch";
+import { LogoMark } from "@/components/Logo";
 
 export type SiteHeaderLink = {
   href: string;
@@ -9,10 +11,15 @@ export type SiteHeaderLink = {
   className?: string;
 };
 
-const DEFAULT_LINKS: SiteHeaderLink[] = [
-  { href: "/", label: "Home" },
-  { href: "/download", label: "Download" },
-];
+const DEFAULT_LINKS: SiteHeaderLink[] = PRELAUNCH
+  ? [
+      { href: "/", label: "Home" },
+      { href: "/waitlist", label: "Join the waitlist", className: "nav-cta" },
+    ]
+  : [
+      { href: "/", label: "Home" },
+      { href: "/download", label: "Download" },
+    ];
 
 /** The bar carries exactly one auth control (added by the header itself, not
  * passed in `links`): "Sign in" for guests, a compact account item once signed
@@ -65,8 +72,11 @@ export default function SiteHeader({
   // placeholder, no reserved width), so their header is byte-for-byte unchanged.
   const showAdmin = session.status === "signed_in" && session.user.is_admin === true;
 
-  const contentLinks = showAdmin ? [...links, ADMIN_LINK] : links;
-  const dense = contentLinks.length + AUTH_CONTROLS > DENSE_ABOVE;
+  const shown = PRELAUNCH ? links.filter((l) => !/^\/(download|signup|login)\b/.test(l.href)) : links;
+  const contentLinks = showAdmin ? [...shown, ADMIN_LINK] : shown;
+  // Before launch guests get no "Sign in" (admins use /login directly).
+  const hideGuestAuth = PRELAUNCH && session.status !== "signed_in";
+  const dense = contentLinks.length + (hideGuestAuth ? 0 : AUTH_CONTROLS) > DENSE_ABOVE;
 
   const headerClass = [
     "site-header",
@@ -80,6 +90,7 @@ export default function SiteHeader({
     <header className={headerClass}>
       <div className="wrap nav-row">
         <a className="brand" href={brandHref} aria-label="aanya, home">
+          <LogoMark className="brand-mark" />
           <span className="brand-name">aanya</span>
         </a>
 
@@ -137,7 +148,7 @@ export default function SiteHeader({
                 {displayLabel(session.user)}
               </span>
             </a>
-          ) : session.status === "signed_out" ? (
+          ) : hideGuestAuth ? null : session.status === "signed_out" ? (
             <a href="/login" className="nav-auth-guest nav-signin">
               Sign in
             </a>

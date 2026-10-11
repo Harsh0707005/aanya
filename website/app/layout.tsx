@@ -66,6 +66,18 @@ const themeInitScript = `(function () {
   } catch (e) { /* storage unavailable; fall back to the light default */ }
 })();`;
 
+/* Pre-paint splash decision (homepage only): once per tab session, never with
+ * reduced motion. components/Splash.tsx reads html.splash-on. */
+const splashInitScript = `(function () {
+  try {
+    var p = location.pathname;
+    if (p !== '/' && p !== '') return;
+    if (sessionStorage.getItem('aanya-splash')) return;
+    if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    document.documentElement.classList.add('splash-on');
+  } catch (e) {}
+})();`;
+
 /* Pre-paint auth hint — if a token is present, hide guest Log in/Sign up
  * until whoami finishes so a returning visitor never flashes the signed-out
  * header. Absence of a token marks signed-out immediately. */
@@ -92,6 +104,9 @@ export default function RootLayout({
         />
         <script
           dangerouslySetInnerHTML={{ __html: authInitScript }}
+        />
+        <script
+          dangerouslySetInnerHTML={{ __html: splashInitScript }}
         />
       </head>
       <body>

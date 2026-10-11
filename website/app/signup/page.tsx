@@ -1,5 +1,8 @@
 "use client";
 
+import { PRELAUNCH } from "@/lib/launch";
+import ToWaitlist from "@/components/ToWaitlist";
+
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import SiteHeader from "@/components/SiteHeader";
@@ -20,7 +23,11 @@ type FieldErrors = {
 
 type DoneState = { kind: "pending"; message: string };
 
-export default function SignupPage() {
+export default function SignupPageGate() {
+  return PRELAUNCH ? <ToWaitlist /> : <SignupPage />;
+}
+
+function SignupPage() {
   const session = useSession();
   const router = useRouter();
   const [email, setEmail] = useState("");

@@ -2,12 +2,13 @@ import siteMetrics from "../data/metrics.json";
 import StatValue from "../components/StatValue";
 import SiteHeader, { type SiteHeaderLink } from "../components/SiteHeader";
 import HeroStage from "../components/home/HeroStage";
+import OfferBanner from "../components/OfferBanner";
+import Splash from "../components/Splash";
 
 const HOME_LINKS: SiteHeaderLink[] = [
   { href: "#capabilities", label: "What she does" },
   { href: "#day", label: "A day" },
   { href: "#memory", label: "Memory" },
-  { href: "/download", label: "Download" },
   { href: "/waitlist", label: "Join the waitlist", className: "nav-cta" },
 ];
 
@@ -89,6 +90,7 @@ export default function HomePage() {
       <a className="skip" href="#main">
         Skip to content
       </a>
+      <Splash />
       <SiteHeader brandHref="#top" navLabel="Sections" links={HOME_LINKS} />
 
       <main id="main">
@@ -106,10 +108,8 @@ export default function HomePage() {
                   Join the waitlist
                   <Arrow />
                 </a>
-                <a className="btn btn-ghost" href="/download">
-                  Download for macOS
-                </a>
               </div>
+              <OfferBanner compact />
             </div>
             <HeroStage />
           </div>
@@ -375,6 +375,7 @@ export default function HomePage() {
             <p className="closing-line">Most AI is a nice voice in a box.</p>
             <h2>Get her before everyone else does.</h2>
             <p className="closing-sub">We&apos;re letting people in a few at a time. Tell us what you use.</p>
+            <OfferBanner compact />
             <div className="os-picks" role="group" aria-label="Join the waitlist for">
               <a className="os-pick" href="/waitlist?os=mac">Mac</a>
               <a className="os-pick" href="/waitlist?os=windows">Windows</a>
@@ -398,7 +399,6 @@ export default function HomePage() {
           </div>
           <ul className="footer-links">
             <li><a href="/waitlist">Waitlist</a></li>
-            <li><a href="/download">Download</a></li>
             <li>
               <a href="https://x.com/sheisaanya" rel="me noopener" target="_blank">
                 @sheisaanya on X

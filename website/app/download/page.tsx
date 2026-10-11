@@ -1,5 +1,8 @@
 "use client";
 
+import { PRELAUNCH } from "@/lib/launch";
+import ToWaitlist from "@/components/ToWaitlist";
+
 import { useEffect, useState } from "react";
 import SiteHeader from "@/components/SiteHeader";
 import { useSession } from "@/lib/auth";
@@ -111,7 +114,11 @@ function KindPill({ kind }: { kind: ReleaseKind }) {
   return <span className={`download-kind download-kind-${kind}`}>{kind}</span>;
 }
 
-export default function DownloadPage() {
+export default function DownloadPageGate() {
+  return PRELAUNCH ? <ToWaitlist /> : <DownloadPage />;
+}
+
+function DownloadPage() {
   const session = useSession();
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [copied, setCopied] = useState(false);

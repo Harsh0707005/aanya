@@ -1,5 +1,7 @@
 "use client";
 
+import { PRELAUNCH } from "@/lib/launch";
+
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import SiteHeader from "@/components/SiteHeader";
@@ -154,9 +156,11 @@ export default function LoginPage() {
                 </button>
               </form>
 
-              <p className="auth-switch">
-                New here? <a href="/signup">Create an account</a>
-              </p>
+              {PRELAUNCH ? null : (
+                <p className="auth-switch">
+                  New here? <a href="/signup">Create an account</a>
+                </p>
+              )}
             </div>
           ) : null}
         </div>

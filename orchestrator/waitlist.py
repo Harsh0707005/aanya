@@ -12,6 +12,13 @@ Abuse limits for a public endpoint that sends email: a per-IP window
 real visitors never fill (a filled one is answered as success and dropped),
 and one email per address ever.
 
+Founding offer: the first ``FOUNDING_LIMIT`` people to join (200, override
+with ``AANYA_WAITLIST_FOUNDING_LIMIT``) get one month free and 30% off for
+life once aanya is released. A person's place is their join order (rows are
+never deleted, so it doesn't change), the welcome email says so when they are
+within the limit, and ``GET /waitlist/offer`` (public) tells the site whether
+places are left.
+
 ``GET /admin/waitlist`` is admin-only: the list, newest first, with counts per
 operating system.
 
@@ -44,6 +51,14 @@ router = APIRouter()
 OS_CHOICES = ("mac", "windows", "linux")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _DEFAULT_NOTIFY_TO = "owner@example.com"
+_DEFAULT_FOUNDING_LIMIT = 200
+
+
+def founding_limit() -> int:
+    try:
+        return max(0, int(os.environ.get("AANYA_WAITLIST_FOUNDING_LIMIT", _DEFAULT_FOUNDING_LIMIT)))
+    except ValueError:
+        return _DEFAULT_FOUNDING_LIMIT
 
 _RATE_MAX = 5
 _RATE_WINDOW_S = 3600
@@ -110,8 +125,14 @@ def add(name: str, email: str, systems: list[str], source: str | None = None,
                 (name, email, systems, source, ip),
             )
             row = cur.fetchone()
+            # Join order, not the id: an upsert that hits the conflict still
+            # uses up a sequence value, so ids have gaps.
+            cur.execute("SELECT count(*) FROM waitlist WHERE id <= %s", (row[0],))
+            position = int(cur.fetchone()[0])
         entry = {"id": row[0], "name": row[1], "email": row[2], "os": list(row[3] or []),
-                 "created_at": row[4].isoformat() if row[4] else None}
+                 "created_at": row[4].isoformat() if row[4] else None,
+                 "position": position, "founding": position <= founding_limit(),
+                 "founding_limit": founding_limit()}
         return entry, bool(row[5])
     except Exception as exc:
         print(f"[waitlist] warning: could not save: {exc}", file=sys.stderr)
@@ -148,8 +169,9 @@ def listing(limit: int = 50, offset: int = 0, search: str | None = None) -> dict
             cur.execute(f"SELECT count(*) FROM waitlist {where}", args)
             total = int(cur.fetchone()[0])
             cur.execute(
-                f"""SELECT id, name, email, os, created_at, updated_at, joins
-                    FROM waitlist {where} ORDER BY created_at DESC, id DESC
+                f"""SELECT id, name, email, os, created_at, updated_at, joins, position
+                    FROM (SELECT *, row_number() OVER (ORDER BY id) AS position FROM waitlist) w
+                    {where} ORDER BY created_at DESC, id DESC
                     LIMIT %s OFFSET %s""",
                 args + [limit, offset],
             )
@@ -161,6 +183,7 @@ def listing(limit: int = 50, offset: int = 0, search: str | None = None) -> dict
             cur.execute("SELECT count(*) FROM waitlist")
             everyone = int(cur.fetchone()[0])
         return {
+            "founding_limit": founding_limit(),
             "total": total,
             "all": everyone,
             "last_7_days": week,
@@ -168,7 +191,8 @@ def listing(limit: int = 50, offset: int = 0, search: str | None = None) -> dict
             "entries": [
                 {"id": r[0], "name": r[1], "email": r[2], "os": list(r[3] or []),
                  "created_at": r[4].isoformat() if r[4] else None,
-                 "updated_at": r[5].isoformat() if r[5] else None, "joins": r[6]}
+                 "updated_at": r[5].isoformat() if r[5] else None, "joins": r[6],
+                 "position": int(r[7]), "founding": int(r[7]) <= founding_limit()}
                 for r in rows
             ],
         }
@@ -274,7 +298,16 @@ def join(payload: JoinRequest, request: Request) -> dict:
           f"os={','.join(entry['os'])}", file=sys.stderr)
     if created:
         _send_emails(entry)
-    return {"ok": True, "already": not created, "name": entry["name"]}
+    return {"ok": True, "already": not created, "name": entry["name"],
+            "founding": bool(entry.get("founding"))}
+
+
+@router.get("/waitlist/offer")
+def offer() -> dict:
+    """Whether founding places are left. Public; says nothing about who joined."""
+    limit = founding_limit()
+    n = count()
+    return {"limit": limit, "open": True if n is None else n < limit}
 
 
 @router.get("/admin/waitlist")

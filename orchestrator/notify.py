@@ -607,6 +607,15 @@ def _render_waitlist_joined(entry: dict) -> tuple[str, str, str]:
     name_html = html_lib.escape(name, quote=False)
     systems = _os_phrase(entry.get("os"))
     subject = "you're on the aanya waitlist"
+    founding = ""
+    if entry.get("founding"):
+        pos = entry.get("position")
+        spot = f"you're number {pos} on the list, so you're" if pos else "you're"
+        founding = (
+            f"{spot} one of our first {entry.get('founding_limit') or 200} founding members. when aanya is released, "
+            "you get your first month free and 30% off for life."
+        )
+        subject = "you're on the aanya waitlist, as a founding member"
     on_line = (
         f"you're on the list, and we noted that you use {systems}."
         if systems else "you're on the list."
@@ -619,6 +628,7 @@ def _render_waitlist_joined(entry: dict) -> tuple[str, str, str]:
             "learns how you work by watching you do it once, keeps an eye on the things you "
             "care about, and gets the work done in your apps."
         )
+        + (_p(html_lib.escape(founding, quote=False)) if founding else "")
         + _p(
             "we're letting people in a few at a time. we'll write to you at this address "
             "as soon as she's ready for you. there's nothing else you need to do."
@@ -630,7 +640,8 @@ def _render_waitlist_joined(entry: dict) -> tuple[str, str, str]:
         "aanya is a personal assistant that lives on your computer. she talks with you, "
         "learns how you work by watching you do it once, keeps an eye on the things you "
         "care about, and gets the work done in your apps.\n\n"
-        "we're letting people in a few at a time. we'll write to you at this address "
+        + (f"{founding}\n\n" if founding else "")
+        + "we're letting people in a few at a time. we'll write to you at this address "
         "as soon as she's ready for you. there's nothing else you need to do.\n\n"
         "aanya\n\nhttps://doitaanya.com/"
     )
@@ -643,6 +654,9 @@ def _render_waitlist_admin(entry: dict, total: int | None = None) -> tuple[str, 
     systems = _os_phrase(entry.get("os")) or "not given"
     subject = f"new on the waitlist: {name}"
     rows = [("name", name), ("email", email), ("uses", systems)]
+    if entry.get("position"):
+        place = f"#{entry['position']}" + (" (founding member)" if entry.get("founding") else "")
+        rows.append(("place", place))
     if total:
         rows.append(("people on the list", str(total)))
     table = "".join(

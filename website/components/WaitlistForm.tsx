@@ -41,7 +41,7 @@ export default function WaitlistForm() {
   const [errors, setErrors] = useState<Errors>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [done, setDone] = useState<{ name: string; already: boolean; email: string } | null>(null);
+  const [done, setDone] = useState<{ name: string; already: boolean; email: string; founding: boolean } | null>(null);
   const nameRef = useRef<HTMLInputElement | null>(null);
   const doneRef = useRef<HTMLHeadingElement | null>(null);
 
@@ -84,7 +84,7 @@ export default function WaitlistForm() {
     const res = await joinWaitlist({ name: name.trim(), email: email.trim(), os, website: hp });
     setPending(false);
     if (res.ok) {
-      setDone({ name: res.name.split(" ")[0] || res.name, already: res.already, email: email.trim() });
+      setDone({ name: res.name.split(" ")[0] || res.name, already: res.already, email: email.trim(), founding: res.founding });
       return;
     }
     if (res.field) setErrors({ [res.field]: res.message });
@@ -107,13 +107,18 @@ export default function WaitlistForm() {
             ? "You were already on the list, so we just updated your details."
             : "We'll reach out as soon as we release."}
         </p>
+        {done.founding ? (
+          <p className="wl-founding">
+            <b>You&apos;re a founding member.</b> When aanya is released you get your first month free and 30% off for life.
+          </p>
+        ) : null}
         {!done.already ? (
           <p className="wl-sent">
             We sent a note to <b>{done.email}</b>. If it's not there, check your spam folder.
           </p>
         ) : null}
         <div className="wl-done-actions">
-          <a className="btn btn-primary" href="/#try">Play with her in the meantime</a>
+          <a className="btn btn-primary" href="/">Back to the homepage</a>
           <a className="btn btn-ghost" href="https://x.com/sheisaanya" rel="me noopener" target="_blank">Follow her on X</a>
         </div>
       </div>

@@ -5,7 +5,8 @@ import Notch, { type NotchState } from "./Notch";
 
 /**
  * The hero: a Mac screen with the notch working. Four short scenes play in a
- * loop (pause on hover or focus, pick one with the tabs). Each scene is a list
+ * loop. Swipe or drag the screen, use the arrows, or tap a dot to change
+ * scene; it keeps playing from there. Each scene is a list
  * of beats; a beat sets the notch, what you said, what she said, and how far
  * the little window has got.
  */
@@ -154,6 +155,25 @@ export default function HeroStage() {
   const [sceneIdx, setSceneIdx] = useState(0);
   const [beatIdx, setBeatIdx] = useState(0);
   const timer = useRef<number | null>(null);
+  const drag = useRef<{ x: number; y: number; id: number } | null>(null);
+
+  const go = (i: number) => {
+    setSceneIdx(((i % SCENES.length) + SCENES.length) % SCENES.length);
+    setBeatIdx(0);
+  };
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    drag.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
+  };
+  const onPointerUp = (e: React.PointerEvent) => {
+    const d = drag.current;
+    drag.current = null;
+    if (!d || d.id !== e.pointerId) return;
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+    go(sceneIdx + (dx < 0 ? 1 : -1));
+  };
 
   const scene = SCENES[sceneIdx];
   const beat = reduce ? scene.beats[scene.beats.length - 1] : scene.beats[beatIdx];
@@ -175,7 +195,13 @@ export default function HeroStage() {
 
   return (
     <figure className="stage" aria-label="aanya at work: the notch at the top of your screen shows when she listens, thinks and answers">
-      <div className="stage-screen" aria-hidden="true">
+      <div
+        className="stage-screen"
+        aria-hidden="true"
+        onPointerDown={onPointerDown}
+        onPointerUp={onPointerUp}
+        onPointerCancel={() => (drag.current = null)}
+      >
         <div className="stage-menubar">
           <span className="stage-apple" />
           <span>aanya</span>
@@ -199,12 +225,25 @@ export default function HeroStage() {
         </div>
       </div>
       <figcaption className="stage-caption">
-        <span className="stage-dots">
+        <button type="button" className="stage-arrow" aria-label="Previous scene" onClick={() => go(sceneIdx - 1)}>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>
+        </button>
+        <span className="stage-dots" role="group" aria-label="Scenes">
           {SCENES.map((x, i) => (
-            <i key={x.id} className={i === sceneIdx ? "is-on" : ""} />
+            <button
+              key={x.id}
+              type="button"
+              className={i === sceneIdx ? "is-on" : ""}
+              aria-label={x.label}
+              aria-current={i === sceneIdx ? "true" : undefined}
+              onClick={() => go(i)}
+            />
           ))}
         </span>
-        {scene.label}
+        <button type="button" className="stage-arrow" aria-label="Next scene" onClick={() => go(sceneIdx + 1)}>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3l5 5-5 5" /></svg>
+        </button>
+        <span aria-live="polite">{scene.label}</span>
       </figcaption>
     </figure>
   );

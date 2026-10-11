@@ -1547,7 +1547,67 @@ html[data-theme="dark"] .wl-err { color: #e07a66; }
 /* hero caption: which scene is playing, as quiet dots */
 .stage-caption { display: flex; align-items: center; gap: .7rem; color: var(--text-3); font-size: var(--step--1); padding-left: .2rem; }
 .stage-dots { display: inline-flex; gap: .35rem; }
-.stage-dots i { width: .4rem; height: .4rem; border-radius: 50%; background: var(--line-strong); transition: background .3s, width .3s var(--ease); }
-.stage-dots i.is-on { width: 1.1rem; border-radius: 999px; background: var(--accent); }
+.stage-dots { gap: .15rem; }
+.stage-dots button { position: relative; width: 1.2rem; height: 1.6rem; padding: 0; border: 0; background: none; cursor: pointer; transition: width .3s var(--ease); }
+.stage-dots button::after { content: ""; position: absolute; left: 50%; top: 50%; width: .4rem; height: .4rem; transform: translate(-50%, -50%); border-radius: 999px; background: var(--line-strong); transition: background .3s, width .3s var(--ease); }
+.stage-dots button:hover::after { background: var(--text-3); }
+.stage-dots button.is-on { width: 1.7rem; }
+.stage-dots button.is-on::after { width: 1.1rem; background: var(--accent); }
+.stage-dots button:focus-visible, .stage-arrow:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.stage-arrow { display: inline-grid; place-items: center; width: 1.8rem; height: 1.8rem; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: none; color: var(--text-2); cursor: pointer; transition: border-color .2s, color .2s; }
+.stage-arrow:hover { border-color: var(--line-strong); color: var(--text); }
+.stage-arrow svg { width: .8rem; height: .8rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.stage-screen { touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
+.stage-screen:active { cursor: grabbing; }
 .services-list li.services-more { border-style: dashed; color: var(--text-2); background: none; }
 @media (max-width: 520px) { .stage-screen { height: 32rem; } }
+
+/* ---------- logo in the header ---------- */
+.brand-mark { width: 1.6rem; height: 1.6rem; flex: none; border-radius: 22%; }
+
+/* ---------- splash (homepage, once per session) ---------- */
+.splash { display: none; }
+html.splash-on .splash {
+  display: grid; place-items: center; position: fixed; inset: 0; z-index: 1000;
+  pointer-events: none;
+  /* If the script never runs, the cover still leaves on its own. */
+  animation: splash-bail .3s ease 2.4s forwards;
+}
+html.splash-on { overflow: hidden; }
+html.splash-on .site-header .brand-mark { opacity: 0; }
+.splash-bg { position: absolute; inset: 0; background: var(--bg); }
+.splash-mark { position: relative; width: clamp(5.5rem, 14vw, 7.5rem); aspect-ratio: 1; will-change: transform; }
+.splash-logo { width: 100%; height: 100%; display: block; overflow: visible; }
+.splash-logo .lg-tile { transform-box: fill-box; transform-origin: center; animation: lg-tile .42s cubic-bezier(.2,.8,.2,1) both; }
+.splash-logo .lg-wave { transform-box: fill-box; transform-origin: left center; animation: lg-wave .5s cubic-bezier(.3,.7,.2,1) both; }
+.splash-logo .lg-wave-1 { animation-delay: .28s; }
+.splash-logo .lg-wave-2 { animation-delay: .38s; }
+.splash-logo .lg-wave-3 { animation-delay: .48s; }
+.splash-logo .lg-wave-4 { animation-delay: .54s; }
+.splash-logo .lg-dot { transform-box: fill-box; transform-origin: center; animation: lg-dot .42s cubic-bezier(.3,1.6,.5,1) .8s both; }
+@keyframes lg-tile { from { opacity: 0; transform: scale(.82); } to { opacity: 1; transform: none; } }
+@keyframes lg-wave { from { opacity: 0; transform: scaleX(0); } to { opacity: 1; transform: none; } }
+@keyframes lg-dot { from { opacity: 0; transform: scale(0); } to { opacity: 1; transform: none; } }
+@keyframes splash-bail { to { opacity: 0; visibility: hidden; } }
+
+/* ---------- founding offer ---------- */
+.offer-pill {
+  display: inline-flex; align-items: center; gap: .55rem; margin-top: 1.1rem;
+  padding: .4rem .85rem .4rem .7rem; border: 1px solid var(--line); border-radius: 999px;
+  font-size: var(--step--1); color: var(--text-2); background: var(--surface, transparent);
+}
+.offer-dot { width: .45rem; height: .45rem; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+.closing .offer-pill { margin: 0 auto 1.4rem; }
+.offer-banner {
+  display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+  margin: 1.6rem 0 1.4rem; padding: .9rem 1.1rem; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--accent-soft);
+}
+.offer-banner p { margin: 0; color: var(--text-2); font-size: var(--step--1); max-width: 62ch; }
+.offer-banner b { color: var(--text); font-weight: 600; }
+.offer-tag {
+  font-size: .72rem; letter-spacing: .08em; text-transform: uppercase; font-weight: 600;
+  color: var(--accent); white-space: nowrap;
+}
+.wl-founding { margin: .8rem 0 0; padding: .75rem 1rem; border-radius: 10px; background: var(--accent-soft); color: var(--text-2); }
+.wl-founding b { color: var(--text); }

@@ -1,5 +1,7 @@
 "use client";
 
+import { PRELAUNCH } from "@/lib/launch";
+
 import { useState } from "react";
 import SiteHeader from "@/components/SiteHeader";
 import DesktopHandoff from "@/components/DesktopHandoff";
@@ -48,9 +50,11 @@ export default function AccountPage() {
                 <a className="btn btn-primary" href="/login">
                   Log in
                 </a>
-                <a className="btn btn-ghost" href="/signup">
-                  Sign up
-                </a>
+                {PRELAUNCH ? null : (
+                  <a className="btn btn-ghost" href="/signup">
+                    Sign up
+                  </a>
+                )}
               </div>
             </div>
           ) : null}
@@ -99,9 +103,11 @@ export default function AccountPage() {
                     Admin panel
                   </a>
                 ) : null}
-                <a className="btn btn-ghost" href="/download">
-                  Download
-                </a>
+                {PRELAUNCH ? null : (
+                  <a className="btn btn-ghost" href="/download">
+                    Download
+                  </a>
+                )}
                 <button
                   className="btn btn-ghost account-signout"
                   type="button"

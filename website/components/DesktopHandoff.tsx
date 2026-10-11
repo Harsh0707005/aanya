@@ -1,5 +1,7 @@
 "use client";
 
+import { PRELAUNCH } from "@/lib/launch";
+
 import { useEffect, useState } from "react";
 
 const STATE_KEY = "aanya_desktop_state";
@@ -82,9 +84,11 @@ export default function DesktopHandoff({ token }: Props) {
         <button className="btn btn-ghost" type="button" onClick={copyToken}>
           {copied ? "Copied" : "Copy token"}
         </button>
-        <a className="btn btn-ghost" href="/download">
-          Download the app
-        </a>
+        {PRELAUNCH ? null : (
+          <a className="btn btn-ghost" href="/download">
+            Download the app
+          </a>
+        )}
       </div>
     </div>
   );
