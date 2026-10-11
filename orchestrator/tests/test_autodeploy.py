@@ -164,6 +164,8 @@ def test_deploy_script_content(tmp_path):
     script = q._deploy_script()
     assert "git -C" in script
     assert "pull --ff-only" in script
+    # the regenerated metrics file is dropped before the pull, never after
+    assert script.index("checkout -- website/data/metrics.json") < script.index("pull --ff-only")
     assert str(q._marker_path) in script
     assert "rm -f" in script
     assert "secret" not in script.lower()

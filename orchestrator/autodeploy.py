@@ -256,6 +256,9 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
   before="$(mtime_of "$MARKER")"
   log "pull round $round/$MAX_ROUNDS (marker mtime=$before)"
   set +e
+  # The website build regenerates this tracked file on every deploy; drop
+  # that local copy so a commit that also touches it can't block the pull.
+  git -C "$REPO" checkout -- website/data/metrics.json >> "$LOG" 2>&1
   git -C "$REPO" pull --ff-only >> "$LOG" 2>&1
   pull_rc=$?
   set -e
