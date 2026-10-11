@@ -2,12 +2,10 @@ import siteMetrics from "../data/metrics.json";
 import StatValue from "../components/StatValue";
 import SiteHeader, { type SiteHeaderLink } from "../components/SiteHeader";
 import HeroStage from "../components/home/HeroStage";
-import FeatureExplorer from "../components/home/FeatureExplorer";
-import CursorAura from "../components/home/CursorAura";
 
 const HOME_LINKS: SiteHeaderLink[] = [
-  { href: "#try", label: "Try her" },
   { href: "#capabilities", label: "What she does" },
+  { href: "#day", label: "A day" },
   { href: "#memory", label: "Memory" },
   { href: "/download", label: "Download" },
   { href: "/waitlist", label: "Join the waitlist", className: "nav-cta" },
@@ -28,12 +26,54 @@ function Icon({ d }: { d: string }) {
 }
 
 const CAPS = [
-  { icon: "M6.5 7h19a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 0 0 1 25.5 25h-19A2.5 2.5 0 0 1 4 22.5v-13A2.5 2.5 0 0 1 6.5 7ZM4.5 9.5 16 18l11.5-8.5", title: "Inbox and calendar", line: "Triages mail, replies in your voice, defends your time." },
-  { icon: "M6.5 5h19A2.5 2.5 0 0 1 28 7.5v12a2.5 2.5 0 0 1-2.5 2.5h-19A2.5 2.5 0 0 1 4 19.5v-12A2.5 2.5 0 0 1 6.5 5ZM11 27h10M16 22v5M9 11l3.5 2.5L9 16M14.5 16h5", title: "Your computer", line: "Opens apps, moves files, runs commands, fixes the full disk." },
-  { icon: "M16 4.5A11.5 11.5 0 1 0 16 27.5 11.5 11.5 0 0 0 16 4.5ZM4.5 16h23M16 4.5c3.5 3.5 3.5 19.5 0 23M16 4.5c-3.5 3.5-3.5 19.5 0 23", title: "The real web", line: "Fills the long forms, books the table, applies to the job." },
-  { icon: "M6 20.5V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H12l-6 5v-4.5ZM11 11.5h10M11 15.5h6", title: "Messages and socials", line: "WhatsApp, Slack, Teams, X. Present, in your voice." },
-  { icon: "M20 4.5A11.5 11.5 0 1 0 27.5 12 8 8 0 0 1 20 4.5Z", title: "While you sleep", line: "Scheduled jobs finish overnight. You get a calm summary." },
-  { icon: "M16 5.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7ZM8 19.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7ZM24 19.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7ZM14 12 9.8 19.8M18 12l4.2 7.8M11.5 23h9", title: "Other agents", line: "Hands code to coding agents, checks the work, ships it." },
+  {
+    icon: "M16 4.5a4 4 0 0 1 4 4v7a4 4 0 0 1-8 0v-7a4 4 0 0 1 4-4ZM7.5 14.5a8.5 8.5 0 0 0 17 0M16 23v5M11.5 28h9",
+    title: "Talk to her",
+    sub: "Say “aanya”, then just ask.",
+    points: ["The notch shows when she listens, thinks and talks", "Cut in any time, she stops and listens"],
+  },
+  {
+    icon: "M6 6l7 18 2.6-7.4L23 14 6 6ZM18 19l6 6",
+    title: "Point and ask",
+    sub: "“What's this?” about anything on screen.",
+    points: ["She sees where your pointer went", "Answers about that exact spot"],
+  },
+  {
+    icon: "M16 9.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13ZM16 13.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5ZM16 4.5v2M16 25.5v2M27.5 16h-2M6.5 16h-2",
+    title: "Teach her once",
+    sub: "Show her a task. She does it after.",
+    points: ["Record yourself doing it, talking as you go", "Next time she goes straight there"],
+  },
+  {
+    icon: "M16 4.5c-4.4 0-7.5 3.2-7.5 7.5v5L6 21.5h20L23.5 17v-5c0-4.3-3.1-7.5-7.5-7.5ZM13 25a3 3 0 0 0 6 0",
+    title: "Monitors",
+    sub: "Tell her what to watch for.",
+    points: ["A reply, a price drop, a full disk", "You hear the moment it happens"],
+  },
+  {
+    icon: "M5 5h9v9H5ZM18 5h9v9h-9ZM5 18h9v9H5ZM22.5 18v9M18 22.5h9",
+    title: "Your apps",
+    sub: "Over a thousand, one click each.",
+    points: ["Gmail, Slack, Notion, GitHub and more", "Work and personal accounts, side by side"],
+  },
+  {
+    icon: "M6.5 7h19a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 0 0 1 25.5 25h-19A2.5 2.5 0 0 1 4 22.5v-13A2.5 2.5 0 0 1 6.5 7ZM4.5 9.5 16 18l11.5-8.5",
+    title: "Inbox and calendar",
+    sub: "Every account, one assistant.",
+    points: ["Replies in your voice", "Books, moves and defends your time"],
+  },
+  {
+    icon: "M16 4.5A11.5 11.5 0 1 0 16 27.5 11.5 11.5 0 0 0 16 4.5ZM4.5 16h23M16 4.5c3.5 3.5 3.5 19.5 0 23M16 4.5c-3.5 3.5-3.5 19.5 0 23",
+    title: "The real web",
+    sub: "Done, not described.",
+    points: ["Fills long forms, books the table", "Works in the background, your screen stays yours"],
+  },
+  {
+    icon: "M16 5.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7ZM8 19.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7ZM24 19.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7ZM14 12 9.8 19.8M18 12l4.2 7.8M11.5 23h9",
+    title: "Other agents",
+    sub: "She delegates, then checks the work.",
+    points: ["Hands code to coding agents", "Tests, ships, one clean commit"],
+  },
 ];
 
 const DAY = [
@@ -49,7 +89,6 @@ export default function HomePage() {
       <a className="skip" href="#main">
         Skip to content
       </a>
-      <CursorAura />
       <SiteHeader brandHref="#top" navLabel="Sections" links={HOME_LINKS} />
 
       <main id="main">
@@ -57,7 +96,7 @@ export default function HomePage() {
         <section id="top" className="hero">
           <div className="wrap hero-grid">
             <div className="hero-copy">
-              <p className="eyebrow">Your assistant, on your computer</p>
+              <p className="eyebrow">A personal AI assistant, on your computer</p>
               <h1>The assistant that actually runs things.</h1>
               <p className="lede">
                 Talk to her. Point at things. Show her once. She does the work in your apps, and remembers.
@@ -71,10 +110,6 @@ export default function HomePage() {
                   Download for macOS
                 </a>
               </div>
-              <p className="hero-hint">
-                <span className="hero-hint-dot" aria-hidden="true" />
-                Hover the screen to pause it. Or scroll down and try her yourself.
-              </p>
             </div>
             <HeroStage />
           </div>
@@ -103,31 +138,24 @@ export default function HomePage() {
           </div>
         </section>
 
-        {/* ============ TRY HER ============ */}
-        <section id="try" className="section try">
-          <div className="wrap">
-            <div className="section-head reveal">
-              <p className="eyebrow">Try her</p>
-              <h2>Don&apos;t read about it. Poke it.</h2>
-              <p className="section-lede">Six things she does now. Each one below is a little demo you can play with.</p>
-            </div>
-            <FeatureExplorer />
-          </div>
-        </section>
-
         {/* ============ CAPABILITIES ============ */}
-        <section id="capabilities" className="section section-alt">
+        <section id="capabilities" className="section">
           <div className="wrap">
             <div className="section-head reveal">
               <p className="eyebrow">What she does</p>
               <h2>Most of your work. Done, not drafted.</h2>
             </div>
-            <div className="cap-grid cap-grid--tight">
+            <div className="cap-grid">
               {CAPS.map((c) => (
-                <article key={c.title} className="cap cap--tight reveal">
+                <article key={c.title} className="cap reveal">
                   <Icon d={c.icon} />
                   <h3>{c.title}</h3>
-                  <p>{c.line}</p>
+                  <p className="cap-sub">{c.sub}</p>
+                  <ul>
+                    {c.points.map((p) => (
+                      <li key={p}>{p}</li>
+                    ))}
+                  </ul>
                 </article>
               ))}
             </div>
@@ -135,7 +163,7 @@ export default function HomePage() {
         </section>
 
         {/* ============ A DAY ============ */}
-        <section id="day" className="section">
+        <section id="day" className="section section-alt">
           <div className="wrap">
             <div className="section-head reveal">
               <p className="eyebrow">A day with aanya</p>
@@ -154,7 +182,7 @@ export default function HomePage() {
         </section>
 
         {/* ============ MEMORY ============ */}
-        <section id="memory" className="section section-alt">
+        <section id="memory" className="section">
           <div className="wrap memory-grid">
             <div className="memory-copy reveal">
               <p className="eyebrow">Memory</p>
@@ -211,31 +239,133 @@ export default function HomePage() {
         <section id="surfaces" className="section section-alt">
           <div className="wrap">
             <div className="section-head reveal">
-              <p className="eyebrow">Where she lives</p>
-              <h2>One aanya. Wherever you are.</h2>
+              <p className="eyebrow">Where she works</p>
+              <h2>One aanya. Every surface, every account.</h2>
             </div>
             <ul className="surface-grid">
               <li className="surface reveal">
-                <span className="surface-notch" aria-hidden="true" />
-                <h3>The notch</h3>
-                <p>Listening, thinking, talking. Glanceable, never in the way.</p>
+                <svg
+                  viewBox="0 0 32 32"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <rect
+                    x="12"
+                    y="4"
+                    width="8"
+                    height="15"
+                    rx="4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                  />
+                  <path
+                    d="M7.5 14.5a8.5 8.5 0 0 0 17 0M16 23v5M11.5 28h9"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <h3>Voice and the notch</h3>
+                <p>Say it out loud. The notch shows what she&apos;s doing.</p>
               </li>
               <li className="surface reveal">
-                <span className="surface-glyph" aria-hidden="true">⌘</span>
+                <svg
+                  viewBox="0 0 32 32"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <rect
+                    x="4"
+                    y="5"
+                    width="24"
+                    height="22"
+                    rx="2.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    opacity=".45"
+                  />
+                  <rect
+                    x="15"
+                    y="15"
+                    width="10"
+                    height="8"
+                    rx="2"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                  />
+                </svg>
                 <h3>Desktop app</h3>
                 <p>Chats, tasks, monitors and your apps, in one window.</p>
               </li>
               <li className="surface reveal">
-                <span className="surface-glyph" aria-hidden="true">◎</span>
+                <svg
+                  viewBox="0 0 32 32"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <rect
+                    x="4"
+                    y="6"
+                    width="24"
+                    height="20"
+                    rx="2.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                  />
+                  <path
+                    d="M4 11h24M8.5 8.5h.01M11.5 8.5h.01"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                  />
+                </svg>
                 <h3>Web</h3>
-                <p>The full picture from any browser.</p>
+                <p>The full picture, from any browser.</p>
               </li>
               <li className="surface reveal">
-                <span className="surface-glyph surface-glyph--mono" aria-hidden="true">&gt;_</span>
+                <svg
+                  viewBox="0 0 32 32"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <rect
+                    x="4"
+                    y="6"
+                    width="24"
+                    height="20"
+                    rx="2.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                  />
+                  <path
+                    d="m9 12 4 4-4 4M15 20h8"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
                 <h3>Terminal</h3>
-                <p>For when your hands are on the keys.</p>
+                <p>For when your hands are already on the keys.</p>
               </li>
             </ul>
+
+            <div className="services reveal">
+              <h3 className="services-title">Plugs into</h3>
+              <ul className="services-list">
+                {["Gmail", "Google Calendar", "Outlook", "Slack", "Notion", "GitHub", "Linear", "HubSpot", "WhatsApp", "Microsoft Teams", "X", "AWS", "Your files", "Your browser", "Your terminal"].map((s) => (
+                  <li key={s}>{s}</li>
+                ))}
+                <li className="services-more">and 1,000+ more</li>
+              </ul>
+            </div>
           </div>
         </section>
 

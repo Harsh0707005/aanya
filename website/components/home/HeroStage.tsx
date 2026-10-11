@@ -153,14 +153,13 @@ export default function HeroStage() {
   const reduce = useReducedMotion();
   const [sceneIdx, setSceneIdx] = useState(0);
   const [beatIdx, setBeatIdx] = useState(0);
-  const [paused, setPaused] = useState(false);
   const timer = useRef<number | null>(null);
 
   const scene = SCENES[sceneIdx];
   const beat = reduce ? scene.beats[scene.beats.length - 1] : scene.beats[beatIdx];
 
   useEffect(() => {
-    if (reduce || paused) return;
+    if (reduce) return;
     timer.current = window.setTimeout(() => {
       if (beatIdx + 1 < scene.beats.length) {
         setBeatIdx(beatIdx + 1);
@@ -172,30 +171,19 @@ export default function HeroStage() {
     return () => {
       if (timer.current) window.clearTimeout(timer.current);
     };
-  }, [reduce, paused, sceneIdx, beatIdx, scene.beats.length, beat.ms]);
-
-  const pick = (i: number) => {
-    setSceneIdx(i);
-    setBeatIdx(0);
-  };
+  }, [reduce, sceneIdx, beatIdx, scene.beats.length, beat.ms]);
 
   return (
-    <div
-      className="stage"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
-    >
-      <div className="stage-screen">
-        <div className="stage-menubar" aria-hidden="true">
+    <figure className="stage" aria-label="aanya at work: the notch at the top of your screen shows when she listens, thinks and answers">
+      <div className="stage-screen" aria-hidden="true">
+        <div className="stage-menubar">
           <span className="stage-apple" />
           <span>aanya</span>
           <span className="stage-menubar-r">Thu 9:41</span>
         </div>
         <Notch state={beat.notch} text={beat.notchText} />
         <SceneWindow scene={scene.id} step={beat.step} />
-        <div className="stage-talk" aria-live="polite">
+        <div className="stage-talk">
           {beat.you ? (
             <p className="talk talk--you" key={`y-${sceneIdx}-${beat.you}`}>
               <span>You</span>
@@ -210,30 +198,14 @@ export default function HeroStage() {
           ) : null}
         </div>
       </div>
-      <div className="stage-tabs" role="tablist" aria-label="Scenes">
-        {SCENES.map((s, i) => (
-          <button
-            key={s.id}
-            type="button"
-            role="tab"
-            aria-selected={i === sceneIdx}
-            className="stage-tab"
-            onClick={() => pick(i)}
-          >
-            {i === sceneIdx && !reduce ? (
-              <span
-                className="stage-tab-fill"
-                key={`fill-${sceneIdx}`}
-                style={{
-                  animationDuration: `${s.beats.reduce((t, b) => t + b.ms, 0)}ms`,
-                  animationPlayState: paused ? "paused" : "running",
-                }}
-              />
-            ) : null}
-            {s.label}
-          </button>
-        ))}
-      </div>
-    </div>
+      <figcaption className="stage-caption">
+        <span className="stage-dots">
+          {SCENES.map((x, i) => (
+            <i key={x.id} className={i === sceneIdx ? "is-on" : ""} />
+          ))}
+        </span>
+        {scene.label}
+      </figcaption>
+    </figure>
   );
 }
