@@ -12,12 +12,12 @@ Abuse limits for a public endpoint that sends email: a per-IP window
 real visitors never fill (a filled one is answered as success and dropped),
 and one email per address ever.
 
-Founding offer: the first ``FOUNDING_LIMIT`` people to join (200, override
+Founding offer: the first ``FOUNDING_LIMIT`` people to join (100, override
 with ``AANYA_WAITLIST_FOUNDING_LIMIT``) get one month free and 30% off for
 life once aanya is released. A person's place is their join order (rows are
 never deleted, so it doesn't change), the welcome email says so when they are
-within the limit, and ``GET /waitlist/offer`` (public) tells the site whether
-places are left.
+within the limit. Everyone can join; only the email mentions the offer (the
+site shows no offer or count).
 
 ``GET /admin/waitlist`` is admin-only: the list, newest first, with counts per
 operating system.
@@ -51,7 +51,7 @@ router = APIRouter()
 OS_CHOICES = ("mac", "windows", "linux")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _DEFAULT_NOTIFY_TO = "owner@example.com"
-_DEFAULT_FOUNDING_LIMIT = 200
+_DEFAULT_FOUNDING_LIMIT = 100
 
 
 def founding_limit() -> int:
@@ -298,16 +298,7 @@ def join(payload: JoinRequest, request: Request) -> dict:
           f"os={','.join(entry['os'])}", file=sys.stderr)
     if created:
         _send_emails(entry)
-    return {"ok": True, "already": not created, "name": entry["name"],
-            "founding": bool(entry.get("founding"))}
-
-
-@router.get("/waitlist/offer")
-def offer() -> dict:
-    """Whether founding places are left. Public; says nothing about who joined."""
-    limit = founding_limit()
-    n = count()
-    return {"limit": limit, "open": True if n is None else n < limit}
+    return {"ok": True, "already": not created, "name": entry["name"]}
 
 
 @router.get("/admin/waitlist")

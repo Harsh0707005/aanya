@@ -1,11 +1,10 @@
 import type { Metadata } from "next";
 import SiteHeader from "@/components/SiteHeader";
 import WaitlistForm from "@/components/WaitlistForm";
-import OfferBanner from "@/components/OfferBanner";
 
 export const metadata: Metadata = {
   title: "Join the waitlist — aanya",
-  description: "Get aanya early. The first 200 get a month free and 30% off for life. Tell us your name, email and what you use, and we'll reach out as soon as she's ready.",
+  description: "Get aanya early. Tell us your name, email and what you use, and we'll reach out as soon as she's ready.",
 };
 
 export default function WaitlistPage() {
@@ -16,9 +15,6 @@ export default function WaitlistPage() {
       </a>
       <SiteHeader />
       <main id="main" className="wl-page">
-        <div className="wrap">
-          <OfferBanner />
-        </div>
         <div className="wrap wl-wrap">
           <WaitlistForm />
           <aside className="wl-side" aria-label="What you're signing up for">

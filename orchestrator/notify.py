@@ -612,7 +612,7 @@ def _render_waitlist_joined(entry: dict) -> tuple[str, str, str]:
         pos = entry.get("position")
         spot = f"you're number {pos} on the list, so you're" if pos else "you're"
         founding = (
-            f"{spot} one of our first {entry.get('founding_limit') or 200} founding members. when aanya is released, "
+            f"{spot} one of our first {entry.get('founding_limit') or 100} founding members. when aanya is released, "
             "you get your first month free and 30% off for life."
         )
         subject = "you're on the aanya waitlist, as a founding member"

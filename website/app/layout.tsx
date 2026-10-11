@@ -66,13 +66,12 @@ const themeInitScript = `(function () {
   } catch (e) { /* storage unavailable; fall back to the light default */ }
 })();`;
 
-/* Pre-paint splash decision (homepage only): once per tab session, never with
- * reduced motion. components/Splash.tsx reads html.splash-on. */
+/* Pre-paint splash decision (homepage only): every visit, never with reduced
+ * motion. components/Splash.tsx reads html.splash-on. */
 const splashInitScript = `(function () {
   try {
     var p = location.pathname;
     if (p !== '/' && p !== '') return;
-    if (sessionStorage.getItem('aanya-splash')) return;
     if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     document.documentElement.classList.add('splash-on');
   } catch (e) {}

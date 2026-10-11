@@ -9,7 +9,7 @@ import { LogoMark } from "@/components/Logo";
  * the header while the cover fades.
  *
  * Whether it plays is decided before paint by the script in app/layout.tsx
- * (html.splash-on): once per tab session, never with reduced motion. If the
+ * (html.splash-on): every homepage visit, never with reduced motion. If the
  * script never runs, the CSS fades the cover out on its own.
  */
 export default function Splash() {
@@ -22,11 +22,6 @@ export default function Splash() {
     if (!html.classList.contains("splash-on")) {
       setGone(true);
       return;
-    }
-    try {
-      sessionStorage.setItem("aanya-splash", "1");
-    } catch {
-      /* storage unavailable */
     }
     const finish = () => {
       html.classList.remove("splash-on");

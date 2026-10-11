@@ -2,7 +2,7 @@ import siteMetrics from "../data/metrics.json";
 import StatValue from "../components/StatValue";
 import SiteHeader, { type SiteHeaderLink } from "../components/SiteHeader";
 import HeroStage from "../components/home/HeroStage";
-import OfferBanner from "../components/OfferBanner";
+import Film from "../components/home/Film";
 import Splash from "../components/Splash";
 
 const HOME_LINKS: SiteHeaderLink[] = [
@@ -109,7 +109,6 @@ export default function HomePage() {
                   <Arrow />
                 </a>
               </div>
-              <OfferBanner compact />
             </div>
             <HeroStage />
           </div>
@@ -139,6 +138,8 @@ export default function HomePage() {
         </section>
 
         {/* ============ CAPABILITIES ============ */}
+        <Film />
+
         <section id="capabilities" className="section">
           <div className="wrap">
             <div className="section-head reveal">
@@ -375,7 +376,6 @@ export default function HomePage() {
             <p className="closing-line">Most AI is a nice voice in a box.</p>
             <h2>Get her before everyone else does.</h2>
             <p className="closing-sub">We&apos;re letting people in a few at a time. Tell us what you use.</p>
-            <OfferBanner compact />
             <div className="os-picks" role="group" aria-label="Join the waitlist for">
               <a className="os-pick" href="/waitlist?os=mac">Mac</a>
               <a className="os-pick" href="/waitlist?os=windows">Windows</a>
