@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import SiteHeader from "@/components/SiteHeader";
 import WaitlistForm from "@/components/WaitlistForm";
+import OfferBanner from "@/components/OfferBanner";
 
 export const metadata: Metadata = {
   title: "Join the waitlist — aanya",
@@ -15,6 +16,9 @@ export default function WaitlistPage() {
       </a>
       <SiteHeader />
       <main id="main" className="wl-page">
+        <div className="wrap">
+          <OfferBanner />
+        </div>
         <div className="wrap wl-wrap">
           <WaitlistForm />
           <aside className="wl-side" aria-label="What you're signing up for">

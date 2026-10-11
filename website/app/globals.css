@@ -1620,3 +1620,13 @@ html.splash-on .site-header .brand-mark { opacity: 0; }
 .film-play-text { display: inline-flex; align-items: center; gap: .6rem; padding: .45rem .55rem .45rem .9rem; border-radius: 999px; background: rgba(20,17,12,.82); font-size: var(--step--1); letter-spacing: .01em; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
 .film-play-text span { padding: .1rem .5rem; border-radius: 999px; background: rgba(255,255,255,.14); font-variant-numeric: tabular-nums; }
 .film-play:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+
+/* ---------- founding offer (waitlist page) ---------- */
+.offer-banner {
+  display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+  margin: 1.6rem 0 1.4rem; padding: .9rem 1.1rem; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--accent-soft);
+}
+.offer-banner p { margin: 0; color: var(--text-2); font-size: var(--step--1); max-width: 62ch; }
+.offer-banner b { color: var(--text); font-weight: 600; }
+.offer-tag { font-size: .72rem; letter-spacing: .08em; text-transform: uppercase; font-weight: 600; color: var(--accent); white-space: nowrap; }
