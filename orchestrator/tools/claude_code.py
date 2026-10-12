@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from collections import deque
 
 from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot
@@ -96,12 +97,101 @@ def _assistant_text(event: dict) -> str | None:
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 
+# Recent session per project folder. Starting Claude Code cold in a project
+# means it re-reads the brief, CLAUDE.md and the code before doing anything;
+# continuing the session that just worked there skips all of that. Sessions
+# older than the window start fresh, so a day-old session's context doesn't
+# leak into unrelated work. AANYA_CLAUDE_SESSION_REUSE_HOURS=0 turns it off.
+_SESSIONS_FILE = Path.home() / ".aanya" / "claude_sessions.json"
+_SESSIONS_LOCK = threading.Lock()
+_DEFAULT_REUSE_HOURS = 6.0
+_PRUNE_AFTER_SECONDS = 7 * 24 * 3600
+# Sessions a run in this process is using right now. With more than one coding
+# slot (AANYA_CODING_CONCURRENCY), two tasks in one folder must not both
+# continue the same session; the second starts fresh instead.
+_IN_USE: set[str] = set()
+
+
+def _reuse_window_seconds() -> float:
+    try:
+        hours = float(os.environ.get("AANYA_CLAUDE_SESSION_REUSE_HOURS", _DEFAULT_REUSE_HOURS))
+    except ValueError:
+        hours = _DEFAULT_REUSE_HOURS
+    return max(0.0, hours) * 3600
+
+
+def _session_key(cwd: str) -> str:
+    return os.path.realpath(cwd)
+
+
+def _load_sessions() -> dict:
+    try:
+        data = json.loads(_SESSIONS_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _recent_session(cwd: str) -> tuple[str, float] | None:
+    """The session last used in this folder, and its age in seconds, if it is
+    inside the reuse window. Never for the home directory: that is the default
+    for unrelated one-off work, so it is not one project."""
+    window = _reuse_window_seconds()
+    key = _session_key(cwd)
+    if window <= 0 or key == os.path.realpath(str(Path.home())):
+        return None
+    with _SESSIONS_LOCK:
+        entry = _load_sessions().get(key)
+    if not isinstance(entry, dict):
+        return None
+    sid, at = entry.get("session_id"), entry.get("updated_at")
+    if not isinstance(sid, str) or not _SESSION_ID_RE.match(sid) or not isinstance(at, (int, float)):
+        return None
+    age = time.time() - at
+    return (sid, age) if 0 <= age <= window else None
+
+
+def _remember_session(cwd: str, session_id: str) -> None:
+    try:
+        with _SESSIONS_LOCK:
+            data = _load_sessions()
+            now = time.time()
+            data = {k: v for k, v in data.items()
+                    if isinstance(v, dict) and now - float(v.get("updated_at") or 0) < _PRUNE_AFTER_SECONDS}
+            data[_session_key(cwd)] = {"session_id": session_id, "updated_at": now}
+            _SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _SESSIONS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1))
+            os.replace(tmp, _SESSIONS_FILE)
+    except OSError:
+        pass  # best-effort: losing this only costs one cold start
+
+
+def _forget_session(cwd: str) -> None:
+    try:
+        with _SESSIONS_LOCK:
+            data = _load_sessions()
+            if data.pop(_session_key(cwd), None) is not None:
+                _SESSIONS_FILE.write_text(json.dumps(data, indent=1))
+    except OSError:
+        pass
+
+
+def _ago(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "moments ago"
+    if minutes < 60:
+        return f"{minutes} min ago"
+    return f"{minutes // 60} h {minutes % 60} min ago"
+
 
 def _claude_code(
     prompt: str,
     workspace: str | None = None,
     model: str | None = None,
     resume_session: str | None = None,
+    fresh_session: bool = False,
     cancel_event=None,
 ) -> str:
     cwd, err = _resolve_workspace(workspace)
@@ -111,25 +201,64 @@ def _claude_code(
     if resume and not _SESSION_ID_RE.match(resume):
         return f"error: resume_session {resume_session!r} is not a Claude Code session id"
 
-    session_out: list[str] = []
+    # Without an explicit id, continue this folder's recent session unless the
+    # caller asked for a clean start.
+    auto = None
+    if not resume and not fresh_session:
+        auto = _recent_session(cwd)
+        with _SESSIONS_LOCK:
+            if auto and auto[0] in _IN_USE:
+                auto = None
+        if auto:
+            resume = auto[0]
+
+    info: dict = {}
     try:
         with acquire_coding_slot(
             tool_name="claude_code",
             prompt=prompt,
             cancel_event=cancel_event,
         ):
-            text = _claude_code_locked(prompt, cwd, model, cancel_event, resume, session_out)
+            with _SESSIONS_LOCK:
+                if resume:
+                    _IN_USE.add(resume)
+            try:
+                text = _claude_code_locked(prompt, cwd, model, cancel_event, resume, info)
+            finally:
+                with _SESSIONS_LOCK:
+                    _IN_USE.discard(resume)
+            if info.get("resume_missing"):
+                # The session is gone (cleared, or made on another machine).
+                # An automatic resume falls back to a fresh start; an explicit
+                # one reports it, since the caller expected that context.
+                _forget_session(cwd)
+                if auto:
+                    auto, resume, info = None, None, {}
+                    text = _claude_code_locked(prompt, cwd, model, cancel_event, None, info)
+                else:
+                    return (
+                        f"error: Claude Code has no session {resume_session} in {cwd}. "
+                        "Call claude_code again without resume_session to start fresh, "
+                        "with a prompt that stands on its own."
+                    )
     except CodingSlotCancelled:
         return "(cancelled)"
-    # A follow-up in the SAME session keeps everything the agent already read
-    # and did. Without this every follow-up (a "finish the last step", a redo
-    # after a stall) started a fresh session that re-read the brief and the
-    # project from scratch.
-    if session_out and text != "(cancelled)":
+
+    sid = info.get("session_id")
+    if sid:
+        _remember_session(cwd, sid)
+    if text == "(cancelled)":
+        return text
+    if auto:
+        text = (
+            f"[continued this folder's Claude Code session from {_ago(auto[1])}; it already "
+            "had that earlier work in context]\n\n" + text
+        )
+    if sid:
         text += (
-            f"\n\n[claude-code session {session_out[-1]}: to follow up on this same work, "
-            f'call claude_code again with resume_session="{session_out[-1]}" and the same '
-            "workspace; it continues with everything it already knows]"
+            f"\n\n[claude-code session {sid}: follow-ups in this folder within "
+            f"{_reuse_window_seconds() / 3600:g} h continue it automatically. Pass "
+            "fresh_session=true for unrelated work here.]"
         )
     return text
 
@@ -140,7 +269,7 @@ def _claude_code_locked(
     model: str | None = None,
     cancel_event=None,
     resume_session: str | None = None,
-    session_out: list | None = None,
+    info: dict | None = None,
 ) -> str:
     chosen_model = (model or "").strip() or _DEFAULT_MODEL
 
@@ -306,13 +435,15 @@ def _claude_code_locked(
         except json.JSONDecodeError:
             # non-JSON lines (e.g. a stderr warning) — keep as diagnostic
             last_raw = line
+            if info is not None and line.startswith("No conversation found with session ID"):
+                info["resume_missing"] = True
             continue
 
         etype = event.get("type")
-        if etype == "system" and event.get("subtype") == "init" and session_out is not None:
+        if etype == "system" and event.get("subtype") == "init" and info is not None:
             sid = event.get("session_id")
-            if isinstance(sid, str) and sid and sid not in session_out:
-                session_out.append(sid)
+            if isinstance(sid, str) and sid:
+                info["session_id"] = sid
         if etype == "system" and event.get("subtype") == "background_tasks_changed":
             tasks = event.get("tasks")
             pending_background[0] = len(tasks) if isinstance(tasks, list) else 0
@@ -407,7 +538,11 @@ register(
                 },
                 "resume_session": {
                     "type": "string",
-                    "description": "Continue an earlier Claude Code session instead of starting a new one. Every result ends with its session id; pass it here for any follow-up on the same work (finish a remaining step, fix what it reported, retry after it was stopped). It keeps everything it already read and did, so the prompt only needs the follow-up itself.",
+                    "description": "Continue a specific earlier Claude Code session (its id is at the end of every result). Usually unnecessary: a call in a project folder automatically continues that folder's session from the last 6 hours, keeping everything it already read and did, so the prompt only needs the new request.",
+                },
+                "fresh_session": {
+                    "type": "boolean",
+                    "description": "Start a clean session instead of continuing this folder's recent one. Use it only when the new request is unrelated to the recent work in that folder.",
                 },
             },
             "required": ["prompt"],
