@@ -187,3 +187,59 @@ def test_idle_timeout_is_shorter_than_the_old_flat_kill_would_have_needed():
     assert claude_code._IDLE_TIMEOUT_SECONDS < 900
     assert cursor_agent._MAX_TOTAL_SECONDS >= 900  # ceiling should be MORE forgiving than the old flat cap
     assert claude_code._MAX_TOTAL_SECONDS >= 900
+
+
+def test_claude_code_waiting_on_its_background_task_is_not_killed(monkeypatch):
+    """Real incidents (5 in two weeks, 15-65 min each): Claude Code backgrounded
+    a long render, ended its turn "waiting for the completion notification",
+    and printed nothing until the render finished. The idle check called that
+    stuck and killed it, and aanya redid the work in a fresh session. While the
+    stream says a background task is pending, silence is waiting, so the run
+    must survive and return the result the CLI produces when the task ends."""
+    lines = [
+        '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1"}]}',
+        '{"type":"result","subtype":"success","result":"Running in background; I\'ll report when it finishes.","is_error":false}',
+        '{"type":"system","subtype":"background_tasks_changed","tasks":[]}',
+        '{"type":"result","subtype":"success","result":"render finished, all checks pass","is_error":false}',
+    ]
+    _patch(
+        monkeypatch, claude_code, lines=lines, delays=[0.0, 0.0, 2.0, 0.0],
+        idle=0.6, total=10.0, hangs_after=False,
+    )
+    assert claude_code._claude_code("render the film") == "render finished, all checks pass"
+
+
+def test_claude_code_silence_after_background_task_ends_is_still_idle(monkeypatch):
+    """Once the background list is empty again, ordinary idle rules apply."""
+    lines = [
+        '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1"}]}',
+        '{"type":"system","subtype":"background_tasks_changed","tasks":[]}',
+    ]
+    _patch(monkeypatch, claude_code, lines=lines, delays=[0.0, 0.0], idle=0.6, total=10.0, hangs_after=True)
+    assert "produced no output for" in claude_code._claude_code("do something")
+
+
+def test_claude_code_reports_its_session_and_can_resume_it(monkeypatch):
+    """Follow-ups used to start a fresh session that re-read the brief and the
+    project. The result now names the session, and resume_session continues it."""
+    seen = {}
+
+    def fake_popen(argv, **kw):
+        seen["argv"] = argv
+        return _FakeProc(
+            ['{"type":"system","subtype":"init","session_id":"0f5eb927-aaaa-bbbb-cccc-123456789abc"}',
+             '{"type":"result","result":"done","is_error":false}'],
+            [0.0, 0.0], hangs_after=False,
+        )
+
+    monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(claude_code, "_resolve_workspace", lambda ws: (".", None))
+    out = claude_code._claude_code("build it")
+    assert out.startswith("done")
+    assert 'resume_session="0f5eb927-aaaa-bbbb-cccc-123456789abc"' in out
+    assert "--resume" not in seen["argv"]
+
+    claude_code._claude_code("finish the last step", resume_session="0f5eb927-aaaa-bbbb-cccc-123456789abc")
+    i = seen["argv"].index("--resume")
+    assert seen["argv"][i + 1] == "0f5eb927-aaaa-bbbb-cccc-123456789abc"
+    assert claude_code._claude_code("x", resume_session="; rm -rf /").startswith("error:")

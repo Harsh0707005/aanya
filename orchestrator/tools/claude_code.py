@@ -8,6 +8,7 @@ this is only for when the user explicitly asks for Claude Code.
 """
 
 import json
+import re
 import os
 import subprocess
 import sys
@@ -93,20 +94,44 @@ def _assistant_text(event: dict) -> str | None:
     return text or None
 
 
-def _claude_code(prompt: str, workspace: str | None = None, model: str | None = None, cancel_event=None) -> str:
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+
+def _claude_code(
+    prompt: str,
+    workspace: str | None = None,
+    model: str | None = None,
+    resume_session: str | None = None,
+    cancel_event=None,
+) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
         return err
+    resume = (resume_session or "").strip() or None
+    if resume and not _SESSION_ID_RE.match(resume):
+        return f"error: resume_session {resume_session!r} is not a Claude Code session id"
 
+    session_out: list[str] = []
     try:
         with acquire_coding_slot(
             tool_name="claude_code",
             prompt=prompt,
             cancel_event=cancel_event,
         ):
-            return _claude_code_locked(prompt, cwd, model, cancel_event)
+            text = _claude_code_locked(prompt, cwd, model, cancel_event, resume, session_out)
     except CodingSlotCancelled:
         return "(cancelled)"
+    # A follow-up in the SAME session keeps everything the agent already read
+    # and did. Without this every follow-up (a "finish the last step", a redo
+    # after a stall) started a fresh session that re-read the brief and the
+    # project from scratch.
+    if session_out and text != "(cancelled)":
+        text += (
+            f"\n\n[claude-code session {session_out[-1]}: to follow up on this same work, "
+            f'call claude_code again with resume_session="{session_out[-1]}" and the same '
+            "workspace; it continues with everything it already knows]"
+        )
+    return text
 
 
 def _claude_code_locked(
@@ -114,6 +139,8 @@ def _claude_code_locked(
     cwd: str,
     model: str | None = None,
     cancel_event=None,
+    resume_session: str | None = None,
+    session_out: list | None = None,
 ) -> str:
     chosen_model = (model or "").strip() or _DEFAULT_MODEL
 
@@ -137,6 +164,7 @@ def _claude_code_locked(
                 "stream-json",
                 "--verbose",
                 "--dangerously-skip-permissions",
+                *(["--resume", resume_session] if resume_session else []),
             ],
             cwd=cwd,
             env=env,
@@ -159,6 +187,13 @@ def _claude_code_locked(
     progress_events: deque[str] = deque(maxlen=_MAX_RECENT_LINES)
     extensions_used = [0]
     total_deadline = [_MAX_TOTAL_SECONDS]
+    # Background shell tasks Claude Code is waiting on (its stream reports them
+    # as `system/background_tasks_changed`). A long build or render often gets
+    # backgrounded, the agent ends its turn, and the CLI resumes it when the
+    # task finishes, with nothing printed in between. That silence is waiting,
+    # not a hang: before this, the idle check killed such runs (5 in two weeks,
+    # 15-65 min each) and aanya then paid for a fresh session to redo the work.
+    pending_background = [0]
 
     # Polling watchdog, not a one-shot Timer — see cursor_agent.py for the full
     # rationale (same pattern, mirrored here). It must react to THREE
@@ -180,6 +215,11 @@ def _claude_code_locked(
             elapsed = now - start
             hit_idle = idle_for >= _IDLE_TIMEOUT_SECONDS
             hit_total = elapsed >= total_deadline[0]
+            if hit_idle and not hit_total and pending_background[0] > 0:
+                # Waiting on its own background task: quiet by design. The
+                # absolute ceiling still applies.
+                last_activity[0] = now
+                continue
             if not (hit_idle or hit_total):
                 time.sleep(0.25)
                 continue
@@ -213,7 +253,13 @@ def _claude_code_locked(
                     recent_output="\n".join(recent_lines),
                     progress_events=list(progress_events),
                     extension_round=extensions_used[0],
-                    extra_notes=f"workspace={cwd}; model={chosen_model}",
+                    extra_notes=(
+                        f"workspace={cwd}; model={chosen_model}; "
+                        f"background tasks still running: {pending_background[0]} "
+                        "(Claude Code ends its turn while a background task runs and "
+                        "resumes when it finishes, so a turn that ended 'waiting for "
+                        "the notification' is normal while this is above 0)"
+                    ),
                 )
             )
             if last_activity[0] > activity_before:
@@ -263,6 +309,13 @@ def _claude_code_locked(
             continue
 
         etype = event.get("type")
+        if etype == "system" and event.get("subtype") == "init" and session_out is not None:
+            sid = event.get("session_id")
+            if isinstance(sid, str) and sid and sid not in session_out:
+                session_out.append(sid)
+        if etype == "system" and event.get("subtype") == "background_tasks_changed":
+            tasks = event.get("tasks")
+            pending_background[0] = len(tasks) if isinstance(tasks, list) else 0
         if etype == "assistant":
             desc = _describe(event)
             if desc:
@@ -351,6 +404,10 @@ register(
                 "model": {
                     "type": "string",
                     "description": "Which model Claude Code should run on. Defaults to claude-sonnet-5. ONLY set this when the user explicitly asks for a specific/different model (e.g. 'use opus', 'use claude-opus-4-8') — otherwise omit it and the default Sonnet 5 is used.",
+                },
+                "resume_session": {
+                    "type": "string",
+                    "description": "Continue an earlier Claude Code session instead of starting a new one. Every result ends with its session id; pass it here for any follow-up on the same work (finish a remaining step, fix what it reported, retry after it was stopped). It keeps everything it already read and did, so the prompt only needs the follow-up itself.",
                 },
             },
             "required": ["prompt"],
