@@ -2,6 +2,27 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.28": {
+      "title": "what's new in 1.0.28",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "pictures and videos in the chat",
+          "body": "aanya updated to 1.0.28. when she makes an image or a video, it now shows right under her reply instead of a file path.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "gallery",
+          "title": "click to see it big",
+          "body": "click any picture or video to open it full screen. use the arrow keys to move between them, and save the one you like. documents like pdfs still open in the side panel.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        }
+      ]
+    },
     "1.0.27": {
       "title": "what's new in 1.0.27",
       "steps": [

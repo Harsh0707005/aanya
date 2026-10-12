@@ -2,6 +2,36 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.28": {
+      "date": "2026-10-12",
+      "kind": "feature",
+      "notes": [
+        "images and videos aanya makes now show right in the chat, under her reply, instead of a file path",
+        "several at once are laid out as a gallery that fits their shape, so wide renders aren't cropped and phone screenshots sit side by side",
+        "videos play in place and stream, so a long one starts quickly and you can skip around",
+        "click any picture or video to see it full screen, move through them with the arrow keys, and save the one you want",
+        "pdfs and other documents still open in the side panel"
+      ],
+      "walkthrough": {
+        "title": "what's new in 1.0.28",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "pictures and videos in the chat",
+            "body": "aanya updated to 1.0.28. when she makes an image or a video, it now shows right under her reply instead of a file path.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "gallery",
+            "title": "click to see it big",
+            "body": "click any picture or video to open it full screen. use the arrow keys to move between them, and save the one you like. documents like pdfs still open in the side panel.",
+            "target": null,
+            "placement": "center"
+          }
+        ]
+      }
+    },
     "1.0.27": {
       "date": "2026-10-11",
       "kind": "feature",
