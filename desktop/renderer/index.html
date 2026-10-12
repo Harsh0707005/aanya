@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://logos.composio.dev; font-src 'self'; connect-src 'none'" />
+    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: aanya-media: https://logos.composio.dev; media-src aanya-media: blob:; font-src 'self'; connect-src 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>aanya</title>
   <link rel="stylesheet" href="styles.css" />
@@ -364,6 +364,7 @@
   <script src="markdown.js"></script>
   <script src="plain-words.js"></script>
   <script src="files-panel.js"></script>
+  <script src="media.js"></script>
   <script src="sidebars.js"></script>
   <script src="office.js"></script>
   <!-- Pure helpers, no DOM: connectors-apps.js (app paging, connect poller;

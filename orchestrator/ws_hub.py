@@ -316,6 +316,11 @@ def task_event(kind: str, task: Any, detail: str = "") -> dict:
         event["conversation_id"] = str(cid)
     if kind == "done":
         event["result"] = getattr(task, "result", None)
+    # Images/videos the worker produced, so the chat can show them as soon as
+    # it finishes. Only present when there are some.
+    files = getattr(task, "attachments", None)
+    if kind in ("done", "failed", "cancelled") and files:
+        event["attachments"] = list(files)
     elif kind == "failed":
         event["error"] = getattr(task, "error", None)
     elif kind == "cancelled":

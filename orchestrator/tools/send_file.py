@@ -46,7 +46,10 @@ register(
             "something run_shell/terminal/cursor_agent just wrote) — this tool only attaches "
             "an existing file, it doesn't create content itself. Works from both the "
             "foreground and a background task; multiple calls in one turn attach multiple "
-            "files. Max 25 MB per file."
+            "files. Max 25 MB per file (videos and audio up to 1 GB). Images and videos "
+            "made during this turn don't need it: name the file's full path in your answer "
+            "(or create it with grok_image/grok_video) and it is shown in the chat "
+            "automatically, so there's no need to also read the path out to the user."
         ),
         parameters={
             "type": "object",

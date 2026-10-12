@@ -441,10 +441,12 @@ function testRendererUsesTheSameModule() {
   // The CSP is EXACTLY this one: no frame-src / object-src (so no
   // <iframe>/<embed>/<object> at all), no inline script, and the only remote
   // origin is Composio's logo host, for app logos in Connectors (img-src only).
+  // aanya-media: is the app's own scheme for images/videos aanya sends back
+  // (desktop/lib/media-protocol.js), the only thing <video> may load.
   const csp = html.match(/Content-Security-Policy"\s+content="([^"]+)"/)[1];
   assert.strictEqual(
     csp,
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://logos.composio.dev; font-src 'self'; connect-src 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: aanya-media: https://logos.composio.dev; media-src aanya-media: blob:; font-src 'self'; connect-src 'none'",
     'CSP unchanged',
   );
   pass('renderer loads the same lib modules (UMD), CSP unchanged');

@@ -20,6 +20,7 @@ from .system_prompt import datetime_block, load_stable_system_prompt, load_syste
 from .tasks.runner import MANAGER_ONLY_TOOLS
 from .tools import all_schemas, execute, load_tools
 from .tools.registry import families as tool_families
+from .tools.registry import media_output as tool_media_output
 from .tools.registry import parallel_safe as tool_parallel_safe
 from .turn_limit_inspector import (
     DEFAULT_EXTENSION_TURNS,
@@ -1341,6 +1342,11 @@ def _run_loop(
             return "(cancelled)"
 
         if not response.tool_calls:
+            # Images/videos this turn made and the answer names are shown in
+            # the chat itself rather than as a bare path.
+            from . import outbound_files as _outbound_files
+
+            _outbound_files.attach_media_paths(response.content or "")
             exchange_id = log_exchange(
                 provider=provider_name,
                 model=response.model,
@@ -1482,6 +1488,10 @@ def _run_loop(
                     "full_args": json.dumps(call.arguments, default=str)[:_FULL_ARGS_CHARS],
                 })
                 _note_attempt(attempts, call.name, call.arguments, _status_word, result)
+                if _status_word == "ok" and tool_media_output(call.name):
+                    from . import outbound_files as _outbound_files
+
+                    _outbound_files.attach_media_paths(result)
             # A tool call can fail (unknown tool, bad args, a raised exception —
             # execute() turns all of these into a string starting "error:" or
             # "refused:") without raising, so "tool X done" was printed even on

@@ -23,6 +23,9 @@ class Tool:
     # auto-discovered and can be machine-generated at runtime, so the core
     # cannot know their names in advance.
     parallel_safe: bool = True
+    # The tool produces images or videos (a generator). Paths in its result are
+    # attached to the chat turn so the user sees the media, not a file path.
+    media_output: bool = False
     # Optional group name for tools that are DESIGNED TO BE USED TOGETHER —
     # e.g. every tool mounted from one MCP server (a browser session: navigate,
     # snapshot, click, type, select, upload...). Tool disclosure treats a family

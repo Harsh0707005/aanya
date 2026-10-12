@@ -26,6 +26,8 @@ import contextvars
 import mimetypes
 import os
 import re
+import shutil
+import time
 import uuid
 from pathlib import Path
 
@@ -33,12 +35,18 @@ from . import file_access
 
 _OUTBOUND_ROOT = Path.home() / ".aanya" / "outbound"
 _MAX_FILE_BYTES = 25 * 1024 * 1024  # matches attachments.py's upload cap
+# Video and audio are streamed to the chat (the endpoint honours Range), so a
+# rendered film is allowed far past the document cap.
+_MAX_MEDIA_BYTES = 1024 * 1024 * 1024
 
 _EXT_TYPES = {
     ".txt": "text/plain", ".md": "text/markdown", ".json": "application/json",
     ".csv": "text/csv", ".pdf": "application/pdf", ".png": "image/png",
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
     ".webp": "image/webp", ".svg": "image/svg+xml", ".zip": "application/zip",
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+    ".webm": "video/webm", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -53,8 +61,15 @@ _current_key: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+# run key -> wall-clock start, and the source paths already attached this run.
+_STARTED: dict[str, float] = {}
+_SEEN: dict[str, set[str]] = {}
+
+
 def set_current(key: str | None) -> None:
     _current_key.set(key)
+    if key is not None:
+        _STARTED.setdefault(key, time.time())
 
 
 def outbound_dir() -> Path:
@@ -92,9 +107,11 @@ def save_outbound(src_path: str, filename: str | None = None) -> dict:
     size = resolved.stat().st_size
     if size == 0:
         raise OutboundFileError(f"file is empty: {src_path!r}")
-    if size > _MAX_FILE_BYTES:
+    is_media = guess_content_type(resolved.name).startswith(("video/", "audio/"))
+    cap = _MAX_MEDIA_BYTES if is_media else _MAX_FILE_BYTES
+    if size > cap:
         raise OutboundFileError(
-            f"file too large ({size:,} bytes, max {_MAX_FILE_BYTES // (1024 * 1024)} MB): {src_path!r}"
+            f"file too large ({size:,} bytes, max {cap // (1024 * 1024)} MB): {src_path!r}"
         )
 
     safe = _safe_filename(filename or resolved.name)
@@ -104,7 +121,12 @@ def save_outbound(src_path: str, filename: str | None = None) -> dict:
     root = outbound_dir()
     root.mkdir(parents=True, exist_ok=True)
     dest = root / dest_name
-    dest.write_bytes(resolved.read_bytes())
+    # A hard link costs nothing for a large render on the same volume; the
+    # source can still be edited later because the store keeps its own name.
+    try:
+        os.link(resolved, dest)
+    except OSError:
+        shutil.copyfile(resolved, dest)
 
     meta = {
         "id": file_id,
@@ -115,6 +137,8 @@ def save_outbound(src_path: str, filename: str | None = None) -> dict:
     key = _current_key.get()
     if key is not None:
         _FILES.setdefault(key, []).append(meta)
+        # So naming the same file in the answer doesn't attach it twice.
+        _SEEN.setdefault(key, set()).add(str(resolved))
     return meta
 
 
@@ -128,6 +152,50 @@ def pending(key: str | None = None) -> list[dict]:
 
 def clear(key: str) -> None:
     _FILES.pop(key, None)
+    _STARTED.pop(key, None)
+    _SEEN.pop(key, None)
+
+
+# Images and videos named in text (a generator's result, or the final answer)
+# are attached so the chat shows them instead of a path.
+_MEDIA_EXTS = ("png", "jpg", "jpeg", "gif", "webp", "mp4", "m4v", "mov", "webm")
+_MEDIA_PATH_RE = re.compile(
+    r"(?<![\w/])((?:~|/)[^\s`'\"<>()\[\]{}|]+\.(?:" + "|".join(_MEDIA_EXTS) + r"))(?![\w])",
+    re.IGNORECASE,
+)
+_MAX_AUTO_PER_RUN = 12
+_MTIME_SLACK_SECONDS = 5.0
+
+
+def attach_media_paths(text: str, *, key: str | None = None) -> list[dict]:
+    """Attach the image/video files named in `text` that were created or
+    changed during this run. Older files are left alone (a path to an earlier
+    render is a reference, not output), as are files already attached this
+    run. Never raises."""
+    if key is None:
+        key = _current_key.get()
+    if key is None or not text:
+        return []
+    started = _STARTED.get(key)
+    seen = _SEEN.setdefault(key, set())
+    added: list[dict] = []
+    for raw in _MEDIA_PATH_RE.findall(text):
+        if len(seen) >= _MAX_AUTO_PER_RUN:
+            break
+        candidate = raw.rstrip(".,;:")
+        try:
+            path = Path(candidate).expanduser().resolve()
+            if not path.is_file() or str(path) in seen:
+                continue
+            if path.is_relative_to(outbound_dir().resolve()):
+                continue
+            if started is not None and path.stat().st_mtime < started - _MTIME_SLACK_SECONDS:
+                continue
+            seen.add(str(path))
+            added.append(save_outbound(str(path)))
+        except (OSError, OutboundFileError, ValueError):
+            continue
+    return added
 
 
 def resolve(file_id: str) -> Path | None:

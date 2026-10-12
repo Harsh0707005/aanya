@@ -12,6 +12,7 @@ const {
   powerMonitor,
   globalShortcut,
   systemPreferences,
+  protocol,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -25,6 +26,11 @@ const { installLearnMode } = require('./lib/learn-window');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
+const mediaProtocol = require('./lib/media-protocol');
+
+// Inline images/videos in the chat stream through aanya-media:// (see the
+// module). Schemes must be declared privileged before the app is ready.
+mediaProtocol.registerMediaScheme(protocol);
 const { createLogStream } = require('./lib/logs');
 const { createWsClient } = require('./lib/wsclient');
 const sessionStore = require('./lib/session');
@@ -1830,6 +1836,13 @@ function registerProtocolClient() {
 
 app.whenReady().then(async () => {
   app.setName('aanya');
+  protocol.handle(mediaProtocol.SCHEME, mediaProtocol.createMediaHandler({
+    baseUrl: () => api.baseUrl(),
+    token: () => api.token(),
+    onAuthFailed: () => {
+      if (authManager && authManager.status().mode === 'session') handleSessionExpired();
+    },
+  }));
   registerProtocolClient();
   ensureSettings();
   clearOpenTemp();

@@ -509,6 +509,7 @@ register(
             "required": ["prompt"],
         },
         handler=_grok_video,
+        media_output=True,
         parallel_safe=False,  # one long generation; don't fan out several at once
     )
 )

@@ -110,6 +110,8 @@ class Task:
     # True if a severe concern was handed back to aanya and the result was
     # re-checked (fixed or defended) before being reported.
     rechecked: bool = False
+    # Files the worker's run attached (outbound_files), filled when it ends.
+    attachments: list = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None
@@ -158,6 +160,7 @@ class Task:
             "elapsed_seconds": round(self.elapsed_seconds(), 1),
             "result": self.result,
             "error": self.error,
+            "attachments": list(self.attachments),
             # Most recent activity message, or None if nothing's been posted
             # yet (e.g. still queued, or a task that made no tool calls).
             "current_step": self.activity[-1]["message"] if self.activity else None,

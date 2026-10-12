@@ -416,6 +416,8 @@ def _surface_undelivered(task: Task) -> str:
 def _emit_terminal(kind: str, task: Task, source: str | None = None, conversation_id: str | None = None) -> None:
     """Emit a terminal event, attaching undelivered-thought detail only when
     there actually are undelivered thoughts (no payload change otherwise)."""
+    if source and not task.attachments:
+        task.attachments = _worker_attachments(source, conversation_id)
     detail = _surface_undelivered(task)
     if detail:
         _emit(kind, task, detail)
@@ -423,6 +425,21 @@ def _emit_terminal(kind: str, task: Task, source: str | None = None, conversatio
         _emit(kind, task)
     if source:
         _persist_pwa_trail(task, source, conversation_id)
+
+
+def _worker_attachments(source: str, conversation_id: str | None) -> list:
+    """The files (images, videos, documents) the worker's run attached, read
+    from its own exchange. Best-effort: empty on any problem."""
+    try:
+        from ..logging_store import get_exchange_trace, latest_worker_exchange_id_for_source
+
+        eid = latest_worker_exchange_id_for_source(source, conversation_id)
+        if not eid:
+            return []
+        files = (get_exchange_trace(eid) or {}).get("attachments") or []
+        return [f for f in files if isinstance(f, dict) and f.get("id")]
+    except Exception:
+        return []
 
 
 _TERMINAL_STATUSES = frozenset(
@@ -633,6 +650,8 @@ def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> 
         "elapsed_seconds": _task_elapsed_seconds(task),
         "activity": activity_entries,
     }
+    if task.attachments:
+        task_payload["attachments"] = list(task.attachments)
     patch = {"tasks": [task_payload]}
     if activity_entries:
         patch["activity"] = activity_entries

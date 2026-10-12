@@ -48,6 +48,13 @@ def parallel_safe(name: str) -> bool:
     return True if tool is None else tool.parallel_safe
 
 
+def media_output(name: str) -> bool:
+    """Whether `name` generates images/videos whose paths should be attached
+    to the chat turn (see Tool.media_output)."""
+    tool = _REGISTRY.get(name)
+    return bool(tool and tool.media_output)
+
+
 def _validate_arguments(name: str, tool: Tool, arguments: dict) -> str | None:
     """Reject a call whose arguments don't match the tool's declared schema,
     returning a corrective error (or None if valid). This is the hard guarantee

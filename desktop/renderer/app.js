@@ -2173,7 +2173,7 @@
     }
 
     if (m.attachments && m.attachments.length) {
-      asst.appendChild(attachChips(m.attachments, 'assistant'));
+      addFiles(asst, m.attachments);
     }
     asst.appendChild(assistantTime(m.created_at));
 
@@ -2259,6 +2259,43 @@
       row.appendChild(chip);
     }
     return row;
+  }
+
+  /**
+   * Files aanya sent back on this message. Images and videos are shown in the
+   * chat itself as a gallery under the answer; documents (PDFs etc.) keep
+   * their chips and open in the side panel. Safe to call repeatedly (an
+   * answer, then each background task that finishes): ids are de-duplicated
+   * and the block is redrawn in place.
+   */
+  function addFiles(asst, list) {
+    if (!asst || !Array.isArray(list) || !list.length) return;
+    asst._files = asst._files || [];
+    const seen = new Set(asst._files.map((f) => f.id));
+    let changed = false;
+    for (const f of list) {
+      if (f && f.id && !seen.has(f.id)) {
+        asst._files.push(f);
+        seen.add(f.id);
+        changed = true;
+      }
+    }
+    if (!changed && asst._filesEl) return;
+    const { media, docs } = window.AanyaMedia.split(asst._files);
+    const box = document.createElement('div');
+    box.className = 'msg-files';
+    if (media.length) box.appendChild(window.AanyaMedia.gallery(media));
+    if (docs.length) box.appendChild(attachChips(docs, 'assistant'));
+    if (asst._filesEl) {
+      asst._filesEl.replaceWith(box);
+    } else if (asst._answerEl && asst._answerEl.parentNode === asst) {
+      asst._answerEl.after(box);
+    } else {
+      const time = asst.querySelector(':scope > .asst-time');
+      if (time) asst.insertBefore(box, time);
+      else asst.appendChild(box);
+    }
+    asst._filesEl = box;
   }
 
   function formatSize(n) {
@@ -2862,6 +2899,9 @@
     if (event.type === 'answer') {
       stream.answered = true;
       const answer = event.answer || '';
+      if (asst && Array.isArray(event.attachments) && event.attachments.length) {
+        addFiles(asst, event.attachments);
+      }
       // If this turn already owns background workers, prefer the live digest
       // over the manager's one-shot ack ("3 workers on it") so the bubble
       // keeps updating as those workers finish.
@@ -4362,6 +4402,11 @@
   function updateTaskChip(asst, event) {
     // Belt-and-braces: no path may attach a monitor/scheduled run to a message.
     if (isMonitorSourced(event)) return;
+    // Images/videos a background worker made appear on the message that
+    // dispatched it the moment it finishes.
+    if (Array.isArray(event.attachments) && event.attachments.length) {
+      addFiles(asst, event.attachments);
+    }
     const id = normalizeTaskId(event.task_id || event.id);
     if (!id) return;
     const prev = asst._tasks.get(id) || {};

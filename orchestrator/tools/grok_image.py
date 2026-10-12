@@ -412,5 +412,6 @@ register(
             "required": ["prompt"],
         },
         handler=_grok_image,
+        media_output=True,
     )
 )
