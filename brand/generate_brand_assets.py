@@ -334,7 +334,11 @@ def compose_svg(ms: dict, *, tile: bool, ink_hex: str, tight: bool = False,
         m |= _dilate(ms["disc"], 3)
         x0, y0, x1, y1 = _tight(ms["stroke"].astype(float), m.astype(float))
         vx, vy, vw, vh = x0, y0, x1 - x0, y1 - y0
+        # The body is moved to the origin here, so the viewBox starts at 0 0.
+        # (It used to keep vx vy too, which shifted the art twice and cut off
+        # the dot and the start of the branches.)
         body = f'<g transform="translate({-vx} {-vy})">{body}</g>'
+        vx, vy = 0, 0
     else:
         vx, vy, vw, vh = 0, 0, CANVAS, CANVAS
 
