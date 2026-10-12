@@ -38,6 +38,37 @@ async function failure(api, path = '/x') {
 }
 
 async function main() {
+  // A request sent with the old token that comes back 401 after a new sign-in
+  // is retried with the new token; it must not flag the new session as failed.
+  {
+    const settings = { serverUrl: 'https://example.test', token: 'old' };
+    const authState = createAuthState();
+    const seen = [];
+    const api = createApiClient({
+      getSettings: () => settings,
+      authState,
+      fetchImpl: async (_url, init) => {
+        seen.push(init.headers.Authorization);
+        if (init.headers.Authorization === 'Bearer old') {
+          settings.token = 'new'; // the sign-in finished while this was in flight
+          return fakeResponse(401, { detail: 'unauthorized' });
+        }
+        return fakeResponse(200, { ok: true });
+      },
+    });
+    const res = await api.request({ method: 'GET', path: '/conversations' });
+    assert.deepStrictEqual(res.data, { ok: true });
+    assert.deepStrictEqual(seen, ['Bearer old', 'Bearer new']);
+    assert.strictEqual(authState.status, 'ok');
+  }
+  // A 401 for the token that is still current really is an expired sign-in.
+  {
+    const { api, authState } = client(fakeResponse(401, { detail: 'unauthorized' }));
+    const e = await failure(api);
+    assert.strictEqual(e.kind, 'auth');
+    assert.strictEqual(authState.status, 'auth-failed');
+  }
+
   // A 400 / 409 sentence from aanya's own routes reaches the screen as written;
   // machine-looking detail still becomes the plain generic line.
   {

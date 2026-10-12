@@ -42,12 +42,20 @@ _schema_ready = False
 _schema_lock = threading.Lock()
 _SCHEMA_LOCK_KEY = 727001  # shared with every self-migrating module (see conversations.py)
 
+# Rows this process is answering right now (added by begin, removed by end).
+# This, not the in-flight counter, decides whether our own row is live: the
+# counter drops entries after 45 minutes, which made a long turn that was
+# still running show up as "interrupted" until it finished.
+_LIVE_IDS: set[int] = set()
+_live_lock = threading.Lock()
+
 
 def _connect():
     dsn = os.environ.get("DATABASE_URL")
     if not dsn or psycopg is None:
         return None
     global _schema_ready
+    conn = None
     try:
         conn = db.connect(dsn, connect_timeout=5)
         if not _schema_ready:
@@ -62,11 +70,19 @@ def _connect():
         return conn
     except Exception as exc:
         print(f"[pending_turns] warning: store unavailable: {exc}", file=sys.stderr)
+        if conn is not None:
+            try:
+                conn.close()  # pooled in production: an unclosed one is lost for good
+            except Exception:
+                pass
         return None
 
 
-def _alive(pid: int, conversation_id: str) -> bool:
+def _alive(pid: int, conversation_id: str, row_id: int | None = None) -> bool:
     if pid == os.getpid():
+        if row_id is not None:
+            with _live_lock:
+                return row_id in _LIVE_IDS
         from . import inflight
 
         return inflight.is_processing(conversation_id)
@@ -96,7 +112,11 @@ def begin(conversation_id, query: str) -> int | None:
             )
             row = cur.fetchone()
         conn.commit()
-        return int(row[0]) if row else None
+        if not row:
+            return None
+        with _live_lock:
+            _LIVE_IDS.add(int(row[0]))
+        return int(row[0])
     except Exception as exc:
         print(f"[pending_turns] warning: begin failed: {exc}", file=sys.stderr)
         return None
@@ -108,6 +128,8 @@ def end(pending_id: int | None) -> None:
     """The run finished (answered, failed or cancelled) — the exchange row now carries the turn."""
     if not pending_id:
         return
+    with _live_lock:
+        _LIVE_IDS.discard(int(pending_id))
     conn = _connect()
     if conn is None:
         return
@@ -123,6 +145,15 @@ def end(pending_id: int | None) -> None:
 
 def interrupted(conversation_id) -> list[dict]:
     """Turns for this conversation whose owning process is gone — sent, never answered."""
+    return _rows(conversation_id, live=False)
+
+
+def live(conversation_id) -> list[dict]:
+    """Turns for this conversation that are being answered right now."""
+    return _rows(conversation_id, live=True)
+
+
+def _rows(conversation_id, *, live: bool) -> list[dict]:
     if not conversation_id:
         return []
     conn = _connect()
@@ -141,7 +172,7 @@ def interrupted(conversation_id) -> list[dict]:
         return [
             {"id": r[0], "query": r[1], "pid": r[2], "started_at": r[3]}
             for r in rows
-            if not _alive(int(r[2]), str(conversation_id))
+            if _alive(int(r[2]), str(conversation_id), int(r[0])) == live
         ]
     except Exception as exc:
         print(f"[pending_turns] warning: read failed: {exc}", file=sys.stderr)

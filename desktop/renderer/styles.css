@@ -2508,18 +2508,16 @@ kbd {
 .signin-notice .notice-btn:hover { background: var(--panel-2); }
 .signin-notice .notice-btn[hidden] { display: none; }
 
-/* Bottom dock on the signed-out screen: anonymous profile + update + tools */
+/* Signed-out screen: theme switch (and update, when ready) in the top right,
+   level with the window buttons. Nothing else around the form. */
 .signin-dock {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  top: 8px;
+  right: 12px;
   z-index: 2;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px 12px;
+  gap: 6px;
   -webkit-app-region: no-drag;
 }
 .dock-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -3661,3 +3659,6 @@ body:not(.dev-mode) .status-pill {
   .media-tile:hover .media-el { transform: none; }
   .is-loading { animation: none; }
 }
+
+/* A turn still being answered on the server, shown from history. */
+.thoughts.pending-turn .thoughts-plain { display: flex; }

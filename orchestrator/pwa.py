@@ -165,7 +165,7 @@ def delete_conversation(conversation_id: str) -> dict:
 
 
 @router.get("/conversations/{conversation_id}/messages")
-def get_conversation_messages(conversation_id: str) -> dict:
+def get_conversation_messages(conversation_id: str, include_pending: bool = False) -> dict:
     # Ownership check FIRST. conversation_exchanges() reads the raw exchange
     # log by conversation id alone (the `exchanges` table has no user_id and
     # the query has no scope clause), so without this any authenticated user
@@ -200,6 +200,21 @@ def get_conversation_messages(conversation_id: str) -> dict:
             "steps": [],
             "tasks": [],
         })
+    # The turn being answered right now (no exchange row until it finishes).
+    # Opt-in: a client that asks can keep showing the question and the live
+    # reply when it reopens the conversation mid-turn; older clients would
+    # render it as an empty answer.
+    if include_pending:
+        for turn in pending_turns.live(conversation_id):
+            messages.append({
+                "id": f"pending-{turn['id']}",
+                "query": turn["query"],
+                "response": "",
+                "created_at": _iso(turn.get("started_at")),
+                "pending": True,
+                "steps": [],
+                "tasks": [],
+            })
     return {
         "messages": messages,
         "processing": inflight.is_processing(conversation_id),

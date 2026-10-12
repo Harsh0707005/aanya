@@ -157,7 +157,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
     }
   }
 
-  async function request({ method, path, query, body, signal, auth = true }) {
+  async function request({ method, path, query, body, signal, auth = true, _retried = false }) {
     if (!method || typeof method !== 'string') {
       throw new ApiError({ kind: 'http', message: 'method required', raw: 'bad-payload' });
     }
@@ -176,10 +176,8 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
     }
 
     const headers = { Accept: 'application/json' };
-    if (auth) {
-      const t = token();
-      if (t) headers.Authorization = `Bearer ${t}`;
-    }
+    const sentToken = auth ? token() : '';
+    if (sentToken) headers.Authorization = `Bearer ${sentToken}`;
     const init = { method: method.toUpperCase(), headers, signal };
     if (body !== undefined && body !== null) {
       headers['Content-Type'] = 'application/json';
@@ -213,6 +211,13 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
     // means the session is gone. Any other 403 is a policy refusal ("you
     // can't do that") and must never sign the person out.
     if (res.status === 401 || (res.status === 403 && authHeader === 'invalid')) {
+      // A request sent before a sign-in (with the old or no token) can come
+      // back 401 after the new session is in place. That is not the new
+      // session expiring: retry once with the current token instead of
+      // flagging the new sign-in as failed and clearing it.
+      if (auth && !_retried && token() && token() !== sentToken) {
+        return request({ method, path, query, body, signal, auth, _retried: true });
+      }
       markAuthFailed();
       const raw = (data && (data.error || data.detail)) || text || res.statusText;
       throw new ApiError({

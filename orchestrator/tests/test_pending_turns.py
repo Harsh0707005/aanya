@@ -73,16 +73,46 @@ def test_live_turn_from_this_process_is_not_interrupted(client, conv):
         assert r.json()["messages"] == [] and r.json()["processing"] is True
     finally:
         inflight.end(conv)
-    # once this process no longer counts the conversation in flight, its own
-    # leftover row is a leak and reads as interrupted
-    assert [t["id"] for t in pending_turns.interrupted(conv)] == [pid]
-    pending_turns.end(pid)
+    # Still being answered (end() not called yet), even though the in-flight
+    # counter no longer has it: the counter drops entries after 45 minutes,
+    # and a long turn used to show as "interrupted" while it was running.
     assert pending_turns.interrupted(conv) == []
+    assert [t["id"] for t in pending_turns.live(conv)] == [pid]
+    pending_turns.end(pid)
+    assert pending_turns.interrupted(conv) == [] and pending_turns.live(conv) == []
+
+
+def test_own_pid_row_not_begun_by_this_process_is_interrupted(conv):
+    """A row with our pid that this process never began (pid reuse after a
+    crash) is not live work."""
+    conn = pending_turns._connect()
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO pending_turns (conversation_id, query, pid) VALUES (%s, %s, %s) RETURNING id",
+                    (conv, "left over", os.getpid()))
+        rid = cur.fetchone()[0]
+    conn.commit()
+    conn.close()
+    assert [t["id"] for t in pending_turns.interrupted(conv)] == [rid]
+
+
+def test_messages_include_the_running_turn_only_when_asked(client, conv):
+    tc, _ = client
+    pid = pending_turns.begin(conv, "build the gallery")
+    try:
+        plain = tc.get(f"/conversations/{conv}/messages", headers=GOOD).json()["messages"]
+        assert plain == []
+        msgs = tc.get(f"/conversations/{conv}/messages?include_pending=1", headers=GOOD).json()["messages"]
+        assert len(msgs) == 1 and msgs[0]["pending"] is True
+        assert msgs[0]["query"] == "build the gallery" and msgs[0]["response"] == ""
+        assert "interrupted" not in msgs[0]
+    finally:
+        pending_turns.end(pid)
 
 
 def test_begin_end_round_trip_and_clear_stale(conv):
     pid = pending_turns.begin(conv, "q")
-    assert pid and pending_turns.interrupted(conv)   # own pid, nothing in flight → interrupted
+    assert pid and pending_turns.interrupted(conv) == []   # begun here → live until end()
+    assert [t["id"] for t in pending_turns.live(conv)] == [pid]
     pending_turns.end(pid)
     assert pending_turns.interrupted(conv) == []
     _seed_dead(conv); _seed_dead(conv)

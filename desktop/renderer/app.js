@@ -104,6 +104,14 @@
         raw = p.raw || raw;
       } catch { /* keep message */ }
     }
+    // An error that crossed the IPC boundary unwrapped arrives as
+    // "Error invoking remote method 'api:request': ApiError: <message>".
+    // Never show that prefix to a person.
+    if (typeof message === 'string') {
+      message = message
+        .replace(/^Error invoking remote method '[^']*':\s*/, '')
+        .replace(/^[A-Za-z]*Error:\s*/, '');
+    }
     if (!kind) {
       kind = /sign-in expired/i.test(message) ? 'auth'
         : /Can't reach|Couldn.t reach|unreachable|fetch failed/i.test(message) ? 'unreachable'
@@ -197,6 +205,8 @@
     // or the network is down) or legacy → enter the app. The list and message
     // area then tell the truth about the connection (computeConnState()).
     state.authRejected = false; // fresh sign-in / successful retry
+    // A "sign-in expired" notice from before this sign-in is stale now.
+    if ($('#top-banner').dataset.kind === 'auth') hideBanner();
     await bootApp();
   }
 
@@ -308,7 +318,8 @@
       const auth = await window.aanya.authRetry();
       await applyAuthStatus(auth);
     });
-    $('#signin-open-settings').addEventListener('click', () => openSettings());
+    const signinSettings = $('#signin-open-settings');
+    if (signinSettings) signinSettings.addEventListener('click', () => openSettings());
     $('#signin-theme').addEventListener('click', (e) => {
       e.stopPropagation();
       toggleTheme();
@@ -1846,7 +1857,7 @@
       ? state.conversations.find((x) => x.id === state.currentId)
       : null;
     $('#chat-title').textContent = (opened && opened.title) || 'aanya';
-    $('#processing-label').classList.remove('show');
+    if (!(state.currentId && hasLiveStream(state.currentId))) $('#processing-label').classList.remove('show');
     const inner = $('#messages-inner');
     inner.innerHTML = '';
     const empty = document.createElement('div');
@@ -1910,13 +1921,16 @@
       inner.appendChild(sk);
     }
     try {
-      const data = await api('GET', `/conversations/${id}/messages`);
+      const data = await api('GET', `/conversations/${id}/messages`, { query: { include_pending: 1 } });
       // The user may have switched to a DIFFERENT conversation while this
       // fetch was in flight (two clicks in quick succession can resolve out
       // of order over the network) — rendering a stale response now would
       // paste this conversation's history into whatever is on screen next.
       if (state.viewToken !== requestToken || state.currentId !== id) return;
-      state.messages = data.messages || [];
+      // A turn this window is streaming right now is drawn from its own live
+      // element (restored below), so the server's copy of it is dropped.
+      const liveHere = hasLiveStream(id);
+      state.messages = (data.messages || []).filter((m) => !(m.pending && liveHere));
       setAuthRejected(false);
       state.processing = !!data.processing && computeConnState() === 'ok';
       $('#processing-label').classList.toggle('show', state.processing);
@@ -1971,8 +1985,9 @@
         });
       }
       renderTasks();
-      _reattachLiveStreams(id);
+      _restoreLiveExchanges(id);
       _reattachLiveTasks(id);
+      if (!liveHere && state.messages.some((m) => m.pending)) watchPendingTurn(id, requestToken);
       // Reconcile against the live task list: a fromHistory 'running' phantom
       // or a leaked server processing flag must not keep the header lit when
       // nothing is actually running for this conversation.
@@ -1997,25 +2012,51 @@
     }
   }
 
-  function _reattachLiveStreams(conversationId) {
-    // A stream's `messageEl` was captured against whatever DOM existed at
-    // send time; loadMessages() just rebuilt #messages-inner from scratch
-    // (a fresh fetch, not a diff), so a still-open stream for THIS
-    // conversation needs to be repointed at the freshly-hydrated element —
-    // otherwise its remaining live updates (thought steps, task chips, the
-    // eventual answer) keep landing on a node that fell out of the DOM when
-    // we switched away and back, and reopening the conversation would look
-    // "stuck" until the next full reload. Only one un-answered stream is
-    // ever live per conversation (sending is disabled while one is), so the
-    // most recent assistant bubble is unambiguously the right target.
-    const assistants = $$('.msg-assistant');
-    if (!assistants.length) return;
-    const last = assistants[assistants.length - 1];
+  function hasLiveStream(conversationId) {
+    return [...state.streams.values()].some((x) => x.conversationId === conversationId && !x.answered);
+  }
+
+  /**
+   * loadMessages() rebuilds #messages-inner from saved history, and the turn
+   * still being answered has no saved row yet. Put each live turn's own
+   * element (question + live reply, kept on the stream since sendMessage)
+   * back at the end, so its steps, chips and answer keep landing where the
+   * person sees them. This used to repoint the stream at "the last assistant
+   * bubble", which is the PREVIOUS, finished reply: the live answer then
+   * overwrote it, or with no history at all the chat showed as empty.
+   */
+  function _restoreLiveExchanges(conversationId) {
+    const inner = $('#messages-inner');
+    let restored = false;
     for (const stream of state.streams.values()) {
-      if (stream.conversationId === conversationId && !stream.answered) {
-        stream.messageEl = last;
-      }
+      if (stream.conversationId !== conversationId || stream.answered || !stream.exchangeEl) continue;
+      const empty = inner.querySelector('.empty-state');
+      if (empty) empty.remove();
+      inner.appendChild(stream.exchangeEl);
+      restored = true;
     }
+    if (restored) {
+      state.processing = computeConnState() === 'ok';
+      $('#processing-label').classList.toggle('show', state.processing);
+    }
+  }
+
+  /** A turn the server is answering that this window is not streaming (the
+   *  app restarted mid-turn): check back until it is saved, then redraw. */
+  function watchPendingTurn(id, token) {
+    setTimeout(async () => {
+      if (state.viewToken !== token || state.currentId !== id) return;
+      let data;
+      try {
+        data = await api('GET', `/conversations/${id}/messages`, { query: { include_pending: 1 } });
+      } catch {
+        watchPendingTurn(id, token);
+        return;
+      }
+      if (state.viewToken !== token || state.currentId !== id) return;
+      if ((data.messages || []).some((m) => m.pending)) watchPendingTurn(id, token);
+      else await loadMessages(id);
+    }, 6000);
   }
 
   function _reattachLiveTasks(id) {
@@ -2104,6 +2145,22 @@
 
     // A turn that was sent but never answered — the process died mid-reply
     // (see pending_turns.py). Show the user's text and offer to resend it.
+    // Being answered right now on the server, but not by a stream in this
+    // window (e.g. the app restarted mid-turn). watchPendingTurn() redraws
+    // the conversation once it is saved.
+    if (m.pending) {
+      const asst = document.createElement('div');
+      asst.className = 'msg msg-assistant';
+      asst.appendChild(assistantHead());
+      const busy = document.createElement('div');
+      busy.className = 'thoughts live pending-turn';
+      busy.innerHTML =
+        `<div class="thoughts-plain"><span class="spin"></span><span class="tp-text">Still working on this…</span></div>`;
+      asst.appendChild(busy);
+      wrap.appendChild(asst);
+      return wrap;
+    }
+
     if (m.interrupted) {
       const note = document.createElement('div');
       note.innerHTML = errorBubbleHtml('aanya was closed before this was answered.', { retry: false })
@@ -2754,9 +2811,14 @@
     const exchange = document.createElement('div');
     exchange.className = 'exchange';
     exchange.dataset.createdAt = new Date().toISOString();
-    if (onScreen) {
-      const empty = $('#messages-inner .empty-state');
-      if (empty) empty.remove();
+    // Built even when this send targets a conversation that is not on screen:
+    // the stream keeps this element, and reopening the conversation mid-turn
+    // puts it back (see _restoreLiveExchanges).
+    {
+      if (onScreen) {
+        const empty = $('#messages-inner .empty-state');
+        if (empty) empty.remove();
+      }
       const user = document.createElement('div');
       user.className = 'msg msg-user';
       user.innerHTML = `<div class="bubble"></div><div class="msg-meta"></div>`;
@@ -2797,8 +2859,8 @@
     asst._answerEl = ans;
     asst.appendChild(assistantTime());
 
+    exchange.appendChild(asst);
     if (onScreen) {
-      exchange.appendChild(asst);
       $('#messages-inner').appendChild(exchange);
       scrollToBottom(true);
       if (!override) {
@@ -2811,6 +2873,7 @@
     state.streams.set(requestId, {
       conversationId,
       messageEl: asst,
+      exchangeEl: exchange,
       answered: false,
       startedAt: Date.now(),
     });
