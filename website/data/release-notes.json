@@ -2,6 +2,18 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.30": {
+      "date": "2026-10-12",
+      "kind": "fix",
+      "notes": [
+        "aanya keeps you signed in through updates. after this one, macOS asks once more if aanya may use its saved key: choose always allow, and you won't be asked again",
+        "signing in no longer leaves a \"sign-in expired\" message behind",
+        "the sign-in screen is just the form now, with the light and dark switch in the top right",
+        "switching away from a conversation while aanya is working and coming back keeps your question and her live reply where they were",
+        "long tasks no longer show as \"aanya was closed before this was answered\" while she is still working"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.29": {
       "date": "2026-10-12",
       "kind": "fix",
