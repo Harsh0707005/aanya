@@ -3621,7 +3621,9 @@ body:not(.dev-mode) .status-pill {
   opacity: 0; transition: opacity .18s var(--ease);
 }
 .media-lightbox.is-open { opacity: 1; }
-.mlb-bar { display: flex; align-items: center; gap: 12px; padding: 14px 18px; color: rgba(255, 250, 240, .86); font-size: 13px; -webkit-app-region: no-drag; }
+/* Left padding clears the macOS window buttons, which stay drawn on top of
+   the page (hidden-inset title bar). */
+.mlb-bar { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 16px 0 92px; color: rgba(255, 250, 240, .86); font-size: 13px; -webkit-app-region: no-drag; }
 .mlb-count { font-variant-numeric: tabular-nums; color: rgba(255, 250, 240, .55); }
 .mlb-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mlb-btn {
@@ -3631,8 +3633,16 @@ body:not(.dev-mode) .status-pill {
 }
 .mlb-btn:hover { background: rgba(255, 250, 240, .14); }
 .mlb-close { padding: 0; width: 32px; }
-.mlb-stage { display: grid; place-items: center; min-height: 0; padding: 0 72px 28px; }
-.mlb-stage .media-el { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 10px; box-shadow: 0 30px 80px -30px rgba(0, 0, 0, .7); }
+.mlb-stage { display: grid; place-items: center; min-height: 0; overflow: hidden; padding: 0 76px 24px; }
+/* Sized from the window, not the grid row: a percentage of an auto-height row
+   resolves to nothing and tall images ran off the bottom. 56px bar + 24px
+   bottom gap; 76px each side for the arrows. */
+.mlb-stage .media-el {
+  max-width: calc(100vw - 152px);
+  max-height: calc(100vh - 80px);
+  width: auto; height: auto;
+  object-fit: contain; border-radius: 10px; box-shadow: 0 30px 80px -30px rgba(0, 0, 0, .7);
+}
 .mlb-nav {
   position: absolute; top: 50%; translate: 0 -50%;
   display: grid; place-items: center; width: 44px; height: 44px;
