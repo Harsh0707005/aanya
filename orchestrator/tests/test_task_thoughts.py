@@ -278,7 +278,7 @@ def test_run_loop_injects_thoughts_as_user_message(monkeypatch):
     assert provider.seen_messages
     contents = [m.content for m in provider.seen_messages[0] if m.role == "user"]
     assert any(
-        c.startswith("THOUGHT(S) FROM THE USER") and "turn left at the fork" in c
+        c.startswith("NOTE(S) DELIVERED MID-TASK") and "turn left at the fork" in c
         for c in contents
     )
 
@@ -337,7 +337,7 @@ def test_run_loop_unchanged_without_thought_source(monkeypatch):
     assert provider.seen_messages
     contents = [m.content for m in provider.seen_messages[0] if m.role == "user"]
     assert contents == ["original request"]
-    assert not any(c.startswith("THOUGHT(S) FROM THE USER") for c in contents)
+    assert not any(c.startswith("NOTE(S) DELIVERED MID-TASK") for c in contents)
 
 
 # ---------------- send_thought tool ----------------

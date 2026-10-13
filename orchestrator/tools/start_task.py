@@ -138,7 +138,9 @@ register(
             "work (email/calendar/Trello/etc.), cursor_agent/claude_code coding tasks, "
             "reconnaissance, or any multi-step tool work. Returns immediately with a task id; "
             "the work runs in the background and you're notified when it's done. Do NOT wait "
-            "for it or claim a result — starting is not finishing."
+            "for it or claim a result — starting is not finishing. When a request has "
+            "independent parts, call start_task once per part in the same turn so they run "
+            "in parallel, each brief scoped to its own part."
         ),
         parameters={
             "type": "object",

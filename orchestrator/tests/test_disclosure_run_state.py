@@ -86,23 +86,17 @@ def test_a_tool_called_this_run_keeps_its_full_schema_afterwards(hermetic):
     assert second["kiln_monitor"]["parameters"]["properties"]
 
 
-def test_budget_milestones_are_appended_notes_not_system_rewrites(hermetic, monkeypatch):
-    """The budget counter used to be rewritten into the system prompt every
-    turn, which invalidated the provider's prompt cache on every call. It is
-    now an occasional user-role note: the system text must stay identical
-    across turns, and the note appears at the warning fraction."""
-    monkeypatch.setattr(core, "MAX_TOOL_TURNS", 5)
+def test_system_prompt_is_identical_on_every_turn(hermetic):
+    """Nothing rewrites the system prompt mid-run (that would invalidate the
+    provider's prompt cache on every call), and there is no turn budget in it."""
     provider = _Provider("tide_tables", n_tool_turns=4)
     assert _run(provider) == "done"
     assert len(provider.seen_system) == 5
     assert len(set(provider.seen_system)) == 1, "system prompt must not change between turns"
-    assert "Tool-call budget" not in provider.seen_system[0]
-    notes = [m.content for m in provider.messages if m.role == "user" and "Tool-call budget check" in m.content]
-    assert any("4 of 5 turns used" in n and "near the cap" in n for n in notes)
-    assert not any("1 of 5" in n for n in notes)
+    assert "budget" not in provider.seen_system[0].lower()
 
 
-def test_budget_note_does_not_disturb_the_rest_of_the_system_prompt(hermetic):
+def test_the_system_prompt_starts_with_the_stable_prompt(hermetic):
     provider = _Provider("tide_tables", n_tool_turns=0)
     _run(provider)
     assert provider.seen_system[0].startswith("system")

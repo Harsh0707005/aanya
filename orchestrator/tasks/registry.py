@@ -112,6 +112,8 @@ class Task:
     rechecked: bool = False
     # Files the worker's run attached (outbound_files), filled when it ends.
     attachments: list = field(default_factory=list)
+    # The manager mission this task belongs to (tasks/supervisor.py), if any.
+    mission_id: str | None = None
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None

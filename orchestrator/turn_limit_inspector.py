@@ -1,13 +1,13 @@
 """LLM-based turn/tool-call budget inspection — decide stuck vs progressing.
 
-When an agent loop hits its configured MAX_TOOL_TURNS budget, callers ask
-here BEFORE treating that as a hard failure. The default ModelProvider is
+The agent loop has no turn cap; every few dozen turns it asks here whether
+the run is still making progress. The default ModelProvider is
 given the original goal, the tool-call history, recent outputs, and
 extension state, and returns a structured STUCK / PROGRESS verdict.
 
-If STUCK (or the inspector itself fails / times out): the caller stops.
-If PROGRESS: the caller grants another turn extension and continues — as
-many times as the inspector keeps judging progress; there is no fixed cap.
+If STUCK: the caller tells the agent, which decides whether to change
+approach or stop; a second STUCK in a row ends the run. If the inspector
+itself fails or times out (result.fallback), the caller just continues.
 
 Mirrors ``timeout_inspector`` (subprocess wall/idle timeouts) for the
 turn-budget case — same fail-closed posture, same unlimited-extensions-
@@ -34,12 +34,11 @@ _MAX_RECENT_RESULTS = 12
 _MAX_HISTORY_ENTRIES = 40
 
 _SYSTEM_PROMPT = """\
-You are inspecting an AI agent's tool-call budget exhaustion.
-The agent has used its entire allotted tool-call turns without producing a
-final answer. Your ONLY job is to decide whether it is genuinely stuck
-(thrashing, repeating identical failures, looping without progress) or still
-legitimately making forward progress toward the goal and deserves a further
-extension.
+You are doing a periodic progress check on an AI agent that is still working.
+It has no step limit; this check exists only to catch a run going in circles.
+Your ONLY job is to decide whether it is genuinely stuck (thrashing, repeating
+identical failures, looping without progress) or still legitimately making
+forward progress toward the goal.
 
 Reply with EXACTLY this shape (no markdown, no preamble):
 VERDICT: STUCK
@@ -63,9 +62,9 @@ gathered that unblock the next step); a multi-stage job is partway through
 a legitimate sequence; or a bounded amount of further work would finish
 the job.
 
-When uncertain, prefer STUCK — wrongly stopping a slow job is recoverable
-(retry / resume), but extending a true thrash wastes the whole task budget.
-Stopping with an honest DONE/REMAINING account is a good outcome, not a failure.
+Long jobs are normal: many steps alone are NOT a sign of being stuck. When
+uncertain, prefer PROGRESS. A STUCK verdict is shown to the agent, who then
+decides whether to change approach or stop, so be specific in REASON.
 """
 
 
@@ -166,8 +165,7 @@ def _format_recent_results(actions: list[dict]) -> str:
 def _build_user_prompt(ctx: TurnLimitInspectionContext) -> str:
     parts = [
         f"Original goal:\n{_truncate(ctx.goal, 2000)}",
-        f"Turns used: {ctx.turns_used} / budget {ctx.turn_budget}",
-        f"Extension round so far: {ctx.extension_round}",
+        f"Steps so far: {ctx.turns_used}",
         f"Tool-call history (oldest → newest):\n{_format_action_history(ctx.action_history)}",
         f"Recent tool outputs (oldest → newest among the tail):\n"
         f"{_format_recent_results(ctx.action_history)}",

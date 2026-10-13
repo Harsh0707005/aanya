@@ -30,6 +30,31 @@ def _list_tasks(include_archived: bool = False) -> str:
                 )
             lines.append(line)
 
+    # Scheduled / monitor runs stay out of the listing above (they are not
+    # conversation work), but one that is RUNNING right now must be visible:
+    # a job can start work through a schedule (a "refill" job dispatching
+    # one-shot schedules), and when the user said stop, the manager saw
+    # nothing running and reported "nothing is running" while two such runs
+    # kept going. Finished ones stay hidden.
+    active_monitor = [
+        t
+        for t in runner.registry().all()
+        if runner.task_is_monitor(t) and not t.is_terminal() and runner.task_visible_to_caller(t)
+    ]
+    if active_monitor:
+        if lines:
+            lines.append("")
+        lines.append(
+            "Running now from a schedule or monitor (real work in progress; "
+            "cancel_task stops it):"
+        )
+        for t in active_monitor:
+            s = t.summary()
+            line = f"  {s['id']}: \"{s['title']}\" — {s['status']} ({s['elapsed_seconds']}s)"
+            if s["current_step"]:
+                line += f" — now: {s['current_step']}"
+            lines.append(line)
+
     # Cross-session tasks: rows this SAME process didn't create, so they're
     # not already covered by the live list above — from an earlier process
     # that died (a restart, a crash) or, if that dead process's own worker

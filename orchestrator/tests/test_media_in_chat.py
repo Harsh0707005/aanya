@@ -85,3 +85,85 @@ def test_send_file_then_naming_it_does_not_duplicate(run, tmp_path):
     outbound_files.save_outbound(str(img))
     assert outbound_files.attach_media_paths(f"here: {img}") == []
     assert len(outbound_files.pending(run)) == 1
+
+
+def test_files_survive_the_review_recheck(monkeypatch):
+    """A code task whose reviewer raises a severe concern runs aanya a second
+    time (adjudication). That logs a newer exchange under the same source with
+    no files, so the files must be collected from the first run before it."""
+    from orchestrator import core
+    from orchestrator.tasks import review, runner
+    from orchestrator.tasks.registry import TaskStatus
+
+    video = {"id": "a" * 32, "filename": "changes.diff", "content_type": "text/x-diff"}
+    state = {"rechecked": False}
+
+    def fake_attachments(source, conversation_id):
+        # Reads the NEWEST exchange for the source: the recheck run has none.
+        return [] if state["rechecked"] else [video]
+
+    def fake_adjudicate(*a, **k):
+        state["rechecked"] = True
+        return "fair point, corrected"
+
+    def fake_core_run(query, **kw):
+        kw["on_tool_start"]("claude_code")
+        return "fixed it, diff at ~/changes.diff"
+
+    emitted = []
+    monkeypatch.setattr(core, "run", fake_core_run)
+    monkeypatch.setattr(runner, "_worker_attachments", fake_attachments)
+    monkeypatch.setattr(runner, "_persist", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_persist_pwa_trail", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_emit", lambda kind, task, *a: emitted.append((kind, list(task.attachments))))
+    monkeypatch.setattr(review, "review", lambda req, res: ("concerns", "major", "overclaims"))
+    monkeypatch.setattr(review, "adjudicate", fake_adjudicate)
+
+    task = runner._registry.create("login fix", "fix the login bug")
+    runner._run_task_body(task, voice=False)
+
+    assert task.status == TaskStatus.DONE
+    assert task.result == "fair point, corrected"
+    assert task.attachments == [video]
+    assert ("done", [video]) in emitted
+
+
+def _run_code_task(monkeypatch, title, request, files):
+    from orchestrator import core
+    from orchestrator.tasks import review, runner
+
+    reviewed = []
+
+    def fake_core_run(query, **kw):
+        kw["on_tool_start"]("claude_code")
+        return "done"
+
+    monkeypatch.setattr(core, "run", fake_core_run)
+    monkeypatch.setattr(runner, "_worker_attachments", lambda s, c: list(files))
+    monkeypatch.setattr(runner, "_persist", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_persist_pwa_trail", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_emit", lambda *a, **k: None)
+    monkeypatch.setattr(review, "review", lambda req, res: reviewed.append(req) or ("ok", "", ""))
+    task = runner._registry.create(title, request)
+    runner._run_task_body(task, voice=False)
+    return task, reviewed
+
+
+@pytest.mark.parametrize("title,request_text,files", [
+    ("Auditdog demo v2", "make the demo film faster", []),
+    ("Aanya tees v2", "big name on the front of the T-shirt", []),
+    ("Ishita v59 deck", "update the slides", []),
+    ("Round 3", "keep going", [{"id": "b" * 32, "filename": "cover.png", "content_type": "image/png"}]),
+    ("Round 4", "keep going", [{"id": "c" * 32, "filename": "talk.pptx", "content_type": ""}]),
+])
+def test_media_tasks_skip_review(monkeypatch, title, request_text, files):
+    from orchestrator.tasks.registry import TaskStatus
+
+    task, reviewed = _run_code_task(monkeypatch, title, request_text, files)
+    assert task.status == TaskStatus.DONE
+    assert reviewed == []
+
+
+def test_code_tasks_still_get_reviewed(monkeypatch):
+    task, reviewed = _run_code_task(monkeypatch, "Monitors tab", "add an enable toggle to the monitors tab", [])
+    assert reviewed == ["add an enable toggle to the monitors tab"]

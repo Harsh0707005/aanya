@@ -212,3 +212,12 @@ def test_ssm_heartbeat_failure_cannot_break_the_poll(monkeypatch):
     result = awsi._ssm_run(client, "i-fake", ["echo hi"], "AWS-RunShellScript", timeout=30)
     assert result["status"] == "Success"
     assert result["output"] == "done"
+
+
+def test_ssm_heartbeat_backs_off_on_long_waits():
+    from orchestrator.tools import aws_integration as awsi
+
+    assert awsi._ssm_heartbeat_gap(0) == awsi._SSM_HEARTBEAT_INTERVAL
+    assert awsi._ssm_heartbeat_gap(120) == 30
+    assert awsi._ssm_heartbeat_gap(1200) == awsi._SSM_HEARTBEAT_MAX_INTERVAL
+    assert awsi._ssm_heartbeat_gap(3600) == awsi._SSM_HEARTBEAT_MAX_INTERVAL

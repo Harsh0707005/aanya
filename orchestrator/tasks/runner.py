@@ -1,11 +1,11 @@
 """Runs dispatched tasks as background worker threads.
 
 Each worker just runs the normal agent loop (core.run) on the task's request,
-in its own thread, so the manager/voice loop never blocks. At most
-AANYA_MAX_WORKERS run at once (dev: 5, the old _MAX_PARALLEL; production: 32)
-and, in production, at most AANYA_MAX_WORKERS_PER_USER (3) per user; extras
-stay QUEUED until a slot frees, and a freed slot goes to the user running the
-FEWEST tasks (oldest-queued first within a user) — see _Scheduler.
+in its own thread, so the manager/voice loop never blocks. A queued task starts
+as soon as the machine has room for it (live load and free memory — see
+orchestrator/capacity.py); there is no fixed count unless AANYA_MAX_WORKERS /
+AANYA_MAX_WORKERS_PER_USER set one. When several wait, the user running the
+FEWEST tasks goes first (oldest-queued first within a user) — see _Scheduler.
 
 Supervision is event-driven, not polled: a task fires an event on finish,
 failure, or (once) if it runs past the watchdog threshold. IMPORTANT: the
@@ -27,6 +27,7 @@ own docstring for why this exists.
 """
 
 import os
+import re
 import sys
 import threading
 from datetime import datetime, timezone
@@ -42,7 +43,6 @@ from .registry import (
     normalize_source_kind,
 )
 
-_MAX_PARALLEL = 5
 _WATCHDOG_SECONDS = 240  # 4 min: fire a one-shot "still working" notice, do NOT cancel
 
 # Names of the manager-only tools workers must NOT see (no nested task-spawning).
@@ -56,6 +56,25 @@ MANAGER_ONLY_TOOLS = {
 # little gain. A task counts as code work if the worker used one of these.
 CODE_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
 
+# Videos, images and decks are made with the coding agents too, but the
+# reviewer judges code correctness. On these it argued about wording and cost a
+# whole second run, so they skip review. A task counts as one when its run
+# attached such a file, or its title or request says that is what it makes.
+_MEDIA_TYPES = ("image/", "video/", "application/pdf", "application/vnd.openxmlformats-officedocument.presentationml")
+_MEDIA_NAME_RE = re.compile(r"\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm|pptx|key|pdf)$", re.I)
+_MEDIA_WORDS_RE = re.compile(
+    r"\b(videos?|films?|image|images|photos?|posters?|mockups?|t-?shirts?|tees?|"
+    r"logos?|thumbnails?|illustrations?|decks?|slides?|slideshow|presentations?|pptx)\b",
+    re.I,
+)
+
+
+def _is_media_task(task: Task, files: list) -> bool:
+    for f in files or []:
+        if str(f.get("content_type") or "").startswith(_MEDIA_TYPES) or _MEDIA_NAME_RE.search(str(f.get("filename") or "")):
+            return True
+    return bool(_MEDIA_WORDS_RE.search(f"{task.title}\n{task.request}"))
+
 _registry = TaskRegistry()
 
 
@@ -67,34 +86,55 @@ class _Waiter:
 
 
 class _Scheduler:
-    """Global + per-user worker slots with fair queueing.
+    """Background-worker admission with fair queueing.
 
     A task calls ``acquire(user)`` and blocks (it stays QUEUED) until granted;
-    ``release(user)`` frees the slot. Whenever state changes the scheduler
-    grants slots while any are free: among the queued tasks whose user is
-    under the per-user cap, take the user currently running the FEWEST tasks
-    (ties: the user whose oldest queued task arrived first) and grant that
-    user's OLDEST queued task. One user with a long queue therefore cannot
-    starve others, and a user never exceeds ``per_user_cap``.
+    ``release(user)`` frees it. A queued task is granted when the machine has
+    room for one more worker RIGHT NOW (``admit(running_total)`` — live load
+    and free memory, see orchestrator/capacity.py) and, only if one was set,
+    under the explicit ceilings. Among queued tasks whose user is under the
+    per-user ceiling, the user currently running the FEWEST tasks goes first
+    (ties: whoever's oldest queued task arrived first), and that user's OLDEST
+    task is granted. So one user's long queue cannot starve another's.
 
-    Dev config is ``global_cap=5, per_user_cap=5`` — one identity (the owner)
-    competing with itself, which degenerates to the old FIFO semaphore of 5.
+    There is no fixed worker count by default. It used to be 5 (dev) / 32
+    (production); with a coding-agent limit of 1 on top, workers waiting for
+    that agent held all 5 slots and unrelated tasks queued behind them while
+    the machine sat idle. ``global_cap`` / ``per_user_cap`` are optional
+    ceilings (AANYA_MAX_WORKERS / AANYA_MAX_WORKERS_PER_USER).
+
+    Capacity changes without any task finishing, so waiters re-check every
+    half second rather than only on release.
     """
 
-    def __init__(self, global_cap: int, per_user_cap: int | None = None):
-        self.global_cap = max(1, int(global_cap))
-        self.per_user_cap = max(1, int(per_user_cap)) if per_user_cap else self.global_cap
+    _POLL_SECONDS = 0.5
+
+    def __init__(self, global_cap: int | None = None, per_user_cap: int | None = None, admit=None):
+        self.global_cap = max(1, int(global_cap)) if global_cap else None
+        self.per_user_cap = max(1, int(per_user_cap)) if per_user_cap else None
+        self._admit = admit
         self._lock = threading.Lock()
         self._running: dict[str, int] = {}
         self._waiting: list[_Waiter] = []  # arrival order
         self._seq = 0
+        self.last_wait_reason = ""
 
     @classmethod
     def from_env(cls) -> "_Scheduler":
-        from .. import deployment
+        from .. import capacity
 
-        g = deployment.env_int("AANYA_MAX_WORKERS", _MAX_PARALLEL, 32)
-        return cls(g, deployment.env_int("AANYA_MAX_WORKERS_PER_USER", g, g))
+        def _opt(name: str) -> int | None:
+            raw = (os.environ.get(name) or "").strip()
+            try:
+                n = int(raw) if raw else 0
+            except ValueError:
+                n = 0
+            return n if n > 0 else None
+
+        def _admit(running_total: int) -> tuple[bool, str]:
+            return capacity.check("worker", running_total)
+
+        return cls(_opt("AANYA_MAX_WORKERS"), _opt("AANYA_MAX_WORKERS_PER_USER"), admit=_admit)
 
     def acquire(self, user: str) -> None:
         with self._lock:
@@ -102,7 +142,9 @@ class _Scheduler:
             waiter = _Waiter(user, self._seq)
             self._waiting.append(waiter)
             self._grant_locked()
-        waiter.event.wait()
+        while not waiter.event.wait(self._POLL_SECONDS):
+            with self._lock:
+                self._grant_locked()
 
     def release(self, user: str) -> None:
         with self._lock:
@@ -111,19 +153,38 @@ class _Scheduler:
                 self._running[user] = n
             else:
                 self._running.pop(user, None)
+            if self._admit is not None:
+                from .. import capacity
+
+                capacity.release("worker")
             self._grant_locked()
 
     def _grant_locked(self) -> None:
-        while self._waiting and sum(self._running.values()) < self.global_cap:
+        while self._waiting:
+            total = sum(self._running.values())
+            if self.global_cap is not None and total >= self.global_cap:
+                self.last_wait_reason = f"{total} workers running (ceiling {self.global_cap})"
+                return
+            if self._admit is not None:
+                ok, reason = self._admit(total)
+                if not ok:
+                    self.last_wait_reason = reason
+                    return
             oldest: dict[str, _Waiter] = {}
             for w in self._waiting:  # arrival order -> first seen is the user's oldest
-                if self._running.get(w.user, 0) < self.per_user_cap:
+                if self.per_user_cap is None or self._running.get(w.user, 0) < self.per_user_cap:
                     oldest.setdefault(w.user, w)
             if not oldest:
+                self.last_wait_reason = "every waiting user is at their own limit"
                 return
             pick = min(oldest.values(), key=lambda w: (self._running.get(w.user, 0), w.seq))
             self._waiting.remove(pick)
             self._running[pick.user] = self._running.get(pick.user, 0) + 1
+            self.last_wait_reason = ""
+            if self._admit is not None:
+                from .. import capacity
+
+                capacity.reserve("worker")
             pick.event.set()
 
     def stats(self) -> dict:
@@ -131,14 +192,24 @@ class _Scheduler:
             queued: dict[str, int] = {}
             for w in self._waiting:
                 queued[w.user] = queued.get(w.user, 0) + 1
-            return {
+            out = {
+                "mode": "capacity" if self._admit is not None else "fixed",
                 "global_cap": self.global_cap,
                 "per_user_cap": self.per_user_cap,
                 "running_total": sum(self._running.values()),
                 "running": dict(self._running),
                 "queued_total": len(self._waiting),
                 "queued": queued,
+                "waiting_because": self.last_wait_reason if self._waiting else "",
             }
+        if self._admit is not None:
+            try:
+                from .. import capacity
+
+                out["capacity"] = capacity.status()
+            except Exception:
+                pass
+        return out
 
 
 _scheduler = _Scheduler.from_env()
@@ -167,15 +238,87 @@ def _worker_max_seconds() -> int:
 # INTERRUPTED, so a later "is the earlier task done" question gets an honest
 # answer instead of the task having just silently disappeared.
 _orphan_sweep_done = False
+_auto_resume_done = False
+_swept_rows: list[dict] = []
+_sweep_lock = threading.Lock()
+
+
+_AUTO_RESUME_MAX_CHAIN = 2  # a task resumed this many times already is left for a person
+
+
+def resume_interrupted_after_restart() -> list[str]:
+    """Called once at process start. Tasks the previous process was running are
+    marked interrupted (as before) and the recent ones are picked back up
+    automatically, the way a durable job queue retries work whose worker died.
+
+    A restart (a deploy, the auto-reloader, a crash) used to leave that work
+    INTERRUPTED until someone asked about it; six such tasks in one week ran
+    for up to 2.5 hours and then simply stopped. Each resume gets the original
+    request plus the real logged trail and is told to verify current state
+    before trusting or redoing earlier steps (resume_task's brief).
+
+    Only conversation work (source 'task'): schedules and watchers fire again
+    on their own. Only tasks from the last AANYA_AUTO_RESUME_HOURS (12), and at
+    most twice per original task, so a task that itself brings the process
+    down cannot loop. AANYA_AUTO_RESUME=0 turns this off. Returns the new ids.
+    """
+    global _auto_resume_done
+    with _sweep_lock:
+        if _auto_resume_done:
+            return []
+        _auto_resume_done = True
+    _sweep_orphans_once()
+    interrupted = list(_swept_rows)
+    if os.environ.get("AANYA_AUTO_RESUME", "1").strip().lower() in ("0", "false", "no", "off"):
+        return []
+    try:
+        hours = float(os.environ.get("AANYA_AUTO_RESUME_HOURS", "12") or 12)
+    except ValueError:
+        hours = 12.0
+    rows = tasks_store.rows_for_auto_resume([r["id"] for r in interrupted], hours)
+    started: list[str] = []
+    from .. import user_scope
+    from ..tools.resume_task import build_resumed_request
+
+    for row in rows:
+        if str(row["source"]).split(":", 1)[0] != "task":
+            continue
+        if row["resumes_so_far"] >= _AUTO_RESUME_MAX_CHAIN:
+            print(f"[tasks] not auto-resuming task {row['id']}: already resumed "
+                  f"{row['resumes_so_far']} times", file=sys.stderr, flush=True)
+            continue
+        brief = build_resumed_request({**row, "status": tasks_store.INTERRUPTED})
+        token = user_scope.set_current_user_id(row["user_id"])
+        try:
+            new = dispatch(title=f"Resume: {row['title']}"[:200], request=brief,
+                           voice=True, resumed_from=row["id"])
+        except Exception as exc:
+            print(f"[tasks] auto-resume of task {row['id']} failed: {exc}", file=sys.stderr, flush=True)
+            continue
+        finally:
+            user_scope.reset_current_user_id(token)
+        started.append(new.id)
+        print(f"[tasks] auto-resumed task {row['id']} (\"{row['title']}\") as {new.id}",
+              file=sys.stderr, flush=True)
+    return started
 
 
 def _sweep_orphans_once() -> None:
+    """Mark the previous process's unfinished tasks interrupted, once per
+    process, whoever calls first (the first dispatch or startup recovery). The
+    rows it marked are kept in _swept_rows so recovery can resume them even if
+    a dispatch got here first."""
     global _orphan_sweep_done
-    if _orphan_sweep_done:
-        return
-    _orphan_sweep_done = True
+    with _sweep_lock:
+        if _orphan_sweep_done:
+            return
+        _orphan_sweep_done = True
+        try:
+            _swept_rows.extend(tasks_store.mark_orphans_interrupted())
+        except Exception:
+            return
     try:
-        interrupted = tasks_store.mark_orphans_interrupted()
+        interrupted = list(_swept_rows)
         for row in interrupted:
             print(
                 f"[tasks] task {row['id']} (\"{row['title']}\", was {row['local_id']} "
@@ -361,6 +504,12 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
     except Exception as exc:  # a bad sink must never take down a worker
         print(f"[tasks] event sink error: {exc}", file=sys.stderr, flush=True)
     _notify_listeners(kind, task, detail)
+    try:
+        from . import supervisor
+
+        supervisor.notify(kind, task)
+    except Exception:
+        pass
     # Persistent WebSocket clients (the PWA) always get lifecycle events,
     # even when no /ask/stream sink is installed — that's the whole point
     # of replacing GET /tasks polling. Best-effort; never take down a worker.
@@ -747,6 +896,15 @@ def dispatch(
         _persist(task, source)
         _emit_terminal("failed", task, source, conversation_id)
         return task
+    # Put the task under the manager mission that started it, so the manager
+    # keeps checking in on it while it runs (tasks/supervisor.py).
+    if source_kind == "task":
+        try:
+            from . import supervisor
+
+            supervisor.attach(task)
+        except Exception as exc:
+            print(f"[tasks] supervisor attach failed: {exc}", file=sys.stderr, flush=True)
     # Attribute this task to any active /ask/stream session on this thread so
     # the worker's later status lines reach the thin client that spawned it.
     try:
@@ -896,9 +1054,24 @@ def _run_task_body(
             run_kwargs["conversation_id"] = conversation_id
         if getattr(task, "kind", "general") == "code":
             run_kwargs["profile"] = "code"
+        # Same kind of work as several expensive earlier tasks? Tell the worker,
+        # with the numbers, so it reuses or builds something reusable instead of
+        # re-deriving the whole procedure by hand again (tasks/repetition.py).
+        brief = task.request
+        try:
+            from . import repetition
+
+            note = repetition.brief_note(task.id, task.title, task.request)
+        except Exception:
+            note = None
+        if note:
+            brief = f"{note}\n\n---\n\n{task.request}"
+            _registry.add_activity(
+                task.id, "same kind of work as earlier tasks: told to reuse or build a reusable script first"
+            )
         try:
             result = core_run(
-                task.request,
+                brief,
                 **run_kwargs,
             )
         except Exception as exc:
@@ -940,9 +1113,12 @@ def _run_task_body(
             )
             _persist(task, source)
             _emit_terminal("failed", task, source, conversation_id)
-        elif not (used_tools & CODE_TOOLS):
-            # Not a code task (no tool-build / code change) — skip review; it's
-            # only worth the cost on generated/changed code.
+        elif not (used_tools & CODE_TOOLS) or _is_media_task(
+            task, _worker_attachments(source, conversation_id)
+        ):
+            # Not a code task (no tool-build / code change), or one whose
+            # deliverable is a video/image/deck — skip review; it's only worth
+            # the cost on generated/changed code.
             _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
             _persist(task, source)
             _emit_terminal("done", task, source, conversation_id)
@@ -963,11 +1139,22 @@ def _run_task_body(
                     _persist(task, source)
                     _emit_terminal("cancelled", task, source, conversation_id)
                     return
+                # The files belong to the run that made them. Adjudication logs
+                # a second exchange under the same source, and the terminal
+                # lookup reads only the newest one, so collect them first.
+                made = _worker_attachments(source, conversation_id)
                 result = adjudicate(
                     task.request, result, note, source=source,
                     conversation_id=conversation_id,
                 )
                 rechecked = True
+                seen = {f["id"] for f in made}
+                made += [
+                    f for f in _worker_attachments(source, conversation_id)
+                    if f["id"] not in seen
+                ]
+                if made:
+                    task.attachments = made
             _registry.update(
                 task.id,
                 status=TaskStatus.DONE,

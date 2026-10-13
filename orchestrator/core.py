@@ -1,4 +1,5 @@
 import contextvars
+import dataclasses
 import json
 import os
 import re
@@ -23,32 +24,38 @@ from .tools.registry import families as tool_families
 from .tools.registry import media_output as tool_media_output
 from .tools.registry import parallel_safe as tool_parallel_safe
 from .turn_limit_inspector import (
-    DEFAULT_EXTENSION_TURNS,
     TurnLimitInspectionContext,
-    should_extend_turns,
+    inspect_turn_limit,
 )
 
-# A worker's tool-call budget. Raised 12 -> 30 -> 60: real infrastructure work
-# (provision, install, reboot, wait, verify, repair) legitimately needs dozens
-# of steps, and at 30 a genuine multi-stage setup was dying with most of the
-# job done — the driver and streaming host installed, killed while verifying.
-# The manager loop dispatches in a couple of turns and never approaches this;
-# only workers use the headroom.
-MAX_TOOL_TURNS = 60
+# No tool-call budget. A run works until it has an answer, like Claude Code
+# and other production agents. The old cap (60 turns plus extensions, with
+# notes telling the model it was "near the cap") made workers stop mid-job and
+# hand off — one registration task quit at part 2 of 4 because the note told
+# it to. What actually stops a run that should stop:
+#   * the user cancelling (cancel_event),
+#   * the loop breaker (the identical call + identical result repeated),
+#   * repeated empty replies,
+#   * a periodic self-check (below): every _PROGRESS_CHECK_EVERY turns an
+#     independent inspector (turn_limit_inspector) reads the tool trail. If it
+#     judges the run stuck, aanya is TOLD so and decides herself — change
+#     approach, or stop and report. Only a second stuck verdict in a row, with
+#     nothing changed in between, ends the run.
+# Context is kept in bounds by _compact_context instead of by ending the run.
+_PROGRESS_CHECK_EVERY = 40
+_STUCK_STRIKES_TO_STOP = 2
 
-# Running out is no longer a hard failure. Exhausting the budget means one of
-# two very different things — genuine progress that needs more room, or going
-# in circles — and they deserve opposite responses. So an independent LLM
-# inspector (turn_limit_inspector, same shape as timeout_inspector) judges
-# which. The loop keeps granting extensions as long as the inspector judges
-# progress, with NO fixed cap — the stuck-check (STUCK / fail-closed) is what
-# prevents infinite loops, not a count. Values live on the inspector module so
-# tests / callers share one source of truth; re-exported here for the existing
-# test surface.
-_BUDGET_EXTENSION_TURNS = DEFAULT_EXTENSION_TURNS
-# Tool calls granted AFTER a STUCK verdict, purely to commit a best-supported
-# answer (see the wrap-up block in _run_loop). Small on purpose.
-_WRAPUP_TURNS = 3
+# Long runs grow the conversation without limit, so older tool output is
+# cleared once the context gets large (the "clear old tool results" approach
+# production agents use). Estimated as chars / 4. Clearing happens in one
+# batch down to the low-water mark, so the cached prefix changes rarely
+# instead of on every turn.
+_CONTEXT_COMPACT_AT_TOKENS = int(os.environ.get("AANYA_CONTEXT_COMPACT_TOKENS", "120000") or 120000)
+_CONTEXT_COMPACT_TO_FRACTION = 0.5
+_KEEP_RECENT_TOOL_RESULTS = 12
+_CLEARED_TOOL_RESULT = (
+    "[older tool output cleared to keep the context small — re-run the tool if you need it again]"
+)
 
 # Tools whose schemas are always sent in full, regardless of how many other
 # tools exist — they're the mechanism for the lightweight-disclosure path
@@ -398,33 +405,71 @@ def _execute_call(call, cancel_event=None, excluded=None) -> str:
     return execute(call.name, call.arguments, cancel_event=cancel_event)
 
 
-def _assess_budget(
+def _check_progress(
     provider,
     *,
     goal: str,
     turns_used: int,
-    turn_budget: int,
-    extension_round: int,
     action_history: list[dict],
     extra_notes: str = "",
-) -> tuple[bool, str]:
-    """Ask the turn-limit inspector whether this run deserves more budget.
+):
+    """Ask the inspector whether this run is still making progress.
 
-    Returns (continue?, report_text). Fail-closed: any inspector failure is
-    treated as STOP — extending on no evidence is the dangerous direction.
-    The report always carries DONE/REMAINING so a STOP path can tell the user
-    what was achieved instead of a bare turn count.
-    """
+    Returns (verdict, report): verdict is "progress", "stuck", or "unknown"
+    (the inspector failed or timed out — no evidence either way, so the run
+    just continues). The report carries DONE/REMAINING for a stop message."""
     ctx = TurnLimitInspectionContext(
         goal=goal,
         turns_used=turns_used,
-        turn_budget=turn_budget,
-        extension_round=extension_round,
+        turn_budget=0,
+        extension_round=0,
         action_history=list(action_history),
         extra_notes=extra_notes,
     )
-    keep_going, result = should_extend_turns(ctx, provider=provider)
-    return keep_going, result.report()
+    result = inspect_turn_limit(ctx, provider=provider)
+    if getattr(result, "fallback", False):
+        return "unknown", result.report()
+    return ("stuck" if result.stuck else "progress"), result.report()
+
+
+def _estimate_tokens(messages) -> int:
+    total = 0
+    for m in messages:
+        total += len(m.content or "")
+        for tc in getattr(m, "tool_calls", None) or []:
+            total += len(json.dumps(getattr(tc, "arguments", {}) or {}, default=str))
+        for img in getattr(m, "images", None) or []:
+            total += len(img)
+    return total // 4
+
+
+def _compact_context(messages, protect_from: int) -> int:
+    """Clear older tool output (and old screenshots) once the conversation is
+    large. Never touches the replayed history and request before
+    `protect_from`, or the most recent _KEEP_RECENT_TOOL_RESULTS tool results.
+    Returns how many messages were cleared."""
+    if _estimate_tokens(messages) < _CONTEXT_COMPACT_AT_TOKENS:
+        return 0
+    target = int(_CONTEXT_COMPACT_AT_TOKENS * _CONTEXT_COMPACT_TO_FRACTION)
+    tool_idx = [i for i in range(protect_from, len(messages)) if messages[i].role == "tool"]
+    keep = set(tool_idx[-_KEEP_RECENT_TOOL_RESULTS:])
+    cutoff = min(keep) if keep else len(messages)
+    cleared = 0
+    for i in range(protect_from, cutoff):
+        m = messages[i]
+        changed = False
+        if m.role == "tool" and i not in keep and len(m.content or "") > len(_CLEARED_TOOL_RESULT):
+            m = dataclasses.replace(m, content=_CLEARED_TOOL_RESULT)
+            changed = True
+        if getattr(m, "images", None):
+            m = dataclasses.replace(m, images=[])
+            changed = True
+        if changed:
+            messages[i] = m
+            cleared += 1
+            if _estimate_tokens(messages) <= target:
+                break
+    return cleared
 
 
 def _run_parallel(calls, source, on_tool_start, cancel_event, excluded=None) -> list[tuple[str, int]]:
@@ -495,6 +540,53 @@ def _quota_record(usage_totals: dict) -> None:
         quota.record(usage_totals)
     except Exception:
         pass
+
+
+# A model-API blip (connection reset, timeout, 429, 5xx/overloaded) used to end
+# the whole run: 22 tasks in one week failed with "Connection error." mid-way,
+# throwing away up to an hour of progress, because the SDKs' own retries give
+# up within seconds. Transient errors are now retried with backoff: a worker
+# rides out a few minutes of outage, the user-facing loop only ~15 seconds
+# (someone is waiting). Anything else (bad request, auth, not found) still
+# raises at once.
+_TRANSIENT_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 529}
+_TRANSIENT_NAMES = {
+    "APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError",
+    "ServiceUnavailableError", "OverloadedError", "ConnectError", "ReadTimeout",
+    "RemoteProtocolError", "ConnectionError", "TimeoutError",
+}
+_RETRY_DELAYS_PATIENT = (2, 5, 10, 20, 30, 45, 60, 60, 60)   # ~4.9 min
+_RETRY_DELAYS_FOREGROUND = (1, 3, 8)                          # ~12 s
+
+
+def _is_transient_api_error(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return status in _TRANSIENT_STATUS
+    return any(c.__name__ in _TRANSIENT_NAMES for c in type(exc).__mro__)
+
+
+def _complete_with_retry(provider, messages, tools, system, cancel_event=None, *, patient: bool):
+    """provider.complete, retried through transient API failures. Returns None
+    if the run was cancelled while waiting."""
+    delays = _RETRY_DELAYS_PATIENT if patient else _RETRY_DELAYS_FOREGROUND
+    attempt = 0
+    while True:
+        try:
+            return provider.complete(messages, tools=tools, system=system)
+        except Exception as exc:
+            if attempt >= len(delays) or not _is_transient_api_error(exc):
+                raise
+            delay = delays[attempt]
+            attempt += 1
+            first = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:120]
+            _status(f"model API error ({first}); retrying in {delay}s "
+                    f"(attempt {attempt}/{len(delays)})")
+            if cancel_event is not None:
+                if cancel_event.wait(delay):
+                    return None
+            else:
+                time.sleep(delay)
 
 
 def _is_worker_source(source) -> bool:
@@ -764,18 +856,13 @@ def run(
     #                    context (date/time, memories, site maps, recent work)
     #                    so that context never invalidates the system prefix.
     #   per turn       : only appends — assistant turn, tool results, and an
-    #                    occasional short user note (budget milestone, loop
+    #                    occasional short user note (progress check, loop
     #                    warning). Nothing earlier is ever rewritten.
     #
     # Before this, the clock sat in the first line of the system prompt with
     # microsecond precision, so every request started with a fresh byte and
     # nothing — not the 13k-token prompt, not the tool schemas — ever hit.
     system = load_stable_system_prompt(voice=voice, manager=manager)
-    system += (
-        f"\n\nTool-call budget: a run has {MAX_TOOL_TURNS} tool-call turns (more are "
-        "granted automatically while you are clearly making progress). You will be "
-        "told in the conversation when you are near the cap; until then, just work."
-    )
     # Shared global know-how (production; see orchestrator/global_memory).
     # Right after the stable prompt and before any per-user block, so the
     # cached prefix is still shared by every user with the same tool set.
@@ -939,6 +1026,11 @@ def run(
     # reach this same function.
     conv_token = conv_store.set_current_id(conversation_id)
     busy_marker.enter()
+    # A manager turn that starts background tasks keeps managing them: the
+    # tasks join this mission and the supervisor checks in on them.
+    from .tasks import supervisor as _supervisor
+
+    mission_token = _supervisor.begin(query, conversation_id) if manager else None
     try:
         return _run_loop(
             provider, provider_name, messages, system, query, source,
@@ -947,6 +1039,8 @@ def run(
             conversation_id, thought_source=thought_source, profile=profile,
         )
     finally:
+        if mission_token is not None:
+            _supervisor.end(mission_token)
         busy_marker.leave()
         scratchpad.clear(scratch_key)
         scratchpad.set_current(None)
@@ -954,12 +1048,6 @@ def run(
         outbound_files.set_current(None)
         conv_store.reset_current_id(conv_token)
 
-
-# Past this fraction of the turn budget, the model is told to wrap up at a
-# unit boundary rather than start another unit it cannot finish. Real
-# incident: a 22-application task was killed at the cap FOUR times, each time
-# mid-form, having no idea a cap existed; every restart then re-derived state.
-_BUDGET_WARN_FRACTION = 0.8
 
 # Consecutive IDENTICAL tool calls (same tool, same arguments, same result)
 # are a loop, not work. Warn the model after this many, and end the run after
@@ -1089,7 +1177,7 @@ class _HandWorkGuard:
             return (
                 f"refused: you have read/edited source files by hand {self.source_touches} times in "
                 "this run without ever delegating to a coding agent — that is hand-coding, which is "
-                "slow, bloats your context with whole files, and burns your turn budget. Delegate the "
+                "slow, bloats your context with whole files, and wastes steps. Delegate the "
                 "implementation to cursor_agent (workspace = the repo path, full brief, git "
                 "instructions) and use shell/read calls only to verify what it did."
             )
@@ -1124,55 +1212,56 @@ class _HandWorkGuard:
         )
 
 
-def _budget_note(turn: int, budget: int) -> str:
-    """The text of a budget milestone (see _budget_milestone). Kept as a
-    separate function so the wording is testable on its own."""
-    note = f"Tool-call budget check: {turn} of {budget} turns used."
-    if budget > 0 and turn >= _BUDGET_WARN_FRACTION * budget:
-        note += (
-            " You are near the cap. If the work has several independent units, "
-            "finish ONLY the current one, record exactly where things stand "
-            "somewhere durable (the tracking file / task_progress), and stop with "
-            "a clear handoff — do not start another unit you cannot finish."
-        )
-    else:
-        note += (
-            " Keep going. If the work has several independent units, record progress "
-            "durably as you finish each one so a later run can pick up where you left off."
-        )
-    return note
+# ---------------------------------------------------------------------------
+# Persistent-session nudge.
+#
+# Work on a remote box was done one aws_integration(ssm_run_command) call per
+# check: each is a fresh AWS send + poll plus two model round trips, nothing
+# carries over between them (cwd, env, running processes), and a long watch
+# printed a status line for every call. A terminal session running
+# `aws ssm start-session` (or ssh) is one live shell: commands go into it and
+# their output is read locally. The prompt already says so; the model often
+# keeps going call by call, especially when its brief names ssm_run_command.
+# So after _SSM_CALLS_BEFORE_NUDGE calls against the same instance in one
+# run, aanya is told once to switch. A note, never a refusal: a session can
+# fail to open (plugin missing, no SSM agent), and run_command is the fallback.
+# ---------------------------------------------------------------------------
+_SSM_CALLS_BEFORE_NUDGE = 3
 
 
-# Past the warning fraction, repeat the milestone this often (in turns) so the
-# model keeps seeing it as the cap approaches, without a note on every turn.
-_BUDGET_REMIND_EVERY = 5
+class _RemoteSessionNudge:
+    def __init__(self):
+        self.calls: dict[str, int] = {}
+        self.nudged: set[str] = set()
+        self.pending: str | None = None
 
+    def note(self, call) -> None:
+        if call.name != "aws_integration":
+            return
+        args = call.arguments or {}
+        if str(args.get("action") or "") != "ssm_run_command":
+            return
+        target = str(args.get("instance_id") or "").strip() or "?"
+        self.calls[target] = self.calls.get(target, 0) + 1
+        if self.calls[target] >= _SSM_CALLS_BEFORE_NUDGE and target not in self.nudged:
+            self.nudged.add(target)
+            where = f"instance {target}" if target != "?" else "the same instance"
+            self.pending = (
+                f"Note: you have now run {self.calls[target]} separate ssm_run_command calls "
+                f"against {where} in this run. Each one is a fresh AWS round trip, and nothing "
+                "(working directory, env, running processes) carries over between them. For "
+                "continued work on this box, open ONE persistent shell instead: call "
+                "aws_integration(action='ssm_session_command', instance_id=..., same account/"
+                "region) to get the start-session command, run it in a `terminal` session, then "
+                "send each further command into that session and read its output there (for "
+                "watching a log, `tail -f` it and read the session). SSH in a terminal works "
+                "the same way if the box allows it. Fall back to ssm_run_command only if the "
+                "session cannot be opened."
+            )
 
-def _budget_milestone(turn: int, budget: int, sent: set) -> str | None:
-    """The budget note to APPEND this turn, or None.
-
-    The budget used to be rewritten into the system prompt on every turn
-    ("3 of 60", "4 of 60", ...). That one moving number sat in front of the
-    whole conversation and invalidated the provider's cached prefix on EVERY
-    call — tens of thousands of tokens re-billed each turn to carry a counter.
-    Now the counter is a short user-role note appended only at milestones
-    (halfway, then from the warning fraction every few turns), which is
-    append-only and therefore cache-neutral. `sent` remembers which milestones
-    have fired for which budget, so an extension re-arms them."""
-    if budget <= 0:
-        return None
-    half = budget // 2
-    warn_at = int(_BUDGET_WARN_FRACTION * budget + 0.999)  # ceil
-    if turn >= warn_at:
-        key = ("warn", budget, (turn - warn_at) // _BUDGET_REMIND_EVERY)
-    elif half > 1 and turn == half:
-        key = ("half", budget)
-    else:
-        return None
-    if key in sent:
-        return None
-    sent.add(key)
-    return _budget_note(turn, budget)
+    def take(self) -> str | None:
+        note, self.pending = self.pending, None
+        return note
 
 
 def _tools_for_turn(prev_tools, prev_key, unlocked: set[str], excluded: set[str], query: str):
@@ -1239,11 +1328,10 @@ def _run_loop(
 ) -> str:
     last_model = None
     guard = _HandWorkGuard(profile, worker=_is_worker_source(source))
+    remote_nudge = _RemoteSessionNudge()
     budget_report = ""
-    budget = MAX_TOOL_TURNS
-    extensions = 0
-    in_wrapup = False
-    reported_budget = None
+    stuck_strikes = 0
+    protect_from = len(messages)  # replayed history + the request itself
     turn = 0
     breaker = _LoopBreaker()
     looping = False
@@ -1251,9 +1339,8 @@ def _run_loop(
     failure_head = ""  # set when the run stops early for a reason other than the cap
     tools = None
     tools_key = None
-    milestones_sent: set = set()
     usage_totals: dict = {}
-    while turn < budget:
+    while True:
         turn += 1
         # Cooperative cancellation (workers only): a task the user cancelled
         # stops at the next step boundary rather than mid-tool.
@@ -1274,9 +1361,10 @@ def _run_loop(
                 block = "\n".join(f"{i+1}. {t}" for i, t in enumerate(thoughts))
                 if _is_worker_source(source):
                     messages.append(Message(role="user", content=(
-                        "THOUGHT(S) FROM THE USER — delivered mid-task while you were working:\n\n"
+                        "NOTE(S) DELIVERED MID-TASK while you were working (from the user, or from "
+                        "the manager reviewing your progress):\n\n"
                         + block
-                        + "\n\nThis is fresh guidance from the user for the CURRENT task, not a new "
+                        + "\n\nThis is fresh guidance for the CURRENT task, not a new "
                         "task. Incorporate it now: acknowledge it in your live progress (call the "
                         "task_progress tool with a short 'got your note, adjusting plan' update) and "
                         "adjust your plan if needed, then continue."
@@ -1295,16 +1383,20 @@ def _run_loop(
         # The tool list is reused across turns unless the registry changed
         # (a tool built/edited mid-run still appears on the very next turn).
         tools, tools_key = _tools_for_turn(tools, tools_key, unlocked_tools, excluded, query)
-        # The system prompt is NEVER modified per turn: the working scratchpad
-        # is returned in full by task_note itself, and the budget counter is an
-        # occasional appended note. Both used to be rewritten into the system
-        # text every turn, which defeated prompt caching entirely.
-        milestone = _budget_milestone(turn, budget, milestones_sent)
-        if milestone:
-            messages.append(Message(role="user", content=milestone))
+        # The system prompt is NEVER modified per turn (the working scratchpad
+        # is returned in full by task_note itself), so the cached prefix holds.
+        # Long runs clear their older tool output instead of growing forever.
+        _cleared = _compact_context(messages, protect_from)
+        if _cleared:
+            _status(f"context large — cleared {_cleared} older tool results")
         _status(f"thinking ({provider_name})...")
         _m0 = time.monotonic()
-        response = provider.complete(messages, tools=tools, system=system)
+        response = _complete_with_retry(
+            provider, messages, tools, system, cancel_event,
+            patient=_is_worker_source(source),
+        )
+        if response is None:  # cancelled while waiting out an outage
+            return "(cancelled)"
         last_model = response.model
         _tally_usage(usage_totals, response)
         _log_model_call(response, (time.monotonic() - _m0) * 1000)
@@ -1439,9 +1531,11 @@ def _run_loop(
                 result = _execute_call(call, cancel_event=cancel_event, excluded=excluded)
                 _duration_ms = int((time.monotonic() - _t0) * 1000)
                 guard.note(call)
+                remote_nudge.note(call)
             else:
                 result, _duration_ms = batch[_index]
                 guard.note(call)
+                remote_nudge.note(call)
             _rt = stage_log.current()
             if _rt is not None:
                 # Parallel batches overlap, so count the batch once (its slowest call).
@@ -1518,7 +1612,7 @@ def _run_loop(
             budget_report = (
                 f"VERDICT: STUCK\nREASON: the identical tool call {breaker.last[0]}(...) "
                 f"was made {breaker.count} times in a row with the identical result — "
-                "a loop, not progress. Stopped early instead of burning the rest of the budget."
+                "a loop, not progress, so the run was stopped."
             )
             _status(f"stopping: {breaker.last[0]} repeated {breaker.count}× with identical results")
             break
@@ -1526,6 +1620,10 @@ def _run_loop(
         if _hand_note:
             _status("note: hand-coding detected — nudging toward delegation")
             messages.append(Message(role="user", content=_hand_note))
+        _session_note = remote_nudge.take()
+        if _session_note:
+            _status("note: repeated ssm_run_command — nudging toward a persistent session")
+            messages.append(Message(role="user", content=_session_note))
         if breaker.count >= _REPEAT_WARN_AT:
             messages.append(Message(role="user", content=(
                 f"You have now made the exact same call — {breaker.last[0]} with the same "
@@ -1534,58 +1632,36 @@ def _run_loop(
                 "genuinely different action, or stop and report what is blocking you."
             )))
 
-        # Budget exhausted. Before giving up, ask an independent inspector
-        # whether this is a job worth finishing or one going in circles —
-        # see turn_limit_inspector. Ask on every budget exhaustion: there is
-        # no extension cap, so the inspector's verdict alone decides whether
-        # the run continues (PROGRESS → extend) or stops (STUCK / fail-closed).
-        # Its report is also what the user gets instead of a bare turn count.
-        if turn >= budget and in_wrapup:
-            break   # the wrap-up grace is spent; fail with the STUCK report already in hand
-        if turn >= budget:
-            keep_going, budget_report = _assess_budget(
+        # Periodic self-check instead of a turn cap. An independent inspector
+        # reads the tool trail; if it judges the run stuck, aanya is told and
+        # decides for herself whether to change approach or stop and report.
+        # A second stuck verdict in a row (nothing changed after being told)
+        # ends the run with the inspector's DONE/REMAINING account.
+        if turn % _PROGRESS_CHECK_EVERY == 0:
+            verdict, report = _check_progress(
                 provider,
                 goal=query,
                 turns_used=turn,
-                turn_budget=budget,
-                extension_round=extensions,
                 action_history=action_records,
                 extra_notes=f"source={source}" if source else "",
             )
-            if keep_going:
-                extensions += 1
-                budget += _BUDGET_EXTENSION_TURNS
-                _status(
-                    f"budget extended (+{_BUDGET_EXTENSION_TURNS} turns, "
-                    f"extension round {extensions}) — still making progress"
-                )
+            if verdict == "progress":
+                stuck_strikes = 0
+            elif verdict == "stuck":
+                stuck_strikes += 1
+                budget_report = report
+                if stuck_strikes >= _STUCK_STRIKES_TO_STOP:
+                    failure_head = "stopped: no progress after being told it looked stuck"
+                    _status("stopping: still no progress after the stuck check")
+                    break
+                _status("progress check: looks stuck — asking aanya to decide")
                 messages.append(Message(role="user", content=(
-                    "You have been given more tool calls because you are making progress. "
-                    "Finish the remaining work and then give your final answer. Do not "
-                    "restart anything already done."
+                    f"Progress check after {turn} steps: an independent review of your recent "
+                    f"tool calls thinks you may be going in circles.\n\n{report}\n\n"
+                    "You decide what happens next. If a genuinely different approach would "
+                    "work, take it now. If you are blocked, stop and give your final report: "
+                    "what is done, what is left, and what is blocking it."
                 )))
-                continue
-            # STUCK (or the inspector failed): a short WRAP-UP grace instead of
-            # an immediate kill. A benchmark run that dies here leaves a blank,
-            # which scores exactly like a wrong answer; a task run leaves no
-            # result file and no report. Give the model a few tool calls to
-            # commit whatever it has — write the answer file, report the best
-            # supported result — then stop for real. The reported budget stays
-            # the pre-grace number so the failure reads honestly.
-            if not in_wrapup:
-                in_wrapup = True
-                reported_budget = budget
-                budget += _WRAPUP_TURNS
-                _status(f"budget exhausted — {_WRAPUP_TURNS} wrap-up turns to commit a best-supported answer")
-                messages.append(Message(role="user", content=(
-                    f"Your tool-call budget is exhausted. You have {_WRAPUP_TURNS} more calls, "
-                    "for WRAP-UP ONLY: do not start or retry any investigation. Write your "
-                    "best-supported answer wherever this task requires it (an answer file, "
-                    "a report) with an honest confidence note, then give your final reply. "
-                    "An unanswered task scores exactly like a wrong one."
-                )))
-                continue
-            break
 
     # Record what happened before giving up. This path used to raise straight
     # out, skipping log_exchange entirely — so a run that burned every turn
@@ -1598,9 +1674,7 @@ def _run_loop(
     # blocked it, because "exceeded 30 tool-call turns" told the user nothing —
     # in one real case it was reported for a task that had already installed
     # almost everything it was asked to.
-    failure = failure_head or f"ran out of tool calls after {reported_budget or budget} turns"
-    if in_wrapup and not failure_head:
-        failure += f" (plus {_WRAPUP_TURNS} wrap-up turns to commit an answer)"
+    failure = failure_head or "stopped"
     if budget_report:
         failure += f"\n\n{budget_report}"
     try:

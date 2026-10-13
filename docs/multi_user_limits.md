@@ -47,11 +47,18 @@ lands on one server process. The quota (Postgres) is exact across processes.
 
 ## Fair worker scheduling (`tasks/runner._Scheduler`)
 
-`AANYA_MAX_WORKERS` (dev 5, production 32) and `AANYA_MAX_WORKERS_PER_USER`
-(default = the whole pool, i.e. no per-user cap). Tasks over a cap stay QUEUED. When a slot frees,
-the scheduler grants the OLDEST queued task of the user currently running the
+There is no fixed worker count. A queued task starts when the machine has room
+for one more right now (`orchestrator/capacity.py`: load average per core and
+free memory, counting what was admitted in the last 45 s); the first one always
+starts. Waiters re-check every half second, so a drop in load starts work even
+when nothing finished. `AANYA_MAX_WORKERS` and `AANYA_MAX_WORKERS_PER_USER`
+are optional ceilings on top (unset by default). When several tasks wait, the
+scheduler grants the OLDEST queued task of the user currently running the
 FEWEST tasks (ties: the user whose oldest queued task is older), never exceeding
-that user's cap.
+a per-user ceiling if one is set. Cursor / Claude Code agents are admitted the
+same way (`coding_concurrency.py`; optional ceiling `AANYA_CODING_CONCURRENCY`).
+`GET /admin/usage` → `scheduler` shows the live numbers and, when tasks are
+queued, `waiting_because`.
 
 `AANYA_WORKER_MAX_SECONDS` (default 0 = unlimited) cooperatively
 cancels a worker that runs too long and marks it FAILED ("stopped: exceeded the

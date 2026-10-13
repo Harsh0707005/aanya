@@ -615,7 +615,7 @@ class AskResponse(BaseModel):
 
 
 class CodingConcurrencyRequest(BaseModel):
-    limit: int = Field(..., ge=1, description="Max concurrent Cursor/Claude Code agents.")
+    limit: int = Field(..., ge=0, description="Optional ceiling on concurrent Cursor/Claude Code agents; 0 removes it (live machine capacity decides).")
 
 
 app = FastAPI(title="aanya", docs_url=None, redoc_url=None, openapi_url=None)
@@ -792,6 +792,7 @@ async def _startup() -> None:
         command_log.info("aanya-server started")
     except Exception:
         pass
+
     try:
         from . import deployment as _deployment
 
@@ -2829,6 +2830,16 @@ def main() -> None:
     from .schedules import runner as schedule_runner
 
     schedule_runner.start_background()
+    # Pick up the background work a previous process (a deploy, the reloader,
+    # a crash) left half-done — see tasks/runner.resume_interrupted_after_restart.
+    # Here in main(), not the app startup hook: test clients run that hook too.
+    try:
+        from .tasks import runner as _task_runner
+
+        threading.Thread(target=_task_runner.resume_interrupted_after_restart,
+                         daemon=True, name="aanya-auto-resume").start()
+    except Exception as exc:
+        print(f"[server] auto-resume did not start: {exc}", file=sys.stderr, flush=True)
 
     host = os.environ.get("AANYA_HOST", "127.0.0.1")
     port = int(os.environ.get("AANYA_PORT", "8080"))

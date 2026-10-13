@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -7,7 +8,8 @@ import time
 from collections import deque
 from pathlib import Path
 
-from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot
+from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot, wait_reporter
+from ..proc_tree import kill_tree
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
     TimeoutInspectionContext,
@@ -94,23 +96,156 @@ def _assistant_text(event: dict) -> str | None:
     return text or None
 
 
-def _cursor_agent(prompt: str, workspace: str | None = None, cancel_event=None) -> str:
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+# Recent Cursor chat per project folder, the same idea as claude_code's
+# session reuse. Every call used to start a new chat, so Cursor re-read the
+# brief and the project before each follow-up. `cursor-agent -p --resume <id>`
+# continues a chat: verified on 2026.10.01 that a resumed run recalls the
+# earlier turn and keeps the same session_id. The id is on the first
+# stream-json event ({"type":"system","subtype":"init","session_id":...}) and
+# on the result event. An id Cursor doesn't know is NOT an error: it starts a
+# new empty chat under that id, so there is no "session gone" case to handle.
+# AANYA_CURSOR_SESSION_REUSE_HOURS=0 turns reuse off.
+_SESSIONS_FILE = Path.home() / ".aanya" / "cursor_sessions.json"
+_SESSIONS_LOCK = threading.Lock()
+_DEFAULT_REUSE_HOURS = 6.0
+_PRUNE_AFTER_SECONDS = 7 * 24 * 3600
+# Chats a run in this process is using right now. Two tasks in one folder
+# must not continue the same chat at once; the second starts fresh instead.
+_IN_USE: set[str] = set()
+
+
+def _reuse_window_seconds() -> float:
+    try:
+        hours = float(os.environ.get("AANYA_CURSOR_SESSION_REUSE_HOURS", _DEFAULT_REUSE_HOURS))
+    except ValueError:
+        hours = _DEFAULT_REUSE_HOURS
+    return max(0.0, hours) * 3600
+
+
+def _session_key(cwd: str) -> str:
+    return os.path.realpath(cwd)
+
+
+def _load_sessions() -> dict:
+    try:
+        data = json.loads(_SESSIONS_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _recent_session(cwd: str) -> tuple[str, float] | None:
+    """The chat last used in this folder and its age in seconds, if inside the
+    reuse window. Never for the home directory: that is the default for
+    unrelated one-off work, not one project."""
+    window = _reuse_window_seconds()
+    key = _session_key(cwd)
+    if window <= 0 or key == os.path.realpath(str(Path.home())):
+        return None
+    with _SESSIONS_LOCK:
+        entry = _load_sessions().get(key)
+    if not isinstance(entry, dict):
+        return None
+    sid, at = entry.get("session_id"), entry.get("updated_at")
+    if not isinstance(sid, str) or not _SESSION_ID_RE.match(sid) or not isinstance(at, (int, float)):
+        return None
+    age = time.time() - at
+    return (sid, age) if 0 <= age <= window else None
+
+
+def _remember_session(cwd: str, session_id: str) -> None:
+    try:
+        with _SESSIONS_LOCK:
+            data = _load_sessions()
+            now = time.time()
+            data = {k: v for k, v in data.items()
+                    if isinstance(v, dict) and now - float(v.get("updated_at") or 0) < _PRUNE_AFTER_SECONDS}
+            data[_session_key(cwd)] = {"session_id": session_id, "updated_at": now}
+            _SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _SESSIONS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1))
+            os.replace(tmp, _SESSIONS_FILE)
+    except OSError:
+        pass  # best-effort: losing this only costs one cold start
+
+
+def _ago(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "moments ago"
+    if minutes < 60:
+        return f"{minutes} min ago"
+    return f"{minutes // 60} h {minutes % 60} min ago"
+
+
+def _cursor_agent(
+    prompt: str,
+    workspace: str | None = None,
+    resume_session: str | None = None,
+    fresh_session: bool = False,
+    cancel_event=None,
+) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
         return err
+    resume = (resume_session or "").strip() or None
+    if resume and not _SESSION_ID_RE.match(resume):
+        return f"error: resume_session {resume_session!r} is not a Cursor chat id"
 
+    # Without an explicit id, continue this folder's recent chat unless the
+    # caller asked for a clean start or another run is using it right now.
+    auto = None
+    if not resume and not fresh_session:
+        auto = _recent_session(cwd)
+        with _SESSIONS_LOCK:
+            if auto and auto[0] in _IN_USE:
+                auto = None
+        if auto:
+            resume = auto[0]
+
+    info: dict = {}
     try:
         with acquire_coding_slot(
             tool_name="cursor_agent",
             prompt=prompt,
             cancel_event=cancel_event,
+            on_wait=wait_reporter("Cursor"),
         ):
-            return _cursor_agent_locked(prompt, cwd, cancel_event)
+            with _SESSIONS_LOCK:
+                if resume:
+                    _IN_USE.add(resume)
+            try:
+                text = _cursor_agent_locked(prompt, cwd, cancel_event, resume=resume, info=info)
+            finally:
+                with _SESSIONS_LOCK:
+                    _IN_USE.discard(resume)
     except CodingSlotCancelled:
         return "(cancelled)"
 
+    sid = info.get("session_id")
+    if sid and _SESSION_ID_RE.match(sid):
+        _remember_session(cwd, sid)
+    if text == "(cancelled)":
+        return text
+    if auto:
+        text = (
+            f"[continued this folder's Cursor chat from {_ago(auto[1])}; it already "
+            "had that earlier work in context]\n\n" + text
+        )
+    if sid:
+        text += (
+            f"\n\n[cursor chat {sid}: follow-ups in this folder within "
+            f"{_reuse_window_seconds() / 3600:g} h continue it automatically. Pass "
+            "fresh_session=true for unrelated work here.]"
+        )
+    return text
 
-def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
+
+def _cursor_agent_locked(
+    prompt: str, cwd: str, cancel_event=None, resume: str | None = None, info: dict | None = None
+) -> str:
     try:
         proc = subprocess.Popen(
             [
@@ -122,6 +257,7 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
                 "--stream-partial-output",
                 "--trust",
                 "--force",
+                *(["--resume", resume] if resume else []),
             ],
             cwd=cwd,
             stdout=subprocess.PIPE,
@@ -165,7 +301,7 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
-                proc.kill()
+                kill_tree(proc)
                 return
             now = time.monotonic()
             idle_for = now - last_activity[0]
@@ -209,7 +345,10 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
                 )
             )
             # Fresh output arrived while we were asking — treat as progress.
-            if last_activity[0] > activity_before:
+            # Output that arrived during the inspection only proves life after an
+            # IDLE timeout. A process that never stops printing must still hit
+            # the absolute ceiling when the inspector says it is stuck.
+            if kind == "idle" and last_activity[0] > activity_before:
                 extend = True
             if extend:
                 extensions_used[0] += 1
@@ -232,7 +371,7 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
             timed_out = True
             timeout_kind = kind
             timeout_diagnosis = result.reason
-            proc.kill()
+            kill_tree(proc)
             return
 
     watchdog = threading.Thread(target=_watchdog, daemon=True)
@@ -255,6 +394,8 @@ def _cursor_agent_locked(prompt: str, cwd: str, cancel_event=None) -> str:
             continue
 
         etype = event.get("type")
+        if info is not None and isinstance(event.get("session_id"), str):
+            info["session_id"] = event["session_id"]
         if etype == "tool_call" and event.get("subtype") == "started":
             desc = _describe(event)
             if desc:
@@ -351,6 +492,14 @@ register(
                 "workspace": {
                     "type": "string",
                     "description": "Absolute path to the directory to operate in. Defaults to the user's home directory if omitted — pass this explicitly whenever the task targets a specific project or folder.",
+                },
+                "resume_session": {
+                    "type": "string",
+                    "description": "Continue a specific earlier Cursor chat (its id is at the end of every result). Usually unnecessary: a call in a project folder automatically continues that folder's chat from the last 6 hours, keeping everything it already read and did, so the prompt only needs the new request.",
+                },
+                "fresh_session": {
+                    "type": "boolean",
+                    "description": "Start a clean chat instead of continuing this folder's recent one. Use it only when the new request is unrelated to the recent work in that folder.",
                 },
             },
             "required": ["prompt"],

@@ -86,6 +86,7 @@ _TARGETS = [
 def _own_sessions_file(monkeypatch, tmp_path):
     """Keep the per-folder session store out of the real ~/.aanya."""
     monkeypatch.setattr(claude_code, "_SESSIONS_FILE", tmp_path / "claude_sessions.json")
+    monkeypatch.setattr(cursor_agent, "_SESSIONS_FILE", tmp_path / "cursor_sessions.json")
 
 
 def _stuck(_ctx, provider=None, llm_timeout_seconds=45.0):
@@ -305,4 +306,63 @@ def test_claude_code_does_not_share_a_session_already_in_use(monkeypatch, tmp_pa
         claude_code._claude_code("b", workspace=str(proj))
     finally:
         claude_code._IN_USE.clear()
+    assert "--resume" not in seen[1]
+
+
+# ------------------------------------------------- Cursor chat reuse
+def test_cursor_continues_the_folders_recent_chat(monkeypatch, tmp_path):
+    """Every Cursor call used to start a new chat and re-read the project.
+    `cursor-agent -p --resume <id>` continues one; the id comes from the
+    stream's init event."""
+    seen = []
+    monkeypatch.setattr(cursor_agent.subprocess, "Popen", _session_proc(seen))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    first = cursor_agent._cursor_agent("build it", workspace=str(proj))
+    assert first.startswith("done") and "--resume" not in seen[0]
+    assert "cursor chat 0f5eb927-aaaa-bbbb-cccc-123456789abc" in first
+    second = cursor_agent._cursor_agent("now also add tests", workspace=str(proj))
+    assert seen[1][seen[1].index("--resume") + 1] == "0f5eb927-aaaa-bbbb-cccc-123456789abc"
+    assert second.startswith("[continued this folder's Cursor chat")
+    cursor_agent._cursor_agent("unrelated", workspace=str(proj), fresh_session=True)
+    assert "--resume" not in seen[2]
+    # An explicit id is passed through as-is; a malformed one is refused.
+    cursor_agent._cursor_agent("go", workspace=str(proj), resume_session="11111111-2222-3333-4444-555555555555")
+    assert seen[3][seen[3].index("--resume") + 1] == "11111111-2222-3333-4444-555555555555"
+    assert cursor_agent._cursor_agent("x", resume_session="; rm -rf /").startswith("error:")
+
+
+def test_cursor_chat_reuse_window_home_and_off_switch(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(cursor_agent.subprocess, "Popen", _session_proc(seen))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    cursor_agent._cursor_agent("a", workspace=str(proj))
+    data = cursor_agent._load_sessions()
+    for v in data.values():
+        v["updated_at"] -= 7 * 3600
+    cursor_agent._SESSIONS_FILE.write_text(__import__("json").dumps(data))
+    cursor_agent._cursor_agent("b", workspace=str(proj))
+    assert "--resume" not in seen[1]  # older than the window: fresh
+    monkeypatch.setenv("AANYA_CURSOR_SESSION_REUSE_HOURS", "0")
+    cursor_agent._cursor_agent("c", workspace=str(proj))
+    assert "--resume" not in seen[2]  # switched off
+    monkeypatch.delenv("AANYA_CURSOR_SESSION_REUSE_HOURS")
+    monkeypatch.setattr(cursor_agent, "_resolve_workspace", lambda ws: (str(cursor_agent.Path.home()), None))
+    cursor_agent._cursor_agent("d")
+    cursor_agent._cursor_agent("e")
+    assert "--resume" not in seen[4]  # home is never one project
+
+
+def test_cursor_does_not_share_a_chat_already_in_use(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(cursor_agent.subprocess, "Popen", _session_proc(seen))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    cursor_agent._cursor_agent("a", workspace=str(proj))
+    cursor_agent._IN_USE.add("0f5eb927-aaaa-bbbb-cccc-123456789abc")
+    try:
+        cursor_agent._cursor_agent("b", workspace=str(proj))
+    finally:
+        cursor_agent._IN_USE.clear()
     assert "--resume" not in seen[1]

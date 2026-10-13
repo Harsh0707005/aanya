@@ -141,7 +141,9 @@ def test_get_coding_concurrency(client):
     assert r.status_code == 200
     body = r.json()
     assert set(body) >= {"limit", "active", "queued"}
-    assert isinstance(body["limit"], int) and body["limit"] >= 1
+    # No fixed limit by default: live machine capacity decides.
+    assert body["limit"] is None or (isinstance(body["limit"], int) and body["limit"] >= 1)
+    assert body["mode"] in {"capacity", "capacity+ceiling"}
     assert body["active"] >= 0 and body["queued"] >= 0
 
 
@@ -161,12 +163,9 @@ def test_set_coding_concurrency(client):
     body = r.json()
     assert body["limit"] == 3
     assert c.get("/settings/coding-concurrency", headers={**GOOD, **_ip(22)}).json()["limit"] == 3
-    # Restore default so other tests aren't affected by module-global state.
-    c.post(
-        "/settings/coding-concurrency",
-        json={"limit": 1},
-        headers={**GOOD, **_ip(22)},
-    )
+    # 0 removes the ceiling again (the default: capacity only).
+    r = c.post("/settings/coding-concurrency", json={"limit": 0}, headers={**GOOD, **_ip(22)})
+    assert r.status_code == 200 and r.json()["limit"] is None
 
 
 def test_set_coding_concurrency_rejects_invalid_limit(client):
@@ -174,7 +173,7 @@ def test_set_coding_concurrency_rejects_invalid_limit(client):
     assert (
         c.post(
             "/settings/coding-concurrency",
-            json={"limit": 0},
+            json={"limit": -1},
             headers={**GOOD, **_ip(23)},
         ).status_code
         == 422

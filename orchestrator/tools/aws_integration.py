@@ -772,7 +772,15 @@ done
 """
 
 
-_SSM_HEARTBEAT_INTERVAL = 15.0  # how often a still-polling ssm_run_command surfaces a status line
+_SSM_HEARTBEAT_INTERVAL = 15.0  # first gap between "still running" lines for a polling ssm_run_command
+_SSM_HEARTBEAT_MAX_INTERVAL = 300.0  # longest gap; a long wait backs off to this
+
+
+def _ssm_heartbeat_gap(elapsed: float) -> float:
+    """Gap before the next "still running" line. It grows with the wait (a
+    quarter of the time already waited), so a short command reports every 15s
+    and a 20-minute one about every 5 minutes instead of 80 identical lines."""
+    return min(max(_SSM_HEARTBEAT_INTERVAL, elapsed / 4), _SSM_HEARTBEAT_MAX_INTERVAL)
 
 
 def _emit_ssm_heartbeat(command_id: str, status: str, elapsed: float, invocation: dict) -> None:
@@ -838,7 +846,7 @@ def _ssm_run(client: Any, instance_id: str, commands: list, doc: str, timeout: i
             break
         now = _time.monotonic()
         if now >= next_heartbeat:
-            next_heartbeat = now + _SSM_HEARTBEAT_INTERVAL
+            next_heartbeat = now + _ssm_heartbeat_gap(now - started)
             try:
                 _emit_ssm_heartbeat(command_id, status, now - started, items[0])
             except Exception:

@@ -38,13 +38,15 @@ def test_the_worker_prompt_is_built_from_request_only():
     never reaches core.run()."""
     from orchestrator.tasks import runner
 
-    src = inspect.getsource(runner._run_task)
+    src = inspect.getsource(runner._run_task_body)
     assert "core_run(" in src, "expected core_run to be called"
-    call = src[src.index("core_run(") :]
-    assert "task.request" in call.split(")", 1)[0], (
-        "expected the worker to be started with task.request as the query"
+    call = src[src.index("core_run(") :].split(")", 1)[0]
+    assert "brief" in call, "expected the worker to be started with the brief"
+    brief_lines = [ln.strip() for ln in src.splitlines() if ln.strip().startswith("brief =")]
+    assert brief_lines and all("task.request" in ln for ln in brief_lines), (
+        "the worker's brief must be built from task.request"
     )
-    assert "task.title" not in call.split(")", 1)[0], (
+    assert all("task.title" not in ln for ln in brief_lines) and "task.title" not in call, (
         "the worker must not receive task.title as part of its query"
     )
 

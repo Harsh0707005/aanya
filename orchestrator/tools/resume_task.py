@@ -33,39 +33,9 @@ def _format_trail(source: str) -> str:
     return "\n".join(lines)
 
 
-def _resume_task(task_key, notes: str = "") -> str:
-    from .. import quota
-
-    try:
-        quota.check()  # production only; a no-op in dev
-    except quota.QuotaExceeded as exc:
-        return f"refused: {exc.message} Nothing was resumed."
-    try:
-        key = int(task_key)
-    except (TypeError, ValueError):
-        return (
-            "error: task_key must be the numeric durable id shown by list_tasks for an "
-            "earlier-session task — not a 't1'-style local id (those only make sense within "
-            "the CURRENT process; use list_tasks to see the durable id)."
-        )
-
-    row = tasks_store.get_task(key)
-    if row is None:
-        return f"error: no persisted task with id {key}. Call list_tasks to see recent tasks."
-
-    if row["status"] in _ACTIVE_STATUSES:
-        return (
-            f"refused: task {key} (\"{row['title']}\") currently shows status "
-            f"'{row['status']}' — it may still be genuinely running (check list_tasks/"
-            "task_status first). If its owning process actually died, the orphan sweep will "
-            "mark it interrupted shortly; try again in a moment."
-        )
-    if row["status"] == "done":
-        return (
-            f"Task {key} (\"{row['title']}\") already completed successfully — nothing to "
-            f"resume. Result: {row['result']}"
-        )
-
+def build_resumed_request(row: dict, notes: str = "") -> str:
+    """The brief for a worker continuing `row`: what happened, the original
+    request, the real logged trail, and to verify current state first."""
     if row["status"] == tasks_store.INTERRUPTED:
         prior_outcome = (
             "It was INTERRUPTED — its owning process died mid-work (e.g. a restart), not "
@@ -102,6 +72,43 @@ def _resume_task(task_key, notes: str = "") -> str:
     if notes and notes.strip():
         resumed_request += f"\n\nADDITIONAL NOTE FROM THE USER: {notes.strip()}"
 
+    return resumed_request
+
+
+def _resume_task(task_key, notes: str = "") -> str:
+    from .. import quota
+
+    try:
+        quota.check()  # production only; a no-op in dev
+    except quota.QuotaExceeded as exc:
+        return f"refused: {exc.message} Nothing was resumed."
+    try:
+        key = int(task_key)
+    except (TypeError, ValueError):
+        return (
+            "error: task_key must be the numeric durable id shown by list_tasks for an "
+            "earlier-session task — not a 't1'-style local id (those only make sense within "
+            "the CURRENT process; use list_tasks to see the durable id)."
+        )
+
+    row = tasks_store.get_task(key)
+    if row is None:
+        return f"error: no persisted task with id {key}. Call list_tasks to see recent tasks."
+
+    if row["status"] in _ACTIVE_STATUSES:
+        return (
+            f"refused: task {key} (\"{row['title']}\") currently shows status "
+            f"'{row['status']}' — it may still be genuinely running (check list_tasks/"
+            "task_status first). If its owning process actually died, the orphan sweep will "
+            "mark it interrupted shortly; try again in a moment."
+        )
+    if row["status"] == "done":
+        return (
+            f"Task {key} (\"{row['title']}\") already completed successfully — nothing to "
+            f"resume. Result: {row['result']}"
+        )
+
+    resumed_request = build_resumed_request(row, notes)
     new_task = runner.dispatch(
         title=f"Resume: {row['title']}",
         request=resumed_request,

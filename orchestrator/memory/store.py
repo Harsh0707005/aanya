@@ -1254,12 +1254,17 @@ _GENERIC_ENTITY_TERMS = frozenset(
 ])
 _entity_terms_cache: dict = {}  # scope key -> {"at": t, "terms": [...]}; one entry per user
 _ENTITY_TERMS_TTL = 60.0
+_entity_terms_lock = threading.Lock()
+_entity_terms_gen = 0  # bumped on invalidate; a load started earlier must not store
 
 
 def invalidate_entity_cache() -> None:
     """Drop the cached name/alias list so a just-created entity or alias
     resolves on the next query (called on every entity/alias write)."""
-    _entity_terms_cache.clear()
+    global _entity_terms_gen
+    with _entity_terms_lock:
+        _entity_terms_gen += 1
+        _entity_terms_cache.clear()
 
 
 def _entity_terms() -> list[tuple]:
@@ -1273,6 +1278,42 @@ def _entity_terms() -> list[tuple]:
     hit = _entity_terms_cache.get(key)
     if hit and now - hit["at"] < _ENTITY_TERMS_TTL:
         return hit["terms"]
+    if hit:
+        # Stale: serve what we have and refresh in the background. Loading
+        # takes ~1s (a per-entity memory count over ~1.5k entities), and
+        # waiting for it put that second in front of any message sent more
+        # than a minute after the last one. A write still clears the cache
+        # (invalidate_entity_cache), so a new entity resolves on the next query.
+        _refresh_entity_terms_async(key, scope_sql, scope_params)
+        return hit["terms"]
+    return _load_entity_terms(key, scope_sql, scope_params)
+
+
+_entity_terms_refreshing: set = set()
+
+
+def _refresh_entity_terms_async(key, scope_sql, scope_params) -> None:
+    with _entity_terms_lock:
+        if key in _entity_terms_refreshing:
+            return
+        _entity_terms_refreshing.add(key)
+
+    def _run():
+        try:
+            _load_entity_terms(key, scope_sql, scope_params)
+        finally:
+            with _entity_terms_lock:
+                _entity_terms_refreshing.discard(key)
+
+    threading.Thread(target=_run, daemon=True, name="aanya-entity-terms").start()
+
+
+def _load_entity_terms(key, scope_sql, scope_params) -> list[tuple]:
+    import time as _time
+
+    now = _time.monotonic()
+    gen = _entity_terms_gen
+    hit = _entity_terms_cache.get(key)
     conn = _connect()
     if conn is None:
         return hit["terms"] if hit else []
@@ -1280,10 +1321,15 @@ def _entity_terms() -> list[tuple]:
         _ensure_entity_merge_column(conn)
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT e.id, e.name, e.type, e.summary, "
-                "(SELECT count(*) FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
-                " WHERE me.entity_id = e.id AND m.superseded_by IS NULL AND m.archived = false) AS n "
-                f"FROM entities e WHERE e.merged_into IS NULL AND {scope_sql}",
+                # One grouped count joined in, not a count subquery per entity:
+                # same numbers, 5ms instead of ~850ms over ~1.7k entities.
+                "SELECT e.id, e.name, e.type, e.summary, coalesce(n.c, 0) AS n "
+                "FROM entities e LEFT JOIN ("
+                "  SELECT me.entity_id, count(*) AS c FROM memory_entities me "
+                "  JOIN memories m ON m.id = me.memory_id "
+                "  WHERE m.superseded_by IS NULL AND m.archived = false GROUP BY me.entity_id"
+                ") n ON n.entity_id = e.id "
+                f"WHERE e.merged_into IS NULL AND {scope_sql}",
                 (*scope_params,),
             )
             rows = cur.fetchall()
@@ -1301,9 +1347,11 @@ def _entity_terms() -> list[tuple]:
             if eid in info:
                 name, type_, summary, n = info[eid]
                 terms.append(((alias or "").strip().lower(), eid, name, type_, summary, n, True, alias))
-        if len(_entity_terms_cache) > 256:  # bounded: one entry per recently-active user
-            _entity_terms_cache.clear()
-        _entity_terms_cache[key] = {"at": now, "terms": terms}
+        with _entity_terms_lock:
+            if gen == _entity_terms_gen:  # no write happened while loading
+                if len(_entity_terms_cache) > 256:  # bounded: one entry per recently-active user
+                    _entity_terms_cache.clear()
+                _entity_terms_cache[key] = {"at": now, "terms": terms}
         return terms
     except Exception as exc:
         print(f"[orchestrator] warning: entity term load failed: {exc}", file=sys.stderr)
@@ -2536,6 +2584,32 @@ def backfill_vectors(force: bool = False) -> dict:
         conn.close()
 
 
+_backfill_running = threading.Event()
+
+
+def _kick_backfill() -> None:
+    """Run backfill_vectors in the background when it is due. It used to run
+    inline from the first nearest-neighbour query and every 10 minutes after,
+    which put ~1s of anti-join INSERT in front of the user's message. New rows
+    already get their vector on insert (dual-write); the backfill only catches
+    rows synced in without one, so a query never needs to wait for it."""
+    import time as _time
+
+    if _time.monotonic() - _vector_state["ensured_at"] < _VECTOR_CATCHUP_SECONDS:
+        return
+    if _backfill_running.is_set():
+        return
+    _backfill_running.set()
+
+    def _run():
+        try:
+            backfill_vectors()
+        finally:
+            _backfill_running.clear()
+
+    threading.Thread(target=_run, daemon=True, name="aanya-vector-backfill").start()
+
+
 def _hnsw_session_settings(cur, ef_search: int) -> None:
     """Transaction-local HNSW tuning. SET LOCAL cannot take a bound parameter,
     so this goes through set_config(..., is_local=true). ef_search above the
@@ -2567,7 +2641,7 @@ def nearest_memories(
     lit = _vec_literal(q_emb)
     if lit is None or not vector_available():
         return []
-    backfill_vectors()
+    _kick_backfill()
     conn = _connect()
     if conn is None:
         return []
@@ -2605,7 +2679,7 @@ def nearest_episodes(q_emb, limit: int = 20) -> list[dict]:
     lit = _vec_literal(q_emb)
     if lit is None or not vector_available():
         return []
-    backfill_vectors()
+    _kick_backfill()
     conn = _connect()
     if conn is None:
         return []

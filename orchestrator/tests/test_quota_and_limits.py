@@ -223,7 +223,7 @@ def test_dev_mode_never_records_or_refuses(dev, probe_users, monkeypatch):
     with user_scope.acting_as(uid):
         quota.check()  # never raises in dev
     assert limits.admit() is limits._NOOP
-    assert runner._scheduler.global_cap in (5, int(os.environ.get("AANYA_MAX_WORKERS", 5)))
+    assert runner._scheduler.global_cap in (None, int(os.environ.get("AANYA_MAX_WORKERS") or 0) or None)
     assert runner._worker_max_seconds() == 0
 
 
@@ -587,38 +587,55 @@ def test_scheduler_never_exceeds_per_user_cap_under_contention():
     assert peak["A"] <= 3 and sched.stats()["running_total"] == 0
 
 
-def test_scheduler_dev_config_is_the_old_fifo_semaphore_of_five(monkeypatch):
-    monkeypatch.delenv("AANYA_DEPLOYMENT", raising=False)
-    monkeypatch.delenv("AANYA_MAX_WORKERS", raising=False)
-    monkeypatch.delenv("AANYA_MAX_WORKERS_PER_USER", raising=False)
-    s = runner._Scheduler.from_env()
-    assert (s.global_cap, s.per_user_cap) == (5, 5)
-    granted: list = []
-    for i in range(7):
-        _spawn(s, "owner", i, granted)
-        _settle(s, running=min(i + 1, 5))
-    _wait_granted(granted, 5)
-    assert granted == [0, 1, 2, 3, 4]
-    s.release("owner")
-    _settle(s, running=5, queued=1)
-    _wait_granted(granted, 6)
-    assert granted == [0, 1, 2, 3, 4, 5]  # FIFO
-    s.release("owner")
-    _settle(s, running=5, queued=0)
-    _wait_granted(granted, 7)
-    assert granted[-1] == 6
-
-
-def test_scheduler_production_defaults(monkeypatch):
-    monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
-    monkeypatch.delenv("AANYA_MAX_WORKERS", raising=False)
-    monkeypatch.delenv("AANYA_MAX_WORKERS_PER_USER", raising=False)
-    s = runner._Scheduler.from_env()
-    assert (s.global_cap, s.per_user_cap) == (32, 32)  # no per-user cap by default
+def test_scheduler_from_env_has_no_fixed_cap(monkeypatch):
+    for mode in ("dev", "production"):
+        monkeypatch.setenv("AANYA_DEPLOYMENT", mode)
+        monkeypatch.delenv("AANYA_MAX_WORKERS", raising=False)
+        monkeypatch.delenv("AANYA_MAX_WORKERS_PER_USER", raising=False)
+        s = runner._Scheduler.from_env()
+        assert (s.global_cap, s.per_user_cap) == (None, None)
+        assert s.stats()["mode"] == "capacity"
     monkeypatch.setenv("AANYA_MAX_WORKERS", "8")
     monkeypatch.setenv("AANYA_MAX_WORKERS_PER_USER", "2")
     s = runner._Scheduler.from_env()
-    assert (s.global_cap, s.per_user_cap) == (8, 2)
+    assert (s.global_cap, s.per_user_cap) == (8, 2)  # explicit ceilings still apply
+
+
+def test_scheduler_admits_by_capacity_not_count():
+    room = {"n": 7}  # the machine has room for 7 right now
+    sched = runner._Scheduler(admit=lambda running: (running < room["n"], f"busy at {running}"))
+    granted: list = []
+    for i in range(10):
+        _spawn(sched, "owner", i, granted)
+    s = _settle(sched, running=7, queued=3)
+    assert s["waiting_because"] == "busy at 7"
+    _wait_granted(granted, 7)
+    assert granted == list(range(7))  # FIFO within one user
+    room["n"] = 9  # load drops while nothing has finished: the poll admits more
+    _settle(sched, running=9, queued=1)
+    _wait_granted(granted, 9)
+    for _ in range(9):
+        sched.release("owner")
+    _settle(sched, running=1, queued=0)
+    sched.release("owner")
+
+
+def test_scheduler_first_worker_is_admitted_on_a_busy_machine(monkeypatch):
+    from orchestrator import capacity
+
+    capacity._reset_for_tests()
+
+    monkeypatch.delenv("AANYA_CAPACITY", raising=False)
+    monkeypatch.setattr(capacity, "sample", lambda: capacity.Sample(8, 80.0, 8192, 10))
+    sched = runner._Scheduler(admit=lambda running: capacity.check("worker", running))
+    granted: list = []
+    _spawn(sched, "owner", "a", granted)
+    _spawn(sched, "owner", "b", granted)
+    _settle(sched, running=1, queued=1)
+    assert granted == ["a"]
+    sched.release("owner")
+    _settle(sched, running=1, queued=0)
+    sched.release("owner")
 
 
 # ------------------------------------------------------ wall-clock cap

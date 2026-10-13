@@ -17,7 +17,8 @@ import time
 from pathlib import Path
 from collections import deque
 
-from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot
+from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot, wait_reporter
+from ..proc_tree import kill_tree
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
     TimeoutInspectionContext,
@@ -218,6 +219,7 @@ def _claude_code(
             tool_name="claude_code",
             prompt=prompt,
             cancel_event=cancel_event,
+            on_wait=wait_reporter("Claude Code"),
         ):
             with _SESSIONS_LOCK:
                 if resume:
@@ -337,7 +339,7 @@ def _claude_code_locked(
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
-                proc.kill()
+                kill_tree(proc)
                 return
             now = time.monotonic()
             idle_for = now - last_activity[0]
@@ -391,7 +393,10 @@ def _claude_code_locked(
                     ),
                 )
             )
-            if last_activity[0] > activity_before:
+            # Output that arrived during the inspection only proves life after an
+            # IDLE timeout. A process that never stops printing must still hit
+            # the absolute ceiling when the inspector says it is stuck.
+            if kind == "idle" and last_activity[0] > activity_before:
                 extend = True
             if extend:
                 extensions_used[0] += 1
@@ -414,7 +419,7 @@ def _claude_code_locked(
             timed_out = True
             timeout_kind = kind
             timeout_diagnosis = result.reason
-            proc.kill()
+            kill_tree(proc)
             return
 
     watchdog = threading.Thread(target=_watchdog, daemon=True)

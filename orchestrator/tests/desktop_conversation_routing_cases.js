@@ -143,7 +143,7 @@ check(
   'sendMessage() only takes over the visible chat if the view has not moved on since the send started',
 );
 check(
-  src.includes('_reattachLiveStreams'),
+  src.includes('_restoreLiveExchanges'),
   'reopening a conversation re-binds any still-live stream to the freshly-rendered DOM instead of a detached node',
 );
 check(

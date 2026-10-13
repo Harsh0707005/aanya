@@ -164,7 +164,7 @@ def hermetic_loop(monkeypatch):
     monkeypatch.setattr(core, "log_exchange", lambda *a, **k: None)
     monkeypatch.setattr(core, "should_consolidate", lambda: False)
     monkeypatch.setattr(core, "_flush_lessons", lambda *a, **k: None)
-    monkeypatch.setattr(core, "_assess_budget", lambda *a, **k: (False, "inspector should not be needed"))
+    monkeypatch.setattr(core, "_check_progress", lambda *a, **k: ("unknown", "inspector should not be needed"))
 
 
 def test_identical_call_loop_is_warned_then_stopped_early(hermetic_loop):
@@ -172,7 +172,7 @@ def test_identical_call_loop_is_warned_then_stopped_early(hermetic_loop):
     with pytest.raises(RuntimeError) as ei:
         core._run_loop(provider, "Fake", [Message(role="user", content="go")], "system", "go",
                        "task:t7:x", False, None, None, None, set(), set(), [], [], "scratch:t", {})
-    # Stopped at the abort threshold, nowhere near the 60-turn cap.
+    # Stopped at the abort threshold by the loop breaker.
     assert len(provider.seen_messages) == core._REPEAT_ABORT_AT
     assert "identical" in str(ei.value) and "STUCK" in str(ei.value)
     # The warning was injected as a USER message after the tool result,
@@ -365,7 +365,13 @@ def test_busy_marker_is_held_through_result_surfacing_not_just_core_run(monkeypa
     monkeypatch.setattr(runner, "_emit_terminal", spy_emit)
     runner.set_event_sink(lambda *a, **k: None)
     try:
-        assert busy_marker.read(pid) == 0  # idle before dispatch
+        # Idle before dispatch. A previous test's worker can still be in its
+        # finally (it returns once the task is marked FAILED/DONE, which is
+        # before the marker is released), so let it finish first.
+        deadline = _time.time() + 5
+        while busy_marker.read(pid) != 0 and _time.time() < deadline:
+            _time.sleep(0.02)
+        assert busy_marker.read(pid) == 0
         task = runner.dispatch(title="capture probe", request="capture the API", voice=True)
         # Wait for the spy to record the terminal emit, NOT just for the status:
         # _run_task sets status=DONE (which flips is_terminal()) BEFORE it calls

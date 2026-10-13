@@ -423,6 +423,43 @@ def find_by_local_id(local_id: str) -> dict | None:
         conn.close()
 
 
+def rows_for_auto_resume(task_ids: list[int], within_hours: float) -> list[dict]:
+    """The just-interrupted rows that are recent enough to resume, with their
+    owner and how many times the chain has been resumed already. Not scoped to
+    a caller: startup recovery runs as the system, and each resume is
+    dispatched as the row's own user."""
+    if not task_ids:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "WITH RECURSIVE chain AS ("
+                "  SELECT id AS start, id, resumed_from, 0 AS depth FROM tasks WHERE id = ANY(%s)"
+                "  UNION ALL"
+                "  SELECT c.start, t.id, t.resumed_from, c.depth + 1 FROM tasks t"
+                "  JOIN chain c ON t.id = c.resumed_from WHERE c.depth < 20"
+                ") "
+                "SELECT t.id, t.title, t.request, t.source, t.user_id, "
+                "  (SELECT max(depth) FROM chain WHERE start = t.id) "
+                "FROM tasks t WHERE t.id = ANY(%s) "
+                "AND t.created_at > now() - %s * interval '1 hour' ORDER BY t.id",
+                (task_ids, task_ids, float(within_hours)),
+            )
+            return [
+                {"id": r[0], "title": r[1], "request": r[2], "source": r[3],
+                 "user_id": r[4], "resumes_so_far": int(r[5] or 0)}
+                for r in cur.fetchall()
+            ]
+    except Exception as exc:
+        print(f"[tasks.store] warning: auto-resume lookup failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
 def get_task(task_key: int) -> dict | None:
     """One task by its durable row id (not the in-process local_id, which is
     ambiguous across process lifetimes — use this for resume_task).

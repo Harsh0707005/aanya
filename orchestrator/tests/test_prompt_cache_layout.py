@@ -5,7 +5,6 @@ changes per turn or per request comes AFTER everything that does not.
   a run (no clock, no budget counter, no scratchpad rewritten into them);
 - per-request context (date/time, memories, site maps …) travels inside the
   current user message, fenced off from the user's own words;
-- the budget counter is an occasional APPENDED note, never a rewrite;
 - task_note returns the full pad instead of relying on a per-turn re-render;
 - the Claude adapter places cache breakpoints on tools, system and the last
   message, and every adapter reports normalized token usage.
@@ -100,17 +99,6 @@ def test_tool_list_is_reused_unless_the_registry_changes(hermetic, monkeypatch):
     provider = _Provider(n_tool_turns=3)
     _run(provider)
     assert len(built) == 1, "tool list must be built once per run when nothing changed"
-
-
-def test_budget_milestones_fire_at_half_and_near_the_cap_only():
-    sent = set()
-    fired = {t: core._budget_milestone(t, 20, sent) for t in range(1, 21)}
-    turns = [t for t, n in fired.items() if n]
-    assert turns == [10, 16]  # half, then the 80% crossing
-    assert "near the cap" in fired[16]
-    assert "near the cap" not in fired[10]
-    # An extension re-arms the milestones for the new budget.
-    assert core._budget_milestone(36, 45, sent) is not None
 
 
 def test_request_context_lives_in_the_user_message_not_the_system(hermetic, monkeypatch):
