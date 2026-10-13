@@ -13,14 +13,36 @@ from orchestrator import coding_concurrency as cc
 @pytest.fixture(autouse=True)
 def _reset_concurrency_state(monkeypatch):
     monkeypatch.delenv("AANYA_CODING_CONCURRENCY", raising=False)
+    # These tests exercise the explicit ceiling; keep live machine load out.
+    monkeypatch.setenv("AANYA_CAPACITY", "off")
+    from orchestrator import capacity
+
+    capacity._reset_for_tests()
     cc._reset_for_tests()
     yield
     cc._reset_for_tests()
+    capacity._reset_for_tests()
 
 
-def test_default_limit_is_one():
-    assert cc.get_limit() == 1
-    assert cc.get_status() == {"limit": 1, "active": 0, "queued": 0}
+def _counts():
+    st = cc.get_status()
+    return {"limit": st["limit"], "active": st["active"], "queued": st["queued"]}
+
+
+def test_default_has_no_ceiling():
+    assert cc.get_limit() is None
+    assert _counts() == {"limit": None, "active": 0, "queued": 0}
+    assert cc.get_status()["mode"] == "capacity"
+
+
+def test_default_starts_many_agents_when_capacity_allows():
+    holders = [cc.acquire_coding_slot("cursor_agent") for _ in range(6)]
+    for h in holders:
+        h.__enter__()
+    assert cc.get_status()["active"] == 6
+    for h in holders:
+        h.__exit__(None, None, None)
+    assert cc.get_status()["active"] == 0
 
 
 def test_env_var_sets_initial_limit(monkeypatch):
@@ -29,17 +51,21 @@ def test_env_var_sets_initial_limit(monkeypatch):
     assert cc.get_limit() == 4
 
 
-def test_env_var_invalid_falls_back_to_default(monkeypatch):
+def test_env_var_invalid_or_zero_means_no_ceiling(monkeypatch):
     monkeypatch.setenv("AANYA_CODING_CONCURRENCY", "nope")
     cc._reset_for_tests()
-    assert cc.get_limit() == 1
+    assert cc.get_limit() is None
+    monkeypatch.setenv("AANYA_CODING_CONCURRENCY", "0")
+    cc._reset_for_tests()
+    assert cc.get_limit() is None
 
 
-def test_set_limit_clamps_to_at_least_one():
-    assert cc.set_limit(0) == 1
-    assert cc.set_limit(-3) == 1
+def test_set_limit_zero_or_negative_removes_the_ceiling():
     assert cc.set_limit(5) == 5
     assert cc.get_limit() == 5
+    assert cc.set_limit(0) is None
+    assert cc.set_limit(-3) is None
+    assert cc.get_limit() is None
 
 
 def test_acquire_increments_and_releases_active():
@@ -93,7 +119,7 @@ def test_second_waiter_queues_until_slot_frees():
     t2.join(timeout=2.0)
     assert entered_second.is_set()
     assert errors == []
-    assert cc.get_status() == {"limit": 1, "active": 0, "queued": 0}
+    assert _counts() == {"limit": 1, "active": 0, "queued": 0}
 
 
 def test_raising_limit_wakes_waiters():
@@ -169,3 +195,51 @@ def test_cancel_while_queued_raises_without_taking_slot():
     assert isinstance(raised[0], cc.CodingSlotCancelled)
     assert cc.get_status()["active"] == 0
     assert cc.get_status()["queued"] == 0
+
+
+# ------------------------------------------------------- capacity admission
+
+
+def test_waits_while_capacity_says_no_and_starts_when_it_frees(monkeypatch):
+    from orchestrator import capacity
+
+    monkeypatch.delenv("AANYA_CAPACITY", raising=False)
+    room = {"ok": False}
+    monkeypatch.setattr(
+        capacity, "check", lambda kind, running: (room["ok"] or running == 0, "memory low (test)")
+    )
+    notes: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def first():
+        with cc.acquire_coding_slot("cursor_agent"):
+            release.wait(3)
+
+    def second():
+        with cc.acquire_coding_slot("claude_code", on_wait=lambda r, w: notes.append(r)):
+            entered.set()
+
+    t1 = threading.Thread(target=first)
+    t1.start()
+    time.sleep(0.05)
+    t2 = threading.Thread(target=second)
+    t2.start()
+    time.sleep(0.3)
+    assert not entered.is_set()  # no room: queued, not started
+    assert notes == ["memory low (test)"]  # and the wait was reported
+    assert cc.get_status()["waiting_because"] == "memory low (test)"
+    room["ok"] = True  # load drops; nothing finished, the poll notices
+    assert entered.wait(2.0)
+    release.set()
+    t1.join(2)
+    t2.join(2)
+
+
+def test_first_agent_always_starts_even_when_capacity_says_no(monkeypatch):
+    from orchestrator import capacity
+
+    monkeypatch.delenv("AANYA_CAPACITY", raising=False)
+    monkeypatch.setattr(capacity, "sample", lambda: capacity.Sample(8, 80.0, 8192, 10))
+    with cc.acquire_coding_slot("cursor_agent"):
+        assert cc.get_status()["active"] == 1
