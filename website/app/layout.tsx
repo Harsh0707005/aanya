@@ -1,6 +1,13 @@
 import type { Metadata, Viewport } from "next";
+import Script from "next/script";
 import "./globals.css";
 import SiteEnhancements from "@/components/SiteEnhancements";
+
+/*
+ * Baked into the static export (output: "export" has no runtime env).
+ * https://www.googletagmanager.com/gtag/js?id=G-EVQD1G9QN9
+ */
+const GA_MEASUREMENT_ID = "G-EVQD1G9QN9";
 
 /*
  * The single place to set the absolute site URL (OG/Twitter images, canonical
@@ -111,6 +118,18 @@ export default function RootLayout({
       <body>
         {children}
         <SiteEnhancements />
+        <Script
+          src={`https://www.googletagmanager.com/gtag/js?id=${GA_MEASUREMENT_ID}`}
+          strategy="afterInteractive"
+        />
+        <Script id="google-analytics" strategy="afterInteractive">
+          {`
+            window.dataLayer = window.dataLayer || [];
+            function gtag(){dataLayer.push(arguments);}
+            gtag('js', new Date());
+            gtag('config', '${GA_MEASUREMENT_ID}');
+          `}
+        </Script>
       </body>
     </html>
   );
