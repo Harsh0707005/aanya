@@ -227,18 +227,36 @@ def set_enabled(schedule_id: int, enabled: bool) -> bool | None:
         conn.close()
 
 
+# A run more than this late was missed (aanya was closed, the Mac was asleep):
+# it is skipped, not fired the moment aanya comes back. A recurring job moves on
+# to its next slot; a one-off is turned off. Far above the 20s poll, so a job is
+# never skipped while aanya is running normally. 0 or less restores catch-up.
+_MISSED_GRACE_SECONDS = float(os.environ.get("AANYA_SCHEDULE_MISSED_GRACE_SECONDS", "300"))
+_MAX_SKIPS_PER_CLAIM = 500
+
+
 def claim_due() -> dict | None:
     """Atomically claim the single most-overdue enabled schedule and advance its
     next_run_at (or disable it if it's a 'once'), returning the claimed job to
     run — or None if nothing is due. SKIP LOCKED means concurrent schedulers
-    never grab the same job."""
+    never grab the same job. Runs missed by more than _MISSED_GRACE_SECONDS are
+    skipped (advanced or disabled) without being returned."""
+    for _ in range(_MAX_SKIPS_PER_CLAIM):
+        job = _claim_one()
+        if job is None or not job.get("missed"):
+            return job
+    return None
+
+
+def _claim_one() -> dict | None:
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, title, request, kind, spec, last_check_fingerprint, check_failures, user_id "
+                "SELECT id, title, request, kind, spec, last_check_fingerprint, check_failures, user_id, "
+                "EXTRACT(EPOCH FROM (now() - next_run_at)) "
                 "FROM schedules "
                 "WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= now() "
                 "ORDER BY next_run_at FOR UPDATE SKIP LOCKED LIMIT 1"
@@ -247,9 +265,20 @@ def claim_due() -> dict | None:
             if not row:
                 conn.rollback()
                 return None
-            sid, title, request, kind, spec_json, last_fp, failures, owner_uid = row
+            sid, title, request, kind, spec_json, last_fp, failures, owner_uid, late = row
             spec = json.loads(spec_json or "{}")
             nxt = compute_next_run(kind, spec) if kind != "once" else None
+            missed = _MISSED_GRACE_SECONDS > 0 and float(late or 0) > _MISSED_GRACE_SECONDS
+            if missed:
+                if nxt is None:
+                    cur.execute("UPDATE schedules SET enabled = false WHERE id = %s", (sid,))
+                else:
+                    cur.execute("UPDATE schedules SET next_run_at = %s WHERE id = %s", (nxt, sid))
+                conn.commit()
+                what = "turned off" if nxt is None else f"next run {nxt:%Y-%m-%d %H:%M}"
+                print(f"[schedules] skipped missed run of #{sid} '{title}' "
+                      f"({int(float(late) // 60)} min late; {what})", file=sys.stderr, flush=True)
+                return {"id": sid, "missed": True}
             if nxt is None:
                 cur.execute(
                     "UPDATE schedules SET enabled = false, last_run_at = now() WHERE id = %s", (sid,)
