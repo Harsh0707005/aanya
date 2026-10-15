@@ -1,7 +1,6 @@
 "use client";
 
 import { PRELAUNCH } from "@/lib/launch";
-import ToWaitlist from "@/components/ToWaitlist";
 
 import { useEffect, useState } from "react";
 import SiteHeader from "@/components/SiteHeader";
@@ -114,8 +113,10 @@ function KindPill({ kind }: { kind: ReleaseKind }) {
   return <span className={`download-kind download-kind-${kind}`}>{kind}</span>;
 }
 
+// Public by direct link even before launch (people we invite are sent here);
+// the header leaves it out while PRELAUNCH is on.
 export default function DownloadPageGate() {
-  return PRELAUNCH ? <ToWaitlist /> : <DownloadPage />;
+  return <DownloadPage />;
 }
 
 function DownloadPage() {
@@ -318,6 +319,10 @@ function DownloadPage() {
                     session.user.email}
                   {" · "}
                   <a href="/account">Your account</a>
+                </>
+              ) : session.status === "signed_out" && PRELAUNCH ? (
+                <>
+                  Not invited yet? <a href="/waitlist">Join the waitlist</a>
                 </>
               ) : session.status === "signed_out" ? (
                 <>
