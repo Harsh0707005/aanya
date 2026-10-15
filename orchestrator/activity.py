@@ -99,6 +99,8 @@ class ActivitySession:
         entry: dict = {"text": text}
         if event.get("task_id"):
             entry["task_id"] = event["task_id"]
+        if event.get("attachments"):
+            entry["attachments"] = event["attachments"]
         self.activity_log.append(entry)
         if len(self.activity_log) > 400:
             self.activity_log = self.activity_log[-400:]
@@ -218,6 +220,19 @@ def publish(event: dict, *, task_id: str | None = None) -> None:
             from . import ws_hub
 
             ws_hub.broadcast(event)
+        except Exception:
+            pass
+
+
+def put_to_task_sessions(event: dict, task_id: str) -> None:
+    """Hand an event straight to every /ask/stream session that noted this
+    background task (no WebSocket fan-out — the caller does that)."""
+    with _lock:
+        sessions = list(_sessions)
+    for session in sessions:
+        try:
+            if task_id in session.task_ids:
+                session.put(event)
         except Exception:
             pass
 

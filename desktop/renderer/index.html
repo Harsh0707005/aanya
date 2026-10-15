@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: aanya-media:; media-src aanya-media: blob:; font-src 'self'; connect-src 'none'" />
+    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: aanya-media: https://logos.composio.dev; media-src aanya-media: blob:; font-src 'self'; connect-src 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>aanya</title>
   <link rel="stylesheet" href="styles.css" />
@@ -365,6 +365,7 @@
   <script src="connectors-apps.js"></script>
   <script src="app-cards.js"></script>
   <script src="worklog.js"></script>
+  <script src="ask-cards.js"></script>
   <script src="app.js"></script>
   <!-- monitors.js is a mount hook for another worker's widget. A missing or
        failing external script cannot abort app.js (already run) and carries

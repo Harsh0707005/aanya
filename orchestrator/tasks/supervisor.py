@@ -185,7 +185,7 @@ def _signature(tasks, now: float | None = None) -> str:
     for t in tasks:
         status = str(t.status.value)
         stalled = False
-        if not t.is_terminal():
+        if not t.is_terminal() and not getattr(t, "waiting_input", None):
             since = _last_ts(t) or (getattr(t, "started_at", None) or 0)
             stalled = bool(since) and now - since > STALL_AFTER
         parts.append((t.id, status, round(_last_ts(t, failures_only=True), 3), stalled))
@@ -201,6 +201,8 @@ def _snapshot(m: Mission, tasks) -> str:
         age = f", {int((now - started) / 60)} min" if started else ""
         lines.append(f"\n[{t.id}] {t.title} — {status}{age}")
         lines.append(f"  brief: {(t.request or '').strip()[:600]}")
+        if getattr(t, "waiting_input", None):
+            lines.append(f"  WAITING for the person to answer: {t.waiting_input[:300]} (don't steer or cancel it for being quiet)")
         recent = [a.get("message", "") for a in (t.activity or [])][-_ACTIVITY_LINES:]
         if recent:
             lines.append("  recent steps:")

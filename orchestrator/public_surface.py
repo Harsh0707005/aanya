@@ -187,7 +187,7 @@ def scrub_activity_items(items) -> list:
                 continue
             cleaned = scrub_line(str(item.get(key) or ""))
             if cleaned:
-                kept = {k: v for k, v in item.items() if k in ("task_id", "ts", "kind")}
+                kept = {k: v for k, v in item.items() if k in ("task_id", "ts", "kind", "attachments")}
                 kept[key] = cleaned
                 out.append(kept)
     return out
@@ -403,3 +403,21 @@ def guard_text(text: str | None) -> str:
     for name in sig["tools"]:
         out = re.sub(rf"`?(?<![\w-]){re.escape(name)}(?![\w-])`?", name.replace("_", " "), out, flags=re.I)
     return re.sub(r"[ \t]{2,}", " ", out)
+
+
+def scrub_input_event(event: dict) -> dict:
+    """A question card for someone other than the owner: the same answer
+    guard as any reply, applied to the words on the card."""
+    try:
+        card = dict(event.get("input") or {})
+        for key in ("question", "details", "header", "answer"):
+            if card.get(key):
+                card[key] = scrub_answer(card[key])
+        opts = []
+        for o in card.get("options") or []:
+            opts.append({**o, "label": scrub_answer(o.get("label", "")) or o.get("label", ""),
+                         "description": scrub_answer(o.get("description", ""))})
+        card["options"] = opts
+        return {**event, "input": card}
+    except Exception:
+        return event

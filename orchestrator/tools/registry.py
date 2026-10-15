@@ -106,6 +106,14 @@ def execute(name: str, arguments: dict, cancel_event: "threading.Event | None" =
     """
     info: dict = {}
     started = time.monotonic()
+    try:
+        from .run_shell import guard_tool_call
+
+        refusal = guard_tool_call(name, arguments)
+    except Exception:
+        refusal = None
+    if refusal:
+        return refusal
     result = _execute_routed(name, arguments, cancel_event, info)
     _log_command(name, info, result, started)
     return result

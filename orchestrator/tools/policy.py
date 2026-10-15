@@ -56,6 +56,9 @@ _PLATFORM = {
     # tasks, schedules, workflows (steps are re-checked individually)
     "start_task", "list_tasks", "task_status", "cancel_task", "resume_task", "send_thought",
     "task_note", "task_progress",
+    # talking to the person mid-work (share_with_user attaches files only for
+    # the owner — it reads server paths; see tools/ask_user.py)
+    "ask_user", "share_with_user",
     "schedule_task", "list_schedules", "cancel_schedule", "update_schedule",
     "save_workflow", "list_workflows", "forget_workflow", "run_workflow",
     # public-service lookups

@@ -62,7 +62,7 @@ function testWords() {
   assert.strictEqual(C.dismissedLine(g), 'Gmail not connected');
   assert.strictEqual(C.continueText(g), 'Connected Gmail, go ahead.');
   assert.strictEqual(C.usePhrase({ app: 'Gmail' }), 'Using Gmail…');
-  assert.strictEqual(C.logoUrl('google_calendar'), 'aanya-media://logo/google_calendar');
+  assert.strictEqual(C.logoUrl('google_calendar'), 'https://logos.composio.dev/api/google_calendar');
   assert.strictEqual(C.logoUrl('../x'), '');
   pass('plain words and logo urls');
 }

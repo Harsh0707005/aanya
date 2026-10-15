@@ -170,6 +170,9 @@ class WsConnection:
                 return _same_user(event.get("user_id"), self.user_id)
             if kind in {"hello", "snapshot", "ping", "pong", "error"}:
                 return True
+            if kind in ("input_request", "input_resolved"):
+                # A question aanya asked one person is theirs alone — admins too.
+                return _same_user(event.get("user_id"), self.user_id)
             # A monitor / scheduled run is not conversation work: it must never
             # land in a conversation client's task stream (this gate applies to
             # admins too — admin-ness does not make it a conversation event).
@@ -318,6 +321,8 @@ def _public_event(event: dict) -> dict | None:
     kind = event.get("type")
     if kind == "task":
         return public_surface.scrub_task_event(event)
+    if kind in ("input_request", "input_resolved"):
+        return public_surface.scrub_input_event(event)
     if kind in ("activity", "task_log"):
         key = "text" if kind == "activity" else "message"
         text = public_surface.scrub_line(event.get(key))

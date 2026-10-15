@@ -11,6 +11,8 @@
     auth: null, // { mode, user, reachable, persisted, serverUrl }
     appBooted: false,
     conversations: [],
+    // Open questions aanya asked (ask_user): id -> input row (orchestrator/user_input.py).
+    inputs: new Map(),
     total: 0,
     hasMore: false,
     offset: 0,
@@ -176,6 +178,7 @@
     }
 
     await loadConversations(true);
+    loadPendingInputs();
     if (state.settings.lastConversationId) {
       const found = state.conversations.find((c) => c.id === state.settings.lastConversationId);
       // Restoring the last conversation at boot must not pull the user out
@@ -1771,7 +1774,17 @@
     return false;
   }
 
+  /** Does aanya need an answer from the person in this conversation? */
+  function conversationNeedsYou(id) {
+    if (!id) return false;
+    for (const inp of state.inputs.values()) {
+      if (inp.conversation_id === id && (inp.status || 'pending') === 'pending') return true;
+    }
+    return false;
+  }
+
   function convoStatusClass(id) {
+    if (conversationNeedsYou(id)) return ' needs-you';
     if (conversationWorking(id)) return ' is-working';
     if (unreadDone.has(id) && id !== state.currentId) return ' is-unread';
     return '';
@@ -1781,9 +1794,13 @@
   function refreshConvoIndicators() {
     for (const row of $$('#convo-list .convo-item')) {
       const id = row.dataset.id;
-      const working = conversationWorking(id);
+      const needs = conversationNeedsYou(id);
+      const working = !needs && conversationWorking(id);
+      row.classList.toggle('needs-you', needs);
       row.classList.toggle('is-working', working);
-      row.classList.toggle('is-unread', !working && unreadDone.has(id) && id !== state.currentId);
+      row.classList.toggle('is-unread', !needs && !working && unreadDone.has(id) && id !== state.currentId);
+      const title = row.querySelector('.ci-title');
+      if (title) title.title = needs ? 'aanya needs your answer here' : '';
     }
   }
   let _indicatorTimer = null;
@@ -2133,6 +2150,7 @@
       const empty = inner.querySelector('.empty-state');
       if (empty) empty.remove();
       inner.appendChild(stream.exchangeEl);
+      for (const ex of stream.extraExchanges || []) inner.appendChild(ex);
       restored = true;
     }
     if (restored) {
@@ -2202,6 +2220,7 @@
       }
       inner.appendChild(hydrateExchange(m));
     }
+    renderInputsForCurrent();
   }
 
   // The small brand tile that marks aanya's side of the conversation.
@@ -2241,6 +2260,16 @@
       meta.textContent = fmtClock(m.created_at);
       user.appendChild(meta);
       wrap.appendChild(user);
+    }
+    // What you added while she was still working on it, in the order sent.
+    for (const extra of m.interjections || []) {
+      const u = document.createElement('div');
+      u.className = 'msg msg-user interjected';
+      const b = document.createElement('div');
+      b.className = 'bubble';
+      b.textContent = extra;
+      u.appendChild(b);
+      wrap.appendChild(u);
     }
 
     // A turn that was sent but never answered — the process died mid-reply
@@ -2305,10 +2334,17 @@
     // The same plain work log a live reply has, folded into its summary line.
     if (thoughtsData.length || msgTasks.length) {
       const wl = AanyaWorkLog.WorkLog.fromHistory(
-        thoughtsData.filter((x) => typeof x === 'string' || (x && (x.text || x.message))),
+        thoughtsData.filter((x) => typeof x === 'string'
+          || (x && (x.text || x.message) && !(Array.isArray(x.attachments) && x.attachments.length))),
         msgTasks, (text, tid) => parseActivityStep(text, tid));
       asst._wl = wl;
       asst.appendChild(wl.el);
+    }
+    // Things she showed you mid-work (share_with_user).
+    for (const item of thoughtsData) {
+      if (item && typeof item === 'object' && Array.isArray(item.attachments) && item.attachments.length) {
+        addShare(asst, AanyaWorkLog.noteText(item.text || '') || '', item.attachments);
+      }
     }
     // "connect app …" lines in this message's activity → Connect cards.
     const connectReqs = appCardsLib() ? appCardsLib().collectConnectRequests(thoughtsData) : [];
@@ -2866,10 +2902,25 @@
     // Mirrors web/src/components/App.tsx's `displayText` — a typed message
     // wins; an attachment-only send shows/sends this instead of blank text.
     const displayText = text || '(attached files)';
-    const streamingHere = [...state.streams.values()].some(
+    const running = [...state.streams.values()].find(
       (s) => s.conversationId === state.currentId && !s.answered
     );
-    if (streamingHere) return;
+    if (running) {
+      // Files can't ride along into a running turn; plain text can.
+      if (attachmentMeta.length) {
+        toast('aanya is still on your last message. Send files once she has answered.');
+        return;
+      }
+      if (await addToRunningTurn(running, text)) {
+        if (!override) {
+          $('#composer-input').value = '';
+          autosize($('#composer-input'));
+          updateSendEnabled();
+        }
+        return;
+      }
+      // Nothing took it (the reply just finished): send it as a normal turn.
+    }
 
     let conversationId = state.currentId;
     const viewTokenAtSend = state.viewToken;
@@ -3041,6 +3092,14 @@
     const asst = stream.messageEl;
     const onScreen = conversationId === state.currentId;
 
+    if (event.type === 'input_request' || event.type === 'input_resolved') {
+      handleInputEvent(event);
+      return;
+    }
+    if (event.type === 'activity' && maybeShare(asst, event)) {
+      if (onScreen) maybeScroll();
+      return;
+    }
     if (event.type === 'activity') {
       // Never show internals (model names, tool/partner names, paths, raw output).
       const text = AanyaPlain.publicLine(event.text || '');
@@ -3084,6 +3143,16 @@
 
     if (event.type === 'answer') {
       stream.answered = true;
+      // You typed something the run finished before reading: it goes out as
+      // your next message instead (its bubble is redrawn by that send).
+      const leftovers = Array.isArray(event.unconsumed) ? event.unconsumed.filter((t) => t && String(t).trim()) : [];
+      if (leftovers.length) {
+        for (const ex of stream.extraExchanges || []) {
+          const u = ex.querySelector('.msg-user[data-injected]');
+          if (u && leftovers.includes(u.dataset.injected)) u.remove();
+        }
+        setTimeout(() => sendMessage({ text: leftovers.join('\n\n') }), 0);
+      }
       if (asst && asst._wl) asst._wl.answered();
       const answer = event.answer || '';
       if (asst && Array.isArray(event.attachments) && event.attachments.length) {
@@ -3205,6 +3274,217 @@
         ? AanyaPlain.toolPhrase(step.name)
         : AanyaPlain.stepPhrase(text);
     if (plain && phrase && plain.textContent !== phrase) plain.textContent = phrase;
+  }
+
+  // ── aanya asking you something: question / approval cards ─────────────
+  // The brain's ask_user tool (orchestrator/user_input.py). Cards arrive on
+  // the reply's stream and on /ws, and come back from GET /inputs after a
+  // reload. A background helper waits for the answer; the main reply doesn't,
+  // so its answer is sent as your next message.
+
+  function inputPlacement(inp) {
+    if (inp.task_id) {
+      const host = findAssistantForTask(inp.task_id);
+      if (host) return host;
+    }
+    for (const st of state.streams.values()) {
+      if (st.conversationId === inp.conversation_id && st.messageEl && !inp.task_id) return st.messageEl;
+    }
+    return $$('#messages-inner .msg-assistant').pop() || null;
+  }
+
+  function placeInputCard(inp) {
+    if (!inp || inp.conversation_id !== state.currentId) return;
+    let card = $(`.ask-card[data-input-id="${inp.id}"]`);
+    if (card) { card.update(inp); return; }
+    if ((inp.status || 'pending') !== 'pending') return;
+    const host = inputPlacement(inp);
+    if (!host) return;
+    card = window.AanyaAsk.cardEl(inp, { onAnswer: answerInput, onDismiss: dismissInput });
+    const time = host.querySelector(':scope > .asst-time');
+    if (time) host.insertBefore(card, time); else host.appendChild(card);
+    maybeScroll();
+  }
+
+  function renderInputsForCurrent() {
+    for (const inp of state.inputs.values()) placeInputCard(inp);
+  }
+
+  function handleInputEvent(ev) {
+    const inp = ev && ev.input;
+    if (!inp || !inp.id) return;
+    if (ev.type === 'input_resolved' || (inp.status && inp.status !== 'pending')) {
+      state.inputs.delete(inp.id);
+      const card = $(`.ask-card[data-input-id="${inp.id}"]`);
+      if (card) card.update(inp);
+    } else {
+      const known = state.inputs.has(inp.id);
+      state.inputs.set(inp.id, inp);
+      placeInputCard(inp);
+      if (!known) notifyNeedsYou(inp);
+    }
+    scheduleConvoIndicators();
+    if (state.currentId === inp.conversation_id) syncProcessingLabel();
+  }
+
+  function notifyNeedsYou(inp) {
+    const looking = inp.conversation_id === state.currentId && document.hasFocus() && !document.hidden;
+    if (looking) return;
+    try {
+      const n = new Notification('aanya needs your answer', { body: inp.question || '', silent: false });
+      n.onclick = () => { window.focus(); if (inp.conversation_id) openConversation(inp.conversation_id); };
+    } catch { /* notifications unavailable */ }
+  }
+
+  async function loadPendingInputs() {
+    try {
+      const res = await api('GET', '/inputs');
+      state.inputs.clear();
+      for (const inp of (res && res.inputs) || []) state.inputs.set(inp.id, inp);
+      renderInputsForCurrent();
+      scheduleConvoIndicators();
+    } catch { /* older brain without /inputs, or offline: no cards */ }
+  }
+
+  async function answerInput(inp, body) {
+    const res = await api('POST', `/inputs/${encodeURIComponent(inp.id)}/answer`, { body });
+    state.inputs.delete(inp.id);
+    const card = $(`.ask-card[data-input-id="${inp.id}"]`);
+    if (card) card.update({ status: 'answered', answer: (res && res.message || '').split('\n\n(Answer to:')[0] });
+    scheduleConvoIndicators();
+    // Nobody was waiting (the main reply asked and ended its turn): the answer
+    // carries the conversation on as your next message.
+    if (res && res.mode === 'message' && res.message) {
+      if (state.currentId !== inp.conversation_id && inp.conversation_id) await openConversation(inp.conversation_id);
+      await sendMessage({ text: res.message });
+    }
+  }
+
+  async function dismissInput(inp) {
+    try { await api('POST', `/inputs/${encodeURIComponent(inp.id)}/dismiss`); } catch { /* already closed */ }
+    state.inputs.delete(inp.id);
+    const card = $(`.ask-card[data-input-id="${inp.id}"]`);
+    if (card) card.update({ status: 'dismissed' });
+    scheduleConvoIndicators();
+  }
+
+  // ── Things aanya shows you while she works (share_with_user) ───────────
+
+  function addShare(asst, text, attachments) {
+    if (!asst) return;
+    const files = (attachments || []).filter((f) => f && f.id);
+    let box = asst._sharesEl;
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'msg-shares';
+      const before = asst._answerEl && asst._answerEl.parentNode === asst
+        ? asst._answerEl : asst.querySelector(':scope > .asst-time');
+      asst.insertBefore(box, before);
+      asst._sharesEl = box;
+    }
+    const key = files.map((f) => f.id).join(',') + '|' + text;
+    if ([...box.children].some((c) => c.dataset.key === key)) return;
+    const card = document.createElement('div');
+    card.className = 'share-card';
+    card.dataset.key = key;
+    if (text) {
+      const t = document.createElement('div');
+      t.className = 'share-text';
+      t.innerHTML = AanyaMarkdown.renderMarkdownLite(text);
+      card.appendChild(t);
+    }
+    if (files.length) {
+      const { media, docs } = window.AanyaMedia.split(files);
+      if (media.length) card.appendChild(window.AanyaMedia.gallery(media));
+      if (docs.length) card.appendChild(attachChips(docs, 'assistant'));
+    }
+    box.appendChild(card);
+  }
+
+  /** An activity event carrying files is a share: show it as a card. */
+  function maybeShare(asst, ev) {
+    if (!asst || !ev || !Array.isArray(ev.attachments) || !ev.attachments.length) return false;
+    const text = AanyaWorkLog.noteText(ev.text || '') || '';
+    addShare(asst, text, ev.attachments);
+    return true;
+  }
+
+  // ── Replies stay in the order the conversation happened ───────────────
+  // A helper that finishes after you've already said something newer posts
+  // its result at the bottom, as a reply, instead of only updating a message
+  // you'd have to scroll back up to.
+
+  function isLastExchange(asst) {
+    const ex = asst && asst.closest('.exchange');
+    const all = $$('#messages-inner > .exchange');
+    return !ex || all[all.length - 1] === ex;
+  }
+
+  function postFollowUp(asst, event) {
+    const id = normalizeTaskId(event.task_id || event.id);
+    if (!id || !state.currentId) return;
+    asst._followedUp = asst._followedUp || new Set();
+    if (asst._followedUp.has(id)) return;
+    const st = String(event.status || '').toLowerCase();
+    const body = st === 'done' ? (event.result || '') : (event.error ? `I couldn’t finish this: ${event.error}` : '');
+    if (!String(body).trim()) return;
+    asst._followedUp.add(id);
+    const prev = asst.closest('.exchange');
+    const userText = prev && prev.querySelector('.msg-user .bubble');
+    const ex = document.createElement('div');
+    ex.className = 'exchange follow-up';
+    const msg = document.createElement('div');
+    msg.className = 'msg msg-assistant';
+    msg.appendChild(assistantHead());
+    if (userText && userText.textContent) {
+      const ref = document.createElement('button');
+      ref.type = 'button';
+      ref.className = 'reply-ref';
+      const q = userText.textContent.trim();
+      ref.textContent = `Re: ${q.length > 80 ? q.slice(0, 79) + '…' : q}`;
+      ref.title = 'Show the earlier message';
+      ref.addEventListener('click', () => prev.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+      msg.appendChild(ref);
+    }
+    const ans = document.createElement('div');
+    ans.className = 'answer';
+    ans.innerHTML = AanyaMarkdown.renderMarkdownLite(body);
+    wireAnswerLinks(ans);
+    msg.appendChild(ans);
+    msg._answerEl = ans;
+    if (Array.isArray(event.attachments) && event.attachments.length) addFiles(msg, event.attachments);
+    msg.appendChild(assistantTime());
+    ex.appendChild(msg);
+    $('#messages-inner').appendChild(ex);
+    maybeScroll();
+  }
+
+  /** Text typed while aanya is still on this conversation's reply: add it to
+   *  that reply (the running turn reads it before its next step) and keep the
+   *  thread in order — your new message, then her reply below it. Returns
+   *  true when the running turn took it. */
+  async function addToRunningTurn(stream, text) {
+    let res;
+    try {
+      res = await api('POST', '/ask/inject', { body: { conversation_id: stream.conversationId, text } });
+    } catch { return false; }
+    if (!res || !res.queued) return false;
+    const exchange = document.createElement('div');
+    exchange.className = 'exchange interjection';
+    const user = document.createElement('div');
+    user.className = 'msg msg-user';
+    user.innerHTML = '<div class="bubble"></div><div class="msg-meta"></div>';
+    user.querySelector('.bubble').textContent = text;
+    user.querySelector('.msg-meta').textContent = fmtClock();
+    user.dataset.injected = text;
+    exchange.appendChild(user);
+    const asst = stream.messageEl;
+    if (asst) exchange.appendChild(asst); // her reply now sits under your newest message
+    $('#messages-inner').appendChild(exchange);
+    stream.extraExchanges = stream.extraExchanges || [];
+    stream.extraExchanges.push(exchange);
+    scrollToBottom(true);
+    return true;
   }
 
   // ── App work in the chat: "using app" steps + "Connect X?" cards ──────
@@ -4622,6 +4902,7 @@
       asst.insertBefore(asst._wl.el, before);
     }
     asst._wl.task(next);
+    if (next.status && isTerminal(next.status) && !isLastExchange(asst)) postFollowUp(asst, { ...event, ...next });
     let chips = asst._chipsEl;
     if (!chips) {
       chips = document.createElement('div');
@@ -4828,6 +5109,10 @@
       try { AanyaOffice.handleWsEvent(ev); } catch (err) { console.error('office', err); }
     }
     if (ev.type === 'aanya') return;
+    if (ev.type === 'input_request' || ev.type === 'input_resolved') {
+      handleInputEvent(ev);
+      return;
+    }
     if (ev.type === 'snapshot') {
       state.tasks.clear();
       for (const t of ev.tasks || []) {
@@ -4867,6 +5152,10 @@
       // previously-learned owner). A task with no resolvable owner is not
       // attached to the conversation on screen.
       const owner = ev.conversation_id || state.taskOwners.get(id);
+      if (owner && owner === state.currentId && Array.isArray(ev.attachments) && ev.attachments.length) {
+        const host = findAssistantForTask(id) || $$('.msg-assistant').pop();
+        if (maybeShare(host, ev)) return;
+      }
       const shown = AanyaPlain.publicLine(ev.text || '');
       if (shown && owner && owner === state.currentId) {
         const asst = findAssistantForTask(id);
@@ -5316,6 +5605,7 @@
     restorePromise = (async () => {
       try {
         try { window.aanya.wsReconnect(); } catch { /* best effort */ }
+        loadPendingInputs();
         // Booted from a session main could not verify: re-resolve it so the
         // socket and device link start (main pushes auth:changed too).
         if (state.auth && state.auth.reachable === false) {

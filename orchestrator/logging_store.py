@@ -418,6 +418,9 @@ def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
                 # Inbound uploads the user attached to this turn — replace
                 # (not append): one ask has one definitive list. Distinct
                 # from outbound ``attachments`` (files aanya sends back).
+                if patch.get("interjections"):
+                    current["interjections"] = (list(current.get("interjections") or [])
+                                                + [str(x) for x in patch["interjections"] if x])[-20:]
                 if "user_attachments" in patch:
                     current["user_attachments"] = list(patch["user_attachments"] or [])
                 cur.execute(

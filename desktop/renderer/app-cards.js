@@ -19,7 +19,7 @@
 (function (root) {
   'use strict';
 
-  var LOGO_BASE = 'aanya-media://logo/';
+  var LOGO_BASE = 'https://logos.composio.dev/api/';
   var SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
   var SEP = ' · ';   // " · "
 

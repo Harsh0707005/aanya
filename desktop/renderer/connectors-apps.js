@@ -64,15 +64,13 @@
     return k === 'connected' || k === 'expired';
   }
 
-  // Logos are served by aanya (aanya-media://logo/<slug>, proxied by the main
-  // process): the server sends /connectors/logo/<slug>; an older server's
-  // partner-host URL is mapped the same way by its slug. Anything else falls
-  // back to the generic mark.
+  // Only a logo served from Composio's logo host is rendered — anything else
+  // falls back to the generic mark (the renderer's CSP allows that host only).
   function safeLogoUrl(url) {
     var u = String(url || '').trim();
-    var m = /^\/connectors\/logo\/([a-z0-9][a-z0-9_-]{0,63})$/i.exec(u)
-      || (u.indexOf(LOGO_ORIGIN + '/') === 0 ? /\/api\/([a-z0-9][a-z0-9_-]{0,63})$/i.exec(u) : null);
-    return m ? 'aanya-media://logo/' + m[1].toLowerCase() : '';
+    if (u.indexOf(LOGO_ORIGIN + '/') !== 0) return '';
+    if (/["'<>\s\\]/.test(u)) return '';
+    return u;
   }
 
   function safeHttpsUrl(url) {

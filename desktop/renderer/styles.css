@@ -3815,3 +3815,125 @@ body.dev-mode .msg-assistant > .worklog { display: none; }
 
 /* The live line already says she's working: no placeholder bars under it. */
 body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { display: none; }
+
+/* ── aanya needs you: sidebar mark ───────────────────────────────────── */
+/* A ringed dot that holds still (working pulses, done is green): the one
+   state that's waiting on the person, not on aanya. */
+.convo-item.needs-you .ci-status {
+  width: 8px; height: 8px; margin-right: 2px;
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+.convo-item.needs-you .ci-title { color: var(--text); font-weight: 560; }
+
+/* ── Question / approval cards (ask-cards.js) ────────────────────────── */
+.ask-card {
+  margin: 12px 0 4px;
+  max-width: 560px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 14px 14px 12px;
+  display: grid;
+  gap: 10px;
+  animation: ask-in .22s var(--ease, ease-out);
+}
+@keyframes ask-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+.ask-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ask-tag {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 11.5px; font-weight: 560; letter-spacing: .02em; color: var(--text-dim);
+}
+.ask-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
+.ask-skip {
+  border: 0; background: none; color: var(--text-faint); font: inherit; font-size: 12px;
+  padding: 2px 6px; border-radius: 6px; cursor: pointer;
+}
+.ask-skip:hover { color: var(--text-dim); background: var(--hover); }
+.ask-q { font-size: 14.5px; font-weight: 560; color: var(--text); line-height: 1.45; text-wrap: pretty; }
+.ask-details {
+  font-size: 13px; color: var(--text-dim); line-height: 1.5; white-space: pre-wrap;
+  border-left: 2px solid var(--line-strong); padding: 2px 0 2px 10px;
+}
+.ask-opts { display: grid; gap: 6px; }
+.ask-opt {
+  display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: left;
+  font: inherit; color: var(--text); cursor: pointer;
+  background: var(--bg-elevated); border: 1px solid var(--line); border-radius: 9px;
+  padding: 9px 11px;
+  transition: border-color .12s, background .12s;
+}
+.ask-opt:hover { border-color: var(--line-strong); background: var(--hover); }
+.ask-opt.on { border-color: var(--text-dim); background: var(--active-row); }
+.ask-key {
+  flex: none; width: 20px; height: 20px; border-radius: 6px; margin-top: 1px;
+  display: grid; place-items: center;
+  font-size: 11.5px; font-weight: 600; color: var(--text-dim);
+  background: var(--panel-2); border: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.ask-check { width: 9px; height: 9px; border-radius: 2px; }
+.ask-opt.on .ask-check { background: var(--text); }
+.ask-opt-text { display: grid; gap: 2px; min-width: 0; }
+.ask-label { font-size: 13.5px; font-weight: 560; }
+.ask-desc { font-size: 12.5px; color: var(--text-dim); line-height: 1.4; }
+.ask-approve { display: flex; flex-wrap: wrap; gap: 8px; }
+.ask-btn {
+  font: inherit; font-size: 13px; font-weight: 560; cursor: pointer;
+  padding: 7px 14px; border-radius: 8px;
+  background: transparent; color: var(--text); border: 1px solid var(--line-strong);
+}
+.ask-btn:hover { background: var(--hover); }
+.ask-btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.ask-btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
+.ask-own { display: flex; gap: 6px; }
+.ask-input {
+  flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px;
+}
+.ask-input::placeholder { color: var(--text-faint); }
+.ask-input:focus { outline: none; border-color: var(--focus-ring); }
+.ask-send {
+  flex: none; font: inherit; font-size: 12.5px; font-weight: 560; cursor: pointer;
+  padding: 0 12px; border-radius: 8px;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+}
+.ask-send:hover { border-color: var(--line-strong); }
+.ask-send-only { padding: 7px 14px; }
+.ask-err { font-size: 12px; color: var(--danger); min-height: 0; }
+.ask-err:empty { display: none; }
+.ask-card.is-sending { opacity: .6; pointer-events: none; }
+.ask-card.is-resolved {
+  background: transparent; border-style: dashed; border-color: var(--line);
+  padding: 8px 12px; animation: none;
+}
+.ask-resolved { font-size: 12.5px; color: var(--text-dim); }
+.ask-card :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* ── Things she showed you mid-work (share_with_user) ────────────────── */
+.msg-shares { display: grid; gap: 10px; margin: 8px 0 4px; }
+.share-card {
+  border-left: 2px solid var(--line-strong);
+  padding: 2px 0 2px 12px;
+  display: grid; gap: 8px;
+}
+.share-text { font-size: 13.5px; color: var(--text-dim); line-height: 1.5; }
+.share-text p { margin: 0; }
+
+/* ── Messages added mid-reply, and replies that arrive later ─────────── */
+.msg-user.interjected { margin-top: 6px; }
+.reply-ref {
+  display: inline-block; max-width: 100%; margin: 2px 0 6px;
+  font: inherit; font-size: 12px; color: var(--text-faint); text-align: left;
+  background: none; border: 0; border-left: 2px solid var(--line-strong);
+  padding: 1px 0 1px 8px; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.reply-ref:hover { color: var(--text-dim); }
+
+/* Tables in answers: a little more room and a quiet zebra so wide comparisons read. */
+.msg-assistant .answer .md-table-wrap { margin: 10px 0; border-radius: 10px; }
+.msg-assistant .answer .md-table-wrap tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--panel-2) 45%, transparent); }
+.msg-assistant .answer .md-table-wrap td { font-variant-numeric: tabular-nums; }
+
+@media (prefers-reduced-motion: reduce) { .ask-card { animation: none; } }

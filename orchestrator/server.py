@@ -85,7 +85,7 @@ from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, public_surface, turn_inbox, ui, user_scope, ws_hub
+from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, public_surface, turn_inbox, ui, user_input, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -1002,6 +1002,7 @@ def ask(payload: AskRequest) -> AskResponse:
     # Durable "sent, not yet answered" marker: survives the process dying
     # mid-turn so the question is not lost (see pending_turns.py).
     pending_turns.clear_stale(payload.conversation_id)
+    user_input.supersede(payload.conversation_id)
     pending_id = pending_turns.begin(payload.conversation_id, payload.text)
     try:
         query, screen_outcome = _augmented_query_and_screen_outcome(payload)
@@ -1123,6 +1124,15 @@ class SummarizeResponse(BaseModel):
 class InjectRequest(BaseModel):
     conversation_id: str = Field(description="The conversation whose running turn should hear this.")
     text: str = Field(description="What the user added mid-turn.")
+
+
+def _take_interjections(token, result: dict) -> list[str]:
+    """Drain what the person added mid-turn, and remember it so the exchange
+    shows those messages after a reload, in the order they were sent."""
+    texts = turn_inbox.drain(token)
+    if texts:
+        result.setdefault("interjections", []).extend(texts)
+    return texts
 
 
 @app.post("/ask/inject", dependencies=[Depends(_require_auth)])
@@ -1320,6 +1330,10 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         session.record_task(event)
                         _persist_stream_trace(exchange_id, session)
                         return _sse(event)
+                    if kind in ("input_request", "input_resolved"):
+                        if scrub_for_caller:
+                            event = public_surface.scrub_input_event(event)
+                        return _sse(event)
                     return None
 
                 def _run() -> None:
@@ -1351,7 +1365,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                                     source="api",
                                     exclude_tools=headless_excluded_tools() | (getattr(screen_outcome_holder["outcome"], "exclude_tools", None) or set()),
                                     conversation_id=payload.conversation_id,
-                                    thought_source=(lambda: turn_inbox.drain(inbox_token)) if inbox_token else None,
+                                    thought_source=(lambda: _take_interjections(inbox_token, result)) if inbox_token else None,
                                 )
                             finally:
                                 result["unconsumed"] = turn_inbox.close(inbox_token)
@@ -1382,6 +1396,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                 # Durable "sent, not yet answered" marker (pending_turns.py):
                 # if the process dies mid-turn the question is still there.
                 pending_turns.clear_stale(payload.conversation_id)
+                user_input.supersede(payload.conversation_id)
                 pending_id = pending_turns.begin(payload.conversation_id, payload.text)
                 try:
                     worker = threading.Thread(target=_run, name="ask-stream", daemon=True)
@@ -1410,6 +1425,13 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         if payload.conversation_id:
                             exchange_id = latest_user_exchange_id(payload.conversation_id)
                             _persist_user_attachments(exchange_id, payload)
+                            if exchange_id and result.get("interjections"):
+                                try:
+                                    from .logging_store import merge_exchange_trace
+
+                                    merge_exchange_trace(exchange_id, {"interjections": result["interjections"]})
+                                except Exception:
+                                    pass
                         if "error" in result:
                             yield _sse({"type": "error", "error": result["error"]})
                             _persist_stream_trace(exchange_id, session)
@@ -1669,6 +1691,52 @@ def post_task_thought(task_id: str, payload: ThoughtRequest) -> dict:
     if not res.get("found"):
         raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
     return {"queued": True, "task_id": task_id, "terminal": bool(res.get("terminal"))}
+
+
+# ---------------------------------------------------------------- questions
+#
+# Cards aanya puts in the chat when she needs the person (tools/ask_user.py,
+# user_input.py): choices, approvals, or a box to type into.
+
+
+class InputAnswer(BaseModel):
+    selected: list[str] = []
+    text: str = ""
+
+
+@app.get("/inputs", dependencies=[Depends(_require_auth)])
+def list_inputs(conversation_id: str | None = None) -> dict:
+    """The caller's open questions — one conversation, or all of them (the
+    sidebar's "needs you" marks)."""
+    rows = user_input.pending(conversation_id)
+    return {"inputs": [_public_input(r) for r in rows]}
+
+
+@app.post("/inputs/{request_id}/answer", dependencies=[Depends(_require_auth)])
+def answer_input(request_id: str, payload: InputAnswer) -> dict:
+    try:
+        return user_input.answer(request_id, payload.selected, payload.text)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="no such question")
+    except ValueError as exc:
+        raise HTTPException(status_code=409 if "already" in str(exc) else 400, detail=str(exc))
+
+
+@app.post("/inputs/{request_id}/dismiss", dependencies=[Depends(_require_auth)])
+def dismiss_input(request_id: str) -> dict:
+    if not user_input.dismiss(request_id):
+        raise HTTPException(status_code=404, detail="no such open question")
+    return {"ok": True}
+
+
+def _public_input(row: dict) -> dict:
+    card = user_input.public_row(row)
+    try:
+        if public_surface.should_scrub(user_scope.current_user_id()):
+            card = public_surface.scrub_input_event({"input": card})["input"]
+    except Exception:
+        pass
+    return card
 
 
 # ---------------------------------------------------------------- monitors
@@ -2726,18 +2794,6 @@ def connectors_list() -> dict:
 
 def _apps_http(exc) -> HTTPException:
     return HTTPException(status_code=exc.status, detail=exc.message)
-
-
-@app.get("/connectors/logo/{slug}", dependencies=[Depends(_require_auth)])
-def connector_logo(slug: str) -> Response:
-    """An app's logo, served by aanya (the partner's logo host stays invisible)."""
-    from . import composio_link
-
-    got = composio_link.fetch_logo(slug)
-    if got is None:
-        raise HTTPException(status_code=404, detail="no logo")
-    body, ctype = got
-    return Response(content=body, media_type=ctype, headers={"Cache-Control": "private, max-age=604800"})
 
 
 @app.get("/connectors/apps", dependencies=[Depends(_require_auth)])

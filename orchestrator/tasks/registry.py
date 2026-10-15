@@ -114,6 +114,9 @@ class Task:
     attachments: list = field(default_factory=list)
     # The manager mission this task belongs to (tasks/supervisor.py), if any.
     mission_id: str | None = None
+    # Set while the worker is waiting for the person to answer a question
+    # card (tools/ask_user.py): the question text. Not stalled, not working.
+    waiting_input: str | None = None
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None

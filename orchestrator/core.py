@@ -977,15 +977,30 @@ def run(
         )
 
     # ---- Per-request context: rides WITH the request, not in the system ---
-    context_parts: list[str] = [datetime_block()]
+    # How much work this request deserves, from the user's own words (see
+    # effort.py). Rides with the request so the cached prefix is untouched.
+    from . import effort as _effort
+
+    effort_level = _effort.assess(query)
+    context_parts: list[str] = [datetime_block(), _effort.guidance(effort_level)]
+    if not _is_worker_source(source):
+        try:
+            from . import user_input as _user_input
+
+            _approvals = _user_input.approvals_context(conversation_id)
+            if _approvals:
+                context_parts.append(_approvals)
+        except Exception:
+            pass
     if memory_context:
         context_parts.append(
             "Relevant things you already know about the user/project, from past sessions:\n"
             + memory_context
-            + "\n\nThese memories are background context only. For live integration "
-            "state (linked accounts, boards, auth status, current emails/events/"
-            "contents), always call the relevant tool's list/fetch action — do not "
-            "treat a remembered inventory as current."
+            + "\n\nThese memories are background context only. When the answer depends "
+            "on live integration state (linked accounts, boards, auth status, current "
+            "emails/events/contents), fetch it with the relevant tool rather than "
+            "treating a remembered inventory as current — but only the state this "
+            "request actually needs."
         )
     if saved_workflow_block:
         context_parts.append(
@@ -1069,6 +1084,7 @@ def run(
             voice, on_tool_start, on_tool_result, cancel_event, excluded,
             unlocked_tools, actions_taken, action_records, scratch_key, attempts,
             conversation_id, thought_source=thought_source, profile=profile,
+            effort_level=effort_level,
         )
     finally:
         if mission_token is not None:
@@ -1357,10 +1373,14 @@ def _run_loop(
     conversation_id=None,
     thought_source: Callable[[], list[str]] | None = None,
     profile: str | None = None,
+    effort_level: str = "standard",
 ) -> str:
+    from . import effort as _effort
+
     last_model = None
     guard = _HandWorkGuard(profile, worker=_is_worker_source(source))
     remote_nudge = _RemoteSessionNudge()
+    effort_watch = _effort.EffortWatch(effort_level, worker=_is_worker_source(source))
     budget_report = ""
     stuck_strikes = 0
     protect_from = len(messages)  # replayed history + the request itself
@@ -1568,10 +1588,12 @@ def _run_loop(
                 _duration_ms = int((time.monotonic() - _t0) * 1000)
                 guard.note(call)
                 remote_nudge.note(call)
+                effort_watch.note(call)
             else:
                 result, _duration_ms = batch[_index]
                 guard.note(call)
                 remote_nudge.note(call)
+                effort_watch.note(call)
             _rt = stage_log.current()
             if _rt is not None:
                 # Parallel batches overlap, so count the batch once (its slowest call).
@@ -1656,6 +1678,10 @@ def _run_loop(
         if _hand_note:
             _status("note: hand-coding detected — nudging toward delegation")
             messages.append(Message(role="user", content=_hand_note))
+        _effort_note = effort_watch.take()
+        if _effort_note:
+            _status(f"note: {effort_watch.calls} tool calls on a {effort_watch.level} request — nudging toward an answer")
+            messages.append(Message(role="user", content=_effort_note))
         _session_note = remote_nudge.take()
         if _session_note:
             _status("note: repeated ssm_run_command — nudging toward a persistent session")

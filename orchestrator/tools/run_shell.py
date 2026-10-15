@@ -118,11 +118,75 @@ def _tokenized_destructive(command: str) -> str | None:
     return None
 
 
+# A person's own top-level folders. Emptying or deleting one of these wholesale
+# is never a routine step, whatever tool does it (rm, find -delete, trash, a
+# Finder script). Found the hard way: a Finder "delete every item" of
+# ~/Downloads went straight past the rm-only checks below.
+_PERSONAL = r"(?:Downloads|Documents|Desktop|Pictures|Movies|Music|Library|Applications|iCloud Drive|Library/Mobile Documents)"
+_HOME = r"(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s'\"]+)"
+_PERSONAL_DIR = _HOME + r"/" + _PERSONAL + r"/?"
+_PERSONAL_WIPES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bdelete\s+(?:every\s+(?:item|file|folder)|items?\s+of|\(?every\b)", re.I),
+     "deleting every item in a folder through Finder/AppleScript"),
+    (re.compile(r"\bempty\s+(?:the\s+)?trash\b", re.I), "emptying the Trash"),
+    (re.compile(r"\bfind\s+[\"']?" + _HOME + r"(?:/" + _PERSONAL + r")?/?[\"']?\s[^\n;|&]*-(?:delete\b|exec\s+(?:rm|trash)\b)", re.I),
+     "deleting a whole personal folder's contents with find"),
+    (re.compile(r"\b(?:rm|trash|srm|unlink)\b[^\n;|&]*\s[\"']?" + _PERSONAL_DIR + r"(?:\*|\.\*)?[\"']?(?=\s|$|;|&|\|)", re.I),
+     "deleting a whole personal folder (Downloads, Documents, Desktop, …) or everything in it"),
+    (re.compile(r"\bmv\b[^\n;|&]*\s[\"']?" + _PERSONAL_DIR + r"\*[\"']?\s[^\n;|&]*\.Trash", re.I),
+     "moving everything in a personal folder to the Trash"),
+]
+
+
 def _destructive_reason(command: str) -> str | None:
     for pattern, reason in _ALWAYS_BLOCK:
         if pattern.search(command):
             return reason
+    for pattern, reason in _PERSONAL_WIPES:
+        if pattern.search(command):
+            return reason
     return _tokenized_destructive(command)
+
+
+def guard_tool_call(name: str, arguments: dict | None) -> str | None:
+    """The same guard for every tool that runs a shell command, wherever it
+    runs (this machine, a session, or the person's Mac over the device link).
+    Returns a refusal string, or None."""
+    args = arguments or {}
+    command = None
+    if name == "run_shell":
+        command = args.get("command")
+    elif name == "terminal" and str(args.get("action") or "").lower() in ("run", "send", "input"):
+        command = args.get("command") or args.get("input") or args.get("text")
+    elif name == "wait_for":
+        command = args.get("check")
+    if not command or not isinstance(command, str):
+        return None
+    reason = _destructive_reason(command)
+    if reason is None:
+        return None
+    # Removing a person's files wholesale needs their explicit go-ahead on an
+    # approval card — a repeated request is not one.
+    personal = any(p.search(command) for p, _ in _PERSONAL_WIPES)
+    if personal:
+        try:
+            from .. import conversations, user_input
+
+            if user_input.recently_approved(conversations.current_id()):
+                return None
+        except Exception:
+            pass
+        return (
+            f"refused: this looks like {reason}. That only runs after the person approves it on an "
+            "approval card. Call ask_user(kind='approval') saying exactly what would be removed "
+            "(the folder, how many items, how much space); run it again only after they tap "
+            "Approve. Don't look for another way to do the same thing."
+        )
+    return (
+        f"refused: this looks like {reason}, which is blocked as a safety guard. Don't try "
+        "another way to do the same thing. If the person really wants it, tell them plainly what "
+        "it would do and let them do it themselves."
+    )
 
 
 # --- Execution ------------------------------------------------------------

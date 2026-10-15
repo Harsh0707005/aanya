@@ -218,46 +218,6 @@ def catalog(force: bool = False) -> list:
     return items
 
 
-_LOGO_SRC: dict[str, str] = {}
-_LOGO_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-_LOGO_CACHE: dict[str, tuple[bytes, str]] = {}
-_LOGO_CACHE_MAX = 600
-
-
-def _remember_logo(slug: str, src: str | None) -> str | None:
-    if not slug or not _LOGO_SLUG.match(slug):
-        return None
-    if src:
-        _LOGO_SRC[slug] = src
-    return f"/connectors/logo/{slug}"
-
-
-def fetch_logo(slug: str) -> tuple[bytes, str] | None:
-    """An app's logo (bytes, content type), fetched once and kept in memory."""
-    slug = (slug or "").strip().lower()
-    if not _LOGO_SLUG.match(slug):
-        return None
-    hit = _LOGO_CACHE.get(slug)
-    if hit:
-        return hit
-    src = _LOGO_SRC.get(slug) or f"https://logos.composio.dev/api/{slug}"
-    if not src.startswith("https://"):
-        return None
-    try:
-        import httpx
-
-        r = httpx.get(src, timeout=8.0, follow_redirects=True)
-    except Exception:
-        return None
-    ctype = (r.headers.get("content-type") or "").split(";")[0].strip()
-    if r.status_code != 200 or not ctype.startswith("image/") or len(r.content) > 400_000:
-        return None
-    if len(_LOGO_CACHE) >= _LOGO_CACHE_MAX:
-        _LOGO_CACHE.pop(next(iter(_LOGO_CACHE)))
-    _LOGO_CACHE[slug] = (r.content, ctype)
-    return _LOGO_CACHE[slug]
-
-
 def _app_view(item, states: dict[str, str], accounts: dict[str, list[dict]] | None = None) -> dict:
     meta = getattr(item, "meta", None)
     cats = [getattr(c, "name", None) for c in (getattr(meta, "categories", None) or [])]
@@ -267,9 +227,7 @@ def _app_view(item, states: dict[str, str], accounts: dict[str, list[dict]] | No
     return {
         "slug": slug,
         "name": name,
-        # Served through aanya (GET /connectors/logo/<slug>), never the
-        # partner's own logo host: the app must not reveal who connects apps.
-        "logo": _remember_logo(slug, getattr(meta, "logo", None)),
+        "logo": getattr(meta, "logo", None),
         "description": (getattr(meta, "description", None) or "")[:200],
         "category": next((c for c in cats if c), None),
         "status": states.get(slug, "disconnected"),

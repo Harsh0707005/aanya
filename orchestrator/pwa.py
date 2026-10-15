@@ -530,6 +530,8 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
             "steps": list(trace.get("steps") or []),
             "outcome": trace.get("outcome"),
             "attachments": list(trace.get("attachments") or []),
+            # Messages the person added while this reply was still being worked on.
+            "interjections": [str(x) for x in (trace.get("interjections") or []) if x],
             "user_attachments": [
                 attachments.public_attachment_meta(a)
                 for a in (trace.get("user_attachments") or [])

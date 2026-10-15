@@ -30,16 +30,13 @@ function testStatus() {
 }
 
 function testLogo() {
-  // Logos come through aanya: the server's /connectors/logo/<slug>, or an
-  // older server's partner URL mapped by slug. Never a remote URL in the page.
-  assert.strictEqual(A.safeLogoUrl('/connectors/logo/gmail'), 'aanya-media://logo/gmail');
-  assert.strictEqual(A.safeLogoUrl('https://logos.composio.dev/api/gmail'), 'aanya-media://logo/gmail');
+  assert.strictEqual(A.safeLogoUrl('https://logos.composio.dev/api/gmail'), 'https://logos.composio.dev/api/gmail');
   assert.strictEqual(A.safeLogoUrl('http://logos.composio.dev/api/gmail'), '');
   assert.strictEqual(A.safeLogoUrl('https://logos.composio.dev.evil.com/x'), '');
-  assert.strictEqual(A.safeLogoUrl('/connectors/logo/../x'), '');
+  assert.strictEqual(A.safeLogoUrl('https://logos.composio.dev/a" onerror="x'), '');
   assert.strictEqual(A.safeLogoUrl('javascript:alert(1)'), '');
   assert.strictEqual(A.safeLogoUrl(null), '');
-  pass('logos load only through aanya');
+  pass('only logos.composio.dev logos render');
 }
 
 function testNormalize() {

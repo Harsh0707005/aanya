@@ -49,10 +49,51 @@ _IDLE_TIMEOUT_SECONDS = 300
 _MAX_TOTAL_SECONDS = 3600
 _MAX_RECENT_LINES = 80
 
-# Claude Code's own default is Opus 4.8 (capable but pricey). We pin Sonnet 5
-# as the default for delegated dev work; a different model is used only when
-# the caller passes `model` explicitly (i.e. the user asked for one).
-_DEFAULT_MODEL = "claude-sonnet-5"
+# Which model Claude Code runs on is chosen per task by aanya, the way a lead
+# picks who to hand work to (and the way Claude Code's own docs recommend:
+# haiku for simple fast tasks, sonnet for daily coding, opus for complex
+# reasoning, fable for the hardest long-running work). Claude Code's aliases
+# resolve to the latest model of each tier for the signed-in account
+# (verified 2026-10-15: haiku -> Haiku 5.5, sonnet -> Sonnet 5.5,
+# opus -> Opus 5.5, fable -> Fable 5.1), so nothing here pins a version.
+# Sonnet when she doesn't choose.
+_DEFAULT_MODEL = "sonnet"
+_TIERS = ("haiku", "sonnet", "opus", "fable")
+_MODEL_ALIASES = {
+    "best": "fable", "sonnet-5": "sonnet", "sonnet 5": "sonnet",
+    "claude sonnet": "sonnet", "claude opus": "opus", "claude haiku": "haiku",
+    "claude fable": "fable",
+}
+# Used only when the chosen model is overloaded or unavailable (Claude Code's
+# --fallback-model: availability failures, never a content or billing switch).
+_FALLBACKS = {"haiku": "sonnet", "sonnet": "opus", "opus": "sonnet", "fable": "opus,sonnet"}
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _resolve_model(model: str | None) -> str:
+    """A tier alias or a full claude-* model id; anything else -> the default."""
+    m = (model or "").strip().lower()
+    if not m:
+        return _DEFAULT_MODEL
+    m = _MODEL_ALIASES.get(m, m)
+    if m in _TIERS or m.startswith("claude-") or m.endswith("[1m]"):
+        return m
+    for tier in _TIERS:  # "opus 5.5", "claude-sonnet" and similar loose names
+        if tier in m:
+            return tier
+    return _DEFAULT_MODEL
+
+
+def _resolve_effort(effort: str | None) -> str | None:
+    e = (effort or "").strip().lower()
+    return e if e in _EFFORTS else None
+
+
+def _fallback_for(model: str) -> str | None:
+    for tier in _TIERS:
+        if model == tier or tier in model:
+            return _FALLBACKS[tier]
+    return None
 
 
 def _describe(event: dict) -> str | None:
@@ -194,6 +235,7 @@ def _claude_code(
     resume_session: str | None = None,
     fresh_session: bool = False,
     cancel_event=None,
+    effort: str | None = None,
 ) -> str:
     cwd, err = _resolve_workspace(workspace)
     if err:
@@ -225,7 +267,7 @@ def _claude_code(
                 if resume:
                     _IN_USE.add(resume)
             try:
-                text = _claude_code_locked(prompt, cwd, model, cancel_event, resume, info)
+                text = _claude_code_locked(prompt, cwd, model, cancel_event, resume, info, effort)
             finally:
                 with _SESSIONS_LOCK:
                     _IN_USE.discard(resume)
@@ -236,7 +278,7 @@ def _claude_code(
                 _forget_session(cwd)
                 if auto:
                     auto, resume, info = None, None, {}
-                    text = _claude_code_locked(prompt, cwd, model, cancel_event, None, info)
+                    text = _claude_code_locked(prompt, cwd, model, cancel_event, None, info, effort)
                 else:
                     return (
                         f"error: Claude Code has no session {resume_session} in {cwd}. "
@@ -272,8 +314,11 @@ def _claude_code_locked(
     cancel_event=None,
     resume_session: str | None = None,
     info: dict | None = None,
+    effort: str | None = None,
 ) -> str:
-    chosen_model = (model or "").strip() or _DEFAULT_MODEL
+    chosen_model = _resolve_model(model)
+    chosen_effort = _resolve_effort(effort)
+    fallback = _fallback_for(chosen_model)
 
     # The orchestrator loads .env (which contains ANTHROPIC_API_KEY) into
     # os.environ at startup, and Claude Code always prefers an API key env var
@@ -295,6 +340,8 @@ def _claude_code_locked(
                 "stream-json",
                 "--verbose",
                 "--dangerously-skip-permissions",
+                *(["--effort", chosen_effort] if chosen_effort else []),
+                *(["--fallback-model", fallback] if fallback else []),
                 *(["--resume", resume_session] if resume_session else []),
             ],
             cwd=cwd,
@@ -523,8 +570,13 @@ register(
             "code to ...', 'do this with claude code'). If the user did not name Claude Code, use "
             "cursor_agent, not this. Give a clear, complete instruction, and pass workspace "
             "explicitly whenever the task targets a specific project or folder (defaults to the "
-            "user's home directory). By default it runs on Claude Sonnet 5; only pass the `model` "
-            "argument if the user explicitly asks for a specific/different model."
+            "user's home directory). Pick the model and effort to fit the job, like a lead "
+            "choosing who to hand it to: haiku for small mechanical edits (rename, a typo, a "
+            "one-file tweak, a quick lookup in the repo); sonnet (the default) for normal "
+            "feature work, fixes and tests; opus for hard reasoning — a tricky bug, a "
+            "refactor across many files or layers, architecture/design decisions; fable only "
+            "for the hardest, longest work or when quality matters most. A model the user "
+            "names always wins."
         ),
         parameters={
             "type": "object",
@@ -539,7 +591,12 @@ register(
                 },
                 "model": {
                     "type": "string",
-                    "description": "Which model Claude Code should run on. Defaults to claude-sonnet-5. ONLY set this when the user explicitly asks for a specific/different model (e.g. 'use opus', 'use claude-opus-4-8') — otherwise omit it and the default Sonnet 5 is used.",
+                    "description": "haiku | sonnet | opus | fable (each is the latest model of that tier), or a full claude-* model id. Defaults to sonnet. Choose by the difficulty of the task; use the user's choice if they named one.",
+                },
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "xhigh", "max"],
+                    "description": "How hard it should think. Omit for the model's default. low for trivial edits, high/xhigh for hard problems, max only for the hardest.",
                 },
                 "resume_session": {
                     "type": "string",

@@ -14,9 +14,6 @@
 
 const SCHEME = 'aanya-media';
 const ID_RE = /^[0-9a-f]{32}$/;
-// aanya-media://logo/<slug> — an app's logo, served by aanya so the app never
-// talks to (or names) the partner that connects apps.
-const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /** Must run before app 'ready'. */
 function registerMediaScheme(protocol) {
@@ -31,12 +28,6 @@ function registerMediaScheme(protocol) {
 /** The URL the renderer uses for a file id, or '' for anything else. */
 function mediaUrl(fileId) {
   return ID_RE.test(String(fileId || '')) ? `${SCHEME}://file/${fileId}` : '';
-}
-
-/** The URL the renderer uses for an app logo, or '' for a bad slug. */
-function logoUrl(slug) {
-  const s = String(slug || '').trim().toLowerCase();
-  return SLUG_RE.test(s) ? `${SCHEME}://logo/${s}` : '';
 }
 
 /**
@@ -56,21 +47,6 @@ function createMediaHandler({ baseUrl, token, onAuthFailed, fetchImpl }) {
       return new Response('bad url', { status: 400 });
     }
     const id = url.pathname.replace(/^\/+/, '');
-    if (url.host === 'logo') {
-      if (!SLUG_RE.test(id)) return new Response('not found', { status: 404 });
-      let res;
-      try {
-        res = await doFetch(`${baseUrl()}/connectors/logo/${id}`, { headers: { Authorization: `Bearer ${token() || ''}` } });
-      } catch {
-        return new Response('unreachable', { status: 502 });
-      }
-      if (res.status === 401 && onAuthFailed) onAuthFailed();
-      const out = new Headers();
-      const ct = res.headers.get('content-type');
-      if (ct) out.set('content-type', ct);
-      if (res.ok) out.set('cache-control', 'private, max-age=604800');
-      return new Response(res.body, { status: res.status, headers: out });
-    }
     if (url.host !== 'file' || !ID_RE.test(id)) return new Response('not found', { status: 404 });
 
     const headers = { Authorization: `Bearer ${token() || ''}` };
@@ -94,4 +70,4 @@ function createMediaHandler({ baseUrl, token, onAuthFailed, fetchImpl }) {
   };
 }
 
-module.exports = { SCHEME, registerMediaScheme, mediaUrl, logoUrl, createMediaHandler };
+module.exports = { SCHEME, registerMediaScheme, mediaUrl, createMediaHandler };

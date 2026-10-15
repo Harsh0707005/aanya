@@ -28,7 +28,7 @@ aanya.example.com {
 		# got an empty 200 for them (monitor creation silently did nothing).
 		# orchestrator/tests/test_caddy_routes.py checks this list against
 		# every route FastAPI registers.
-		@api path /health /ask /ask/stream /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/* /admin/* /logs/* /learn/* /monitors* /connectors* /usage /waitlist
+		@api path /health /ask /ask/stream /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/* /admin/* /logs/* /learn/* /monitors* /connectors* /usage /waitlist /inputs*
 		handle @api {
 			reverse_proxy 127.0.0.1:8080 {
 				header_up X-Forwarded-For {remote_host}
@@ -92,7 +92,7 @@ api.doitaanya.com {
 	# API-only — no static site, no /pwa. Same path matcher as the primary
 	# host's @api block so routes behave identically (auth + admin included
 	# on both).
-	@api path /health /auth/* /admin/* /ask /ask/stream /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /logs/* /learn/* /monitors* /connectors* /usage /waitlist
+	@api path /health /auth/* /admin/* /ask /ask/stream /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /tasks* /schedules* /sync* /device/* /settings/* /ws /logs/* /learn/* /monitors* /connectors* /usage /waitlist /inputs*
 	handle @api {
 		reverse_proxy 127.0.0.1:8080 {
 			header_up X-Forwarded-For {remote_host}

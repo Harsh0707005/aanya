@@ -159,8 +159,7 @@ def test_every_connectable_app_is_listed_connected_first_and_paged(monkeypatch):
     assert first["total"] == 6
     status = {a["slug"]: a["status"] for a in first["apps"]}
     assert status == {"linear": "connected", "slack": "expired"}
-    # Logos are served by aanya, never the partner's logo host.
-    assert first["apps"][0]["category"] == "email" and first["apps"][0]["logo"].startswith("/connectors/logo/")
+    assert first["apps"][0]["category"] == "email" and first["apps"][0]["logo"].startswith("https://")
     assert calls["catalog"] == 1                                       # the catalog is fetched once, then cached
     composio_link._catalog_cache.update(at=0.0, items=[])
 
