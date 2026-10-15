@@ -13,6 +13,9 @@
     conversations: [],
     // Open questions aanya asked (ask_user): id -> input row (orchestrator/user_input.py).
     inputs: new Map(),
+    // Monitor runs happening now / just finished (GET /monitors/runs), and the one open, if any.
+    monitorRuns: new Map(),
+    monitorView: null,
     total: 0,
     hasMore: false,
     offset: 0,
@@ -72,11 +75,20 @@
   };
 
   const PAGE = 30;
+  // New-chat cards: personal ones from GET /suggestions (orchestrator/
+  // suggestions.py — drawn from memory and recent work), shown instantly from
+  // the last set this Mac saw, then refreshed. These are only the fallback.
   const SUGGESTIONS = [
-    'What can you help me with?',
-    'Summarize my recent work',
-    'How many files are on my Desktop?',
+    { text: 'What can you help me with?', icon: 'chat' },
+    { text: 'Summarize what I worked on this week', icon: 'doc' },
+    { text: 'What\u2019s on my calendar today?', icon: 'calendar' },
+    { text: 'Find something on the web for me', icon: 'search' },
   ];
+  const SUGGESTIONS_KEY = 'aanya.suggestions.v1';
+  const SUGGESTION_ICONS = {
+    continue: 'resume', mail: 'mail', calendar: 'calendar', code: 'fileCode', search: 'search',
+    folder: 'folder', chart: 'chart', doc: 'fileText', task: 'task', chat: 'chat', globe: 'globe',
+  };
 
   // ── API helpers ──────────────────────────────────────────────
   async function api(method, path, { query, body } = {}) {
@@ -179,6 +191,7 @@
 
     await loadConversations(true);
     loadPendingInputs();
+    startMonitorRunsPoll();
     if (state.settings.lastConversationId) {
       const found = state.conversations.find((c) => c.id === state.settings.lastConversationId);
       // Restoring the last conversation at boot must not pull the user out
@@ -1895,16 +1908,26 @@
     const h = new Date().getHours();
     const part = h < 5 ? 'Working late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
     const id = identity();
-    const first = id.signedIn && !id.owner ? String(id.name).split(/\s+/)[0] : '';
+    let first = id.signedIn && !id.owner ? String(id.name).split(/\s+/)[0] : '';
+    // An account named "owner"/"admin" is a placeholder: use the name she knows.
+    if (!first || /^(owner|admin|user|me|test)$/i.test(first)) first = state.suggestionName || '';
     return first ? `${part}, ${first}` : part;
   }
 
   // Answers settle in block by block (CSS .reveal) rather than popping in whole.
+  // Only what changed is touched, and only new blocks settle in: redrawing the
+  // whole answer on every helper update replayed the animation and flickered.
   function setAnswer(el, markdown) {
-    el.innerHTML = AanyaMarkdown.renderMarkdownLite(markdown);
+    const html = AanyaMarkdown.renderMarkdownLite(markdown);
+    if (el._html === html) return;
+    const first = !el._html;
+    el._html = html;
     el.classList.remove('reveal');
-    void el.offsetWidth;
-    el.classList.add('reveal');
+    const added = window.AanyaMorph ? window.AanyaMorph.morph(el, html) : (el.innerHTML = html, [...el.children]);
+    for (const node of (first ? [...el.children] : added)) {
+      node.classList.add('settle');
+      setTimeout(() => node.classList.remove('settle'), 900);
+    }
     wireAnswerLinks(el);
   }
 
@@ -1922,6 +1945,7 @@
 
   // ── Open / new / rename / delete ─────────────────────────────
   async function newChat() {
+    exitMonitorView();
     leaveOfficeForChat();
     state.viewToken += 1;
     state.currentId = null;
@@ -1959,28 +1983,74 @@
     if (!opened) {
       const chips = document.createElement('div');
       chips.className = 'suggestion-chips';
-      const icons = [Icons.sparkle, Icons.globe, Icons.folder];
-      SUGGESTIONS.forEach((s, i) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.innerHTML = `<span class="sc-icon">${icons[i % icons.length](15)}</span><span></span>`;
-        b.lastChild.textContent = s;
-        b.addEventListener('click', () => {
-          $('#composer-input').value = s;
-          autosize($('#composer-input'));
-          updateSendEnabled();
-          sendMessage();
-        });
-        chips.appendChild(b);
-      });
       empty.appendChild(chips);
+      fillSuggestionChips(chips, cachedSuggestions());
+      refreshSuggestions();
     }
     inner.appendChild(empty);
     updateSendEnabled();
   }
 
+  function cachedSuggestions() {
+    try {
+      const c = JSON.parse(localStorage.getItem(SUGGESTIONS_KEY) || 'null');
+      const me = (identity().email || 'local');
+      if (c && c.who === me && Array.isArray(c.suggestions) && c.suggestions.length >= 2) {
+        state.suggestionName = c.name || null;
+        return c.suggestions;
+      }
+    } catch { /* ignore */ }
+    return SUGGESTIONS;
+  }
+
+  function fillSuggestionChips(chips, list) {
+    chips.innerHTML = '';
+    for (const s of list.slice(0, 4)) {
+      const text = typeof s === 'string' ? s : s.text;
+      if (!text) continue;
+      const iconFn = Icons[SUGGESTION_ICONS[s.icon] || 'chat'] || Icons.chat;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.innerHTML = `<span class="sc-icon">${iconFn(15)}</span><span></span>`;
+      b.lastChild.textContent = text;
+      b.addEventListener('click', () => {
+        $('#composer-input').value = text;
+        autosize($('#composer-input'));
+        updateSendEnabled();
+        sendMessage();
+      });
+      chips.appendChild(b);
+    }
+  }
+
+  let _suggestionsFetchedAt = 0;
+  async function refreshSuggestions() {
+    if (Date.now() - _suggestionsFetchedAt < 60 * 1000) return;
+    _suggestionsFetchedAt = Date.now();
+    let res;
+    try { res = await api('GET', '/suggestions'); } catch { return; }
+    if (!res || !Array.isArray(res.suggestions)) return;
+    if (!res.personal) {
+      // Being worked out on the server: look again shortly.
+      _suggestionsFetchedAt = 0;
+      setTimeout(() => { if ($('#messages-inner .suggestion-chips')) refreshSuggestions(); }, 8000);
+      return;
+    }
+    try {
+      localStorage.setItem(SUGGESTIONS_KEY, JSON.stringify({
+        who: identity().email || 'local', name: res.name || null, suggestions: res.suggestions,
+      }));
+    } catch { /* ignore */ }
+    state.suggestionName = res.name || null;
+    const chips = $('#messages-inner .suggestion-chips');
+    if (chips) fillSuggestionChips(chips, res.suggestions);
+    const brand = $('#messages-inner .empty-state .brand');
+    if (brand && chips) brand.textContent = greeting();
+  }
+
   async function openConversation(id, opts = {}) {
     if (!id) return;
+    exitMonitorView();
     if (!opts.keepMode) leaveOfficeForChat();
     state.viewToken += 1;
     state.currentId = id;
@@ -1996,8 +2066,11 @@
     state.loadingMessages = true;
     const requestToken = state.viewToken;
     const inner = $('#messages-inner');
-    inner.innerHTML = '';
-    for (let i = 0; i < 3; i++) {
+    // Already showing this conversation: refresh it in place, no placeholders.
+    const reloading = inner.dataset.conv === id && inner.querySelector('.exchange');
+    if (!reloading) inner.innerHTML = '';
+    if (!reloading) inner.dataset.conv = '';
+    for (let i = 0; !reloading && i < 3; i++) {
       const sk = document.createElement('div');
       sk.className = 'skeleton-row';
       sk.style.height = '48px';
@@ -2203,11 +2276,13 @@
 
   function renderMessages() {
     const inner = $('#messages-inner');
-    inner.innerHTML = '';
     if (!state.messages.length) {
+      inner.innerHTML = '';
+      inner.dataset.conv = '';
       showEmptyChat(false);
       return;
     }
+    const nodes = [];
     let lastDay = '';
     for (const m of state.messages) {
       const dk = dayKey(m.created_at);
@@ -2215,11 +2290,31 @@
         const d = document.createElement('div');
         d.className = 'day-divider';
         d.textContent = dayLabel(m.created_at);
-        inner.appendChild(d);
+        nodes.push(d);
         lastDay = dk;
       }
-      inner.appendChild(hydrateExchange(m));
+      nodes.push(hydrateExchange(m));
     }
+    // Reloading the conversation that's already on screen (a reconnect, a
+    // reply finishing elsewhere): keep every message that didn't change, so
+    // the chat doesn't blank and redraw.
+    const same = inner.dataset.conv === state.currentId;
+    const old = same ? [...inner.children] : [];
+    const atBottom = inner.parentElement
+      ? inner.parentElement.scrollHeight - inner.parentElement.scrollTop - inner.parentElement.clientHeight < 40 : true;
+    if (!same || old.some((n) => n.classList.contains('skeleton-row') || n.classList.contains('empty-state'))) {
+      inner.innerHTML = '';
+      nodes.forEach((n) => inner.appendChild(n));
+    } else {
+      nodes.forEach((n, i) => {
+        const o = old[i];
+        if (o && o.isEqualNode(n)) return;          // unchanged: leave it alone
+        if (o) inner.replaceChild(n, o); else inner.appendChild(n);
+      });
+      for (let i = old.length - 1; i >= nodes.length; i--) if (old[i].parentNode === inner) old[i].remove();
+      if (atBottom) scrollToBottom(true);
+    }
+    inner.dataset.conv = state.currentId || '';
     renderInputsForCurrent();
   }
 
@@ -2887,6 +2982,7 @@
   // card's Continue): the composer, its draft and any staged files are left
   // exactly as they are.
   async function sendMessage(opts) {
+    if (state.monitorView) return; // a monitor's thread is view-only
     const override = !!(opts && typeof opts.text === 'string');
     const text = override ? opts.text.trim() : $('#composer-input').value.trim();
     const staged = override ? [] : state.staged;
@@ -3274,6 +3370,167 @@
         ? AanyaPlain.toolPhrase(step.name)
         : AanyaPlain.stepPhrase(text);
     if (plain && phrase && plain.textContent !== phrase) plain.textContent = phrase;
+  }
+
+  // ── Monitors running: pinned above the conversations, view-only ───────
+  // A scheduled job or watcher that fires runs on its own (not in any
+  // conversation). While one runs, and for 15 minutes after, it sits at the
+  // top of the sidebar; opening it shows the run like a chat — what it was
+  // asked, its steps live, its result — with the composer switched off.
+
+  const MONITOR_TERMINAL = new Set(['done', 'failed', 'cancelled']);
+  let _monitorPollTimer = null;
+
+  function startMonitorRunsPoll() {
+    if (_monitorPollTimer) return;
+    const tick = async () => {
+      _monitorPollTimer = null;
+      if (isSignedIn()) await pollMonitorRuns();
+      const delay = state.monitorView ? 3000 : (document.hidden ? 20000 : 8000);
+      _monitorPollTimer = setTimeout(tick, delay);
+    };
+    tick();
+  }
+
+  async function pollMonitorRuns() {
+    let res;
+    try { res = await api('GET', '/monitors/runs'); } catch { return; }
+    const runs = (res && res.runs) || [];
+    const ids = new Set();
+    for (const r of runs) {
+      ids.add(r.id);
+      state.monitorRuns.set(r.id, r);
+    }
+    for (const id of [...state.monitorRuns.keys()]) {
+      // Keep the one being viewed even after it leaves the list.
+      if (!ids.has(id) && id !== state.monitorView) state.monitorRuns.delete(id);
+    }
+    renderMonitorRuns();
+    if (state.monitorView) updateMonitorView();
+  }
+
+  function monitorRunMeta(r) {
+    const st = String(r.status || '').toLowerCase();
+    if (st === 'failed') return 'didn’t finish';
+    if (st === 'cancelled') return 'stopped';
+    if (MONITOR_TERMINAL.has(st)) return 'finished';
+    const secs = Number(r.elapsed_seconds) || 0;
+    return secs >= 60 ? `running · ${Math.floor(secs / 60)}m` : 'running';
+  }
+
+  function renderMonitorRuns() {
+    const box = $('#monitor-runs');
+    if (!box) return;
+    const runs = [...state.monitorRuns.values()];
+    box.hidden = !runs.length;
+    if (!runs.length) { box.innerHTML = ''; return; }
+    const anyRunning = runs.some((r) => !MONITOR_TERMINAL.has(String(r.status || '').toLowerCase()));
+    const html = `<div class="mr-head">${anyRunning ? 'Monitors running' : 'Monitors'}</div>`
+      + runs.map((r) => {
+        const st = String(r.status || '').toLowerCase();
+        const cls = MONITOR_TERMINAL.has(st) ? (st === 'done' ? 'is-done' : 'is-failed') : 'is-running';
+        return `<button type="button" class="mr-item ${cls}${r.id === state.monitorView ? ' active' : ''}" data-run="${escapeHtml(r.id)}">`
+          + `<span class="mr-dot" aria-hidden="true"></span>`
+          + `<span class="mr-title">${escapeHtml(r.title || 'Monitor')}</span>`
+          + `<span class="mr-meta">${escapeHtml(monitorRunMeta(r))}</span></button>`;
+      }).join('');
+    if (window.AanyaMorph) window.AanyaMorph.morph(box, html); else box.innerHTML = html;
+    if (!box._wired) {
+      box._wired = true;
+      box.addEventListener('click', (e) => {
+        const b = e.target.closest('.mr-item');
+        if (b) openMonitorRun(b.dataset.run);
+      });
+    }
+  }
+
+  function setComposerViewOnly(on) {
+    const input = $('#composer-input');
+    $('#composer').classList.toggle('view-only', on);
+    input.disabled = on;
+    input.placeholder = on ? 'This monitor runs on its own — view only' : 'Message aanya…';
+    const hint = $('#composer-hint');
+    if (hint) hint.hidden = on;
+    updateSendEnabled();
+  }
+
+  function exitMonitorView() {
+    if (!state.monitorView) return;
+    state.monitorView = null;
+    state._mv = null;
+    setComposerViewOnly(false);
+    renderMonitorRuns();
+  }
+
+  function openMonitorRun(id) {
+    const run = state.monitorRuns.get(id);
+    if (!run) return;
+    leaveOfficeForChat();
+    state.viewToken += 1;
+    state.currentId = null;
+    state.monitorView = id;
+    renderConvoList();
+    renderMonitorRuns();
+    $('#chat-title').textContent = run.title || 'Monitor';
+    $('#processing-label').classList.remove('show');
+    setComposerViewOnly(true);
+    const inner = $('#messages-inner');
+    inner.innerHTML = '';
+    inner.dataset.conv = '';
+    const exchange = document.createElement('div');
+    exchange.className = 'exchange monitor-thread';
+    const user = document.createElement('div');
+    user.className = 'msg msg-user monitor-brief';
+    const tag = document.createElement('div');
+    tag.className = 'monitor-tag';
+    tag.textContent = run.source_kind === 'watcher' ? 'Monitor · fired by a change it watches' : 'Monitor · runs on a schedule';
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    const brief = String(run.request || run.title || '').trim();
+    bubble.textContent = brief.length > 900 ? brief.slice(0, 899) + '…' : brief;
+    user.append(tag, bubble);
+    const asst = document.createElement('div');
+    asst.className = 'msg msg-assistant';
+    asst.appendChild(assistantHead());
+    const wl = new AanyaWorkLog.WorkLog({ startedAt: run.started_at ? run.started_at * 1000 : Date.now() });
+    asst.appendChild(wl.el);
+    asst._wl = wl;
+    const ans = document.createElement('div');
+    ans.className = 'answer';
+    asst.appendChild(ans);
+    asst._answerEl = ans;
+    exchange.append(user, asst);
+    inner.appendChild(exchange);
+    state._mv = { id, wl, asst, seen: 0, finished: false };
+    updateMonitorView();
+    scrollToBottom(true);
+  }
+
+  function updateMonitorView() {
+    const mv = state._mv;
+    const run = mv && state.monitorRuns.get(mv.id);
+    if (!mv || !run || state.monitorView !== mv.id) return;
+    const lines = (run.recent_activity || []).map((a) => a.message || '').filter(Boolean);
+    if (lines.length < mv.seen) mv.seen = 0; // the log was trimmed: start over
+    for (const raw of lines.slice(mv.seen)) {
+      const text = AanyaPlain.publicLine(raw);
+      if (text) mv.wl.step(parseActivityStep(text, null), text, null);
+    }
+    mv.seen = lines.length;
+    const st = String(run.status || '').toLowerCase();
+    if (MONITOR_TERMINAL.has(st) && !mv.finished) {
+      mv.finished = true;
+      mv.wl.answered();
+      const body = st === 'done'
+        ? (run.result || 'Finished.')
+        : (st === 'cancelled' ? 'This run was stopped.' : `This run didn’t finish: ${run.error || 'something went wrong'}`);
+      setAnswer(mv.asst._answerEl, body);
+      if (Array.isArray(run.attachments) && run.attachments.length) addFiles(mv.asst, run.attachments);
+      finishThoughts(mv.asst, true);
+    } else if (!MONITOR_TERMINAL.has(st) && !lines.length) {
+      mv.wl.setLive('Starting', '', '');
+    }
+    maybeScroll();
   }
 
   // ── aanya asking you something: question / approval cards ─────────────

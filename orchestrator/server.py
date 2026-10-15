@@ -66,6 +66,7 @@ import asyncio
 import json
 import os
 import queue
+import re
 import secrets
 import subprocess
 import sys
@@ -1693,6 +1694,16 @@ def post_task_thought(task_id: str, payload: ThoughtRequest) -> dict:
     return {"queued": True, "task_id": task_id, "terminal": bool(res.get("terminal"))}
 
 
+@app.get("/suggestions", dependencies=[Depends(_require_auth)])
+def get_suggestions(wait: bool = False) -> dict:
+    """Personal suggestion cards for the new-chat screen (suggestions.py).
+    Returns at once: cached cards, or plain defaults while personal ones are
+    worked out in the background (pass wait=true to block for them)."""
+    from . import suggestions
+
+    return suggestions.for_current_user(wait=wait)
+
+
 # ---------------------------------------------------------------- questions
 #
 # Cards aanya puts in the chat when she needs the person (tools/ask_user.py,
@@ -1993,6 +2004,33 @@ def _scheduled_note(*, store_ok: bool, error: str | None) -> str | None:
             f"{error or 'unknown error'}"
         )
     return None
+
+
+@app.get("/monitors/runs", dependencies=[Depends(_require_auth)])
+def monitor_runs() -> dict:
+    """Monitor runs happening now, plus ones that finished in the last 15
+    minutes: what each was asked to do, its live steps, and its result. The
+    desktop pins these above the conversations as view-only threads."""
+    now = time.time()
+    scrub = public_surface.should_scrub()
+    runs = []
+    for t in task_runner.tasks_for_caller(sources={"schedule", "watcher"}):
+        ended = getattr(t, "finished_at", None)
+        if t.is_terminal() and (not ended or now - ended > 15 * 60):
+            continue
+        row = t.summary()
+        # What the monitor was asked, without the machinery appended to it
+        # (the pre-check's fetched output, the repeated-work note).
+        row["request"] = re.split(r"\n\s*\n(?:Precheck result|\[Repeated work\])", t.request or "")[0].strip()
+        row["created_at"] = getattr(t, "created_at", None)
+        row["started_at"] = getattr(t, "started_at", None)
+        row["finished_at"] = ended
+        if scrub:
+            row = public_surface.scrub_task_summary(row)
+            row["request"] = public_surface.scrub_answer(row.get("request") or "")
+        runs.append(row)
+    runs.sort(key=lambda r: (r["status"] in ("done", "failed", "cancelled"), -(r.get("created_at") or 0)))
+    return {"runs": runs}
 
 
 @app.get("/monitors", dependencies=[Depends(_require_auth)])

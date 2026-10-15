@@ -119,6 +119,9 @@
       this.el = document.createElement('div');
       this.el.className = 'worklog';
       this.el._worklog = this;
+      if (this.el.addEventListener) this.el.addEventListener('click', (e) => {
+        if (e.target.closest('.wl-summary')) { this.open = !this.open; this.render(); }
+      });
       this.render();
     }
 
@@ -333,7 +336,7 @@
         : st === 'done' ? `<span class="wl-ico">${ICON.done}</span>`
           : st === 'failed' || st === 'error' || st === 'interrupted' ? `<span class="wl-ico is-fail">${ICON.fail}</span>`
             : `<span class="wl-ico">${ICON.stop}</span>`;
-      const time = running ? `<span class="wl-time" data-since="${h.since}"></span>` : '';
+      const time = running ? `<span class="wl-time" data-since="${h.since}">${fmtElapsed(now() - h.since)}</span>` : '';
       const note = h.note && running ? `<div class="wl-hnote">${esc(h.note)}</div>` : '';
       return `<div class="wl-helper${running ? ' is-live' : ''}" data-task-id="${esc(h.id)}">`
         + `<div class="wl-hline">${ico}<span class="wl-htitle">${esc(h.title)}</span>`
@@ -355,17 +358,23 @@
         const detail = c && c.detail ? `<span class="wl-detail">${esc(c.detail)}</span>` : '';
         const since = c ? c.since : this.startedAt;
         liveLine = `<div class="wl-live" role="status">${DOTS}<span class="wl-now">${esc(phrase)}</span>${detail}`
-          + `<span class="wl-time" data-since="${since}"></span></div>`;
+          + `<span class="wl-time" data-since="${since}">${fmtElapsed(now() - since)}</span></div>`;
       }
+      let html;
       if (active) {
-        el.innerHTML = `<div class="wl-list">${list}</div>${liveLine}`;
+        html = `<div class="wl-list">${list}</div>${liveLine}`;
       } else {
         const s = this.summary();
-        el.innerHTML = `<button type="button" class="wl-summary" aria-expanded="${this.open}">`
+        html = `<button type="button" class="wl-summary" aria-expanded="${this.open}">`
           + `<span class="wl-stext">${esc(s.text)}</span>${s.took ? `<span class="wl-took">${esc(s.took)}</span>` : ''}`
           + `<span class="wl-chev">${ICON.chev}</span></button>`
           + `<div class="wl-list">${list}</div>`;
-        el.querySelector('.wl-summary').addEventListener('click', () => { this.open = !this.open; this.render(); });
+      }
+      // Rebuilding every row on each step replayed their fade-in: patch instead.
+      if (html !== this._html) {
+        this._html = html;
+        const M = (typeof window !== 'undefined' && window.AanyaMorph) || null;
+        if (M) M.morph(el, html); else el.innerHTML = html;
       }
       tickOne(el);
     }

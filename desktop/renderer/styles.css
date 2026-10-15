@@ -3937,3 +3937,52 @@ body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { 
 .msg-assistant .answer .md-table-wrap td { font-variant-numeric: tabular-nums; }
 
 @media (prefers-reduced-motion: reduce) { .ask-card { animation: none; } }
+
+/* New-chat suggestions: four personal prompts in a 2×2 grid, each with a
+   small plain icon for what it's about (no sparkle tile). */
+.suggestion-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 600px; }
+@media (max-width: 620px) { .suggestion-chips { grid-template-columns: 1fr; } }
+.suggestion-chips button {
+  flex-direction: row; align-items: center; gap: 10px;
+  padding: 12px 14px; border-radius: 11px; box-shadow: none;
+  color: var(--text-dim); font-size: 13.5px;
+}
+.suggestion-chips button:hover { color: var(--text); border-color: var(--line-strong); background: var(--hover); }
+.suggestion-chips button:nth-child(4) { animation-delay: .18s; }
+.suggestion-chips button .sc-icon {
+  width: auto; height: auto; background: none; border-radius: 0;
+  color: var(--text-faint); flex: none;
+}
+.suggestion-chips button:hover .sc-icon { color: var(--text-dim); }
+
+/* Only blocks that are new in an answer settle in (see setAnswer). */
+.answer > .settle { animation: rise .42s var(--ease) both; }
+.answer > .settle + .settle { animation-delay: .05s; }
+@media (prefers-reduced-motion: reduce) { .answer > .settle { animation: none; } }
+
+/* ── Monitors running: pinned above the conversations ───────────────── */
+.monitor-runs { padding: 4px 8px 8px; margin-bottom: 4px; border-bottom: 1px solid var(--line-soft); }
+.monitor-runs .mr-head {
+  font-size: 11px; font-weight: 560; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--text-faint); padding: 6px 6px 4px;
+}
+.mr-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 34px;
+  padding: 0 8px 0 10px; border: 0; border-radius: var(--r-sm, 8px); background: none;
+  font: inherit; font-size: 13px; color: var(--text-dim); text-align: left; cursor: pointer;
+}
+.mr-item:hover { background: var(--hover); color: var(--text); }
+.mr-item.active { background: var(--active-row); color: var(--text); }
+.mr-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-faint); }
+.mr-item.is-running .mr-dot { background: var(--working); animation: ci-pulse 1.4s ease-in-out infinite; }
+.mr-item.is-done .mr-dot { background: var(--success); }
+.mr-item.is-failed .mr-dot { background: var(--danger); }
+.mr-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mr-meta { flex: none; font-size: 11.5px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .mr-item.is-running .mr-dot { animation: none; } }
+
+/* A monitor's thread: what it was asked (its brief), then the run. */
+.monitor-brief .monitor-tag { font-size: 11.5px; color: var(--text-faint); margin: 0 4px 6px auto; text-align: right; }
+.monitor-brief .bubble { white-space: pre-wrap; }
+.composer.view-only { opacity: .6; }
+.composer.view-only textarea { cursor: not-allowed; }
