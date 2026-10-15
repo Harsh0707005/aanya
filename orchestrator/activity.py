@@ -61,6 +61,9 @@ class ActivitySession:
         # The user this stream belongs to (set by server.ask_stream); only
         # that user's tasks may be adopted into it.
         self.user_id = None
+        # The conversation this stream answers (set by server.ask_stream);
+        # only tasks of this conversation report into it.
+        self.conversation_id = None
 
     def note_task(self, task_id: str) -> None:
         if task_id:

@@ -215,6 +215,10 @@ def get_conversation_messages(conversation_id: str, include_pending: bool = Fals
                 "steps": [],
                 "tasks": [],
             })
+    from . import public_surface
+
+    if public_surface.should_scrub():
+        messages = public_surface.scrub_messages(messages)
     return {
         "messages": messages,
         "processing": inflight.is_processing(conversation_id),

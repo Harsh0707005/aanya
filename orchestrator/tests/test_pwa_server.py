@@ -1565,8 +1565,16 @@ def test_ask_stream_emits_structured_task_events(client, monkeypatch):
     def fake_run(text, **kw):
         ui_mod = srv.ui
         ui_mod.write_line("→ using tool: start_task(title=demo)")
-        task = SimpleNamespace(id="t-stream-test", title="demo", result="42 files", error=None, review=None)
+        # A task started from this chat carries its conversation, like a
+        # real start_task call does. A task from ANOTHER conversation, running
+        # at the same time, must not show up in this stream.
+        task = SimpleNamespace(id="t-stream-test", title="demo", result="42 files", error=None, review=None,
+                               conversation_id="conv-task")
+        other = SimpleNamespace(id="t-other-chat", title="other", result="not yours", error=None, review=None,
+                                conversation_id="conv-elsewhere")
         srv.task_runner._emit("started", task, "")
+        srv.task_runner._emit("started", other, "")
+        srv.task_runner._emit("done", other, "")
         srv.task_runner._emit("done", task, "")
         return "Started that in the background."
 
@@ -1586,6 +1594,7 @@ def test_ask_stream_emits_structured_task_events(client, monkeypatch):
     assert started["task_id"] == "t-stream-test"
     done = next(e for e in events if e.get("type") == "task" and e.get("status") == "done")
     assert done["result"] == "42 files"
+    assert not any(e.get("task_id") == "t-other-chat" for e in events)
     assert types[-1] == "done"
 
 

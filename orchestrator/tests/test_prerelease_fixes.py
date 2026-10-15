@@ -536,8 +536,12 @@ def test_monitors_note_hidden_from_non_owner_in_production(client, monkeypatch):
     monkeypatch.setattr(srv.schedule_store, "schedules_snapshot", lambda: {
         "ok": False, "error": "psycopg.OperationalError: could not connect to 127.0.0.1:5432",
         "schedules": [], "run_counts": {}, "latest_runs": {}})
+    # One watcher that should be running, so a dead daemon is worth a note
+    # (with nothing to watch, a stopped daemon is normal and says nothing).
     monkeypatch.setattr(srv.watcher_store, "monitors_snapshot", lambda: {
-        "ok": True, "watchers": [], "event_counts": {}, "latest_events": {}})
+        "ok": True, "event_counts": {}, "latest_events": {},
+        "watchers": [{"id": 1, "name": "w", "type": "web_page", "status": "running",
+                      "created_at": None, "last_event_at": None, "last_error": None}]})
     r = c.get("/monitors", headers={"Authorization": "Bearer sess", "X-Forwarded-For": "10.7.3.1"})
     body = r.json()
     assert r.status_code == 200

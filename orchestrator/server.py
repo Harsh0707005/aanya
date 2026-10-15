@@ -85,7 +85,7 @@ from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
 from pydantic import BaseModel, Field, model_validator
 
-from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, turn_inbox, ui, user_scope, ws_hub
+from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, public_surface, turn_inbox, ui, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
 from .device_registry import registry as device_registry
@@ -1034,6 +1034,8 @@ def ask(payload: AskRequest) -> AskResponse:
             exchange_id = latest_user_exchange_id(payload.conversation_id)
             _persist_user_attachments(exchange_id, payload)
             files = get_exchange_trace(exchange_id).get("attachments") or []
+        if public_surface.should_scrub():
+            answer = public_surface.scrub_answer(answer)
         spoken, display = _spoken_and_display_for_voice(payload, answer)
         return AskResponse(
             answer=answer,
@@ -1250,6 +1252,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     # thread, mirroring the existing `activity.bind_current(session)` pattern
     # a few lines below for the identical reason.
     caller_user_id = user_scope.current_user_id()
+    scrub_for_caller = public_surface.should_scrub(caller_user_id)
     _check_conversation_not_foreign(payload.conversation_id)
     # Production admission (rate / in-flight / quota) — raised here so it
     # becomes a real HTTP 429 before the SSE response starts. The ticket is
@@ -1262,6 +1265,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
         try:
             with activity.session() as session:
                 session.user_id = caller_user_id
+                session.conversation_id = payload.conversation_id
                 try:
                     session.preexisting_task_ids = {
                         t.id for t in task_runner.registry().all()
@@ -1279,10 +1283,18 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     # that user's own stream has its own listener.
                     if not _task_belongs_to(task, caller_user_id):
                         return
+                    # Nor is a task another conversation started: its updates
+                    # belong in that conversation, not in whichever chat
+                    # happens to be streaming when they arrive.
+                    if not _task_for_stream(task, session):
+                        return
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
                     session.note_task(task.id)
-                    session.put(_task_sse_event(kind, task))
+                    ev = _task_sse_event(kind, task)
+                    if scrub_for_caller:
+                        ev = public_surface.scrub_task_event(ev)
+                    session.put(ev)
                     if kind != "tool_failed":
                         ui.print_task_event(kind, task, stream=sys.stderr)
 
@@ -1296,6 +1308,13 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     kind = event.get("type")
                     if kind == "activity":
                         session.record_activity(event)
+                        if scrub_for_caller:
+                            # Someone other than the owner: no model names,
+                            # internal tool names, paths or raw output.
+                            text = public_surface.scrub_line(event.get("text"))
+                            if not text:
+                                return None
+                            event = {**event, "text": text}
                         return _sse(event)
                     if kind == "task":
                         session.record_task(event)
@@ -1402,6 +1421,8 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         # the PWA doesn't need to reload to see it.
                         answer_files = get_exchange_trace(exchange_id).get("attachments") or []
                         answer_text = result.get("answer", "")
+                        if scrub_for_caller:
+                            answer_text = public_surface.scrub_answer(answer_text)
                         # Computed once, before the event is emitted, so a
                         # voice turn has exactly one speech decision. `spoken`
                         # and `display` are None (and then dropped by _sse)
@@ -1497,6 +1518,27 @@ def _task_belongs_to(task, user_id) -> bool:
     return task_uid is not None and task_uid == user_id
 
 
+def _task_for_stream(task, session) -> bool:
+    """Whether a task's updates belong on this /ask/stream.
+
+    A task started from a chat records its conversation. When both the task
+    and the stream name a conversation they must match: a background worker
+    that conversation 1 started must never report into conversation 2's
+    stream just because conversation 2's reply was open at the time (it used
+    to, and the desktop app then filed the result under conversation 2). A
+    task with no conversation is only this stream's when this request is the
+    one that noted it. A stream with no conversation (an older client) keeps
+    the old behaviour.
+    """
+    stream_conv = getattr(session, "conversation_id", None)
+    if not stream_conv:
+        return True
+    task_conv = getattr(task, "conversation_id", None)
+    if task_conv:
+        return task_conv == stream_conv
+    return getattr(task, "id", None) in (session.task_ids or set())
+
+
 def _stream_tasks_done(session: activity.ActivitySession) -> bool:
     """Keep the SSE tail open while any task THIS request spawned is live.
 
@@ -1515,6 +1557,8 @@ def _stream_tasks_done(session: activity.ActivitySession) -> bool:
             if task_runner.task_is_monitor(task):
                 continue
             if not _task_belongs_to(task, getattr(session, "user_id", None)):
+                continue
+            if not _task_for_stream(task, session):
                 continue
             if task.id not in preexisting:
                 session.note_task(task.id)
@@ -1576,8 +1620,9 @@ def list_tasks(include_monitors: bool = False, sources: str | None = None) -> di
     opt in with `?include_monitors=true`, or name the sources explicitly with
     `?sources=schedule,watcher` (an allow-list that wins over include_monitors)."""
     wanted = {part.strip() for part in sources.split(",") if part.strip()} if sources else None
+    scrub = public_surface.should_scrub()
     return {"tasks": [
-        t.summary()
+        public_surface.scrub_task_summary(t.summary()) if scrub else t.summary()
         for t in task_runner.tasks_for_caller(include_monitors=include_monitors, sources=wanted)
     ]}
 
@@ -1587,7 +1632,8 @@ def get_task(task_id: str) -> dict:
     task = task_runner.get_task_for_caller(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
-    return task.summary()
+    summary = task.summary()
+    return public_surface.scrub_task_summary(summary) if public_surface.should_scrub() else summary
 
 
 @app.post("/tasks/{task_id}/cancel", dependencies=[Depends(_require_auth)])
@@ -1904,7 +1950,10 @@ def list_monitors() -> dict:
     watchers_visible = _watchers_allowed()
     # The watcher daemon is the owner's (see _watchers_allowed); whether it is
     # up is none of a non-owner's business and must not raise a note for them.
-    daemon_alive = _watcher_daemon_alive() if watchers_visible else True
+    # Only worth a note when there is something that should be watching: an
+    # empty list with no daemon is the normal idle state, not a problem.
+    should_watch = any((r.get("status") or "") == "running" for r in snapshot["watchers"])
+    daemon_alive = _watcher_daemon_alive() if watchers_visible and should_watch else True
     monitors = [
         _monitor_view(
             row,
@@ -2308,6 +2357,8 @@ def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
         e for e in (snap.get("activity_backfill") or [])
         if is_admin and str(e.get("task_id") or "") in visible_ids
     ]
+    if not is_admin and public_surface.should_scrub():
+        snap["tasks"] = [public_surface.scrub_task_summary(t) for t in snap["tasks"]]
     return snap
 
 
@@ -2677,6 +2728,18 @@ def _apps_http(exc) -> HTTPException:
     return HTTPException(status_code=exc.status, detail=exc.message)
 
 
+@app.get("/connectors/logo/{slug}", dependencies=[Depends(_require_auth)])
+def connector_logo(slug: str) -> Response:
+    """An app's logo, served by aanya (the partner's logo host stays invisible)."""
+    from . import composio_link
+
+    got = composio_link.fetch_logo(slug)
+    if got is None:
+        raise HTTPException(status_code=404, detail="no logo")
+    body, ctype = got
+    return Response(content=body, media_type=ctype, headers={"Cache-Control": "private, max-age=604800"})
+
+
 @app.get("/connectors/apps", dependencies=[Depends(_require_auth)])
 def connectors_apps(search: str | None = None, cursor: str | None = None, limit: int = 50,
                     kind: str | None = None) -> dict:
@@ -2830,6 +2893,13 @@ def main() -> None:
     from .schedules import runner as schedule_runner
 
     schedule_runner.start_background()
+    # Watchers marked running come back on their own after a reboot.
+    try:
+        from .watchers import keeper as watcher_keeper
+
+        watcher_keeper.start_background()
+    except Exception as exc:
+        print(f"[server] watcher keeper did not start: {exc}", file=sys.stderr, flush=True)
     # Pick up the background work a previous process (a deploy, the reloader,
     # a crash) left half-done — see tasks/runner.resume_interrupted_after_restart.
     # Here in main(), not the app startup hook: test clients run that hook too.

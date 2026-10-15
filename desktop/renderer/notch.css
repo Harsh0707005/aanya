@@ -1,7 +1,7 @@
-/* Notch surface — transparent page, black silhouette, warm amber only.
-   Palette rule: near-black base (it matches the physical notch), every accent
-   warm amber, and no cool/blue/violet anywhere. Every colour below satisfies
-   R >= G >= B. */
+/* Notch surface — transparent page, black silhouette, neutral light marks.
+   Palette rule: near-black base (it matches the physical notch); every mark is
+   white at varying strength, so the notch reads like part of the hardware.
+   No gold/amber, no tinted glows. */
 html, body {
   margin: 0;
   padding: 0;
@@ -61,7 +61,7 @@ body:focus, *:focus {
   right: 14px;
   bottom: 0;
   height: 1px;
-  background: rgba(255, 236, 214, 0.07);
+  background: rgba(255, 255, 255, 0.07);
   pointer-events: none;
   border-radius: 0 0 14px 14px;
 }
@@ -88,7 +88,7 @@ body:focus, *:focus {
   width: 11px;
   height: 4px;
   border-radius: 2px;
-  background: #d9a35c;
+  background: #ededef;
   animation: listen-breath 2.8s ease-in-out infinite;
 }
 
@@ -135,7 +135,7 @@ body:focus, *:focus {
   width: 3px;
   height: 2px;
   border-radius: 1.2px;
-  background: rgba(217, 163, 92, 0.95);
+  background: rgba(237, 237, 239, 0.95);
   flex-shrink: 0;
 }
 
@@ -153,7 +153,7 @@ body:focus, *:focus {
   width: 4.4px;
   height: 4.4px;
   border-radius: 50%;
-  background: #d9a35c;
+  background: #ededef;
   animation: think-pulse 1.4s ease-in-out infinite;
 }
 
@@ -182,7 +182,7 @@ body:focus, *:focus {
   font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
   font-size: 8px;
   line-height: 1.2;
-  color: rgba(217, 163, 92, 0.55);
+  color: rgba(237, 237, 239, 0.55);
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -215,7 +215,7 @@ body:focus, *:focus {
   line-height: 1.2;
   letter-spacing: -0.1px;
   /* warm cream, never cool white */
-  color: rgba(247, 241, 230, 0.97);
+  color: rgba(237, 237, 239, 0.97);
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -233,7 +233,7 @@ body:focus, *:focus {
   max-width: 100%;
   padding: 2px 8px 2px 3px;
   border-radius: 9px;
-  background: #e8a13c;
+  background: #ededef;
   box-sizing: border-box;
   animation: vol-pulse 1.6s ease-in-out infinite;
 }
@@ -245,8 +245,8 @@ body:focus, *:focus {
   width: 11px;
   height: 11px;
   border-radius: 50%;
-  background: #1a1206;
-  color: #f0b45f;
+  background: #0b0c0e;
+  color: #ffffff;
   font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
   font-size: 8px;
   font-weight: 800;
@@ -260,7 +260,7 @@ body:focus, *:focus {
   font-weight: 700;
   letter-spacing: 0.1px;
   line-height: 1.2;
-  color: #1a1206;
+  color: #0b0c0e;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -285,13 +285,13 @@ body:focus, *:focus {
 }
 
 .quiet-label {
-  color: rgba(217, 163, 92, 0.45);
+  color: rgba(237, 237, 239, 0.45);
 }
 
 .notice-label {
-  color: rgba(247, 241, 230, 0.85);
+  color: rgba(237, 237, 239, 0.85);
 }
 
 .unavail-label {
-  color: rgba(217, 163, 92, 0.55);
+  color: rgba(237, 237, 239, 0.55);
 }

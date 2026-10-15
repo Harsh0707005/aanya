@@ -601,7 +601,7 @@ function handleSessionExpired() {
 
 function bgForTheme(theme) {
   const effective = resolveTheme(theme);
-  return effective === 'light' ? '#f5f2ea' : '#0e0d0b';
+  return effective === 'light' ? '#ffffff' : '#0b0c0e';
 }
 
 function resolveTheme(theme) {

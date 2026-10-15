@@ -48,7 +48,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from .. import mcp_client
+from .. import cdp_relay, mcp_client
 from ..device_routing import brain_is_remote
 from .base import Tool
 from .registry import register
@@ -304,6 +304,14 @@ def launch_instance() -> None:
     )
 
 
+def is_automation_browser_pid(pid: int) -> bool:
+    """True when pid is OUR browser instance (matched by its profile dir), never
+    the user's own browser."""
+    from .. import macos_focus
+
+    return f"--user-data-dir={profile_dir()}" in macos_focus.pid_command(pid)
+
+
 def kill_instance() -> None:
     """Stop only OUR instance — matched by profile dir, so the user's own
     browser windows are never touched."""
@@ -389,7 +397,8 @@ def _server() -> mcp_client.MCPServer:
             command="npx",
             args=[
                 "-y", f"{PACKAGE}@{PINNED_VERSION}",
-                "--cdp-endpoint", cdp_endpoint(),
+                # Through the relay that keeps Chrome in the background (cdp_relay.py).
+                "--cdp-endpoint", cdp_relay.endpoint_for(cdp_endpoint()),
                 "--image-responses", "omit",       # screenshots go to files; providers here are text-first
                 "--output-dir", str(_OUTPUT_DIR),
                 # Playwright's defaults (5s action / 60s navigation) are tuned
@@ -449,9 +458,10 @@ def _make_handler(tool_name: str):
         from .. import macos_focus
 
         try:
-            # Playwright brings Chrome forward on new/selected tabs; aanya works
-            # in the background, so the user's app gets focus straight back.
-            with macos_focus.user_keeps_focus():
+            # The relay already stops Chrome coming forward on new or selected
+            # tabs; this is the backstop for a page opening a popup itself.
+            # It only acts when aanya's own browser is what took the front.
+            with macos_focus.user_keeps_focus(culprit=is_automation_browser_pid):
                 outcome = _server().call(tool_name, arguments)
         except mcp_client.MCPServerError as exc:
             return f"error: browser automation unavailable: {exc}"

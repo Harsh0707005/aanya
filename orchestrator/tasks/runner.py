@@ -672,9 +672,35 @@ def dispatch_digest(tasks: list) -> str:
                 seen.append(text)
         return seen[-n:] if n else []
 
+    # Plain words for a helper's latest step: the same vocabulary the desktop
+    # app uses (renderer/plain-words.js), so the saved summary reads like the
+    # live view did. Notes a helper wrote ("note: …") are already plain.
+    _PLAIN_STEPS = (
+        ("web search", "Searching the web"), ("web fetch", "Reading a web page"),
+        ("browser navigate", "Opening a web page"), ("browser", "Using a web page"),
+        ("cursor agent", "Writing code"), ("claude code", "Writing code"),
+        ("run shell", "Working on the Mac"), ("terminal", "Working on the Mac"),
+        ("read file", "Reading a file"), ("composio", "Working in your apps"),
+        ("consult", "Getting a second opinion"), ("wait for", "Waiting for something to finish"),
+    )
+
+    def _plain_step(line: str) -> str:
+        text = " ".join(str(line or "").split())
+        if not text:
+            return ""
+        if text.lower().startswith("note:"):
+            return text[5:].strip()
+        low = text.lower()
+        if low.startswith("using ") or " done — " in low or " failed — " in low:
+            for key, phrase in _PLAIN_STEPS:
+                if key in low:
+                    return phrase
+            return "Working on it"
+        return text
+
     def _state_word(t: dict) -> str:
         st = _status(t) or "running"
-        return {"started": "starting", "queued": "queued", "running": "running"}.get(st, st)
+        return {"started": "starting", "queued": "waiting to start", "running": "working"}.get(st, st)
 
     def _running_block(t: dict) -> str:
         title = _title(t)
@@ -682,15 +708,8 @@ def dispatch_digest(tasks: list) -> str:
         head = f"… **{title}** — {_state_word(t)}" + (f" · {elapsed}" if elapsed else "")
         now = t.get("current_step")
         now = " ".join(str(now).split()) if now else (_recent(t, 1) or [""])[-1]
-        lines = [head]
-        if now:
-            lines.append(f"   now: {_clip(now, 200)}")
-        # "so far" = the recent lines *behind* the current step, so we don't
-        # just repeat the same line twice.
-        so_far = [r for r in _recent(t, 2) if r != now]
-        if so_far:
-            lines.append("   so far: " + " · ".join(_clip(r, 160) for r in so_far))
-        return "\n".join(lines)
+        now = _plain_step(now)
+        return head + (f"\n   {_clip(now, 200)}" if now else "")
 
     def _finished_block(t: dict) -> str:
         title = _title(t)
@@ -701,46 +720,38 @@ def dispatch_digest(tasks: list) -> str:
             return f"✓ **{title}** — done{tail}" + (f"\n{body}" if body else "")
         if st == "failed":
             return (
-                f"✗ **{title}** — failed{tail}: "
-                f"{_clip(t.get('error') or 'unknown error', 400)}"
+                f"**{title}** — didn't finish{tail}: "
+                f"{_clip(t.get('error') or 'no reason was given', 400)}"
             )
         if st in ("cancelled", "canceled"):
-            return f"· **{title}** — cancelled{tail}"
+            return f"**{title}** — stopped{tail}"
         if st == "interrupted":
-            return f"· **{title}** — interrupted (the process restarted before it finished){tail}"
+            return f"**{title}** — interrupted when aanya restarted, before it finished{tail}"
         return f"**{title}** — {st or 'done'}{tail}"
 
     active = [t for t in cleaned if _status(t) not in _TERMINAL_STATUSES]
     finished = [t for t in cleaned if _status(t) in _TERMINAL_STATUSES]
 
-    # Single finished worker: keep the raw result as the message when present,
-    # matching the pre-digest behaviour for one-shot tasks.
+    # Single finished helper: its own result is the message.
     if not active and len(cleaned) == 1:
         only = cleaned[0]
         if _status(only) == "done" and only.get("result"):
             return str(only["result"])
         if _status(only) == "failed" and only.get("error"):
-            return f"Task failed: {only['error']}"
+            return f"I couldn't finish this: {only['error']}"
+        if _status(only) in ("cancelled", "canceled"):
+            return f"Stopped: **{_title(only)}**."
 
     total, n_active, n_finished = len(cleaned), len(active), len(finished)
+    helpers = "a helper" if total == 1 else f"{total} helpers"
 
     if n_active:
         if n_finished:
-            opening = (
-                f"Handed this off to **{total} background workers** — "
-                f"**{n_finished}** finished, **{n_active}** still running."
-            )
+            opening = f"Handed this to {helpers}: **{n_finished}** done, **{n_active}** still working."
         else:
-            word = "worker" if total == 1 else "workers"
-            opening = (
-                f"Handed this off to **{total} background {word}** — "
-                "still working on it now."
-            )
+            opening = f"Handed this to {helpers}. Still working on it."
     else:
-        opening = (
-            f"All **{total} background workers** finished — here's how each one "
-            "ended up."
-        )
+        opening = "All done." if total == 1 else f"All {total} are finished."
 
     blocks = [_finished_block(t) for t in finished]
     blocks += [_running_block(t) for t in active]
@@ -810,7 +821,7 @@ def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> 
     if status == "done" and task.result:
         worker_outcome = task.result
     elif status == "failed" and task.error:
-        worker_outcome = f"Task failed: {task.error}"
+        worker_outcome = f"I couldn't finish this: {task.error}"
     worker_patch = dict(patch)
     if worker_outcome:
         worker_patch["outcome"] = worker_outcome

@@ -1,103 +1,113 @@
-/* aanya desktop — light (default) + dark. Palette and type are the website's
-   own (website/app/globals.css): warm cream / warm near-black surfaces, one
-   amber accent, terracotta / sage for state, a serif display face. Nothing
-   cool anywhere: no blue, cyan, purple or slate. No external fonts/resources.
+/* aanya desktop — dark (default) + light.
+
+   Direction (2026-10-15): a graphite, almost colourless interface in the
+   tradition of the best desktop tools. Hierarchy comes from small steps in
+   surface lightness and from type weight, not from colour or glow. Primary
+   actions are the highest-contrast thing on screen (white on dark, ink on
+   light). Colour is reserved for meaning: blue for links and keyboard focus,
+   green for done, red for errors. No gold, amber, purple or cyan; no
+   gradients on text; no glows.
    NOTE: office.js reads --bg/--bg-elevated/--panel/--line/--line-soft/--text/
    --text-dim/--text-faint/--accent/--success/--danger/--warn — keep those names. */
 
 :root,
 [data-theme="dark"] {
-  --bg: #0e0d0b;
-  --bg-elevated: #13120f;
-  --panel: #171613;
-  --panel-2: #1d1b17;
-  --line: rgba(236, 231, 220, .09);
-  --line-soft: rgba(236, 231, 220, .055);
-  --line-strong: rgba(236, 231, 220, .16);
-  --text: #ece7dc;
-  --text-dim: #b7b0a4;
-  --text-faint: #7f796f;
-  --accent: #d9a35c;
-  --accent-soft: rgba(217, 163, 92, .12);
-  --on-accent: #1a1406;
-  --focus-ring: #d9a35c;
-  --success: #97b184;
-  --danger: #c45c4a;
-  --danger-soft: rgba(196, 92, 74, .14);
-  --user-bubble: #1d1b17;
-  --warn: #d9a35c;
-  --hover: #1a1915;
-  --active-row: #23211c;
-  --scroll-thumb: #2c2924;
-  --scroll-thumb-hover: #403c35;
-  --link: #d9a35c;
+  --bg: #0b0c0e;
+  --bg-elevated: #101114;
+  --panel: #141518;
+  --panel-2: #1a1b1f;
+  --line: rgba(255, 255, 255, .075);
+  --line-soft: rgba(255, 255, 255, .045);
+  --line-strong: rgba(255, 255, 255, .14);
+  --text: #ececee;
+  --text-dim: #a3a6ad;
+  --text-faint: #6c7079;
+  --accent: #ececee;
+  --accent-soft: rgba(255, 255, 255, .06);
+  --on-accent: #0b0c0e;
+  --focus-ring: #6e9bff;
+  --success: #4cc38a;
+  --danger: #eb6f63;
+  --danger-soft: rgba(235, 111, 99, .14);
+  --user-bubble: #1a1b1f;
+  --warn: #e08a5e;
+  --hover: #16171a;
+  --active-row: #1d1e22;
+  --scroll-thumb: #2a2c31;
+  --scroll-thumb-hover: #3a3d43;
+  --link: #8fb1ff;
+  --working: #8fb1ff;
 
-  --brand: #d9a35c;
-  --brand-hi: color-mix(in srgb, #d9a35c 88%, white);
-  --brand-ink: #d9a35c;
-  --brand-soft: rgba(217, 163, 92, .12);
-  --brand-line: rgba(217, 163, 92, .34);
-  --on-brand: #1a1406;
+  --brand: #ececee;
+  --brand-hi: #ffffff;
+  --brand-ink: #ececee;
+  --brand-soft: rgba(255, 255, 255, .06);
+  --brand-line: rgba(255, 255, 255, .16);
+  --on-brand: #0b0c0e;
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
-  --shadow-md: 0 10px 28px -14px rgba(0, 0, 0, .6);
-  --shadow-lg: 0 30px 80px -30px rgba(0, 0, 0, .7);
-  --overlay: rgba(14, 13, 11, .62);
-  --mark-ring: rgba(236, 231, 220, .1);
-  --avatar-l1: 24%; --avatar-l2: 19%; --avatar-fg-l: 78%; --avatar-s: 30%;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .4);
+  --shadow-md: 0 12px 32px -16px rgba(0, 0, 0, .7), 0 0 0 1px rgba(255, 255, 255, .05);
+  --shadow-lg: 0 32px 80px -32px rgba(0, 0, 0, .8), 0 0 0 1px rgba(255, 255, 255, .06);
+  --overlay: rgba(5, 6, 8, .66);
+  --mark-ring: rgba(255, 255, 255, .08);
+  --avatar-l1: 22%; --avatar-l2: 20%; --avatar-fg-l: 80%; --avatar-s: 10%;
 }
 
 [data-theme="light"] {
-  --bg: #f5f2ea;
-  --bg-elevated: #efebe1;
-  --panel: #fbf9f4;
-  --panel-2: #f3efe6;
-  --line: rgba(27, 24, 18, .09);
-  --line-soft: rgba(27, 24, 18, .055);
-  --line-strong: rgba(27, 24, 18, .18);
-  --text: #1b1812;
-  --text-dim: #55503f;
-  --text-faint: #8a8474;
-  --accent: #a8641f;
-  --accent-soft: rgba(168, 100, 31, .10);
-  --on-accent: #fff8ee;
-  --focus-ring: #a8641f;
-  --success: #5b7346;
-  --danger: #a33c2c;
-  --danger-soft: rgba(163, 60, 44, .10);
-  --user-bubble: #ebe5d7;
-  --warn: #a8641f;
-  --hover: #ede8dc;
-  --active-row: #e6e0d1;
-  --scroll-thumb: #d5cfc0;
-  --scroll-thumb-hover: #bcb5a3;
-  --link: #a8641f;
+  --bg: #ffffff;
+  --bg-elevated: #f7f7f8;
+  --panel: #fbfbfc;
+  --panel-2: #f2f2f4;
+  --line: rgba(12, 14, 18, .085);
+  --line-soft: rgba(12, 14, 18, .05);
+  --line-strong: rgba(12, 14, 18, .15);
+  --text: #0e0f12;
+  --text-dim: #4f535b;
+  --text-faint: #8a8e96;
+  --accent: #0e0f12;
+  --accent-soft: rgba(12, 14, 18, .05);
+  --on-accent: #ffffff;
+  --focus-ring: #2f6fea;
+  --success: #1f8a55;
+  --danger: #c8453a;
+  --danger-soft: rgba(200, 69, 58, .09);
+  --user-bubble: #f1f1f3;
+  --warn: #b5602d;
+  --hover: #f3f3f5;
+  --active-row: #ebebee;
+  --scroll-thumb: #d6d7db;
+  --scroll-thumb-hover: #bcbec4;
+  --link: #2a62d4;
+  --working: #2f6fea;
 
-  --brand: #a8641f;
-  --brand-hi: color-mix(in srgb, #a8641f 88%, white);
-  --brand-ink: #a8641f;
-  --brand-soft: rgba(168, 100, 31, .10);
-  --brand-line: rgba(168, 100, 31, .34);
-  --on-brand: #fff8ee;
+  --brand: #0e0f12;
+  --brand-hi: #2a2c31;
+  --brand-ink: #0e0f12;
+  --brand-soft: rgba(12, 14, 18, .05);
+  --brand-line: rgba(12, 14, 18, .16);
+  --on-brand: #ffffff;
 
-  --shadow-sm: 0 1px 2px rgba(60, 40, 10, .08);
-  --shadow-md: 0 10px 28px -14px rgba(60, 40, 10, .28);
-  --shadow-lg: 0 30px 80px -40px rgba(60, 40, 10, .35);
-  --overlay: rgba(27, 24, 18, .34);
-  --mark-ring: rgba(27, 24, 18, .08);
-  --avatar-l1: 88%; --avatar-l2: 82%; --avatar-fg-l: 28%; --avatar-s: 52%;
+  --shadow-sm: 0 1px 2px rgba(12, 14, 18, .06);
+  --shadow-md: 0 10px 30px -14px rgba(12, 14, 18, .18), 0 0 0 1px rgba(12, 14, 18, .06);
+  --shadow-lg: 0 30px 80px -36px rgba(12, 14, 18, .28), 0 0 0 1px rgba(12, 14, 18, .06);
+  --overlay: rgba(12, 14, 18, .28);
+  --mark-ring: rgba(12, 14, 18, .08);
+  --avatar-l1: 92%; --avatar-l2: 90%; --avatar-fg-l: 30%; --avatar-s: 14%;
 }
 
 :root {
-  --r-sm: 8px;
-  --r-md: 12px;
-  --r-lg: 16px;
+  /* Radii grow with the size of the thing: chips < controls < panels. */
+  --r-sm: 6px;
+  --r-md: 9px;
+  --r-lg: 14px;
   --ease: cubic-bezier(.2, .7, .2, 1);
   --dur-fast: .12s;
   --dur: .2s;
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
   --font-body: var(--font-ui);
-  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "Hoefler Text", Georgia, "Times New Roman", serif;
+  /* System UI everywhere (SF Pro on macOS): headings differ by weight and
+     size, not by switching to a decorative face. */
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 }
 
@@ -458,7 +468,7 @@ kbd {
   display: grid;
 }
 .sidebar-search input:focus {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
   border-color: transparent;
   box-shadow: none;
@@ -607,7 +617,7 @@ kbd {
   min-width: 0;
   background: var(--bg);
   border: 1px solid transparent;
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
   border-radius: 6px;
   padding: 3px 7px;
@@ -1500,7 +1510,7 @@ kbd {
 }
 .composer:hover { border-color: color-mix(in srgb, var(--line) 60%, var(--text-faint)); }
 .composer:focus-within {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
   border-color: transparent;
   box-shadow: var(--shadow-sm);
@@ -2124,7 +2134,7 @@ kbd {
   transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 .modal input:focus {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
   border-color: transparent;
   box-shadow: none;
@@ -2229,7 +2239,7 @@ kbd {
   background: var(--accent);
 }
 .switch input:focus-visible + .switch-track {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 #set-voice-notch-hint {
@@ -2366,7 +2376,7 @@ kbd {
 .input-wrap input::placeholder { color: var(--text-faint); }
 .input-wrap input:hover:not(:focus) { border-color: var(--text-faint); }
 .input-wrap input:focus {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
   border-color: transparent;
   box-shadow: none;
@@ -3662,3 +3672,146 @@ body:not(.dev-mode) .status-pill {
 
 /* A turn still being answered on the server, shown from history. */
 .thoughts.pending-turn .thoughts-plain { display: flex; }
+
+/* =====================================================================
+   Graphite refinement layer (2026-10-15). Overrides earlier rules.
+   ===================================================================== */
+
+/* Headings: system face, set by weight and tight tracking. */
+.sidebar-header .wordmark { font-weight: 650; font-size: 15px; letter-spacing: -0.02em; }
+.empty-state .brand { font-weight: 650; font-size: 24px; letter-spacing: -0.025em; }
+.modal h2, .signin-title { font-weight: 650; letter-spacing: -0.02em; }
+.signin-wordmark { font-weight: 700; letter-spacing: -0.025em; }
+.wt-title { font-weight: 650; letter-spacing: -0.02em; }
+.drop-overlay-label { font-weight: 600; letter-spacing: -0.015em; }
+.msg-assistant .answer h1, .msg-assistant .answer h2, .msg-assistant .answer h3,
+.fv-md h1, .fv-md h2, .fv-md h3 { font-weight: 640; letter-spacing: -0.015em; }
+
+/* Selected conversation: a quiet surface step, no coloured edge bar. */
+.convo-item { border-radius: var(--r-sm); height: 34px; padding: 0 6px 0 10px; }
+.convo-item::before { display: none; }
+.convo-item.active { background: var(--active-row); }
+.convo-item.active .ci-title { font-weight: 560; }
+
+/* Status dot before the title: pulsing while aanya works on it, green when
+   she finished while you were elsewhere. Takes no room when idle. */
+.convo-item .ci-status {
+  width: 0; height: 7px; margin-right: 0; flex: none; border-radius: 50%;
+  transition: width .18s var(--ease), margin-right .18s var(--ease);
+}
+.convo-item.is-working .ci-status,
+.convo-item.is-unread .ci-status { width: 7px; margin-right: 2px; }
+.convo-item.is-working .ci-status {
+  background: var(--working);
+  animation: ci-pulse 1.4s ease-in-out infinite;
+}
+.convo-item.is-unread .ci-status { background: var(--success); }
+.convo-item.is-unread .ci-title { color: var(--text); font-weight: 560; }
+@keyframes ci-pulse {
+  0%, 100% { opacity: .35; transform: scale(.75); box-shadow: 0 0 0 0 color-mix(in srgb, var(--working) 45%, transparent); }
+  50% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 4px color-mix(in srgb, var(--working) 0%, transparent); }
+}
+
+/* Avatars: flat, near-neutral tints instead of coloured gradients. */
+.avatar {
+  background: hsl(var(--h) var(--avatar-s) var(--avatar-l1));
+  color: hsl(var(--h) 18% var(--avatar-fg-l));
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+/* "Working" shimmers: a thin neutral sweep, not a bright accent streak. */
+.thoughts.live::before,
+.composer.streaming::after {
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 45%, transparent), transparent);
+}
+
+/* Keyboard focus is the one place colour leads. */
+:focus-visible { outline-color: var(--focus-ring); }
+
+/* Links read as links. */
+.msg-assistant .answer a, .fv-md a { color: var(--link); text-decoration-color: color-mix(in srgb, var(--link) 40%, transparent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .convo-item.is-working .ci-status { animation: none; opacity: 1; }
+}
+
+/* Sidebar entries added by the Monitors / Connectors / Teach scripts: same
+   quiet selected state as conversations, no coloured edge bar. (Their own
+   rules are appended later, so these use a stronger selector.) */
+body .mon-nav-item::before, body .cx-nav-item::before { display: none !important; }
+body .mon-nav-item, body .cx-nav-item { border-radius: var(--r-sm); }
+body .mon-nav-item:hover .mon-nav-icon, body .mon-nav-item.is-active .mon-nav-icon { color: var(--text); }
+
+/* =====================================================================
+   Work log (renderer/worklog.js): what aanya is doing, in plain words.
+   The raw step list and task chips are developer-mode only; everyone else
+   reads milestones, her own short updates, helper rows and one live line.
+   ===================================================================== */
+body:not(.dev-mode) .msg-assistant > .thoughts:not(.pending-turn),
+body:not(.dev-mode) .msg-assistant > .task-chips,
+body:not(.dev-mode) .msg-assistant > .thoughts.pending-turn { display: none; }
+body.dev-mode .msg-assistant > .worklog { display: none; }
+
+.worklog { margin: 2px 0 10px; font-size: 13.5px; line-height: 1.45; color: var(--text-dim); }
+.worklog[hidden] { display: none; }
+.wl-list { display: flex; flex-direction: column; gap: 5px; }
+.worklog.is-folded .wl-list { display: none; }
+.worklog:not(.live) .wl-list { padding: 6px 0 2px 2px; }
+
+.wl-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; animation: wl-in .28s var(--ease) both; }
+.wl-ico { flex: none; width: 14px; display: inline-grid; place-items: center; color: var(--text-faint); transform: translateY(1px); }
+.wl-ico.is-fail { color: var(--danger); }
+.wl-text { color: var(--text-dim); white-space: nowrap; }
+.wl-detail { color: var(--text-faint); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-detail::before { content: '·'; margin-right: 6px; color: var(--text-faint); }
+
+/* Her own words: normal text, not a status line. */
+.wl-note { color: var(--text); font-size: 14px; line-height: 1.55; padding: 2px 0 4px 22px; animation: wl-in .32s var(--ease) both; }
+
+.wl-helpers { display: flex; flex-direction: column; gap: 4px; margin: 0 0 2px 22px; padding-left: 12px; border-left: 1px solid var(--line); }
+.wl-helper { min-width: 0; animation: wl-in .28s var(--ease) both; }
+.wl-hline { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wl-htitle { color: var(--text); font-weight: 520; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-hstate { color: var(--text-faint); white-space: nowrap; }
+.wl-hstate::before { content: '·'; margin-right: 6px; }
+.wl-hnote { color: var(--text-dim); padding: 1px 0 2px 22px; font-size: 13px; }
+.wl-helper .wl-ico { color: var(--success); }
+.wl-helper .wl-ico.is-fail { color: var(--danger); }
+
+/* The live line. */
+.wl-live { display: flex; align-items: center; gap: 9px; margin-top: 6px; min-width: 0; }
+.wl-now {
+  font-weight: 500; white-space: nowrap;
+  background: linear-gradient(90deg, var(--text-dim) 0%, var(--text-dim) 40%, var(--text) 50%, var(--text-dim) 60%, var(--text-dim) 100%);
+  background-size: 250% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: wl-shine 2.4s linear infinite;
+}
+.wl-time { color: var(--text-faint); font-variant-numeric: tabular-nums; font-size: 12.5px; white-space: nowrap; margin-left: 2px; }
+
+.wl-dots { flex: none; display: inline-flex; gap: 3px; width: 14px; justify-content: center; }
+.wl-dots i { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--working); animation: wl-dot 1.2s ease-in-out infinite; }
+.wl-dots i:nth-child(2) { animation-delay: .15s; }
+.wl-dots i:nth-child(3) { animation-delay: .3s; }
+
+/* Folded summary (finished). */
+.wl-summary {
+  display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 2px 0;
+  border: 0; background: none; color: var(--text-dim); font: inherit; cursor: pointer; text-align: left;
+}
+.wl-summary:hover { color: var(--text); }
+.wl-stext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-took { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.wl-chev { display: inline-grid; color: var(--text-faint); transition: transform .18s var(--ease); }
+.wl-summary[aria-expanded="true"] .wl-chev { transform: rotate(90deg); }
+
+@keyframes wl-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+@keyframes wl-shine { from { background-position: 100% 0; } to { background-position: -150% 0; } }
+@keyframes wl-dot { 0%, 80%, 100% { opacity: .25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) {
+  .wl-now { animation: none; color: var(--text-dim); background: none; }
+  .wl-dots i { animation: none; opacity: .7; }
+  .wl-row, .wl-note, .wl-helper { animation: none; }
+}
+
+/* The live line already says she's working: no placeholder bars under it. */
+body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { display: none; }

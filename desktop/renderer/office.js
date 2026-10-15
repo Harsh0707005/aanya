@@ -529,10 +529,10 @@
       text: v('--text', '#ece7dc'),
       dim: v('--text-dim', '#b7b0a4'),
       faint: v('--text-faint', '#7f796f'),
-      accent: v('--accent', '#d9a35c'),
+      accent: v('--accent', '#ececee'),
       success: v('--success', '#97b184'),
       danger: v('--danger', '#c45c4a'),
-      warn: v('--warn', '#d9a35c'),
+      warn: v('--warn', '#e08a5e'),
       light: document.documentElement.getAttribute('data-theme') === 'light',
     };
   }
@@ -608,20 +608,20 @@
     // a framed print
     rounded(ctx, w * 0.66 - 22, 12, 44, wallH - 26, 3);
     ctx.fillStyle = L ? '#f7f3ea' : '#221f1a'; ctx.fill(); ctx.strokeStyle = L ? '#b9ad9a' : '#4c463b'; ctx.lineWidth = 1.5; ctx.stroke();
-    ctx.fillStyle = '#d9a35c'; ctx.beginPath(); ctx.arc(w * 0.66 - 6, 10 + (wallH - 22) * 0.45, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e6e7ea'; ctx.beginPath(); ctx.arc(w * 0.66 - 6, 10 + (wallH - 22) * 0.45, 7, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = L ? '#7d9268' : '#4d6339'; ctx.fillRect(w * 0.66 + 2, 12 + (wallH - 26) * 0.35, 12, (wallH - 26) * 0.5);
     // team rug under the desk grid
     if (scene.desks.length) {
       const xs = scene.desks.map((d) => d.x), ys = scene.desks.map((d) => d.y);
       const x0 = Math.min(...xs) - 70, x1 = Math.max(...xs) + 70, y0 = Math.min(...ys) - 46, y1 = Math.max(...ys) + 96;
       rounded(ctx, x0, y0, x1 - x0, y1 - y0, 18);
-      ctx.fillStyle = L ? 'rgba(150,110,60,.10)' : 'rgba(217,163,92,.05)'; ctx.fill();
-      ctx.strokeStyle = L ? 'rgba(150,110,60,.20)' : 'rgba(217,163,92,.10)'; ctx.lineWidth = 3; ctx.stroke();
+      ctx.fillStyle = L ? 'rgba(80,92,115,.08)' : 'rgba(143,177,255,.04)'; ctx.fill();
+      ctx.strokeStyle = L ? 'rgba(80,92,115,.16)' : 'rgba(143,177,255,.08)'; ctx.lineWidth = 3; ctx.stroke();
     }
     // aanya's rug
     rounded(ctx, scene.home.x - 72, scene.home.y - 46, 144, 122, 16);
-    ctx.fillStyle = L ? 'rgba(168,100,31,.16)' : 'rgba(217,163,92,.09)'; ctx.fill();
-    ctx.strokeStyle = L ? 'rgba(168,100,31,.30)' : 'rgba(217,163,92,.16)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = L ? 'rgba(47,111,234,.10)' : 'rgba(143,177,255,.07)'; ctx.fill();
+    ctx.strokeStyle = L ? 'rgba(47,111,234,.22)' : 'rgba(143,177,255,.13)'; ctx.lineWidth = 3; ctx.stroke();
     // plants in the corners
     drawPlant(26, wallH + 30, 1.2);
     drawPlant(w - 40, wallH + 26, 1);
@@ -630,7 +630,7 @@
     const cx = Math.max(110, w * 0.12), cy = h - 58;
     ctx.beginPath(); ctx.ellipse(cx, cy, 28, 14, 0, 0, Math.PI * 2);
     ctx.fillStyle = L ? '#cdbfa8' : '#3a3530'; ctx.fill(); ctx.strokeStyle = L ? '#b3a48c' : '#4a4540'; ctx.lineWidth = 1; ctx.stroke();
-    for (const [mx, my, col] of [[cx - 9, cy - 4, '#e8e2d5'], [cx + 8, cy - 2, '#d9a35c']]) {
+    for (const [mx, my, col] of [[cx - 9, cy - 4, '#e8e2d5'], [cx + 8, cy - 2, '#8fb1ff']]) {
       rounded(ctx, mx - 4, my - 4, 8, 8, 2); ctx.fillStyle = col; ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,.25)'; ctx.stroke();
       ctx.beginPath(); ctx.arc(mx + 5, my, 2.5, -Math.PI / 2, Math.PI / 2); ctx.stroke();
     }
@@ -685,7 +685,7 @@
     ctx.fillStyle = working ? (T.light ? '#ecdcbf' : '#3a2f1f') : T.panel; ctx.fill();
     ctx.strokeStyle = T.line; ctx.stroke();
     if (working) {
-      ctx.fillStyle = T.light ? 'rgba(168,100,31,.38)' : 'rgba(217,163,92,.5)';
+      ctx.fillStyle = T.light ? 'rgba(47,111,234,.32)' : 'rgba(143,177,255,.45)';
       const k = Math.floor(now() * 3) % 3;
       for (let i = 0; i < 3; i += 1) {
         ctx.fillRect(d.x - 10, d.y - 12 + i * 4, 8 + ((i + k) % 3) * 4, 2);
@@ -744,11 +744,11 @@
   function palette(c) {
     const T = scene.theme;
     if (c.isAanya) {
-      return { body: '#d9a35c', bodyDark: '#a8641f', hair: '#2b1d16', skin: '#f3cdaa', accent: '#4a2f1a' };
+      return { body: '#5f78a8', bodyDark: '#435a86', hair: '#1f1c1b', skin: '#f3cdaa', accent: '#2b3550' };
     }
     const light = T.light;
-    // shirts come from the warm, earthy set only (terracotta → amber → sage)
-    const wh = [8, 20, 34, 46, 88, 100][c.hue % 6];
+    // muted shirts across the wheel, no golds (slate, teal-grey, sage, rust, plum-grey, stone)
+    const wh = [215, 190, 140, 14, 300, 30][c.hue % 6];
     return {
       body: `hsl(${wh} ${light ? 38 : 34}% ${light ? 52 : 46}%)`,
       bodyDark: `hsl(${wh} ${light ? 38 : 34}% ${light ? 40 : 34}%)`,

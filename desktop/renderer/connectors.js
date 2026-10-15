@@ -938,7 +938,7 @@
     }
     if (a.status === 'unavailable') {
       els.list.innerHTML = stateBlock(devMode()
-        ? { title: 'Apps aren\u2019t set up on this server', text: 'The server has no Composio connection (configured:false, 404 or 503 from /connectors/apps).', retry: 'Check again' }
+        ? { title: 'Apps aren\u2019t set up on this server', text: 'Connecting apps isn’t available on this server yet.', retry: 'Check again' }
         : { title: 'Not available yet', text: 'Connecting your apps will be ready after aanya\u2019s next update. Please check back soon.', retry: 'Check again' });
       return;
     }

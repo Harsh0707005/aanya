@@ -20,7 +20,7 @@ import os
 import re
 import subprocess
 import sys
-from typing import Iterator
+from typing import Callable, Iterator
 
 
 def _enabled() -> bool:
@@ -56,9 +56,26 @@ def activate_pid(pid: int) -> None:
     ])
 
 
+def pid_command(pid: int) -> str:
+    return _run(["ps", "-o", "command=", "-p", str(int(pid))]).strip()
+
+
+def pid_name(pid: int) -> str:
+    out = _run(["lsappinfo", "info", "-only", "name", f"pid={int(pid)}"]) or _run(["ps", "-o", "comm=", "-p", str(int(pid))])
+    m = re.search(r'"([^"]+)"\s*$', out.strip())
+    return (m.group(1) if m else out.strip().rsplit("/", 1)[-1]).strip()
+
+
 @contextlib.contextmanager
-def user_keeps_focus() -> Iterator[None]:
-    """Run the body; if it changed the frontmost app, give focus back."""
+def user_keeps_focus(*, culprit: Callable[[int], bool]) -> Iterator[None]:
+    """Run the body; if the app it brought forward is now in front, give focus back.
+
+    `culprit(pid)` says whether the frontmost app is the one this action could
+    have raised (aanya's automation browser, an app it just launched). Only
+    then is focus handed back. Without that check, switching apps yourself
+    while a slow step ran (say from aanya to Safari) got undone when the step
+    ended: the "restore" re-activated whatever was in front at the start.
+    """
     if not _enabled():
         yield
         return
@@ -69,4 +86,9 @@ def user_keeps_focus() -> Iterator[None]:
         if before:
             now = frontmost_pid()
             if now and now != before:
-                activate_pid(before)
+                try:
+                    ours = culprit(now)
+                except Exception:
+                    ours = False
+                if ours:
+                    activate_pid(before)

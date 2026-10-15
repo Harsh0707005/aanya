@@ -147,6 +147,38 @@ def _status(msg: str) -> None:
     ui.write_line(ui.status_line(ui.current_label(), msg))
 
 
+def _progress_note_text(content: str | None) -> str:
+    """The short, person-facing update in a tool-call turn's text, or ''."""
+    text = " ".join(str(content or "").split())
+    if not text:
+        return ""
+    # A wall of text alongside a tool call is the model thinking aloud, not an
+    # update for the person: keep only a short first sentence or two.
+    if len(text) > 280:
+        cut = text[:280]
+        end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        text = (cut[: end + 1] if end > 80 else cut.rsplit(" ", 1)[0] + "…")
+    return text
+
+
+def _share_progress_note(content: str | None) -> None:
+    note = _progress_note_text(content)
+    if not note:
+        return
+    _status(f"note: {note}")
+    try:
+        from .tasks import progress as task_progress
+        from .tasks import runner as task_runner
+
+        task_id = task_progress.current_task_id()
+        if task_id:
+            # A helper's update also lands in its task log, so it survives
+            # switching conversations and reloading.
+            task_runner.registry().add_activity(task_id, f"note: {note}")
+    except Exception:
+        pass
+
+
 def _status_failed(tool_name: str, error_result: str) -> None:
     from . import ui
 
@@ -1500,6 +1532,10 @@ def _run_loop(
             return response.content
 
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
+        # Words she writes alongside tool calls ("Nothing on Google Flights
+        # under £80, checking Skyscanner next.") are her progress updates:
+        # the app shows them in the chat while the work goes on.
+        _share_progress_note(response.content)
 
         # Several tool calls in ONE response are independent by construction —
         # the model picked them without seeing each other's results — so run

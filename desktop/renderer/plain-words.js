@@ -71,6 +71,18 @@
     learn_mode: 'Learning from you…',
     site_note: 'Making a note about a website…',
     get_tool_schema: 'Getting ready…',
+    // The names publicLine uses in place of internal ones.
+    find_app_action: 'Looking up the right app action…',
+    check_app_action: 'Checking what the app needs…',
+    connect_app: 'Connecting your app…',
+    app_action: 'Working in your apps…',
+    process_results: 'Working through the results…',
+    code_helper: 'Writing code…',
+    get_ready: 'Getting ready…',
+    learn_a_new_skill: 'Learning a new skill…',
+    second_opinion: 'Getting a second opinion…',
+    open_browser: 'Opening the browser…',
+    browser_connect: 'Opening the browser…',
   };
 
   function toolPhrase(name) {
@@ -104,6 +116,72 @@
     if (/running \d+ tool calls in parallel/i.test(s)) return 'Doing a few things at once…';
     if (/wrapping up|finali[sz]ing|writing the final/i.test(s)) return 'Wrapping up…';
     return '';
+  }
+
+  // ── What may be shown at all ────────────────────────────────────────────
+  // Same rules as the brain's orchestrator/public_surface.py scrub_line, so
+  // even the developer-mode step list never shows which model is thinking,
+  // token/cache/timing accounting, internal tool or partner names, raw tool
+  // output, file paths, local addresses or the manager steering a helper.
+  // Returns '' for a line that is only internal bookkeeping.
+  // Any AI provider or model family (not one in particular), plus internal
+  // partners. Lines reaching other users are also cleaned by the brain, which
+  // additionally hides whatever provider/model it is configured with.
+  const VENDOR = /(?<![\w-])(?:deep\s?seek[\w.-]*|anthropic|claude(?:[\s_-]?code)?|openai|open\s?ai|chat\s?gpt|gpt[-\s]?\d[\w.-]*|o[134](?:-mini|-pro)?|gemini[\w.-]*|google\s+ai|vertex(?:\s+ai)?|x\.?ai|grok[\w.-]*|mistral[\w.-]*|mixtral[\w.-]*|llama[\w.-]*|qwen[\w.-]*|groq|openrouter|together\s?ai|fireworks(?:\s?ai)?|perplexity|cohere|kimi[\w.-]*|moonshot|minimax|glm[\w.-]*|zhipu|bedrock|azure\s+openai|hugging\s?face|ollama|elevenlabs|eleven\s?labs|whisper[\w.-]*|\w+Provider|composio|playwright|mcp|cursor[\s_-]?agent|cursor[\s_-]?cli)(?![\w-])/gi;
+  const TOOL_ALIASES = [
+    [/composio[\s_]+search[\s_]+tools?/gi, 'find app action'],
+    [/composio[\s_]+get[\s_]+tool[\s_]+schemas?/gi, 'check app action'],
+    [/composio[\s_]+manage[\s_]+connections?/gi, 'connect app'],
+    [/composio[\s_]+multi[\s_]+execute[\s_]+tools?/gi, 'app action'],
+    [/composio[\s_]+remote[\s_]+(?:bash[\s_]+tool|workbench)/gi, 'process results'],
+    [/cursor[\s_-]+agent|claude[\s_-]+code/gi, 'code helper'],
+    [/get[\s_]+tool[\s_]+schema/gi, 'get ready'],
+    [/create[\s_]+tool/gi, 'learn a new skill'],
+    [/\bconsult\b/gi, 'second opinion'],
+    [/browser[\s_]+connect/gi, 'open browser'],
+  ];
+  const DROP = /⏱|\bmodel call\b|\btokens? this run\b|\bcached\)|\bcontext ready\b|^\W*manager:|\bsteered\b|delivered your thought|reviewing your progress|\bindependent review\b|\bprompt cache\b|\binput tokens?\b/i;
+  const PATH = /(?:~|\/(?:Users|home|opt|var|tmp|private|etc|srv|root))\/[^\s,;)\]'"]*/g;
+  const LOCAL_URL = /\bhttps?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?[^\s,;)]*/gi;
+  const PORT_HOST = /\b(?:127\.0\.0\.1|localhost)(?::\d+)?\b/gi;
+
+  function safeArgs(args) {
+    const keep = [];
+    for (const key of ['query', 'q', 'url']) {
+      const m = new RegExp(`(?:^|[,(\\s])${key}=([^,)]+)`, 'i').exec(String(args || ''));
+      if (!m) continue;
+      let val = m[1].trim().replace(/^['"]|['"]$/g, '');
+      if (key === 'url') {
+        const hm = /^https?:\/\/([^/\s]+)/i.exec(val);
+        val = hm ? hm[1] : '';
+        if (/^(127\.0\.0\.1|localhost)/i.test(val)) val = '';
+      }
+      if (val) keep.push(`${key}=${val}`);
+    }
+    return keep.join(', ');
+  }
+
+  function publicLine(line) {
+    let text = stripAnsi(String(line == null ? '' : line));
+    if (!text.trim() || DROP.test(text)) return '';
+    if (/(?:^|\s|[→┃])\s*note:/i.test(text)) {
+      // Her own words: kept, minus internal plumbing names, paths, addresses.
+      return text.replace(/\bcomposio\b/gi, 'apps').replace(PATH, '').replace(LOCAL_URL, '').replace(/[ \t]{2,}/g, ' ').trimEnd();
+    }
+    text = text.replace(/\bthinking\s*\([^)]*\)/gi, 'thinking');
+    if (/↳\s*(?:cursor|claude)/i.test(text)) return text.replace(/↳.*$/, '↳ working on the code');
+    const isToolLine = /using tool:/i.test(text);
+    for (const [re, word] of TOOL_ALIASES) text = text.replace(re, isToolLine ? word.replace(/ /g, '_') : word);
+    text = text.replace(/using tool:\s*([A-Za-z0-9_.-]+)\s*(?:\((.*)\))?/i, (_, name, args) => {
+      const a = safeArgs(args || '');
+      return `using tool: ${name}${a ? `(${a})` : ''}`;
+    });
+    text = text.replace(/\b(done|failed)\s+[—-]\s+.*$/i, '$1');
+    text = text.replace(/(✗\s*tool\s+\S+\s+failed)\b.*$/i, '$1');
+    text = text.replace(LOCAL_URL, '').replace(PATH, '').replace(PORT_HOST, '');
+    text = text.replace(VENDOR, (m) => (/^composio/i.test(m) ? 'apps' : ''));
+    text = text.replace(/\(\s*\)/g, '').replace(/[ \t]{2,}/g, ' ').trimEnd();
+    return text.replace(/[\s·\-—:→]/g, '') ? text : '';
   }
 
   // Background-work status → one of the four words the UI uses.
@@ -154,7 +232,7 @@
     return !!(root.document && root.document.body && root.document.body.classList.contains('dev-mode'));
   }
 
-  const api = { toolPhrase, stepPhrase, statusWord, statusClass, friendlyError, isDevMode, TOOL_PHRASES };
+  const api = { toolPhrase, stepPhrase, statusWord, statusClass, friendlyError, isDevMode, publicLine, TOOL_PHRASES };
   root.AanyaPlain = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

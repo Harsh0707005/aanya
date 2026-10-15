@@ -546,7 +546,7 @@ def _launch_app(name: str) -> bool:
     from .. import macos_focus
 
     try:
-        with macos_focus.user_keeps_focus():
+        with macos_focus.user_keeps_focus(culprit=lambda pid: macos_focus.pid_name(pid).lower() == name.lower()):
             return bool(NSWorkspace.sharedWorkspace().launchApplication_(name))
     except Exception:
         return False

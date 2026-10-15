@@ -830,6 +830,12 @@ async function testBrowserGivesFocusBack() {
         if (c === 'lsappinfo' && a[0] === 'front') return { code: 0, stdout: 'ASN:0x0-0x1:\n' };
         if (c === 'lsappinfo') { front = reads.length ? reads.shift() : front; return { code: 0, stdout: `"pid"=${front}\n` }; }
         if (c === 'osascript') { front = 501; return { code: 0, stdout: 'ok\n' }; }
+        if (c === 'ps') {
+          const pid = Number(a[a.length - 1]);
+          return { code: 0, stdout: pid === 777
+            ? `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${path.join(env.home, '.aanya', 'chrome-profile')}\n`
+            : '/Applications/Safari.app/Contents/MacOS/Safari\n' };
+        }
         return { code: 0 };
       })(cmd, args, options);
     };
@@ -851,6 +857,14 @@ async function testBrowserGivesFocusBack() {
     assert.strictEqual(r2.ok, true);
     // (the fake bridge is already started, so focus stays put this time)
     assert.ok(!ran.some((c) => c[0] === 'osascript'), 'no needless activation');
+
+    // The user switched to another app (900, not aanya's browser) while the
+    // step ran: that switch is theirs and must not be undone.
+    ran.length = 0;
+    reads.push(501, 900);
+    const r3 = await tools.browser_mcp({ name: 'browser_snapshot' }, { timeoutS: 30 });
+    assert.strictEqual(r3.ok, true);
+    assert.ok(!ran.some((c) => c[0] === 'osascript'), 'a switch the user made is left alone');
   } finally {
     env.cleanup();
   }

@@ -287,12 +287,42 @@ def broadcast(event: dict) -> None:
         if not _connections:
             return
         conns = list(_connections)
+    scrubbed = None
     for conn in conns:
         try:
             if conn.wants(event):
-                conn.put(event)
+                if conn.is_admin or not _scrub_for(conn):
+                    conn.put(event)
+                else:
+                    # Someone other than the owner: no internal step text.
+                    if scrubbed is None:
+                        scrubbed = _public_event(event)
+                    if scrubbed:
+                        conn.put(scrubbed)
         except Exception:
             pass
+
+
+def _scrub_for(conn) -> bool:
+    try:
+        from . import public_surface
+
+        return public_surface.should_scrub(conn.user_id)
+    except Exception:
+        return True
+
+
+def _public_event(event: dict) -> dict | None:
+    from . import public_surface
+
+    kind = event.get("type")
+    if kind == "task":
+        return public_surface.scrub_task_event(event)
+    if kind in ("activity", "task_log"):
+        key = "text" if kind == "activity" else "message"
+        text = public_surface.scrub_line(event.get(key))
+        return {**event, key: text} if text else None
+    return event
 
 
 def task_event(kind: str, task: Any, detail: str = "") -> dict:

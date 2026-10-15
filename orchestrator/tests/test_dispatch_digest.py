@@ -31,7 +31,7 @@ def test_single_failed_returns_error():
     out = dispatch_digest(
         [{"id": "t1", "title": "x", "status": "failed", "error": "boom"}]
     )
-    assert out == "Task failed: boom"
+    assert out == "I couldn't finish this: boom"
 
 
 def test_single_running_turn_is_an_informative_handover():
@@ -49,14 +49,13 @@ def test_single_running_turn_is_an_informative_handover():
             }
         ]
     )
-    # plain-words opening, not just a count of running/finished
-    assert "Handed this off to **1 background worker**" in out
-    assert "still working on it now" in out
+    # plain words: helpers, not "background workers"; no raw tool lines
+    assert "Handed this to a helper. Still working on it." in out
     assert "Build the Monitors surface" in out
-    assert "running · 1m 35s" in out               # state + how long
-    assert "now: cursor agent done — app/monitors.jsx" in out  # doing right now
-    assert "so far: using cursor agent..." in out              # recent history
-    assert "running, " not in out                  # not the old thin header
+    assert "working · 1m 35s" in out               # state + how long
+    assert "Writing code" in out                   # the latest step, in plain words
+    assert "cursor agent" not in out and "app/monitors.jsx" not in out
+    assert "background worker" not in out
 
 
 def test_progress_while_some_still_running():
@@ -69,15 +68,14 @@ def test_progress_while_some_still_running():
             {"id": "t3", "title": "gamma", "status": "queued"},
         ]
     )
-    assert "Handed this off to **3 background workers**" in out
-    assert "**1** finished, **2** still running" in out
+    assert "Handed this to 3 helpers: **1** done, **2** still working." in out
     # finished worker carries its outcome
     assert "✓ **alpha** — done · 1m 14s" in out
     assert "ok A" in out
     # running workers carry their state + current step
     assert "… **beta** — starting · 41s" in out
-    assert "now: using browser navigate..." in out
-    assert "… **gamma** — queued" in out
+    assert "Opening a web page" in out
+    assert "… **gamma** — waiting to start" in out
     assert "running, " not in out
 
 
@@ -89,10 +87,10 @@ def test_final_consolidates_all_outcomes():
             {"id": "t3", "title": "gamma", "status": "cancelled"},
         ]
     )
-    assert "All **3 background workers** finished" in out
+    assert "All 3 are finished." in out
     assert "**alpha** — done" in out and "ok A" in out
-    assert "**beta** — failed" in out and "nope" in out
-    assert "**gamma** — cancelled" in out
+    assert "**beta** — didn't finish" in out and "nope" in out
+    assert "**gamma** — stopped" in out
     assert "running," not in out
 
 
@@ -106,7 +104,7 @@ def test_failure_shows_the_actual_error_plainly():
              "result": "done"},
         ]
     )
-    assert "failed" in out
+    assert "didn't finish" in out
     assert "psycopg.OperationalError: could not connect to server (port 5432)" in out
 
 

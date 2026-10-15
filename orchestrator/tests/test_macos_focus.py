@@ -8,9 +8,22 @@ def test_focus_is_handed_back_when_an_action_steals_it(monkeypatch):
     monkeypatch.setattr(macos_focus, "_enabled", lambda: True)
     monkeypatch.setattr(macos_focus, "frontmost_pid", lambda: next(reads))
     monkeypatch.setattr(macos_focus, "activate_pid", activated.append)
-    with macos_focus.user_keeps_focus():
+    with macos_focus.user_keeps_focus(culprit=lambda pid: pid == 777):
         pass
     assert activated == [501]
+
+
+def test_a_switch_the_user_made_during_the_step_is_left_alone(monkeypatch):
+    # aanya (501) was in front when a slow page load started; the user moved to
+    # Safari (900) meanwhile. That is not aanya's browser: nothing is undone.
+    reads = iter([501, 900])
+    activated = []
+    monkeypatch.setattr(macos_focus, "_enabled", lambda: True)
+    monkeypatch.setattr(macos_focus, "frontmost_pid", lambda: next(reads))
+    monkeypatch.setattr(macos_focus, "activate_pid", activated.append)
+    with macos_focus.user_keeps_focus(culprit=lambda pid: pid == 777):
+        pass
+    assert activated == []
 
 
 def test_nothing_happens_when_focus_did_not_move(monkeypatch):
@@ -18,7 +31,7 @@ def test_nothing_happens_when_focus_did_not_move(monkeypatch):
     monkeypatch.setattr(macos_focus, "_enabled", lambda: True)
     monkeypatch.setattr(macos_focus, "frontmost_pid", lambda: 501)
     monkeypatch.setattr(macos_focus, "activate_pid", activated.append)
-    with macos_focus.user_keeps_focus():
+    with macos_focus.user_keeps_focus(culprit=lambda pid: True):
         pass
     assert activated == []
 

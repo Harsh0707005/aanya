@@ -33,6 +33,7 @@ const { spawn: defaultSpawn } = require('child_process');
 const WebSocket = require('ws');
 
 const { runCmd, childEnv } = require('./device-media');
+const cdpRelay = require('./cdp-relay');
 
 const MCP_PACKAGE = '@playwright/mcp@0.0.79';
 const DEFAULT_CDP = 'http://127.0.0.1:9222';
@@ -260,8 +261,10 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * click or form-submit could otherwise run twice).
  */
 class McpBridge {
-  constructor({ spawn, env, cfg, homedir, version, command = 'npx', launcher = null }) {
+  constructor({ spawn, env, cfg, homedir, version, command = 'npx', launcher = null, relay }) {
     this.spawn = spawn;
+    // Relay only for the real bridge; unit tests with a fake spawn talk direct.
+    this.useRelay = relay !== undefined ? Boolean(relay) : spawn === defaultSpawn;
     this.env = launcher ? { ...childEnv(env), ...launcher.env } : childEnv(env);
     this.launcher = launcher;
     this.cfg = cfg;
@@ -378,10 +381,17 @@ class McpBridge {
     this.stop();
     this.buf = '';
     this.stderrTail = '';
+    // Playwright talks to Chrome through the relay that keeps Chrome in the
+    // background (lib/cdp-relay.js); it falls back to Chrome directly.
+    let cdp = this.cfg.cdp;
+    if (this.useRelay) {
+      try { cdp = await cdpRelay.endpointFor(this.cfg.cdp, { env: this.env || process.env }); } catch { /* direct */ }
+    }
+    const cfg = { ...this.cfg, cdp };
     // The bundled bridge is run directly, so drop npx's `-y <package>` prefix.
     const args = this.launcher
-      ? [...this.launcher.prefix, ...buildMcpArgs(this.cfg).slice(2)]
-      : buildMcpArgs(this.cfg);
+      ? [...this.launcher.prefix, ...buildMcpArgs(cfg).slice(2)]
+      : buildMcpArgs(cfg);
     let child;
     try {
       child = this.spawn(this.command, args, {
@@ -495,7 +505,13 @@ function createBrowserTools(opts = {}) {
     && String(env.AANYA_BROWSER_FOREGROUND || '').trim() !== '1';
   const quickRun = (cmd, argv) => runCmd(spawn, cmd, argv, { timeoutMs: 3000, env: cenv });
 
-  /** Run fn, then give focus back to the app the user was in if fn took it. */
+  /** True when pid is OUR browser instance (its profile dir), never the user's own browser. */
+  async function isAutomationBrowserPid(pid) {
+    const r = await quickRun('ps', ['-o', 'command=', '-p', String(Number(pid))]);
+    return String((r && r.stdout) || '').includes(`--user-data-dir=${cfg.profileDir}`);
+  }
+
+  /** Run fn, then give focus back to the app the user was in if aanya's browser took it. */
   async function withUserFocus(fn) {
     if (!keepFocus) return fn();
     let before = null;
@@ -506,7 +522,9 @@ function createBrowserTools(opts = {}) {
       if (before) {
         try {
           const now = await frontmostPid(quickRun);
-          if (now && now !== before) {
+          // Only undo what aanya's own browser did: if the user switched apps
+          // themselves while the step ran, that switch stays.
+          if (now && now !== before && await isAutomationBrowserPid(now)) {
             const script = activatePidScript(before);
             if (script) await quickRun('osascript', ['-l', 'JavaScript', '-e', script]);
           }

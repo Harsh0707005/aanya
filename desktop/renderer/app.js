@@ -924,6 +924,8 @@
 
   function wireIpc() {
     window.aanya.onStreamEvent((payload) => handleStreamEvent(payload));
+    // Coming back to the window counts as reading the conversation on screen.
+    window.addEventListener('focus', () => markConversationRead(state.currentId));
     window.aanya.onWsState((s) => {
       const prevWs = state.wsState;
       state.wsState = s.state;
@@ -1741,12 +1743,78 @@
     return 'Older';
   }
 
+  // ── Per-conversation status: working (pulse) / finished and unread (green) ──
+  // Unread marks live in localStorage so they survive a restart of the app.
+  const UNREAD_KEY = 'aanya.unreadDone';
+  const unreadDone = (() => {
+    try { return new Set(JSON.parse(localStorage.getItem(UNREAD_KEY) || '[]')); } catch { return new Set(); }
+  })();
+  function saveUnread() {
+    try { localStorage.setItem(UNREAD_KEY, JSON.stringify([...unreadDone].slice(-200))); } catch { /* ignore */ }
+  }
+
+  /** Is aanya still working on this conversation: a reply streaming, or a
+   *  background task it started still running? */
+  function conversationWorking(id) {
+    if (!id) return false;
+    for (const st of state.streams.values()) {
+      if (st.conversationId !== id) continue;
+      if (!st.answered) return true;
+      const tasks = st.messageEl && st.messageEl._tasks;
+      if (tasks && [...tasks.values()].some((t) => t.status && !isTerminal(t.status))) return true;
+    }
+    for (const t of state.tasks.values()) {
+      if (t.fromHistory || !t.status || isTerminal(t.status)) continue;
+      const owner = t.conversation_id || state.taskOwners.get(t.id);
+      if (owner === id) return true;
+    }
+    return false;
+  }
+
+  function convoStatusClass(id) {
+    if (conversationWorking(id)) return ' is-working';
+    if (unreadDone.has(id) && id !== state.currentId) return ' is-unread';
+    return '';
+  }
+
+  /** Recompute the dots on the rows already on screen (no list rebuild). */
+  function refreshConvoIndicators() {
+    for (const row of $$('#convo-list .convo-item')) {
+      const id = row.dataset.id;
+      const working = conversationWorking(id);
+      row.classList.toggle('is-working', working);
+      row.classList.toggle('is-unread', !working && unreadDone.has(id) && id !== state.currentId);
+    }
+  }
+  let _indicatorTimer = null;
+  function scheduleConvoIndicators() {
+    if (_indicatorTimer) return;
+    _indicatorTimer = setTimeout(() => { _indicatorTimer = null; refreshConvoIndicators(); }, 60);
+  }
+
+  /** Work for `id` just ended: if the person isn't looking at it, mark it. */
+  function markConversationFinished(id) {
+    if (!id) return;
+    const looking = id === state.currentId && document.hasFocus() && !document.hidden;
+    if (!looking && !conversationWorking(id)) {
+      unreadDone.add(id);
+      saveUnread();
+    }
+    scheduleConvoIndicators();
+  }
+
+  function markConversationRead(id) {
+    if (id && unreadDone.delete(id)) saveUnread();
+    scheduleConvoIndicators();
+  }
+
   function convoRow(c) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'convo-item' + (c.id === state.currentId ? ' active' : '');
+    btn.className = 'convo-item' + (c.id === state.currentId ? ' active' : '') + convoStatusClass(c.id);
     btn.dataset.id = c.id;
     btn.innerHTML =
+      `<span class="ci-status" aria-hidden="true"></span>` +
       `<span class="ci-title">${escapeHtml(c.title || 'New conversation')}</span>` +
       `<span class="ci-meta">` +
         `<span class="ci-time">${relTime(c.updated_at)}</span>` +
@@ -1900,6 +1968,7 @@
     state.viewToken += 1;
     state.currentId = id;
     window.aanya.settingsSet({ lastConversationId: id });
+    if (unreadDone.delete(id)) saveUnread();
     renderConvoList();
     const c = state.conversations.find((x) => x.id === id);
     $('#chat-title').textContent = (c && c.title) || 'Conversation';
@@ -1930,7 +1999,7 @@
       // A turn this window is streaming right now is drawn from its own live
       // element (restored below), so the server's copy of it is dropped.
       const liveHere = hasLiveStream(id);
-      state.messages = (data.messages || []).filter((m) => !(m.pending && liveHere));
+      state.messages = (data.messages || []).filter((m) => !(m.pending && liveHere)).map(publicMessage);
       setAuthRejected(false);
       state.processing = !!data.processing && computeConnState() === 'ok';
       $('#processing-label').classList.toggle('show', state.processing);
@@ -2010,6 +2079,37 @@
         scrollToBottom(true);
       }
     }
+  }
+
+  // A saved reply with every step line passed through the display filter, so
+  // no surface (work log, developer step list, task card) shows internals.
+  function publicMessage(m) {
+    const clean = (items) => (items || []).map((x) => {
+      if (typeof x === 'string') return AanyaPlain.publicLine(x);
+      if (x && (x.text || x.message)) {
+        const k = x.text ? 'text' : 'message';
+        const v = AanyaPlain.publicLine(x[k]);
+        return v ? { ...x, [k]: v } : '';
+      }
+      if (x && x.name) {
+        const n = AanyaPlain.publicLine(x.name);
+        return n ? { kind: x.kind, name: n.replace(/ /g, '_'), status: x.status } : '';
+      }
+      return '';
+    }).filter(Boolean);
+    const out = { ...m };
+    delete out.actions;
+    if (out.activity) out.activity = clean(out.activity);
+    if (out.steps) out.steps = clean(out.steps);
+    if (out.tasks) {
+      out.tasks = out.tasks.map((t) => ({
+        ...t,
+        current_step: t.current_step ? AanyaPlain.publicLine(t.current_step) || undefined : t.current_step,
+        activity: t.activity ? clean(t.activity) : t.activity,
+        steps: t.steps ? clean(t.steps) : t.steps,
+      }));
+    }
+    return out;
   }
 
   function hasLiveStream(conversationId) {
@@ -2157,6 +2257,10 @@
       busy.innerHTML =
         `<div class="thoughts-plain"><span class="spin"></span><span class="tp-text">Still working on this…</span></div>`;
       asst.appendChild(busy);
+      const since = m.created_at ? Date.parse(m.created_at) : Date.now();
+      asst._wl = new AanyaWorkLog.WorkLog({ startedAt: Number.isFinite(since) ? since : Date.now() });
+      asst._wl.setLive('Still working on this', '', '');
+      asst.appendChild(asst._wl.el);
       wrap.appendChild(asst);
       return wrap;
     }
@@ -2198,12 +2302,20 @@
     // Monitors / scheduled runs are never a conversation's tasks — even if an
     // older record persisted one onto this message.
     const msgTasks = (m.tasks || []).filter((t) => !isMonitorSourced(t));
+    // The same plain work log a live reply has, folded into its summary line.
+    if (thoughtsData.length || msgTasks.length) {
+      const wl = AanyaWorkLog.WorkLog.fromHistory(
+        thoughtsData.filter((x) => typeof x === 'string' || (x && (x.text || x.message))),
+        msgTasks, (text, tid) => parseActivityStep(text, tid));
+      asst._wl = wl;
+      asst.appendChild(wl.el);
+    }
     // "connect app …" lines in this message's activity → Connect cards.
     const connectReqs = appCardsLib() ? appCardsLib().collectConnectRequests(thoughtsData) : [];
     let answerText = (() => {
       if (msgTasks.length) {
         const digest = formatDispatchDigest(msgTasks, { dev: isDevMode() });
-        if (digest) return digest;
+        if (digest || m.response) return combineReplyAndResults(m.response, digest);
       }
       return m.outcome || m.response || '';
     })();
@@ -2852,6 +2964,9 @@
     panel._plain = panel.querySelector('.tp-text');
     asst.appendChild(panel);
     asst._thoughtsEl = panel;
+    // The plain work log: a live line, milestones, her own updates, helpers.
+    asst._wl = new AanyaWorkLog.WorkLog({ startedAt: asst._thoughts.startedAt });
+    asst.appendChild(asst._wl.el);
     const ans = document.createElement('div');
     ans.className = 'answer';
     ans.innerHTML = '<div class="answer-skeleton" aria-hidden="true"><i></i><i></i><i></i></div>';
@@ -2882,6 +2997,7 @@
       $('#processing-label').classList.toggle('show', state.processing);
     }
     updateSendEnabled();
+    markConversationRead(conversationId);
 
     // Bump convo to top
     const idx = state.conversations.findIndex((c) => c.id === conversationId);
@@ -2926,7 +3042,9 @@
     const onScreen = conversationId === state.currentId;
 
     if (event.type === 'activity') {
-      const text = event.text || '';
+      // Never show internals (model names, tool/partner names, paths, raw output).
+      const text = AanyaPlain.publicLine(event.text || '');
+      if (!text) return;
       // Thoughts panel always (even off-screen we keep DOM if messageEl exists)
       if (asst && asst._thoughtsEl) {
         appendThoughtStep(asst, text, event.task_id);
@@ -2944,6 +3062,9 @@
       // this conversation's, never attach a chip (that is the leak where a
       // 10-minute monitor rendered "… — done" inside the thread).
       if (isMonitorSourced(event)) return;
+      // A task another conversation started is not this turn's: its updates
+      // arrive on that conversation's own channels. Never adopt it here.
+      if (event.conversation_id && event.conversation_id !== conversationId) return;
       upsertTask(event);
       // This stream is itself the authoritative dispatch — it was started
       // with an explicit conversationId (see sendMessage()), so a task it
@@ -2956,11 +3077,14 @@
         syncProcessingLabel();
         maybeScroll();
       }
+      if (event.status && isTerminal(event.status) && stream.answered) markConversationFinished(conversationId);
+      else scheduleConvoIndicators();
       return;
     }
 
     if (event.type === 'answer') {
       stream.answered = true;
+      if (asst && asst._wl) asst._wl.answered();
       const answer = event.answer || '';
       if (asst && Array.isArray(event.attachments) && event.attachments.length) {
         addFiles(asst, event.attachments);
@@ -2968,6 +3092,7 @@
       // If this turn already owns background workers, prefer the live digest
       // over the manager's one-shot ack ("3 workers on it") so the bubble
       // keeps updating as those workers finish.
+      if (asst) asst._managerAnswer = answer;
       if (asst && asst._tasks && asst._tasks.size > 0) {
         refreshDispatchAnswer(asst);
       } else if (asst && asst._answerEl) {
@@ -2981,6 +3106,8 @@
         maybeScroll();
       }
       updateSendEnabled();
+      if (!stillRunning) markConversationFinished(conversationId);
+      else scheduleConvoIndicators();
       return;
     }
 
@@ -3023,6 +3150,9 @@
       }
       if (conversationId === state.currentId) syncProcessingLabel();
       updateSendEnabled();
+      if (!stream.answered) scheduleConvoIndicators();
+      else if (!conversationWorking(conversationId)) markConversationFinished(conversationId);
+      else scheduleConvoIndicators();
     }
   }
 
@@ -3036,6 +3166,9 @@
   }
 
   function finishThoughts(asst, collapse) {
+    if (asst && asst._wl) {
+      if (collapse) asst._wl.answered();
+    }
     if (!asst || !asst._thoughtsEl) return;
     const panel = asst._thoughtsEl;
     const n = asst._thoughts.steps || 0;
@@ -3057,8 +3190,9 @@
   }
 
   function appendThoughtStep(asst, text, taskId) {
-    if (!asst._thoughtsEl) return;
     const step = parseActivityStep(text, taskId);
+    if (asst._wl) asst._wl.step(step, text, taskId || null);
+    if (!asst._thoughtsEl) return;
     asst._thoughtsEl._body.appendChild(renderThoughtStep(step));
     asst._thoughts.steps = (asst._thoughts.steps || 0) + 1;
     asst._thoughts.live = true;
@@ -3644,12 +3778,7 @@
       return 'posting a structured JSON status update';
     }
     let m = s.match(/^thinking\s*(?:\(([^)]*)\))?\.{0,3}$/i);
-    if (m) {
-      const who = humanizeProvider(m[1]);
-      return who
-        ? `thinking the request through with ${who} before its next move`
-        : 'thinking the request through before its next move';
-    }
+    if (m) return 'thinking the request through before its next move';
     m = s.match(/^using\s+(?:tool:?\s*)?([A-Za-z0-9_.\-]+)\s*(?:\(([^)]*)\))?\.{0,3}$/i);
     if (m) {
       const tool = String(m[1]).replace(/[_-]+/g, ' ').trim();
@@ -4484,6 +4613,15 @@
       elapsed_seconds: event.elapsed_seconds !== undefined ? event.elapsed_seconds : prev.elapsed_seconds,
     };
     asst._tasks.set(id, next);
+    if (!asst._wl) {
+      // A reply drawn from history, or one restored after switching away:
+      // give it a work log so its helpers show live too.
+      asst._wl = new AanyaWorkLog.WorkLog({ live: true });
+      asst._wl.answered();
+      const before = asst._answerEl && asst._answerEl.parentNode === asst ? asst._answerEl : asst.querySelector(':scope > .asst-time');
+      asst.insertBefore(asst._wl.el, before);
+    }
+    asst._wl.task(next);
     let chips = asst._chipsEl;
     if (!chips) {
       chips = document.createElement('div');
@@ -4513,7 +4651,9 @@
     if (!asst || !asst._tasks || asst._tasks.size === 0) return;
     const visible = [...asst._tasks.values()].filter((t) => !isMonitorSourced(t));
     if (!visible.length) return;
-    const digest = formatDispatchDigest(visible, { dev: isDevMode() });
+    // Her own reply stays; the helpers' results are added underneath it once
+    // they are in (while they run, the work log shows what each is doing).
+    const digest = combineReplyAndResults(asst._managerAnswer, formatDispatchDigest(visible, { dev: isDevMode() }));
     if (!digest) return;
     if (!asst._answerEl) {
       const ans = document.createElement('div');
@@ -4524,6 +4664,15 @@
     setAnswer(asst._answerEl, digest);
     const allDone = visible.every((t) => isTerminal(t.status));
     if (allDone) finishThoughts(asst, true);
+  }
+
+  /** aanya's reply, then what her helpers came back with (either may be empty). */
+  function combineReplyAndResults(reply, results) {
+    const a = String(reply || '').trim();
+    const b = String(results || '').trim();
+    if (!b) return a;
+    if (!a || a === b || a.includes(b)) return b || a;
+    return `${a}\n\n${b}`;
   }
 
   // True when THIS conversation still has real work in flight — an unanswered
@@ -4654,7 +4803,7 @@
       result: event.result !== undefined ? event.result : prev.result,
       error: event.error !== undefined ? event.error : prev.error,
       conversation_id: event.conversation_id || prev.conversation_id,
-      current_step: event.current_step || prev.current_step,
+      current_step: AanyaPlain.publicLine(event.current_step || '') || prev.current_step,
       recent_activity: prev.recent_activity || [],
     });
     if (state.activityTab === 'tasks') scheduleRenderTasks();
@@ -4718,9 +4867,10 @@
       // previously-learned owner). A task with no resolvable owner is not
       // attached to the conversation on screen.
       const owner = ev.conversation_id || state.taskOwners.get(id);
-      if (owner && owner === state.currentId) {
+      const shown = AanyaPlain.publicLine(ev.text || '');
+      if (shown && owner && owner === state.currentId) {
         const asst = findAssistantForTask(id);
-        if (asst) appendThoughtStep(asst, ev.text || '', ev.task_id);
+        if (asst) appendThoughtStep(asst, shown, ev.task_id);
       }
       return;
     }
@@ -4730,9 +4880,15 @@
       const id = normalizeTaskId(ev.task_id);
       if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
       const t = state.tasks.get(id);
-      if (t) {
+      const logLine = AanyaPlain.publicLine(ev.message || '');
+      if (t && logLine) {
         t.recent_activity = t.recent_activity || [];
-        t.recent_activity.push({ message: stripAnsi(ev.message || '') });
+        t.recent_activity.push({ message: logLine });
+      }
+      const logOwner = ev.conversation_id || state.taskOwners.get(id);
+      if (logOwner && logOwner === state.currentId) {
+        const host = findAssistantForTask(id);
+        if (host && host._wl && logLine) host._wl.helperLog(id, logLine);
       }
       if (state.activityTab === 'tasks') scheduleRenderTasks();
       return;
@@ -4769,6 +4925,8 @@
       // not only on terminal+result (failed/cancelled/empty-result and
       // missed events used to leave it lit forever).
       syncProcessingLabel();
+      if (owner && ev.status && isTerminal(ev.status)) markConversationFinished(owner);
+      else scheduleConvoIndicators();
     }
   }
 
@@ -5533,19 +5691,9 @@
       return `All ${visible.length} are finished.\n\n` + blocks.join('\n\n');
     }
 
-    const lines = [];
-    lines.push(visible.length === 1
-      ? 'Working on it — I’ll post the result here when it’s ready.'
-      : `Working on ${active.length === visible.length ? 'these' : 'the rest'} — ${finished.length} of ${visible.length} finished so far.`);
-    for (const t of finished) {
-      const o = outcome(t);
-      lines.push(`**${titleOf(t)}** — ${o.word}` + (o.text && o.word === 'Done' ? `\n\n${resultBlock(t.result, 700)}` : ''));
-    }
-    for (const t of active) {
-      const doing = AanyaPlainSafe().stepPhrase(t.current_step || t.currentStep);
-      lines.push(`**${titleOf(t)}** — Working` + (doing ? ` · ${doing}` : ''));
-    }
-    return lines.join('\n\n');
+    // While helpers are still going, the work log above shows who is doing
+    // what; the reply keeps aanya's own words until there is a result.
+    return '';
   }
 
   // plain-words.js in the renderer; required directly under the Node harness.
