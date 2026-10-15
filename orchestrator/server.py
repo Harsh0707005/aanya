@@ -1704,6 +1704,26 @@ def get_suggestions(wait: bool = False) -> dict:
     return suggestions.for_current_user(wait=wait)
 
 
+@app.get("/connectors/agents", dependencies=[Depends(_require_auth)])
+def list_agent_permissions() -> dict:
+    """Coding agents (Cursor, Claude Code) and whether the person allowed aanya to use them."""
+    from . import agent_permissions
+
+    return {"agents": agent_permissions.listing()}
+
+
+@app.post("/connectors/agents/{agent}/{action}", dependencies=[Depends(_require_auth)])
+def set_agent_permission(agent: str, action: str) -> dict:
+    from . import agent_permissions
+
+    if agent not in agent_permissions.AGENTS or action not in ("allow", "revoke"):
+        raise HTTPException(status_code=404, detail="unknown agent or action")
+    ok = agent_permissions.grant(agent) if action == "allow" else agent_permissions.revoke(agent)
+    if action == "allow" and not ok:
+        raise HTTPException(status_code=503, detail="couldn't save that right now")
+    return {"agents": agent_permissions.listing()}
+
+
 # ---------------------------------------------------------------- questions
 #
 # Cards aanya puts in the chat when she needs the person (tools/ask_user.py,

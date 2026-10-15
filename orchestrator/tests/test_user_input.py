@@ -21,6 +21,12 @@ def _wipe():
 
 
 @pytest.fixture(autouse=True)
+def _no_need_check(monkeypatch):
+    # The "is this question needed?" model call is tested on its own below.
+    monkeypatch.setenv("AANYA_ASK_CHECK", "0")
+
+
+@pytest.fixture(autouse=True)
 def _clean():
     user_input._MEMORY.clear()
     user_input._WAITERS.clear()
@@ -243,3 +249,69 @@ def test_next_reply_is_told_an_approval_was_not_given():
     note = user_input.approvals_context("c-told")
     assert "NOT given" in note and "Delete 1,467 items" in note
     assert "Repeating the original request" in note
+
+
+# ── Asking less ──
+
+
+def test_only_one_question_waits_at_a_time():
+    from orchestrator import conversations
+
+    tok = conversations.set_current_id("c-one")
+    try:
+        scratchpad.set_current("run:one")
+        assert ask_tool._ask_user("Which city?", ["Pune", "Surat"]).startswith("Shown")
+        assert ask_tool._ask_user("Which hotel budget?", ["Low", "High"]).startswith("Not asked")
+        # An approval can still be asked (it guards an action, not a preference).
+        assert ask_tool._ask_user("Book it now?", kind="approval").startswith("Shown")
+    finally:
+        conversations.reset_current_id(tok)
+
+
+def _fake_judge(monkeypatch, reply, seen=None):
+    monkeypatch.setenv("AANYA_ASK_CHECK", "1")
+    from orchestrator import spoken
+
+    class P:
+        def complete(self, messages, tools=None, system=None):
+            if seen is not None:
+                seen.append(messages[0].content)
+            if isinstance(reply, Exception):
+                raise reply
+            return type("R", (), {"content": reply})()
+
+    monkeypatch.setattr(spoken, "_load_provider", lambda: P())
+
+
+def test_question_settled_by_what_she_knows_is_not_shown(monkeypatch):
+    seen = []
+    _fake_judge(monkeypatch, '{"ask": false, "go_with": "Italian", "because": "they picked it last time"}', seen)
+    scratchpad.set_current("run:judge")
+    tok = user_input.set_request("plan dinner for tonight")
+    try:
+        out = ask_tool._ask_user("Which cuisine?", ["Indian", "Italian"])
+    finally:
+        user_input._REQUEST.reset(tok)
+    assert out.startswith("Not asked") and "Italian (they picked it last time)" in out
+    assert user_input.pending() == []
+    assert "plan dinner for tonight" in seen[0] and "Which cuisine?" in seen[0]
+
+
+def test_question_that_needs_them_is_shown(monkeypatch):
+    _fake_judge(monkeypatch, '{"ask": true}')
+    scratchpad.set_current("run:judge2")
+    assert ask_tool._ask_user("Which of your two bank accounts?", ["HDFC", "ICICI"]).startswith("Shown")
+
+
+def test_check_failure_still_asks(monkeypatch):
+    _fake_judge(monkeypatch, RuntimeError("model down"))
+    scratchpad.set_current("run:judge3")
+    assert ask_tool._ask_user("Which date?", ["Mon", "Tue"]).startswith("Shown")
+
+
+def test_approvals_skip_the_check(monkeypatch):
+    seen = []
+    _fake_judge(monkeypatch, '{"ask": false, "go_with": "yes"}', seen)
+    scratchpad.set_current("run:judge4")
+    assert ask_tool._ask_user("Send it now?", kind="approval").startswith("Shown")
+    assert seen == []

@@ -370,6 +370,16 @@
     '.cx-app-icon{width:40px;height:40px;flex-shrink:0;border-radius:12px;display:grid;place-items:center;',
     'background:var(--panel);border:1px solid var(--line);color:var(--text);}',
     '.cx-app-logo{display:block;width:26px;height:26px;object-fit:contain;}',
+    '.cx-agents{display:grid;gap:6px;margin:4px 0 16px;}',
+    '.cx-agents-head{font-size:11px;font-weight:560;letter-spacing:.04em;text-transform:uppercase;color:var(--text-faint);padding:0 2px 2px;}',
+    '.cx-agent{display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--panel);}',
+    '.cx-agent-text{flex:1;min-width:0;display:grid;gap:2px;}',
+    '.cx-agent-name{font-size:13.5px;font-weight:560;color:var(--text);}',
+    '.cx-agent-sub{font-size:12.5px;color:var(--text-dim);}',
+    '.cx-agent-btn{flex:none;font:inherit;font-size:12.5px;font-weight:560;padding:6px 12px;border-radius:8px;border:1px solid var(--line-strong);background:transparent;color:var(--text);cursor:pointer;}',
+    '.cx-agent-btn:hover{background:var(--hover);}',
+    '.cx-agent-btn.primary{background:var(--accent);color:var(--on-accent);border-color:var(--accent);}',
+    '.cx-agent-btn[disabled]{opacity:.55;cursor:default;}',
     '.cx-app-titles{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;}',
     '.cx-app-name{font-size:13.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
     '.cx-app-desc{font-size:12px;line-height:1.4;color:var(--text-faint);display:-webkit-box;-webkit-box-orient:vertical;',
@@ -1585,6 +1595,7 @@
         '<div class="cx-banner" id="aanya-cx-banner" role="status" hidden>' +
           icon('alert', 15) + '<span class="cx-banner-text" id="aanya-cx-banner-text"></span>' +
         '</div>' +
+        '<section class="cx-agents" id="aanya-cx-agents" aria-label="Coding agents" hidden></section>' +
         '<div class="cx-search" id="aanya-cx-search-wrap" role="search" hidden>' +
           '<span class="cx-search-icon">' + icon('search', 14) + '</span>' +
           '<input id="aanya-cx-search" type="search" placeholder="Search apps" aria-label="Search apps" autocomplete="off" spellcheck="false">' +
@@ -1614,6 +1625,15 @@
     els.searchInput = surface.querySelector('#aanya-cx-search');
     els.searchClear = surface.querySelector('#aanya-cx-search-clear');
     els.filter = surface.querySelector('#aanya-cx-filter');
+    els.agents = surface.querySelector('#aanya-cx-agents');
+    els.agents.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('[data-agent-act]') : null;
+      if (!b || b.disabled) return;
+      b.disabled = true;
+      request('POST', '/connectors/agents/' + encodeURIComponent(b.getAttribute('data-agent')) + '/' + b.getAttribute('data-agent-act'), undefined, 15000)
+        .then(function (res) { renderAgents(res && res.agents); })
+        .catch(function () { b.disabled = false; });
+    });
 
     surface.querySelector('#aanya-cx-close').addEventListener('click', function () { close(); });
     els.refreshBtn.addEventListener('click', function () { refresh(); });
@@ -1775,6 +1795,7 @@
     setNavActive(true);
     var app = document.getElementById('app');
     if (app) app.classList.add(OPEN_CLASS);
+    loadAgents();
     // Every open re-reads the list (connections may have changed elsewhere);
     // an existing list stays up until the answer lands.
     if (state.stale || state.apps.status !== 'ready') {
@@ -1803,7 +1824,36 @@
 
   function refresh() {
     if (!state.open) return Promise.resolve(null);
+    loadAgents();
     return loadApps({ silent: true });
+  }
+
+  // ── Coding agents: Cursor / Claude Code on this Mac ────────────────────
+  // aanya asks once (a card in the chat) before she first uses one; this is
+  // where that permission is seen and changed.
+  function loadAgents() {
+    request('GET', '/connectors/agents', undefined, 10000)
+      .then(function (res) { renderAgents(res && res.agents); })
+      .catch(function () { if (els.agents) els.agents.hidden = true; });
+  }
+
+  function renderAgents(list) {
+    if (!els.agents) return;
+    if (!Array.isArray(list) || !list.length) { els.agents.hidden = true; return; }
+    els.agents.hidden = false;
+    els.agents.innerHTML = '<div class="cx-agents-head">Coding agents on this Mac</div>' +
+      list.map(function (a) {
+        var logo = /^[a-z0-9_-]+$/i.test(a.logo || '')
+          ? '<img class="cx-app-logo" alt="" width="26" height="26" src="https://logos.composio.dev/api/' + escapeHtml(a.logo) + '">'
+          : fallbackLogo();
+        return '<div class="cx-agent">' + logo +
+          '<div class="cx-agent-text"><div class="cx-agent-name">' + escapeHtml(a.name) + '</div>' +
+          '<div class="cx-agent-sub">' + (a.allowed ? 'Allowed — aanya can use it for coding tasks' : 'Not allowed yet — aanya will ask the first time') + '</div></div>' +
+          (a.allowed
+            ? '<button type="button" class="cx-agent-btn" data-agent="' + escapeHtml(a.agent) + '" data-agent-act="revoke">Turn off</button>'
+            : '<button type="button" class="cx-agent-btn primary" data-agent="' + escapeHtml(a.agent) + '" data-agent-act="allow">Allow</button>') +
+          '</div>';
+      }).join('');
   }
 
   // ── global wiring ──────────────────────────────────────────────────────

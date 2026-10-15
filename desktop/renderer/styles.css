@@ -3986,3 +3986,7 @@ body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { 
 .monitor-brief .bubble { white-space: pre-wrap; }
 .composer.view-only { opacity: .6; }
 .composer.view-only textarea { cursor: not-allowed; }
+
+/* Permission cards for an app/agent (Cursor, Claude Code): its logo on the card. */
+.ask-logo { width: 18px; height: 18px; border-radius: 4px; flex: none; }
+.ask-card.is-app .ask-tag { color: var(--text); font-size: 12.5px; }

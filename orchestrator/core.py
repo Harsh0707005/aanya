@@ -982,6 +982,12 @@ def run(
     from . import effort as _effort
 
     effort_level = _effort.assess(query)
+    try:
+        from . import user_input as _ui_req
+
+        _ui_req.set_request(query)  # lets ask_user check questions against the actual request
+    except Exception:
+        pass
     context_parts: list[str] = [datetime_block(), _effort.guidance(effort_level)]
     if not _is_worker_source(source):
         try:

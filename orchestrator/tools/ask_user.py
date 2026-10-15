@@ -61,15 +61,33 @@ def _set_waiting(task_id: str | None, text: str | None) -> None:
 
 def _ask_user(question: str = "", options=None, kind: str = "choice", header: str = "",
               multi_select: bool = False, allow_other: bool = True, details: str = "",
-              cancel_event=None) -> str:
+              cancel_event=None, app: dict | None = None, grant: str | None = None) -> str:
+    # `app` / `grant` are set by aanya's own code (agent_permissions), never by the model:
+    # the tool's schema doesn't offer them.
     try:
         payload = user_input.normalize(question, options, kind=kind, header=header,
                                        multi_select=multi_select, allow_other=allow_other,
-                                       details=details)
+                                       details=details, app=app, grant=grant)
     except ValueError as exc:
         return f"error: {exc}"
     source, task_id, conversation_id = _context()
     worker = bool(source and source.startswith(_WORKER_PREFIXES))
+    if not grant:
+        # Don't ask what they've already answered.
+        # One question at a time: never a second card while one is still waiting.
+        # (Approvals guard an action and are always asked.)
+        waiting = payload["kind"] != "approval" and [
+            r for r in user_input.pending(conversation_id)
+            if r.get("kind") != "approval" and r.get("conversation_id") == conversation_id
+            and (not task_id or r.get("task_id") == task_id)]
+        if waiting:
+            return ("Not asked: a question is already waiting for their answer here. Don't stack "
+                    "another; decide the rest yourself with sensible defaults, or wait for that answer.")
+        # Is it needed at all, given what she already knows?
+        ask, instead = user_input.needs_person(payload, conversation_id)
+        if not ask:
+            return (f"Not asked — you don't need to: go with {instead}. Carry on, and mention the "
+                    "choice in a few words so they can correct you.")
     row = user_input.create(payload, conversation_id=conversation_id, task_id=task_id,
                             source=source, waiting=worker)
     if not worker:
@@ -84,11 +102,18 @@ def _ask_user(question: str = "", options=None, kind: str = "choice", header: st
     from .. import busy_marker
 
     _set_waiting(task_id, payload["question"])
-    busy_marker.leave()
+    # Step out of "busy" only if this run is counted as busy, so stepping back
+    # in can never leave a count behind.
+    import os as _os
+
+    stepped_out = busy_marker.read(_os.getpid()) > 0
+    if stepped_out:
+        busy_marker.leave()
     try:
         got = user_input.wait(row, cancel_event=cancel_event)
     finally:
-        busy_marker.enter()
+        if stepped_out:
+            busy_marker.enter()
         _set_waiting(task_id, None)
     if cancel_event is not None and cancel_event.is_set():
         return "(cancelled)"
@@ -165,9 +190,12 @@ register(Tool(
     aliases={"choices": "options", "prompt": "question", "title": "header", "multiple": "multi_select"},
     description=(
         "Ask the person something only they can answer, as a card in the chat: the options "
-        "become buttons and there's always a box to type their own answer. Use it when you "
-        "are genuinely blocked on their decision or a detail you can't find yourself (which "
-        "of two accounts, which date, which design), and with kind='approval' before anything "
+        "become buttons and there's always a box to type their own answer. Use it RARELY — only "
+        "when you are truly blocked: the answer changes what you do, it isn't in your memory, "
+        "the conversation or anything you can look up, and no sensible default exists. Otherwise "
+        "pick the most likely option and say which you used. Questions that what you already know "
+        "settles aren't shown (you're told what to go with instead), and only one can wait at a time. "
+        "Use kind='approval' before anything "
         "you shouldn't do on your own: sending a message or email to someone else on their "
         "behalf, spending money, deleting or overwriting their data, publishing, or changing "
         "something hard to undo — unless they already told you to do exactly that. Don't use "

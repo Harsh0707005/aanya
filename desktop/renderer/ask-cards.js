@@ -62,6 +62,7 @@
     function render() {
       const inp = current;
       el.classList.toggle('is-approval', inp.kind === 'approval');
+      el.classList.toggle('is-app', !!(inp.app && inp.app.name));
       if (inp.status && inp.status !== 'pending') {
         el.classList.add('is-resolved');
         el.innerHTML = `<div class="ask-resolved">${esc(resolvedLine(inp))}</div>`;
@@ -70,7 +71,10 @@
       el.classList.remove('is-resolved');
       const opts = inp.options || [];
       const tag = inp.header || (inp.kind === 'approval' ? 'Needs your OK' : 'Question');
-      let html = `<div class="ask-top"><span class="ask-tag"><span class="ask-dot" aria-hidden="true"></span>${esc(tag)}</span>`
+      const app = inp.app && inp.app.name ? inp.app : null;
+      const logo = app && /^[a-z0-9_-]+$/i.test(app.logo || '')
+        ? `<img class="ask-logo" alt="" width="18" height="18" src="https://logos.composio.dev/api/${esc(app.logo)}">` : '';
+      let html = `<div class="ask-top"><span class="ask-tag">${logo || '<span class="ask-dot" aria-hidden="true"></span>'}${esc(app ? app.name : tag)}</span>`
         + (onDismiss ? `<button type="button" class="ask-skip" title="Skip this question">Skip</button>` : '')
         + `</div><div class="ask-q">${esc(inp.question)}</div>`;
       if (inp.details) html += `<div class="ask-details">${esc(inp.details)}</div>`;

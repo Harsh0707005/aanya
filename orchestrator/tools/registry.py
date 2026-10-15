@@ -114,6 +114,15 @@ def execute(name: str, arguments: dict, cancel_event: "threading.Event | None" =
         refusal = None
     if refusal:
         return refusal
+    # Coding agents run only after the person allowed them, once, on a card.
+    try:
+        from .. import agent_permissions
+
+        refusal = agent_permissions.guard(name, arguments, cancel_event)
+    except Exception:
+        refusal = None
+    if refusal:
+        return refusal
     result = _execute_routed(name, arguments, cancel_event, info)
     _log_command(name, info, result, started)
     return result

@@ -104,7 +104,7 @@ def _connect():
 
 def normalize(question: str, options=None, *, kind: str = "choice", header: str = "",
               multi_select: bool = False, allow_other: bool = True,
-              details: str = "") -> dict:
+              details: str = "", app: dict | None = None, grant: str | None = None) -> dict:
     """The card's payload, validated. Raises ValueError with a message the
     model can act on."""
     question = (question or "").strip()
@@ -133,7 +133,15 @@ def normalize(question: str, options=None, *, kind: str = "choice", header: str 
         raise ValueError(f"at most {MAX_OPTIONS} options; group or trim them")
     if kind == "text":
         opts, multi_select, allow_other = [], False, True
+    extra: dict = {}
+    if isinstance(app, dict) and app.get("name"):
+        # Shown like an app connector: its name and logo on the card.
+        extra["app"] = {"name": str(app["name"])[:40], "logo": str(app.get("logo") or "")[:40]}
+    if grant:
+        # Answering with the first option records this permission (agent_permissions).
+        extra["grant"] = str(grant)[:40]
     return {
+        **extra,
         "question": question[:600],
         "header": (header or "").strip()[:40],
         "details": (details or "").strip()[:1500],
@@ -408,6 +416,13 @@ def answer(request_id: str, selected: list[str] | None = None, text: str = "") -
     if not chosen and not text:
         raise ValueError("choose an option or type an answer")
     words = format_answer(payload, chosen, text)
+    if payload.get("grant") and chosen and payload.get("options") and chosen[0] == payload["options"][0]["label"]:
+        try:
+            from . import agent_permissions
+
+            agent_permissions.grant(payload["grant"])
+        except Exception as exc:
+            print(f"[user_input] warning: grant failed: {exc}", file=sys.stderr)
     _resolve(row, "answered", words)
     with _waiters_lock:
         waiter = _WAITERS.get(request_id)
@@ -555,3 +570,113 @@ def recently_approved(conversation_id: str | None, within_minutes: int = 15) -> 
         return False
     finally:
         conn.close()
+
+
+# The request the current run is answering (set by core.run), so a question
+# can be checked against what the person actually asked for.
+import contextvars as _cv
+import re as _re2
+
+_REQUEST: _cv.ContextVar[str] = _cv.ContextVar("aanya_current_request", default="")
+
+def set_request(text: str):
+    return _REQUEST.set(text or "")
+
+
+def current_request() -> str:
+    return _REQUEST.get()
+
+
+# ------------------------------------------------------------------ is the question needed?
+#
+# One general check instead of rules about particular kinds of question: before
+# a card is shown, a quick model call looks at what the person asked, what aanya
+# remembers about them and the recent conversation, and decides whether the
+# question really needs them or whether what's known (or a sensible default)
+# settles it. Approvals never go through this — an action that needs an OK
+# always gets one. Any failure lets the question through.
+
+_NEED_SYSTEM = """You decide whether a personal assistant really needs to interrupt the person with a question.
+
+The person dislikes being asked things the assistant could settle itself. Ask only when the
+answer changes the outcome, it can't be found in what the assistant knows (their request, the
+conversation so far, what it remembers about them), no sensible default fits, and a wrong guess
+would be costly or annoying to undo. If the person's own request asks to be asked or to choose,
+let the question through.
+
+Reply with JSON only:
+{"ask": true}  — the question is needed
+{"ask": false, "go_with": "<the choice to make, in a few words>", "because": "<short reason, e.g. what they chose before or why it's the obvious default>"}"""
+
+
+def _context_for(question: str, conversation_id: str | None) -> str:
+    parts = []
+    req = _REQUEST.get().strip()
+    if req:
+        parts.append("Their request:\n" + req[:2000])
+    try:
+        from .memory import history
+
+        turns = history.turns_for_conversation(conversation_id) if conversation_id else history.recent_turns()
+        lines = []
+        for m in (turns or [])[-8:]:
+            text = (getattr(m, "content", "") or "").strip().replace("\n", " ")
+            if text:
+                lines.append(f"{getattr(m, 'role', '')}: {text[:400]}")
+        if lines:
+            parts.append("Recent conversation:\n" + "\n".join(lines))
+    except Exception:
+        pass
+    try:
+        from .memory import retrieval
+
+        mem = retrieval.relevant_memories(f"{req[:300]} {question}".strip())
+        if mem:
+            parts.append("What the assistant remembers about them:\n" + mem[:4000])
+    except Exception:
+        pass
+    return "\n\n".join(parts)
+
+
+def needs_person(payload: dict, conversation_id: str | None, timeout_s: float = 8.0) -> tuple[bool, str]:
+    """(ask, what to do instead). True means show the card."""
+    if payload.get("kind") == "approval" or payload.get("grant"):
+        return True, ""
+    if os.environ.get("AANYA_ASK_CHECK", "1").strip().lower() in ("0", "off", "false", "no"):
+        return True, ""
+    context = _context_for(payload.get("question", ""), conversation_id)
+    opts = ", ".join(o["label"] for o in payload.get("options") or [])
+    prompt = (context + "\n\n" if context else "") + f"The question it wants to ask: {payload.get('question', '')}"
+    if opts:
+        prompt += f"\nOptions it would offer: {opts}"
+    box: dict = {}
+
+    def call():
+        try:
+            from .providers.base import Message
+            from .spoken import _load_provider
+
+            resp = _load_provider().complete(messages=[Message(role="user", content=prompt)], tools=None,
+                                             system=_NEED_SYSTEM)
+            box["text"] = getattr(resp, "content", "") or ""
+        except Exception as exc:
+            box["error"] = str(exc)
+
+    th = threading.Thread(target=call, daemon=True)
+    th.start()
+    th.join(timeout_s)
+    text = box.get("text") or ""
+    m = _re2.search(r"\{.*\}", text, _re2.S)
+    if not m:
+        return True, ""
+    try:
+        verdict = json.loads(m.group(0))
+    except ValueError:
+        return True, ""
+    if verdict.get("ask", True) is not False:
+        return True, ""
+    go = str(verdict.get("go_with") or "").strip()
+    why = str(verdict.get("because") or "").strip()
+    if not go:
+        return True, ""
+    return False, go + (f" ({why})" if why else "")
