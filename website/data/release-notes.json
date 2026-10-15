@@ -2,6 +2,13 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.32": {
+      "date": "2026-10-16",
+      "kind": "fix",
+      "notes": [
+        "in light mode, the start teaching button in teach aanya is readable again"
+      ]
+    },
     "1.0.31": {
       "date": "2026-10-15",
       "kind": "feature",
