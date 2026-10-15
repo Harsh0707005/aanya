@@ -2,6 +2,86 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.31": {
+      "date": "2026-10-15",
+      "kind": "feature",
+      "notes": [
+        "a calmer, darker look: graphite colours, white buttons, and no more gold",
+        "aanya works in the background: her browser and apps stay behind whatever you're doing instead of jumping to the front",
+        "while she works you see what she's doing in plain words, and short notes when she learns something or changes plan",
+        "keep typing while she's working: what you add goes into the reply she's on, and her answer shows up below it",
+        "when she really needs something from you, she asks with a card: tap an option or type your own. she checks what she already knows first, so she asks far less",
+        "anything risky, like sending an email for you or deleting files, waits for your ok on an approval card",
+        "a conversation that needs your answer gets an orange dot in the sidebar; a blue pulse means she's working, green means she's done",
+        "she can show you drafts, pictures and videos while she's still working on something",
+        "monitors that are running sit at the top of the sidebar; open one to watch it like a chat",
+        "a new chat now suggests things based on what you've been working on, and greets you by name",
+        "the first time she'd use cursor or claude code on your mac, she asks you once; change it any time in connectors",
+        "quick questions get quick answers: she does what's needed instead of everything she could",
+        "messages no longer flicker when new steps come in"
+      ],
+      "walkthrough": {
+        "title": "what's new in 1.0.31",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "a calmer aanya",
+            "body": "aanya updated to 1.0.31: a darker graphite look, and she now works quietly in the background instead of pulling her browser and apps in front of you. a few short steps, skip whenever you like.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "worklog",
+            "title": "see what she's doing",
+            "body": "while she works, her reply shows each step in plain words, with a short note whenever she finds something or changes plan. when she's done it folds into one line you can open.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "keep-talking",
+            "title": "keep talking while she works",
+            "body": "you don't have to wait. type here while she's still on your last message, like \"also check the price\", and she folds it into what she's doing. her answer shows up under your newest message.",
+            "target": "#composer",
+            "placement": "auto"
+          },
+          {
+            "id": "questions",
+            "title": "she asks, only when it matters",
+            "body": "if she truly needs something from you, a card shows up with options to tap or a box for your own answer. she looks in what she already knows first, so most of the time she just gets on with it and tells you what she picked.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "approvals",
+            "title": "your ok for anything risky",
+            "body": "before she sends something for you, deletes files or does anything hard to undo, she shows exactly what will happen and waits for you to approve. emptying a whole folder never happens without that tap.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "sidebar",
+            "title": "what the dots mean",
+            "body": "orange means a conversation is waiting on your answer, a blue pulse means she's working on it, and green means she finished while you were elsewhere. monitors that are running sit at the top of this list; open one to watch it like a chat.",
+            "target": "#convo-list",
+            "placement": "auto"
+          },
+          {
+            "id": "new-chat",
+            "title": "a new chat that knows you",
+            "body": "start a new chat and the suggestions come from what you've been working on, not a fixed list. tap one to send it.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "coding",
+            "title": "cursor and claude code",
+            "body": "the first time she'd use cursor or claude code on your mac for a coding task, she asks you once. you can allow or turn either off any time in connectors.",
+            "target": ".cx-nav-item",
+            "placement": "auto"
+          }
+        ]
+      }
+    },
     "1.0.30": {
       "date": "2026-10-12",
       "kind": "fix",

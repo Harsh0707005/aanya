@@ -2,6 +2,75 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.31": {
+      "title": "what's new in 1.0.31",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "a calmer aanya",
+          "body": "aanya updated to 1.0.31: a darker graphite look, and she now works quietly in the background instead of pulling her browser and apps in front of you. a few short steps, skip whenever you like.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "worklog",
+          "title": "see what she's doing",
+          "body": "while she works, her reply shows each step in plain words, with a short note whenever she finds something or changes plan. when she's done it folds into one line you can open.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "keep-talking",
+          "title": "keep talking while she works",
+          "body": "you don't have to wait. type here while she's still on your last message, like \"also check the price\", and she folds it into what she's doing. her answer shows up under your newest message.",
+          "target": "#composer",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "questions",
+          "title": "she asks, only when it matters",
+          "body": "if she truly needs something from you, a card shows up with options to tap or a box for your own answer. she looks in what she already knows first, so most of the time she just gets on with it and tells you what she picked.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "approvals",
+          "title": "your ok for anything risky",
+          "body": "before she sends something for you, deletes files or does anything hard to undo, she shows exactly what will happen and waits for you to approve. emptying a whole folder never happens without that tap.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "sidebar",
+          "title": "what the dots mean",
+          "body": "orange means a conversation is waiting on your answer, a blue pulse means she's working on it, and green means she finished while you were elsewhere. monitors that are running sit at the top of this list; open one to watch it like a chat.",
+          "target": "#convo-list",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "new-chat",
+          "title": "a new chat that knows you",
+          "body": "start a new chat and the suggestions come from what you've been working on, not a fixed list. tap one to send it.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "coding",
+          "title": "cursor and claude code",
+          "body": "the first time she'd use cursor or claude code on your mac for a coding task, she asks you once. you can allow or turn either off any time in connectors.",
+          "target": ".cx-nav-item",
+          "placement": "auto",
+          "demo": null
+        }
+      ]
+    },
     "1.0.28": {
       "title": "what's new in 1.0.28",
       "steps": [
