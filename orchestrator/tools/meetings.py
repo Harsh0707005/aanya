@@ -1043,13 +1043,16 @@ def _start_ffmpeg_capture(device_name: str, out_path: Path) -> subprocess.Popen[
         "1",
         str(out_path),
     ]
-    return subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    from .. import proc_guard
+
+    with proc_guard.service():  # the recording outlives the step that started it
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
 
 
 def _start_system_capture(out_path: Path) -> subprocess.Popen[str]:
@@ -1062,15 +1065,18 @@ def _start_system_capture(out_path: Path) -> subprocess.Popen[str]:
         err = _compile_helper()
         if err:
             raise RuntimeError(err)
-    proc = subprocess.Popen(
-        [str(_helper_path()), "capture-system", str(out_path)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        text=True,
-        bufsize=1,
-    )
+    from .. import proc_guard
+
+    with proc_guard.service():  # the recording outlives the step that started it
+        proc = subprocess.Popen(
+            [str(_helper_path()), "capture-system", str(out_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            text=True,
+            bufsize=1,
+        )
     # Wait for "ready" (tap + aggregate + AudioUnit started). Cap at 15s.
     deadline = time.time() + 15
     line = ""

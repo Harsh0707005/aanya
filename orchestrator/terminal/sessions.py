@@ -203,6 +203,14 @@ class Session:
         self.owner = owner
         shell_path = shell or os.environ.get("SHELL") or "/bin/zsh"
         argv = _shell_argv(shell_path)
+        # A background task's shell belongs to that task's run, so whatever it
+        # leaves running is cleaned up once the task is over (proc_guard). The
+        # manager's shell lives across turns and is left alone.
+        tag = None
+        if owner != "manager":
+            from .. import proc_guard
+
+            tag = proc_guard.current_run()
 
         pid, fd = pty.fork()
         if pid == 0:
@@ -222,6 +230,9 @@ class Session:
             # powerline/starship redraws (rc files are already skipped above).
             env["PS1"] = "$ "
             env["PROMPT"] = "$ "
+            if tag:
+                env["AANYA_RUN"] = tag
+                env["AANYA_OWNER"] = str(os.getppid())
             try:
                 os.execvpe(shell_path, argv, env)
             except OSError:

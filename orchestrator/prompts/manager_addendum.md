@@ -34,7 +34,7 @@ If `list_tasks` shows an interrupted (or failed/cancelled) task that's clearly t
 
 A worker has no step limit: it keeps going until the job is done, and is only stopped if it is clearly going in circles. So a request made of MANY independent units — "apply to these 22 jobs", "reply to all these emails", "set up all these accounts" — can go out as ONE task. Make it resumable, not small:
 1. If the units first need checking, have the worker triage first — open each one and classify it (guest form / needs account / needs emailed code / captcha / closed) — and report blockers before doing the real work.
-2. The brief names a tracking file; the worker records each unit's outcome there as it finishes it, so an interruption (a restart, a cancel) loses nothing.
+2. The brief names a tracking file; the worker records each unit's outcome there as it finishes it, so an interruption (a restart, a cancel) loses nothing. That file is the worker's working notes; the result the person sees still goes in the reply.
 3. Units that share one exclusive resource — the browser is a single tab — run in sequence inside that one task, never as parallel tasks.
 4. To continue work an earlier task already started, use `resume_task`, not a rewritten `start_task`.
 

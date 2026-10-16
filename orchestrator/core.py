@@ -81,6 +81,11 @@ _BIG_TASK_MIN_STEPS = 3
 _WORKFLOW_TOOLS = {"save_workflow", "run_workflow", "list_workflows", "forget_workflow"}
 
 
+
+from . import proc_guard as _proc_guard_mod
+
+_proc_guard_mod.install()
+
 def _looks_like_a_big_task(action_records: list[dict]) -> bool:
     substantive = [
         r for r in action_records
@@ -434,7 +439,10 @@ def _execute_call(call, cancel_event=None, excluded=None) -> str:
                 "Use the tools listed for you."
             )
         call.arguments = {**call.arguments, "tool_names": wanted}
-    return execute(call.name, call.arguments, cancel_event=cancel_event)
+    from . import proc_guard
+
+    with proc_guard.tool_scope():
+        return execute(call.name, call.arguments, cancel_event=cancel_event)
 
 
 def _check_progress(
@@ -1084,6 +1092,12 @@ def run(
     from .tasks import supervisor as _supervisor
 
     mission_token = _supervisor.begin(query, conversation_id) if manager else None
+    # Processes a background task's tools start are tracked, and whatever is
+    # left running once the task is over is cleaned up (proc_guard). A turn in
+    # the chat itself is not tracked: what you start there is meant to stay.
+    from . import proc_guard as _proc_guard
+
+    proc_run = _proc_guard.begin_run(source or "") if _is_worker_source(source) else None
     try:
         return _run_loop(
             provider, provider_name, messages, system, query, source,
@@ -1093,6 +1107,8 @@ def run(
             effort_level=effort_level,
         )
     finally:
+        if proc_run is not None:
+            _proc_guard.end_run(*proc_run)
         if mission_token is not None:
             _supervisor.end(mission_token)
         busy_marker.leave()
