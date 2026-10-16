@@ -1299,6 +1299,12 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     # happens to be streaming when they arrive.
                     if not _task_for_stream(task, session):
                         return
+                    # A task an earlier message started stays that message's:
+                    # this reply only carries work it started itself. Taking
+                    # it here put its result under both messages (and in both
+                    # saved traces), so the chat showed it more than once.
+                    if task.id in (session.preexisting_task_ids or set()):
+                        return
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
                     session.note_task(task.id)

@@ -326,3 +326,28 @@ def test_startup_raises_the_shared_threadpool_capacity(client, monkeypatch):
     tokens = asyncio.run(check())
     assert tokens == srv._THREAD_POOL_CAPACITY
     assert srv._THREAD_POOL_CAPACITY > 40  # meaningfully above anyio's own default
+
+
+def test_ask_stream_leaves_a_task_an_earlier_message_started(client, monkeypatch):
+    """A message sent while an earlier message's helper runs (in the same
+    conversation) must not carry that helper's events: the app then showed its
+    result under both messages."""
+    from orchestrator.tasks import runner as task_runner
+    from orchestrator.tasks.registry import TaskStatus
+
+    c, srv = client
+    conv = "conv-redirect-test"
+    earlier = task_runner.registry().create("earlier build", "build v3", conversation_id=conv)
+    try:
+        def fake_run(text, **kw):
+            task_runner._emit("done", earlier)
+            return "sent through"
+
+        monkeypatch.setattr(srv, "core_run", fake_run)
+        with c.stream("POST", "/ask/stream", json={"text": "redirect it", "conversation_id": conv},
+                      headers={**GOOD, **_ip(9)}) as resp:
+            body = "".join(resp.iter_text())
+        events = _parse_sse(body)
+        assert not [e for e in events if e.get("type") == "task"], events
+    finally:
+        task_runner.registry().update(earlier.id, status=TaskStatus.DONE, result="cleanup")

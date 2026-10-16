@@ -893,6 +893,11 @@
     });
 
     $('#messages-inner').addEventListener('click', onMessagesClick);
+    watchPathsIn($('#messages-inner'));
+    $('#messages-inner').addEventListener('keydown', (e) => {
+      const el = e.key === 'Enter' && e.target.closest && e.target.closest('.md-path');
+      if (el && el.dataset.abs) { e.preventDefault(); revealPathEl(el); }
+    });
     document.addEventListener('click', (e) => {
       if (!$('#ctx-menu').contains(e.target)) closeCtxMenu();
     });
@@ -3227,7 +3232,10 @@
       // conversation_id field.
       const id = normalizeTaskId(event.task_id || event.id);
       if (id && !state.taskOwners.has(id)) state.taskOwners.set(id, conversationId);
-      if (asst) updateTaskChip(asst, event);
+      // An earlier message already shows this helper (it started it): don't
+      // claim it again here.
+      const owner = id && $$('.msg-assistant').find((a) => a !== asst && a._tasks && a._tasks.has(id));
+      if (asst && !owner) updateTaskChip(asst, event);
       if (onScreen) {
         syncProcessingLabel();
         maybeScroll();
@@ -3682,6 +3690,8 @@
     if (!id || !state.currentId) return;
     asst._followedUp = asst._followedUp || new Set();
     if (asst._followedUp.has(id)) return;
+    // One reply per helper per conversation, whichever message saw it finish.
+    if ($$('#messages-inner > .exchange.follow-up').some((e) => e.dataset.taskId === id)) return;
     const st = String(event.status || '').toLowerCase();
     const body = st === 'done' ? (event.result || '') : (event.error ? `I couldn’t finish this: ${event.error}` : '');
     if (!String(body).trim()) return;
@@ -3690,6 +3700,7 @@
     const userText = prev && prev.querySelector('.msg-user .bubble');
     const ex = document.createElement('div');
     ex.className = 'exchange follow-up';
+    ex.dataset.taskId = id;
     const msg = document.createElement('div');
     msg.className = 'msg msg-assistant';
     msg.appendChild(assistantHead());
@@ -5451,11 +5462,14 @@
       // conversation_id used to skip the whole block — including the label
       // recompute — which is one path that left "aanya is working…" stuck.
       if (owner && owner === state.currentId) {
+        // Only the message that started it shows it: a later message that
+        // just mentioned the task (a redirect while it ran) is left alone.
         let matched = null;
         for (const asst of $$('.msg-assistant')) {
           if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
             matched = asst;
             updateTaskChip(asst, ev);
+            break;
           }
         }
         if (!matched) {
@@ -6085,7 +6099,76 @@
     state.ctxConvoId = null;
   }
 
+  // ── File paths in replies: clickable when they exist on this computer ──
+  // markdown.js marks path-like text (.md-path-cand); this asks main which of
+  // them exist here (relative ones are found next to the other paths in the
+  // same message) and turns those into links that show the item in the file
+  // manager.
+
+  function fileManagerName() {
+    const p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+    if (/mac/i.test(p)) return 'Finder';
+    if (/win/i.test(p)) return 'File Explorer';
+    return 'your file manager';
+  }
+
+  let pathCheckTimer = null;
+  function watchPathsIn(root) {
+    if (!root || !window.aanya || typeof window.aanya.resolvePaths !== 'function') return;
+    const schedule = () => {
+      if (pathCheckTimer) return;
+      pathCheckTimer = setTimeout(() => { pathCheckTimer = null; checkPaths(root); }, 250);
+    };
+    new MutationObserver(schedule).observe(root, { childList: true, subtree: true });
+    schedule();
+  }
+
+  async function checkPaths(root) {
+    const pending = $$('.md-path-cand:not([data-checked])', root);
+    if (!pending.length) return;
+    // One request per message, so paths in it can anchor each other.
+    const groups = new Map();
+    for (const el of pending) {
+      el.dataset.checked = '1';
+      const host = el.closest('.msg') || root;
+      if (!groups.has(host)) groups.set(host, []);
+      groups.get(host).push(el);
+    }
+    const label = `Show in ${fileManagerName()}`;
+    for (const [host, els] of groups) {
+      // Every path in the message helps, including ones already linked.
+      const all = [...new Set($$('[data-path]', host).map((e) => e.dataset.path))];
+      let res;
+      try { res = await window.aanya.resolvePaths(all); } catch { continue; }
+      const resolved = (res && res.resolved) || {};
+      for (const el of els) {
+        const abs = resolved[el.dataset.path];
+        if (!abs) continue;
+        el.classList.add('md-path');
+        el.dataset.abs = abs;
+        el.title = `${label}: ${abs}`;
+        el.setAttribute('role', 'link');
+        el.tabIndex = 0;
+      }
+    }
+  }
+
+  async function revealPathEl(el) {
+    try {
+      const res = await window.aanya.revealPath(el.dataset.abs);
+      if (!res || !res.ok) toast('That isn’t there any more.');
+    } catch {
+      toast('Couldn’t open that location.');
+    }
+  }
+
   function onMessagesClick(e) {
+    const pathEl = e.target.closest('.md-path');
+    if (pathEl && pathEl.dataset.abs) {
+      e.preventDefault();
+      revealPathEl(pathEl);
+      return;
+    }
     const a = e.target.closest('a[href]');
     if (a) {
       e.preventDefault();

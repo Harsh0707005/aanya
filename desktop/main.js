@@ -36,6 +36,7 @@ const { createWsClient } = require('./lib/wsclient');
 const sessionStore = require('./lib/session');
 const panelLayout = require('./lib/panel-layout');
 const viewerLib = require('./lib/viewer');
+const localPaths = require('./lib/local-paths');
 const walkthroughState = require('./lib/walkthrough-state');
 const { createNotchController } = require('./lib/notch-window');
 const voiceRelay = require('./lib/voice-relay');
@@ -1455,6 +1456,29 @@ function registerIpc() {
     return res.json().catch(() => {
       throw serializeErr(new ApiError({ kind: 'http', message: 'File upload failed', raw: '' }));
     });
+  });
+
+  // Paths named in a reply: which exist on this computer, and show one in
+  // Finder / Explorer. Only a path that resolves to something real is acted
+  // on; a folder opens, anything else (files, app bundles) is selected in its
+  // folder — nothing is ever launched.
+  ipcMain.handle('paths:resolve', async (_e, payload) => {
+    const list = payload && Array.isArray(payload.paths) ? payload.paths.filter((p) => typeof p === 'string') : [];
+    return { resolved: localPaths.resolveMany(list) };
+  });
+
+  ipcMain.handle('paths:reveal', async (_e, payload) => {
+    const raw = payload && typeof payload.path === 'string' ? payload.path : '';
+    const abs = raw ? localPaths.resolveOne(raw) : null;
+    const action = abs ? localPaths.revealAction(abs) : null;
+    if (!abs || !action) return { ok: false, reason: 'not-found' };
+    if (action === 'open') {
+      const err = await shell.openPath(abs);
+      if (err) return { ok: false, reason: 'os-error', message: err };
+    } else {
+      shell.showItemInFolder(abs);
+    }
+    return { ok: true, path: abs, action };
   });
 
   ipcMain.handle('shell:openExternal', async (_e, payload) => {

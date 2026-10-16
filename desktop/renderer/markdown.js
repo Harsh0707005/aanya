@@ -12,9 +12,39 @@
     }[c]));
   }
 
+  // Text that could be a file path. The chat asks the app whether it exists
+  // on this computer and only then makes it clickable (see app.js), so this
+  // can be generous; it just has to skip commands, routes and prose.
+  const ABS_PATH_START = /^(~[\\/]|\/|\.{1,2}\/|[A-Za-z]:\\)/;
+  function looksLikePath(text) {
+    const t = String(text || '').replace(/&amp;/g, '&');
+    if (t.length < 3 || t.length > 400 || /[\n<>|*{}$=;`"]/.test(t) || /:\/\//.test(t)) return false;
+    if (ABS_PATH_START.test(t)) return t !== '/' && !/^\/\s/.test(t);
+    if (/\s/.test(t)) return false;
+    if (!/[\\/]/.test(t)) return false;
+    return /[\\/]$/.test(t) || /\.[A-Za-z0-9]{1,8}$/.test(t);
+  }
+
+  function pathCode(content) {
+    if (!looksLikePath(content)) return '<code>' + content + '</code>';
+    return '<code class="md-path-cand" data-path="' + content + '">' + content + '</code>';
+  }
+
+  // Bare absolute paths in prose (~/x, /Users/x, /Volumes/x, C:\x), outside
+  // tags, code and links.
+  const PROSE_PATH_RE = /(^|[\s(])((?:~\/|\/(?:Users|Volumes|home|tmp|private|opt|Applications|Library)\/|[A-Za-z]:\\)[^\s<>()"'`]*[^\s<>()"'`.,;:!?])/g;
+  function markProsePaths(html) {
+    const parts = html.split(/(<code[\s\S]*?<\/code>|<a [\s\S]*?<\/a>|<[^>]+>)/);
+    for (let i = 0; i < parts.length; i += 2) {
+      parts[i] = parts[i].replace(PROSE_PATH_RE, (m, lead, p) =>
+        lead + '<span class="md-path-cand" data-path="' + p + '">' + p + '</span>');
+    }
+    return parts.join('');
+  }
+
   function renderInline(escaped) {
     let s = escaped
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/`([^`]+)`/g, (m, c) => pathCode(c))
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>');
 
@@ -81,7 +111,7 @@
       }
     );
 
-    return s;
+    return markProsePaths(s);
   }
 
   function splitTableRow(line) {
@@ -327,11 +357,12 @@
     escapeHtml,
     renderInline,
     renderMarkdownLite,
+    looksLikePath,
     stripAttachedFileBlocks,
     stripAnsi,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { stripAnsi, escapeHtml };
+    module.exports = { stripAnsi, escapeHtml, looksLikePath, renderInline };
   }
 })(typeof window !== 'undefined' ? window : globalThis);

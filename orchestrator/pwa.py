@@ -348,6 +348,13 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
             tid = t.get("id") or t.get("task_id")
             title = t.get("title") or ""
             status = (t.get("status") or "").lower()
+            # The first message that names a task started it; a later message
+            # that only mentions it (a redirect sent while it ran) must not
+            # show it again, or its result appears once per message.
+            if tid and by_task.get((str(tid), title)) not in (None, parent):
+                if t.get("result"):
+                    filtered_results.append(t["result"])
+                continue
             if status in {"done", "failed", "cancelled", "interrupted"} and (
                 not title or title.lower() not in resp_l
             ):

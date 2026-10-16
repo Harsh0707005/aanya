@@ -1694,3 +1694,37 @@ def test_ask_stream_forwards_worker_activity_after_manager_ack(client, monkeypat
     ]
     assert done_events, "expected a structured task-done event with the worker result"
     assert any("10,092" in str(e.get("result") or "") for e in done_events)
+
+
+def test_format_pwa_messages_redirect_turn_does_not_repeat_task(monkeypatch):
+    """A message sent while t1 ran (a redirect) also recorded t1 in its trace,
+    with the result. The result must show once, on the message that started it."""
+    monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
+    title = "demo v3"
+    result = "v3 is in place."
+    exchanges = [
+        {
+            "id": 1, "query": "make v3", "response": "Started v3.", "created_at": None,
+            "source": "api", "actions": None,
+            "trace": json.dumps({"tasks": [{"id": "t1", "title": title, "status": "slow"}]}),
+        },
+        {
+            "id": 2, "query": "don't screen record, simulate it",
+            "response": f"Sent through to {title}.", "created_at": None,
+            "source": "api", "actions": None,
+            "trace": json.dumps({
+                "tasks": [{"id": "t1", "title": title, "status": "done", "result": result}],
+                "outcome": result,
+            }),
+        },
+        {
+            "id": 3, "query": "build v3", "response": result, "created_at": None,
+            "source": f"task:t1:{title}", "actions": None, "trace": None,
+        },
+    ]
+    msgs = pwa.format_pwa_messages(exchanges)
+    assert len(msgs) == 2
+    assert msgs[0]["outcome"] == result
+    assert [t["id"] for t in msgs[0]["tasks"]] == ["t1"]
+    assert msgs[1]["tasks"] == []
+    assert not msgs[1].get("outcome")

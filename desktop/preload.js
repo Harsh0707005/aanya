@@ -47,6 +47,8 @@ contextBridge.exposeInMainWorld('aanya', {
     }
   },
   openExternal: (url) => invoke('shell:openExternal', { url }),
+  resolvePaths: (paths) => invoke('paths:resolve', { paths }),
+  revealPath: (path) => invoke('paths:reveal', { path }),
   onThemeEffective: (handler) => on('theme:effective', handler),
   onMenuAction: (handler) => on('menu:action', handler),
   authStatus: () => invoke('auth:status', {}),

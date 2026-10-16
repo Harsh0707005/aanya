@@ -1204,6 +1204,28 @@ kbd {
   text-underline-offset: 2px;
 }
 .msg-assistant .answer a:hover { text-decoration-color: var(--link); }
+/* A path that exists on this computer: click shows it in Finder / Explorer. */
+.md-path {
+  color: var(--link);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--link) 35%, transparent);
+  text-underline-offset: 2px;
+  border-radius: 4px;
+}
+.md-path:hover { text-decoration-color: var(--link); }
+.md-path:focus-visible { outline: 2px solid color-mix(in srgb, var(--link) 60%, transparent); outline-offset: 1px; }
+code.md-path::after {
+  content: "";
+  display: inline-block;
+  width: .72em;
+  height: .72em;
+  margin-left: .35em;
+  vertical-align: -.02em;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' d='M6 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5V10M9 2h5v5M14 2 7.5 8.5'/%3E%3C/svg%3E") center / contain no-repeat;
+  opacity: .8;
+}
 .md-code-wrap { position: relative; margin: .7em 0; }
 .md-code-wrap pre {
   margin: 0;
