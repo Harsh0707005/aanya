@@ -690,6 +690,50 @@ function createBrowserTools(opts = {}) {
     });
   }
 
+  // ── open_for_user ──
+  // The person opens aanya's own browser to sign in to sites ahead of time.
+  // Same profile and debugging port as the automation, so a login made here
+  // is the one aanya uses; it comes to the front (unlike aanya's own work).
+  const fetchImpl = opts.fetch || globalThis.fetch;
+
+  async function ourBrowserPid() {
+    const r = await quickRun('pgrep', ['-f', '--', `--user-data-dir=${cfg.profileDir}`]);
+    const pids = String((r && r.stdout) || '').split(/\s+/).map(Number).filter((n) => n > 0);
+    for (const pid of pids) {
+      const c = await quickRun('ps', ['-o', 'command=', '-p', String(pid)]);
+      if (!/--type=/.test(String((c && c.stdout) || ''))) return pid; // the main process, not a helper
+    }
+    return null;
+  }
+
+  async function open_for_user({ url } = {}) {
+    if (platform !== 'darwin') return fail('Opening aanya’s browser is only available on a Mac for now.');
+    const start = typeof url === 'string' && /^https?:\/\//i.test(url) ? url : '';
+    try {
+      if (!(await cdpAlive())) {
+        const args = buildLaunchArgs(cfg).filter((a) => a !== '-g');
+        if (start) args[args.length - 1] = start;
+        const child = spawn('open', args, { detached: true, stdio: 'ignore', env: cenv });
+        if (child && typeof child.on === 'function') child.on('error', () => {});
+        if (child && typeof child.unref === 'function') child.unref();
+        if (!(await waitCdp(20))) {
+          return fail(`Couldn’t start ${cfg.app}. Check that it is installed, then try again.`);
+        }
+      } else if (fetchImpl) {
+        // Already running (maybe with no window): open a tab so there is one.
+        try {
+          await fetchImpl(`${cfg.cdp}/json/new?${encodeURIComponent(start || 'about:blank')}`, { method: 'PUT' });
+        } catch { /* a window may already be open */ }
+      }
+      const pid = await ourBrowserPid();
+      const script = pid && activatePidScript(pid);
+      if (script) await quickRun('osascript', ['-l', 'JavaScript', '-e', script]);
+      return { ok: true, payload: { app: cfg.app, profileDir: cfg.profileDir } };
+    } catch (err) {
+      return fail(`Couldn’t open aanya’s browser: ${(err && err.message) || err}`);
+    }
+  }
+
   /** Sync teardown for sign-out / quit: no orphaned node process. */
   function shutdown() {
     try { bridge.stop(); } catch { /* ignore */ }
@@ -699,6 +743,7 @@ function createBrowserTools(opts = {}) {
     browser_ensure,
     browser_mcp,
     browser_cookies,
+    open_for_user,
     shutdown,
     _bridge: bridge,
     _config: cfg,

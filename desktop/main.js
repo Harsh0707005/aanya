@@ -37,6 +37,8 @@ const sessionStore = require('./lib/session');
 const panelLayout = require('./lib/panel-layout');
 const viewerLib = require('./lib/viewer');
 const localPaths = require('./lib/local-paths');
+const { createBrowserTools } = require('./lib/device-browser');
+let userBrowser = null; // only used to open aanya's browser for the person
 const walkthroughState = require('./lib/walkthrough-state');
 const { createNotchController } = require('./lib/notch-window');
 const voiceRelay = require('./lib/voice-relay');
@@ -795,6 +797,15 @@ function buildMenu() {
               { type: 'separator' },
             ]
           : []),
+        ...(isMac
+          ? [
+              {
+                label: 'Open aanya’s Browser',
+                click: () => sendToRenderer('menu:action', 'open-browser'),
+              },
+              { type: 'separator' },
+            ]
+          : []),
         isMac ? { role: 'close' } : { role: 'quit' },
       ],
     },
@@ -1462,6 +1473,15 @@ function registerIpc() {
   // Finder / Explorer. Only a path that resolves to something real is acted
   // on; a folder opens, anything else (files, app bundles) is selected in its
   // folder — nothing is ever launched.
+  // Open aanya's own browser so the person can sign in to sites ahead of
+  // time; logins made there are the ones aanya uses.
+  ipcMain.handle('browser:openForUser', async (_e, payload) => {
+    if (!userBrowser) userBrowser = createBrowserTools();
+    const url = payload && typeof payload.url === 'string' ? payload.url : '';
+    const res = await userBrowser.open_for_user({ url });
+    return res.ok ? { ok: true, ...res.payload } : { ok: false, error: res.error };
+  });
+
   ipcMain.handle('paths:resolve', async (_e, payload) => {
     const list = payload && Array.isArray(payload.paths) ? payload.paths.filter((p) => typeof p === 'string') : [];
     return { resolved: localPaths.resolveMany(list) };

@@ -1553,6 +1553,61 @@ function testAdvertisedCapabilitiesAreImplemented() {
 
 // ── Run ──────────────────────────────────────────────────────────
 
+async function testOpenBrowserForUser() {
+  // Not running: launched in the FOREGROUND (no -g) on aanya's own profile.
+  const env = makeEnv();
+  try {
+    let up = false;
+    const cmds = [];
+    const tools = browser.createBrowserTools({
+      spawn: fakeSpawn((c, a) => {
+        cmds.push([c, ...a]);
+        if (c === 'open') up = true;
+        if (c === 'pgrep') return { code: 0, stdout: '111\n222\n' };
+        if (c === 'ps') return { code: 0, stdout: a.includes('111') ? `Chrome --type=renderer` : `Chrome --user-data-dir=x` };
+        return { code: 0 };
+      }),
+      env: { PATH: '/usr/bin' },
+      homedir: env.home,
+      platform: 'darwin',
+      httpGet: async () => (up ? { status: 200, body: '{}' } : { error: 'down' }),
+      sleep: async () => {},
+      fetch: async () => { throw new Error('should not be called when launching'); },
+    });
+    const res = await tools.open_for_user({});
+    assert.ok(res.ok, JSON.stringify(res));
+    const open = cmds.find((c) => c[0] === 'open');
+    assert.ok(!open.includes('-g'), 'comes to the front');
+    assert.ok(open.some((a) => a.startsWith('--user-data-dir=') && a.endsWith(path.join('.aanya', 'chrome-profile'))));
+    const osa = cmds.find((c) => c[0] === 'osascript');
+    assert.ok(osa && osa[osa.length - 1].includes('(222)'), 'activates the main process, not a helper');
+  } finally { env.cleanup && env.cleanup(); }
+
+  // Already running: opens a tab over the debugging port, no second launch.
+  const env2 = makeEnv();
+  try {
+    const cmds = [];
+    const puts = [];
+    const tools = browser.createBrowserTools({
+      spawn: fakeSpawn((c, a) => { cmds.push([c, ...a]); return { code: 0, stdout: c === 'pgrep' ? '' : '' }; }),
+      env: { PATH: '/usr/bin' },
+      homedir: env2.home,
+      platform: 'darwin',
+      httpGet: async () => ({ status: 200, body: '{}' }),
+      sleep: async () => {},
+      fetch: async (url, o) => { puts.push([url, o.method]); return { ok: true }; },
+    });
+    const res = await tools.open_for_user({ url: 'https://linkedin.com' });
+    assert.ok(res.ok);
+    assert.ok(!cmds.some((c) => c[0] === 'open'), 'no second launch');
+    assert.deepStrictEqual(puts, [['http://127.0.0.1:9222/json/new?https%3A%2F%2Flinkedin.com', 'PUT']]);
+  } finally { env2.cleanup && env2.cleanup(); }
+
+  const off = browser.createBrowserTools({ platform: 'linux', spawn: fakeSpawn(() => ({ code: 0 })) });
+  assert.strictEqual((await off.open_for_user()).ok, false);
+  pass('open_for_user: launches aanya’s profile in front, or opens a tab in the running one');
+}
+
 (async () => {
   testCapabilities();
   testGate();
@@ -1587,6 +1642,7 @@ function testAdvertisedCapabilitiesAreImplemented() {
   testAdvertisedCapabilitiesAreImplemented();
   await testBrowserBridgeRunsBundledOnElectronNode();
   await testBrowserGivesFocusBack();
+  await testOpenBrowserForUser();
   console.log(`\n${passed} tests passed`);
 })().catch((err) => {
   console.error(err);

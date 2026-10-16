@@ -905,6 +905,7 @@
     // Settings modal
     $('#set-cancel').addEventListener('click', closeSettings);
     $('#set-save').addEventListener('click', saveSettings);
+    $('#set-open-browser').addEventListener('click', () => openAanyaBrowser());
     $('#set-signout').addEventListener('click', async () => {
       closeSettings();
       await doSignOut();
@@ -1083,6 +1084,7 @@
       case 'delete-current': if (state.currentId) deleteConversation(state.currentId); break;
       case 'check-updates': openUpdatePanelAndCheck(); break;
       case 'whats-new': wtReplay(); break;
+      case 'open-browser': openAanyaBrowser(); break;
     }
   }
 
@@ -6150,6 +6152,20 @@
         el.setAttribute('role', 'link');
         el.tabIndex = 0;
       }
+    }
+  }
+
+  async function openAanyaBrowser() {
+    const btn = $('#set-open-browser');
+    if (btn) { btn.disabled = true; btn.textContent = 'Opening…'; }
+    try {
+      const res = await window.aanya.openAanyaBrowser();
+      if (!res || !res.ok) toast((res && res.error) || 'Couldn’t open aanya’s browser.');
+      else toast('aanya’s browser is open. Sign in to anything you want her to use.');
+    } catch {
+      toast('Couldn’t open aanya’s browser.');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Open aanya’s browser'; }
     }
   }
 
