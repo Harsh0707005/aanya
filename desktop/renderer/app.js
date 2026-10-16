@@ -2953,7 +2953,10 @@
       (s) => s.conversationId === state.currentId && !s.answered
     );
     const busy = streamingHere || (state.processing && state.currentId);
-    $('#btn-send').disabled = (!text && !hasAttachment) || !!busy;
+    // Sending while she works is normal (it's added to what she's doing), so
+    // the button stays "send" and never turns into a stop button: to stop
+    // something, people just say so. Files wait until she has answered.
+    $('#btn-send').disabled = (!text && !hasAttachment) || (hasAttachment && !!streamingHere);
     $('#btn-attach').disabled = !!busy;
     $('#composer').classList.toggle('streaming', !!streamingHere && !!state.currentId);
   }

@@ -1588,8 +1588,9 @@ code.md-path::after {
 .composer .attach-btn:active:not(:disabled) { transform: translateY(1px); }
 .composer .attach-btn:disabled { color: var(--text-faint); cursor: default; }
 .composer .stop-btn:hover { background: var(--line); }
-.composer.streaming .send-btn { display: none; }
-.composer.streaming .stop-btn { display: grid; }
+/* While she works the button stays "send": a new message is added to her
+   work, and stopping is something you ask for in words. */
+.composer.streaming .stop-btn { display: none; }
 .composer.streaming::after {
   content: '';
   position: absolute;
