@@ -1080,12 +1080,21 @@ def _run_task_body(
             _registry.add_activity(
                 task.id, "same kind of work as earlier tasks: told to reuse or build a reusable script first"
             )
+        # A coding agent running for many minutes is one step; it checks this
+        # inbox while it runs so a message about the code reaches it now.
+        from . import live_thoughts
+
+        _inbox_token = live_thoughts.bind(live_thoughts.Inbox(
+            pending=lambda: _registry.has_undelivered(task.id),
+            drain=lambda: _registry.drain_thoughts(task.id),
+        ))
         try:
             result = core_run(
                 brief,
                 **run_kwargs,
             )
         except Exception as exc:
+            live_thoughts.reset(_inbox_token)
             watchdog.cancel()
             if max_timer is not None:
                 max_timer.cancel()
@@ -1097,6 +1106,7 @@ def _run_task_body(
             _emit_terminal("failed", task, source, conversation_id)
             return
 
+        live_thoughts.reset(_inbox_token)
         watchdog.cancel()
         if max_timer is not None:
             max_timer.cancel()

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..coding_concurrency import CodingSlotCancelled, acquire_coding_slot, wait_reporter
 from ..proc_tree import kill_tree
+from ..tasks import live_thoughts
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
     TimeoutInspectionContext,
@@ -180,6 +181,16 @@ def _ago(seconds: float) -> str:
     return f"{minutes // 60} h {minutes % 60} min ago"
 
 
+def _note_passed_on(agent: str, thoughts: list[str]) -> None:
+    try:
+        from .. import ui
+
+        snippet = " | ".join(thoughts)[:160]
+        ui.write_line(ui.sub_status_line(ui.current_label(), f"{agent.lower()}: passed on your message — {snippet}"))
+    except Exception:
+        pass
+
+
 def _cursor_agent(
     prompt: str,
     workspace: str | None = None,
@@ -221,6 +232,32 @@ def _cursor_agent(
             finally:
                 with _SESSIONS_LOCK:
                     _IN_USE.discard(resume)
+            # Messages that arrived mid-run: resume the same chat with them.
+            passed_on: list[str] = []
+            while info.get("interrupted") and info.get("session_id"):
+                thoughts = live_thoughts.drain()
+                if not thoughts:
+                    break
+                passed_on.extend(thoughts)
+                _note_passed_on("Cursor", thoughts)
+                sid_now = info["session_id"]
+                with _SESSIONS_LOCK:
+                    _IN_USE.add(sid_now)
+                info = {"session_id": sid_now}
+                try:
+                    text = _cursor_agent_locked(
+                        live_thoughts.continuation_prompt(thoughts), cwd, cancel_event,
+                        resume=sid_now, info=info,
+                    )
+                finally:
+                    with _SESSIONS_LOCK:
+                        _IN_USE.discard(sid_now)
+                info.setdefault("session_id", sid_now)
+            if passed_on:
+                text = (
+                    "[the person's message(s) reached Cursor while it was working and it carried "
+                    "on with them: " + " | ".join(passed_on) + "]\n\n" + text
+                )
     except CodingSlotCancelled:
         return "(cancelled)"
 
@@ -295,14 +332,28 @@ def _cursor_agent_locked(
     # Idle/total hits no longer kill immediately: the process is left running
     # while the default LLM inspects recent output. Stuck → kill; progress →
     # extend. Cancel still kills immediately (user intent, not a timeout).
+    # The task's inbox (the watchdog runs on its own thread, so take it here).
+    inbox = live_thoughts.current()
+    interrupted = False
+
     def _watchdog() -> None:
-        nonlocal timed_out, cancelled, timeout_kind, timeout_diagnosis
+        nonlocal timed_out, cancelled, timeout_kind, timeout_diagnosis, interrupted
         start = time.monotonic()
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 kill_tree(proc)
                 return
+            # A message for this task arrived: stop now so the chat can be
+            # resumed with it, instead of finishing work it may change.
+            if inbox is not None and info is not None and info.get("session_id"):
+                try:
+                    if inbox.pending():
+                        interrupted = True
+                        kill_tree(proc)
+                        return
+                except Exception:
+                    pass
             now = time.monotonic()
             idle_for = now - last_activity[0]
             elapsed = now - start
@@ -413,6 +464,10 @@ def _cursor_agent_locked(
 
     proc.wait()
 
+    if interrupted and not cancelled:
+        if info is not None:
+            info["interrupted"] = True
+        return "(interrupted)"
     if cancelled:
         # Not an "error:"/"refused:" result — this was a deliberate user
         # cancellation, not a failure, so it must not trigger the tool-failed

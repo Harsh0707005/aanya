@@ -275,6 +275,16 @@ class TaskRegistry:
             task.inbox.append({"text": text, "delivered": False, "ts": time.time()})
             return {"found": True, "terminal": terminal}
 
+    def has_undelivered(self, task_id: str) -> bool:
+        """Whether a running task has a thought it hasn't read yet. Doesn't
+        mark anything delivered (tasks/live_thoughts.py polls this while a
+        coding agent runs)."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.is_terminal():
+                return False
+            return any(not e["delivered"] for e in task.inbox)
+
     def drain_thoughts(self, task_id: str) -> list[str]:
         """Mark every undelivered inbox entry delivered and return their
         texts FIFO. Cheap (lock + list walk). Returns [] if the task is

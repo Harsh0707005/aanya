@@ -366,3 +366,50 @@ def test_cursor_does_not_share_a_chat_already_in_use(monkeypatch, tmp_path):
     finally:
         cursor_agent._IN_USE.clear()
     assert "--resume" not in seen[1]
+
+
+@pytest.mark.parametrize("mod,handler", [(cursor_agent, cursor_agent._cursor_agent), (claude_code, claude_code._claude_code)])
+def test_message_mid_run_reaches_the_agent_now(monkeypatch, tmp_path, mod, handler):
+    """A message sent while the agent runs used to wait until it finished (one
+    long step), and the work then had to be redone. Now the agent is stopped
+    and the same session resumed with the message straight away."""
+    from orchestrator.tasks import live_thoughts
+
+    sid = "0f5eb927-aaaa-bbbb-cccc-123456789abc"
+    seen = []
+
+    def fake_popen(argv, **kw):
+        seen.append(argv)
+        init = '{"type":"system","subtype":"init","session_id":"%s"}' % sid
+        if "--resume" in argv:  # the resumed run finishes
+            lines = [init, '{"type":"result","result":"done with the change","is_error":false}']
+            return _FakeProc(lines, [0.0, 0.0], hangs_after=False)
+        return _FakeProc([init], [0.0], hangs_after=True)  # first run: still working
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mod, "_resolve_workspace", lambda ws: (str(tmp_path), None))
+    inbox = {"items": []}
+    token = live_thoughts.bind(live_thoughts.Inbox(
+        pending=lambda: bool(inbox["items"]),
+        drain=lambda: [inbox["items"].pop(0)] if inbox["items"] else [],
+    ))
+    try:
+        threading.Timer(0.4, lambda: inbox["items"].append("use port 8080, not 3000")).start()
+        start = time.monotonic()
+        out = handler("build the server", workspace=str(tmp_path), fresh_session=True)
+    finally:
+        live_thoughts.reset(token)
+    assert time.monotonic() - start < 5
+    assert len(seen) == 2
+    assert seen[1][seen[1].index("--resume") + 1] == sid
+    prompt = seen[1][seen[1].index("-p") + 1]
+    assert "use port 8080, not 3000" in prompt
+    assert "done with the change" in out and "use port 8080, not 3000" in out
+
+
+def test_no_inbox_means_no_interruption(monkeypatch, tmp_path):
+    """Outside a task (or with no message) the agent runs to the end as before."""
+    seen = []
+    monkeypatch.setattr(cursor_agent.subprocess, "Popen", _session_proc(seen))
+    out = cursor_agent._cursor_agent("build it", workspace=str(tmp_path), fresh_session=True)
+    assert out.startswith("done") and len(seen) == 1
