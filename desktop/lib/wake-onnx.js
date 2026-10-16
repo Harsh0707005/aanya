@@ -243,9 +243,19 @@ async function loadSessions(opts = {}) {
     e.code = 'MODELS_MISSING';
     throw e;
   }
-  const mel = await ort.InferenceSession.create(p.mel);
-  const emb = await ort.InferenceSession.create(p.emb);
-  const wake = await ort.InferenceSession.create(p.wake);
+  // One thread, no busy-waiting. By default the runtime takes every core for
+  // each pass and spins between passes: ~60% of a core at 4 passes a second,
+  // which made the Mac lag with voice on. One thread does a pass in ~45 ms,
+  // well inside its 250 ms slot, for ~19% of a core (and the silence skip in
+  // feed() leaves most passes out altogether).
+  const sessOpts = {
+    intraOpNumThreads: 1,
+    interOpNumThreads: 1,
+    extra: { session: { intra_op: { allow_spinning: '0' }, inter_op: { allow_spinning: '0' } } },
+  };
+  const mel = await ort.InferenceSession.create(p.mel, sessOpts);
+  const emb = await ort.InferenceSession.create(p.emb, sessOpts);
+  const wake = await ort.InferenceSession.create(p.wake, sessOpts);
   return {
     mel,
     emb,
@@ -407,6 +417,14 @@ function createWakeScorer(opts = {}) {
     // spend a model pass — and do not fire — until the window has elapsed.
     if (now() - lastFireAt < REFRACTORY_MS) {
       return { fired: false, leadIn: null, peak: 0, score: 0 };
+    }
+
+    // Nothing in the window is loud enough to count as a wake word (a wake
+    // under the floor is rejected as "too quiet" anyway), so skip the model:
+    // in a quiet room this skips nearly every pass.
+    if (!weakSingleFrame && run === 0 && peakEnergy(buffer) < minPeak()) {
+      if (learnAmbient) noteAmbient(_rms(step), step);
+      return { fired: false, leadIn: null, peak: 0, score: 0, skipped: true };
     }
 
     scoring = true;

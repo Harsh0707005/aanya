@@ -103,20 +103,43 @@ function spectralParts(size) {
   return parts;
 }
 
+// cos/sin of 2πm/n for m = 0..n-1, per block size. The DFT below needs
+// cos(2πkt/n) for every bin k and sample t; that is entry (k·t mod n) of this
+// table. Computing it with Math.cos/sin inside the double loop cost ~8 million
+// trig calls per 4000-sample step — over a full core with voice on.
+const _twiddleCache = new Map();
+
+function twiddles(n) {
+  let tw = _twiddleCache.get(n);
+  if (tw) return tw;
+  const cos = new Float64Array(n);
+  const sin = new Float64Array(n);
+  for (let m = 0; m < n; m++) {
+    const a = (-2 * Math.PI * m) / n;
+    cos[m] = Math.cos(a);
+    sin[m] = Math.sin(a);
+  }
+  tw = { cos, sin };
+  _twiddleCache.set(n, tw);
+  return tw;
+}
+
 /** |rfft(x)| magnitudes — same bins as numpy.fft.rfft. */
 function rfftAbs(samples) {
   const n = samples.length;
   const nBins = Math.floor(n / 2) + 1;
   const out = new Float64Array(nBins);
+  const { cos, sin } = twiddles(n);
   for (let k = 0; k < nBins; k++) {
     let re = 0;
     let im = 0;
-    const ang = (-2 * Math.PI * k) / n;
+    let idx = 0;
     for (let t = 0; t < n; t++) {
-      const a = ang * t;
       const v = samples[t];
-      re += v * Math.cos(a);
-      im += v * Math.sin(a);
+      re += v * cos[idx];
+      im += v * sin[idx];
+      idx += k;
+      if (idx >= n) idx -= n;
     }
     out[k] = Math.hypot(re, im);
   }

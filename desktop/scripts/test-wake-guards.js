@@ -198,9 +198,11 @@ async function stream(scorer, pcm, opts = {}) {
   const fires = [];
   let bufferPeakAtFire = null;
   let highReject = null;
+  let skipped = 0; // passes left out because the window was under the floor
   for (let i = 0; i + BLOCK <= audio.length; i += BLOCK) {
     const r = await scorer.feed(audio.subarray(i, i + BLOCK));
     if (!r) continue;
+    if (r.skipped) skipped += 1;
     if (r.fired) {
       fires.push(r);
       if (bufferPeakAtFire === null && scorer.buffer) {
@@ -215,7 +217,7 @@ async function stream(scorer, pcm, opts = {}) {
       highReject = { score: r.score, peak: r.peak, floor: scorer.minPeak };
     }
   }
-  return { fires, bufferPeakAtFire, highReject };
+  return { fires, bufferPeakAtFire, highReject, skipped };
 }
 
 function posFile(name) {
@@ -403,11 +405,15 @@ function posFile(name) {
         }) : 'none'} minPeak=${Math.round(scorer.minPeak)}`
       );
       assert.strictEqual(rejected.fires.length, 0, 'sub-floor signal fired against the raised floor');
-      assert.ok(rejected.highReject, 'attenuated wake never scored >= 0.8 — floor was not what blocked it');
-      assert.ok(
-        rejected.highReject.peak < rejected.highReject.floor,
-        `peak ${rejected.highReject.peak} was not under floor ${rejected.highReject.floor}`
-      );
+      // Blocked by the floor either way: scored high and rejected as too
+      // quiet, or never scored because the window was under the floor.
+      assert.ok(rejected.highReject || rejected.skipped > 0, 'the floor was not what blocked the attenuated wake');
+      if (rejected.highReject) {
+        assert.ok(
+          rejected.highReject.peak < rejected.highReject.floor,
+          `peak ${rejected.highReject.peak} was not under floor ${rejected.highReject.floor}`
+        );
+      }
 
       // Same attenuated clip in a quiet room (floor 500) must still be a real wake.
       const quietRoom = createWakeScorer({ sessions, now: clock(0).now });
