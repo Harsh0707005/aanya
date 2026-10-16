@@ -2,7 +2,7 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
-    "1.0.33": {
+    "1.0.34": {
       "date": "2026-10-16",
       "kind": "feature",
       "notes": [
@@ -11,7 +11,14 @@
         "while she works the button stays a send button; to stop something, just tell her",
         "she cleans up anything her background work left running once it's done",
         "results come straight in the chat, with links, instead of a file to open",
-        "open aanya's own browser yourself (file menu or settings) to sign in to sites ahead of time; she uses those logins",
+        "open aanya's own browser yourself (file menu or settings) to sign in to sites ahead of time; she uses those logins"
+      ],
+      "walkthrough": "none"
+    },
+    "1.0.33": {
+      "date": "2026-10-16",
+      "kind": "fix",
+      "notes": [
         "file and folder paths in her replies are links now: click one to open it in finder",
         "a background task's result shows up once, even if you sent her a change while it was running"
       ]
