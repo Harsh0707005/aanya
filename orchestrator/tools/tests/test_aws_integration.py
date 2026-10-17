@@ -10,6 +10,7 @@ import pytest
 
 from orchestrator.tools.aws_integration import (
     _ConfigError,
+    _act_ec2_terminate_instances,
     _aws_integration,
     _list_accounts,
     resolve_session,
@@ -317,3 +318,87 @@ def test_ssm_session_command_without_account_or_profile_has_no_export_prefix():
     assert data["data"]["command"] == (
         "aws ssm start-session --target i-abc123 --region eu-west-1"
     )
+
+
+def test_ec2_terminate_instances_requires_confirm():
+    client = MagicMock()
+    with pytest.raises(_ConfigError, match="confirm=true"):
+        _act_ec2_terminate_instances(client, instance_ids=["i-abc"], confirm=False)
+    client.terminate_instances.assert_not_called()
+
+
+# --- ec2_terminate_instances safety guard -------------------------------------------------------------
+LISTED = "i-0aaaaaaaaaaaaaaa1"
+UNLISTED = "i-0bbbbbbbbbbbbbbb2"
+
+
+def _terminate_client(tagged_listed=True):
+    client = MagicMock()
+    client.describe_instances.return_value = {
+        "Reservations": [{"Instances": [
+            {"InstanceId": LISTED, "Tags": [{"Key": "Project", "Value": "agent-swarm"}] if tagged_listed else []},
+            {"InstanceId": UNLISTED, "Tags": [{"Key": "Project", "Value": "agent-swarm"}]},
+        ]}]
+    }
+    client.terminate_instances.side_effect = lambda InstanceIds: {
+        "TerminatingInstances": [
+            {"InstanceId": i, "CurrentState": {"Name": "shutting-down"}, "PreviousState": {"Name": "running"}}
+            for i in InstanceIds
+        ]
+    }
+    return client
+
+
+def test_terminate_by_filter_or_tags_alone_cannot_kill_anything():
+    client = _terminate_client()
+    # a tag-only / filter-only terminate has no explicit ids: refused, and nothing is described or terminated
+    with pytest.raises(_ConfigError, match="instance_ids"):
+        _act_ec2_terminate_instances(client, confirm=True, required_tags={"Project": "agent-swarm"})
+    with pytest.raises(_ConfigError, match="instance_ids"):
+        _act_ec2_terminate_instances(client, confirm=True, filters={"tag:Project": "agent-swarm"})
+    with pytest.raises(_ConfigError, match="terminate-by-filter is disabled"):
+        _act_ec2_terminate_instances(client, instance_ids=[LISTED], confirm=True, filters={"tag:Project": "agent-swarm"})
+    client.terminate_instances.assert_not_called()
+    client.describe_instances.assert_not_called()
+
+
+def test_terminate_never_expands_beyond_the_listed_ids():
+    client = _terminate_client()
+    # UNLISTED matches the same tags but was not named: only LISTED is terminated
+    out = _act_ec2_terminate_instances(client, instance_ids=[LISTED], confirm=True, required_tags={"Project": "agent-swarm"})
+    client.terminate_instances.assert_called_once_with(InstanceIds=[LISTED])
+    assert [i["id"] for i in out["instances"]] == [LISTED]
+
+
+def test_terminate_refuses_non_id_entries_with_a_clear_message(caplog):
+    client = _terminate_client()
+    with caplog.at_level("WARNING"):
+        with pytest.raises(_ConfigError) as exc:
+            _act_ec2_terminate_instances(client, instance_ids=[LISTED, "msp-server", "i-*"], confirm=True)
+    assert "msp-server" in str(exc.value) and "i-*" in str(exc.value) and LISTED not in str(exc.value).split("[")[-1]
+    assert "REFUSED" in caplog.text and "msp-server" in caplog.text
+    client.terminate_instances.assert_not_called()
+
+
+def test_terminate_refuses_listed_id_that_fails_required_tags_and_terminates_nothing():
+    client = _terminate_client(tagged_listed=False)
+    with pytest.raises(_ConfigError, match=LISTED) as exc:
+        _act_ec2_terminate_instances(client, instance_ids=[LISTED], confirm=True, required_tags={"Project": "agent-swarm"})
+    assert "nothing was terminated" in str(exc.value)
+    client.terminate_instances.assert_not_called()
+
+
+def test_terminate_happy_path_with_explicit_ids_and_confirm():
+    client = _terminate_client()
+    out = _act_ec2_terminate_instances(client, instance_ids=[LISTED, UNLISTED], confirm="true")
+    client.terminate_instances.assert_called_once_with(InstanceIds=[LISTED, UNLISTED])
+    assert {i["id"] for i in out["instances"]} == {LISTED, UNLISTED}
+    assert all(i["current_state"] == "shutting-down" for i in out["instances"])
+
+
+def test_terminate_flags_api_reporting_unrequested_ids():
+    client = _terminate_client()
+    client.terminate_instances.side_effect = None
+    client.terminate_instances.return_value = {"TerminatingInstances": [{"InstanceId": LISTED}, {"InstanceId": UNLISTED}]}
+    with pytest.raises(_ConfigError, match=UNLISTED):
+        _act_ec2_terminate_instances(client, instance_ids=[LISTED], confirm=True)

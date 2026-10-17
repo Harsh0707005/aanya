@@ -54,6 +54,7 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import logging
 import os
 import random
 import re
@@ -68,6 +69,8 @@ from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, 
 
 from .base import Tool
 from .registry import register
+
+_log = logging.getLogger(__name__)
 
 _DEFAULT_FALLBACK_REGION = "us-east-1"
 # Actions safe to default to a fallback region when none is configured
@@ -540,11 +543,68 @@ def _act_ec2_stop_instances(client: Any, *, instance_ids: Any = None, force: Any
     }
 
 
-def _act_ec2_terminate_instances(client: Any, *, instance_ids: Any = None, **_: Any) -> dict:
+_INSTANCE_ID_RE = re.compile(r"^i-[0-9a-f]{8,17}$")
+
+
+def _refuse_terminate(message: str, **context: Any) -> None:
+    """Log and raise a refusal. Termination is irreversible, so every refusal is recorded."""
+    _log.warning("ec2_terminate_instances REFUSED: %s %s", message, context or "")
+    raise _ConfigError(f"ec2_terminate_instances refused: {message}")
+
+
+def _act_ec2_terminate_instances(
+    client: Any,
+    *,
+    instance_ids: Any = None,
+    confirm: Any = None,
+    required_tags: Any = None,
+    filters: Any = None,
+    **_: Any,
+) -> dict:
+    """Terminate EXACTLY the instances the caller names. Safety guard (an unconfirmed, scope-derived terminate once
+    killed an unrelated instance):
+
+    * ``instance_ids`` must be an explicit, non-empty list of literal ids (``i-...``); names, tag values, wildcards
+      and anything else are refused, and nothing is derived from filters / describe output / tags.
+    * ``filters`` is not accepted here at all (terminate-by-filter is disabled).
+    * ``confirm=true`` is required.
+    * ``required_tags`` can only NARROW: if any listed id lacks the tags, the whole call is refused and nothing is
+      terminated; it never adds ids.
+    """
     ids = _as_list(instance_ids)
     if not ids:
-        raise _ConfigError("instance_ids (non-empty list) is required for ec2_terminate_instances.")
-    resp = call_with_retries(client.terminate_instances, InstanceIds=ids)
+        _refuse_terminate("instance_ids (non-empty list of explicit instance ids) is required; "
+                          "terminating by filter, tag or name is not supported")
+    if _as_dict(filters):
+        _refuse_terminate("terminate-by-filter is disabled; pass explicit instance_ids only", filters=_as_dict(filters))
+    if not _as_bool(confirm):
+        _refuse_terminate("confirm=true is required (refusing unconfirmed terminate)", instance_ids=ids)
+    requested = list(dict.fromkeys(str(i).strip() for i in ids))
+    malformed = [i for i in requested if not _INSTANCE_ID_RE.match(i)]
+    if malformed:
+        _refuse_terminate(f"not explicit instance ids (names, tags and wildcards are not accepted): {malformed}",
+                          instance_ids=requested)
+    tag_scope = _as_dict(required_tags) or {}
+    if tag_scope:
+        desc = call_with_retries(client.describe_instances, InstanceIds=requested)
+        matching: set[str] = set()
+        for reservation in desc.get("Reservations", []):
+            for inst in reservation.get("Instances", []):
+                tags = {t.get("Key"): t.get("Value") for t in (inst.get("Tags") or [])}
+                if all(tags.get(k) == v for k, v in tag_scope.items()):
+                    matching.add(inst["InstanceId"])
+        not_matching = [i for i in requested if i not in matching]
+        if not_matching:
+            _refuse_terminate(f"instances do not match required_tags {tag_scope}: {not_matching}; nothing was terminated",
+                              instance_ids=requested)
+    resp = call_with_retries(client.terminate_instances, InstanceIds=requested)
+    reported = [c.get("InstanceId") for c in resp.get("TerminatingInstances", [])]
+    stray = [i for i in reported if i not in requested]
+    if stray:
+        # cannot be undone, but must never be silent
+        _log.error("ec2_terminate_instances: API reported termination of ids NOT requested: %s (requested %s)", stray, requested)
+        raise _ConfigError(f"ec2_terminate_instances: the API reported terminating ids that were not in instance_ids: {stray}")
+    _log.info("ec2_terminate_instances terminated %s", requested)
     return {
         "instances": [
             {
@@ -1565,6 +1625,8 @@ def _aws_integration(
     instance_ids: Any = None,
     filters: Any = None,
     force: Any = None,
+    confirm: Any = None,
+    required_tags: Any = None,
     ami_id: str | None = None,
     instance_type: str | None = None,
     key_name: str | None = None,
@@ -1663,6 +1725,8 @@ def _aws_integration(
                 instance_ids=instance_ids,
                 filters=filters,
                 force=force,
+                confirm=confirm,
+                required_tags=required_tags,
                 ami_id=ami_id,
                 instance_type=instance_type,
                 key_name=key_name,
@@ -1810,6 +1874,17 @@ register(
                 "force": {
                     "type": "boolean",
                     "description": "Optional force flag for ec2_stop_instances.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Required true for ec2_terminate_instances; refuses otherwise.",
+                },
+                "required_tags": {
+                    "type": "object",
+                    "description": (
+                        "Optional key->value tag scope for ec2_terminate_instances; only instances "
+                        "matching all tags are terminated (e.g. {Project: agent-swarm, ManagedBy: aanya-swarm})."
+                    ),
                 },
                 "ami_id": {"type": "string", "description": "AMI id for ec2_create_instance (required)."},
                 "instance_type": {"type": "string", "description": "EC2 instance type for ec2_create_instance (required), e.g. 't3.micro'."},
