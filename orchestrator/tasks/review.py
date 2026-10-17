@@ -63,6 +63,19 @@ def review(request: str, result: str) -> tuple[str, str, str]:
         return "ok", "", ""
 
 
+def _keep_report(answer: str, result: str) -> str:
+    """The recheck is asked for the full final answer, but often replies only
+    about the concern. A reply much shorter than the original is that note:
+    show it, then the original result, so the work isn't lost."""
+    answer = (answer or "").strip()
+    if not answer or answer == "(cancelled)":
+        return result
+    original = (result or "").strip()
+    if original and len(answer) < 0.5 * len(original):
+        return f"{answer}\n\n---\n\n{original}"
+    return answer
+
+
 def adjudicate(
     request: str,
     result: str,
@@ -101,10 +114,11 @@ def adjudicate(
         }
         if conversation_id is not None:
             run_kwargs["conversation_id"] = conversation_id
-        return core_run(
+        answer = core_run(
             prompt,
             **run_kwargs,
         )
+        return _keep_report(answer, result)
     except Exception as exc:
         print(f"[review] warning: adjudication failed: {exc}", file=sys.stderr)
         return result

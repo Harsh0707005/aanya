@@ -1150,7 +1150,22 @@ def _run_task_body(
 
             _registry.add_activity(task.id, "independent review in progress...")
             _emit("reviewing", task)  # visible + spoken: the reviewer is now checking this
-            verdict, severity, note = review(task.request, result)
+            # What the person said after this task started can override its
+            # brief (they approved something it was told not to touch, or
+            # said they're away); the reviewer must judge against that.
+            brief = task.request
+            try:
+                from ..memory import history as _history
+
+                later = _history.user_messages_since(
+                    conversation_id, float(getattr(task, "started_at", 0) or getattr(task, "created_at", 0) or 0))
+                if later:
+                    brief += ("\n\nWhat the person said in the conversation after this task started "
+                              "(it overrides the brief where they conflict):\n"
+                              + "\n".join(f"- {q.strip()[:600]}" for q in later))
+            except Exception:
+                pass
+            verdict, severity, note = review(brief, result)
             rechecked = False
             # Severe concern -> hand it back to aanya (developer answering a
             # reviewer) to fix or push back before the user hears the result.
@@ -1165,7 +1180,7 @@ def _run_task_body(
                 # lookup reads only the newest one, so collect them first.
                 made = _worker_attachments(source, conversation_id)
                 result = adjudicate(
-                    task.request, result, note, source=source,
+                    brief, result, note, source=source,
                     conversation_id=conversation_id,
                 )
                 rechecked = True

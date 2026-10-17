@@ -61,6 +61,12 @@ cancel_task, and say why.
 - A worker that is progressing: leave it alone. Do not micromanage, do not \
 restate its instructions, and do not redo finished work.
 - Workers that need the one shared browser must not run at the same time.
+- A brief you write is all the worker knows. Carry the user's standing \
+instructions into it (budget, what must not be touched, that they are away \
+and want decisions made without asking them), including what they said after \
+the request. Do not add constraints they did not set, and do not forbid \
+something without saying what to use instead, or the worker is left stuck \
+waiting for the user.
 
 When nothing needs to change, make no tool calls and reply "on track". \
 Otherwise reply with one line saying what you decided.
@@ -83,6 +89,7 @@ class Mission:
     last_signature: str = ""
     last_review_at: float = field(default_factory=time.monotonic)
     decisions: list[str] = field(default_factory=list)
+    started: float = field(default_factory=time.time)
 
 
 def enabled() -> bool:
@@ -211,6 +218,16 @@ def _snapshot(m: Mission, tasks) -> str:
             lines.append(f"  result: {str(t.result)[:1500]}")
         if t.error:
             lines.append(f"  error: {str(t.error)[:600]}")
+    try:
+        from ..memory import history
+
+        later = [q for q in history.user_messages_since(m.conversation_id, m.started - 5, limit=8)
+                 if q.strip() != m.request.strip()]
+    except Exception:
+        later = []
+    if later:
+        lines.append("\nWhat the user said after the request (overrides it where they conflict):")
+        lines += [f"  - {q.strip()[:500]}" for q in later]
     if m.decisions:
         lines.append("\nYour earlier decisions this mission:")
         lines += [f"  - {d}" for d in m.decisions[-6:]]

@@ -132,6 +132,34 @@ def turns_for_conversation(conversation_id: str) -> list[Message]:
     )
 
 
+def user_messages_since(conversation_id: str | None, since: float = 0.0, limit: int = 10) -> list[str]:
+    """What the person themselves said in a conversation after `since`
+    (epoch seconds), oldest first, newest `limit` kept. Background-task and
+    schedule rows are left out: those are aanya's own work, not the person.
+    Used to carry standing instructions given mid-work ("I'm away, decide
+    yourself", "delete that server") to workers, reviewers and the supervisor."""
+    if not conversation_id:
+        return []
+    from .. import conversations as conv
+
+    out = []
+    for ex in conv.conversation_exchanges(conversation_id):
+        src = str(ex.get("source") or "")
+        if src.split(":", 1)[0] in ("task", "schedule", "watcher", "ephemeral"):
+            continue
+        created = ex.get("created_at")
+        try:
+            ts = created.timestamp() if created is not None else 0.0
+        except Exception:
+            ts = 0.0
+        if ts <= since:
+            continue
+        q = (ex.get("query") or "").strip()
+        if q:
+            out.append(q)
+    return out[-limit:]
+
+
 _WORK_LOOKBACK_HOURS = 24
 _WORK_LIMIT = 5
 

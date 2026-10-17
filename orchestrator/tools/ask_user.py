@@ -84,7 +84,10 @@ def _ask_user(question: str = "", options=None, kind: str = "choice", header: st
             return ("Not asked: a question is already waiting for their answer here. Don't stack "
                     "another; decide the rest yourself with sensible defaults, or wait for that answer.")
         # Is it needed at all, given what she already knows?
-        ask, instead = user_input.needs_person(payload, conversation_id)
+        # A worker that asks then waits for a person, often far longer than this
+        # check, so give the check room before it lets the question through.
+        ask, instead = user_input.needs_person(payload, conversation_id,
+                                               timeout_s=30.0 if worker else 8.0)
         if not ask:
             return (f"Not asked — you don't need to: go with {instead}. Carry on, and mention the "
                     "choice in a few words so they can correct you.")

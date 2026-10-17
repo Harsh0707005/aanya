@@ -625,6 +625,14 @@ def _context_for(question: str, conversation_id: str | None) -> str:
                 lines.append(f"{getattr(m, 'role', '')}: {text[:400]}")
         if lines:
             parts.append("Recent conversation:\n" + "\n".join(lines))
+        # Finished-task notes can fill that window; what the person said
+        # themselves (e.g. "I'm away, decide yourself") must still be seen.
+        shown = " ".join(lines)
+        earlier = [q.strip().replace("\n", " ")[:400]
+                   for q in history.user_messages_since(conversation_id, 0.0, limit=10)
+                   if q.strip().replace("\n", " ")[:120] not in shown] if conversation_id else []
+        if earlier:
+            parts.append("Earlier, the person said:\n" + "\n".join(f"- {q}" for q in earlier))
     except Exception:
         pass
     try:
