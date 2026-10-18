@@ -32,7 +32,9 @@ from orchestrator.providers.base import Response
         ("have Claude answer whether this is right", "claude"),
         ("ASK DEEPSEEK: what's the weather", "deepseek"),
         ("ask gemini for this: what is 2+2", "gemini"),
-        ("use google for this please", "gemini"),
+        ("answer this with gemini", "gemini"),
+        ("ask gemini what the capital of france is", "gemini"),
+        ("have grok handle it", "grok"),
     ],
 )
 def test_detect_explicit_routing_phrases(text, expected):
@@ -49,6 +51,17 @@ def test_detect_explicit_routing_phrases(text, expected):
         "use claude code to fix the bug",  # coding agent, not model routing
         "ask claude code to refactor this",
         "tell me about deepseek the company",
+        # The name followed by a product word is about that product, not a
+        # request to answer with the model (the real case that misrouted).
+        "then if it does not work, use Grok web search. If that does not work, use SERP API",
+        "use the openai api to transcribe",
+        "use gemini api for embeddings",
+        "use openai's key",
+        "use grok-imagine for the video",
+        # Common words that are also aliases never reroute.
+        "use google for this please",
+        "use google to search flights",
+        "post it on x",
         "",
     ],
 )

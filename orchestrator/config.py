@@ -57,32 +57,79 @@ def _provider_name_alternation() -> str:
     return "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
 
 
+# Aliases that are ordinary words or other products ("use google to search",
+# "post it on x") — they still resolve when named directly, but a sentence that
+# merely contains them never switches the model.
+_NOT_FOR_ROUTING = frozenset({"google", "x"})
+
+# What may follow the provider's name for the phrase to mean "answer with this
+# model": the end of the clause, "for this/that", "instead", "to <verb>", ... A
+# following noun ("use Grok web search", "use the Gemini API", "ask Claude
+# Code", "use OpenAI's key") means the user is talking ABOUT a product of that
+# company, so the turn is not rerouted.
+_ROUTE_TAIL = (
+    r"(?=\s*(?:$|[.,;:!?)]|for\s+(?:this|that|it|me|now)\b|instead\b|here\b|now\b"
+    r"|please\b|to\s+(?!the\b|a\b|an\b|my\b|your\b|its\b)\w+|and\s+(?:tell|answer|reply|say)\b))"
+)
+
+
+def _routing_alternation() -> str:
+    names = (set(_PROVIDERS) | set(_PROVIDER_ALIASES)) - _NOT_FOR_ROUTING
+    return "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+
+
 def detect_provider_override(text: str) -> str | None:
     """Return a registry provider key if the user explicitly asked to route
     this turn to a different model, else None.
 
-    Only fires on explicit routing phrases (ask/use/get/… <provider>) — never
-    on mere mentions. Does not modify env or any persistent config.
+    Only fires on explicit routing phrases ("ask grok", "use gemini for this",
+    "answer with claude") where the name stands alone as the model — never on a
+    mention, and never when the name is followed by a product word ("use Grok
+    web search", "the OpenAI API"). Does not modify env or any persistent config.
     """
     if not text:
         return None
-    alt = _provider_name_alternation()
-    # (?!\s*code) keeps "use claude code" / "ask claude code" from stealing
-    # the coding-agent request for the Claude *model* provider.
+    alt = _routing_alternation()
+    name = rf"(?P<name>{alt})\b(?!'s|’s|-)"
     patterns = [
-        rf"\bask\s+(?P<name>{alt})\b(?!\s*code)",
-        rf"\buse\s+(?P<name>{alt})\b(?!\s*code)",
-        rf"\bget\s+(?P<name>{alt})\s+to\b",
-        rf"\b(?P<name>{alt})\s+for\s+this\b",
-        rf"\b(?P<name>{alt})\s+answer(?:s)?\s+this\b",
-        rf"\brun\s+(?:this\s+)?with\s+(?P<name>{alt})\b",
-        rf"\bhave\s+(?P<name>{alt})\s+(?:handle|answer)\b",
+        rf"\b(?:ask|use|try|switch\s+to)\s+{name}{_ROUTE_TAIL}",
+        rf"\bask\s+{name}\s+(?:what|how|why|who|when|where|which|whether|if|about|is|are|can|could|should|would|does|do)\b",
+        rf"\bget\s+{name}\s+to\s+\w+",
+        rf"\b(?:answer|reply|respond|run\s+(?:this\s+)?)\s*(?:this\s+)?(?:with|using|via)\s+{name}{_ROUTE_TAIL}",
+        rf"\bhave\s+{name}\s+(?:handle|answer|do)\b",
+        rf"^\s*{name}\s*[,:]",
+        rf"\b{name}\s+(?:for\s+this|answers?\s+this)\b",
     ]
     for pat in patterns:
         m = re.search(pat, text, flags=re.IGNORECASE)
         if m:
             return resolve_provider_name(m.group("name"))
     return None
+
+
+def provider_key(provider) -> str | None:
+    """The registry key of a loaded provider instance (or None for a stand-in)."""
+    for key, cls in _PROVIDERS.items():
+        if type(provider) is cls:
+            return key
+    return None
+
+
+def default_provider_key() -> str:
+    return resolve_provider_name(os.environ.get("MODEL_PROVIDER", "claude")) or "claude"
+
+
+def fallback_providers(exclude: set[str] | frozenset = frozenset()):
+    """Configured providers to try when one fails: the default first, then the
+    rest in registry order. Unconfigured ones (no API key) are skipped."""
+    order = [default_provider_key()] + [k for k in _PROVIDERS if k != default_provider_key()]
+    for key in order:
+        if key in exclude:
+            continue
+        try:
+            yield key, load_provider(key)
+        except Exception:
+            continue
 
 
 def load_provider(name: str | None = None) -> ModelProvider:

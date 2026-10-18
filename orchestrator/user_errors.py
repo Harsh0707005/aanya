@@ -81,3 +81,24 @@ def for_caller(exc_or_text, plain: str | None = None, *, user_id=_UNSET, where: 
     if where:
         print(f"[server] {where}: {detail}", file=sys.stderr, flush=True)
     return plain or _classify(detail)
+
+
+def meta_for_caller(exc: BaseException, *, user_id=_UNSET) -> dict:
+    """Extra fields for an error event, so a client never has to guess what kind
+    of failure it was from the wording. A model provider refusing the call is
+    kind "provider" (with which provider and why); the raw detail is included
+    only for callers who see details. Never claims an auth problem: aanya's own
+    sign-in failures are HTTP 401s, not error events."""
+    try:
+        from . import provider_errors
+
+        if isinstance(exc, provider_errors.ProviderUnavailable):
+            meta = {"kind": "provider", "provider": exc.provider, "reason": exc.reason}
+            if shows_details(user_id):
+                meta["detail"] = exc.detail
+            return meta
+        if provider_errors.classify(exc):
+            return {"kind": "provider", "reason": provider_errors.classify(exc)}
+    except Exception:
+        pass
+    return {"kind": "error"}

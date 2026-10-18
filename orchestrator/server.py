@@ -1382,6 +1382,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
 
                         # Computed here, where the caller's identity is bound.
                         result["error"] = user_errors.for_caller(exc)
+                        result["error_meta"] = user_errors.meta_for_caller(exc)
                     finally:
                         # Decrement here (inside the worker), NOT in the SSE
                         # generator — the generator is abandoned when the
@@ -1440,7 +1441,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                                 except Exception:
                                     pass
                         if "error" in result:
-                            yield _sse({"type": "error", "error": result["error"]})
+                            yield _sse({"type": "error", "error": result["error"], **result.get("error_meta", {})})
                             _persist_stream_trace(exchange_id, session)
                             break
                         # A send_file call this turn is already merged onto the

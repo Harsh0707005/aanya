@@ -251,6 +251,7 @@
     transcribe: "Couldn't catch that · try again",
     speak: "Couldn't say the answer out loud",
     ask: 'Something went wrong · try again',
+    model: 'AI model unavailable · try again later',
   };
 
   /** The HTTP status a voice error carries, from .status or its message. */
@@ -258,7 +259,10 @@
     if (!err) return null;
     const direct = Number(err.status || err.statusCode);
     if (Number.isFinite(direct) && direct >= 100 && direct < 600) return direct;
-    const m = String(err.message || err || '').match(/(?:^|[\s/(:])([1-5]\d\d)(?=[\s:)]|$)/);
+    // Only a status from aanya's own routes ("/ask 401: ...", "brain returned
+    // 401"): a code inside a model provider's error text ("Error code: 403 -
+    // {...credits...}") is the AI service's problem, not the person's sign-in.
+    const m = String(err.message || err || '').match(/(?:\/[a-z][\w/-]*\s+|returned\s+)([1-5]\d\d)(?=[\s:)]|$)/i);
     return m ? Number(m[1]) : null;
   }
 
@@ -279,6 +283,10 @@
   function friendlyError(step, err) {
     const e = typeof err === 'number' ? { status: err } : err;
     if (e && (e.code === 'AUTH')) return ERROR_TEXT.signedOut;
+    if (e && (e.kind === 'provider'
+      || /used all available credits|spending limit|insufficient.*(credit|balance)|aanya couldn.t get an answer/i.test(String(e.message || '')))) {
+      return ERROR_TEXT.model;
+    }
     const status = errorStatus(e);
     if (status === 401 || status === 403) return ERROR_TEXT.signedOut;
     if (status === 429) return ERROR_TEXT.busy;

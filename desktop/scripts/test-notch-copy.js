@@ -266,6 +266,11 @@ function testFriendlyErrors() {
   assert.strictEqual(F('transcribe', new Error('/transcribe 500: boom')), C.ERROR_TEXT.transcribe);
   assert.strictEqual(F('speak', 500), C.ERROR_TEXT.speak);
   assert.strictEqual(F('ask', new Error('brain error')), C.ERROR_TEXT.ask);
+  // A model provider's own 403 (out of credits) is not a sign-out.
+  const credits = new Error("Error code: 403 - {'code': 'permission-denied', 'error': 'Your team has either used all available credits or reached its monthly spending limit.'}");
+  assert.strictEqual(F('ask', credits), C.ERROR_TEXT.model);
+  assert.strictEqual(F('ask', new Error("Error code: 403 - {'error': 'forbidden'}")), C.ERROR_TEXT.ask);
+  assert.strictEqual(F('ask', new Error('brain returned 401')), C.ERROR_TEXT.signedOut);
   pass('friendlyError: every voice failure becomes a short plain line, never a status code or stack');
 }
 

@@ -217,9 +217,15 @@
     const s = String(raw || '').trim();
     if (!s) return generic;
     if (FRIENDLY_ERROR_RE.test(s)) return s;
-    if (/\b429\b|rate.?limit|resource_exhausted|\bquota\b|too many requests|overloaded|insufficient.*(credit|balance)/i.test(s))
+    // A model provider out of credits / over its spending limit is the AI
+    // service's problem, never the person's sign-in.
+    if (/used all available credits|spending limit|insufficient.*(credit|balance)|prepayment credits|insufficient_quota|payment required|billing/i.test(s))
+      return 'aanya couldn’t get an answer: the AI model is out of credits right now.';
+    if (/\b429\b|rate.?limit|resource_exhausted|\bquota\b|too many requests|overloaded/i.test(s))
       return 'aanya is busy right now — please try again in a little while.';
-    if (/\b401\b|\b403\b|unauthorized|sign-in expired/i.test(s))
+    // Sign-in is decided by aanya's own HTTP status (401), never guessed from an
+    // error's wording: a "403" inside a model provider's error is not about you.
+    if (/sign-in expired/i.test(s))
       return 'Your sign-in expired. Please sign in again.';
     if (/failed to fetch|load failed|networkerror|network error|err_|econnrefused|enotfound|eai_again|getaddrinfo|socket hang up|fetch failed|aborted/i.test(s))
       return 'Couldn’t reach aanya right now — please try again in a moment.';

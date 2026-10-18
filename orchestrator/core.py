@@ -629,6 +629,33 @@ def _complete_with_retry(provider, messages, tools, system, cancel_event=None, *
                 time.sleep(delay)
 
 
+
+def _switch_provider_after_failure(exc, provider, tried: list[str]):
+    """When the model provider itself refuses the call (out of credits, key
+    rejected, model gone, still down after retries), hand the run to the next
+    configured provider instead of failing the person's turn. Returns
+    (provider, provider_name), or None for an error that isn't the provider's
+    (re-raised unchanged). When no provider is left, raises ProviderUnavailable
+    so the caller is told which model failed and why, not a raw API error."""
+    from . import provider_errors
+    from .config import fallback_providers, provider_key
+
+    reason = provider_errors.classify(exc)
+    if reason is None:
+        return None
+    key = provider_key(provider)
+    if key is None:  # a test stand-in: nothing sensible to fall back to
+        return None
+    if key not in tried:
+        tried.append(key)
+    detail = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:300]
+    for alt_key, alt in fallback_providers(exclude=set(tried)):
+        _status(f"{provider_errors.display_name(key)} failed ({reason}: {detail[:120]}); "
+                f"continuing with {provider_errors.display_name(alt_key)}")
+        return alt, type(alt).__name__
+    first = tried[0]
+    raise provider_errors.ProviderUnavailable(first, reason, detail, tried) from exc
+
 def _is_worker_source(source) -> bool:
     """Whether this run is a background worker (dispatched by the manager, a
     schedule, or a watcher) rather than the user-facing loop."""
@@ -1410,6 +1437,7 @@ def _run_loop(
     breaker = _LoopBreaker()
     looping = False
     empty_replies = 0
+    providers_tried: list[str] = []
     failure_head = ""  # set when the run stops early for a reason other than the cap
     tools = None
     tools_key = None
@@ -1465,10 +1493,18 @@ def _run_loop(
             _status(f"context large — cleared {_cleared} older tool results")
         _status(f"thinking ({provider_name})...")
         _m0 = time.monotonic()
-        response = _complete_with_retry(
-            provider, messages, tools, system, cancel_event,
-            patient=_is_worker_source(source),
-        )
+        while True:
+            try:
+                response = _complete_with_retry(
+                    provider, messages, tools, system, cancel_event,
+                    patient=_is_worker_source(source),
+                )
+                break
+            except Exception as exc:
+                switched = _switch_provider_after_failure(exc, provider, providers_tried)
+                if switched is None:
+                    raise
+                provider, provider_name = switched
         if response is None:  # cancelled while waiting out an outage
             return "(cancelled)"
         last_model = response.model

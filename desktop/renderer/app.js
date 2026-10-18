@@ -3302,7 +3302,10 @@
       updateSendEnabled();
       if (failedBeforeAnswer && asst && asst._answerEl) {
         const msg = event.error || 'Error';
-        asst._answerEl.innerHTML = errorBubbleHtml(humanizeClient(msg), { detail: msg });
+        // kind "provider": the server already wrote a sentence naming which AI
+        // model failed and why; show it as is, with the raw detail underneath.
+        const shown = event.kind === 'provider' ? msg : humanizeClient(msg);
+        asst._answerEl.innerHTML = errorBubbleHtml(shown, { detail: event.detail || msg });
       }
       finishThoughts(asst, true);
       if (event.status === 401) showBanner('auth', 'Your sign-in expired. Please sign in again.', 'OK');
