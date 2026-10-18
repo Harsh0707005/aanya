@@ -181,6 +181,7 @@
       ((st.missing && st.missing.length) ? '' : (st.warnings || []).map(function (w) { return '<p class="ln-warn">' + esc(w) + '</p>'; }).join(''));
     if (busy) {
       var label = st.phase === 'recording' ? 'Recording' : (st.phase === 'starting' ? 'Starting…' : 'Stopping…');
+      if (st.extend) label = (st.phase === 'recording' ? 'Re-teaching' : label) + ' · adding to an earlier lesson';
       els.live.innerHTML =
         '<div class="ln-card ln-rec">' +
           '<div class="ln-rec-row"><span class="ln-dot" aria-hidden="true"></span>' +
@@ -276,10 +277,17 @@
     var more = s.status === 'learned'
       ? '<button type="button" class="ln-linkbtn" data-act="toggle" data-id="' + s.id + '">' + (open ? 'Hide details' : 'Show what she learned') + '</button>'
       : '';
+    // Re-teach: record more and merge it into THIS session (newest wins on
+    // overlap). Disabled while any recording is in flight.
+    var recBusy = state.live && ['starting', 'recording', 'stopping', 'uploading'].indexOf(state.live.phase) >= 0;
+    var extend = s.status === 'learned'
+      ? '<button type="button" class="ln-linkbtn" data-act="extend" data-id="' + s.id + '"' + (recBusy ? ' disabled' : '') +
+        ' title="Show her more and fold it into this lesson">Re-teach / add to this</button>'
+      : '';
     return '<article class="ln-card ln-session">' +
       '<div class="ln-session-head"><div class="ln-session-title">' + esc(s.title || s.topic || 'Untitled session') + '</div>' + pill + '</div>' +
       (sub ? '<div class="ln-muted">' + esc(sub) + '</div>' : '') + body +
-      '<div class="ln-actions">' + more + del + '</div></article>';
+      '<div class="ln-actions">' + more + extend + del + '</div></article>';
   }
 
   function renderList() {
@@ -360,6 +368,11 @@
       if (window.aanya && window.aanya.learnStart) window.aanya.learnStart({ openSettings: key }).catch(function () {});
     }
     else if (act === 'stop') { if (window.aanya && window.aanya.learnStop) window.aanya.learnStop().catch(function () {}); }
+    else if (act === 'extend') {
+      var row = state.sessions.find(function (x) { return x.id === id; });
+      var topic = row ? (row.title || row.topic || '') : '';
+      if (window.aanya && window.aanya.learnStart) window.aanya.learnStart({ topic: topic, extend: id }).catch(function () {});
+    }
     else if (act === 'toggle') {
       state.expanded[id] = !state.expanded[id];
       var row = state.sessions.find(function (s) { return s.id === id; });

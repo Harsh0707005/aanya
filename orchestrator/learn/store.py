@@ -50,7 +50,7 @@ _SCHEMA_LOCK_KEY = 727001
 
 _COLS = ("id", "topic", "title", "status", "stage", "error", "summary", "knowledge",
          "duration_ms", "event_count", "device", "created_at", "updated_at",
-         "worker_pid", "worker_host")
+         "worker_pid", "worker_host", "extends_session_id")
 
 INTERRUPTED = "Interrupted — try again"
 
@@ -157,6 +157,10 @@ def _connect():
                         # restart can tell a live job from an orphan.
                         cur.execute("ALTER TABLE learn_sessions ADD COLUMN IF NOT EXISTS worker_pid INTEGER")
                         cur.execute("ALTER TABLE learn_sessions ADD COLUMN IF NOT EXISTS worker_host TEXT")
+                        # A re-teach ("extend") uploads a NEW recording as a child row
+                        # that is folded into its parent, then deleted; children are
+                        # never listed on their own.
+                        cur.execute("ALTER TABLE learn_sessions ADD COLUMN IF NOT EXISTS extends_session_id INTEGER")
                     conn.commit()
                     _schema_ready = True
                 except Exception as exc:
@@ -180,17 +184,19 @@ def _row(r) -> dict:
     return d
 
 
-def create(topic: str, *, duration_ms: int = 0, event_count: int = 0, device: str = "") -> int | None:
+def create(topic: str, *, duration_ms: int = 0, event_count: int = 0, device: str = "",
+           extends_session_id: int | None = None) -> int | None:
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO learn_sessions (topic, title, duration_ms, event_count, device, user_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                "INSERT INTO learn_sessions (topic, title, duration_ms, event_count, device, "
+                "user_id, extends_session_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 ((topic or "")[:200], (topic or "")[:200], int(duration_ms or 0), int(event_count or 0),
-                 (device or "")[:120], user_scope.stamp_user_id()),
+                 (device or "")[:120], user_scope.stamp_user_id(),
+                 int(extends_session_id) if extends_session_id else None),
             )
             new_id = cur.fetchone()[0]
         conn.commit()
@@ -260,6 +266,7 @@ def list_sessions(limit: int = 50) -> list[dict]:
         clause, params = user_scope.scope_clause()
         with conn.cursor() as cur:
             cur.execute(f"SELECT {', '.join(_COLS)} FROM learn_sessions WHERE {clause} "
+                        "AND extends_session_id IS NULL "
                         "ORDER BY id DESC LIMIT %s", (*params, max(1, min(200, int(limit)))))
             rows = cur.fetchall()
         return [_row(r) for r in rows]

@@ -25,6 +25,8 @@ def _cosine(q: np.ndarray, qn: float, embedding) -> float:
     if not embedding:
         return 0.0
     v = np.asarray(embedding, dtype=np.float32)
+    if v.shape != q.shape:
+        return 0.0  # embedding from a different model — not comparable
     vn = float(np.linalg.norm(v))
     if vn == 0:
         return 0.0

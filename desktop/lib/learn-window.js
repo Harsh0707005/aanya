@@ -5,7 +5,7 @@
  * always-on-top recording pill, the shortcut and the IPC channels.
  *
  *   ⌘⇧L                       start / stop teaching
- *   IPC learn:start {topic}   learn:stop   learn:status
+ *   IPC learn:start {topic} | {topic, extend: <sessionId>}   learn:stop   learn:status
  *   IPC learn:start {openSettings: key}   open the System Settings pane for a
  *                             missing permission (see PERMISSIONS in learn-mode;
  *                             carried on learn:start because the preload has no
@@ -155,7 +155,7 @@ function installLearnMode({
 
   ipcMain.handle('learn:start', async (_e, payload) => {
     if (payload && payload.openSettings) return openSettings(payload.openSettings);
-    return controller.start({ topic: payload && payload.topic });
+    return controller.start({ topic: payload && payload.topic, extend: payload && payload.extend });
   });
   ipcMain.handle('learn:open-settings', async (_e, payload) => openSettings(payload && payload.key));
   ipcMain.handle('learn:stop', async () => controller.stop());

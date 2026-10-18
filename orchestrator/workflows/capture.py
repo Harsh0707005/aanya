@@ -99,12 +99,16 @@ def _save_if_reusable(parsed: dict, exchange_id: int) -> None:
     if emb is None:
         return  # no OPENAI_API_KEY — nothing to match against later anyway
 
-    for existing in store.all_workflows():
-        existing_emb = existing.get("description_embedding")
-        if existing_emb and rules.cosine(emb, existing_emb) >= _DEDUP_SIMILARITY:
-            print(f"[workflows] capture: too similar to existing #{existing['id']}, skipping",
-                  file=sys.stderr)
-            return
+    # Consolidate instead of fragment: if this is the same procedure as one
+    # already saved (shared target site/app lowers the bar — see
+    # rules.redundant_workflow), REPLACE it so the newest teaching wins,
+    # rather than skipping (which left a stale version in place) or piling on
+    # a near-duplicate. Exclude anything from this same exchange so a task
+    # that legitimately has two distinct procedures keeps both.
+    dup = rules.redundant_workflow(
+        emb, f"{title} {description}", store.all_workflows(),
+        exclude_source_exchange_id=exchange_id,
+    )
 
     mode, _note = rules.classify_mode(parsed.get("mode", "guided"), steps)
     new_id = store.create(
@@ -113,8 +117,12 @@ def _save_if_reusable(parsed: dict, exchange_id: int) -> None:
         source_exchange_id=exchange_id,
     )
     if new_id is not None:
-        print(f"[workflows] captured workflow #{new_id} (\"{title}\", mode={mode}) "
-              f"from exchange {exchange_id}", file=sys.stderr)
+        if dup is not None and store.delete(dup["id"]):
+            print(f"[workflows] captured workflow #{new_id} (\"{title}\", mode={mode}) "
+                  f"from exchange {exchange_id}, replacing #{dup['id']}", file=sys.stderr)
+        else:
+            print(f"[workflows] captured workflow #{new_id} (\"{title}\", mode={mode}) "
+                  f"from exchange {exchange_id}", file=sys.stderr)
 
 
 def main(exchange_id: int) -> None:

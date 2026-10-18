@@ -85,7 +85,10 @@ def test_browser_note_names_the_browser_and_the_automation_profile():
     from orchestrator.learn import persist
 
     note = persist.browser_note("Safari", "doitaanya.com")
-    assert "Safari" in note and "doitaanya.com" in note and "automation browser" in note
+    # Names the host and the user's browser, and now leads with the fast path
+    # (aanya's own Chrome + browser tools) before the desktop_control fallback.
+    assert "Safari" in note and "doitaanya.com" in note
+    assert "own Chrome" in note and "desktop_control" in note
 
 
 def test_completion_summary_keeps_a_fallback_source():

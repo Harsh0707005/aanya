@@ -22,6 +22,11 @@ def cosine(a, b) -> float:
     import numpy as np
 
     av, bv = np.asarray(a, dtype=np.float32), np.asarray(b, dtype=np.float32)
+    # Different embedding dimensions can't be compared — mirrors the memory
+    # layer's own dimension-mismatch guard. Treat as "not similar" rather than
+    # crashing the save (e.g. a leftover vector from a different model).
+    if av.shape != bv.shape:
+        return 0.0
     an, bn = float(np.linalg.norm(av)), float(np.linalg.norm(bv))
     if an == 0 or bn == 0:
         return 0.0
@@ -75,3 +80,70 @@ def classify_mode(requested_mode: str, steps: list) -> tuple[str, str]:
                 "workflow is replayed with reasoning at each step rather than run blindly."
             )
     return mode, ""
+
+
+# ── Consolidation: one procedure per target, newest teaching wins ────────
+#
+# A workflow fragments badly without this: one taught demonstration can yield
+# several overlapping workflows, and re-teaching/correcting the same procedure
+# adds yet another instead of updating the one that's there. A plain cosine
+# cutoff can't fix it — the memory layer already learned that "no single cosine
+# cutoff catches semantic duplicates" (two real dups scored 0.7475), and solved
+# it by LOWERING the bar when a shared entity is present (0.90 -> 0.84). We
+# mirror that precedent: when a new workflow names the same target SITE/APP as
+# an existing one, the bar to treat them as the same procedure drops a lot, so
+# "claim a task" and "run a task in the taught order" on taskboard.examplelab.ai
+# consolidate instead of coexisting.
+
+_PLAIN_DEDUP = 0.88          # same procedure with no shared-target signal
+_SAME_TARGET_DEDUP = 0.60    # same procedure when both name the same site/app
+
+# hostnames (foo.bar.ai[:port]) and 'app'-style names in quotes/backticks
+_HOST_RE = re.compile(r"\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)(?::\d+)?\b")
+_QUOTED_RE = re.compile(r"[\"'`]([^\"'`]{2,40})[\"'`]")
+# common English words that look host/token-ish but aren't a real target
+_STOP = {"e.g", "i.e", "etc", "vs"}
+
+
+def target_tokens(*texts: str) -> set[str]:
+    """The site hosts and app names a workflow is about, pulled from its title
+    and description — the 'entity' a shared-target check keys on. Lowercased,
+    host 'www.' stripped so www and bare forms match."""
+    toks: set[str] = set()
+    blob = " ".join(t for t in texts if t)
+    low = blob.lower()
+    for h in _HOST_RE.findall(low):
+        h = h.removeprefix("www.")
+        if h not in _STOP and "." in h:
+            toks.add(h)
+    for q in _QUOTED_RE.findall(blob):
+        q = q.strip().lower()
+        if q and not _HOST_RE.fullmatch(q):  # already captured as a host
+            toks.add(q)
+    return toks
+
+
+def redundant_workflow(new_emb, new_text: str, existing: list[dict],
+                       *, exclude_source_exchange_id: int | None = None) -> dict | None:
+    """The single existing workflow a new one should REPLACE (newest teaching
+    wins), or None. Shared target site/app lowers the bar, per the memory-layer
+    precedent above. Never matches a workflow saved from the same source
+    exchange, so several procedures captured from ONE demonstration don't
+    cannibalise each other."""
+    if not new_emb:
+        return None
+    new_targets = target_tokens(new_text)
+    best, best_score = None, 0.0
+    for ex in existing:
+        ex_emb = ex.get("description_embedding")
+        if not ex_emb:
+            continue
+        if (exclude_source_exchange_id is not None
+                and ex.get("source_exchange_id") == exclude_source_exchange_id):
+            continue
+        score = cosine(new_emb, ex_emb)
+        shared = bool(new_targets & target_tokens(ex.get("title", ""), ex.get("description", "")))
+        bar = _SAME_TARGET_DEDUP if shared else _PLAIN_DEDUP
+        if score >= bar and score > best_score:
+            best, best_score = ex, score
+    return best

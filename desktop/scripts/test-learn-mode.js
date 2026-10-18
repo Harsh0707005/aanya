@@ -58,7 +58,10 @@ function fakeFetch({ status = 200, rowStatus = 'learned' } = {}) {
     if (url.endsWith('/learn/sessions') && init.method === 'POST') {
       return { ok: status === 200, status, json: async () => (status === 200 ? { id: 42, status: 'processing' } : { detail: 'nope' }) };
     }
-    if (/\/learn\/sessions\/42$/.test(url)) {
+    if (/\/learn\/sessions\/\d+\/extend$/.test(url) && init.method === 'POST') {
+      return { ok: true, status: 200, json: async () => ({ id: 7, child_id: 99, status: 'processing' }) };
+    }
+    if (/\/learn\/sessions\/\d+$/.test(url)) {
       return { ok: true, status: 200, json: async () => ({ id: 42, status: rowStatus, title: 'Portal attendance', summary: 'Learned it.', error: 'boom' }) };
     }
     return { ok: false, status: 404, json: async () => ({}) };
@@ -233,6 +236,19 @@ async function testShortcutScopedAndSettingsPane() {
   pass('⌘⇧L is held only while aanya is focused; permission buttons open the right pane');
 }
 
+async function testExtendUploadsToExtendEndpoint() {
+  const { lm, ft } = controller();
+  await lm.start({ topic: 'portal', extend: 7 });
+  assert.strictEqual(lm.status().phase, 'recording');
+  await lm.stop();
+  for (let i = 0; i < 50 && lm.status().phase === 'uploading'; i += 1) await sleep(10);
+  const up = ft.calls.find((c) => c.init.method === 'POST');
+  // A re-teach uploads to the parent's /extend route, NOT a fresh session.
+  assert.strictEqual(up.url, 'http://brain.test/learn/sessions/7/extend', up.url);
+  assert.ok(up.init.body.get('events'), 'the extend recording is uploaded');
+  pass('re-teach uploads to /learn/sessions/<id>/extend to be merged');
+}
+
 function testFmt() {
   assert.strictEqual(fmtDuration(0), '0:00');
   assert.strictEqual(fmtDuration(65000), '1:05');
@@ -245,6 +261,7 @@ function testFmt() {
     testMissingPermissions();
     await testShortcutScopedAndSettingsPane();
     await testStartStopUploadLearned();
+    await testExtendUploadsToExtendEndpoint();
     await testPermissionWarnings();
     await testStartFailure();
     await testUploadFailureKeepsBundle();

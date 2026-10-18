@@ -24,15 +24,69 @@ def _fix_params(steps: list[dict], params: list[dict]) -> list[dict]:
     return [by_name.get(n, {"name": n, "description": n.replace("_", " ")}) for n in sorted(used)]
 
 
+def _proc_target_key(proc: dict) -> str | None:
+    """A key for grouping procedures demonstrated against the same site/app.
+    Same target -> one workflow, not one fragment per micro-step."""
+    from .. import site_memory
+    where = (proc.get("where") or "").strip().lower()
+    if not where:
+        return None
+    host = site_memory.host_of(where)
+    return host if _host_ok(host) else where
+
+
+def _merge_procedures(procs: list[dict]) -> list[dict]:
+    """One taught demonstration can yield several procedures for the SAME
+    site/app (e.g. 'claim a task' and 'run it in order' on one board). Saving
+    each as its own workflow fragments the teaching and makes retrieval surface
+    a different partial one each time. Combine same-target runnable procedures
+    into one ordered workflow; leave distinct targets (and no-step notes)
+    alone."""
+    groups: dict[str, dict] = {}
+    out: list[dict] = []
+    for proc in procs:
+        key = _proc_target_key(proc)
+        # Only merge procedures that have runnable steps AND a shared target;
+        # everything else passes through untouched.
+        if not key or not proc.get("steps"):
+            out.append(proc)
+            continue
+        if key not in groups:
+            merged = dict(proc)
+            merged["steps"] = list(proc.get("steps") or [])
+            merged["steps_text"] = list(proc.get("steps_text") or [])
+            merged["params"] = list(proc.get("params") or [])
+            groups[key] = merged
+            out.append(merged)
+        else:
+            g = groups[key]
+            g["steps"] += proc.get("steps") or []
+            g["steps_text"] += proc.get("steps_text") or []
+            seen = {p.get("name") for p in g["params"]}
+            g["params"] += [p for p in (proc.get("params") or []) if p.get("name") not in seen]
+            # keep the longest title/description as the canonical one
+            if len(proc.get("title", "")) > len(g.get("title", "")):
+                g["title"] = proc["title"]
+            if len(proc.get("description", "")) > len(g.get("description", "")):
+                g["description"] = proc["description"]
+            g["browser"] = g.get("browser") or proc.get("browser")
+    return out
+
+
 def _host_ok(host: str) -> bool:
     return bool(re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?$", (host or "").lower().removeprefix("www.")))
 
 
 def browser_note(browser: str, host: str) -> str:
-    """Where the user's login for a site lives, phrased as an instruction."""
-    return (f"Shown in {browser}, where the user is signed in: open {host} in {browser} "
-            f"(open -a \"{browser}\" \"<url>\") and read or drive it with desktop_control. "
-            f"The automation browser is a separate profile and is not signed in there.")
+    """Where the user's login for a site lives, phrased as an instruction.
+    Prefer the fast path (aanya's own Chrome + browser tools) when she can be
+    signed in there; fall back to driving the user's own browser by computer
+    use only when the login lives only there."""
+    return (f"For {host}: fastest is aanya's own Chrome with the browser tools (click by label) "
+            f"if she is signed in there — open it and sign in once if needed. The user demonstrated "
+            f"this signed in to {browser}; if the login exists only in {browser}, open {host} there "
+            f"(open -a \"{browser}\" \"<url>\") and drive it with desktop_control instead. Use a "
+            f"screenshot only when the page cannot be driven by label or a step fails.")
 
 
 def persist(knowledge: dict, *, session_id: int | None = None) -> dict:
@@ -68,7 +122,7 @@ def persist(knowledge: dict, *, session_id: int | None = None) -> dict:
             saved["app_notes"] += n
             saved["apps"].append(app["app"])
 
-    for proc in knowledge.get("procedures") or []:
+    for proc in _merge_procedures(knowledge.get("procedures") or []):
         title = proc["title"]
         steps_text = proc.get("steps_text") or []
         description = proc.get("description") or title

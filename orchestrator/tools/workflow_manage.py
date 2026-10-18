@@ -43,14 +43,12 @@ def _save_workflow(title, description, mode, steps, params=None) -> str:
     if emb is None:
         return "error: can't save a workflow — embeddings are unavailable (no OPENAI_API_KEY set)."
 
-    for existing in store.all_workflows():
-        existing_emb = existing.get("description_embedding")
-        if existing_emb and rules.cosine(emb, existing_emb) >= _DEDUP_SIMILARITY:
-            return (
-                f"Already have a very similar workflow: #{existing['id']} "
-                f"\"{existing['title']}\". Not saving a duplicate — "
-                "reuse that one (run_workflow), or forget_workflow it first if it's stale."
-            )
+    # Newest teaching wins: if this is the same procedure as one already
+    # saved (shared target site/app lowers the bar — see
+    # rules.redundant_workflow), REPLACE it rather than refusing. Re-teaching
+    # or correcting a procedure should update what aanya knows, not leave the
+    # stale version in place or pile on a near-duplicate.
+    dup = rules.redundant_workflow(emb, f"{title} {description}", store.all_workflows())
 
     resolved_mode, note = rules.classify_mode(mode, steps)
     new_id = store.create(
@@ -59,8 +57,11 @@ def _save_workflow(title, description, mode, steps, params=None) -> str:
     )
     if new_id is None:
         return "error: could not save the workflow (database unavailable)"
+    replaced = ""
+    if dup is not None and store.delete(dup["id"]):
+        replaced = f" Replaced the earlier version (#{dup['id']} \"{dup['title']}\")."
     tail = f" {note}" if note else ""
-    return f"Saved workflow #{new_id} (\"{title}\", mode={resolved_mode}).{tail}"
+    return f"Saved workflow #{new_id} (\"{title}\", mode={resolved_mode}).{replaced}{tail}"
 
 
 def _list_workflows() -> str:

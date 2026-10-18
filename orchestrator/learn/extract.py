@@ -60,10 +60,17 @@ _SYSTEM = (
     "or anything shown as <redacted> — record WHERE something is, not its current value. Use real URLs and labels "
     "from the timeline; do not invent pages. Learn only what the person deliberately DEMONSTRATED or SAID: text "
     "that merely happens to be visible on screen (logs, documents, other windows) is not a lesson — if nothing "
-    "was really demonstrated, return empty lists and say so in the summary. Browser procedure steps use only these tools: browser_navigate {url}, "
-    "browser_click {element}, browser_type {element, text}, browser_select_option {element, values}, "
-    "browser_wait_for {text}, browser_snapshot {}; a value that changes per use becomes a {{param}} placeholder "
-    "declared in params. Desktop-app procedures may leave steps empty and use steps_text. "
+    "was really demonstrated, return empty lists and say so in the summary. CHOOSE THE FASTEST TOOL PER STEP: "
+    "for a step on a WEB PAGE prefer the browser tools — browser_navigate {url}, browser_click {element}, "
+    "browser_type {element, text}, browser_select_option {element, values}, browser_wait_for {text}, "
+    "browser_snapshot {} — identifying each control by its VISIBLE LABEL (the button/link/field text), because "
+    "aanya runs these in her own Chrome and clicks by label, far faster and more reliable than screenshots. Use "
+    "desktop_control (computer use by screenshot) ONLY for a native desktop app, or for a web page that must stay "
+    "in the user's own already-signed-in browser that aanya cannot drive. One procedure MAY MIX tools across "
+    "surfaces (browser_* for the website part, then desktop_control for a desktop app) in the demonstrated order; "
+    "do not split one task into separate procedures just because it crossed from a browser to an app. A value that "
+    "changes per use becomes a {{param}} placeholder declared in params. A desktop step with no expressible tool "
+    "call may be left in steps_text. "
     "Reply with ONE JSON object only, in exactly this shape (omit empty lists):\n" + SCHEMA_TEXT
 )
 
@@ -163,7 +170,20 @@ def _stamp(ms: int) -> str:
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
-def extract(chunks: list[dict], images: dict[int, str], *, topic: str = "", provider=None) -> dict:
+def _ref_block(references: str) -> str:
+    if not references.strip():
+        return ""
+    return (
+        "\n\nREFERENCE MATERIAL the user told you to consult to understand this better "
+        "(e.g. 'refer to the file/codebase at ...'). Use it to form ACCURATE landmarks, steps "
+        "and facts — resolve what the demonstration was really doing. Do NOT turn reading these "
+        "references into workflow steps; they are learning-time context, not part of the "
+        "procedure to repeat:\n" + references[:30000]
+    )
+
+
+def extract(chunks: list[dict], images: dict[int, str], *, topic: str = "", provider=None,
+            references: str = "") -> dict:
     """``chunks`` from timeline.chunks(); ``images`` maps a frame's t_ms to its
     base64 JPEG. Returns normalized knowledge. Raises if the model is unusable."""
     provider = provider or _load_provider()
@@ -177,6 +197,7 @@ def extract(chunks: list[dict], images: dict[int, str], *, topic: str = "", prov
             + (f"This is part {i + 1} of {n} of the recording.\n" if n > 1 else "")
             + "\nTimeline:\n" + (ch.get("text") or "(no events)")
             + ("\n\nKeyframes, in order:\n" + legend if legend else "")
+            + _ref_block(references)
         )
         msg = Message(role="user", content=text, images=[images[f["t_ms"]] for f in frames])
         raw = _call(provider, [msg], _SYSTEM)
@@ -185,7 +206,7 @@ def extract(chunks: list[dict], images: dict[int, str], *, topic: str = "", prov
         return partials[0]
     merged_raw = _call(provider, [Message(role="user", content=(
         (f"Topic: {topic}\n" if topic else "") + "Partial results, in recording order:\n"
-        + json.dumps(partials, ensure_ascii=False)))], _MERGE_SYSTEM)
+        + json.dumps(partials, ensure_ascii=False) + _ref_block(references)))], _MERGE_SYSTEM)
     merged = _parse(merged_raw)
     if merged is None:
         # The merge call failed to produce JSON: fall back to a plain union.

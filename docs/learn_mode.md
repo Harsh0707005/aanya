@@ -116,6 +116,46 @@ unless secure), `scroll` (≤1/s), `typed` (a run of typed text: `text`, `field`
 
 `/learn/*` is in both `@api` matchers in `deploy/Caddyfile`.
 
+## Re-teach / extend an earlier session
+
+A learned session can be shown MORE and merged into, instead of taught from
+scratch. The desktop card has a **"Re-teach / add to this"** button
+(`learnStart({extend: <id>})`); the recording uploads to
+`POST /learn/sessions/{id}/extend` as a hidden CHILD row
+(`learn_sessions.extends_session_id`, never listed on its own). The child is
+processed like any session — so its save-time consolidation supersedes the
+parent's overlapping workflows and reinforces its landmarks — then
+`process.process_extend` folds the child's knowledge into the parent
+(`_merge_knowledge`: union sites/apps/facts, newest-wins on a same-titled
+procedure, saved-artifact ids unioned) and deletes the child row (never
+unlearn — the child's artifacts are the live merged ones). The parent shows
+processing → learned throughout; a failed re-teach leaves the original intact
+and surfaces why. The `learn_mode` tool's `start` action also accepts `extend`.
+
+## Learn-time references
+
+If the narration tells aanya to consult external material ("to understand this
+better, refer to the file/codebase at X", "check the spec at <url>"), that
+material informs the lesson but is NOT a step repeated on every run.
+`learn/references.py` detects a referral (a cue — refer/check/see/look-at/
+read/consult — plus a path or URL, and for a bare path a subject word like
+file/codebase) in the narration, reads it ONCE during post-processing (a text
+file, a shallow codebase listing + a few small text files, or a URL — bounded,
+text-only, best-effort; local reads are skipped for a non-owner in production),
+and feeds it to the extractor marked "use to understand; do NOT turn reading
+these into workflow steps". What was consulted is recorded in
+`knowledge.references`.
+
+## Workflow consolidation
+
+Both ways a workflow is saved (the autonomous capture and learn-mode persist)
+go through `workflows/rules.redundant_workflow`: a new workflow that names the
+same target site/app as an existing one supersedes it (newest teaching wins)
+rather than coexisting, so re-teaching a procedure updates it instead of
+leaving several overlapping fragments. One teaching session's procedures for
+the same target are also merged into a single workflow
+(`learn/persist._merge_procedures`).
+
 ## The `learn_mode` tool
 
 `learn_mode(action=start|stop|status|list|forget, topic?, session_id?)`.

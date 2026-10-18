@@ -124,3 +124,53 @@ def reprocess_session(session_id: int) -> dict:
     store.update(session_id, status="processing", stage="queued", error=None)
     process.start_background(session_id)
     return {"id": session_id, "status": "processing"}
+
+@router.post("/learn/sessions/{session_id}/extend")
+async def extend_session(
+    session_id: int,
+    events: UploadFile = File(...),
+    video: UploadFile | None = File(None),
+    audio: UploadFile | None = File(None),
+    meta: str = Form("{}"),
+    device: str = Form(""),
+) -> dict:
+    """Re-teach / extend an existing session: record MORE and merge it into the
+    original. The new recording is a child row that gets folded into the parent
+    and deleted; the parent is what stays visible and flips processing ->
+    learned while this runs."""
+    parent = store.get(session_id)
+    if parent is None:
+        raise HTTPException(status_code=404, detail="no such learn session")
+    if parent.get("status") == "processing" and not store.is_orphaned(parent):
+        raise HTTPException(status_code=409, detail="that session is already processing")
+    try:
+        meta_d = json.loads(meta or "{}")
+        if not isinstance(meta_d, dict):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=400, detail="meta must be a JSON object")
+    topic = (parent.get("topic") or parent.get("title") or "")[:200]
+    meta_d["topic"] = topic
+    child = store.create(topic, duration_ms=int(meta_d.get("duration_ms") or 0),
+                         event_count=int(meta_d.get("event_count") or 0), device=device,
+                         extends_session_id=session_id)
+    if child is None:
+        raise HTTPException(status_code=503, detail="learn store unavailable (database not reachable)")
+    d = store.session_dir(child)
+    d.mkdir(parents=True, exist_ok=True)
+    budget = [_max_bytes()]
+    try:
+        await _save(events, d / process.EVENTS, budget)
+        if video is not None:
+            await _save(video, d / process.VIDEO, budget)
+        if audio is not None:
+            await _save(audio, d / process.AUDIO, budget)
+        (d / process.META).write_text(json.dumps(meta_d))
+    except HTTPException:
+        store.delete(child)
+        raise
+    # Parent shows "processing" to the UI for the whole fold.
+    store.update(session_id, status="processing", stage="re-teaching")
+    store.update(child, status="processing", stage="queued")
+    process.start_extend(session_id, child)
+    return {"id": session_id, "child_id": child, "status": "processing"}

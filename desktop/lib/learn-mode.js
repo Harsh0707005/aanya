@@ -182,11 +182,14 @@ function createLearnMode(opts = {}) {
 
   // ---- start / stop ------------------------------------------------------
 
-  async function start({ topic } = {}) {
+  async function start({ topic, extend } = {}) {
     if (child || ['starting', 'recording', 'stopping'].includes(state.phase)) {
       return { ok: true, text: `Already recording${state.topic ? ` (${state.topic})` : ''} — ${fmtDuration(snapshot().elapsedMs)} so far.` };
     }
     const cleanTopic = String(topic || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    // A re-teach: on upload this goes to /learn/sessions/<id>/extend and
+    // is merged into that earlier session instead of creating a new one.
+    state.extend = Number(extend) > 0 ? Number(extend) : null;
     emit({ phase: 'starting', topic: cleanTopic, error: '', errorDetail: '', warnings: [], missing: [],
       sessionId: null, title: '', summary: '', stage: '' });
     try {
@@ -343,7 +346,10 @@ function createLearnMode(opts = {}) {
     if (video) form.append('video', new Blob([video], { type: 'video/mp4' }), 'screen.mp4');
     let res;
     try {
-      res = await fetchImpl(`${String(baseUrl).replace(/\/+$/, '')}/learn/sessions`, {
+      const uploadPath = state.extend
+        ? `/learn/sessions/${state.extend}/extend`
+        : '/learn/sessions';
+      res = await fetchImpl(`${String(baseUrl).replace(/\/+$/, '')}${uploadPath}`, {
         method: 'POST',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
         body: form,
@@ -413,7 +419,7 @@ function createLearnMode(opts = {}) {
   async function handleWireCall(args = {}) {
     const action = String(args.action || '').toLowerCase();
     let r;
-    if (action === 'start') r = await start({ topic: args.topic });
+    if (action === 'start') r = await start({ topic: args.topic, extend: args.extend });
     else if (action === 'stop') r = await stop();
     else if (action === 'status') r = { ok: true, text: statusText() };
     else r = { ok: false, error: `unknown learn_mode action '${action}'` };

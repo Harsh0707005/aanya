@@ -208,13 +208,37 @@ def process_session(session_id: int, *, provider=None) -> dict | None:
         chunk_list = timeline.chunks(items, [f for f in frames if f["t_ms"] in images])
         (d / "timeline.txt").write_text(timeline.render(items))
 
+        # Learn-time references: if the narration told aanya to consult a file,
+        # codebase or URL ("to understand this better, refer to ..."), read it
+        # NOW and feed it into understanding — it informs the lesson but never
+        # becomes a step repeated on every run.
+        references_block = ""
+        try:
+            from . import references as _references
+            narration_text = " ".join(seg.get("text", "") for seg in segments)
+            refs = _references.detect(narration_text)
+            if refs:
+                store.update(session_id, stage=f"reading the {len(refs)} thing(s) you referred me to")
+                gathered = _references.gather(refs)
+                references_block = _references.render(gathered)
+                knowledge_refs = [{"raw": g["raw"], "kind": g["kind"], "ok": bool(g.get("ok"))}
+                                  for g in gathered]
+            else:
+                knowledge_refs = []
+        except Exception as exc:
+            _log(f"session {session_id}: reference gathering failed (non-fatal): {exc}")
+            knowledge_refs = []
+
         store.update(session_id, stage="working out what you taught")
-        knowledge = _extract.extract(chunk_list, images, topic=topic, provider=provider)
+        knowledge = _extract.extract(chunk_list, images, topic=topic, provider=provider,
+                                     references=references_block)
         # Addresses are checked against what the browser actually visited.
         knowledge = _ground.ground(knowledge, events)
         store.update(session_id, stage="saving what was learned")
         saved = _persist.persist(knowledge, session_id=session_id)
         knowledge["saved"] = saved
+        if knowledge_refs:
+            knowledge["references"] = knowledge_refs
         knowledge["narration_segments"] = len(segments)
         knowledge["keyframes"] = len(images)
         store.update(session_id, status="learned", stage="", title=knowledge.get("title") or topic,
@@ -244,5 +268,116 @@ def start_background(session_id: int, user_id=None) -> threading.Thread:
             busy_marker.leave()
 
     t = threading.Thread(target=run, name=f"learn-{session_id}", daemon=True)
+    t.start()
+    return t
+
+
+def _merge_knowledge(base: dict, add: dict) -> dict:
+    """Fold a re-teach (``add``) into the original (``base``), the way a person
+    would combine two lessons about the same thing: keep everything, let the
+    newer teaching win where they overlap. The runnable workflows/landmarks are
+    ALREADY consolidated on disk by the save-time supersede logic; this merges
+    the human-readable record so the parent session reflects both recordings."""
+    base, add = base or {}, add or {}
+
+    def _union_by(key_list_a, key_list_b, keyfn, mergefn):
+        out, index = [], {}
+        for item in list(key_list_a or []) + list(key_list_b or []):
+            k = keyfn(item)
+            if k in index:
+                mergefn(index[k], item)
+            else:
+                index[k] = dict(item)
+                out.append(index[k])
+        return out
+
+    def _merge_site(dst, src):
+        notes = {n.get("note") for n in dst.get("landmarks", [])}
+        dst["landmarks"] = list(dst.get("landmarks", [])) + [
+            lm for lm in src.get("landmarks", []) if lm.get("note") not in notes]
+
+    def _merge_app(dst, src):
+        notes = {n.get("note") for n in dst.get("notes", [])}
+        dst["notes"] = list(dst.get("notes", [])) + [
+            n for n in src.get("notes", []) if n.get("note") not in notes]
+
+    sites = _union_by(base.get("sites"), add.get("sites"), lambda s: (s.get("host") or "").lower(), _merge_site)
+    apps = _union_by(base.get("apps"), add.get("apps"), lambda a: (a.get("app") or "").lower(), _merge_app)
+
+    # procedures: the newer (add) version of a same-titled procedure wins
+    procs, seen = [], {}
+    for proc in list(add.get("procedures") or []) + list(base.get("procedures") or []):
+        k = (proc.get("title") or "").strip().lower()
+        if k and k not in seen:
+            seen[k] = True
+            procs.append(proc)
+
+    facts = list(dict.fromkeys((base.get("facts") or []) + (add.get("facts") or [])))
+    summary = base.get("summary") or ""
+    if add.get("summary") and add["summary"] not in summary:
+        summary = (summary + " Also taught: " + add["summary"]).strip()
+    saved = {
+        "workflows": (base.get("saved") or {}).get("workflows", []) + (add.get("saved") or {}).get("workflows", []),
+        "memory_ids": list(dict.fromkeys(
+            ((base.get("saved") or {}).get("memory_ids") or []) + ((add.get("saved") or {}).get("memory_ids") or []))),
+    }
+    refs = (base.get("references") or []) + (add.get("references") or [])
+    return {
+        "title": base.get("title") or add.get("title") or "Learned session",
+        "summary": summary[:1600],
+        "topic": base.get("topic") or add.get("topic") or "",
+        "sites": sites, "apps": apps, "procedures": procs, "facts": facts[:30],
+        "saved": saved, "references": refs,
+    }
+
+
+def process_extend(parent_id: int, child_id: int, *, provider=None) -> dict | None:
+    """Process a re-teach recording (``child_id``) and fold it into the original
+    session (``parent_id``). The child persists its own knowledge first — so the
+    save-time supersede/merge logic updates the live workflows and landmarks —
+    then we merge the human-readable record into the parent and drop the child
+    row. The UI watches the PARENT go processing -> learned the whole time."""
+    try:
+        child_knowledge = process_session(child_id, provider=provider)
+        parent = store.get(parent_id) or {}
+        if child_knowledge is None:
+            # The re-teach itself failed; leave the original exactly as it was,
+            # just surface why. (process_session already recorded the detail on
+            # the child, which we're about to delete, so copy it up.)
+            child = store.get(child_id) or {}
+            store.update(parent_id, status="learned", stage="",
+                         error=f"Re-teach didn't add anything: {child.get('error') or 'nothing new was learned'}")
+            return None
+        merged = _merge_knowledge(parent.get("knowledge") or {}, child_knowledge)
+        store.update(parent_id, status="learned", stage="",
+                     title=merged.get("title") or parent.get("title") or "",
+                     summary=merged.get("summary") or "", knowledge=merged, error=None)
+        _log(f"extend: folded session {child_id} into {parent_id}")
+        return merged
+    except Exception as exc:
+        _log(f"extend {child_id}->{parent_id} failed: {type(exc).__name__}: {exc}")
+        store.update(parent_id, status="learned", stage="",
+                     error=f"Re-teach failed: {type(exc).__name__}: {str(exc)[:200]}")
+        return None
+    finally:
+        # The child's artifacts are the live, merged ones — delete only the row
+        # and its bundle, never unlearn.
+        store.delete(child_id)
+
+
+def start_extend(parent_id: int, child_id: int, user_id=None) -> threading.Thread:
+    uid = user_id if user_id is not None else user_scope.current_user_id()
+
+    def run() -> None:
+        from .. import busy_marker
+
+        busy_marker.enter()
+        try:
+            with user_scope.acting_as(uid):
+                process_extend(parent_id, child_id)
+        finally:
+            busy_marker.leave()
+
+    t = threading.Thread(target=run, name=f"learn-extend-{child_id}", daemon=True)
     t.start()
     return t
