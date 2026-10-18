@@ -86,3 +86,15 @@ def test_browser_note_prefers_the_fast_path():
     note = persist.browser_note("Opera GX", "taskboard.examplelab.ai")
     assert "own Chrome" in note and "browser tools" in note      # the fast path first
     assert "desktop_control" in note and "Opera GX" in note      # fallback still available
+
+
+def test_site_map_matches_a_distinctive_subdomain():
+    # Users name a site by its subdomain ('taskboard'), which _brand ('examplelab')
+    # misses — _host_tokens must include the leading label so the map surfaces.
+    from orchestrator import site_memory
+    toks = site_memory._host_tokens("taskboard.examplelab.ai")
+    assert "taskboard" in toks and "examplelab" in toks
+    # generic subdomains aren't a name
+    assert "www" not in site_memory._host_tokens("www.example.com")
+    assert "api" not in site_memory._host_tokens("api.example.com")
+    assert site_memory._host_tokens("example.com") == {"example"}

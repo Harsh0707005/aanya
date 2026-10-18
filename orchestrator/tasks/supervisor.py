@@ -38,6 +38,13 @@ from dataclasses import dataclass, field
 
 SUPERVISE_EVERY = float(os.environ.get("AANYA_SUPERVISE_SECONDS", "120") or 120)
 _MAX_ROUNDS = 4
+# Hard backstop on how many follow-up tasks ONE mission's supervisor may
+# spawn. Without it, a goal that cannot be done in this environment (a
+# missing extension/login/capability) gets attacked from angle after angle
+# — each new task taking real outward actions — until the user says stop.
+# A real multi-stage job rarely needs more than this; past it the
+# supervisor can still steer and cancel, just not start more.
+_MAX_SPAWNED_TASKS = int(os.environ.get("AANYA_SUPERVISE_MAX_SPAWN", "2") or 2)
 _REVIEW_TOOLS = ("send_thought", "start_task", "cancel_task", "task_status")
 _WAKE_KINDS = {"done", "failed", "cancelled", "interrupted", "tool_failed"}
 _ACTIVITY_LINES = 8
@@ -54,8 +61,17 @@ with a specific correction (what to do instead, and why).
 - A finished result that the next stage needed: start_task for that stage, \
 with the facts from the result written into the request (the worker sees \
 nothing else).
-- A failure: retry it a different way with start_task, or accept it if the \
-rest of the work does not need it.
+- A TRANSIENT failure (a timeout, a flaky step): retry it a different way \
+with start_task, at most once or twice. But a STRUCTURAL blocker — the \
+thing cannot be done in this environment (a missing browser extension, a \
+login or tool that is not present, a feature that simply is not there, a \
+page that lacks the control) — is a STOP, not a retry: do NOT start more \
+tasks attacking it from other angles, and never take on a side-quest the \
+user did not ask for (installing or loading software, enabling an \
+extension, repeatedly claiming or creating external resources to make it \
+work). Accept the limitation, leave it for the user, and say so. A retry \
+stays within the original goal — never widen it into "make the \
+environment able to do this".
 - A worker whose work is no longer needed (superseded, duplicate): \
 cancel_task, and say why.
 - A worker that is progressing: leave it alone. Do not micromanage, do not \
@@ -88,6 +104,7 @@ class Mission:
     thread: threading.Thread | None = None
     last_signature: str = ""
     last_review_at: float = field(default_factory=time.monotonic)
+    spawned: int = 0  # follow-up tasks this mission's supervisor has started
     decisions: list[str] = field(default_factory=list)
     started: float = field(default_factory=time.time)
 
@@ -261,11 +278,20 @@ def review(m: Mission) -> str:
         for call in resp.tool_calls:
             if call.name not in _REVIEW_TOOLS:
                 result = f"error: {call.name} is not available during a check-in"
+            elif call.name == "start_task" and m.spawned >= _MAX_SPAWNED_TASKS:
+                # Hard backstop against an endless retry/escalation loop — see
+                # _MAX_SPAWNED_TASKS. The supervisor may still steer and cancel,
+                # but not spawn more work for this mission.
+                result = ("refused: this check-in has already started enough follow-up tasks "
+                          f"({m.spawned}). Do not start more — if the remaining work can't be done, "
+                          "accept the limitation and stop; the user will pick it up.")
             else:
                 args = dict(call.arguments or {})
                 if call.name == "send_thought" and args.get("thought"):
                     args["thought"] = "From the manager, reviewing your progress: " + str(args["thought"])
                 result = execute(call.name, args)
+                if call.name == "start_task" and not result.startswith(("error:", "refused:")):
+                    m.spawned += 1
             if call.name != "task_status" and not result.startswith(("error:", "refused:")):
                 what = {"send_thought": "steered", "cancel_task": "stopped",
                         "start_task": "started"}[call.name]

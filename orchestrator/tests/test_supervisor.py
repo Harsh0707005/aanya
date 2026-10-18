@@ -155,3 +155,59 @@ def test_a_closing_review_can_start_the_next_stage(monkeypatch):
     runner._registry.update(started[0].id, status=TaskStatus.DONE, result="ok", finished_at=time.time())
     supervisor.notify("done", started[0])
     assert _wait(lambda: first.mission_id not in supervisor._missions)
+
+
+def test_supervisor_stops_spawning_after_the_cap(monkeypatch):
+    """A goal that can't be done here (missing extension/login) must not be
+    retried into an endless claim/escalation loop — past the spawn cap the
+    supervisor's start_task is refused, so it can only steer/cancel/report.
+    (The real incident: a Taskboard Run widget that only exists in the user's
+    Opera GX spawned five tasks each claiming more of the user's tasks.)"""
+    monkeypatch.setattr(supervisor, "_MAX_SPAWNED_TASKS", 1)
+    t = _task("do the thing")
+    m = supervisor.Mission(id="cap1", request="run it", conversation_id=None, user_id=None, task_ids=[t.id])
+    m.spawned = 1  # already at the cap
+
+    calls = []
+    monkeypatch.setattr("orchestrator.tools.execute", lambda name, args: calls.append(name) or "started t9")
+    monkeypatch.setattr("orchestrator.tools.all_schemas",
+                        lambda: [{"name": n, "parameters": {}} for n in supervisor._REVIEW_TOOLS])
+
+    class P:
+        n = 0
+
+        def complete(self, messages, tools=None, system=None):
+            P.n += 1
+            if P.n == 1:
+                return Response(content="", model="f", tool_calls=[ToolCall(
+                    id="c1", name="start_task", arguments={"title": "try another way", "request": "..."})])
+            return Response(content="can't be done here, stopping", model="f",
+                            tool_calls=[], )
+
+    monkeypatch.setattr("orchestrator.config.load_provider", lambda *a: P())
+    supervisor.review(m)
+    assert "start_task" not in calls, "start_task should be refused past the cap, never executed"
+    assert m.spawned == 1, "a refused spawn must not increment the counter"
+
+
+def test_supervisor_spawn_increments_under_the_cap(monkeypatch):
+    monkeypatch.setattr(supervisor, "_MAX_SPAWNED_TASKS", 2)
+    t = _task("stage one")
+    m = supervisor.Mission(id="cap2", request="do stages", conversation_id=None, user_id=None, task_ids=[t.id])
+    monkeypatch.setattr("orchestrator.tools.execute", lambda name, args: "started t9 (\"next stage\")")
+    monkeypatch.setattr("orchestrator.tools.all_schemas",
+                        lambda: [{"name": n, "parameters": {}} for n in supervisor._REVIEW_TOOLS])
+
+    class P:
+        n = 0
+
+        def complete(self, messages, tools=None, system=None):
+            P.n += 1
+            if P.n == 1:
+                return Response(content="", model="f", tool_calls=[ToolCall(
+                    id="c1", name="start_task", arguments={"title": "next stage", "request": "go"})])
+            return Response(content="started next stage", model="f", tool_calls=[])
+
+    monkeypatch.setattr("orchestrator.config.load_provider", lambda *a: P())
+    supervisor.review(m)
+    assert m.spawned == 1, "an executed supervisor spawn increments the counter"

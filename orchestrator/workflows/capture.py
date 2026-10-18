@@ -99,16 +99,19 @@ def _save_if_reusable(parsed: dict, exchange_id: int) -> None:
     if emb is None:
         return  # no OPENAI_API_KEY — nothing to match against later anyway
 
-    # Consolidate instead of fragment: if this is the same procedure as one
-    # already saved (shared target site/app lowers the bar — see
-    # rules.redundant_workflow), REPLACE it so the newest teaching wins,
-    # rather than skipping (which left a stale version in place) or piling on
-    # a near-duplicate. Exclude anything from this same exchange so a task
-    # that legitimately has two distinct procedures keeps both.
-    dup = rules.redundant_workflow(
-        emb, f"{title} {description}", store.all_workflows(),
-        exclude_source_exchange_id=exchange_id,
-    )
+    # SKIP if this is the same procedure as one already saved (shared target
+    # site/app lowers the bar — see rules.redundant_workflow). Autonomous
+    # background capture must NEVER supersede an existing workflow: a run can
+    # fail or take the wrong surface, and a capture from it would otherwise
+    # silently clobber a good TAUGHT workflow (this really happened — a failed
+    # own-Chrome run replaced the Opera-GX one it couldn't use). Only the
+    # user-driven paths (learn mode / save_workflow) supersede; capture only
+    # ever ADDS something genuinely new.
+    if rules.redundant_workflow(emb, f"{title} {description}", store.all_workflows(),
+                                exclude_source_exchange_id=exchange_id) is not None:
+        print("[workflows] capture: same procedure as an existing workflow, leaving it as is",
+              file=sys.stderr)
+        return
 
     mode, _note = rules.classify_mode(parsed.get("mode", "guided"), steps)
     new_id = store.create(
@@ -117,12 +120,8 @@ def _save_if_reusable(parsed: dict, exchange_id: int) -> None:
         source_exchange_id=exchange_id,
     )
     if new_id is not None:
-        if dup is not None and store.delete(dup["id"]):
-            print(f"[workflows] captured workflow #{new_id} (\"{title}\", mode={mode}) "
-                  f"from exchange {exchange_id}, replacing #{dup['id']}", file=sys.stderr)
-        else:
-            print(f"[workflows] captured workflow #{new_id} (\"{title}\", mode={mode}) "
-                  f"from exchange {exchange_id}", file=sys.stderr)
+        print(f"[workflows] captured workflow #{new_id} (\"{title}\", mode={mode}) "
+              f"from exchange {exchange_id}", file=sys.stderr)
 
 
 def main(exchange_id: int) -> None:

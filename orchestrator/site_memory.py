@@ -328,14 +328,34 @@ def maps_for_query(query: str, *, cap: int = _RECALL_CAP) -> str:
         return ""
     blocks = []
     for h in known_hosts():
-        brand = _brand(h)
+        # Match the full host, its registrable brand (_brand), OR a distinctive
+        # leading subdomain label — users often name a site by its subdomain
+        # ('taskboard' for taskboard.examplelab.ai), which _brand ('examplelab') misses.
         # Whole words only: a substring match let 'ac' (scet.ac.in) match
         # "access" and pulled unrelated maps into the prompt.
-        if _has_word(q, h) or (len(brand) >= 3 and _has_word(q, brand)):
+        tokens = {t for t in _host_tokens(h) if len(t) >= 4}
+        if _has_word(q, h) or any(_has_word(q, t) for t in tokens):
             m = render_map(h, cap=cap)
             if m:
                 blocks.append(m)
     return "\n\n".join(blocks)
+
+
+# Subdomains people don't use as a name — skip these as a leading-label match.
+_GENERIC_LABELS = {"www", "app", "apps", "web", "mail", "portal", "login", "account",
+                   "accounts", "dashboard", "my", "home", "api", "secure", "auth", "console"}
+
+
+def _host_tokens(host: str) -> set[str]:
+    """Distinctive names a user might call this host by: its registrable brand
+    (_brand) plus a non-generic leading subdomain label."""
+    out = {_brand(host)}
+    parts = [p for p in (host or "").lower().split(".") if p]
+    if parts and parts[0] == "www":
+        parts = parts[1:]
+    if len(parts) >= 3 and parts[0] not in _GENERIC_LABELS:
+        out.add(parts[0])  # the subdomain, e.g. 'taskboard'
+    return {t for t in out if t}
 
 
 def _brand(host: str) -> str:
