@@ -270,7 +270,7 @@ def test_core_run_puts_core_block_in_system_and_relevant_in_request(monkeypatch)
     monkeypatch.setattr(core, "load_provider", lambda *a, **k: P())
     monkeypatch.setattr(core, "detect_provider_override", lambda q: None)
     monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: (
-        [], "", "", "", "", "", "", "", "", "GLOBAL-RELEVANT-LINE"))
+        [], "", "", "", "", "", "", "", "", "GLOBAL-RELEVANT-LINE", ""))
     monkeypatch.setattr(gm, "core_block", lambda tools: "GLOBAL-CORE-BLOCK")
     for name in ("log_exchange", "merge_exchange_trace", "_flush_lessons", "_status"):
         monkeypatch.setattr(core, name, lambda *a, **k: None)

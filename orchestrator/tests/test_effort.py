@@ -90,7 +90,7 @@ def test_core_puts_effort_line_in_request_and_nudges(monkeypatch):
             return Response(content="done", model="fake")
 
     monkeypatch.setattr(core, "load_provider", lambda *a, **k: Fake())
-    monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: ([], "", "", "", "", "", "", "", "", ""))
+    monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: ([], "", "", "", "", "", "", "", "", "", ""))
     monkeypatch.setattr(core, "log_exchange", lambda *a, **k: None, raising=False)
     out = core.run("how many files are in my downloads folder")
     assert out == "done"

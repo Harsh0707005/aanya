@@ -127,7 +127,7 @@ def test_run_loop_with_code_profile_refuses_then_delegates(monkeypatch):
 
     monkeypatch.setattr(core, "load_provider", lambda *a, **k: Provider())
     monkeypatch.setattr(core, "detect_provider_override", lambda q: None)
-    monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: ([], "", "", "", "", "", "", "", "", ""))
+    monkeypatch.setattr(core, "_gather_preflight", lambda *a, **k: ([], "", "", "", "", "", "", "", "", "", ""))
     monkeypatch.setattr(core, "log_exchange", lambda *a, **k: None)
     monkeypatch.setattr(core, "merge_exchange_trace", lambda *a, **k: None)
     monkeypatch.setattr(core, "should_consolidate", lambda: False)

@@ -673,7 +673,8 @@ def _gather_preflight(
 
     Returns
     ``(turns, memory_context, workflows, lessons, project_block, work_block,
-    saved_workflow_block, sitemap_block, appmap_block, global_block)``.
+    saved_workflow_block, sitemap_block, appmap_block, global_block,
+    knowledge_block)``.
 
     Each submission runs under a *fresh* ``contextvars.copy_context()`` so
     ``user_scope`` (and any other ContextVar bound on this thread) reaches the
@@ -685,6 +686,7 @@ def _gather_preflight(
     """
     from . import app_memory as _app_memory
     from . import global_memory as _global_memory
+    from .memory import knowledge as _knowledge
     from . import projects as _projects
     from . import site_memory as _site_memory
 
@@ -718,6 +720,7 @@ def _gather_preflight(
         f_sitemaps = _submit(_site_memory.maps_for_query, query)
         f_appmaps = _submit(_app_memory.maps_for_query, query)
         f_global = _submit(_global_memory.relevant_block, query, set(tool_names))
+        f_knowledge = _submit(_knowledge.relevant_knowledge, query)
         turns = f_turns.result() if f_turns is not None else []
         memory_context = f_memory.result()
         workflows = f_workflows.result()
@@ -728,6 +731,7 @@ def _gather_preflight(
         sitemap_block = f_sitemaps.result()
         appmap_block = f_appmaps.result()
         global_block = f_global.result()
+        knowledge_block = f_knowledge.result()
 
     return (
         turns,
@@ -740,6 +744,7 @@ def _gather_preflight(
         sitemap_block,
         appmap_block,
         global_block,
+        knowledge_block,
     )
 
 
@@ -900,6 +905,7 @@ def run(
         sitemap_block,
         appmap_block,
         global_block,
+        knowledge_block,
     ) = _gather_preflight(
         query, tool_names, source=source, conversation_id=conversation_id
     )
@@ -1075,6 +1081,8 @@ def run(
         )
     if global_block:
         context_parts.append(global_block)
+    if knowledge_block:
+        context_parts.append(knowledge_block)
     if appmap_block:
         context_parts.append(
             "What you already know about CONTROLLING the app(s) this request touches "
