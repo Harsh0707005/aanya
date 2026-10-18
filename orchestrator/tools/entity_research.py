@@ -57,7 +57,7 @@ _USER_AGENT = (
 )
 _HTTP_TIMEOUT = 12
 _MAX_WORKERS = 6
-_OUT_DIR = Path.home() / "Documents" / "EntityResearch"
+_OUT_DIR = Path.home() / "Documents" / "aanya" / "entity-research"
 
 _VALID_ACTIONS = frozenset(
     {
@@ -1963,7 +1963,7 @@ register(
             "exhaustive version. Actions: list_capabilities (live inventory of "
             "configured API keys + free sources), research (default), account_hunt, "
             "domain_recon, check_identifiers, reverse_image. Saves each research "
-            "run under ~/Documents/EntityResearch/. "
+            "run under ~/Documents/aanya/entity-research/. "
             "Access: always try anonymous fetch first; when a source is "
             "hard-blocked/captcha/login-walled, items marked needs-browser / "
             "'needs signed-in browser' are leads to finish via a signed-in "

@@ -2,7 +2,7 @@
 
 Covers the documented Audio API surface that applies to speech-to-text —
 transcriptions and translations — plus a local transcript store under
-~/Documents/Transcripts/ (list/get/search/delete/summarize already-saved
+~/Documents/aanya/transcripts/ (list/get/search/delete/summarize already-saved
 files). Credentials come from OPENAI_API_KEY; never hardcoded.
 """
 
@@ -36,7 +36,7 @@ _MAX_UPLOAD_BYTES = 24 * 1024 * 1024  # stay under OpenAI's 25 MB limit
 _CHUNK_SECONDS = 600.0  # 10 minutes per chunk when splitting large files
 _OVERLAP_SECONDS = 1.5  # overlap so words at a cut aren't truncated
 _QUIET_MEAN_DB = -18.0  # normalize when mean volume is at or below this
-_DEFAULT_OUTPUT_DIR = "~/Documents/Transcripts/"
+_DEFAULT_OUTPUT_DIR = "~/Documents/aanya/transcripts/"
 _DEFAULT_MODEL = "gpt-4o-mini-transcribe"
 _TRANSLATE_MODEL = "whisper-1"
 _FFMPEG_TIMEOUT = 300.0
@@ -1034,7 +1034,7 @@ register(
             "webm, mp4) using OpenAI's transcription models (Whisper / gpt-4o-mini-transcribe) "
             "with automatic audio chunking for large files, optional loudness normalization, "
             "and optional LLM-driven summarization. Automatically saves transcript outputs to "
-            "~/Documents/Transcripts/. Actions: transcribe_file (one path), transcribe_files "
+            "~/Documents/aanya/transcripts/. Actions: transcribe_file (one path), transcribe_files "
             "(list of paths), translate_file (speech → English via /v1/audio/translations), "
             "list_models (live inventory of transcription models), list_transcripts / "
             "get_transcript / search_transcripts / delete_transcript (local saved files), "
@@ -1104,7 +1104,7 @@ register(
                     "type": "string",
                     "description": (
                         "Directory for saved transcript .txt files. "
-                        "Defaults to ~/Documents/Transcripts/."
+                        "Defaults to ~/Documents/aanya/transcripts/."
                     ),
                 },
                 "model": {
@@ -1142,7 +1142,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="aanya-transcribe",
-        description="Transcribe local audio/video files via OpenAI and save them to ~/Documents/Transcripts/.",
+        description="Transcribe local audio/video files via OpenAI and save them to ~/Documents/aanya/transcripts/.",
     )
     parser.add_argument("paths", nargs="+", help="Audio or video file path(s)")
     parser.add_argument("--summarize", action="store_true", help="Also generate a short summary")

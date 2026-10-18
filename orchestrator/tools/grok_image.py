@@ -26,7 +26,7 @@ _API_URL = "https://api.x.ai/v1/images/generations"
 _DEFAULT_MODEL = "grok-imagine-image-2.0"
 _QUALITY_MODEL = "grok-imagine-image-2.0"
 _ENV_DIR = "GROK_MEDIA_DIR"
-_DEFAULT_DIR = "~/Documents/GrokMedia"
+_DEFAULT_DIR = "~/Documents/aanya/media"
 _N_MIN = 1
 _N_MAX = 10
 _GEN_TIMEOUT = 180
@@ -355,7 +355,7 @@ register(
             "Generate images with Grok Imagine (xAI) and save them to disk. "
             "Uses grok-imagine-image-2.0 via POST /v1/images/generations. "
             "Returns the absolute path, byte size, and model id of each saved file "
-            f"(default directory ~/Documents/GrokMedia/, override with output_dir or {_ENV_DIR}). "
+            f"(default directory ~/Documents/aanya/media/, override with output_dir or {_ENV_DIR}). "
             "This generates new pictures; it does not analyse an existing image."
         ),
         parameters={
@@ -395,7 +395,7 @@ register(
                     "type": "string",
                     "description": (
                         "Directory to write the files into. "
-                        f"Default ~/Documents/GrokMedia/ or {_ENV_DIR}."
+                        f"Default ~/Documents/aanya/media/ or {_ENV_DIR}."
                     ),
                 },
                 "label": {

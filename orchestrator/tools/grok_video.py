@@ -31,7 +31,7 @@ _START_URL = "https://api.x.ai/v1/videos/generations"
 _POLL_URL = "https://api.x.ai/v1/videos/{request_id}"
 _DEFAULT_MODEL = "grok-imagine-video-1.5"
 _ENV_DIR = "GROK_MEDIA_DIR"
-_DEFAULT_DIR = "~/Documents/GrokMedia"
+_DEFAULT_DIR = "~/Documents/aanya/media"
 _START_TIMEOUT = 60
 _DOWNLOAD_TIMEOUT = 120
 _DEFAULT_POLL_TIMEOUT = 480  # 8 minutes, inside the 5–10 minute default range
@@ -437,7 +437,7 @@ register(
             "Submits POST /v1/videos/generations (model grok-imagine-video-1.5) and polls "
             "GET /v1/videos/{request_id} until the video is done, then downloads it. "
             "Returns the absolute path and byte size. "
-            f"Default directory ~/Documents/GrokMedia/videos/ (override with output_dir or {_ENV_DIR}). "
+            f"Default directory ~/Documents/aanya/media/videos/ (override with output_dir or {_ENV_DIR}). "
             "If video generation is not enabled on the account, the tool returns the API's "
             "literal error and does not substitute an image. "
             "Pass image (local path or URL) to animate a still (image-to-video)."
