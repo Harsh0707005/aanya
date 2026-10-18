@@ -280,6 +280,20 @@ def server_browser_refusal() -> str | None:
     return None
 
 
+def _extension_args() -> list[str]:
+    """Unpacked extensions to force-load on every launch (comma-separated dirs
+    in AANYA_BROWSER_EXTENSIONS). A developer-mode/unpacked extension already
+    in the profile can get dropped on an automation launch, so naming it here
+    guarantees it loads — e.g. a site's own Run/Notes widget that only exists
+    as an extension. Off by default; only existing directories are passed."""
+    import os as _os
+    raw = (_os.environ.get("AANYA_BROWSER_EXTENSIONS") or "").strip()
+    if not raw:
+        return []
+    dirs = [d.strip() for d in raw.split(",") if d.strip() and _os.path.isdir(_os.path.expanduser(d.strip()))]
+    return [f"--load-extension={','.join(_os.path.expanduser(d) for d in dirs)}"] if dirs else []
+
+
 def launch_instance() -> None:
     """Start a separate instance of the browser on our profile with remote
     debugging on. `-n` forces a new instance even if the user already has the
@@ -298,6 +312,7 @@ def launch_instance() -> None:
             f"--remote-debugging-port={_cdp_port()}",
             f"--user-data-dir={profile_dir()}",
             "--no-first-run", "--no-default-browser-check",
+            *_extension_args(),
             "about:blank",
         ],
         check=False, capture_output=True, timeout=15,

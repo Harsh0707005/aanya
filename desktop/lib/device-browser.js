@@ -72,6 +72,20 @@ function browserConfig({ env = process.env, homedir = os.homedir() } = {}) {
 
 /** argv for launching our own Chrome (detached, via `open -gna`): -g keeps it
     behind whatever the user is working in. */
+function extensionArgs(env) {
+  // Unpacked extensions to force-load every launch (AANYA_BROWSER_EXTENSIONS,
+  // comma-separated dirs). A developer-mode extension already in the profile
+  // can get dropped on an automation launch, so naming it guarantees it loads
+  // (e.g. a site's Run/Notes widget that lives only as an extension). Off by
+  // default; only existing directories are passed.
+  const raw = String((env || process.env).AANYA_BROWSER_EXTENSIONS || '').trim();
+  if (!raw) return [];
+  const dirs = raw.split(',').map((d) => d.trim()).filter((d) => {
+    try { return d && require('fs').statSync(d).isDirectory(); } catch { return false; }
+  });
+  return dirs.length ? [`--load-extension=${dirs.join(',')}`] : [];
+}
+
 function buildLaunchArgs(cfg) {
   return [
     '-g', '-na', cfg.app,
@@ -80,6 +94,7 @@ function buildLaunchArgs(cfg) {
     `--user-data-dir=${cfg.profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
+    ...extensionArgs(cfg.env),
     'about:blank',
   ];
 }

@@ -257,3 +257,19 @@ def test_description_hints_name_the_real_parameters():
                         ("browser_find", "query"), ("browser_evaluate", "expression"),
                         ("browser_type", "value"), ("browser_file_upload", "target")]:
         assert wrong not in props[name], (name, wrong)
+
+
+def test_extension_args_force_loads_existing_dirs(tmp_path, monkeypatch):
+    """AANYA_BROWSER_EXTENSIONS force-loads unpacked extensions (e.g. a site's
+    Run/Notes widget that only exists as an extension) so an automation launch
+    can't silently drop them."""
+    from orchestrator.tools import browser_mcp
+
+    ext = tmp_path / "margin-notes"
+    ext.mkdir()
+    monkeypatch.setenv("AANYA_BROWSER_EXTENSIONS", f"{ext},{tmp_path / 'gone'}")
+    args = browser_mcp._extension_args()
+    assert args == [f"--load-extension={ext}"]  # only the existing dir
+
+    monkeypatch.delenv("AANYA_BROWSER_EXTENSIONS", raising=False)
+    assert browser_mcp._extension_args() == []
