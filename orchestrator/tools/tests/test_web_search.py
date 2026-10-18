@@ -5,7 +5,16 @@ from __future__ import annotations
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from orchestrator.tools.web_search import _web_search
+
+
+@pytest.fixture(autouse=True)
+def _skip_paid_search_tiers(monkeypatch):
+    """These tests target SerpAPI / fallback behaviour; skip DeepSeek and Grok."""
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("GROK_API_KEY", raising=False)
 
 
 def _organic_result(position: int, title: str, snippet: str, link: str) -> dict:

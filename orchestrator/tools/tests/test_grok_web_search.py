@@ -1,4 +1,8 @@
-"""Hermetic tests for the Grok-first web_search route (HTTP mocked)."""
+"""Hermetic tests for the Grok web_search route (HTTP mocked).
+
+DeepSeek is the live top route; these tests delenv DEEPSEEK_API_KEY so they
+isolate Grok's behaviour when DeepSeek is skipped.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,14 @@ import io
 import json
 import urllib.error
 
+import pytest
+
 from orchestrator.tools import web_search as ws
+
+
+@pytest.fixture(autouse=True)
+def _no_deepseek(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
 
 
 class _Resp:

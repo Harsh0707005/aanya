@@ -26,9 +26,12 @@ BRAVE = ('<div class="snippet svelte-x" data-pos="0" data-type="web"><div><a hre
 
 @pytest.fixture(autouse=True)
 def _no_real_browser(monkeypatch):
-    """Keep these tests hermetic: the google-in-chrome step must never reach the real MCP browser."""
+    """Keep these tests hermetic: the google-in-chrome step must never reach the real MCP browser.
+    Also skip DeepSeek/Grok so the HTML/SerpAPI fallback chain is what under test."""
     from orchestrator.tools import browser_mcp
     monkeypatch.setattr(browser_mcp, "enabled", lambda: False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("GROK_API_KEY", raising=False)
 
 
 def _serp_http(code):
@@ -48,7 +51,8 @@ def test_quota_429_falls_back_to_brave_first(monkeypatch):
         fetched.append(url); return BRAVE
     monkeypatch.setattr(ws.urllib.request, "urlopen", _serp_http(429))
     monkeypatch.setattr(ws, "_fetch", fetch)
-    out = json.loads(ws._web_search("union jack van", num_results=5))
+    # Query must share content words with the Brave fixture (relevance gate).
+    out = json.loads(ws._web_search("zeke main line yelp", num_results=5))
     assert out["search_parameters"]["engine"] == "brave" and "429" in out["note"]
     assert out["search_results"][0] == {"title": "ZEKE'S MAIN LINE - Yelp", "snippet": "1 review of ZEKE", "link": "https://www.yelp.com/biz/zekes", "position": 1}
     assert out["search_results"][1]["link"] == "https://second.example/p"

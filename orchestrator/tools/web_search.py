@@ -1,4 +1,11 @@
-"""Search the web: Grok live search, then SerpAPI, then the HTML/browser chain."""
+"""Search the web / fetch a page.
+
+Routing (search): DeepSeek Search → Grok live search → SerpAPI → HTML engines
+(brave, bing, duckduckgo) then real Google in the device browser
+(`_google_via_chrome`, serialised through `_browser_lock`).
+
+Fetch: optional ``url`` uses DeepSeek Fetch first, then plain HTTP.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +24,11 @@ _SERPAPI_URL = "https://serpapi.com/search.json"
 _GROK_RESPONSES_URL = "https://api.x.ai/v1/responses"
 _GROK_SEARCH_MODEL = "grok-4.7"
 _GROK_SEARCH_TIMEOUT = 90
+_DEEPSEEK_SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
+_DEEPSEEK_FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
+_DEEPSEEK_TIMEOUT = 18
+_DEEPSEEK_MAX_COUNT = 50
+_DEEPSEEK_MAX_QUERY = 128
 _MAX_RESULTS = 100
 _DEFAULT_NUM_RESULTS = 10
 _DEFAULT_GOOGLE_DOMAIN = "google.com"
@@ -184,10 +196,10 @@ def _google_via_chrome(q: str, num: int) -> list[dict]:
     return results[:num]
 
 
-# Order: the engines that answer plain HTTP first (fast, and they run in
-# parallel), and a real Google search in the automation Chrome only as the last
-# resort — it is slow, serialised through one browser, and in production it
-# runs on the user's own Mac.
+# Last tier after DeepSeek / Grok / SerpAPI: cheap HTML engines first (brave,
+# bing, duckduckgo), then a real Google search in the automation Chrome — slow,
+# serialised through one browser, and in production runs on the user's Mac.
+# If every route fails, tell the caller to research with the browser tools.
 _FALLBACKS = (("brave", _brave_html), ("bing", _bing_html), ("duckduckgo", _ddg_html), ("google-chrome", _google_via_chrome))
 
 
@@ -244,7 +256,11 @@ def _fallback_search(q: str, num: int, why: str) -> str:
                 "note": f"served by {name} because {why}",
             }, indent=2)
         errors.append(f"{name}: no results parsed")
-    return "error: every search engine failed — " + "; ".join(errors)
+    return (
+        "error: every search engine failed — all server-side engines failed; "
+        "research with the browser tools on the user's device — "
+        + "; ".join(errors)
+    )
 
 
 def _normalize_num(num_results) -> int:
@@ -351,6 +367,189 @@ def _grok_payload_to_results(data: dict, num: int) -> list[dict]:
     return results
 
 
+def _deepseek_build_query(q: str, lang: str) -> str:
+    """Append ``lang:<lang>`` when language is set; keep the final query ≤128 chars."""
+    base = (q or "").strip()
+    if not base:
+        return ""
+    if not lang:
+        return base[:_DEEPSEEK_MAX_QUERY]
+    op = f" lang:{lang}"
+    room = _DEEPSEEK_MAX_QUERY - len(op)
+    if room < 1:
+        # Extremely long language tag — still never send empty/over-length.
+        return base[:_DEEPSEEK_MAX_QUERY]
+    trimmed = base if len(base) <= room else base[:room].rstrip()
+    if not trimmed:
+        return base[:_DEEPSEEK_MAX_QUERY]
+    return trimmed + op
+
+
+def _deepseek_headers(key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def _deepseek_post(url: str, payload: dict, key: str) -> tuple[int, str]:
+    """POST JSON to DeepSeek. Returns (status, body). Raises URLError/HTTPError
+    are converted by callers; HTTPError is returned as (code, body)."""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers=_deepseek_headers(key),
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_DEEPSEEK_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = getattr(resp, "status", 200)
+            try:
+                status = int(status)
+            except (TypeError, ValueError):
+                status = 200
+            return status, raw
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        return int(exc.code), detail or str(exc.reason)
+
+
+def _deepseek_payload_to_results(data: dict, num: int) -> list[dict]:
+    """Map DeepSeek search results onto the tool's title/snippet/link shape."""
+    rows: list[dict] = []
+    for item in data.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        link = str(item.get("url") or "").strip()
+        if not link.startswith(("http://", "https://")):
+            continue
+        snippet = str(item.get("snippet") or "").strip()
+        if not snippet:
+            snippet = str(item.get("summary") or "").strip()
+        rows.append({
+            "title": str(item.get("title") or ""),
+            "snippet": snippet,
+            "link": link,
+            "position": len(rows) + 1,
+            "summary": item.get("summary"),
+            "date": item.get("date"),
+            "authority": item.get("authority"),
+            "rerank_score": item.get("rerank_score"),
+            "site_name": item.get("site_name"),
+        })
+        if len(rows) >= num:
+            break
+    return rows
+
+
+def _attempt_deepseek(q: str, num: int, domain: str, lang: str) -> tuple[str | None, str | None]:
+    """Try DeepSeek Search.
+
+    Returns (json, None) on success, (None, None) when DEEPSEEK_API_KEY is
+    absent, or (None, reason) on any failure so the chain falls through.
+    """
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        return None, None
+    ds_q = _deepseek_build_query(q, lang)
+    if not ds_q:
+        return None, "deepseek: empty query after language clamp"
+    count = max(1, min(num, _DEEPSEEK_MAX_COUNT))
+    try:
+        status, raw = _deepseek_post(
+            _DEEPSEEK_SEARCH_URL,
+            {"query": ds_q, "count": count, "need_content": False},
+            key,
+        )
+    except Exception as exc:  # noqa: BLE001 — never abort the search chain
+        return None, f"deepseek: {exc}"[:200]
+    if status < 200 or status >= 300:
+        return None, f"deepseek HTTP {status}: {raw[:160]}"
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, "deepseek returned invalid JSON"
+    if not isinstance(data, dict):
+        return None, "deepseek returned non-object JSON"
+    if data.get("error"):
+        return None, f"deepseek error: {str(data.get('error'))[:160]}"
+    api_results = data.get("results")
+    if not isinstance(api_results, list) or not api_results:
+        return None, "deepseek returned no results"
+    results = _deepseek_payload_to_results(data, num)
+    if not results:
+        return None, "deepseek returned no usable results"
+    payload = {
+        "search_results": results,
+        "search_parameters": {
+            "query": q,
+            "num_results": num,
+            "google_domain": domain,
+            "language": lang,
+            "engine": "deepseek",
+        },
+        "total_results_count": len(api_results),
+        "note": "served by deepseek",
+    }
+    return json.dumps(payload, indent=2), None
+
+
+def _plain_http_fetch(url: str, why: str) -> str:
+    """Degrade DeepSeek fetch to a plain HTTP GET + tag strip. Never raises."""
+    try:
+        html = _fetch(url, timeout=_DEEPSEEK_TIMEOUT)
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+        title = _strip_tags(title_m.group(1)) if title_m else ""
+        content = _strip_tags(html)
+        return json.dumps({
+            "url": url,
+            "title": title,
+            "content": content,
+            "engine": "http",
+            "note": f"deepseek fetch unavailable ({why}); served plain HTTP",
+        }, indent=2)
+    except Exception as exc:  # noqa: BLE001
+        return (
+            f"error: fetch failed — deepseek unavailable ({why}); "
+            f"plain HTTP also failed: {exc}"
+        )
+
+
+def _fetch_via_deepseek(url: str) -> str:
+    """Fetch a URL as Markdown via DeepSeek, else plain HTTP. Never raises."""
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        return _plain_http_fetch(url, "DEEPSEEK_API_KEY is not set")
+    try:
+        status, raw = _deepseek_post(_DEEPSEEK_FETCH_URL, {"url": url}, key)
+    except Exception as exc:  # noqa: BLE001
+        return _plain_http_fetch(url, f"network: {exc}"[:160])
+    if status < 200 or status >= 300:
+        return _plain_http_fetch(url, f"HTTP {status}: {raw[:120]}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return _plain_http_fetch(url, "invalid JSON")
+    if not isinstance(data, dict):
+        return _plain_http_fetch(url, "non-object JSON")
+    if data.get("error"):
+        return _plain_http_fetch(url, f"error: {str(data.get('error'))[:120]}")
+    content = data.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return _plain_http_fetch(url, "empty content")
+    title = data.get("title") if isinstance(data.get("title"), str) else ""
+    return json.dumps({
+        "url": url,
+        "title": title or "",
+        "content": content,
+        "engine": "deepseek-fetch",
+        "note": "served by deepseek-fetch",
+    }, indent=2)
+
+
 def _attempt_grok(q: str, num: int, domain: str, lang: str) -> tuple[str | None, str | None]:
     """Try Grok live web search.
 
@@ -425,12 +624,20 @@ def _attempt_grok(q: str, num: int, domain: str, lang: str) -> tuple[str | None,
 
 
 def _web_search(
-    query: str,
+    query: str | None = None,
     num_results: int = _DEFAULT_NUM_RESULTS,
     google_domain: str = _DEFAULT_GOOGLE_DOMAIN,
     language: str = _DEFAULT_LANGUAGE,
+    url: str | None = None,
 ) -> str:
-    q = str(query).strip() if query is not None else ""
+    fetch_url = str(url).strip() if url else ""
+    if fetch_url:
+        return _fetch_via_deepseek(fetch_url)
+
+    if query is None:
+        return "error: provide query (search) or url (fetch)"
+
+    q = str(query).strip()
     if not q:
         return "error: query is required and cannot be empty"
 
@@ -442,16 +649,19 @@ def _web_search(
     if not lang:
         lang = _DEFAULT_LANGUAGE
 
-    # Grok first. No key, zero links, or any error falls through; google_domain
-    # and language are tolerated here and only applied on the SerpAPI route.
+    # DeepSeek → Grok → SerpAPI → HTML/browser. Missing keys and any failure
+    # fall through; reasons accumulate into the fallback note.
+    deepseek_json, deepseek_why = _attempt_deepseek(q, num, domain, lang)
+    if deepseek_json:
+        return deepseek_json
+
     grok_json, grok_why = _attempt_grok(q, num, domain, lang)
     if grok_json:
         return grok_json
 
     def _fall(why: str) -> str:
-        if grok_why:
-            why = f"{grok_why}; {why}"
-        return _fallback_search(q, num, why)
+        parts = [p for p in (deepseek_why, grok_why, why) if p]
+        return _fallback_search(q, num, "; ".join(parts) if parts else why)
 
     api_key = os.environ.get("SERP_API_KEY", "").strip()
     if not api_key:
@@ -466,8 +676,8 @@ def _web_search(
         "hl": lang,
     }
 
-    url = f"{_SERPAPI_URL}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, method="GET")
+    serp_url = f"{_SERPAPI_URL}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(serp_url, method="GET")
 
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -529,24 +739,37 @@ register(
         name="web_search",
         aliases={'q': 'query', 'search': 'query', 'text': 'query'},
         description=(
-            "Search the web. Returns search results with titles, snippets, and URLs. "
-            "Tries Grok live web search first when GROK_API_KEY is set, then Google via SerpAPI, "
-            "then Google in aanya's own Chrome, then Brave, Bing, and DuckDuckGo when a route "
-            "is missing, errors, or returns nothing — so always call this rather than scraping "
-            "a search engine with curl. google_domain and language apply to the SerpAPI route "
-            "and are ignored by Grok."
+            "Search the web or fetch a page. Search returns titles, snippets, and URLs. "
+            "Order: DeepSeek Search (DEEPSEEK_API_KEY) → Grok live search (GROK_API_KEY) → "
+            "Google via SerpAPI → Brave/Bing/DuckDuckGo HTML → Google in the device browser. "
+            "Always call this rather than scraping a search engine with curl. "
+            "DeepSeek query operators pass through in the query string: site:, -site:, "
+            '"exact phrase", after:, before:, lang: (language is also applied as lang:<code>). '
+            "Pass url instead of query to fetch a page as Markdown via DeepSeek Fetch "
+            "(falls back to plain HTTP). google_domain applies to SerpAPI."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "The search text to look up on the web.",
+                    "description": (
+                        "The search text to look up on the web. "
+                        "Supports DeepSeek operators (site:, -site:, quotes, after:, before:)."
+                    ),
+                },
+                "url": {
+                    "type": "string",
+                    "description": (
+                        "Fetch this URL as Markdown (DeepSeek Fetch, then plain HTTP). "
+                        "When set, search is skipped — do not also pass query."
+                    ),
                 },
                 "num_results": {
                     "type": "integer",
                     "description": (
-                        "How many results to return (default 10, maximum 100)."
+                        "How many results to return (default 10, maximum 100). "
+                        "DeepSeek Search clamps its own count to 50."
                     ),
                 },
                 "google_domain": {
@@ -560,11 +783,11 @@ register(
                     "type": "string",
                     "description": (
                         'Result language code such as "en", "es", "fr" '
-                        '(default "en").'
+                        "(default \"en\"). Pushed to DeepSeek as lang:<code>."
                     ),
                 },
             },
-            "required": ["query"],
+            "required": [],
         },
         handler=_web_search,
         # Several searches in one turn run at once. The last-resort browser
