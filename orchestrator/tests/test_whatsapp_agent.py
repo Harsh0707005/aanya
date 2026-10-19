@@ -37,6 +37,7 @@ def _inbound(from_number="15551230000", body="hi"):
 
 
 def test_unknown_number_gets_exactly_one_notice(monkeypatch, sent):
+    monkeypatch.delenv("AANYA_WHATSAPP_PUBLIC", raising=False)  # invite-only
     monkeypatch.setattr(agent.whatsapp_links, "user_for_number", lambda n: None)
     notified: set[str] = set()
     monkeypatch.setattr(agent.whatsapp_links, "was_notified", lambda n: agent.whatsapp_links.normalize(n) in notified)
@@ -109,6 +110,71 @@ def test_stale_slow_after_terminal_is_dropped(monkeypatch, sent):
                            status=TaskStatus.DONE, title="t", result="ok", error=None)
     agent._on_task_event("slow", task)  # task already done → drop
     assert sent == []
+
+
+class _SyncThread:
+    """A threading.Thread stand-in that runs the target immediately on start()."""
+    def __init__(self, target=None, args=(), **kw):
+        self._t, self._a = target, args
+
+    def start(self):
+        if self._t:
+            self._t(*self._a)
+
+
+def test_public_mode_provisions_an_account_and_runs_the_turn(monkeypatch):
+    monkeypatch.setenv("AANYA_WHATSAPP_PUBLIC", "1")
+    monkeypatch.setattr(agent.whatsapp_links, "user_for_number", lambda n: None)
+    prov = {}
+    monkeypatch.setattr(agent.whatsapp_links, "provision", lambda n: (UID, True))
+    monkeypatch.setattr(agent.auth_store, "provision_user", lambda uid, email, *a, **k: prov.setdefault("email", email) or True)
+    ran = {}
+    monkeypatch.setattr(agent, "_run_turn", lambda uid, msg: ran.setdefault("uid", str(uid)))
+    monkeypatch.setattr(agent.threading, "Thread", _SyncThread)
+
+    agent.handle_inbound(_inbound())
+
+    assert ran["uid"] == UID                       # the turn ran as the provisioned account
+    assert prov["email"] == "wa.15551230000@whatsapp.aanya"  # account row created (best-effort)
+
+
+def test_public_first_contact_welcomes_and_skips_the_brain(monkeypatch, sent):
+    import orchestrator.core as core
+    monkeypatch.setattr(agent.whatsapp_links, "get_link",
+                        lambda uid: {"origin": "whatsapp", "welcomed": False, "onboarded": False})
+    marked = {}
+    monkeypatch.setattr(agent.whatsapp_links, "mark_welcomed", lambda uid: marked.setdefault("v", True))
+    monkeypatch.setattr(core, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("brain must not run on welcome")))
+
+    agent._run_turn(UID, _inbound(body="hi there"))
+
+    assert marked.get("v") is True
+    assert len(sent) == 1 and "I'm aanya" in sent[0][1] and "email" in sent[0][1].lower()
+
+
+def test_onboarding_context_until_details_captured(monkeypatch, sent):
+    import orchestrator.core as core
+    import orchestrator.server as server
+    calls = {}
+    monkeypatch.setattr(core, "run", lambda q, **k: calls.update(k) or "ok")
+    monkeypatch.setattr(server, "headless_excluded_tools", lambda *a, **k: set())
+    monkeypatch.setattr(agent.conversations, "create_conversation", lambda *a, **k: "c1")
+    monkeypatch.setattr(agent.whatsapp_links, "set_conversation_id", lambda *a, **k: None)
+
+    # welcomed, not onboarded → onboarding context is passed, names the save tool
+    monkeypatch.setattr(agent.whatsapp_links, "get_link",
+                        lambda uid: {"origin": "whatsapp", "welcomed": True, "onboarded": False,
+                                     "conversation_id": "c1", "contact_name": None, "contact_email": None})
+    agent._run_turn(UID, _inbound(body="my name is Sam"))
+    assert calls["extra_context"] and "whatsapp_contact" in calls["extra_context"]
+
+    # onboarded → no onboarding context
+    calls.clear()
+    monkeypatch.setattr(agent.whatsapp_links, "get_link",
+                        lambda uid: {"origin": "whatsapp", "welcomed": True, "onboarded": True,
+                                     "conversation_id": "c1", "contact_name": "Sam", "contact_email": "s@x.com"})
+    agent._run_turn(UID, _inbound(body="what's the weather"))
+    assert calls["extra_context"] is None
 
 
 def test_webhook_routes_to_registered_handler(monkeypatch):

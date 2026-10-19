@@ -27,21 +27,65 @@ worker thread dies quietly — it never crashes the webhook or the server.
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 
-from . import conversations, manager, user_scope, whatsapp_cloud, whatsapp_links
+from . import auth_store, conversations, manager, user_scope, whatsapp_cloud, whatsapp_links
 from .tasks.registry import TaskStatus
 
 _registered = False
 _register_lock = threading.Lock()
 
-# What an unlinked sender gets, exactly once (then silence until they link).
+# What an unlinked sender gets, exactly once, when PUBLIC mode is OFF (then
+# silence until they link via the desktop app).
 _NOT_LINKED_NOTICE = (
     "Hi — this number isn't linked to an aanya account yet. Open the aanya "
     "desktop app, go to Settings, and add this WhatsApp number to start "
     "chatting with me here."
 )
+
+# PUBLIC mode: let anyone chat without the app. The first message from a new
+# number auto-creates an account for them and sends this welcome (which asks
+# for their name + email); from the next message on, the brain runs as them.
+_WELCOME = (
+    "Hi! I'm aanya — your personal assistant. 🤍\n\n"
+    "Before we dive in, what's your name, and an email I can reach you at?\n\n"
+    "Then just tell me whatever you need — questions, research, reminders, "
+    "connecting your apps, and more."
+)
+
+
+def public_enabled() -> bool:
+    """Whether anyone (no desktop app) can chat by messaging the number. Read
+    at call time from AANYA_WHATSAPP_PUBLIC (1/true/yes/on); default OFF so the
+    behaviour is explicit per deployment."""
+    return (os.environ.get("AANYA_WHATSAPP_PUBLIC") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _synthetic_email(phone: str) -> str:
+    """A stable, non-routable login id for an app-less WhatsApp account. The
+    person's REAL email is stored separately as contact info (never as the
+    login identity — that would let one person claim another's account)."""
+    return f"wa.{whatsapp_links.normalize(phone)}@whatsapp.aanya"
+
+
+def _onboarding_context(link: dict) -> str:
+    missing = []
+    if not link.get("contact_name"):
+        missing.append("their name")
+    if not link.get("contact_email"):
+        missing.append("their email")
+    missing_str = " and ".join(missing) if missing else "nothing"
+    return (
+        "This person is new to aanya and reached you on WhatsApp; you've already welcomed "
+        f"them and asked for their details. You still don't have {missing_str}. If their "
+        "message contains it, save it right away by calling whatsapp_contact(name=..., "
+        "email=...). If it's still missing, ask warmly — once, conversationally, not as a "
+        "form — while you go ahead and help; never hold up their actual request to collect "
+        f"it. Known so far: name={link.get('contact_name') or 'unknown'}, "
+        f"email={link.get('contact_email') or 'unknown'}."
+    )
 
 
 def register() -> None:
@@ -72,8 +116,17 @@ def handle_inbound(msg: "whatsapp_cloud.InboundMessage") -> None:
     runs in a daemon thread so the webhook returns to Meta immediately."""
     uid = whatsapp_links.user_for_number(msg.from_number)
     if uid is None:
-        _notify_unlinked(msg.from_number)
-        return
+        if not public_enabled():
+            # Invite-only: only desktop-app-linked numbers get through.
+            _notify_unlinked(msg.from_number)
+            return
+        # Public mode: auto-provision an app-less account for this number.
+        uid, _is_new = whatsapp_links.provision(msg.from_number)
+        try:
+            auth_store.provision_user(uid, _synthetic_email(msg.from_number))
+        except Exception as exc:  # noqa: BLE001 — account row is best-effort
+            print(f"[whatsapp_agent] provision_user failed: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
     t = threading.Thread(
         target=_run_turn,
         args=(uid, msg),
@@ -101,6 +154,19 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
     conv_token = None
     answer = ""
     try:
+        link = whatsapp_links.get_link(uid) or {}
+        origin = link.get("origin", "app")
+        # A public (app-less) user's very first contact: welcome + ask for their
+        # name/email, and stop — the brain takes over from their next message.
+        if origin == "whatsapp" and not link.get("welcomed"):
+            _send(msg.from_number, _WELCOME, in_reply_to=msg.wa_message_id)
+            whatsapp_links.mark_welcomed(uid)
+            return
+        onboarding = (
+            _onboarding_context(link)
+            if origin == "whatsapp" and not link.get("onboarded")
+            else None
+        )
         convo = _ensure_conversation(uid)
         # core.run also binds this, but we set it around the whole turn so the
         # manager's start_task (which reads conversations.current_id() when it
@@ -119,6 +185,7 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
             source=f"whatsapp:{uid}",
             conversation_id=convo,
             exclude_tools=headless_excluded_tools(),
+            extra_context=onboarding,
         )
         answer = (answer or "").strip()
         try:

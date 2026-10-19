@@ -84,6 +84,34 @@ def test_one_account_per_number():
 
 
 @requires_db
+def test_provision_and_onboarding_lifecycle():
+    phone = "19990003333"
+    uid, is_new = wl.provision(phone)
+    try:
+        assert is_new is True
+        # Idempotent: a second message returns the SAME account, not a new one.
+        uid2, is_new2 = wl.provision("+1 999 000 3333")
+        assert uid2 == uid and is_new2 is False
+
+        link = wl.get_link(uid)
+        assert link["origin"] == "whatsapp"
+        assert link["welcomed"] is False and link["onboarded"] is False
+
+        wl.mark_welcomed(uid)
+        assert wl.get_link(uid)["welcomed"] is True
+
+        # Name first → not onboarded yet; then email → onboarded.
+        wl.set_contact(uid, name="Sam")
+        l1 = wl.get_link(uid)
+        assert l1["contact_name"] == "Sam" and l1["onboarded"] is False
+        wl.set_contact(uid, email="sam@example.com")
+        l2 = wl.get_link(uid)
+        assert l2["contact_email"] == "sam@example.com" and l2["onboarded"] is True
+    finally:
+        wl.unlink_user(uid)
+
+
+@requires_db
 def test_relinking_a_new_number_resets_the_thread():
     uid = uuid.uuid4()
     try:

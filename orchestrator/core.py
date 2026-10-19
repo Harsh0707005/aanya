@@ -837,6 +837,7 @@ def run(
     exclude_tools: set[str] | None = None,
     conversation_id: str | None = None,
     profile: str | None = None,
+    extra_context: str | None = None,
 ) -> str:
     """`profile` shapes how the run may work: None (default) or "code" — a
     task whose work is implementing/changing code in a repository, which must
@@ -1105,6 +1106,10 @@ def run(
             "you learn something new and reusable about an app, save it with app_note:\n"
             + appmap_block
         )
+    if extra_context:
+        # Caller-supplied, per-request guidance (e.g. WhatsApp onboarding state).
+        # Rides with the request so the cached system/tools prefix is untouched.
+        context_parts.append(extra_context)
     messages = turns + [Message(role="user", content=_with_request_context(query, context_parts))]
     unlocked_tools: set[str] = set()
     actions_taken: list[str] = []  # tool calls made this run, for introspection later

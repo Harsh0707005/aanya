@@ -49,6 +49,8 @@ OWNER_ONLY = "owner_only"
 _PLATFORM = {
     # memory + notes
     "remember", "search_memory", "update_memory", "forget", "site_note", "app_note", "query_actions",
+    # a WhatsApp user saving their own name/email during onboarding
+    "whatsapp_contact",
     # read-only shared know-how (orchestrator/global_memory), the same for everyone
     "global_knowledge",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped
@@ -62,7 +64,7 @@ _PLATFORM = {
     "schedule_task", "list_schedules", "cancel_schedule", "update_schedule",
     "save_workflow", "list_workflows", "forget_workflow", "run_workflow",
     # public-service lookups
-    "web_search", "wikipedia_revision", "currency_converter", "base64_codec",
+    "web_search", "wikipedia_revision", "currency_converter", "base64_codec", "humanise",
     # model-side helpers
     "consult", "get_tool_schema",
     # polls a check command — for non-owners each poll is routed to THEIR device

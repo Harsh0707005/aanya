@@ -51,6 +51,15 @@ CREATE TABLE IF NOT EXISTS whatsapp_unlinked_notices (
     phone TEXT PRIMARY KEY,
     notified_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Public (app-less) WhatsApp accounts auto-created on first contact: origin
+-- distinguishes them from app-linked rows, welcomed_at gates the one-time
+-- welcome, and contact_* / onboarded_at hold the name+email collected in chat.
+ALTER TABLE whatsapp_links ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'app';
+ALTER TABLE whatsapp_links ADD COLUMN IF NOT EXISTS contact_name TEXT;
+ALTER TABLE whatsapp_links ADD COLUMN IF NOT EXISTS contact_email TEXT;
+ALTER TABLE whatsapp_links ADD COLUMN IF NOT EXISTS onboarded_at TIMESTAMPTZ;
+ALTER TABLE whatsapp_links ADD COLUMN IF NOT EXISTS welcomed_at TIMESTAMPTZ;
 """
 
 _schema_ready = False
@@ -193,6 +202,25 @@ def unlink_user(user_id) -> bool:
         return False
 
 
+_LINK_SELECT = (
+    "phone, conversation_id, created_at, origin, contact_name, contact_email, "
+    "onboarded_at, welcomed_at"
+)
+
+
+def _link_row_to_dict(row) -> dict:
+    return {
+        "phone": row[0],
+        "conversation_id": row[1],
+        "created_at": row[2].isoformat() if row[2] else None,
+        "origin": row[3] or "app",
+        "contact_name": row[4],
+        "contact_email": row[5],
+        "onboarded": row[6] is not None,
+        "welcomed": row[7] is not None,
+    }
+
+
 def get_link(user_id) -> dict | None:
     """The account's WhatsApp link, or None if not linked / store down."""
     if not _available():
@@ -201,20 +229,106 @@ def get_link(user_id) -> dict | None:
         with _connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT phone, conversation_id, created_at FROM whatsapp_links "
-                    "WHERE user_id = %s",
+                    f"SELECT {_LINK_SELECT} FROM whatsapp_links WHERE user_id = %s",
                     (str(_as_uuid(user_id)),),
                 )
                 row = cur.fetchone()
-        if not row:
-            return None
-        return {
-            "phone": row[0],
-            "conversation_id": row[1],
-            "created_at": row[2].isoformat() if row[2] else None,
-        }
+        return _link_row_to_dict(row) if row else None
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_links] get_link failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Public (app-less) WhatsApp accounts
+# ---------------------------------------------------------------------------
+
+def provision(phone: str) -> tuple[uuid.UUID, bool]:
+    """Ensure a whatsapp-origin account/link exists for ``phone``. Returns
+    ``(user_id, is_new)`` — ``is_new`` True only on the very first contact.
+
+    Mints a fresh user id (no users-table dependency here — the agent layer
+    creates the account row best-effort). With no store, returns a throwaway
+    id and True (degraded: the turn can still run, nothing persists)."""
+    digits = normalize(phone)
+    if not digits:
+        return uuid.uuid4(), True
+    if not _available():
+        return uuid.uuid4(), True
+    try:
+        new_id = uuid.uuid4()
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO whatsapp_links (user_id, phone, origin) "
+                    "VALUES (%s, %s, 'whatsapp') ON CONFLICT (phone) DO NOTHING "
+                    "RETURNING user_id",
+                    (str(new_id), digits),
+                )
+                row = cur.fetchone()
+                if row is None:  # already existed (another message raced us)
+                    cur.execute(
+                        "SELECT user_id FROM whatsapp_links WHERE phone = %s", (digits,)
+                    )
+                    row = cur.fetchone()
+            conn.commit()
+        return _as_uuid(row[0]), (str(_as_uuid(row[0])) == str(new_id))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] provision failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return uuid.uuid4(), True
+
+
+def mark_welcomed(user_id) -> None:
+    if not _available():
+        return
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE whatsapp_links SET welcomed_at = now(), updated_at = now() "
+                    "WHERE user_id = %s AND welcomed_at IS NULL",
+                    (str(_as_uuid(user_id)),),
+                )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] mark_welcomed failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def set_contact(user_id, name: str | None = None, email: str | None = None) -> dict | None:
+    """Record the name / email collected in chat. Sets ``onboarded_at`` once
+    both are known. Returns the updated link dict (best-effort)."""
+    if not _available():
+        return None
+    name = (name or "").strip() or None
+    email = (email or "").strip() or None
+    if name is None and email is None:
+        return get_link(user_id)
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE whatsapp_links SET
+                        contact_name  = COALESCE(%s, contact_name),
+                        contact_email = COALESCE(%s, contact_email),
+                        updated_at = now()
+                    WHERE user_id = %s
+                    """,
+                    (name, email, str(_as_uuid(user_id))),
+                )
+                cur.execute(
+                    "UPDATE whatsapp_links SET onboarded_at = now() "
+                    "WHERE user_id = %s AND onboarded_at IS NULL "
+                    "AND contact_name IS NOT NULL AND contact_email IS NOT NULL",
+                    (str(_as_uuid(user_id)),),
+                )
+            conn.commit()
+        return get_link(user_id)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] set_contact failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
         return None
 

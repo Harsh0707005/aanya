@@ -335,6 +335,62 @@ def create_user(email: str, password: str, display_name: str = "") -> dict:
         conn.close()
 
 
+def provision_user(user_id, email: str, display_name: str = "") -> bool:
+    """Create an ACTIVE account with a caller-supplied id, no password, no
+    approval queue — for auto-provisioned WhatsApp-native users (see
+    whatsapp_agent.py). Idempotent on the id; best-effort (never raises):
+    returns True if a row was created, False if it already existed or the
+    store is unavailable."""
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (id, email, password_hash, display_name, status, "
+                "is_admin, approved_at) "
+                "VALUES (%s, %s, '', %s, 'active', false, now()) "
+                "ON CONFLICT (id) DO NOTHING",
+                (str(user_id), (email or "").strip().lower(), (display_name or "").strip()),
+            )
+            created = cur.rowcount
+        conn.commit()
+        user_scope.clear_owner_cache()
+        return bool(created)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[auth_store] provision_user failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+    finally:
+        conn.close()
+
+
+def set_display_name(user_id, name: str) -> None:
+    """Update an account's display name (best-effort). Used when a WhatsApp
+    user tells aanya their name during onboarding."""
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET display_name = %s, updated_at = now() WHERE id = %s",
+                ((name or "").strip(), str(user_id)),
+            )
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[auth_store] set_display_name failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
 def find_user_for_login(email: str) -> dict | None:
     """Full row (including password_hash) for a login attempt. Never expose
     password_hash beyond this module."""
