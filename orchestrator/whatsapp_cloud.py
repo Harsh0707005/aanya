@@ -392,6 +392,146 @@ def phone_numbers(waba: str | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Media: download (inbound) + upload & send (outbound)
+# ---------------------------------------------------------------------------
+
+_MEDIA_MAX_BYTES = 25 * 1024 * 1024  # matches attachments.py's upload cap
+
+
+def download_media(media_id: str) -> tuple[bytes, str]:
+    """Fetch an inbound media file's bytes + mime type. Two hops: GET the media
+    node for its (short-lived) download URL, then GET that URL with the token."""
+    meta = _graph_request(str(media_id).strip())
+    url = str(meta.get("url") or "").strip()
+    mime = str(meta.get("mime_type") or "").split(";")[0].strip()
+    size = meta.get("file_size")
+    try:
+        if size is not None and int(size) > _MEDIA_MAX_BYTES:
+            raise WhatsAppAPIError(f"media too large ({int(size):,} bytes)")
+    except (TypeError, ValueError):
+        pass
+    if not url:
+        raise WhatsAppAPIError("media node has no download url")
+    token = _token()
+    req = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {token}", "User-Agent": "aanya"}, method="GET"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = resp.read(_MEDIA_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise WhatsAppAPIError(f"media download HTTP {exc.code}") from None
+    except Exception as exc:  # noqa: BLE001
+        raise WhatsAppAPIError(f"media download failed: {type(exc).__name__}: {exc}") from None
+    if len(data) > _MEDIA_MAX_BYTES:
+        raise WhatsAppAPIError("media exceeds the size limit")
+    return data, mime
+
+
+def upload_media(data: bytes, mime_type: str, filename: str = "file") -> str:
+    """Upload bytes to the WhatsApp phone number's media store; returns the
+    media id to send with. multipart/form-data, built by hand (no requests dep)."""
+    phone_id = _phone_number_id()
+    token = _token()
+    if not phone_id or not token:
+        raise WhatsAppAPIError("WhatsApp Cloud API is not configured")
+    mime = (mime_type or "application/octet-stream").split(";")[0].strip() or "application/octet-stream"
+    boundary = "----aanya" + os.urandom(16).hex()
+    crlf = b"\r\n"
+
+    def _part(name: str, value: str) -> bytes:
+        return (
+            f'--{boundary}{crlf.decode()}Content-Disposition: form-data; name="{name}"'
+            f'{crlf.decode()}{crlf.decode()}{value}{crlf.decode()}'
+        ).encode("utf-8")
+
+    body = b"".join([
+        _part("messaging_product", "whatsapp"),
+        _part("type", mime),
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+            f'filename="{_safe_media_name(filename)}"\r\nContent-Type: {mime}\r\n\r\n'
+        ).encode("utf-8"),
+        data, crlf,
+        f"--{boundary}--{crlf.decode()}".encode("utf-8"),
+    ])
+    url = f"{_GRAPH_BASE}/{phone_id}/media"
+    req = urllib.request.Request(
+        url, data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        code, msg = _parse_meta_error(detail)
+        raise WhatsAppAPIError(f"media upload HTTP {exc.code}: {msg}", code=code, status=int(exc.code)) from None
+    except Exception as exc:  # noqa: BLE001
+        raise WhatsAppAPIError(f"media upload failed: {type(exc).__name__}: {exc}") from None
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        raise WhatsAppAPIError(f"media upload returned non-JSON: {raw[:160]!r}") from None
+    mid = str((parsed or {}).get("id") or "").strip()
+    if not mid:
+        raise WhatsAppAPIError(f"media upload returned no id: {raw[:160]!r}")
+    return mid
+
+
+def _safe_media_name(name: str) -> str:
+    base = "".join(c for c in (name or "file") if c.isalnum() or c in "._- ").strip() or "file"
+    return base[:120]
+
+
+def _kind_for_mime(mime_type: str, filename: str = "") -> str:
+    """WhatsApp message type for an outbound file. Only jpeg/png send as image;
+    other images and everything non-audio/video go as a document (safe default
+    that always renders and keeps the filename)."""
+    m = (mime_type or "").lower()
+    if m in ("image/jpeg", "image/png"):
+        return "image"
+    if m.startswith("audio/"):
+        return "audio"
+    if m == "video/mp4" or m.startswith("video/"):
+        return "video"
+    return "document"
+
+
+def send_media(
+    to_e164: str,
+    kind: str,
+    media_id: str,
+    *,
+    caption: str = "",
+    filename: str = "",
+) -> dict:
+    """Send an already-uploaded media file (image/document/audio/video)."""
+    to = _normalize_msisdn(to_e164)
+    if not to:
+        raise WhatsAppAPIError("send_media: empty recipient")
+    if kind not in ("image", "document", "audio", "video"):
+        kind = "document"
+    obj: dict[str, Any] = {"id": media_id}
+    # audio can't carry a caption; documents keep their filename.
+    if caption and kind in ("image", "video", "document"):
+        obj["caption"] = caption[: _WA_TEXT_MAX - 1]
+    if kind == "document" and filename:
+        obj["filename"] = filename[:240]
+    return _post_messages({
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": kind,
+        kind: obj,
+    })
+
+
+# ---------------------------------------------------------------------------
 # Inbound parsing
 # ---------------------------------------------------------------------------
 
@@ -404,6 +544,9 @@ class InboundMessage:
     body: str
     raw: dict
     to_number: str = ""
+    # For image/document/audio/video/sticker messages: {kind, id, mime_type,
+    # filename, caption, voice}. None for a plain text message.
+    media: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -504,7 +647,10 @@ def parse_inbound(payload: dict | None) -> ParseResult:
                 if not wa_id or not from_number:
                     continue
                 msg_type = str(msg.get("type") or "unknown")
+                media = _extract_media(msg)
                 body = _extract_body(msg)
+                if not body and media:
+                    body = media.get("caption") or ""
                 messages.append(InboundMessage(
                     wa_message_id=wa_id,
                     from_number=from_number,
@@ -513,8 +659,34 @@ def parse_inbound(payload: dict | None) -> ParseResult:
                     body=body,
                     raw=msg,
                     to_number=to_number,
+                    media=media,
                 ))
     return ParseResult(messages, status_count, tuple(statuses))
+
+
+_MEDIA_KINDS = ("image", "document", "audio", "video", "sticker")
+
+
+def _extract_media(msg: dict) -> dict | None:
+    """Media descriptor for an image/document/audio/video/sticker message, or
+    None. The bytes are fetched later with ``download_media(id)``."""
+    kind = str(msg.get("type") or "")
+    if kind not in _MEDIA_KINDS:
+        return None
+    obj = msg.get(kind)
+    if not isinstance(obj, dict):
+        return None
+    mid = str(obj.get("id") or "").strip()
+    if not mid:
+        return None
+    return {
+        "kind": kind,
+        "id": mid,
+        "mime_type": str(obj.get("mime_type") or "").split(";")[0].strip(),
+        "filename": str(obj.get("filename") or "").strip(),
+        "caption": str(obj.get("caption") or "").strip(),
+        "voice": bool(obj.get("voice")),
+    }
 
 
 def _extract_body(msg: dict) -> str:
@@ -917,8 +1089,8 @@ def handle_webhook(payload: dict) -> dict:
             stored += 1
         if not inserted:
             continue  # Meta retry of a message we already handled
-        if not msg.body:
-            continue
+        if not msg.body and not msg.media:
+            continue  # nothing we can act on (e.g. a location/contact card)
         if _MESSAGE_HANDLER is not None:
             # The brain owns the reply (account resolution, run-as-user,
             # progress updates). It must not raise into the webhook.

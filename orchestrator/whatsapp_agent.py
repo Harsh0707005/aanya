@@ -31,7 +31,15 @@ import os
 import sys
 import threading
 
-from . import auth_store, conversations, manager, user_scope, whatsapp_cloud, whatsapp_links
+from . import (
+    attachments,
+    auth_store,
+    conversations,
+    manager,
+    user_scope,
+    whatsapp_cloud,
+    whatsapp_links,
+)
 from .tasks.registry import TaskStatus
 
 _registered = False
@@ -216,11 +224,20 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
         if convo:
             conv_token = conversations.set_current_id(convo)
 
+        # Interpret anything the user sent (image / pdf / audio / file).
+        query_text, attach_metas, direct = _media_input(msg)
+        if direct is not None:
+            _send(msg.from_number, direct, in_reply_to=msg.wa_message_id)
+            return
+        final_query = attachments.augment_query(query_text, attach_metas) if attach_metas else query_text
+        if not (final_query or "").strip():
+            final_query = "(The user sent an attachment with no caption — look at it and help.)"
+
         from .core import run as core_run
         from .server import headless_excluded_tools
 
         answer = core_run(
-            msg.body,
+            final_query,
             manager=True,
             voice=False,
             source=f"whatsapp:{uid}",
@@ -239,6 +256,8 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
         if not answer:
             answer = "(no reply)"
         _send(msg.from_number, answer, in_reply_to=msg.wa_message_id)
+        # Send any files aanya produced this turn (notes, docs, images, …).
+        _send_outbound_files(convo, msg.from_number)
     except Exception as exc:  # noqa: BLE001 — never crash the worker thread
         err = f"{type(exc).__name__}: {exc}"
         print(f"[whatsapp_agent] turn failed: {err}", file=sys.stderr, flush=True)
@@ -256,6 +275,101 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
         if conv_token is not None:
             conversations.reset_current_id(conv_token)
         user_scope.reset_current_user_id(token)
+
+
+# ---------------------------------------------------------------------------
+# Media: interpret what the user SENDS, and send back what aanya PRODUCES
+# ---------------------------------------------------------------------------
+
+def _default_media_name(kind: str, mime: str) -> str:
+    import mimetypes
+
+    ext = mimetypes.guess_extension((mime or "").split(";")[0].strip() or "") or ""
+    base = {"image": "image", "document": "document", "audio": "voice",
+            "video": "video", "sticker": "sticker"}.get(kind, "file")
+    return f"{base}{ext}"
+
+
+def _media_input(msg: "whatsapp_cloud.InboundMessage") -> tuple[str, list[dict], str | None]:
+    """Turn an inbound message into (query_text, attachments, direct_reply).
+    Downloads + interprets any media (audio → transcript, image/pdf/file →
+    attachment that augment_query reads). direct_reply, when set, is a plain
+    message to send instead of running the brain."""
+    media = getattr(msg, "media", None)
+    if not media:
+        return msg.body, [], None
+    kind = media.get("kind")
+    caption = (media.get("caption") or msg.body or "").strip()
+    try:
+        data, dl_mime = whatsapp_cloud.download_media(media["id"])
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_agent] media download failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return caption, [], "I couldn't download that — could you send it again?"
+    mime = media.get("mime_type") or dl_mime
+    filename = media.get("filename") or _default_media_name(kind, mime)
+
+    if kind == "audio":
+        transcript = ""
+        try:
+            from .pwa import _transcribe_bytes
+
+            transcript = (_transcribe_bytes(data, filename, mime) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[whatsapp_agent] transcription failed: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+        if not transcript:
+            if caption:
+                return caption, [], None
+            return "", [], "I couldn't make out that voice note — could you type it or send it again?"
+        return (f"{caption}\n\n{transcript}".strip() if caption else transcript), [], None
+
+    # image / document / video / sticker → save; augment_query describes/extracts it.
+    try:
+        meta = attachments.save_upload(data, filename, mime)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_agent] save_upload failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return caption, [], "That file was too big or I couldn't read it — could you resend a smaller one?"
+    return caption, [meta], None
+
+
+def _send_outbound_files(convo: str | None, number: str) -> None:
+    """Send every file aanya attached this turn (via send_file / make_file /
+    media it produced) to the user over WhatsApp, as proper media messages."""
+    if not convo:
+        return
+    try:
+        from . import outbound_files
+        from .logging_store import get_exchange_trace, latest_user_exchange_id
+
+        eid = latest_user_exchange_id(convo)
+        if not eid:
+            return
+        files = (get_exchange_trace(eid) or {}).get("attachments") or []
+        for f in files:
+            fid = f.get("id")
+            path = outbound_files.resolve(fid) if fid else None
+            if not path:
+                continue
+            _send_one_file(number, path, f.get("filename") or path.name, f.get("content_type") or "")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_agent] outbound files failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def _send_one_file(number: str, path, filename: str, content_type: str) -> None:
+    import mimetypes
+
+    try:
+        data = path.read_bytes()
+        mime = content_type or (mimetypes.guess_type(str(path))[0] or "application/octet-stream")
+        media_id = whatsapp_cloud.upload_media(data, mime, filename)
+        kind = whatsapp_cloud._kind_for_mime(mime, filename)
+        whatsapp_cloud.send_media(number, kind, media_id, filename=filename)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_agent] send file '{filename}' failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
 
 
 def _ensure_conversation(uid) -> str | None:

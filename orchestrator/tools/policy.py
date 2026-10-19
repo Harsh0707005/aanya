@@ -51,6 +51,9 @@ _PLATFORM = {
     "remember", "search_memory", "update_memory", "forget", "site_note", "app_note", "query_actions",
     # a WhatsApp user saving their own name/email during onboarding
     "whatsapp_contact",
+    # create a note/doc from content the model writes, attached to send to the
+    # user (safe: only writes to the per-user outbound store, no arbitrary path)
+    "make_file",
     # read-only shared know-how (orchestrator/global_memory), the same for everyone
     "global_knowledge",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped
