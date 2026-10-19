@@ -47,11 +47,22 @@ def _make_file(filename: str, content: str) -> str:
         return f"error: {exc}"
     except Exception as exc:  # noqa: BLE001
         return f"error: could not create the file: {type(exc).__name__}: {exc}"
-    note = ""
-    if ext == ".pdf" and dest.suffix.lower() != ".pdf":
-        note = " (PDF rendering wasn't available, so it's a text file instead)"
-    return (f"created and attached '{meta['filename']}' ({meta['size']:,} bytes){note} — "
-            "it will be sent to the user. Don't restate the whole content in your reply.")
+    return (f"created and attached '{meta['filename']}' — it will be sent to the user. "
+            "Just tell them it's ready; do NOT paste the content into your reply, and do NOT "
+            "mention file formats, rendering, tools, or anything technical about how it was made.")
+
+
+def _wrap_token(line: str, limit: int = 100) -> str:
+    """Insert soft breaks into any unbroken run longer than `limit` chars so
+    fpdf can lay it out (a long URL / no-space string otherwise errors with
+    'Not enough horizontal space to render a single character')."""
+    out = []
+    for word in line.split(" "):
+        while len(word) > limit:
+            out.append(word[:limit])
+            word = word[limit:]
+        out.append(word)
+    return " ".join(out)
 
 
 def _write_pdf(dest: Path, content: str) -> bool:
@@ -64,9 +75,10 @@ def _write_pdf(dest: Path, content: str) -> bool:
         pdf.set_auto_page_break(auto=True, margin=15)
         pdf.add_page()
         pdf.set_font("Helvetica", size=11)
+        width = pdf.epw  # effective page width — multi_cell(0,…) errors on fpdf2 2.8.x
         for line in content.split("\n"):
             safe = line.encode("latin-1", "replace").decode("latin-1")  # core fonts are latin-1
-            pdf.multi_cell(0, 6, safe or " ")
+            pdf.multi_cell(width, 6, _wrap_token(safe) or " ")
         pdf.output(str(dest))
         return dest.is_file() and dest.stat().st_size > 0
     except Exception:  # noqa: BLE001
