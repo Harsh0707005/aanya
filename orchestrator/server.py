@@ -43,6 +43,8 @@ Endpoints:
     POST /device/heartbeat — keep the device marked live (~every 20s)
     GET  /device/list     — currently connected devices
     POST /webhook/github  — GitHub push webhook (HMAC auth, no bearer token)
+    GET  /webhook/whatsapp — Meta WhatsApp Cloud API verify handshake
+    POST /webhook/whatsapp — Meta WhatsApp Cloud API inbound messages
     GET  /                — the aanya PWA (client/index.html + static assets)
 
 Auth: a bearer token in `Authorization: Bearer <token>` — either the master
@@ -80,7 +82,7 @@ from typing import Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
@@ -89,6 +91,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, public_surface, turn_inbox, ui, user_input, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
+from . import whatsapp_cloud
 from .device_registry import registry as device_registry
 from .logging_store import (
     get_exchange_trace,
@@ -1638,6 +1641,66 @@ async def github_webhook(request: Request) -> dict:
         )
     result = deploy_queue.on_push(payload)
     return {"ok": True, "result": result}
+
+
+@app.get("/webhook/whatsapp")
+async def whatsapp_webhook_verify(request: Request) -> PlainTextResponse:
+    """Meta WhatsApp Cloud API webhook verification handshake.
+
+    Meta GETs with ``hub.mode``, ``hub.verify_token``, ``hub.challenge``. We
+    echo the challenge as plain text when the token matches; otherwise 403.
+    No bearer auth — Meta cannot present one.
+    """
+    if not whatsapp_cloud.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="server misconfigured: WhatsApp Cloud API env vars are not set",
+        )
+    params = request.query_params
+    echoed = whatsapp_cloud.verify_challenge(
+        params.get("hub.mode"),
+        params.get("hub.verify_token"),
+        params.get("hub.challenge"),
+    )
+    if echoed is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="verification failed",
+        )
+    return PlainTextResponse(content=echoed)
+
+
+@app.post("/webhook/whatsapp")
+async def whatsapp_webhook(request: Request) -> dict:
+    """Meta WhatsApp Cloud API inbound webhook. No bearer token.
+
+    When ``WHATSAPP_APP_SECRET`` is set, ``X-Hub-Signature-256`` is verified
+    (same HMAC scheme as GitHub). Always returns ``{"ok": true}`` for a
+    parseable-or-not body so a malformed payload cannot 500 into a Meta
+    retry storm; allowlisted auto-replies run in a background thread.
+    """
+    if not whatsapp_cloud.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="server misconfigured: WhatsApp Cloud API env vars are not set",
+        )
+    body = await request.body()
+    app_secret = os.environ.get("WHATSAPP_APP_SECRET", "").strip()
+    if app_secret:
+        sig = request.headers.get("x-hub-signature-256", "")
+        if not verify_signature(body, sig, app_secret):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid signature",
+            )
+    try:
+        payload = json.loads(body) if body else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        whatsapp_cloud.handle_webhook(payload)
+    except Exception as exc:  # noqa: BLE001 — never 500 into Meta retries
+        print(f"[server] /webhook/whatsapp handler error: {exc}", file=sys.stderr, flush=True)
+    return {"ok": True}
 
 
 @app.get("/tasks", dependencies=[Depends(_require_auth)])
