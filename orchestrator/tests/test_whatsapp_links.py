@@ -34,6 +34,29 @@ def test_validation_and_normalization():
     assert not wl.is_valid_number("1" * 20)        # too long
 
 
+def test_suffix_match_tolerates_a_missing_country_code():
+    # inbound always full E.164; stored may omit the country code
+    assert wl._suffix_match("919638724826", "9638724826")   # stored national, inbound intl
+    assert wl._suffix_match("9638724826", "919638724826")   # symmetric
+    assert wl._suffix_match("919638724826", "919638724826") # identical
+    assert not wl._suffix_match("919638724826", "999999")   # too few digits
+    assert not wl._suffix_match("911111112222", "913333332222")  # differ above the suffix...
+    assert not wl._suffix_match("12345", "")                # empty
+
+
+@requires_db
+def test_user_for_number_matches_a_country_codeless_stored_number():
+    import uuid as _uuid
+    uid = _uuid.uuid4()
+    try:
+        wl.link_number(uid, "9000000004")  # linked WITHOUT country code (10 digits)
+        # Inbound from WhatsApp arrives full E.164 → still resolves to this account.
+        assert wl.user_for_number("919000000004") == uid
+        assert wl.user_for_number("+91 90000 00004") == uid
+    finally:
+        wl.unlink_user(uid)
+
+
 def test_degrades_without_a_database(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     uid = uuid.uuid4()

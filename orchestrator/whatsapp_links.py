@@ -355,8 +355,28 @@ def set_contact(user_id, name: str | None = None, email: str | None = None) -> d
         return None
 
 
+# A phone matches by its last N digits when an exact match fails — so a number
+# linked WITHOUT its country code (e.g. the app user typed "9638724826") still
+# matches the full E.164 WhatsApp always delivers ("919638724826"). 10 = a
+# full national subscriber number in most countries, enough to be unambiguous
+# at this scale while never matching on a short fragment.
+_SUFFIX_MATCH_DIGITS = 10
+
+
+def _suffix_match(inbound: str, stored: str) -> bool:
+    """True if one of the two numbers is the other's trailing-digit suffix and
+    they share at least _SUFFIX_MATCH_DIGITS trailing digits (country code the
+    only difference)."""
+    if not inbound or not stored:
+        return False
+    short, long_ = (stored, inbound) if len(stored) <= len(inbound) else (inbound, stored)
+    return len(short) >= _SUFFIX_MATCH_DIGITS and long_.endswith(short)
+
+
 def user_for_number(phone: str) -> uuid.UUID | None:
-    """The account linked to ``phone`` (any format), or None. Best-effort."""
+    """The account linked to ``phone``, or None. Exact match first, then a
+    suffix match (tolerating a stored number that omits the country code).
+    Best-effort."""
     digits = normalize(phone)
     if not digits or not _available():
         return None
@@ -367,7 +387,15 @@ def user_for_number(phone: str) -> uuid.UUID | None:
                     "SELECT user_id FROM whatsapp_links WHERE phone = %s", (digits,)
                 )
                 row = cur.fetchone()
-        return _as_uuid(row[0]) if row else None
+                if row:
+                    return _as_uuid(row[0])
+                # No exact row — try a suffix match against all links.
+                cur.execute("SELECT user_id, phone FROM whatsapp_links")
+                matches = [r for r in cur.fetchall() if _suffix_match(digits, r[1] or "")]
+        # Only trust a suffix match when it's unambiguous (one candidate).
+        if len(matches) == 1:
+            return _as_uuid(matches[0][0])
+        return None
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_links] user_for_number failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
@@ -410,7 +438,19 @@ def link_to_account(guest_uid, target_uid) -> bool:
                 cur.execute("SELECT 1 FROM whatsapp_links WHERE user_id = %s", (target,))
                 target_has_link = cur.fetchone() is not None
                 if target_has_link:
-                    # Target already has its own number; don't create a second.
+                    # Target already has its own number; don't create a second,
+                    # but keep the MORE COMPLETE number (the one with a country
+                    # code) so routing from inbound E.164 still matches.
+                    cur.execute("SELECT phone FROM whatsapp_links WHERE user_id = %s", (target,))
+                    tphone = (cur.fetchone() or [""])[0] or ""
+                    cur.execute("SELECT phone FROM whatsapp_links WHERE user_id = %s", (guest,))
+                    gphone = (cur.fetchone() or [""])[0] or ""
+                    if len(gphone) > len(tphone):
+                        cur.execute(
+                            "UPDATE whatsapp_links SET phone = %s, updated_at = now() "
+                            "WHERE user_id = %s",
+                            (gphone, target),
+                        )
                     cur.execute("DELETE FROM whatsapp_links WHERE user_id = %s", (guest,))
                 else:
                     cur.execute(
