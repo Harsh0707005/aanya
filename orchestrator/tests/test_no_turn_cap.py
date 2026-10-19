@@ -12,6 +12,18 @@ from orchestrator import core
 from orchestrator.providers.base import Message, Response, ToolCall
 
 
+def _word(n: int) -> str:
+    """A distinct letters-only token per call, so a genuine long run's tool
+    results are substantively new each time (a real worker inspects/changes
+    different things) — not a counter that collapses to one fingerprint and
+    would (correctly) read as churn to the info-gain circuit breaker."""
+    s, n = "", n + 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(97 + r) + s
+    return s
+
+
 class _Worker:
     """Makes `n` distinct tool calls, then answers. Records what it saw."""
 
@@ -25,7 +37,8 @@ class _Worker:
         if self.calls > self.n:
             return Response(content=self.answer, model="fake", tool_calls=[])
         return Response(content="", model="fake", tool_calls=[
-            ToolCall(id=f"c{self.calls}", name="run_shell", arguments={"command": f"echo {self.calls}"})
+            ToolCall(id=f"c{self.calls}", name="run_shell",
+                     arguments={"command": f"inspect the {_word(self.calls)} component"})
         ])
 
 

@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
@@ -1203,6 +1204,93 @@ class _LoopBreaker:
 
 
 # ---------------------------------------------------------------------------
+# Information-gain circuit breaker (general, not per-scenario).
+#
+# _LoopBreaker catches the IDENTICAL call repeated. The worse, subtler failure
+# is "thrashing by variation": different params, different pages, a fresh curl
+# each time — the calls LOOK new, so the identical-call breaker never trips,
+# but the RESULTS stop being new. The agent looks busy and learns nothing.
+#
+# Real case this was built from: a WhatsApp send returned "accepted" on every
+# attempt while the real block (a payment error) sat in one status field the
+# agent never read — ~400 browser calls + 65 hand-rolled curls over ~30 turns,
+# zero of which queried the authoritative status. The fix is general because it
+# measures information GAIN, not call content: once recent results stop being
+# novel, aanya is told to go read the system's own authoritative status for
+# what it just did (a delivery/job/run status, a health endpoint, an error
+# detail, logs) instead of guessing a cause or driving a UI — and if churn
+# persists past that nudge, the (LLM) progress check is forced off its normal
+# cadence. Nothing here names any service.
+_INFO_WINDOW = 15            # look at the last N information-seeking calls
+_INFO_MIN_NOVEL = 3          # fewer than this many novel results in the window = churning
+_INFO_COOLDOWN = 10          # turns between repeated nudges/escalations
+# Bookkeeping / introspection tools aren't information-gathering actions, so
+# they shouldn't dilute the novelty window.
+_INFO_META_TOOLS = {"get_tool_schema", "task_progress", "task_note",
+                    "send_thought", "list_tasks", "task_status", "cancel_task"}
+# Collapse the volatile parts of a result (ids, numbers, hashes, tokens,
+# timestamps) so two results that differ ONLY in those are not counted as new
+# information — "accepted" with a fresh wamid/id each time is not progress. A
+# long alphanumeric run (>=12) is an identifier/token/hash, not a word (real
+# words almost never run that long); any digit run is a count/timestamp.
+_INFO_VOLATILE_RE = re.compile(r"[a-z0-9]{12,}|\d+", re.I)
+
+_INFO_CHURN_NOTE = (
+    "Your last several tool calls are producing results you have effectively already seen — "
+    "you are cycling, not gathering new information. Varying HOW you try the same thing "
+    "(different parameters, different pages, another hand-written request) still counts as "
+    "cycling. Stop and change what you are doing:\n"
+    "1. A response of 'accepted' / 'success' / '200' is only an ACKNOWLEDGEMENT, not proof "
+    "the real effect happened. Do not treat it as success and do not theorise about why the "
+    "effect is missing.\n"
+    "2. The system you are acting on almost certainly exposes an AUTHORITATIVE status for "
+    "what you just did — a delivery/job/run status, a health or status endpoint, an error "
+    "detail, or logs. Find and READ that to learn the real reason, before any further "
+    "attempt and before driving a UI to investigate an API problem.\n"
+    "3. If you cannot reach such a status, stop and say exactly what you would need, or "
+    "consult — do not keep trying variations."
+)
+
+
+def _result_fingerprint(tool: str, result: str) -> str:
+    """Coarse shape of a tool result with volatile parts stripped."""
+    s = _INFO_VOLATILE_RE.sub("#", (result or "").lower())
+    s = re.sub(r"\s+", " ", s).strip()
+    return tool + "|" + s[:160]
+
+
+class _InfoGainTracker:
+    """Flags 'thrashing by variation' by measuring result novelty, not call
+    identity. check() returns 'none' | 'nudge' | 'escalate' once per cooldown
+    while churning: a cheap nudge first, then force the LLM progress check."""
+
+    def __init__(self):
+        self._seen: set[str] = set()
+        self._window: deque[bool] = deque(maxlen=_INFO_WINDOW)
+        self._last_action_turn = -10_000
+        self._nudged = False
+
+    def update(self, call, result: str) -> None:
+        if call.name in _INFO_META_TOOLS:
+            return
+        fp = _result_fingerprint(call.name, result)
+        self._window.append(fp not in self._seen)
+        self._seen.add(fp)
+
+    def _churning(self) -> bool:
+        return len(self._window) >= _INFO_WINDOW and sum(self._window) < _INFO_MIN_NOVEL
+
+    def check(self, turn: int) -> str:
+        if not self._churning() or turn - self._last_action_turn < _INFO_COOLDOWN:
+            return "none"
+        self._last_action_turn = turn
+        if not self._nudged:
+            self._nudged = True
+            return "nudge"
+        return "escalate"
+
+
+# ---------------------------------------------------------------------------
 # Hand-coding guard.
 #
 # Measured over 21 days: 404 background tasks were repo work ("Repo: ...,
@@ -1443,6 +1531,7 @@ def _run_loop(
     protect_from = len(messages)  # replayed history + the request itself
     turn = 0
     breaker = _LoopBreaker()
+    info = _InfoGainTracker()
     looping = False
     empty_replies = 0
     providers_tried: list[str] = []
@@ -1724,6 +1813,7 @@ def _run_loop(
             if on_tool_result:
                 on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=_cap_tool_result(result), tool_call_id=call.id))
+            info.update(call, result)
             if call.name != "get_tool_schema" and breaker.note(call, result) >= _REPEAT_ABORT_AT:
                 looping = True
 
@@ -1760,12 +1850,21 @@ def _run_loop(
                 "genuinely different action, or stop and report what is blocking you."
             )))
 
+        # Information-gain circuit breaker: results have stopped being novel
+        # (thrashing by variation). A cheap nudge first — go read the system's
+        # authoritative status instead of guessing; if churn persists past it,
+        # force the (LLM) progress check off its normal cadence.
+        _info_action = info.check(turn)
+        if _info_action == "nudge":
+            _status("note: results stopped being new — nudging toward reading authoritative status")
+            messages.append(Message(role="user", content=_INFO_CHURN_NOTE))
+
         # Periodic self-check instead of a turn cap. An independent inspector
         # reads the tool trail; if it judges the run stuck, aanya is told and
         # decides for herself whether to change approach or stop and report.
         # A second stuck verdict in a row (nothing changed after being told)
         # ends the run with the inspector's DONE/REMAINING account.
-        if turn % _PROGRESS_CHECK_EVERY == 0:
+        if turn % _PROGRESS_CHECK_EVERY == 0 or _info_action == "escalate":
             verdict, report = _check_progress(
                 provider,
                 goal=query,
