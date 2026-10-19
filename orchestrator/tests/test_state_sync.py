@@ -185,6 +185,25 @@ def test_tables_config_excludes_memory_state_and_schedules():
     assert "never deletes" in ss.__doc__.lower() or "NEVER deletes" in ss.__doc__
 
 
+def test_row_to_jsonable_stringifies_uuid_values():
+    import json
+    import uuid
+
+    uid = uuid.UUID("9f5b6f75-0000-0000-0000-000000000000")
+    row = {
+        "id": "5",
+        "user_id": uid,                       # non-PK UUID column
+        "title": "hi",
+        "tags": [uuid.UUID("11111111-0000-0000-0000-000000000000"), "x"],
+    }
+    out = ss.row_to_jsonable(row)
+    assert out["user_id"] == str(uid)
+    assert out["tags"][0] == "11111111-0000-0000-0000-000000000000"
+    # The whole payload must be serializable the way requests.post serializes it
+    # (stdlib json, no default=str) — this is what actually broke `aanya sync`.
+    json.dumps({"push": {"t": [out]}})
+
+
 def test_fingerprint_ignores_timestamp_columns():
     row_a = {
         "id": "1",

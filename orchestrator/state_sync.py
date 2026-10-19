@@ -31,6 +31,7 @@ import json
 import os
 import sys
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -56,7 +57,21 @@ _TS_FINGERPRINT_EXCLUDE = frozenset(
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 # Cap rows per table per call so one huge table never blows the payload.
-_ROW_CAP = 5000
+# Override with AANYA_SYNC_ROW_CAP — a smaller cap makes each round's
+# server-side apply finish faster (handy for a large first-time push so each
+# batch comfortably beats the HTTP read timeout and the watermark advances).
+try:
+    _ROW_CAP = max(1, int(os.environ.get("AANYA_SYNC_ROW_CAP", "5000")))
+except ValueError:
+    _ROW_CAP = 5000
+
+# HTTP read timeout for a /sync round trip. The server commits the whole
+# batch before responding, so a large batch needs headroom; override with
+# AANYA_SYNC_TIMEOUT.
+try:
+    _SYNC_TIMEOUT = max(30, int(os.environ.get("AANYA_SYNC_TIMEOUT", "120")))
+except ValueError:
+    _SYNC_TIMEOUT = 120
 
 # Default sync set. EXCLUDED by design (documented above):
 #   memory_state — per-side consolidation / procedure-mining markers
@@ -387,12 +402,20 @@ def row_to_jsonable(row: dict) -> dict:
     for k, v in row.items():
         if isinstance(v, datetime):
             out[k] = v.isoformat()
+        elif isinstance(v, uuid.UUID):
+            # Any UUID column (user_id, etc.) → its canonical string form, the
+            # same shape the protocol already uses for PK fields. Without this
+            # the stdlib JSON encoder requests.post uses raises
+            # "Object of type UUID is not JSON serializable".
+            out[k] = str(v)
         elif isinstance(v, memoryview):
             out[k] = list(v)
         elif isinstance(v, (list, tuple)):
             # embeddings / text arrays
             out[k] = [
-                float(x) if isinstance(x, float) else x for x in v
+                str(x) if isinstance(x, uuid.UUID)
+                else (float(x) if isinstance(x, float) else x)
+                for x in v
             ]
         elif hasattr(v, "tolist"):  # numpy-ish
             out[k] = v.tolist()
@@ -1389,7 +1412,7 @@ def run_sync(
                     url,
                     json=body,
                     headers=_auth_headers(),
-                    timeout=120,
+                    timeout=_SYNC_TIMEOUT,
                     verify=_tls_verify(),
                 )
             except requests.RequestException as exc:
