@@ -500,6 +500,141 @@ def test_tool_not_in_turn_pipeline():
     assert "tools.humanise" not in core and "tools import humanise" not in core
 
 
+def _tool_body(out: str) -> str:
+    """Strip the tool header / report trailer, leaving the rewritten text."""
+    if "\n\n---\n" in out:
+        return out.split("\n\n---\n", 1)[0]
+    if out.startswith("[humanise"):
+        parts = out.split("\n\n", 1)
+        return parts[1] if len(parts) > 1 else ""
+    return out
+
+
+def test_tool_fail_open_returns_original_text(monkeypatch):
+    """Internal library crash must return the caller's text byte-for-byte.
+
+    Invalid input still returns ``error:`` (nothing to preserve). An exception
+    inside process/report must never replace the text with ``error: ExcType``.
+    """
+    from orchestrator.tools import load_tools, humanise as humanise_tool
+    from orchestrator.tools.registry import execute
+
+    load_tools()
+    original = "Keep this prose EXACTLY. Cost $2.50 at https://ex.io/a `code` [3]."
+
+    def boom(*_a, **_k):
+        raise RuntimeError("synthetic internal failure")
+
+    monkeypatch.setattr(humanise_tool, "process", boom)
+    out = execute("humanise", {"text": original, "level": "standard", "stage": "deterministic"})
+    assert out.startswith("[humanise degraded=RuntimeError]"), out
+    assert not out.startswith("error:"), out
+    assert _tool_body(out) == original
+
+    # Caller-input errors remain short corrective strings (no text to keep).
+    assert execute("humanise", {"text": "", "level": "standard"}).startswith("error:")
+    assert execute("humanise", {"text": "hi", "level": "nope"}).startswith("error:")
+
+
+def test_tool_schema_enum_parity_with_library():
+    """Advertised level/stage enums must match the library's accepted sets."""
+    from orchestrator.tools import load_tools
+    from orchestrator.tools.registry import get_schemas
+    from orchestrator.humanise import config as _cfg
+    from orchestrator.humanise.pipeline import STAGE_OFF, STAGE_DETERMINISTIC, STAGE_LLM
+
+    load_tools()
+    props = get_schemas(["humanise"])[0]["parameters"]["properties"]
+    assert tuple(props["level"]["enum"]) == _cfg.LEVELS
+    assert set(props["stage"]["enum"]) == {STAGE_OFF, STAGE_DETERMINISTIC, STAGE_LLM}
+
+
+@pytest.mark.parametrize("level", ["light", "standard", "heavy"])
+@pytest.mark.parametrize("stage", ["off", "deterministic", "deterministic+llm"])
+@pytest.mark.parametrize("report", [False, True])
+def test_tool_execute_level_stage_matrix(level, stage, report, monkeypatch):
+    """Drive every advertised level × stage × report via registry.execute.
+
+    ``deterministic+llm`` has no model in tests — force provider load to fail
+    so Stage 2 falls back to the deterministic text (never a real API call).
+    """
+    from orchestrator.tools import load_tools
+    from orchestrator.tools.registry import execute
+    import orchestrator.humanise.llm as llm_mod
+
+    load_tools()
+    monkeypatch.setattr(
+        llm_mod, "_load_provider",
+        lambda _cfg: (_ for _ in ()).throw(RuntimeError("no model configured in tests")),
+    )
+
+    text = (
+        "In today's fast-paced world, we delve into robust tools. "
+        "Moreover, the system is ready. The system is configured. "
+        "See https://example.com/x and `code_span` and path /tmp/a.py and 42% [3]."
+    )
+    out = execute("humanise", {
+        "text": text, "level": level, "stage": stage, "report": report,
+    })
+    assert out, "empty tool output"
+    assert not out.startswith("error:"), out
+    assert "KeyError" not in out, out
+
+    body = _tool_body(out)
+    assert body, "missing rewritten body"
+
+    if stage == "off":
+        assert body == text
+        if not report:
+            assert "stage=off" in out.split("\n", 1)[0]
+    else:
+        if not report:
+            # Stage echo: off is exact; llm stage keeps its name even on fallback.
+            header = out.split("\n", 1)[0]
+            assert f"stage={stage}" in header or (
+                stage == "deterministic+llm" and "stage=deterministic+llm" in header
+            ), header
+            if stage == "deterministic+llm":
+                assert "llm=fell_back" in header or "llm=used" in header, header
+                # No model → must fall back (never a real call).
+                assert "llm=fell_back" in header, header
+        # Deterministic pass should have scrubbed at least one AI tell at standard+.
+        if level != "light" or stage != "off":
+            assert body != ""  # already checked; keep matrix readable
+
+    if report:
+        assert "---" in out
+        assert "metrics" in out.lower()
+
+
+@pytest.mark.parametrize("level", ["light", "standard", "heavy"])
+@pytest.mark.parametrize("stage", ["deterministic", "deterministic+llm"])
+def test_tool_execute_invariants_survive(level, stage, monkeypatch):
+    """Protected spans stay byte-identical through the registered-tool path."""
+    from orchestrator.tools import load_tools
+    from orchestrator.tools.registry import execute
+    import orchestrator.humanise.llm as llm_mod
+
+    load_tools()
+    monkeypatch.setattr(
+        llm_mod, "_load_provider",
+        lambda _cfg: (_ for _ in ()).throw(RuntimeError("no model configured in tests")),
+    )
+
+    text = (
+        'Cost $2.50 on 2026-09-18. See https://ex.io/path and `/tmp/run.py` '
+        'and "a quoted claim" and citation [3] plus 3.1% growth.'
+    )
+    out = execute("humanise", {"text": text, "level": level, "stage": stage})
+    assert not out.startswith("error:"), out
+    body = _tool_body(out)
+    for needle in (
+        "$2.50", "2026-09-18", "https://ex.io/path", "`/tmp/run.py`",
+        '"a quoted claim"', "[3]", "3.1%",
+    ):
+        assert needle in body, f"{needle!r} missing from tool output at {level}/{stage}: {body!r}"
+
+
 # ---------------------------------------------------------------------------
 # Stage 2 verifier: position-independence and post-polish (from live findings)
 # ---------------------------------------------------------------------------

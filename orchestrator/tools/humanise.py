@@ -70,18 +70,31 @@ def _full_rules() -> dict:
     return rules
 
 
+def _fail_open(text: str, exc: BaseException) -> str:
+    """Internal failure: preserve the caller's text byte-for-byte.
+
+    Invalid caller input (empty / non-string text, unknown level) is handled
+    before this runs and may return a short ``error:`` string — there is no
+    text to preserve. Anything that blows up inside process/report must never
+    replace the user's text with an exception message.
+    """
+    return f"[humanise degraded={type(exc).__name__}]\n\n{text}"
+
+
 def _humanise(text: str, level: str = "standard", stage: str = "", markdown: bool = True,
               report: bool = False) -> str:
+    # Caller-input validation — short corrective errors are correct here
+    # (there is no trustworthy text to return).
+    if not isinstance(text, str) or text.strip() == "":
+        return "error: 'text' must be a non-empty string"
+    if level not in ("light", "standard", "heavy"):
+        return "error: 'level' must be one of light, standard, heavy"
+    chosen = _STAGE_MAP.get((stage or "").strip().lower()) if stage else None
+    # Always pass the full rules dict. A prior wrapper path built a
+    # level-filtered profile from rules["rules"] floors only, which omitted
+    # top-level family data (notably ``openers``) and raised KeyError when
+    # the openers rule ran via the registered tool.
     try:
-        if not isinstance(text, str) or text.strip() == "":
-            return "error: 'text' must be a non-empty string"
-        if level not in ("light", "standard", "heavy"):
-            return "error: 'level' must be one of light, standard, heavy"
-        chosen = _STAGE_MAP.get((stage or "").strip().lower()) if stage else None
-        # Always pass the full rules dict. A prior wrapper path built a
-        # level-filtered profile from rules["rules"] floors only, which omitted
-        # top-level family data (notably ``openers``) and raised KeyError when
-        # the openers rule ran via the registered tool.
         result = process(
             text,
             level=level,
@@ -101,8 +114,8 @@ def _humanise(text: str, level: str = "standard", stage: str = "", markdown: boo
             header_bits.append("llm=used" if not result.llm_fell_back
                                else f"llm=fell_back({result.llm_fallback_reason[:80]})")
         return "[humanise " + " ".join(header_bits) + "]\n\n" + result.text
-    except Exception as exc:  # fail open: never break on a bad input
-        return f"error: {type(exc).__name__}: {exc}"
+    except Exception as exc:  # fail open: never replace the caller's text
+        return _fail_open(text, exc)
 
 
 register(
