@@ -424,6 +424,20 @@ def _ensure_conversation(uid) -> str | None:
 _TERMINAL = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
 
+def _whatsapp_task_message(kind: str, task) -> str | None:
+    """What to send to WhatsApp for a background/scheduled task event. The
+    result IS the chat message here — no robotic "Your task X is done" framing.
+    Progress/internal events are kept quiet or friendly; errors never leak."""
+    if kind == "done":
+        return (getattr(task, "result", "") or "").strip() or None
+    if kind == "failed":
+        return "Sorry, I couldn't get that one done. Want me to try again?"
+    if kind == "slow":
+        return "Still on it, won't be long."
+    # started / reviewing / tool_failed / cancelled → nothing (internal or noisy).
+    return None
+
+
 def _on_task_event(kind: str, task, detail: str = "") -> None:
     """Forward a background task's lifecycle banner to the WhatsApp user who
     started it — but ONLY for tasks born from a WhatsApp turn (matched by the
@@ -440,7 +454,7 @@ def _on_task_event(kind: str, task, detail: str = "") -> None:
         # Drop a stale "still working" that raced a task already finishing.
         if kind == "slow" and getattr(task, "status", None) in _TERMINAL:
             return
-        text = manager.format_announcement(kind, task, detail)
+        text = _whatsapp_task_message(kind, task)
         if not text:
             return
         _send(link["phone"], text)

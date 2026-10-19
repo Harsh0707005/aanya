@@ -85,18 +85,16 @@ def test_task_progress_forwarded_only_for_whatsapp_turns(monkeypatch, sent):
         agent.whatsapp_links, "get_link",
         lambda uid: {"phone": "15551230000", "conversation_id": "conv-wa-1"},
     )
-    monkeypatch.setattr(agent.manager, "format_announcement",
-                        lambda kind, task, detail="": f"[{kind}] {task.title}")
-
+    # A done task delivers its RESULT as the message — no "Your task X is done".
     done = SimpleNamespace(user_id=UID, conversation_id="conv-wa-1",
-                           status=TaskStatus.DONE, title="deploy", result="ok", error=None)
+                           status=TaskStatus.DONE, title="send hi on whatsapp", result="hi", error=None)
     agent._on_task_event("done", done)
     # A task from a DIFFERENT conversation (desktop/voice) must not ping WhatsApp.
     other = SimpleNamespace(user_id=UID, conversation_id="some-desktop-convo",
                             status=TaskStatus.DONE, title="other", result="ok", error=None)
     agent._on_task_event("done", other)
 
-    assert sent == [("15551230000", "[done] deploy")]
+    assert sent == [("15551230000", "hi")]
 
 
 def test_stale_slow_after_terminal_is_dropped(monkeypatch, sent):
