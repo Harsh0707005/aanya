@@ -131,6 +131,10 @@ _PLATFORM_PREFIXES = (
     "GEMINI_", "PICOVOICE_", "RESEND_",
     # the operator's Composio project; per-user isolation is the Composio user id
     "COMPOSIO_",
+    # the business's own WhatsApp number/token — platform transport infra (like
+    # GITHUB_WEBHOOK_SECRET), used to reply to EVERY user incl. non-owners, so it
+    # must stay visible in any user context (not a per-user integration secret).
+    "WHATSAPP_",
 )
 # Platform secrets the server needs in-process but a non-owner's child process
 # (or anything reading the environment on their behalf) must not inherit.

@@ -79,6 +79,10 @@ def isolated(prod):
     ("SERP_API_KEY", "platform"), ("SERPAPI_API_KEY", "platform"), ("DATABASE_URL", "platform"),
     ("AANYA_API_TOKEN", "platform"), ("GITHUB_WEBHOOK_SECRET", "platform"),
     ("AWS_REGION", "platform"), ("PICOVOICE_ACCESS_KEY", "platform"),
+    # the business's own WhatsApp transport — platform, so aanya can reply to
+    # EVERY user (incl. a non-owner public user) from within their worker.
+    ("WHATSAPP_TOKEN", "platform"), ("WHATSAPP_PHONE_NUMBER_ID", "platform"),
+    ("WHATSAPP_VERIFY_TOKEN", "platform"), ("WHATSAPP_APP_SECRET", "platform"),
     ("PATH", "plain"), ("HOME", "plain"), ("LANG", "plain"),
 ])
 def test_classification_table(name, kind):
