@@ -2452,8 +2452,8 @@
     const connectReqs = appCardsLib() ? appCardsLib().collectConnectRequests(thoughtsData) : [];
     let answerText = (() => {
       if (msgTasks.length) {
-        const digest = formatDispatchDigest(msgTasks, { dev: isDevMode() });
-        if (digest || m.response) return combineReplyAndResults(m.response, digest);
+        const combined = dispatchAnswerText(m.response, msgTasks, { dev: isDevMode() });
+        if (combined) return combined;
       }
       return m.outcome || m.response || '';
     })();
@@ -5208,9 +5208,11 @@
     if (!asst || !asst._tasks || asst._tasks.size === 0) return;
     const visible = [...asst._tasks.values()].filter((t) => !isMonitorSourced(t));
     if (!visible.length) return;
-    // Her own reply stays; the helpers' results are added underneath it once
-    // they are in (while they run, the work log shows what each is doing).
-    const digest = combineReplyAndResults(asst._managerAnswer, formatDispatchDigest(visible, { dev: isDevMode() }));
+    // While helpers run, her reply stays with the live status under it; once
+    // every one is terminal the results ARE the answer (dispatchAnswerText
+    // drops the stale "working on this, that" ack instead of gluing the
+    // outcomes beneath it).
+    const digest = dispatchAnswerText(asst._managerAnswer, visible, { dev: isDevMode() });
     if (!digest) return;
     if (!asst._answerEl) {
       const ans = document.createElement('div');
@@ -5230,6 +5232,28 @@
     if (!b) return a;
     if (!a || a === b || a.includes(b)) return b || a;
     return `${a}\n\n${b}`;
+  }
+
+  // The answer text for a bubble that dispatched background work. While any
+  // helper is still in flight, show aanya's reply with the live digest under
+  // it. Once EVERY task is terminal, the results are the answer and the
+  // manager's one-shot dispatch ack ("I've started it — two streams running,
+  // I'll report back") is dropped: it is transient framing, and leaving it
+  // glued above the finished outcomes is exactly the "working on this, that +
+  // the result in one blob" that's hard to read. (This finishes the
+  // long-intended "prefer the live digest over the manager ack" behaviour —
+  // combineReplyAndResults only ever did the running half.) Pure (no DOM) so
+  // the Node routing harness can lock the shape. Accepts a Map or an array.
+  function dispatchAnswerText(reply, tasks, opts = {}) {
+    const list = [];
+    if (tasks && typeof tasks.values === 'function') { for (const t of tasks.values()) list.push(t); }
+    else if (Array.isArray(tasks)) { for (const t of tasks) list.push(t); }
+    const visible = list.filter((t) => !isMonitorSourced(t));
+    const digest = formatDispatchDigest(tasks, opts);
+    if (!visible.length) return combineReplyAndResults(reply, digest);
+    const allDone = visible.every((t) => isTerminal(t.status));
+    if (allDone) return digest || String(reply || '').trim();
+    return combineReplyAndResults(reply, digest);
   }
 
   // True when THIS conversation still has real work in flight — an unanswered
@@ -6499,6 +6523,7 @@
       isTerminal,
       isMonitorSourced,
       formatDispatchDigest,
+      dispatchAnswerText,
       stripAnsi,
       // Human-shaped task copy (shared by the digest, chip, card and thought
       // steps) — exported so the wording is locked by a Node harness too.

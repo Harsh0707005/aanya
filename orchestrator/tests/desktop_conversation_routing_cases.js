@@ -101,6 +101,36 @@ console.log('# formatDispatchDigest — default (plain) wording');
     'plain chip label: failed');
 }
 
+console.log('# dispatchAnswerText — stale ack dropped once the work is done');
+{
+  const DEV = { dev: true };
+  const ack = "I've started that in the background — two streams running, I'll come back with the findings.";
+  // While work is in flight, her reply stays with the live status under it.
+  const running = app.dispatchAnswerText(ack, [
+    { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
+    { id: 't2', title: 'beta', status: 'started' },
+  ], DEV);
+  check(running.startsWith(ack), 'running: keeps aanya’s reply at the top');
+  check(running.includes('running,'), 'running: shows the live progress digest under it');
+
+  // Once every task is terminal, the results ARE the answer — the transient
+  // "two streams running, I'll come back" ack is gone, not glued above them.
+  const done = app.dispatchAnswerText(ack, [
+    { id: 't1', title: 'alpha', status: 'done', result: 'The full alpha write-up.' },
+    { id: 't2', title: 'beta', status: 'done', result: 'The full beta write-up.' },
+  ], DEV);
+  check(!done.includes('two streams running'), 'done: drops the stale dispatch ack');
+  check(!done.includes("I'll come back"), 'done: drops the report-back promise');
+  check(done.includes('alpha') && done.includes('beta'), 'done: still shows every result');
+
+  // A monitor/scheduled task never counts: with only that present, the reply
+  // is returned untouched (no spurious "done" collapse).
+  const onlyMonitor = app.dispatchAnswerText('Noted.', [
+    { id: 't1', title: 'inbox watch', status: 'done', result: 'x', source_kind: 'schedule' },
+  ], DEV);
+  check(onlyMonitor === 'Noted.', 'a monitor-only turn keeps the plain reply');
+}
+
 console.log('# taskBelongsElsewhere — the reused-local-id-across-a-restart guard');
 {
   // A local task id like "t1" resets to 1 on every server restart, so a
