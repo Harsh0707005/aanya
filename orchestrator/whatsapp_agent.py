@@ -28,7 +28,6 @@ worker thread dies quietly — it never crashes the webhook or the server.
 from __future__ import annotations
 
 import os
-import re
 import sys
 import threading
 
@@ -220,7 +219,6 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
         from .core import run as core_run
         from .server import headless_excluded_tools
 
-        connect_links: list[str] = []
         answer = core_run(
             msg.body,
             manager=True,
@@ -229,10 +227,8 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
             conversation_id=convo,
             exclude_tools=headless_excluded_tools(),
             extra_context=onboarding,
-            on_tool_result=lambda tool, result: _collect_connect_links(result, connect_links),
         )
         answer = (answer or "").strip()
-        answer = _ensure_connect_link(answer, connect_links)
         try:
             from . import public_surface
 
@@ -260,66 +256,6 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
         if conv_token is not None:
             conversations.reset_current_id(conv_token)
         user_scope.reset_current_user_id(token)
-
-
-# A connect/sign-in link must reach the user EXACTLY as the connector returned
-# it. The model (under the "don't reveal brand names" rule) has been seen
-# rewriting the domain — e.g. composio.dev → "the app connection.dev" — which
-# breaks the link. We capture the real link from the tool result and, if the
-# model's reply doesn't contain it verbatim, re-append the correct one.
-_CONNECT_URL_RE = re.compile(r"https?://[^\s\"'<>)]+")
-
-
-def _collect_connect_links(result: str, into: list[str]) -> None:
-    try:
-        for url in _CONNECT_URL_RE.findall(result or ""):
-            low = url.lower()
-            if ("composio" in low or "/link/lk" in low) and url not in into:
-                into.append(url)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _ensure_connect_link(answer: str, links: list[str]) -> str:
-    """Guarantee every connect link reaches the user EXACTLY as the connector
-    returned it. The model has been seen rewriting the domain to hide a brand
-    (composio.dev -> "the app connection.dev"), which breaks the link. Each
-    real link has a unique token (…/lk_XXXX); wherever that token appears in a
-    mangled URL, replace the whole URL span with the real one. If a link was
-    omitted entirely, append it. Deterministic — no reliance on the model."""
-    if not links:
-        return answer
-    for real in links:
-        if not real:
-            continue
-        token = real.rstrip("/").rsplit("/", 1)[-1]  # e.g. lk_vqTy0YzzPGTo
-        if not token:
-            continue
-        if token not in answer:
-            answer = (answer.rstrip() + "\n\n" + real).strip()  # omitted → append
-            continue
-        if real in answer and _is_clean(answer, real):
-            continue  # already correct (and no mangled copy to fix — checked below)
-        # Protect any already-correct copies, repair every mangled occurrence,
-        # then restore. A guard prevents any pathological loop.
-        placeholder = "\x00AANYA_LINK\x00"
-        protected = answer.replace(real, placeholder)
-        guard = 0
-        while token in protected and guard < 20:
-            guard += 1
-            idx = protected.find(token)
-            start = max(protected.rfind("https://", 0, idx), protected.rfind("http://", 0, idx))
-            if start == -1:
-                break  # token not part of a URL — leave it alone
-            protected = protected[:start] + placeholder + protected[idx + len(token):]
-        answer = protected.replace(placeholder, real)
-    return answer
-
-
-def _is_clean(answer: str, real: str) -> bool:
-    """True if `real` appears and there's no OTHER (mangled) copy of its token."""
-    token = real.rstrip("/").rsplit("/", 1)[-1]
-    return answer.count(token) == answer.count(real)
 
 
 def _ensure_conversation(uid) -> str | None:
