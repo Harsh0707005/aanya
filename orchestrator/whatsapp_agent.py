@@ -281,14 +281,45 @@ def _collect_connect_links(result: str, into: list[str]) -> None:
 
 
 def _ensure_connect_link(answer: str, links: list[str]) -> str:
-    """If the turn produced a connect link but the reply doesn't carry it
-    exactly (the model garbled/omitted it), append the correct latest link."""
+    """Guarantee every connect link reaches the user EXACTLY as the connector
+    returned it. The model has been seen rewriting the domain to hide a brand
+    (composio.dev -> "the app connection.dev"), which breaks the link. Each
+    real link has a unique token (…/lk_XXXX); wherever that token appears in a
+    mangled URL, replace the whole URL span with the real one. If a link was
+    omitted entirely, append it. Deterministic — no reliance on the model."""
     if not links:
         return answer
-    latest = links[-1]
-    if latest in answer:
-        return answer
-    return (answer.rstrip() + "\n\nHere's the link — open it exactly as it is:\n" + latest).strip()
+    for real in links:
+        if not real:
+            continue
+        token = real.rstrip("/").rsplit("/", 1)[-1]  # e.g. lk_vqTy0YzzPGTo
+        if not token:
+            continue
+        if token not in answer:
+            answer = (answer.rstrip() + "\n\n" + real).strip()  # omitted → append
+            continue
+        if real in answer and _is_clean(answer, real):
+            continue  # already correct (and no mangled copy to fix — checked below)
+        # Protect any already-correct copies, repair every mangled occurrence,
+        # then restore. A guard prevents any pathological loop.
+        placeholder = "\x00AANYA_LINK\x00"
+        protected = answer.replace(real, placeholder)
+        guard = 0
+        while token in protected and guard < 20:
+            guard += 1
+            idx = protected.find(token)
+            start = max(protected.rfind("https://", 0, idx), protected.rfind("http://", 0, idx))
+            if start == -1:
+                break  # token not part of a URL — leave it alone
+            protected = protected[:start] + placeholder + protected[idx + len(token):]
+        answer = protected.replace(placeholder, real)
+    return answer
+
+
+def _is_clean(answer: str, real: str) -> bool:
+    """True if `real` appears and there's no OTHER (mangled) copy of its token."""
+    token = real.rstrip("/").rsplit("/", 1)[-1]
+    return answer.count(token) == answer.count(real)
 
 
 def _ensure_conversation(uid) -> str | None:

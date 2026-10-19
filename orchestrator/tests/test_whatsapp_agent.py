@@ -235,14 +235,22 @@ def test_connect_link_is_preserved_verbatim():
         '{"link": "https://connect.composio.dev/link/lk_YehgH1QhUnYJ"}', links)
     assert links == ["https://connect.composio.dev/link/lk_YehgH1QhUnYJ"]
 
-    # Model garbled the domain ("composio" -> "the app connection"): re-appended.
-    mangled = "Here's your link:\n\nhttps://connect.the app connection.dev/link/lk_YehgH1QhUnYJ"
+    real = "https://connect.composio.dev/link/lk_YehgH1QhUnYJ"
+    # Model garbled the domain ("composio" -> "the app connection"), TWICE:
+    # both are repaired in place to the real URL; the mangled form is gone.
+    mangled = ("Here's your link:\n\nhttps://connect.the app connection.dev/link/lk_YehgH1QhUnYJ\n\n"
+               "Open it exactly:\nhttps://connect.the app connection.dev/link/lk_YehgH1QhUnYJ")
     fixed = agent._ensure_connect_link(mangled, links)
-    assert "https://connect.composio.dev/link/lk_YehgH1QhUnYJ" in fixed
+    assert "the app connection" not in fixed
+    assert fixed.count(real) == 2
 
-    # Model got it right: unchanged (no duplicate append).
-    good = "Open this: https://connect.composio.dev/link/lk_YehgH1QhUnYJ — done?"
+    # Model got it right: unchanged (no duplicate, no extra append).
+    good = "Open this: " + real + " — done?"
     assert agent._ensure_connect_link(good, links) == good
+
+    # Link omitted entirely → appended.
+    none_ = "Open the link I just gave you and sign in."
+    assert real in agent._ensure_connect_link(none_, links)
 
 
 def test_webhook_routes_to_registered_handler(monkeypatch):
