@@ -737,6 +737,161 @@ def recent_statuses(limit: int = 20) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Admin panel: every WhatsApp conversation across all users
+# ---------------------------------------------------------------------------
+
+# The external party's number: who sent an inbound / who an outbound went to.
+_PEER = "CASE WHEN direction = 'in' THEN from_number ELSE to_number END"
+
+
+def admin_conversations(limit: int = 50, offset: int = 0, search: str | None = None) -> dict:
+    """One row per WhatsApp number (a conversation thread), newest activity
+    first, joined to the linked aanya account when there is one. Admin use.
+    Best-effort → empty on any failure."""
+    limit = max(1, min(int(limit or 50), 200))
+    offset = max(0, int(offset or 0))
+    if not _db_available():
+        return {"items": [], "total": 0, "limit": limit, "offset": offset}
+    q = (search or "").strip()
+    peer_m = "CASE WHEN m.direction = 'in' THEN m.from_number ELSE m.to_number END"
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                where = f"COALESCE({peer_m}, '') <> ''"
+                search_join = f"LEFT JOIN whatsapp_links sl ON sl.phone = ({peer_m}) " if q else ""
+                search_filter = (
+                    f"AND ({peer_m} ILIKE %s OR sl.contact_name ILIKE %s OR sl.contact_email ILIKE %s)"
+                    if q else ""
+                )
+                cur.execute(
+                    f"""
+                    WITH threads AS (
+                        SELECT ({peer_m}) AS peer, m.created_at AS created_at,
+                               m.direction AS direction, m.body AS body
+                        FROM whatsapp_messages m {search_join}
+                        WHERE {where} {search_filter}
+                    )
+                    SELECT peer, count(*) AS n, max(created_at) AS last_at,
+                           (array_agg(body ORDER BY created_at DESC))[1] AS last_body,
+                           (array_agg(direction ORDER BY created_at DESC))[1] AS last_dir
+                    FROM threads
+                    GROUP BY peer
+                    ORDER BY last_at DESC
+                    LIMIT %s OFFSET %s
+                    """,
+                    ([f"%{q}%", f"%{q}%", f"%{q}%"] if q else []) + [limit, offset],
+                )
+                rows = cur.fetchall()
+                # Total distinct threads (for pagination).
+                cur.execute(
+                    f"SELECT count(DISTINCT ({peer_m})) FROM whatsapp_messages m "
+                    f"WHERE COALESCE({peer_m}, '') <> ''"
+                )
+                total = int((cur.fetchone() or [0])[0] or 0)
+
+                peers = [r[0] for r in rows]
+                links: dict[str, dict] = {}
+                if peers:
+                    cur.execute(
+                        """
+                        SELECT l.phone, l.contact_name, l.contact_email, l.user_id,
+                               l.origin, u.email, u.display_name
+                        FROM whatsapp_links l
+                        LEFT JOIN users u ON u.id = l.user_id
+                        WHERE l.phone = ANY(%s)
+                        """,
+                        (peers,),
+                    )
+                    for lr in cur.fetchall():
+                        links[lr[0]] = {
+                            "contact_name": lr[1], "contact_email": lr[2],
+                            "user_id": str(lr[3]) if lr[3] else None,
+                            "origin": lr[4],
+                            "account_email": lr[5], "account_name": lr[6],
+                        }
+        items = []
+        for r in rows:
+            peer = r[0]
+            link = links.get(peer, {})
+            items.append({
+                "phone": peer,
+                "name": link.get("contact_name") or link.get("account_name"),
+                "email": link.get("contact_email") or link.get("account_email"),
+                "user_id": link.get("user_id"),
+                "origin": link.get("origin"),
+                "linked": bool(link.get("user_id")),
+                "message_count": int(r[1] or 0),
+                "last_at": r[2].isoformat() if r[2] else None,
+                "last_body": (r[3] or "")[:160],
+                "last_direction": r[4],
+            })
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp] admin_conversations failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return {"items": [], "total": 0, "limit": limit, "offset": offset}
+
+
+def admin_messages(phone: str, limit: int = 200, offset: int = 0) -> dict:
+    """Every message in one conversation (one external number), oldest first.
+    Admin use. Best-effort → empty on failure."""
+    peer = _normalize_msisdn(phone) or (phone or "").strip()
+    limit = max(1, min(int(limit or 200), 500))
+    offset = max(0, int(offset or 0))
+    if not peer or not _db_available():
+        return {"phone": peer, "contact": None, "items": [], "total": 0, "limit": limit, "offset": offset}
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT count(*) FROM whatsapp_messages WHERE ({_PEER}) = %s", (peer,)
+                )
+                total = int((cur.fetchone() or [0])[0] or 0)
+                cur.execute(
+                    f"""
+                    SELECT id, created_at, direction, msg_type, body, status, error, wa_message_id
+                    FROM whatsapp_messages
+                    WHERE ({_PEER}) = %s
+                    ORDER BY id ASC
+                    LIMIT %s OFFSET %s
+                    """,
+                    (peer, limit, offset),
+                )
+                rows = cur.fetchall()
+                cur.execute(
+                    """
+                    SELECT l.contact_name, l.contact_email, l.user_id, l.origin,
+                           u.email, u.display_name
+                    FROM whatsapp_links l LEFT JOIN users u ON u.id = l.user_id
+                    WHERE l.phone = %s
+                    """,
+                    (peer,),
+                )
+                cr = cur.fetchone()
+        contact = None
+        if cr:
+            contact = {
+                "name": cr[0] or cr[5], "email": cr[1] or cr[4],
+                "user_id": str(cr[2]) if cr[2] else None, "origin": cr[3],
+                "linked": bool(cr[2]),
+            }
+        items = [
+            {
+                "id": r[0], "at": r[1].isoformat() if r[1] else None,
+                "direction": r[2], "type": r[3], "body": r[4],
+                "status": r[5], "error": r[6], "wa_message_id": r[7],
+            }
+            for r in rows
+        ]
+        return {"phone": peer, "contact": contact, "items": items, "total": total,
+                "limit": limit, "offset": offset}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp] admin_messages failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return {"phone": peer, "contact": None, "items": [], "total": 0, "limit": limit, "offset": offset}
+
+
+# ---------------------------------------------------------------------------
 # Webhook handling + auto-reply
 # ---------------------------------------------------------------------------
 

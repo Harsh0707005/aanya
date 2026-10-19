@@ -1419,6 +1419,9 @@ export default function AdminPage() {
                   </p>
                 </div>
                 <div className="admin-head-actions">
+                  <a className="btn btn-ghost btn-sm" href="/admin/whatsapp">
+                    WhatsApp
+                  </a>
                   <a className="btn btn-ghost btn-sm" href="/admin/waitlist">
                     Waitlist
                   </a>

@@ -359,3 +359,35 @@ def set_admin_flag(
     out = _public_user(updated)
     out["is_owner"] = user_scope.is_owner(uid)
     return {"ok": True, "user": out}
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp: every conversation across all users (read-only, admin)
+# ---------------------------------------------------------------------------
+
+@router.get("/admin/whatsapp/conversations")
+def whatsapp_conversations(
+    limit: int = Query(50),
+    offset: int = Query(0),
+    search: str | None = Query(None),
+    _admin: "auth_store.ResolvedUser" = Depends(require_admin),
+):
+    """Every WhatsApp number aanya has chatted with, newest first, joined to
+    the linked account. Read-only."""
+    from . import whatsapp_cloud
+
+    return whatsapp_cloud.admin_conversations(limit=limit, offset=offset, search=search)
+
+
+@router.get("/admin/whatsapp/conversations/{phone}/messages")
+def whatsapp_conversation_messages(
+    phone: str,
+    limit: int = Query(200),
+    offset: int = Query(0),
+    _admin: "auth_store.ResolvedUser" = Depends(require_admin),
+):
+    """Every message in one WhatsApp conversation (one external number),
+    oldest first. Read-only."""
+    from . import whatsapp_cloud
+
+    return whatsapp_cloud.admin_messages(phone, limit=limit, offset=offset)
