@@ -229,27 +229,37 @@ def _active_tables() -> dict[str, dict[str, Any]]:
     """Return the live table config, honouring AANYA_SYNC_TABLES extras."""
     tables = dict(_DEFAULT_TABLES)
     extra = os.environ.get("AANYA_SYNC_TABLES", "").strip()
-    if not extra:
-        return tables
-    # Allow including normally-excluded tables by name. Unknown names ignored.
-    for name in extra.split(","):
-        name = name.strip()
-        if not name or name in tables:
-            continue
-        if name == "schedules":
-            tables[name] = {
-                "pk": ["id"],
-                "ts": "created_at",
-                "mode": "incremental",
-                "id_type": "int",
-            }
-        elif name == "memory_state":
-            tables[name] = {
-                "pk": ["id"],
-                "ts": None,
-                "mode": "reconcile",
-                "id_type": "int",
-            }
+    if extra:
+        # Allow including normally-excluded tables by name. Unknown names ignored.
+        for name in extra.split(","):
+            name = name.strip()
+            if not name or name in tables:
+                continue
+            if name == "schedules":
+                tables[name] = {
+                    "pk": ["id"],
+                    "ts": "created_at",
+                    "mode": "incremental",
+                    "id_type": "int",
+                }
+            elif name == "memory_state":
+                tables[name] = {
+                    "pk": ["id"],
+                    "ts": None,
+                    "mode": "reconcile",
+                    "id_type": "int",
+                }
+    # Restrict to a named subset (comma-separated). Lets a big one-shot push be
+    # split by table group — e.g. the reconcile join tables (no watermark, so a
+    # full round is the only way they ever complete) at a large row cap, and the
+    # heavy embedding-bearing tables at a small cap over many rounds. Unknown
+    # names are ignored; an all-unknown list leaves the full set (never empties).
+    only = os.environ.get("AANYA_SYNC_ONLY", "").strip()
+    if only:
+        keep = {n.strip() for n in only.split(",") if n.strip()}
+        subset = {k: v for k, v in tables.items() if k in keep}
+        if subset:
+            return subset
     return tables
 
 

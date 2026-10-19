@@ -204,6 +204,15 @@ def test_row_to_jsonable_stringifies_uuid_values():
     json.dumps({"push": {"t": [out]}})
 
 
+def test_sync_only_restricts_to_subset(monkeypatch):
+    monkeypatch.setenv("AANYA_SYNC_ONLY", "memory_entities, entity_aliases")
+    t = ss._active_tables()
+    assert set(t) == {"memory_entities", "entity_aliases"}
+    # An all-unknown list must never empty the set (would sync nothing silently).
+    monkeypatch.setenv("AANYA_SYNC_ONLY", "nope, alsobad")
+    assert "memories" in ss._active_tables()
+
+
 def test_fingerprint_ignores_timestamp_columns():
     row_a = {
         "id": "1",
