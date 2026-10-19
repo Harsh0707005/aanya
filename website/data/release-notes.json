@@ -2,6 +2,15 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.35": {
+      "date": "2026-10-19",
+      "kind": "feature",
+      "notes": [
+        "link your whatsapp number in settings, then chat with aanya right from whatsapp — same memory, apps and tasks as here",
+        "ask her over whatsapp to connect gmail, slack and more; she sends you a link to sign in, or asks for a key right in the chat"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.34": {
       "date": "2026-10-16",
       "kind": "feature",
