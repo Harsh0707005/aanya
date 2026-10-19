@@ -66,6 +66,12 @@ CREATE INDEX IF NOT EXISTS whatsapp_messages_created_idx
     ON whatsapp_messages (created_at DESC);
 ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS status TEXT;
 ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ;
+-- Media on a message (image/document/audio/video) + the saved-file id so the
+-- admin panel can show what was sent / received.
+ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS media_kind TEXT;
+ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS media_filename TEXT;
+ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS media_mime TEXT;
+ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS media_file_id TEXT;
 CREATE TABLE IF NOT EXISTS whatsapp_status_events (
     id BIGSERIAL PRIMARY KEY,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -753,11 +759,13 @@ def store_inbound(msg: InboundMessage) -> bool:
     try:
         with _connect() as conn:
             with conn.cursor() as cur:
+                media = msg.media or {}
                 cur.execute(
                     """
                     INSERT INTO whatsapp_messages
-                        (direction, wa_message_id, from_number, to_number, msg_type, body, raw)
-                    VALUES ('in', %s, %s, %s, %s, %s, %s)
+                        (direction, wa_message_id, from_number, to_number, msg_type, body, raw,
+                         media_kind, media_filename, media_mime)
+                    VALUES ('in', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (wa_message_id) DO NOTHING
                     RETURNING id
                     """,
@@ -768,6 +776,9 @@ def store_inbound(msg: InboundMessage) -> bool:
                         msg.msg_type,
                         msg.body or None,
                         Jsonb(msg.raw) if Jsonb is not None else json.dumps(msg.raw),
+                        media.get("kind") or None,
+                        media.get("filename") or None,
+                        media.get("mime_type") or None,
                     ),
                 )
                 row = cur.fetchone()
@@ -787,8 +798,13 @@ def store_outbound(
     raw: dict | None = None,
     error: str | None = None,
     in_reply_to: str | None = None,
+    media_kind: str | None = None,
+    media_filename: str | None = None,
+    media_mime: str | None = None,
+    media_file_id: str | None = None,
 ) -> None:
-    """Record an outbound send (or a failed attempt). Best-effort, never raises."""
+    """Record an outbound send (or a failed attempt). Best-effort, never raises.
+    ``media_*`` record a file aanya sent (so the admin panel can show it)."""
     if not _db_available():
         return
     try:
@@ -797,19 +813,25 @@ def store_outbound(
                 cur.execute(
                     """
                     INSERT INTO whatsapp_messages
-                        (direction, wa_message_id, from_number, to_number, msg_type, body, raw, error)
-                    VALUES ('out', %s, %s, %s, 'text', %s, %s, %s)
+                        (direction, wa_message_id, from_number, to_number, msg_type, body, raw, error,
+                         media_kind, media_filename, media_mime, media_file_id)
+                    VALUES ('out', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (wa_message_id) DO NOTHING
                     """,
                     (
                         wa_message_id,
                         _phone_number_id() or None,
                         _normalize_msisdn(to_number) or to_number,
+                        media_kind or "text",
                         body,
                         Jsonb(raw) if (Jsonb is not None and raw is not None) else (
                             json.dumps(raw) if raw is not None else None
                         ),
                         error,
+                        media_kind or None,
+                        media_filename or None,
+                        media_mime or None,
+                        media_file_id or None,
                     ),
                 )
                 if in_reply_to and not error:
@@ -825,6 +847,58 @@ def store_outbound(
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp] store_outbound failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
+
+
+def set_inbound_media_file(wa_message_id: str, file_id: str, mime: str | None = None) -> None:
+    """Link an inbound media message to the saved file (its upload id), so the
+    admin panel can show it. Best-effort."""
+    if not _db_available() or not wa_message_id or not file_id:
+        return
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE whatsapp_messages SET media_file_id = %s, "
+                    "media_mime = COALESCE(media_mime, %s) "
+                    "WHERE wa_message_id = %s AND direction = 'in'",
+                    (file_id, mime or None, wa_message_id),
+                )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp] set_inbound_media_file failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def resolve_media_file(file_id: str):
+    """On-disk path for a saved WhatsApp media file (inbound upload OR outbound
+    store), by id. ADMIN use — no per-user access gate (the caller is an
+    authenticated admin). Returns a ``Path`` or None."""
+    import re
+
+    fid = (file_id or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", fid):
+        return None
+    roots = []
+    try:
+        from .attachments import upload_dir
+
+        roots.append(upload_dir())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .outbound_files import outbound_dir
+
+        roots.append(outbound_dir())
+    except Exception:  # noqa: BLE001
+        pass
+    for root in roots:
+        try:
+            for m in root.glob(f"{fid}_*"):
+                if m.is_file():
+                    return m
+        except Exception:  # noqa: BLE001
+            continue
+    return None
 
 
 def store_status(ev: StatusEvent) -> None:
@@ -1021,7 +1095,8 @@ def admin_messages(phone: str, limit: int = 200, offset: int = 0) -> dict:
                 total = int((cur.fetchone() or [0])[0] or 0)
                 cur.execute(
                     f"""
-                    SELECT id, created_at, direction, msg_type, body, status, error, wa_message_id
+                    SELECT id, created_at, direction, msg_type, body, status, error, wa_message_id,
+                           media_kind, media_filename, media_mime, media_file_id
                     FROM whatsapp_messages
                     WHERE ({_PEER}) = %s
                     ORDER BY id ASC
@@ -1052,6 +1127,8 @@ def admin_messages(phone: str, limit: int = 200, offset: int = 0) -> dict:
                 "id": r[0], "at": r[1].isoformat() if r[1] else None,
                 "direction": r[2], "type": r[3], "body": r[4],
                 "status": r[5], "error": r[6], "wa_message_id": r[7],
+                "media_kind": r[8], "media_filename": r[9],
+                "media_mime": r[10], "media_file_id": r[11],
             }
             for r in rows
         ]

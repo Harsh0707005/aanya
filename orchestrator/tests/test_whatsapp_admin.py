@@ -80,3 +80,31 @@ def test_admin_whatsapp_endpoints_require_admin(monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert "items" in body and "total" in body
+
+
+def test_resolve_media_file_finds_an_upload(monkeypatch, tmp_path):
+    # resolve_media_file globs the upload + outbound dirs for <id>_*
+    monkeypatch.setattr(wa, "_db_available", lambda: True)
+    from orchestrator import attachments
+    monkeypatch.setattr(attachments, "upload_dir", lambda: tmp_path)
+    (tmp_path / ("a" * 32 + "_photo.jpg")).write_bytes(b"JPG")
+    got = wa.resolve_media_file("a" * 32)
+    assert got is not None and got.name.endswith("_photo.jpg")
+    assert wa.resolve_media_file("b" * 32) is None   # no such id
+    assert wa.resolve_media_file("not-hex") is None   # rejected
+
+
+@requires_db
+def test_media_endpoint_auth(monkeypatch):
+    monkeypatch.setenv("AANYA_API_TOKEN", "test-master-token")
+    from fastapi.testclient import TestClient
+    from orchestrator import server
+
+    c = TestClient(server.app)
+    fid = "c" * 32
+    assert c.get(f"/admin/whatsapp/media/{fid}").status_code == 401            # no auth
+    # Admin auth passes → 404 for a missing file (proves it's not an auth reject)
+    r = c.get(f"/admin/whatsapp/media/{fid}", headers={"Authorization": "Bearer test-master-token"})
+    assert r.status_code == 404
+    # ?token= also works (for <img>/download links)
+    assert c.get(f"/admin/whatsapp/media/{fid}?token=test-master-token").status_code == 404

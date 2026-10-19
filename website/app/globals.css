@@ -1632,17 +1632,21 @@ html.splash-on .site-header .brand-mark { opacity: 0; }
 .offer-tag { font-size: .72rem; letter-spacing: .08em; text-transform: uppercase; font-weight: 600; color: var(--accent); white-space: nowrap; }
 
 /* ---- Admin · WhatsApp conversations ---- */
-.wa-admin { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; gap: 18px; align-items: start; }
-@media (max-width: 760px) { .wa-admin { grid-template-columns: 1fr; } }
-.wa-admin-list { min-width: 0; }
+.wa-admin { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; gap: 18px; align-items: stretch; height: calc(100vh - 240px); min-height: 360px; }
+@media (max-width: 760px) { .wa-admin { grid-template-columns: 1fr; height: auto; } }
+.wa-admin-list { min-width: 0; overflow-y: auto; padding-right: 4px; }
+@media (max-width: 760px) { .wa-admin-list { max-height: 50vh; } }
 .wa-row { width: 100%; text-align: left; background: none; border: 0; cursor: pointer; }
 .wa-row.is-selected { background: var(--accent-soft); border-radius: 12px; }
 .wa-preview { display: block; margin-top: 4px; font-size: 13px; opacity: 0.7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
-.wa-admin-thread { min-width: 0; border: 1px solid var(--line); border-radius: 14px; padding: 16px; min-height: 320px; background: var(--bg-alt); }
-.wa-thread-head { display: flex; flex-direction: column; gap: 2px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line, rgba(255,255,255,0.1)); }
+.wa-admin-thread { min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-alt); overflow: hidden; }
+@media (max-width: 760px) { .wa-admin-thread { min-height: 420px; } }
+.wa-thread-head { flex: 0 0 auto; display: flex; flex-direction: column; gap: 2px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .wa-thread-head span { font-size: 13px; opacity: 0.65; }
-.wa-bubbles { display: flex; flex-direction: column; gap: 8px; }
+.wa-bubbles { flex: 1 1 auto; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; }
 .wa-bubble { max-width: 78%; padding: 8px 12px; border-radius: 14px; font-size: 14px; line-height: 1.4; word-break: break-word; white-space: pre-wrap; }
 .wa-bubble-meta { margin-top: 3px; font-size: 11px; opacity: 0.55; }
-.wa-in { align-self: flex-start; background: var(--bg-alt); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+.wa-in { align-self: flex-start; background: var(--bg); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
 .wa-out { align-self: flex-end; background: var(--accent-soft); border: 1px solid var(--line); border-bottom-right-radius: 4px; }
+.wa-media-img { max-width: 260px; max-height: 260px; border-radius: 10px; display: block; margin-bottom: 4px; }
+.wa-media-file { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; text-decoration: none; }

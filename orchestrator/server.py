@@ -413,6 +413,10 @@ def _supplied_token(request: Request, credentials: HTTPAuthorizationCredentials 
         request.url.path.startswith("/logs/") or request.url.path.startswith("/admin/logs")
     ):
         supplied = (request.query_params.get("token") or "").strip()
+    # Admin WhatsApp media is rendered in <img>/download links; same ?token
+    # tradeoff as /files/ (header preferred, used when the client can send it).
+    if not supplied and request.url.path.startswith("/admin/whatsapp/media/"):
+        supplied = (request.query_params.get("token") or "").strip()
     return supplied
 
 

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import SiteHeader from "@/components/SiteHeader";
-import { TOKEN_KEY, USER_KEY } from "@/lib/auth";
+import { AUTH_API, TOKEN_KEY, USER_KEY } from "@/lib/auth";
 import { adminRequest } from "@/lib/admin";
 
 type Phase = "checking" | "blocked" | "expired" | "forbidden" | "error" | "ready";
@@ -32,6 +32,10 @@ type Message = {
   status: string | null;
   error: string | null;
   wa_message_id: string | null;
+  media_kind: string | null;
+  media_filename: string | null;
+  media_mime: string | null;
+  media_file_id: string | null;
 };
 type MessagesResp = {
   phone: string;
@@ -138,6 +142,9 @@ export default function AdminWhatsAppPage() {
     }, 300);
     return () => clearTimeout(id);
   }, [search, query, load]);
+
+  const mediaUrl = (fileId: string) =>
+    `${AUTH_API}/admin/whatsapp/media/${encodeURIComponent(fileId)}?token=${encodeURIComponent(token.current || "")}`;
 
   const header = (
     <>
@@ -248,16 +255,37 @@ export default function AdminWhatsAppPage() {
                     <span>{prettyPhone(thread.phone)}{thread.contact?.email ? ` · ${thread.contact.email}` : ""}{thread.contact?.linked ? " · linked account" : " · guest"}</span>
                   </div>
                   <div className="wa-bubbles">
-                    {thread.items.map((m) => (
-                      <div key={m.id} className={`wa-bubble wa-${m.direction === "in" ? "in" : "out"}`}>
-                        <div className="wa-bubble-body">{m.body || <em>({m.type})</em>}</div>
-                        <div className="wa-bubble-meta">
-                          {when(m.at)}
-                          {m.direction === "out" && m.status ? ` · ${m.status}` : ""}
-                          {m.error ? ` · failed` : ""}
+                    {thread.items.map((m) => {
+                      const img = !!m.media_file_id && (m.media_kind === "image" || (m.media_mime || "").startsWith("image/"));
+                      const fileLabel = m.media_filename || (m.media_kind ? `${m.media_kind} file` : "file");
+                      const hasText = !!(m.body && m.body.trim());
+                      return (
+                        <div key={m.id} className={`wa-bubble wa-${m.direction === "in" ? "in" : "out"}`}>
+                          {m.media_file_id ? (
+                            img ? (
+                              <a href={mediaUrl(m.media_file_id)} target="_blank" rel="noreferrer">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img className="wa-media-img" src={mediaUrl(m.media_file_id)} alt={fileLabel} />
+                              </a>
+                            ) : (
+                              <a className="wa-media-file" href={mediaUrl(m.media_file_id)} target="_blank" rel="noreferrer">
+                                <span aria-hidden="true">📎</span> {fileLabel}
+                              </a>
+                            )
+                          ) : null}
+                          {hasText ? (
+                            <div className="wa-bubble-body">{m.body}</div>
+                          ) : !m.media_file_id ? (
+                            <div className="wa-bubble-body"><em>({m.type})</em></div>
+                          ) : null}
+                          <div className="wa-bubble-meta">
+                            {when(m.at)}
+                            {m.direction === "out" && m.status ? ` · ${m.status}` : ""}
+                            {m.error ? ` · failed` : ""}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                     {thread.items.length === 0 ? <p className="admin-empty admin-empty--inline">No messages.</p> : null}
                   </div>
                 </>

@@ -331,6 +331,11 @@ def _media_input(msg: "whatsapp_cloud.InboundMessage") -> tuple[str, list[dict],
         print(f"[whatsapp_agent] save_upload failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
         return caption, [], "That file was too big or I couldn't read it — could you resend a smaller one?"
+    # Link the saved file to the message so the admin panel can show it.
+    try:
+        whatsapp_cloud.set_inbound_media_file(msg.wa_message_id, meta.get("id"), mime)
+    except Exception:  # noqa: BLE001
+        pass
     return caption, [meta], None
 
 
@@ -352,13 +357,14 @@ def _send_outbound_files(convo: str | None, number: str) -> None:
             path = outbound_files.resolve(fid) if fid else None
             if not path:
                 continue
-            _send_one_file(number, path, f.get("filename") or path.name, f.get("content_type") or "")
+            _send_one_file(number, path, f.get("filename") or path.name,
+                           f.get("content_type") or "", fid)
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_agent] outbound files failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
 
 
-def _send_one_file(number: str, path, filename: str, content_type: str) -> None:
+def _send_one_file(number: str, path, filename: str, content_type: str, file_id: str = "") -> None:
     import mimetypes
 
     try:
@@ -366,7 +372,20 @@ def _send_one_file(number: str, path, filename: str, content_type: str) -> None:
         mime = content_type or (mimetypes.guess_type(str(path))[0] or "application/octet-stream")
         media_id = whatsapp_cloud.upload_media(data, mime, filename)
         kind = whatsapp_cloud._kind_for_mime(mime, filename)
-        whatsapp_cloud.send_media(number, kind, media_id, filename=filename)
+        resp = whatsapp_cloud.send_media(number, kind, media_id, filename=filename)
+        out_id = None
+        msgs = resp.get("messages") if isinstance(resp, dict) else None
+        if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict):
+            out_id = msgs[0].get("id")
+        # Record the sent file so the admin panel shows it (file_id = the
+        # outbound-store id, which resolve_media_file can fetch back).
+        whatsapp_cloud.store_outbound(
+            to_number=number, body=f"[sent {filename}]",
+            wa_message_id=str(out_id) if out_id else None,
+            raw=resp if isinstance(resp, dict) else None,
+            media_kind=kind, media_filename=filename, media_mime=mime,
+            media_file_id=file_id or None,
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_agent] send file '{filename}' failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)

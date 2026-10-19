@@ -391,3 +391,31 @@ def whatsapp_conversation_messages(
     from . import whatsapp_cloud
 
     return whatsapp_cloud.admin_messages(phone, limit=limit, offset=offset)
+
+
+@router.get("/admin/whatsapp/media/{file_id}")
+def whatsapp_media(
+    file_id: str,
+    request: Request,
+    credentials: "HTTPAuthorizationCredentials | None" = Depends(_bearer),
+):
+    """Serve a WhatsApp media file (sent or received) to an admin. Accepts the
+    token in the Authorization header OR ``?token=`` (so an <img>/download link
+    works — the path is in server.py's ?token allow-list)."""
+    import mimetypes
+
+    from fastapi.responses import FileResponse
+
+    from .server import _client_ip, _resolve_token, _supplied_token
+
+    resolved = _resolve_token(_client_ip(request), _supplied_token(request, credentials))
+    if not resolved.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="admin required")
+
+    from . import whatsapp_cloud
+
+    path = whatsapp_cloud.resolve_media_file(file_id)
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
+    ct = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+    return FileResponse(str(path), media_type=ct, filename=path.name)
