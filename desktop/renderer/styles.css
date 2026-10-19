@@ -916,7 +916,11 @@ kbd {
   background: var(--brand);
   animation: update-dot-pulse 1.4s ease-in-out infinite;
 }
-.processing-label.show { display: inline-flex; }
+/* Header "aanya is working…" indicator removed per user request: the notch,
+   the office view and the per-conversation working chip already signal this,
+   and this one flickered on/off after a turn ended. Kept in the DOM so the
+   JS that toggles `.show` never hits a null, but never shown. */
+.processing-label.show { display: none; }
 .header-btn {
   width: 32px;
   height: 32px;
