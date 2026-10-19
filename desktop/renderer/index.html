@@ -256,6 +256,16 @@
         <button type="button" id="set-open-browser" class="ghost-btn">Open aanya’s browser</button>
       </div>
       <p class="hint">aanya browses in her own Chrome window. Open it to sign in to sites ahead of time — she uses those logins, and they stay signed in.</p>
+      <div id="set-whatsapp" class="set-whatsapp" hidden>
+        <label for="set-wa-phone">WhatsApp</label>
+        <p class="hint" id="set-wa-hint">Link your WhatsApp number to chat with aanya right from WhatsApp — same memory, apps and tasks.</p>
+        <div class="row set-wa-row">
+          <input type="tel" id="set-wa-phone" placeholder="+1 555 123 4567" autocomplete="tel" />
+          <button type="button" id="set-wa-link" class="ghost-btn">Link</button>
+          <button type="button" id="set-wa-unlink" class="ghost-btn" hidden>Unlink</button>
+        </div>
+        <p class="hint" id="set-wa-status" hidden></p>
+      </div>
       <details class="set-advanced" id="set-advanced">
         <summary>Advanced</summary>
         <label for="set-dev-mode">Developer mode</label>

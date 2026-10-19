@@ -54,3 +54,10 @@ def production_addendum() -> str:
     """The shared-server instructions appended for non-owner users in
     production (see tools/policy.py). Read per call; the file is tiny."""
     return (Path(__file__).parent / "prompts" / "production_addendum.md").read_text(encoding="utf-8").strip()
+
+
+def whatsapp_addendum() -> str:
+    """Channel guidance appended when a turn is handled over WhatsApp (source
+    starts with ``whatsapp``): write for a chat message, and connect the
+    person's apps via links / an API key they send back. Read per call."""
+    return (Path(__file__).parent / "prompts" / "whatsapp_addendum.md").read_text(encoding="utf-8").strip()

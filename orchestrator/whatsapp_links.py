@@ -1,0 +1,308 @@
+"""WhatsApp phone-number ↔ aanya account links (Postgres).
+
+A user links their WhatsApp number from the desktop app (naive, no OTP — see
+``whatsapp_api.py``). Thereafter a message from that number routes through the
+normal aanya brain *as that user* (``whatsapp_agent.py``): their memory,
+integrations, device and scoping, operated from WhatsApp.
+
+This is a system ROUTING table, keyed by an explicit ``user_id`` / ``phone``
+the caller supplies — NOT a per-user scoped store, so it deliberately does not
+go through ``user_scope.scope_clause()`` (the webhook that resolves an inbound
+number has no authenticated identity; resolving the number is the whole job).
+Writes always carry the authenticated user id from the linking endpoint.
+
+Best-effort and self-migrating, the same pattern as ``schedules/store.py`` and
+``whatsapp_cloud.py``: a missing / unreachable ``DATABASE_URL`` degrades to a
+no-op (no link, so the number simply isn't recognised) and never raises into
+the webhook or the linking endpoint.
+
+Invariants:
+  * one number per account (``user_id`` is the primary key);
+  * one account per number (``phone`` is unique) — linking a number already
+    held by a different account raises ``NumberTakenError``.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import uuid
+
+from . import db
+from .whatsapp_cloud import _normalize_msisdn
+
+try:
+    import psycopg
+except ImportError:  # pragma: no cover
+    psycopg = None
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS whatsapp_links (
+    user_id UUID PRIMARY KEY,
+    phone TEXT NOT NULL,
+    conversation_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS whatsapp_links_phone_idx ON whatsapp_links (phone);
+
+CREATE TABLE IF NOT EXISTS whatsapp_unlinked_notices (
+    phone TEXT PRIMARY KEY,
+    notified_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+_schema_ready = False
+_schema_lock = threading.Lock()
+_SCHEMA_LOCK_KEY = 727043
+
+# E.164 digits-only: country code (1-3) + subscriber; 8..15 total is the ITU
+# range. We never require a leading + (normalisation strips everything but
+# digits) — a user may paste "+91 98…" or "9198…" and both compare equal.
+_MIN_DIGITS = 8
+_MAX_DIGITS = 15
+
+
+class NumberTakenError(Exception):
+    """The phone number is already linked to a different account."""
+
+
+def _available() -> bool:
+    return bool(psycopg is not None and os.environ.get("DATABASE_URL"))
+
+
+def _connect():
+    conn = db.connect(os.environ["DATABASE_URL"], connect_timeout=5)
+    _ensure_schema(conn)
+    return conn
+
+
+def _ensure_schema(conn) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+            cur.execute(_SCHEMA)
+        conn.commit()
+        _schema_ready = True
+
+
+def normalize(phone: str) -> str:
+    return _normalize_msisdn(phone)
+
+
+def is_valid_number(phone: str) -> bool:
+    digits = normalize(phone)
+    return _MIN_DIGITS <= len(digits) <= _MAX_DIGITS
+
+
+def _as_uuid(value) -> uuid.UUID:
+    return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+def link_number(user_id, phone: str) -> dict:
+    """Link ``phone`` to ``user_id`` (one number per account, one account per
+    number). Replacing the account's own number with a different one starts a
+    fresh WhatsApp conversation thread (``conversation_id`` reset to NULL).
+
+    Raises ``ValueError`` on a malformed number, ``NumberTakenError`` if the
+    number already belongs to another account, ``ConnectionError`` if the
+    store is unreachable.
+    """
+    uid = _as_uuid(user_id)
+    digits = normalize(phone)
+    if not (_MIN_DIGITS <= len(digits) <= _MAX_DIGITS):
+        raise ValueError(
+            "that doesn't look like a valid phone number — include the country "
+            "code, digits only (e.g. +1 555 123 4567)."
+        )
+    if not _available():
+        raise ConnectionError("the account store is unavailable right now")
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                # Guard the one-account-per-number invariant explicitly so the
+                # caller gets NumberTakenError, not a raw unique-violation.
+                cur.execute(
+                    "SELECT user_id FROM whatsapp_links WHERE phone = %s", (digits,)
+                )
+                row = cur.fetchone()
+                if row is not None and _as_uuid(row[0]) != uid:
+                    raise NumberTakenError(
+                        "that number is already linked to a different aanya account"
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO whatsapp_links (user_id, phone)
+                    VALUES (%s, %s)
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        phone = EXCLUDED.phone,
+                        conversation_id = CASE
+                            WHEN whatsapp_links.phone = EXCLUDED.phone
+                            THEN whatsapp_links.conversation_id ELSE NULL END,
+                        updated_at = now()
+                    RETURNING phone, conversation_id, created_at
+                    """,
+                    (str(uid), digits),
+                )
+                out = cur.fetchone()
+            conn.commit()
+        # Linking a number clears any earlier "not linked" notice for it.
+        clear_notice(digits)
+        return {
+            "phone": out[0],
+            "conversation_id": out[1],
+            "created_at": out[2].isoformat() if out[2] else None,
+        }
+    except NumberTakenError:
+        raise
+    except (ValueError, ConnectionError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        # A unique-violation that slipped past the guard (a race) still means
+        # the number is taken; anything else is a store failure.
+        name = type(exc).__name__
+        if "Unique" in name or "unique" in str(exc).lower():
+            raise NumberTakenError(
+                "that number is already linked to a different aanya account"
+            ) from None
+        raise ConnectionError(f"could not link the number: {name}: {exc}") from None
+
+
+def unlink_user(user_id) -> bool:
+    """Remove ``user_id``'s WhatsApp link. Returns True if a row was removed."""
+    if not _available():
+        return False
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM whatsapp_links WHERE user_id = %s", (str(_as_uuid(user_id)),)
+                )
+                removed = cur.rowcount
+            conn.commit()
+        return bool(removed)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] unlink failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return False
+
+
+def get_link(user_id) -> dict | None:
+    """The account's WhatsApp link, or None if not linked / store down."""
+    if not _available():
+        return None
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT phone, conversation_id, created_at FROM whatsapp_links "
+                    "WHERE user_id = %s",
+                    (str(_as_uuid(user_id)),),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        return {
+            "phone": row[0],
+            "conversation_id": row[1],
+            "created_at": row[2].isoformat() if row[2] else None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] get_link failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+
+
+def user_for_number(phone: str) -> uuid.UUID | None:
+    """The account linked to ``phone`` (any format), or None. Best-effort."""
+    digits = normalize(phone)
+    if not digits or not _available():
+        return None
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT user_id FROM whatsapp_links WHERE phone = %s", (digits,)
+                )
+                row = cur.fetchone()
+        return _as_uuid(row[0]) if row else None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] user_for_number failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+
+
+def set_conversation_id(user_id, conversation_id: str) -> None:
+    """Remember the persistent WhatsApp conversation thread for this account."""
+    if not _available() or not conversation_id:
+        return
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE whatsapp_links SET conversation_id = %s, updated_at = now() "
+                    "WHERE user_id = %s",
+                    (conversation_id, str(_as_uuid(user_id))),
+                )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] set_conversation_id failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+# --- one-time "this number isn't linked" notice bookkeeping ----------------
+
+def was_notified(phone: str) -> bool:
+    digits = normalize(phone)
+    if not digits or not _available():
+        # No store → treat as "already notified" so we never spam a stranger
+        # in a loop when the DB is down.
+        return True
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM whatsapp_unlinked_notices WHERE phone = %s", (digits,)
+                )
+                return cur.fetchone() is not None
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def mark_notified(phone: str) -> None:
+    digits = normalize(phone)
+    if not digits or not _available():
+        return
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO whatsapp_unlinked_notices (phone) VALUES (%s) "
+                    "ON CONFLICT (phone) DO NOTHING",
+                    (digits,),
+                )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] mark_notified failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def clear_notice(phone: str) -> None:
+    digits = normalize(phone)
+    if not digits or not _available():
+        return
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM whatsapp_unlinked_notices WHERE phone = %s", (digits,)
+                )
+            conn.commit()
+    except Exception:  # noqa: BLE001
+        pass

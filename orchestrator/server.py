@@ -91,7 +91,8 @@ from pydantic import BaseModel, Field, model_validator
 from . import activity, auth_store, coding_concurrency, device_link, inflight, pending_turns, public_surface, turn_inbox, ui, user_input, user_scope, ws_hub
 from .autodeploy import DeployQueue, verify_signature
 from .core import run as core_run
-from . import whatsapp_cloud
+from . import whatsapp_agent, whatsapp_cloud
+from .whatsapp_api import router as whatsapp_router
 from .device_registry import registry as device_registry
 from .logging_store import (
     get_exchange_trace,
@@ -710,6 +711,10 @@ async def _user_scope_middleware(request: Request, call_next):
 app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
 # Learn mode (teach by demonstration): upload / list / delete recordings. Same auth.
 app.include_router(learn_router, dependencies=[Depends(_require_auth)])
+# WhatsApp number linking (desktop app): link/unlink this account's number.
+# Same bearer auth as the PWA router — the caller is linked to whoever is
+# signed in. (The inbound WhatsApp webhook itself is separate and unauthed.)
+app.include_router(whatsapp_router, dependencies=[Depends(_require_auth)])
 
 # No blanket auth dependency here, unlike pwa_router above — signup/login
 # must be reachable with no token at all, and logout/whoami need the
@@ -861,6 +866,13 @@ async def _startup() -> None:
             threading.Thread(target=_warm_composio, name="composio-catalog", daemon=True).start()
     except Exception as exc:
         print(f"[server] composio catalog warm failed to start: {exc}", file=sys.stderr, flush=True)
+    # Route inbound WhatsApp messages (for linked accounts) through the brain,
+    # and forward background-task progress back over WhatsApp. Idempotent; a
+    # no-op reply path unless WhatsApp is configured + a number is linked.
+    try:
+        whatsapp_agent.register()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[server] whatsapp agent failed to register: {exc}", file=sys.stderr, flush=True)
     deploy_queue.start_watcher()
     result = deploy_queue.startup_recovery()
     print(f"[server] autodeploy startup_recovery: {result}", file=sys.stderr, flush=True)

@@ -1003,6 +1003,17 @@ def run(
             system += "\n\n" + everyday_user_addendum()
     except Exception:
         pass
+    if source and str(source).split(":", 1)[0] == "whatsapp":
+        # The turn is being answered over WhatsApp: write for a chat message,
+        # and connect the person's apps via a link / an API key they send back
+        # (see whatsapp_agent.py). A stable per-channel addendum, so WhatsApp
+        # turns share a cache prefix with each other.
+        try:
+            from .system_prompt import whatsapp_addendum
+
+            system += "\n\n" + whatsapp_addendum()
+        except Exception:
+            pass
     if profile == "code":
         # Appended LAST so the shared prefix above stays byte-identical with
         # every non-code run (prompt caching).

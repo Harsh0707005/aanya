@@ -2150,7 +2150,8 @@ code.md-path::after {
 }
 .modal input[type="text"],
 .modal input[type="password"],
-.modal input[type="url"] {
+.modal input[type="url"],
+.modal input[type="tel"] {
   width: 100%;
   padding: 9px 12px;
   border-radius: var(--r-sm);
@@ -2167,6 +2168,10 @@ code.md-path::after {
   box-shadow: none;
 }
 .modal .row { display: flex; gap: 8px; align-items: center; }
+.set-whatsapp { margin-top: 4px; }
+.set-wa-row { margin-top: 2px; }
+.set-wa-row input[type="tel"] { flex: 1 1 auto; min-width: 0; }
+.set-wa-row .ghost-btn { flex: 0 0 auto; }
 .stepper-btn {
   width: 32px;
   height: 32px;

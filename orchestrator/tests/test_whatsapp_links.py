@@ -1,0 +1,99 @@
+"""whatsapp_links store — DB-backed (skipped without a usable DATABASE_URL),
+plus a hermetic validation/degrade check that needs no database."""
+
+from __future__ import annotations
+
+import os
+import uuid
+
+import pytest
+
+from orchestrator import whatsapp_links as wl
+
+
+def _db_available() -> bool:
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        return False
+    try:
+        import psycopg
+
+        with psycopg.connect(dsn, connect_timeout=3) as conn:  # noqa: F841
+            return True
+    except Exception:
+        return False
+
+
+requires_db = pytest.mark.skipif(not _db_available(), reason="DATABASE_URL not usable")
+
+
+def test_validation_and_normalization():
+    assert wl.normalize("+1 (555) 123-4567") == "15551234567"
+    assert wl.is_valid_number("+1 555 123 4567")
+    assert not wl.is_valid_number("12")           # too short
+    assert not wl.is_valid_number("1" * 20)        # too long
+
+
+def test_degrades_without_a_database(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    uid = uuid.uuid4()
+    assert wl.get_link(uid) is None
+    assert wl.user_for_number("15551234567") is None
+    assert wl.unlink_user(uid) is False
+    # A malformed number is rejected before any store access.
+    with pytest.raises(ValueError):
+        wl.link_number(uid, "12")
+    # A valid number with no store surfaces the outage, not a silent success.
+    with pytest.raises(ConnectionError):
+        wl.link_number(uid, "+1 555 123 4567")
+
+
+@requires_db
+def test_link_lookup_unlink_roundtrip():
+    uid = uuid.uuid4()
+    phone = "19998887766"
+    try:
+        link = wl.link_number(uid, "+1 999 888 7766")
+        assert link["phone"] == phone
+        assert wl.user_for_number(phone) == uid
+        assert wl.user_for_number("+1 (999) 888-7766") == uid  # any format
+        assert wl.get_link(uid)["phone"] == phone
+
+        wl.set_conversation_id(uid, "conv-xyz")
+        assert wl.get_link(uid)["conversation_id"] == "conv-xyz"
+    finally:
+        wl.unlink_user(uid)
+    assert wl.get_link(uid) is None
+    assert wl.user_for_number(phone) is None
+
+
+@requires_db
+def test_one_account_per_number():
+    uid_a, uid_b = uuid.uuid4(), uuid.uuid4()
+    phone = "19998887755"
+    try:
+        wl.link_number(uid_a, phone)
+        with pytest.raises(wl.NumberTakenError):
+            wl.link_number(uid_b, phone)
+        # The same user re-linking the same number is fine (idempotent).
+        again = wl.link_number(uid_a, phone)
+        assert again["phone"] == wl.normalize(phone)
+    finally:
+        wl.unlink_user(uid_a)
+        wl.unlink_user(uid_b)
+
+
+@requires_db
+def test_relinking_a_new_number_resets_the_thread():
+    uid = uuid.uuid4()
+    try:
+        wl.link_number(uid, "19990001111")
+        wl.set_conversation_id(uid, "conv-1")
+        assert wl.get_link(uid)["conversation_id"] == "conv-1"
+        # Switch to a different number → fresh WhatsApp thread.
+        wl.link_number(uid, "19990002222")
+        link = wl.get_link(uid)
+        assert link["phone"] == "19990002222"
+        assert link["conversation_id"] is None
+    finally:
+        wl.unlink_user(uid)

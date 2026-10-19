@@ -905,6 +905,9 @@
     // Settings modal
     $('#set-cancel').addEventListener('click', closeSettings);
     $('#set-save').addEventListener('click', saveSettings);
+    { const b = $('#set-wa-link'); if (b) b.addEventListener('click', linkWhatsApp); }
+    { const b = $('#set-wa-unlink'); if (b) b.addEventListener('click', unlinkWhatsApp); }
+    { const p = $('#set-wa-phone'); if (p) p.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); linkWhatsApp(); } }); }
     $('#set-open-browser').addEventListener('click', () => openAanyaBrowser());
     $('#set-signout').addEventListener('click', async () => {
       closeSettings();
@@ -5664,7 +5667,69 @@
     }
 
     refreshDeviceStatusLine();
+    refreshWhatsAppLink();
     $('#settings-modal').classList.add('open');
+  }
+
+  // WhatsApp number linking. The section hides itself unless the server has
+  // WhatsApp configured, so a plain install never shows a dead control.
+  async function refreshWhatsAppLink() {
+    const section = $('#set-whatsapp');
+    if (!section) return;
+    const status = $('#set-wa-status');
+    const phoneInput = $('#set-wa-phone');
+    const linkBtn = $('#set-wa-link');
+    const unlinkBtn = $('#set-wa-unlink');
+    const auth = state.auth;
+    if (!auth || auth.mode === 'none') {
+      section.hidden = true;
+      return;
+    }
+    try {
+      const d = await api('GET', '/whatsapp/link');
+      if (!d || !d.configured) {
+        section.hidden = true;
+        return;
+      }
+      section.hidden = false;
+      if (d.linked && d.phone) {
+        if (status) { status.hidden = false; status.textContent = `Linked: +${d.phone}`; }
+        if (phoneInput) { phoneInput.value = ''; phoneInput.hidden = true; }
+        if (linkBtn) linkBtn.hidden = true;
+        if (unlinkBtn) unlinkBtn.hidden = false;
+      } else {
+        if (status) { status.hidden = true; status.textContent = ''; }
+        if (phoneInput) phoneInput.hidden = false;
+        if (linkBtn) linkBtn.hidden = false;
+        if (unlinkBtn) unlinkBtn.hidden = true;
+      }
+    } catch (err) {
+      // A transient failure shouldn't blank the section; just leave it hidden.
+      section.hidden = true;
+    }
+  }
+
+  async function linkWhatsApp() {
+    const phoneInput = $('#set-wa-phone');
+    const phone = (phoneInput && phoneInput.value || '').trim();
+    if (!phone) { toast('Enter your WhatsApp number'); return; }
+    try {
+      await api('POST', '/whatsapp/link', { body: { phone } });
+      toast('WhatsApp number linked');
+      refreshWhatsAppLink();
+    } catch (err) {
+      toast((err && err.message) || 'Could not link that number');
+    }
+  }
+
+  async function unlinkWhatsApp() {
+    try {
+      await api('DELETE', '/whatsapp/link');
+      toast('WhatsApp number unlinked');
+      refreshWhatsAppLink();
+    } catch (err) {
+      toast((err && err.message) || 'Could not unlink');
+    }
   }
 
   async function refreshDeviceStatusLine() {

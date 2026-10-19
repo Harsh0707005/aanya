@@ -142,6 +142,30 @@ def is_allowlisted(from_number: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Pluggable message handler.
+#
+# This module is pure transport (parse / send / persist) and deliberately does
+# NOT import the agent loop, user accounts, or the task runner. The brain
+# registers a handler (``whatsapp_agent.handle_inbound``) at server startup;
+# when one is set, every new inbound text message is routed to it and the
+# handler owns the whole reply (resolving the sender to an account, running
+# the turn as that user, etc.). When no handler is registered — a plain CLI /
+# test context, or a server without the brain — we fall back to the legacy
+# ``WHATSAPP_REPLY_TO`` env allowlist auto-reply below, so nothing regresses.
+# ---------------------------------------------------------------------------
+
+_MESSAGE_HANDLER = None
+
+
+def set_message_handler(handler) -> None:
+    """Register the callable the webhook routes each new inbound text message
+    to (``handler(InboundMessage)``). Pass ``None`` to restore the legacy
+    env-allowlist auto-reply path (tests)."""
+    global _MESSAGE_HANDLER
+    _MESSAGE_HANDLER = handler
+
+
+# ---------------------------------------------------------------------------
 # Webhook verification handshake (GET)
 # ---------------------------------------------------------------------------
 
@@ -740,6 +764,17 @@ def handle_webhook(payload: dict) -> dict:
             continue  # Meta retry of a message we already handled
         if not msg.body:
             continue
+        if _MESSAGE_HANDLER is not None:
+            # The brain owns the reply (account resolution, run-as-user,
+            # progress updates). It must not raise into the webhook.
+            try:
+                _MESSAGE_HANDLER(msg)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[whatsapp] message handler failed: {type(exc).__name__}: {exc}",
+                      file=sys.stderr, flush=True)
+            queued += 1
+            continue
+        # Legacy fallback: env-allowlist auto-reply (no brain handler set).
         if not is_allowlisted(msg.from_number):
             continue
         _spawn_reply(msg)
