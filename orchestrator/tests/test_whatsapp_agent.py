@@ -177,6 +177,55 @@ def test_onboarding_context_until_details_captured(monkeypatch, sent):
     assert calls["extra_context"] is None
 
 
+def test_link_by_email_links_a_regular_account(monkeypatch):
+    import orchestrator.account_merge as am
+    monkeypatch.setattr(agent.whatsapp_links, "get_link", lambda uid: {"origin": "whatsapp"})
+    monkeypatch.setattr(agent.auth_store, "find_user_by_email",
+                        lambda e: {"id": "11111111-0000-0000-0000-000000000000",
+                                   "display_name": "Parva", "is_admin": False})
+    monkeypatch.setattr(agent.user_scope, "is_owner", lambda uid: False)
+    linked = {}
+    monkeypatch.setattr(agent.whatsapp_links, "link_to_account",
+                        lambda g, t: linked.setdefault("link", (str(g), str(t))))
+    monkeypatch.setattr(am, "merge_data", lambda g, t: linked.setdefault("merge", (str(g), str(t))) or {})
+
+    status, detail = agent.link_guest_by_email(UID, "parva@example.com")
+    assert status == "linked" and detail == "Parva"
+    assert linked["link"][1] == "11111111-0000-0000-0000-000000000000"
+    assert linked["merge"][1] == "11111111-0000-0000-0000-000000000000"
+
+
+def test_link_by_email_refuses_owner_or_admin(monkeypatch):
+    import orchestrator.account_merge as am
+    monkeypatch.setattr(agent.whatsapp_links, "get_link", lambda uid: {"origin": "whatsapp"})
+    calls = {"linked": 0}
+    monkeypatch.setattr(agent.whatsapp_links, "link_to_account", lambda g, t: calls.__setitem__("linked", calls["linked"] + 1))
+    monkeypatch.setattr(am, "merge_data", lambda g, t: calls.__setitem__("linked", calls["linked"] + 1) or {})
+
+    # admin account
+    monkeypatch.setattr(agent.auth_store, "find_user_by_email",
+                        lambda e: {"id": "22222222-0000-0000-0000-000000000000", "is_admin": True})
+    monkeypatch.setattr(agent.user_scope, "is_owner", lambda uid: False)
+    assert agent.link_guest_by_email(UID, "admin@x.com")[0] == "blocked"
+
+    # owner account
+    monkeypatch.setattr(agent.auth_store, "find_user_by_email",
+                        lambda e: {"id": "33333333-0000-0000-0000-000000000000", "is_admin": False})
+    monkeypatch.setattr(agent.user_scope, "is_owner", lambda uid: True)
+    assert agent.link_guest_by_email(UID, "owner@x.com")[0] == "blocked"
+
+    assert calls["linked"] == 0  # never linked/merged into a protected account
+
+
+def test_link_by_email_noop_when_no_account_or_not_guest(monkeypatch):
+    monkeypatch.setattr(agent.whatsapp_links, "get_link", lambda uid: {"origin": "whatsapp"})
+    monkeypatch.setattr(agent.auth_store, "find_user_by_email", lambda e: None)
+    assert agent.link_guest_by_email(UID, "nobody@x.com") == ("none", "")
+    # already a real/app account → nothing to unify
+    monkeypatch.setattr(agent.whatsapp_links, "get_link", lambda uid: {"origin": "app"})
+    assert agent.link_guest_by_email(UID, "whoever@x.com") == ("none", "")
+
+
 def test_webhook_routes_to_registered_handler(monkeypatch):
     # No DB → store_inbound returns True (treated as newly inserted).
     monkeypatch.delenv("DATABASE_URL", raising=False)

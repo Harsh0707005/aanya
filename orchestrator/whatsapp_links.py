@@ -132,6 +132,28 @@ def link_number(user_id, phone: str) -> dict:
         )
     if not _available():
         raise ConnectionError("the account store is unavailable right now")
+    # If the number is currently held by an app-less GUEST account (someone
+    # chatted on WhatsApp first, now linking it from their real app account),
+    # absorb the guest into this account rather than rejecting it. A number
+    # held by another REAL account is still refused. Done before the main
+    # connection so account_merge can use its own.
+    owner, origin = link_origin_for_number(digits)
+    if owner is not None and owner != uid:
+        if origin == "whatsapp":
+            from . import account_merge
+
+            account_merge.merge_data(owner, uid)  # also deletes the guest users row
+            try:
+                with _connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM whatsapp_links WHERE user_id = %s", (str(owner),))
+                    conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            raise NumberTakenError(
+                "that number is already linked to a different aanya account"
+            )
     try:
         with _connect() as conn:
             with conn.cursor() as cur:
@@ -368,6 +390,59 @@ def set_conversation_id(user_id, conversation_id: str) -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_links] set_conversation_id failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
+
+
+def link_to_account(guest_uid, target_uid) -> bool:
+    """Re-point a guest WhatsApp number to an existing account ``target_uid``
+    (unifying the number with that account). Keeps the collected contact info,
+    marks it a real ('app') link, and starts a fresh WhatsApp thread under the
+    target. If the target already has a linked number, the guest's extra link
+    row is dropped instead (one number per account). Best-effort."""
+    if not _available():
+        return False
+    guest = str(_as_uuid(guest_uid))
+    target = str(_as_uuid(target_uid))
+    if guest == target:
+        return False
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM whatsapp_links WHERE user_id = %s", (target,))
+                target_has_link = cur.fetchone() is not None
+                if target_has_link:
+                    # Target already has its own number; don't create a second.
+                    cur.execute("DELETE FROM whatsapp_links WHERE user_id = %s", (guest,))
+                else:
+                    cur.execute(
+                        "UPDATE whatsapp_links SET user_id = %s, origin = 'app', "
+                        "onboarded_at = COALESCE(onboarded_at, now()), "
+                        "conversation_id = NULL, updated_at = now() "
+                        "WHERE user_id = %s",
+                        (target, guest),
+                    )
+            conn.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_links] link_to_account failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return False
+
+
+def link_origin_for_number(phone: str) -> tuple[uuid.UUID | None, str | None]:
+    """(user_id, origin) currently owning ``phone``, or (None, None)."""
+    digits = normalize(phone)
+    if not digits or not _available():
+        return None, None
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT user_id, origin FROM whatsapp_links WHERE phone = %s", (digits,)
+                )
+                row = cur.fetchone()
+        return (_as_uuid(row[0]), row[1] or "app") if row else (None, None)
+    except Exception:  # noqa: BLE001
+        return None, None
 
 
 # --- one-time "this number isn't linked" notice bookkeeping ----------------

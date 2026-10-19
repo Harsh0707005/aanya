@@ -112,6 +112,51 @@ def test_provision_and_onboarding_lifecycle():
 
 
 @requires_db
+def test_link_number_absorbs_a_guest_but_rejects_a_real_account():
+    from orchestrator import account_merge, auth_store
+    phone = "19990007777"
+    guest_uid, _ = wl.provision(phone)               # app-less guest owns the number
+    auth_store.provision_user(guest_uid, "wa.19990007777@whatsapp.aanya")
+    app_uid = uuid.uuid4()
+    try:
+        # App user links the SAME number → guest is absorbed, not rejected.
+        link = wl.link_number(app_uid, "+1 999 000 7777")
+        assert link["phone"] == phone
+        assert wl.user_for_number(phone) == app_uid
+        assert wl.get_link(app_uid)["origin"] == "app"
+        assert wl.get_link(guest_uid) is None                 # guest link gone
+        assert auth_store.get_user(guest_uid) is None          # guest account removed
+
+        # A number held by a REAL (app) account is still refused for others.
+        other = uuid.uuid4()
+        with pytest.raises(wl.NumberTakenError):
+            wl.link_number(other, phone)
+    finally:
+        wl.unlink_user(app_uid)
+
+
+@requires_db
+def test_account_merge_deletes_the_source_users_row():
+    from orchestrator import account_merge, auth_store
+    src, dst = uuid.uuid4(), uuid.uuid4()
+    auth_store.provision_user(src, "wa.merge-src@whatsapp.aanya")
+    auth_store.provision_user(dst, "wa.merge-dst@whatsapp.aanya")
+    try:
+        out = account_merge.merge_data(src, dst)
+        assert out.get("_users_deleted") == 1
+        assert auth_store.get_user(src) is None
+        assert auth_store.get_user(dst) is not None
+    finally:
+        # src already gone; clean dst
+        try:
+            import os, psycopg
+            with psycopg.connect(os.environ["DATABASE_URL"]) as c:
+                c.execute("DELETE FROM users WHERE id = %s", (str(dst),)); c.commit()
+        except Exception:
+            pass
+
+
+@requires_db
 def test_relinking_a_new_number_resets_the_thread():
     uid = uuid.uuid4()
     try:

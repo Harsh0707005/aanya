@@ -32,6 +32,21 @@ def _whatsapp_contact(name: str | None = None, email: str | None = None) -> str:
                 pass
     except Exception as exc:  # noqa: BLE001
         return f"error: could not save contact details: {type(exc).__name__}: {exc}"
+    # If they gave an email that matches an existing aanya account, unify this
+    # WhatsApp with it (so they get their real history + connected apps here).
+    if email:
+        try:
+            from .. import whatsapp_agent
+
+            status, detail = whatsapp_agent.link_guest_by_email(uid, email)
+            if status == "linked":
+                return (
+                    f"saved, and linked this WhatsApp to their existing aanya account "
+                    f"({detail}). They now have their full history and connected apps here "
+                    "— tell them warmly that everything's connected, and continue helping."
+                )
+        except Exception:  # noqa: BLE001
+            pass
     saved = []
     if name:
         saved.append(f"name '{name}'")

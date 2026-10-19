@@ -70,6 +70,47 @@ def _synthetic_email(phone: str) -> str:
     return f"wa.{whatsapp_links.normalize(phone)}@whatsapp.aanya"
 
 
+def link_guest_by_email(guest_uid, email: str) -> tuple[str, str]:
+    """If ``email`` (given by an app-less WhatsApp guest) matches an existing
+    account, unify this WhatsApp number with it. Returns (status, detail):
+      - ("linked", <account name>)  — merged into the existing account
+      - ("blocked", <reason>)       — refused (owner/admin: takeover guard)
+      - ("none", "")                — no existing account / not a guest / no-op
+
+    SAFETY: a chat-typed email must never grant another account. We hard-refuse
+    linking into an owner or admin account (the catastrophic case); regular
+    accounts link per the product's naive-linking choice.
+    """
+    email = (email or "").strip().lower()
+    if not email or "@" not in email:
+        return ("none", "")
+    link = whatsapp_links.get_link(guest_uid) or {}
+    if link.get("origin") != "whatsapp":
+        return ("none", "")  # already a real/app account — nothing to unify
+    try:
+        target = auth_store.find_user_by_email(email)
+    except Exception:  # noqa: BLE001
+        target = None
+    if not target:
+        return ("none", "")
+    tid = target.get("id")
+    if tid is None or str(tid) == str(guest_uid):
+        return ("none", "")
+    if target.get("is_admin") or user_scope.is_owner(tid):
+        print(f"[whatsapp_agent] refused auto-link into protected account for {email}",
+              file=sys.stderr, flush=True)
+        return ("blocked", "that account is protected")
+    whatsapp_links.link_to_account(guest_uid, tid)
+    try:
+        from . import account_merge
+
+        account_merge.merge_data(guest_uid, tid)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_agent] merge_data failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+    return ("linked", target.get("display_name") or email)
+
+
 def _onboarding_context(link: dict) -> str:
     missing = []
     if not link.get("contact_name"):
