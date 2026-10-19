@@ -128,3 +128,15 @@ def test_send_outbound_files_sends_each(monkeypatch, tmp_path):
     monkeypatch.setattr(agent.whatsapp_cloud, "send_media", lambda to, kind, mid, **k: calls.__setitem__("send", (to, kind, mid)))
     agent._send_outbound_files("conv-1", "15551230000")
     assert calls["send"] == ("15551230000", "document", "MID")
+
+
+def test_outbound_media_mime_coerces_unsupported_types():
+    # WhatsApp rejects text/markdown — must become text/plain (the real bug).
+    assert wa.outbound_media_mime("text/markdown") == "text/plain"
+    assert wa.outbound_media_mime("text/csv") == "text/plain"
+    assert wa.outbound_media_mime("application/json") == "text/plain"
+    assert wa.outbound_media_mime("text/html; charset=utf-8") == "text/plain"
+    # accepted types pass through unchanged
+    assert wa.outbound_media_mime("application/pdf") == "application/pdf"
+    assert wa.outbound_media_mime("image/jpeg") == "image/jpeg"
+    assert wa.outbound_media_mime("audio/ogg") == "audio/ogg"

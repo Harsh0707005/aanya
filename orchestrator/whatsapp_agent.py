@@ -352,26 +352,34 @@ def _send_outbound_files(convo: str | None, number: str) -> None:
         if not eid:
             return
         files = (get_exchange_trace(eid) or {}).get("attachments") or []
+        failed: list[str] = []
         for f in files:
             fid = f.get("id")
             path = outbound_files.resolve(fid) if fid else None
             if not path:
                 continue
-            _send_one_file(number, path, f.get("filename") or path.name,
-                           f.get("content_type") or "", fid)
+            name = f.get("filename") or path.name
+            if not _send_one_file(number, path, name, f.get("content_type") or "", fid):
+                failed.append(name)
+        if failed:
+            which = ", ".join(failed[:3]) + ("…" if len(failed) > 3 else "")
+            _send(number, f"(Sorry — I couldn't attach {which} here. Ask me and I'll send it a different way.)")
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_agent] outbound files failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
 
 
-def _send_one_file(number: str, path, filename: str, content_type: str, file_id: str = "") -> None:
+def _send_one_file(number: str, path, filename: str, content_type: str, file_id: str = "") -> bool:
     import mimetypes
 
     try:
         data = path.read_bytes()
         mime = content_type or (mimetypes.guess_type(str(path))[0] or "application/octet-stream")
-        media_id = whatsapp_cloud.upload_media(data, mime, filename)
-        kind = whatsapp_cloud._kind_for_mime(mime, filename)
+        # Coerce to a type WhatsApp accepts (e.g. markdown → text/plain), or the
+        # upload is rejected and the file silently never arrives.
+        send_mime = whatsapp_cloud.outbound_media_mime(mime)
+        media_id = whatsapp_cloud.upload_media(data, send_mime, filename)
+        kind = whatsapp_cloud._kind_for_mime(send_mime, filename)
         resp = whatsapp_cloud.send_media(number, kind, media_id, filename=filename)
         out_id = None
         msgs = resp.get("messages") if isinstance(resp, dict) else None
@@ -386,9 +394,11 @@ def _send_one_file(number: str, path, filename: str, content_type: str, file_id:
             media_kind=kind, media_filename=filename, media_mime=mime,
             media_file_id=file_id or None,
         )
+        return True
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_agent] send file '{filename}' failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
+        return False
 
 
 def _ensure_conversation(uid) -> str | None:

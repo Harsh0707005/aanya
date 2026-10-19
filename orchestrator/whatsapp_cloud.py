@@ -494,6 +494,39 @@ def _safe_media_name(name: str) -> str:
     return base[:120]
 
 
+# The exact MIME types the WhatsApp Cloud API accepts for an outbound file.
+_WA_ACCEPTED_MIMES = frozenset({
+    "image/jpeg", "image/png", "image/webp",
+    "audio/aac", "audio/mp4", "audio/mpeg", "audio/amr", "audio/ogg", "audio/opus",
+    "video/mp4", "video/3gpp",
+    "application/pdf", "text/plain",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+})
+
+
+def outbound_media_mime(mime_type: str) -> str:
+    """Coerce a file's MIME to one WhatsApp will accept. Text-like types
+    (markdown, csv, json, html, yaml, …) send as text/plain — the file keeps
+    its name and the content is intact; this is what makes an aanya-authored
+    .md note actually deliver instead of being rejected as 'text/markdown'."""
+    m = (mime_type or "").split(";")[0].strip().lower()
+    if m in _WA_ACCEPTED_MIMES:
+        return m
+    if m.startswith("text/") or m in (
+        "application/json", "application/xml", "application/x-yaml", "application/yaml",
+        "application/javascript", "application/rtf",
+    ):
+        return "text/plain"
+    # Last resort for anything else we produced — most are text; a true binary
+    # mismatch will be reported by Meta and handled by the caller.
+    return "text/plain"
+
+
 def _kind_for_mime(mime_type: str, filename: str = "") -> str:
     """WhatsApp message type for an outbound file. Only jpeg/png send as image;
     other images and everything non-audio/video go as a document (safe default
