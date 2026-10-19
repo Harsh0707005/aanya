@@ -386,3 +386,133 @@ def test_send_text_posts_graph_and_surfaces_meta_error(monkeypatch):
     # Error string / request body must never leak the token.
     assert "TOKEN_PLACEHOLDER_NOT_REAL" not in str(ei.value)
     assert b"TOKEN_PLACEHOLDER_NOT_REAL" not in (captured.get("body") or b"")
+
+
+# ---------------------------------------------------------------------------
+# Delivery-status capture (the "I can't tell if it delivered" fix)
+# ---------------------------------------------------------------------------
+
+def _failed_status_payload() -> dict:
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "id": "WABA_PLACEHOLDER",
+            "changes": [{
+                "value": {
+                    "messaging_product": "whatsapp",
+                    "metadata": {"phone_number_id": "PHONE_ID_PLACEHOLDER"},
+                    "statuses": [{
+                        "id": "wamid.OUT_001",
+                        "status": "failed",
+                        "timestamp": "1710000002",
+                        "recipient_id": "919714881000",
+                        "errors": [{
+                            "code": 131047,
+                            "title": "Re-engagement message",
+                            "error_data": {"details": "Message failed to send because more than 24 hours have passed."},
+                        }],
+                    }],
+                },
+                "field": "messages",
+            }],
+        }],
+    }
+
+
+def test_parse_inbound_captures_status_detail():
+    result = wa.parse_inbound(_failed_status_payload())
+    assert result.status_count == 1
+    assert len(result.statuses) == 1
+    ev = result.statuses[0]
+    assert ev.wa_message_id == "wamid.OUT_001"
+    assert ev.status == "failed"
+    assert ev.recipient == "919714881000"
+    assert ev.error_code == 131047
+    assert "24 hours" in ev.error_message
+
+
+def test_parse_inbound_delivered_status_has_no_error():
+    result = wa.parse_inbound(_statuses_only_payload())
+    assert len(result.statuses) == 1
+    ev = result.statuses[0]
+    assert ev.status == "delivered"
+    assert ev.error_code is None
+
+
+def test_handle_webhook_persists_statuses(monkeypatch):
+    stored: list = []
+    monkeypatch.setattr(wa, "store_status", lambda ev: stored.append(ev))
+    # No inbound messages in a statuses-only payload, so store_inbound is untouched.
+    summary = wa.handle_webhook(_failed_status_payload())
+    assert summary["statuses"] == 1
+    assert len(stored) == 1 and stored[0].error_code == 131047
+
+
+# ---------------------------------------------------------------------------
+# Webhook subscription (so Meta actually sends callbacks at all)
+# ---------------------------------------------------------------------------
+
+def test_subscribe_webhook_posts_subscribed_apps(monkeypatch):
+    _configure(monkeypatch, WHATSAPP_WABA_ID="1626326485646853")
+    captured: dict = {}
+
+    import urllib.request
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return json.dumps({"success": True}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        captured["url"] = req.full_url
+        captured["method"] = req.get_method()
+        return _Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    out = wa.subscribe_webhook()
+    assert out == {"success": True}
+    assert captured["method"] == "POST"
+    assert "1626326485646853/subscribed_apps" in captured["url"]
+    # The token must never appear in the URL.
+    assert "TOKEN_PLACEHOLDER_NOT_REAL" not in captured["url"]
+
+
+def test_subscribe_webhook_requires_waba(monkeypatch):
+    _configure(monkeypatch)  # no WHATSAPP_WABA_ID
+    with pytest.raises(wa.WhatsAppAPIError) as ei:
+        wa.subscribe_webhook()
+    assert "WABA" in str(ei.value)
+
+
+def test_subscribe_webhook_accepts_explicit_waba(monkeypatch):
+    _configure(monkeypatch)
+    import urllib.request
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    seen: dict = {}
+
+    def fake_urlopen(req, timeout=30):
+        seen["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    wa.subscribe_webhook("999888777")
+    assert "999888777/subscribed_apps" in seen["url"]

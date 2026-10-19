@@ -3,7 +3,8 @@
 Env (see ``.env.example``):
 
   WHATSAPP_PHONE_NUMBER_ID   required — Graph phone-number id used in /messages
-  WHATSAPP_WABA_ID           optional — WhatsApp Business Account id (docs/ops)
+  WHATSAPP_WABA_ID           WhatsApp Business Account id — needed to subscribe
+                             the app to the WABA's webhooks (delivery statuses)
   WHATSAPP_APP_ID            optional — Meta app id (docs/ops)
   WHATSAPP_TOKEN             required — permanent system-user Graph access token
   WHATSAPP_VERIFY_TOKEN      required — string Meta sends back on webhook verify
@@ -63,6 +64,24 @@ CREATE TABLE IF NOT EXISTS whatsapp_messages (
 );
 CREATE INDEX IF NOT EXISTS whatsapp_messages_created_idx
     ON whatsapp_messages (created_at DESC);
+ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS status TEXT;
+ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS whatsapp_status_events (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    wa_message_id TEXT,
+    status TEXT,
+    recipient TEXT,
+    ts TEXT,
+    error_code INTEGER,
+    error_title TEXT,
+    error_message TEXT,
+    raw JSONB
+);
+CREATE INDEX IF NOT EXISTS whatsapp_status_events_created_idx
+    ON whatsapp_status_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS whatsapp_status_events_wamid_idx
+    ON whatsapp_status_events (wa_message_id);
 """
 
 _schema_ready = False
@@ -97,6 +116,10 @@ def _token() -> str:
 
 def _verify_token() -> str:
     return _env("WHATSAPP_VERIFY_TOKEN")
+
+
+def waba_id() -> str:
+    return _env("WHATSAPP_WABA_ID")
 
 
 def _reply_allowlist() -> set[str]:
@@ -270,6 +293,81 @@ def send_template(
 
 
 # ---------------------------------------------------------------------------
+# Graph helpers + webhook subscription (so Meta actually sends us callbacks)
+# ---------------------------------------------------------------------------
+
+def _graph_request(path: str, method: str = "GET", payload: dict | None = None) -> dict:
+    """Call an arbitrary Graph node under the configured token. Never logs the token."""
+    token = _token()
+    if not token:
+        raise WhatsAppAPIError("WhatsApp Cloud API is not configured (no token)")
+    url = f"{_GRAPH_BASE}/{path.lstrip('/')}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        code, msg = _parse_meta_error(detail)
+        raise WhatsAppAPIError(
+            f"WhatsApp API HTTP {exc.code}: {msg}" + (f" (code={code})" if code is not None else ""),
+            code=code, status=int(exc.code),
+        ) from None
+    except Exception as exc:  # noqa: BLE001 — network / timeout
+        raise WhatsAppAPIError(f"WhatsApp API request failed: {type(exc).__name__}: {exc}") from None
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError as exc:
+        raise WhatsAppAPIError(f"WhatsApp API returned non-JSON (HTTP {status}): {raw[:200]!r}") from exc
+    if isinstance(parsed, dict) and "error" in parsed:
+        code, msg = _parse_meta_error(raw)
+        raise WhatsAppAPIError(
+            f"WhatsApp API error: {msg}" + (f" (code={code})" if code is not None else ""),
+            code=code, status=status,
+        )
+    return parsed if isinstance(parsed, dict) else {"data": parsed}
+
+
+def _require_waba(explicit: str | None) -> str:
+    wid = (explicit or waba_id()).strip()
+    if not wid:
+        raise WhatsAppAPIError(
+            "no WABA id: set WHATSAPP_WABA_ID (the WhatsApp Business Account that "
+            "owns this phone number) or pass one explicitly"
+        )
+    return wid
+
+
+def subscribe_webhook(waba: str | None = None) -> dict:
+    """Subscribe this app to the WABA's webhooks — ``POST /{WABA}/subscribed_apps``.
+
+    Without this, Meta sends NO webhook events (inbound messages or delivery
+    statuses) for the account, so every send looks like it vanishes."""
+    return _graph_request(f"{_require_waba(waba)}/subscribed_apps", method="POST")
+
+
+def subscribed_apps(waba: str | None = None) -> dict:
+    """List apps subscribed to the WABA's webhooks — ``GET /{WABA}/subscribed_apps``."""
+    return _graph_request(f"{_require_waba(waba)}/subscribed_apps", method="GET")
+
+
+def phone_numbers(waba: str | None = None) -> dict:
+    """List the phone numbers on a WABA — ``GET /{WABA}/phone_numbers``.
+
+    Use this to confirm WHATSAPP_PHONE_NUMBER_ID actually belongs to
+    WHATSAPP_WABA_ID (the config drift that sent the test in circles)."""
+    return _graph_request(
+        f"{_require_waba(waba)}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating",
+        method="GET",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Inbound parsing
 # ---------------------------------------------------------------------------
 
@@ -285,9 +383,23 @@ class InboundMessage:
 
 
 @dataclass(frozen=True)
+class StatusEvent:
+    """A delivery-status callback for an outbound message (sent/delivered/read/failed)."""
+    wa_message_id: str
+    status: str
+    recipient: str = ""
+    timestamp: str = ""
+    error_code: int | None = None
+    error_title: str = ""
+    error_message: str = ""
+    raw: dict | None = None
+
+
+@dataclass(frozen=True)
 class ParseResult:
     messages: list[InboundMessage]
     status_count: int
+    statuses: tuple[StatusEvent, ...] = ()
 
 
 def parse_inbound(payload: dict | None) -> ParseResult:
@@ -297,6 +409,7 @@ def parse_inbound(payload: dict | None) -> ParseResult:
     ``messaging_product`` field — never raises on shape quirks.
     """
     messages: list[InboundMessage] = []
+    statuses: list[StatusEvent] = []
     status_count = 0
     if not isinstance(payload, dict):
         return ParseResult(messages, status_count)
@@ -321,9 +434,40 @@ def parse_inbound(payload: dict | None) -> ParseResult:
             meta = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
             to_number = str(meta.get("display_phone_number") or meta.get("phone_number_id") or "")
 
-            statuses = value.get("statuses") or []
-            if isinstance(statuses, list):
-                status_count += len(statuses)
+            raw_statuses = value.get("statuses") or []
+            if isinstance(raw_statuses, list):
+                status_count += len(raw_statuses)
+                for st in raw_statuses:
+                    if not isinstance(st, dict):
+                        continue
+                    wamid = str(st.get("id") or "").strip()
+                    if not wamid:
+                        continue
+                    code = title = detail = None
+                    errs = st.get("errors")
+                    if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+                        e0 = errs[0]
+                        raw_code = e0.get("code")
+                        try:
+                            code = int(raw_code) if raw_code is not None else None
+                        except (TypeError, ValueError):
+                            code = None
+                        title = str(e0.get("title") or "") or None
+                        ed = e0.get("error_data")
+                        detail = str(
+                            (ed.get("details") if isinstance(ed, dict) else None)
+                            or e0.get("message") or ""
+                        ) or None
+                    statuses.append(StatusEvent(
+                        wa_message_id=wamid,
+                        status=str(st.get("status") or "").strip(),
+                        recipient=str(st.get("recipient_id") or "").strip(),
+                        timestamp=str(st.get("timestamp") or ""),
+                        error_code=code,
+                        error_title=title or "",
+                        error_message=detail or "",
+                        raw=st,
+                    ))
 
             inbound = value.get("messages") or []
             if not isinstance(inbound, list):
@@ -346,7 +490,7 @@ def parse_inbound(payload: dict | None) -> ParseResult:
                     raw=msg,
                     to_number=to_number,
                 ))
-    return ParseResult(messages, status_count)
+    return ParseResult(messages, status_count, tuple(statuses))
 
 
 def _extract_body(msg: dict) -> str:
@@ -487,6 +631,87 @@ def store_outbound(
               file=sys.stderr, flush=True)
 
 
+def store_status(ev: StatusEvent) -> None:
+    """Record a delivery-status callback and reflect it onto the outbound row.
+
+    This is what turns a blind ``accepted`` into a visible ``delivered`` /
+    ``failed`` + Meta error code. Best-effort, never raises."""
+    if not _db_available():
+        return
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO whatsapp_status_events
+                        (wa_message_id, status, recipient, ts,
+                         error_code, error_title, error_message, raw)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        ev.wa_message_id,
+                        ev.status or None,
+                        ev.recipient or None,
+                        ev.timestamp or None,
+                        ev.error_code,
+                        ev.error_title or None,
+                        ev.error_message or None,
+                        Jsonb(ev.raw) if (Jsonb is not None and ev.raw is not None) else (
+                            json.dumps(ev.raw) if ev.raw is not None else None
+                        ),
+                    ),
+                )
+                err = None
+                if ev.status == "failed":
+                    err = f"failed (code={ev.error_code})" + (
+                        f": {ev.error_message}" if ev.error_message else "")
+                cur.execute(
+                    """
+                    UPDATE whatsapp_messages
+                       SET status = %s, status_at = now(),
+                           error = COALESCE(%s, error)
+                     WHERE wa_message_id = %s AND direction = 'out'
+                    """,
+                    (ev.status or None, err, ev.wa_message_id),
+                )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001 — observer only
+        print(f"[whatsapp] store_status failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def recent_statuses(limit: int = 20) -> list[dict]:
+    """Most-recent delivery-status callbacks, newest first. Best-effort → []."""
+    if not _db_available():
+        return []
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT wa_message_id, status, recipient, error_code,
+                           error_title, error_message, created_at
+                      FROM whatsapp_status_events
+                     ORDER BY id DESC
+                     LIMIT %s
+                    """,
+                    (max(1, min(int(limit or 20), 200)),),
+                )
+                rows = cur.fetchall()
+        return [
+            {
+                "wa_message_id": r[0], "status": r[1], "recipient": r[2],
+                "error_code": r[3], "error_title": r[4], "error_message": r[5],
+                "at": r[6].isoformat() if r[6] else None,
+            }
+            for r in rows
+        ]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp] recent_statuses failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return []
+
+
 # ---------------------------------------------------------------------------
 # Webhook handling + auto-reply
 # ---------------------------------------------------------------------------
@@ -499,6 +724,14 @@ def handle_webhook(payload: dict) -> dict:
     result = parse_inbound(payload if isinstance(payload, dict) else {})
     queued = 0
     stored = 0
+    for ev in result.statuses:
+        store_status(ev)
+        if ev.status == "failed":
+            print(
+                f"[whatsapp] delivery FAILED for {ev.wa_message_id}: "
+                f"code={ev.error_code} {ev.error_title} — {ev.error_message}",
+                file=sys.stderr, flush=True,
+            )
     for msg in result.messages:
         inserted = store_inbound(msg)
         if inserted:
@@ -560,3 +793,77 @@ def _auto_reply(msg: InboundMessage) -> None:
             error=err,
             in_reply_to=msg.wa_message_id,
         )
+
+
+# ---------------------------------------------------------------------------
+# One-off operator CLI:  python -m orchestrator.whatsapp_cloud <command>
+# ---------------------------------------------------------------------------
+
+def _cli(argv: list[str]) -> int:
+    cmd = argv[0] if argv else "help"
+    try:
+        if cmd == "config":
+            print(json.dumps({
+                "configured": is_configured(),
+                "phone_number_id": _phone_number_id() or None,
+                "waba_id": waba_id() or None,
+                "has_token": bool(_token()),
+                "has_verify_token": bool(_verify_token()),
+                "reply_allowlist": sorted(_reply_allowlist()),
+            }, indent=2))
+        elif cmd == "check-number":
+            # Confirm WHATSAPP_PHONE_NUMBER_ID really belongs to WHATSAPP_WABA_ID.
+            data = phone_numbers()
+            nums = data.get("data") if isinstance(data, dict) else None
+            print(json.dumps(data, indent=2))
+            if isinstance(nums, list):
+                ids = {str(n.get("id")) for n in nums if isinstance(n, dict)}
+                want = _phone_number_id()
+                print(f"\nWHATSAPP_PHONE_NUMBER_ID={want} "
+                      f"{'IS' if want in ids else 'is NOT'} on WABA {waba_id()}")
+        elif cmd == "subscriptions":
+            print(json.dumps(subscribed_apps(), indent=2))
+        elif cmd == "subscribe":
+            print(json.dumps(subscribe_webhook(), indent=2))
+            print("\nSubscribed this app to the WABA's webhooks. Delivery statuses "
+                  "will now arrive at POST /webhook/whatsapp (needs the `messages` "
+                  "field enabled in the App Dashboard webhook config too).")
+        elif cmd == "statuses":
+            for row in recent_statuses(int(argv[1]) if len(argv) > 1 else 20):
+                print(json.dumps(row))
+        elif cmd == "send-template":
+            if len(argv) < 2:
+                print("usage: send-template <to_e164> [template_name] [lang]", file=sys.stderr)
+                return 2
+            to = argv[1]
+            name = argv[2] if len(argv) > 2 else "hello_world"
+            lang = argv[3] if len(argv) > 3 else "en_US"
+            resp = send_template(to, name, lang)
+            print(json.dumps(resp, indent=2))
+            out_id = None
+            msgs = resp.get("messages") if isinstance(resp, dict) else None
+            if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict):
+                out_id = msgs[0].get("id")
+            store_outbound(to_number=to, body=f"[template {name}/{lang}]",
+                           wa_message_id=str(out_id) if out_id else None, raw=resp)
+            print("\nSent. Watch delivery with:  python -m orchestrator.whatsapp_cloud statuses")
+        else:
+            print(
+                "usage: python -m orchestrator.whatsapp_cloud <command>\n"
+                "  config          show what's configured (no secrets)\n"
+                "  check-number    confirm the phone-number id is on the WABA id\n"
+                "  subscriptions   list apps subscribed to the WABA's webhooks\n"
+                "  subscribe       subscribe this app to the WABA's webhooks\n"
+                "  send-template <to> [name] [lang]   send a template (default hello_world/en_US)\n"
+                "  statuses [N]    show the last N delivery-status callbacks",
+                file=sys.stderr,
+            )
+            return 0 if cmd in ("help", "-h", "--help") else 2
+    except WhatsAppAPIError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli(sys.argv[1:]))
