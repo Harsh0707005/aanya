@@ -677,3 +677,28 @@ def test_smoke_restart_never_forces_through_while_busy(tmp_path: Path):
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+def test_website_tree_is_never_watched(tmp_path):
+    """The marketing/admin frontend is rebuilt on every deploy; watching it
+    turned each deploy into a restart loop. Nothing under website/ should
+    trigger a backend restart — but real backend files still must."""
+    from orchestrator import reloader as r
+
+    root = tmp_path
+    for rel in ("website/out.prev/index.txt", "website/data/metrics.json",
+                "website/app/admin/whatsapp/page.tsx", "website/node_modules/x/y.json"):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+        assert r.is_excluded(p, root), rel
+    # real backend files are still watched
+    for rel in ("orchestrator/tools/make_file.py", "orchestrator/prompts/system.md"):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+        assert not r.is_excluded(p, root), rel
+    # scan_mtimes skips the website tree entirely
+    mt = r.scan_mtimes(root)
+    assert not any("website" in k for k in mt)
+    assert any(k.endswith("make_file.py") for k in mt)

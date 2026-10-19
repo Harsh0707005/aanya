@@ -62,6 +62,15 @@ _EXCLUDE_DIR_NAMES = frozenset({
     # restart — and static output is read from disk per-request anyway.
     ".next",       # Next.js build cache/output
     "out",         # Next.js static export (what FastAPI serves)
+    # The whole marketing/admin frontend (website/) is a Next.js app the
+    # BACKEND never imports or reads at runtime — Caddy serves its static
+    # export. The auto-deploy rebuilds it on EVERY deploy, rewriting
+    # website/out.prev/*.txt and website/data/metrics.json, which are watched
+    # suffixes outside the "out"/".next" excludes above — so every single
+    # deploy turned into a restart loop (measured: ~6 restarts for one
+    # backend-only push), each killing in-flight work. Nothing under website/
+    # ever warrants a backend restart.
+    "website",
     ".turbo",
     ".swc",
     ".parcel-cache",
