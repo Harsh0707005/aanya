@@ -28,6 +28,7 @@ AANYA_SUPERVISOR=0 turns it off.
 from __future__ import annotations
 
 import contextvars
+import difflib
 import json
 import os
 import sys
@@ -76,6 +77,12 @@ environment able to do this".
 cancel_task, and say why.
 - A worker that is progressing: leave it alone. Do not micromanage, do not \
 restate its instructions, and do not redo finished work.
+- A worker that COMPLETED its goal: that strand is DONE. Do NOT start another \
+task that merely repeats the same goal (claim/fetch/do 'another' of the same \
+thing). The user asks for each repetition themselves; a finished 'claim a \
+task' is finished, not a cue to claim more. Only start_task for a genuine \
+NEXT STAGE of the same work, never a repeat of a goal a worker already \
+completed.
 - Workers that need the one shared browser must not run at the same time.
 - A brief you write is all the worker knows. Carry the user's standing \
 instructions into it (budget, what must not be touched, that they are away \
@@ -255,6 +262,26 @@ def _target(call) -> str | None:
     return (call.arguments or {}).get("task_id")
 
 
+def _repeats_completed_goal(tasks, call) -> bool:
+    """True if a proposed start_task just re-does a goal a worker in this mission
+    already COMPLETED — the 'claim another, and another' loop. Compares the new
+    title/request against each done task's title with difflib."""
+    args = call.arguments or {}
+    new = f"{args.get('title', '')} {args.get('request', '')}".strip().lower()
+    if not new:
+        return False
+    for t in tasks:
+        status = getattr(t, "status", None)
+        status_val = str(getattr(status, "value", status) or "").lower()
+        if status_val != "done":
+            continue  # only a SUCCESSFULLY completed goal blocks a repeat; a
+                      # failed/cancelled one may legitimately be retried
+        title = (getattr(t, "title", "") or "").strip().lower()
+        if title and difflib.SequenceMatcher(None, new, title).ratio() >= 0.7:
+            return True
+    return False
+
+
 def review(m: Mission) -> str:
     """One manager check-in. Returns the manager's one-line note."""
     from ..config import load_provider
@@ -278,6 +305,10 @@ def review(m: Mission) -> str:
         for call in resp.tool_calls:
             if call.name not in _REVIEW_TOOLS:
                 result = f"error: {call.name} is not available during a check-in"
+            elif call.name == "start_task" and _repeats_completed_goal(tasks, call):
+                result = ("refused: a worker already COMPLETED this goal in this mission. A finished "
+                          "single task is not a cue to start another just like it — the user asks for "
+                          "each repetition. Do not re-spawn it; reply 'on track' / report and stop.")
             elif call.name == "start_task" and m.spawned >= _MAX_SPAWNED_TASKS:
                 # Hard backstop against an endless retry/escalation loop — see
                 # _MAX_SPAWNED_TASKS. The supervisor may still steer and cancel,

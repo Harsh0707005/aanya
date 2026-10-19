@@ -211,3 +211,43 @@ def test_supervisor_spawn_increments_under_the_cap(monkeypatch):
     monkeypatch.setattr("orchestrator.config.load_provider", lambda *a: P())
     supervisor.review(m)
     assert m.spawned == 1, "an executed supervisor spawn increments the counter"
+
+
+def test_supervisor_does_not_respawn_a_completed_goal(monkeypatch):
+    """The 'claim another, and another' loop: after a worker COMPLETES a goal,
+    the supervisor must not start a fresh task that just repeats it (the user
+    asks for each repetition). A failed/cancelled task may still be retried."""
+    done = _task("claim another Taskboard task (taught flow)")
+    done.status = TaskStatus.DONE
+    m = supervisor.Mission(id="noloop", request="claim a task", conversation_id=None,
+                           user_id=None, task_ids=[done.id])
+    calls = []
+    monkeypatch.setattr("orchestrator.tools.execute", lambda name, args: calls.append(name) or "started t9")
+    monkeypatch.setattr("orchestrator.tools.all_schemas",
+                        lambda: [{"name": n, "parameters": {}} for n in supervisor._REVIEW_TOOLS])
+
+    class P:
+        n = 0
+
+        def complete(self, messages, tools=None, system=None):
+            P.n += 1
+            if P.n == 1:
+                return Response(content="", model="f", tool_calls=[ToolCall(
+                    id="c1", name="start_task",
+                    arguments={"title": "claim another Taskboard task (taught flow)", "request": "do it"})])
+            return Response(content="done, stopping", model="f", tool_calls=[])
+
+    monkeypatch.setattr("orchestrator.config.load_provider", lambda *a: P())
+    supervisor.review(m)
+    assert "start_task" not in calls, "must not re-spawn a goal a worker already completed"
+
+
+def test_repeats_completed_goal_allows_a_genuine_next_stage(monkeypatch):
+    done = _task("audit the fees controller")
+    done.status = TaskStatus.DONE
+    # a DIFFERENT goal (next stage) is not a repeat
+    call = type("C", (), {"arguments": {"title": "consolidate the four audit reports", "request": "merge"}})()
+    assert supervisor._repeats_completed_goal([done], call) is False
+    # the same goal IS a repeat
+    same = type("C", (), {"arguments": {"title": "audit the fees controller", "request": "again"}})()
+    assert supervisor._repeats_completed_goal([done], same) is True

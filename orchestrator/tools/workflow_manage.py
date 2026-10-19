@@ -43,12 +43,19 @@ def _save_workflow(title, description, mode, steps, params=None) -> str:
     if emb is None:
         return "error: can't save a workflow — embeddings are unavailable (no OPENAI_API_KEY set)."
 
-    # Newest teaching wins: if this is the same procedure as one already
-    # saved (shared target site/app lowers the bar — see
-    # rules.redundant_workflow), REPLACE it rather than refusing. Re-teaching
-    # or correcting a procedure should update what aanya knows, not leave the
-    # stale version in place or pile on a near-duplicate.
+    # SKIP if the same procedure is already saved (shared target lowers the bar
+    # — rules.redundant_workflow). Do NOT overwrite: a background worker that
+    # saves a "corrected" workflow mid-run must never clobber a good taught one
+    # (this happened repeatedly — a blob-based worker save kept replacing the
+    # clean discrete-step workflow). Updating a workflow is the user's job:
+    # re-teach (learn mode unlearns then persists) or forget_workflow first.
     dup = rules.redundant_workflow(emb, f"{title} {description}", store.all_workflows())
+    if dup is not None:
+        return (
+            f"Already have a workflow for this: #{dup['id']} \"{dup['title']}\". Not overwriting it "
+            "(a saved workflow is only changed by re-teaching or forget_workflow). Reuse it with "
+            "run_workflow, or forget_workflow it first if it is stale and you want to re-save."
+        )
 
     resolved_mode, note = rules.classify_mode(mode, steps)
     new_id = store.create(
@@ -57,11 +64,8 @@ def _save_workflow(title, description, mode, steps, params=None) -> str:
     )
     if new_id is None:
         return "error: could not save the workflow (database unavailable)"
-    replaced = ""
-    if dup is not None and store.delete(dup["id"]):
-        replaced = f" Replaced the earlier version (#{dup['id']} \"{dup['title']}\")."
     tail = f" {note}" if note else ""
-    return f"Saved workflow #{new_id} (\"{title}\", mode={resolved_mode}).{replaced}{tail}"
+    return f"Saved workflow #{new_id} (\"{title}\", mode={resolved_mode}).{tail}"
 
 
 def _list_workflows() -> str:
