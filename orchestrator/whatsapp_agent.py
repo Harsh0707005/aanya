@@ -28,6 +28,7 @@ worker thread dies quietly — it never crashes the webhook or the server.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 
@@ -219,6 +220,7 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
         from .core import run as core_run
         from .server import headless_excluded_tools
 
+        connect_links: list[str] = []
         answer = core_run(
             msg.body,
             manager=True,
@@ -227,8 +229,10 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
             conversation_id=convo,
             exclude_tools=headless_excluded_tools(),
             extra_context=onboarding,
+            on_tool_result=lambda tool, result: _collect_connect_links(result, connect_links),
         )
         answer = (answer or "").strip()
+        answer = _ensure_connect_link(answer, connect_links)
         try:
             from . import public_surface
 
@@ -256,6 +260,35 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
         if conv_token is not None:
             conversations.reset_current_id(conv_token)
         user_scope.reset_current_user_id(token)
+
+
+# A connect/sign-in link must reach the user EXACTLY as the connector returned
+# it. The model (under the "don't reveal brand names" rule) has been seen
+# rewriting the domain — e.g. composio.dev → "the app connection.dev" — which
+# breaks the link. We capture the real link from the tool result and, if the
+# model's reply doesn't contain it verbatim, re-append the correct one.
+_CONNECT_URL_RE = re.compile(r"https?://[^\s\"'<>)]+")
+
+
+def _collect_connect_links(result: str, into: list[str]) -> None:
+    try:
+        for url in _CONNECT_URL_RE.findall(result or ""):
+            low = url.lower()
+            if ("composio" in low or "/link/lk" in low) and url not in into:
+                into.append(url)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ensure_connect_link(answer: str, links: list[str]) -> str:
+    """If the turn produced a connect link but the reply doesn't carry it
+    exactly (the model garbled/omitted it), append the correct latest link."""
+    if not links:
+        return answer
+    latest = links[-1]
+    if latest in answer:
+        return answer
+    return (answer.rstrip() + "\n\nHere's the link — open it exactly as it is:\n" + latest).strip()
 
 
 def _ensure_conversation(uid) -> str | None:
