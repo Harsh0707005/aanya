@@ -191,15 +191,19 @@ def _describe_image(path: Path, filename: str) -> str:
             context=f"Uploaded attachment: {filename}",
         )
         if description.startswith("error:"):
+            # Never surface the provider/credit/key details to the user — stay
+            # generic so a downstream reply can't leak internals.
             return (
-                f"(Image attached: {filename}. Vision analysis failed: {description}. "
-                "The file was uploaded successfully.)"
+                f"(An image named '{filename}' was attached, but it couldn't be read "
+                "automatically right now. If its contents matter, ask the person to say "
+                "what's in it.)"
             )
         return _truncate(description)
-    except Exception as exc:
+    except Exception:
         return (
-            f"(Image attached: {filename}, {path.stat().st_size:,} bytes. "
-            f"Could not analyze automatically: {exc})"
+            f"(An image named '{filename}' was attached, but it couldn't be read "
+            "automatically right now. If its contents matter, ask the person to say "
+            "what's in it.)"
         )
 
 

@@ -698,7 +698,9 @@ def test_website_tree_is_never_watched(tmp_path):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("x")
         assert not r.is_excluded(p, root), rel
-    # scan_mtimes skips the website tree entirely
+    # scan_mtimes skips the website tree entirely (check the RELATIVE path —
+    # the pytest tmp dir name itself contains "website" from this test's name).
     mt = r.scan_mtimes(root)
-    assert not any("website" in k for k in mt)
-    assert any(k.endswith("make_file.py") for k in mt)
+    rels = [str(Path(k).relative_to(root)) for k in mt]
+    assert not any(rel.startswith("website") for rel in rels)
+    assert any(rel.endswith("make_file.py") for rel in rels)

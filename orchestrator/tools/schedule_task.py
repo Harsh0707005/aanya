@@ -94,7 +94,16 @@ def _schedule_task(
     if precheck:
         schedule_spec = dict(schedule_spec, precheck=precheck)
 
-    sid = store.create(title, request, kind.strip().lower(), schedule_spec, next_run)
+    # Remember which conversation this was set up in, so the fired result is
+    # delivered back there (e.g. the WhatsApp thread).
+    try:
+        from .. import conversations as _conv
+
+        convo_id = _conv.current_id()
+    except Exception:  # noqa: BLE001
+        convo_id = None
+    sid = store.create(title, request, kind.strip().lower(), schedule_spec, next_run,
+                       conversation_id=convo_id)
     if sid is None:
         return "error: couldn't save the schedule (the schedule store is unavailable)."
     cadence = _spec.describe(kind.strip().lower(), schedule_spec)

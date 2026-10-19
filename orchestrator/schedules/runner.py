@@ -38,7 +38,8 @@ def _dispatch(job: dict, request: str) -> None:
     # scheduler loop's own identity (the owner) — reading the owner's memory
     # and using the owner's credentials on a shared server.
     with user_scope.acting_as(job.get("user_id")):
-        task_runner.dispatch(title=job["title"], request=request, source_kind="schedule")
+        task_runner.dispatch(title=job["title"], request=request, source_kind="schedule",
+                             conversation_id=job.get("conversation_id"))
 
 
 def run_precheck_tool(tool: str, args: dict, timeout: float = _PRECHECK_TIMEOUT_SECONDS, user_id=None) -> str:

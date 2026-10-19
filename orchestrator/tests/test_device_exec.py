@@ -802,14 +802,18 @@ def test_web_api_call_timeout_and_transport_errors(hub):
 def test_headless_excluded_tools_depends_on_a_capable_device_for_this_user(monkeypatch):
     from orchestrator import server as srv
 
-    assert srv.headless_excluded_tools() == {"screen_capture"}  # remote, no device
+    # Remote, no device → ALL Mac (device) tools are excluded, not just
+    # screen_capture, so a server/WhatsApp turn never offers "connect your Mac".
+    no_device = srv.headless_excluded_tools()
+    assert "screen_capture" in no_device and "view_image" in no_device
+    assert len(no_device) > 1
 
     global_registry.register(USER, "m", 0, "Mac", transport="ws", capabilities=["run_shell"])
     assert srv.headless_excluded_tools() == {"screen_capture"}, "a device that cannot carry it does not count"
 
     global_registry.register(USER, "m", 0, "Mac", transport="ws", capabilities=["run_shell", "screen_capture"])
     assert srv.headless_excluded_tools() == set()
-    assert srv.headless_excluded_tools(assume_no_device=True) == {"screen_capture"}, "/health has no user context"
+    assert srv.headless_excluded_tools(assume_no_device=True) == no_device, "/health has no user context"
 
 
 def test_headless_excluded_tools_ignores_another_users_device():
@@ -819,7 +823,9 @@ def test_headless_excluded_tools_ignores_another_users_device():
 
     other = uuid.uuid4()
     global_registry.register(str(other), "m", 0, "Their Mac", transport="ws", capabilities=["screen_capture"])
-    assert srv.headless_excluded_tools() == {"screen_capture"}  # current user = owner
+    # current user = owner, who has NO device → all Mac tools excluded
+    owner_excl = srv.headless_excluded_tools()
+    assert "screen_capture" in owner_excl and "view_image" in owner_excl
     token = user_scope.set_current_user_id(other)
     try:
         assert srv.headless_excluded_tools() == set()
@@ -834,7 +840,8 @@ def test_headless_excluded_tools_never_raises_and_defaults_to_excluding(monkeypa
         raise RuntimeError("registry exploded")
 
     monkeypatch.setattr(global_registry, "list_live", boom)
-    assert srv.headless_excluded_tools() == {"screen_capture"}
+    # Defaults to excluding the Mac tools (fail safe) rather than raising.
+    assert "screen_capture" in srv.headless_excluded_tools()
 
 
 def test_headless_excluded_tools_is_empty_on_a_mac_brain(monkeypatch):

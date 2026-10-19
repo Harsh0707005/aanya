@@ -485,19 +485,38 @@ def headless_excluded_tools(*, assume_no_device: bool = False) -> set[str]:
 
     if not brain_is_remote():
         return set()
-    if not assume_no_device:
-        try:
-            from . import device_routing
-            from .device_registry import registry as _device_registry
-            from .tools import registry as _tool_registry
+    try:
+        from .tools import registry as _tool_registry
 
-            tool = _tool_registry._REGISTRY.get("screen_capture")
-            if tool is not None:
-                live = _device_registry.list_live(str(user_scope.effective_user_id()))
-                if any(device_routing.device_can_carry(d, tool) for d in live):
-                    return set()
-        except Exception:
-            pass
+        device_tools = {
+            name for name, t in _tool_registry._REGISTRY.items()
+            if getattr(t, "runs_on", "") == "device"
+        } or {"screen_capture"}
+    except Exception:
+        return {"screen_capture"}  # fail safe to the old behaviour
+
+    # No connected device for this user → NONE of the Mac tools can work, so
+    # exclude them all. That's what keeps a WhatsApp/server turn from ever
+    # offering "connect your Mac" for a tool it can't reach (e.g. view_image on
+    # an image the user sent — it's already described server-side). /health has
+    # no user context (assume_no_device) and reports the same no-device answer.
+    if assume_no_device:
+        return device_tools
+    try:
+        from . import device_routing
+        from .device_registry import registry as _device_registry
+
+        live = _device_registry.list_live(str(user_scope.effective_user_id()))
+        if not live:
+            return device_tools
+        # A device IS connected — keep the existing narrow behaviour (device
+        # routing carries Mac tools to it; only strip screen_capture if no live
+        # device can carry it), so a connected Mac's tools aren't over-excluded.
+        tool = _tool_registry._REGISTRY.get("screen_capture")
+        if tool is not None and any(device_routing.device_can_carry(d, tool) for d in live):
+            return set()
+    except Exception:
+        return device_tools
     return {"screen_capture"}
 
 

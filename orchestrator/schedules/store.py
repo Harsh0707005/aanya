@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS schedules (
     enabled BOOLEAN NOT NULL DEFAULT true,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- The conversation the schedule was created in, so a fired job's result is
+-- delivered back to the right place (e.g. the WhatsApp thread it was asked in).
+ALTER TABLE schedules ADD COLUMN IF NOT EXISTS conversation_id TEXT;
 """
 
 
@@ -119,20 +122,22 @@ def _connect():
         return None
 
 
-def create(title: str, request: str, kind: str, spec: dict, next_run_at) -> int | None:
+def create(title: str, request: str, kind: str, spec: dict, next_run_at,
+           conversation_id: str | None = None) -> int | None:
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO schedules (title, request, kind, spec, next_run_at, user_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                "INSERT INTO schedules (title, request, kind, spec, next_run_at, user_id, conversation_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 # Stamped with the creating user: without it every user's
                 # schedule was an unowned (NULL) row — i.e. the OWNER's — so it
                 # fired with the owner's memory and credentials and any user
                 # could see or cancel it.
-                (title, request, kind, json.dumps(spec), next_run_at, user_scope.stamp_user_id()),
+                (title, request, kind, json.dumps(spec), next_run_at,
+                 user_scope.stamp_user_id(), conversation_id or None),
             )
             new_id = cur.fetchone()[0]
         conn.commit()
@@ -256,7 +261,7 @@ def _claim_one() -> dict | None:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, title, request, kind, spec, last_check_fingerprint, check_failures, user_id, "
-                "EXTRACT(EPOCH FROM (now() - next_run_at)) "
+                "conversation_id, EXTRACT(EPOCH FROM (now() - next_run_at)) "
                 "FROM schedules "
                 "WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= now() "
                 "ORDER BY next_run_at FOR UPDATE SKIP LOCKED LIMIT 1"
@@ -265,7 +270,7 @@ def _claim_one() -> dict | None:
             if not row:
                 conn.rollback()
                 return None
-            sid, title, request, kind, spec_json, last_fp, failures, owner_uid, late = row
+            sid, title, request, kind, spec_json, last_fp, failures, owner_uid, convo_id, late = row
             spec = json.loads(spec_json or "{}")
             nxt = compute_next_run(kind, spec) if kind != "once" else None
             missed = _MISSED_GRACE_SECONDS > 0 and float(late or 0) > _MISSED_GRACE_SECONDS
@@ -297,6 +302,9 @@ def _claim_one() -> dict | None:
             # must run AS this user — their memory, their credentials, their
             # quota — never as whoever happens to run the scheduler loop.
             "user_id": owner_uid,
+            # Where to deliver the result (e.g. the WhatsApp thread it was
+            # asked in). None = no specific channel.
+            "conversation_id": convo_id,
         }
     except Exception as exc:
         print(f"[schedules] warning: failed to claim due schedule: {exc}", file=sys.stderr)
