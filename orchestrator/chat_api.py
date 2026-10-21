@@ -1,17 +1,15 @@
-"""API surface used only by the PWA client (the Next.js ``web/`` app).
+"""The chat API: what a chat client needs beyond ``/ask``.
 
-Deliberately separate from server.py's core ``/ask`` / ``/ask/stream`` /
-``/tasks`` endpoints — this module only adds what the browser client
-specifically needs: browsing durable conversation history (reusing
-``conversations.py``, the same store the TUI already reads/writes) and
-push-to-talk transcription. Auth is applied once, centrally, by ``server.py``
-via ``app.include_router(router, dependencies=[Depends(_require_auth)])`` —
+Used by the desktop app (and WhatsApp reuses ``transcribe_bytes``):
+conversation threads (list, create, rename, delete, message history; stored
+in ``conversations.py``), file upload and download, and push-to-talk
+transcription.
+
+Kept separate from server.py's core ``/ask`` / ``/ask/stream`` / ``/tasks``
+endpoints. Auth is applied once, centrally, by ``server.py`` via
+``app.include_router(router, dependencies=[Depends(_require_auth)])`` —
 this module never has to know how auth works, only that every route on it
 already requires it.
-
-Static asset serving (the PWA shell itself — index.html/manifest/sw.js/icons)
-is mounted directly in server.py via ``StaticFiles``; nothing here serves
-files.
 """
 
 from __future__ import annotations
@@ -84,7 +82,7 @@ class RenameConversationRequest(BaseModel):
 @router.get("/conversations")
 def list_conversations(limit: int = 30, offset: int = 0) -> dict:
     """Real conversation threads only (not the voice 'day' groups — those
-    are unscoped voice history the PWA doesn't create or need to browse).
+    are unscoped voice history the app doesn't create or need to browse).
 
     Paginated for the drawer's infinite scroll: the client requests
     ?limit=N&offset=M and stops when ``has_more`` is false. ``total`` lets
@@ -105,7 +103,7 @@ def list_conversations(limit: int = 30, offset: int = 0) -> dict:
 @router.post("/conversations")
 def create_conversation(payload: CreateConversationRequest) -> dict:
     title = (payload.title or "").strip() or conversations._PLACEHOLDER_TITLE
-    cid = conversations.create_conversation(title, source="pwa")
+    cid = conversations.create_conversation(title, source="app")
     if cid is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -180,13 +178,13 @@ def get_conversation_messages(conversation_id: str, include_pending: bool = Fals
             detail="conversation not found",
         )
     exchanges = conversations.conversation_exchanges(conversation_id)
-    # ``processing`` tells a re-attaching PWA client (e.g. after iOS suspend
+    # ``processing`` tells a re-attaching client (e.g. after a sleep
     # aborted /ask/stream) whether an agent run for this conversation is
     # still going server-side — the work already continues after disconnect;
     # this flag is what lets the client wait instead of showing "load failed".
     from . import inflight, pending_turns
 
-    messages = format_pwa_messages(exchanges)
+    messages = format_chat_messages(exchanges)
     # A turn that was sent but whose process died before answering (the app
     # was closed mid-reply): show the user's own text so it is not lost and
     # can be resent, instead of a conversation that looks empty/unopenable.
@@ -316,8 +314,8 @@ def _activity_has_ack_line(activity: list, ack: str) -> bool:
     return False
 
 
-def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
-    """Shape conversation history for the PWA chat thread.
+def format_chat_messages(exchanges: list[dict]) -> list[dict]:
+    """Shape conversation history for a chat thread.
 
     User-facing manager turns become chat messages. Background-worker
     exchanges (source ``task:…`` / ``schedule:…``) are attached to the
@@ -337,7 +335,7 @@ def format_pwa_messages(exchanges: list[dict]) -> list[dict]:
     def _index_tasks(parent: dict) -> None:
         # Only structured trace tasks — activity-text mentions of "t1" used
         # to hijack the map onto unrelated follow-ups.
-        # Terminal entries are merged later by _persist_pwa_trail and can be
+        # Terminal entries are merged later by _persist_chat_trail and can be
         # attached to the wrong exchange (title match via local id in activity
         # text). Trust them only when the message response references the
         # task title; non-terminal entries are recorded live and are fine.
@@ -624,7 +622,7 @@ def _is_non_speech(result) -> bool:
     return min(probs) > _NO_SPEECH_THRESHOLD
 
 
-def _transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
+def transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
     # Native mode (VOICE_STT_ENGINE=apple, macOS host): on-device Apple SpeechAnalyzer
     # instead of OpenAI. Anything it cannot read (e.g. browser WebM) or any failure
     # falls through to the normal OpenAI path below. A WAV the engine failed on yields
@@ -710,7 +708,7 @@ async def upload_file(file: UploadFile = File(...)) -> dict:
 
 @router.get("/files/{file_id}")
 def download_file(file_id: str):
-    """Serve a file for the PWA to download or preview.
+    """Serve a file for the app to download or preview.
 
     Looks up outbound files first (aanya → user via send_file), then inbound
     uploads (user → aanya via POST /upload) so a reloaded conversation can
@@ -734,7 +732,7 @@ def download_file(file_id: str):
     # storage name.
     display_name = path.name.split("_", 1)[1] if "_" in path.name else path.name
     media_type = outbound_files.guess_content_type(display_name)
-    # Images + PDFs must render inline in the PWA's preview modal (iframe /
+    # Images + PDFs must render inline in the app's preview (iframe /
     # <img>). Starlette's FileResponse defaults to content-disposition:
     # attachment whenever filename= is set, which forces a download and
     # blank iframes for application/pdf.
@@ -760,5 +758,5 @@ async def transcribe(file: UploadFile = File(...)) -> dict:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="empty audio upload")
     if len(data) > _MAX_AUDIO_BYTES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="audio clip too large")
-    text = _transcribe_bytes(data, file.filename or "utterance.webm", file.content_type or "")
+    text = transcribe_bytes(data, file.filename or "utterance.webm", file.content_type or "")
     return {"text": text}

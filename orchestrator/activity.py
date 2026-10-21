@@ -11,7 +11,7 @@ Design (mirrors ``voice/events.py``):
   - Local-mode printing is unchanged: this module only ADDS a fan-out.
 
 SSE sessions are scoped so concurrent ``/ask/stream`` callers don't see each
-other's foreground lines. WebSocket clients (the PWA) receive every event —
+other's foreground lines. WebSocket clients (the desktop app) receive every event —
 they're a single-user persistent connection, not a per-request stream.
 Background-task lines are attributed via the per-thread run label
 (``ui.current_label``) once the session has noted the task id (on
@@ -241,7 +241,7 @@ def publish_line(text: str, *, task_id: str | None = None) -> None:
     """Convenience: mirror one already-formatted status line.
 
     Includes ``task_id`` on the event when known (explicit arg, or the
-    current thread's run label) so PWA / thin clients can route a line to
+    current thread's run label) so the app / thin clients can route a line to
     the right background-worker pane without re-parsing ANSI status text.
     """
     if not text:

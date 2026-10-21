@@ -3,7 +3,7 @@
 storage + scoping mechanics this sits on top of).
 
 Deliberately a separate router `server.py` imports and includes, the same
-house pattern `pwa.py` already established. Unlike `pwa_router` (which is
+house pattern `chat_api.py` already established. Unlike `chat_router` (which is
 included with a blanket `dependencies=[Depends(_require_auth)]`), THIS
 router is included with no such blanket dependency — signup/login must be
 reachable with no token at all, and logout/whoami need the concrete resolved
@@ -16,7 +16,7 @@ module's `router` at its own top level (to call `app.include_router(...)`),
 so a top-level `from .server import ...` here would risk a circular partial
 import depending on which module happens to be imported first; a local
 import sidesteps that entirely (the same "import where you need it, not at
-the top" convention this codebase already uses e.g. in `pwa.py`), and is
+the top" convention this codebase already uses e.g. in `chat_api.py`), and is
 cheap — the module is already fully loaded by the time any of these routes
 actually run.
 

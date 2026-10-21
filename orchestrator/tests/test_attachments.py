@@ -56,7 +56,7 @@ def test_augment_query_injects_text_file(upload_root):
 
 
 def test_display_query_strips_attached_file_blocks():
-    """PWA bubble must show only the user's typed text, not the vision dump."""
+    """The chat bubble must show only the user's typed text, not the vision dump."""
     injected = attachments.format_attachment_block(
         "IMG_1037.png",
         "Here's a detailed, plain-language description of the screenshot:\n"
@@ -201,7 +201,7 @@ def test_ask_without_attachments_unchanged(client, monkeypatch):
 
 
 def test_files_endpoint_accepts_query_token(client, upload_root, tmp_path):
-    """PWA renders attachments inside <img>/<object>/<iframe>, which cannot
+    """The app renders attachments inside <img>/<object>/<iframe>, which cannot
     send an Authorization header — the /files route must accept the same
     ?token= fallback the WebSocket uses (scoped to /files only)."""
     test_client, srv = client

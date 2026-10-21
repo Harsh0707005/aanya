@@ -1,7 +1,7 @@
 """Authenticated endpoints for a user to link their WhatsApp number to their
 aanya account from the desktop app (naive, no OTP — see the project brief).
 
-Included by ``server.py`` behind the same bearer-auth dependency as the PWA
+Included by ``server.py`` behind the same bearer-auth dependency as the chat API
 router, so the caller is already resolved and bound into ``user_scope`` by the
 server's auth middleware. A number is linked to whoever is signed in.
 

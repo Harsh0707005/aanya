@@ -10,7 +10,7 @@ _RECENT_LIMIT = 6
 # last few turns survive a coffee break.
 _RECENT_WINDOW_MINUTES = 180
 _MAX_MESSAGE_CHARS = 2000  # defensive cap so one long past answer can't bloat every future call
-# TUI threads can be long; keep the prompt bounded so opening an old chat
+# Chat threads can be long; keep the prompt bounded so opening an old chat
 # doesn't dump the entire history into every model call.
 _CONVERSATION_LIMIT = 40
 
@@ -119,7 +119,7 @@ def turns_for_conversation(conversation_id: str) -> list[Message]:
     """Replay a single durable chat thread as Message turns.
 
     Same shaping as recent_turns(), but scoped to one conversation_id and
-    capped at the last _CONVERSATION_LIMIT exchanges so a long TUI thread
+    capped at the last _CONVERSATION_LIMIT exchanges so a long chat thread
     can't bloat the prompt. Used only when core.run(conversation_id=...) is
     set — voice / REPL / one-shot keep using recent_turns()."""
     from .. import conversations as conv

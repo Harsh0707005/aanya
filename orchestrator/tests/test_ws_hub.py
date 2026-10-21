@@ -243,7 +243,7 @@ def test_ws_receives_task_lifecycle_from_runner_emit(client):
 
 
 def test_ws_receives_done_with_result_from_runner_emit(client):
-    """The PWA replaces the ack bubble from this payload — result must
+    """The app replaces the ack bubble from this payload — result must
     be on the wire, not only in the in-memory Task."""
     c, srv = client
     task = srv.task_runner.registry().create(

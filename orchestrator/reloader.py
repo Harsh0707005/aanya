@@ -54,7 +54,7 @@ _EXCLUDE_DIR_NAMES = frozenset({
     # and watching it turns one deploy into a restart loop: the build writes
     # manifests here -> the reloader restarts -> startup_recovery deploys ->
     # that build rewrites them -> restart... Measured live at 27 restarts in
-    # 30 minutes after the PWA moved to Next.js, every single one triggered
+    # 30 minutes after the old web app moved to Next.js, every single one triggered
     # by a web/.next/*.json manifest. Each restart is a window where the
     # reverse proxy has no upstream, which is what surfaced as intermittent
     # 502s. Nothing in here is source, so a change here never warrants a

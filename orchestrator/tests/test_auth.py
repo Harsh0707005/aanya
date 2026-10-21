@@ -11,7 +11,7 @@ precisely those rows without ever touching real data; cascade deletes
 (sessions -> user, memories/conversations left alone since they're just
 NULL/foreign to a deleted test user) keep this self-contained.
 
-Fixture shape mirrors test_pwa_server.py's `api_client` (reload server.py
+Fixture shape mirrors test_chat_api.py's `api_client` (reload server.py
 per test so per-IP/per-email lockout state never leaks between tests) and
 test_ws_hub.py's WebSocket pattern for the legacy-token regression test.
 """

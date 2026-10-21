@@ -1,4 +1,4 @@
-"""Conversation/thread store for the TUI (and any other surface that wants
+"""Conversation/thread store for the desktop app (and any other surface that wants
 durable chat threads).
 
 Best-effort like every other DB module: a missing/unreachable database
@@ -27,7 +27,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'tui',
+    source TEXT NOT NULL DEFAULT 'app',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -47,9 +47,9 @@ CREATE TABLE IF NOT EXISTS exchanges (
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
--- JSON blob of the PWA thought/activity trail + background-task outcomes
+-- JSON blob of the chat thought/activity trail + background-task outcomes
 -- for this turn, so a reload can re-render Cursor-style steps instead of
--- a bare assistant reply. Written by /ask/stream; ignored by TUI/history.
+-- a bare assistant reply. Written by /ask/stream; ignored by history replay.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
 CREATE INDEX IF NOT EXISTS exchanges_conversation_id_idx
     ON exchanges (conversation_id);
@@ -139,7 +139,7 @@ def _connect():
         return None
 
 
-def create_conversation(title: str, source: str = "tui") -> str | None:
+def create_conversation(title: str, source: str = "app") -> str | None:
     """Create a conversation row. Returns the new id, or None if the DB is down."""
     conn = _connect()
     if conn is None:
@@ -150,7 +150,7 @@ def create_conversation(title: str, source: str = "tui") -> str | None:
             cur.execute(
                 "INSERT INTO conversations (id, title, source, title_source, user_id) "
                 "VALUES (%s, %s, %s, 'seed', %s)",
-                (cid, title or _PLACEHOLDER_TITLE, source or "tui", user_scope.stamp_user_id()),
+                (cid, title or _PLACEHOLDER_TITLE, source or "app", user_scope.stamp_user_id()),
             )
         conn.commit()
         return cid
@@ -385,7 +385,7 @@ def list_conversations(limit: int | None = None, offset: int = 0) -> list[dict]:
     When ``limit`` is given, the real-conversation query is paginated with
     LIMIT/OFFSET (day groups are always appended afterwards, so callers that
     only want real threads should filter by ``kind == 'conversation'`` after
-    paginating). Pass ``limit=None`` for the full list (TUI use).
+    paginating). Pass ``limit=None`` for the full list.
     """
     conn = _connect()
     if conn is None:
@@ -528,7 +528,7 @@ def upgrade_day_to_conversation(
     day_start,
     day_end,
     title: str,
-    source: str = "tui",
+    source: str = "app",
 ) -> str | None:
     """Promote a Voice · day group into a real conversation.
 
@@ -544,7 +544,7 @@ def upgrade_day_to_conversation(
             cur.execute(
                 "INSERT INTO conversations (id, title, source, title_source, user_id) "
                 "VALUES (%s, %s, %s, 'seed', %s)",
-                (cid, title or _PLACEHOLDER_TITLE, source or "tui", user_scope.stamp_user_id()),
+                (cid, title or _PLACEHOLDER_TITLE, source or "app", user_scope.stamp_user_id()),
             )
             cur.execute(
                 """
@@ -608,7 +608,7 @@ def _strip_attached_file_blocks(query: str) -> str:
 
 def _media_only_query(query: str) -> bool:
     """True when the query is empty/whitespace after stripping attachment blocks,
-    or is exactly the PWA's ``(attached files)`` placeholder."""
+    or is exactly the ``(attached files)`` placeholder."""
     remaining = _strip_attached_file_blocks(query or "")
     collapsed = " ".join(remaining.strip().split())
     return not collapsed or collapsed == _ATTACHED_FILES_PLACEHOLDER

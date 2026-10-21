@@ -128,7 +128,7 @@ def test_truncated_result_still_reads_as_prose_not_a_fragment():
 
 class _FakeStore:
     """A tiny in-memory stand-in for the ``exchanges`` table + the logging_store
-    helpers ``_persist_pwa_trail`` uses. The two source helpers mirror the real
+    helpers ``_persist_chat_trail`` uses. The two source helpers mirror the real
     SQL: the OLD one matches the source string alone (the bug), the NEW one also
     scopes by conversation ownership.
     """
@@ -232,7 +232,7 @@ def test_conversation_less_task_never_writes_onto_a_conversation(monkeypatch):
     conv_eid = fake.insert(source=src, conversation_id="conv-A",
                            trace={"tasks": []})
 
-    runner._persist_pwa_trail(
+    runner._persist_chat_trail(
         _task("t7", "Send the report", result="RESULT-FOR-CONV-A?"),
         src,
         None,  # no conversation of its own
@@ -249,7 +249,7 @@ def test_conversation_less_task_writes_only_its_own_record(monkeypatch):
     src = "watcher:t3:Watcher: email monitor"
     own = fake.insert(source=src, conversation_id=None)          # its own row
     stale = fake.insert(source=src, conversation_id="conv-A")    # a reused source
-    runner._persist_pwa_trail(
+    runner._persist_chat_trail(
         _task("t3", "Watcher: email monitor", result="nothing new"), src, None
     )
     assert own in fake.touched_ids()
@@ -274,7 +274,7 @@ def test_conversation_owned_task_still_persists_and_refreshes_parent(monkeypatch
     )
     fake.parent_for[("conv-B", "t2")] = parent
 
-    runner._persist_pwa_trail(
+    runner._persist_chat_trail(
         _task("t2", "Owned work", result="owned ok", conversation_id="conv-B"),
         src,
         "conv-B",

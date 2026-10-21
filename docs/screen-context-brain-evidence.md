@@ -193,7 +193,7 @@ running the exact same failing tests against a clean `git stash` of this
 work: **identical 17 failures, same names, same tree**. They fall into three
 groups, none touched by this feature: HUD/AppKit tests that can't run
 headless in this shell (`test_browser_projector.py`,
-`test_hud_keyboard_mode.py`), two `test_pwa_server.py` conversation tests
+`test_hud_keyboard_mode.py`), two `test_chat_api.py` conversation tests
 that need `DATABASE_URL` sourced from `.env` to pass, and
 `test_turn_budget_toggle.py`, which needs an env var this shell doesn't have
 set. My new suite, `orchestrator/tests/test_screen_context.py`, is 47 tests,

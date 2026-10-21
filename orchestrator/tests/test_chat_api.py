@@ -1,5 +1,5 @@
 """Tests for the conversation API the desktop app and WhatsApp use:
-conversation browsing (orchestrator/pwa.py, reusing conversations.py),
+conversation browsing (orchestrator/chat_api.py, reusing conversations.py),
 push-to-talk transcription, and conversation_id passthrough on /ask +
 /ask/stream. (The web app front-end itself was removed.)
 
@@ -15,7 +15,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from orchestrator import conversations, pwa
+from orchestrator import chat_api, conversations
 
 TOKEN = "unit-test-token"
 GOOD = {"Authorization": f"Bearer {TOKEN}"}
@@ -68,7 +68,7 @@ def test_api_responses_have_no_store(client):
 
 
 def test_health_reports_started_at_and_commit(client):
-    """The PWA's Settings dialog surfaces these as a live "was my fix
+    """The app's Settings dialog surfaces these as a live "was my fix
     actually deployed" signal — must always include a parseable
     started_at even when git metadata (commit) isn't available (e.g. a
     non-git checkout, or the git binary missing)."""
@@ -184,7 +184,7 @@ def test_create_conversation_uses_placeholder_when_title_blank(client, monkeypat
     r = c.post("/conversations", json={}, headers={**GOOD, **_ip(4)})
     assert r.status_code == 200
     assert seen["title"] == conversations._PLACEHOLDER_TITLE
-    assert seen["source"] == "pwa"
+    assert seen["source"] == "app"
 
 
 def test_create_conversation_reports_db_outage(client, monkeypatch):
@@ -312,7 +312,7 @@ def test_delete_conversation_requires_auth(api_client):
 
 def test_get_conversation_messages(client, monkeypatch):
     c, _srv = client
-    exchanges = [{"query": "hi", "response": "hello!", "created_at": None, "source": "pwa", "actions": None}]
+    exchanges = [{"query": "hi", "response": "hello!", "created_at": None, "source": "app", "actions": None}]
     monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: exchanges)
     monkeypatch.setattr(conversations, "get_conversation", lambda cid: {"id": cid})
     r = c.get("/conversations/abc/messages", headers={**GOOD, **_ip(6)})
@@ -466,7 +466,7 @@ def test_transcribe_rejects_empty_upload(client):
 
 def test_transcribe_rejects_oversized_upload(client, monkeypatch):
     c, _srv = client
-    monkeypatch.setattr(pwa, "_MAX_AUDIO_BYTES", 10)
+    monkeypatch.setattr(chat_api, "_MAX_AUDIO_BYTES", 10)
     r = c.post(
         "/transcribe",
         files={"file": ("a.webm", b"x" * 1000, "audio/webm")},
@@ -586,11 +586,11 @@ def test_ask_stream_passes_conversation_id_through(client, monkeypatch):
 
 
 # ---------------------------------------------------------------------
-# PWA message shaping: thoughts + background-task outcomes
+# Chat message shaping: thoughts + background-task outcomes
 # ---------------------------------------------------------------------
 
 
-def test_format_pwa_messages_groups_worker_result_onto_parent(monkeypatch):
+def test_format_chat_messages_groups_worker_result_onto_parent(monkeypatch):
     # find_by_local_id hits the real DB otherwise -- make these tests
     # hermetic and exercise the "no durable row" fallback path explicitly.
     monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
@@ -617,7 +617,7 @@ def test_format_pwa_messages_groups_worker_result_onto_parent(monkeypatch):
             "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 1
     assert msgs[0]["query"] == "check my email"
     assert msgs[0]["outcome"] == "3 unread on primary."
@@ -625,7 +625,7 @@ def test_format_pwa_messages_groups_worker_result_onto_parent(monkeypatch):
     assert any((t.get("id") == "t1" and t.get("result") == "3 unread on primary.") for t in msgs[0]["tasks"])
 
 
-def test_format_pwa_messages_replays_persisted_trace_without_worker_row(monkeypatch):
+def test_format_chat_messages_replays_persisted_trace_without_worker_row(monkeypatch):
     monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
     exchanges = [
         {
@@ -644,14 +644,14 @@ def test_format_pwa_messages_replays_persisted_trace_without_worker_row(monkeypa
             }),
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 1
     assert msgs[0]["outcome"] == "deployed."
     assert len(msgs[0]["activity"]) == 2
     assert msgs[0]["tasks"][0]["id"] == "t2"
 
 
-def test_format_pwa_messages_attaches_worker_to_dispatching_turn_not_later_one(monkeypatch):
+def test_format_chat_messages_attaches_worker_to_dispatching_turn_not_later_one(monkeypatch):
     """A follow-up while t1 was still running must not steal t1's result."""
     monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
     exchanges = [
@@ -688,7 +688,7 @@ def test_format_pwa_messages_attaches_worker_to_dispatching_turn_not_later_one(m
             }),
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 2
     assert msgs[0]["query"] == "check my email"
     assert msgs[0]["outcome"] == "3 unread on primary."
@@ -697,7 +697,7 @@ def test_format_pwa_messages_attaches_worker_to_dispatching_turn_not_later_one(m
     assert not msgs[1].get("outcome")
 
 
-def test_format_pwa_messages_shows_failed_not_done_for_a_genuinely_failed_task(monkeypatch):
+def test_format_chat_messages_shows_failed_not_done_for_a_genuinely_failed_task(monkeypatch):
     """Real bug: the worker's own task:-sourced exchange always exists on ANY
     terminal outcome (success or failure), but the status was hardcoded to
     "done" regardless -- a failed task was misrepresented as successful in
@@ -721,7 +721,7 @@ def test_format_pwa_messages_shows_failed_not_done_for_a_genuinely_failed_task(m
             "created_at": created, "source": "task:t1:back up", "actions": None, "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     task = next(t for t in msgs[0]["tasks"] if t["id"] == "t1")
     assert task["status"] == "failed"
     assert task["error"] == "disk full"
@@ -732,7 +732,7 @@ def test_format_pwa_messages_shows_failed_not_done_for_a_genuinely_failed_task(m
     assert msgs[0]["outcome"] == "(failed) disk full"
 
 
-def test_format_pwa_messages_synthesizes_outcome_when_the_exchange_has_no_response_text(monkeypatch):
+def test_format_chat_messages_synthesizes_outcome_when_the_exchange_has_no_response_text(monkeypatch):
     """When the worker's own exchange response is empty (e.g. an exception
     path that logged no text) but tasks_store has the real error, the chat
     bubble must still say SOMETHING instead of staying blank."""
@@ -755,13 +755,13 @@ def test_format_pwa_messages_synthesizes_outcome_when_the_exchange_has_no_respon
             "created_at": created, "source": "task:t1:back up", "actions": None, "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     task = next(t for t in msgs[0]["tasks"] if t["id"] == "t1")
     assert task["status"] == "failed"
     assert msgs[0]["outcome"] == "Task failed: disk full"
 
 
-def test_format_pwa_messages_ignores_a_stale_reused_local_id_from_a_later_process(monkeypatch):
+def test_format_chat_messages_ignores_a_stale_reused_local_id_from_a_later_process(monkeypatch):
     """local_id (e.g. "t1") is only unique within one process lifetime -- a
     tasks_store row created AFTER this exchange belongs to some unrelated,
     later dispatch that happened to reuse the same id, not this one."""
@@ -787,14 +787,14 @@ def test_format_pwa_messages_ignores_a_stale_reused_local_id_from_a_later_proces
             "created_at": exchange_time, "source": "task:t1:check email", "actions": None, "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     task = next(t for t in msgs[0]["tasks"] if t["id"] == "t1")
     # Must fall back to the exchange's own (correct) data, not the stale row.
     assert task["status"] == "done"
     assert msgs[0]["outcome"] == "3 unread."
 
 
-def test_format_pwa_messages_catches_up_an_interrupted_task_with_no_worker_exchange(monkeypatch):
+def test_format_chat_messages_catches_up_an_interrupted_task_with_no_worker_exchange(monkeypatch):
     """A task INTERRUPTED by its process dying mid-work never logs its own
     exchange at all (core.run() only logs on completion) -- without the
     tasks_store catch-up, the manager's ack bubble has nothing to update
@@ -815,24 +815,24 @@ def test_format_pwa_messages_catches_up_an_interrupted_task_with_no_worker_excha
             "trace": json.dumps({"tasks": [{"id": "t9", "title": "deploy", "status": "started"}]}),
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 1
     task = next(t for t in msgs[0]["tasks"] if t["id"] == "t9")
     assert task["status"] == "interrupted"
     assert "interrupted" in msgs[0]["outcome"].lower()
 
 
-def test_format_pwa_messages_never_leaks_the_internal_timestamp_key(monkeypatch):
+def test_format_chat_messages_never_leaks_the_internal_timestamp_key(monkeypatch):
     monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
     exchanges = [{
         "id": 1, "query": "hi", "response": "hello", "created_at": None,
         "source": "api", "actions": None, "trace": None,
     }]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert "_created_at_raw" not in msgs[0]
 
 
-def test_format_pwa_messages_reused_local_ids_attach_to_correct_dispatchers(monkeypatch):
+def test_format_chat_messages_reused_local_ids_attach_to_correct_dispatchers(monkeypatch):
     """Local ids (t1) are reused across dispatches — outcomes must land on
     the dispatcher that started THAT title, not clobber a follow-up or an
     earlier t1 with a different title. Activity mentions of t1 must not
@@ -891,7 +891,7 @@ def test_format_pwa_messages_reused_local_ids_attach_to_correct_dispatchers(monk
             "created_at": t5, "source": "task:t1:remove mic", "actions": None, "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 4
     email = next(m for m in msgs if m["query"] == "check my email")
     follow = next(m for m in msgs if m["query"] == "what are you doing")
@@ -908,7 +908,7 @@ def test_format_pwa_messages_reused_local_ids_attach_to_correct_dispatchers(monk
     assert not status.get("outcome")
 
 
-def test_format_pwa_messages_suspend_case_no_trace_attaches_via_ack_hint(monkeypatch):
+def test_format_chat_messages_suspend_case_no_trace_attaches_via_ack_hint(monkeypatch):
     """iOS suspend aborts the SSE stream → manager exchange has trace=None.
     Outcome must still attach to the dispatcher via ack-hint scan, not the
     follow-up that sits between dispatcher and worker."""
@@ -939,7 +939,7 @@ def test_format_pwa_messages_suspend_case_no_trace_attaches_via_ack_hint(monkeyp
             "actions": None, "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 2
     assert msgs[0]["query"] == "fix the live 500"
     assert msgs[0]["outcome"] == "Fixed the 500 — root cause was a null cursor."
@@ -947,7 +947,7 @@ def test_format_pwa_messages_suspend_case_no_trace_attaches_via_ack_hint(monkeyp
     assert not msgs[1].get("outcome")
 
 
-def test_format_pwa_messages_followup_quoting_title_does_not_steal_outcome(monkeypatch):
+def test_format_chat_messages_followup_quoting_title_does_not_steal_outcome(monkeypatch):
     """Ack-hint match must beat bare title match — a follow-up that quotes
     the task title must not steal the outcome from the dispatcher."""
     from datetime import datetime, timezone
@@ -974,12 +974,12 @@ def test_format_pwa_messages_followup_quoting_title_does_not_steal_outcome(monke
             "actions": None, "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert msgs[0]["outcome"] == "All fixed."
     assert not msgs[1].get("outcome")
 
 
-def test_format_pwa_messages_dispatch_ack_started_running_now_and_same_id_collision(monkeypatch):
+def test_format_chat_messages_dispatch_ack_started_running_now_and_same_id_collision(monkeypatch):
     """Production edge cases (851452/851454):
 
     1. Ack "Started — … is running now." (no "in the background") must match
@@ -996,12 +996,12 @@ def test_format_pwa_messages_dispatch_ack_started_running_now_and_same_id_collis
     monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
 
     # Sanity: the production ack must match; ordinary status chatter must not.
-    assert pwa._DISPATCH_ACK_HINT_RE.search(
+    assert chat_api._DISPATCH_ACK_HINT_RE.search(
         "Started — the fix task is running now. Here's what it's doing:"
     )
-    assert not pwa._DISPATCH_ACK_HINT_RE.search("What are you doing")
-    assert not pwa._DISPATCH_ACK_HINT_RE.search("Still running — ~30 minutes in")
-    assert not pwa._DISPATCH_ACK_HINT_RE.search("Done — corrected and verified")
+    assert not chat_api._DISPATCH_ACK_HINT_RE.search("What are you doing")
+    assert not chat_api._DISPATCH_ACK_HINT_RE.search("Still running — ~30 minutes in")
+    assert not chat_api._DISPATCH_ACK_HINT_RE.search("Done — corrected and verified")
 
     t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
     t1 = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
@@ -1051,7 +1051,7 @@ def test_format_pwa_messages_dispatch_ack_started_running_now_and_same_id_collis
             "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 2
     a = next(m for m in msgs if m["query"] == "fix this")
     b = next(m for m in msgs if m["query"] == "update your pwa")
@@ -1072,8 +1072,8 @@ def test_format_pwa_messages_dispatch_ack_started_running_now_and_same_id_collis
     )
 
 
-def test_format_pwa_messages_ignores_mismerged_terminal_trace_entry(monkeypatch):
-    """OLD _persist_pwa_trail could merge a finished task into the wrong
+def test_format_chat_messages_ignores_mismerged_terminal_trace_entry(monkeypatch):
+    """OLD _persist_chat_trail could merge a finished task into the wrong
     exchange's trace (matched by local id in activity text). Terminal
     trace entries whose title is not mentioned in the parent response must
     not claim the by_task slot — the real dispatcher (ack-hint match) wins.
@@ -1136,7 +1136,7 @@ def test_format_pwa_messages_ignores_mismerged_terminal_trace_entry(monkeypatch)
             "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 2
     assert msgs[0]["id"] == 1
     assert msgs[0]["outcome"] == "Done — the mic is gone."
@@ -1146,7 +1146,7 @@ def test_format_pwa_messages_ignores_mismerged_terminal_trace_entry(monkeypatch)
     assert not msgs[1].get("outcome")
 
 
-def test_format_pwa_messages_strips_start_task_tool_chatter(monkeypatch):
+def test_format_chat_messages_strips_start_task_tool_chatter(monkeypatch):
     """Raw start_task tool echo must leave the chat bubble and become a
     thought line; trailing model prose is kept."""
     monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
@@ -1159,7 +1159,7 @@ def test_format_pwa_messages_strips_start_task_tool_chatter(monkeypatch):
         "id": 1, "query": "check email", "response": raw_echo,
         "created_at": None, "source": "api", "actions": None, "trace": None,
     }]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 1
     assert "Tell the user briefly" not in msgs[0]["response"]
     assert "It is running now in the background" not in msgs[0]["response"]
@@ -1177,7 +1177,7 @@ def test_format_pwa_messages_strips_start_task_tool_chatter(monkeypatch):
         "id": 2, "query": "check email", "response": with_tail,
         "created_at": None, "source": "api", "actions": None, "trace": None,
     }]
-    msgs2 = pwa.format_pwa_messages(exchanges2)
+    msgs2 = chat_api.format_chat_messages(exchanges2)
     assert "Tell the user briefly" not in msgs2[0]["response"]
     assert "I've started that, will report when done." in msgs2[0]["response"]
     assert any(
@@ -1229,7 +1229,7 @@ def test_ask_stream_emits_structured_task_events(client, monkeypatch):
 
 
 def test_ask_stream_task_payload_matches_ws_hub(client):
-    """SSE and WebSocket must carry the same completion fields so the PWA
+    """SSE and WebSocket must carry the same completion fields so the app
     can share one handler."""
     from types import SimpleNamespace
 
@@ -1284,7 +1284,7 @@ def test_ask_stream_persists_trace_onto_the_manager_exchange(client, monkeypatch
 
 def test_ask_stream_forwards_worker_activity_after_manager_ack(client, monkeypatch):
     """The live bug: manager acks 't1 started', stream closes, worker thoughts
-    never reach the PWA. After the fix the stream must stay open, emit the
+    never reach the app. After the fix the stream must stay open, emit the
     worker's tool lines, and include the structured done event with the result."""
     c, srv = client
 
@@ -1326,7 +1326,7 @@ def test_ask_stream_forwards_worker_activity_after_manager_ack(client, monkeypat
     assert any("10,092" in str(e.get("result") or "") for e in done_events)
 
 
-def test_format_pwa_messages_redirect_turn_does_not_repeat_task(monkeypatch):
+def test_format_chat_messages_redirect_turn_does_not_repeat_task(monkeypatch):
     """A message sent while t1 ran (a redirect) also recorded t1 in its trace,
     with the result. The result must show once, on the message that started it."""
     monkeypatch.setattr("orchestrator.tasks.store.find_by_local_id", lambda tid: None)
@@ -1352,7 +1352,7 @@ def test_format_pwa_messages_redirect_turn_does_not_repeat_task(monkeypatch):
             "source": f"task:t1:{title}", "actions": None, "trace": None,
         },
     ]
-    msgs = pwa.format_pwa_messages(exchanges)
+    msgs = chat_api.format_chat_messages(exchanges)
     assert len(msgs) == 2
     assert msgs[0]["outcome"] == result
     assert [t["id"] for t in msgs[0]["tasks"]] == ["t1"]

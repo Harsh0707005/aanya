@@ -2697,7 +2697,7 @@
   }
 
   // ── Attachments (drag & drop / native picker) ───────────────────
-  // Server contract mirrored from the PWA (orchestrator/pwa.py + attachments.py):
+  // Server contract from the chat API (orchestrator/chat_api.py + attachments.py):
   // POST /upload (multipart field "file") → {id, filename, content_type, size, path};
   // POST /ask/stream body gains attachments: [meta, ...]. The 25MB cap and
   // filename→icon mapping are unit-tested in desktop/lib/attachments.js —

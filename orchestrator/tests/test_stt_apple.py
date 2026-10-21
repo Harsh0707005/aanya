@@ -70,15 +70,15 @@ def test_unmapped_language_defers_to_whisper(monkeypatch):
 
 
 def test_server_transcribe_native_and_default(monkeypatch):
-    from orchestrator import pwa
+    from orchestrator import chat_api
 
     monkeypatch.setenv("VOICE_STT_ENGINE", "apple")
     monkeypatch.delenv("VOICE_STT_FALLBACK", raising=False)
     monkeypatch.setattr(stt_apple, "supported", lambda: True)
     monkeypatch.setattr(stt_apple, "transcribe_wav_bytes", lambda data: "native text")
-    assert pwa._transcribe_bytes(_wav_bytes(), "a.wav", "audio/wav") == "native text"
+    assert chat_api.transcribe_bytes(_wav_bytes(), "a.wav", "audio/wav") == "native text"
     monkeypatch.setattr(stt_apple, "transcribe_wav_bytes", lambda data: None)
-    assert pwa._transcribe_bytes(_wav_bytes(), "a.wav", "audio/wav") == ""
+    assert chat_api.transcribe_bytes(_wav_bytes(), "a.wav", "audio/wav") == ""
 
 
 @pytest.mark.skipif(not stt_apple.supported(), reason="needs macOS")

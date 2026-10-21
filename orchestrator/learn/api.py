@@ -1,6 +1,6 @@
 """/learn/sessions — upload a teaching recording, see what was learned, delete it.
 
-Included in server.py with the same bearer-auth dependency as the PWA routes;
+Included in server.py with the same bearer-auth dependency as the chat API routes;
 the auth middleware binds the caller, so every store call here is scoped to
 that user (learn/store.py uses user_scope.scope_clause).
 """

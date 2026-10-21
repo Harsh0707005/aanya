@@ -33,12 +33,12 @@ ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
 
--- Durable chat threads for the TUI (also created by logging_store /
+-- Durable chat threads (also created by logging_store /
 -- conversations.py — IF NOT EXISTS keeps all three paths aligned).
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'tui',
+    source TEXT NOT NULL DEFAULT 'app',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

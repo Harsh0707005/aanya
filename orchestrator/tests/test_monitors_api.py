@@ -6,7 +6,7 @@ its own tests — test_watchers_store.py): what is under test here is the
 CONTRACT the desktop app consumes, the route/auth wiring, and the
 degrade-never-crash behaviour, none of which should depend on a live
 Postgres. `TestClient(srv.app)` is intentionally used WITHOUT a `with` block,
-exactly like test_pwa_server.py — that keeps the module's startup hook (the
+exactly like test_chat_api.py — that keeps the module's startup hook (the
 deploy watcher, the release-notice watcher) from running during tests.
 """
 

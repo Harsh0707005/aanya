@@ -77,13 +77,13 @@ def test_media_input_image_becomes_attachment(monkeypatch):
 
 
 def test_media_input_audio_transcribes(monkeypatch):
-    import orchestrator.pwa as pwa
+    import orchestrator.chat_api as chat_api
     msg = wa.InboundMessage(wa_message_id="w", from_number="15551230000", timestamp="1",
                             msg_type="audio", body="", raw={},
                             media={"kind": "audio", "id": "A1", "mime_type": "audio/ogg",
                                    "filename": "", "caption": "", "voice": True})
     monkeypatch.setattr(agent.whatsapp_cloud, "download_media", lambda mid: (b"OGG", "audio/ogg"))
-    monkeypatch.setattr(pwa, "_transcribe_bytes", lambda data, fn, ct: "turn on the lights")
+    monkeypatch.setattr(chat_api, "transcribe_bytes", lambda data, fn, ct: "turn on the lights")
     query, metas, direct = agent._media_input(msg)
     assert direct is None and metas == [] and query == "turn on the lights"
 

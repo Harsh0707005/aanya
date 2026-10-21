@@ -28,16 +28,16 @@ CREATE TABLE IF NOT EXISTS exchanges (
 -- ADD COLUMN IF NOT EXISTS self-migrates a table created before these columns.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS actions TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
--- `conversation_id` ties an exchange to a durable TUI (or other) chat thread.
+-- `conversation_id` ties an exchange to a durable chat thread.
 -- NULL means unscoped (voice / one-shot / REPL) — those still show up in the
--- TUI sidebar as synthetic Voice · day groups.
+-- conversation list as synthetic Voice · day groups.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
 
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'tui',
+    source TEXT NOT NULL DEFAULT 'app',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -130,7 +130,7 @@ def log_exchange(
 
 def latest_user_exchange_id(conversation_id: str) -> int | None:
     """The most recent non-worker exchange in this conversation — the manager
-    turn the PWA should attach a live activity trace to. None if the DB is
+    turn the app should attach a live activity trace to. None if the DB is
     down or the thread has no user-facing exchanges yet."""
     if not conversation_id:
         return None
@@ -436,7 +436,7 @@ def merge_exchange_trace(exchange_id: int | None, patch: dict) -> None:
 
 
 def update_exchange_trace(exchange_id: int | None, trace: dict) -> None:
-    """Best-effort: persist the PWA thought/activity trail onto an exchange.
+    """Best-effort: persist the chat thought/activity trail onto an exchange.
     Never raises — a DB blip must not break the live stream.
 
     This is a full REPLACE of the trace column (unlike merge_exchange_trace's

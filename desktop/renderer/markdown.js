@@ -1,6 +1,6 @@
 /**
  * Port of client/app.js AanyaMarkdown.renderMarkdownLite + renderInline.
- * Differences vs PWA: mermaid → plain code block; links opened via shell;
+ * Differences vs the old web app: mermaid → plain code block; links opened via shell;
  * code blocks get a Copy button (added by app.js after insert).
  */
 (function (root) {

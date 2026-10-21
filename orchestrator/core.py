@@ -692,7 +692,7 @@ def _gather_preflight(
     from . import site_memory as _site_memory
 
     with ThreadPoolExecutor(max_workers=5) as pool:
-        # TUI threads pass conversation_id so history is the opened chat, not
+        # Chat threads pass conversation_id so history is the opened chat, not
         # the global recent window. Voice / REPL / one-shot / workers leave it
         # None and keep the existing recent_turns() behaviour unchanged.
         # A background WORKER never replays the conversation. Its brief is
@@ -1680,7 +1680,7 @@ def _run_loop(
                 if exchange_id is not None:
                     merge_exchange_trace(exchange_id, {"usage": usage_totals})
             # Any files a send_file call produced this run — merged onto the
-            # exchange's trace (same column the PWA already reads
+            # exchange's trace (same column the chat API already reads
             # activity/tasks/outcome from) so they reach the chat regardless
             # of whether anything is live-streaming right now.
             from . import outbound_files as _outbound_files

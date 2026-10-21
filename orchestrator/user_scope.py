@@ -22,7 +22,7 @@ rows AND rows freshly stamped with `OWNER_USER_ID`:
     owner scope:      user_id IS NULL OR user_id = <OWNER_USER_ID>
     other-user scope:  user_id = <uid>          (never sees NULL or others')
 
-That is what keeps Harsh's existing data visible to his everyday PWA use
+That is what keeps Harsh's existing data visible to his everyday app use
 (constraint: production must not break) while still giving every other
 account a real, exclusive scope.
 

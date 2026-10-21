@@ -1,4 +1,4 @@
-"""Thin-client mode: let a local surface (CLI/`aanya-chat`/voice/TUI) send the
+"""Thin-client mode: let a local surface (`aanya-voice`) send the
 user's text to a REMOTE `aanya-server` (`orchestrator/server.py`) and just
 render the reply, instead of running `core.run()` on this machine.
 
@@ -437,7 +437,7 @@ def ask(
 
     Prefers ``/ask/stream`` so live activity (tool calls, task banners, nested
     progress) is rendered on this machine as it happens — same visibility as
-    local mode. ``on_activity`` defaults to printing on stderr; the TUI can
+    local mode. ``on_activity`` defaults to printing on stderr; a caller can
     pass its own callback. Falls back to plain ``/ask`` if the server has no
     stream endpoint (404).
 

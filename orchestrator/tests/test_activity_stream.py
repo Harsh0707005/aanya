@@ -57,7 +57,7 @@ def test_activity_session_receives_mirrored_lines():
 
 
 def test_activity_publish_line_includes_task_id_from_label(monkeypatch):
-    """Background-worker lines should carry task_id so the PWA can route them."""
+    """Background-worker lines should carry task_id so the app can route them."""
     monkeypatch.setattr(ui, "current_label", lambda: ("t3", "demo"))
     with activity.session() as session:
         activity.publish_line("┃ t3 using tool: run_shell")

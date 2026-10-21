@@ -94,7 +94,7 @@ def test_reviewer_is_told_what_the_person_said_after_the_task_started(monkeypatc
     monkeypatch.setattr(core, "run", fake_core_run)
     monkeypatch.setattr(runner, "_worker_attachments", lambda s, c: [])
     monkeypatch.setattr(runner, "_persist", lambda *a, **k: None)
-    monkeypatch.setattr(runner, "_persist_pwa_trail", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_persist_chat_trail", lambda *a, **k: None)
     monkeypatch.setattr(runner, "_emit", lambda *a, **k: None)
     monkeypatch.setattr(review, "review", lambda req, res: reviewed.append(req) or ("ok", "", ""))
     monkeypatch.setattr(history, "user_messages_since", lambda cid, since, limit=10: ["delete msp-server, not needed"])

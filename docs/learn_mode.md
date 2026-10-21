@@ -104,7 +104,7 @@ unless secure), `scroll` (≤1/s), `typed` (a run of typed text: `text`, `field`
   deletes their own. In production, learned site/app notes go through the
   existing `shared_knowledge` sanitiser like any other landmark.
 
-## Endpoints (bearer auth, same as the PWA routes)
+## Endpoints (bearer auth, same as the chat API routes)
 
 | Route | |
 |---|---|

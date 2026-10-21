@@ -1,7 +1,7 @@
 """Per-conversation in-flight ask registry.
 
 Tracks how many agent runs are currently executing for each conversation so a
-PWA client that lost its SSE stream (iOS suspend, network drop) can re-fetch
+client (the desktop app) that lost its SSE stream (iOS suspend, network drop) can re-fetch
 ``GET /conversations/{id}/messages`` and learn whether work is still going
 on server-side. Thread-safe; count-based so overlapping asks on the same
 conversation are honest.

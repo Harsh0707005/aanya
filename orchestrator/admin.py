@@ -5,7 +5,7 @@ identity layer.
   - ``GET  /admin/users`` — paginated user list (optional ``status`` filter)
   - ``GET  /admin/users/{user_id}`` — detail + paginated conversations/memories
   - ``GET  /admin/users/{user_id}/conversations/{conversation_id}/messages`` —
-    read one of that user's conversations (same message shape as the PWA's
+    read one of that user's conversations (same message shape as the chat API's
     own ``GET /conversations/{id}/messages``)
   - ``POST /admin/users/{user_id}/approve`` — set status ``active``
   - ``POST /admin/users/{user_id}/decline`` — set status ``declined``
@@ -219,7 +219,7 @@ def get_user_conversation_messages(
     ``day:`` voice groups are not conversations (see the module docstring) →
     404 with an explicit message.
     """
-    from . import pending_turns, pwa
+    from . import chat_api, pending_turns
 
     uid = _parse_user_id(user_id)
     detail = auth_store.get_user_detail(uid)
@@ -238,8 +238,8 @@ def get_user_conversation_messages(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="conversation not found")
 
     exchanges = conversations.conversation_exchanges(conversation_id)
-    messages = pwa.format_pwa_messages(exchanges)
-    # Same as the PWA endpoint: a turn that was sent but never answered (the
+    messages = chat_api.format_chat_messages(exchanges)
+    # Same as the chat API endpoint: a turn that was sent but never answered (the
     # app was closed mid-reply) is shown as the user's text + interrupted flag.
     for turn in pending_turns.interrupted(conversation_id):
         messages.append(

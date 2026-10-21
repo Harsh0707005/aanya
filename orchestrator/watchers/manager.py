@@ -150,7 +150,7 @@ class WatcherManager:
         # A watcher-dispatched task is owned by NO conversation. Pass
         # conversation_id=None EXPLICITLY (it is the default, but being explicit
         # is the point): the runner must never write this task's trail/outcome
-        # onto a user's chat thread. See tasks/runner._persist_pwa_trail — a task
+        # onto a user's chat thread. See tasks/runner._persist_chat_trail — a task
         # with no conversation persists only to its own conversation-less source
         # record, never onto a conversation exchange. Watcher titles repeat on
         # every fire and local task ids reset per process, so a source-only

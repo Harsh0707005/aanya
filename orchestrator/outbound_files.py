@@ -4,7 +4,7 @@ downloadable file in chat — a generated/edited PDF, an image, any document —
 instead of only ever describing it in text.
 
 Storage: ``~/.aanya/outbound/<uuid>_<safe-filename>``, served back via
-``GET /files/{id}`` (pwa.py), gated by the same auth as every other PWA route.
+``GET /files/{id}`` (chat_api.py), gated by the same auth as every other chat API route.
 
 Threading through to the chat: scoped per-run via the SAME `scratch_key`
 core.run() already generates for the scratchpad (see memory/scratchpad.py's
@@ -15,7 +15,7 @@ but the actual list still needs a plain dict lookup to be found from there).
 core.run() reads pending() right before logging the exchange (both the
 success and the failure/turn-limit path — a partial success before running
 out of budget can still have produced a real file) and merges the metadata
-onto the exchange's `trace` JSON (the same column pwa.py already reads
+onto the exchange's `trace` JSON (the same column chat_api.py already reads
 activity/tasks/outcome from), then clears the pad in its finally block —
 ephemeral, never leaks between runs.
 """

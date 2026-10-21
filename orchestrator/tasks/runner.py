@@ -510,7 +510,7 @@ def _emit(kind: str, task: Task, detail: str = "") -> None:
         supervisor.notify(kind, task)
     except Exception:
         pass
-    # Persistent WebSocket clients (the PWA) always get lifecycle events,
+    # Persistent WebSocket clients (the desktop app) always get lifecycle events,
     # even when no /ask/stream sink is installed — that's the whole point
     # of replacing GET /tasks polling. Best-effort; never take down a worker.
     try:
@@ -573,7 +573,7 @@ def _emit_terminal(kind: str, task: Task, source: str | None = None, conversatio
     else:
         _emit(kind, task)
     if source:
-        _persist_pwa_trail(task, source, conversation_id)
+        _persist_chat_trail(task, source, conversation_id)
 
 
 def _worker_attachments(source: str, conversation_id: str | None) -> list:
@@ -600,7 +600,7 @@ def dispatch_digest(tasks: list) -> str:
     """Build the live / final status text for a multi-worker manager turn.
 
     Pure: takes a list of task dicts (id/title/status/result/error, optionally
-    activity/current_step/elapsed_seconds) and returns markdown the desktop/PWA
+    activity/current_step/elapsed_seconds) and returns markdown the desktop app
     can show as the assistant message. While any task is still running it says
     what was handed off and, per worker, what it is doing right now plus what it
     has just done; once every task is terminal it consolidates each outcome.
@@ -768,8 +768,8 @@ def _task_elapsed_seconds(task: Task) -> float | None:
         return None
 
 
-def _persist_pwa_trail(task: Task, source: str, conversation_id: str | None) -> None:
-    """Write this worker's activity + result onto the conversation so a PWA
+def _persist_chat_trail(task: Task, source: str, conversation_id: str | None) -> None:
+    """Write this worker's activity + result onto the conversation so an app
     reload shows the real breakdown instead of the manager's 'started' ack.
 
     When several workers share one manager turn, ``outcome`` is a live digest
@@ -867,7 +867,7 @@ def dispatch(
     (interrupted) task's durable id it's continuing — see resume_task.
     conversation_id, when set, is passed through to the worker's core.run so
     its exchange (and the final result) land in the same chat thread the
-    manager turn that dispatched it belongs to — that's what lets the PWA
+    manager turn that dispatched it belongs to — that's what lets the app
     reload a background-task outcome instead of staying stuck on 'started'."""
     source_kind = normalize_source_kind(source_kind)
     _sweep_orphans_once()

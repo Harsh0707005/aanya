@@ -1,6 +1,6 @@
 """Process-wide WebSocket fan-out for live activity and background tasks.
 
-The PWA (and any other thin client) keeps one persistent ``/ws`` connection
+The desktop app (and any other thin client) keeps one persistent ``/ws`` connection
 instead of polling ``GET /tasks``. Worker threads emit events through the
 same paths they already use (``activity.publish``, ``runner._emit``,
 ``TaskRegistry.add_activity``); this module fans those out to every
@@ -13,7 +13,7 @@ Design (mirrors ``activity.py`` / ``voice/events.py``):
     only the asyncio loop ever touches the WebSocket.
 
 Event shapes (one JSON object per message), aligned with ``/ask/stream`` SSE
-so the PWA can share handlers:
+so a client can share handlers:
 
     {"type":"hello"}
     {"type":"snapshot","tasks":[ <Task.summary()>, ... ]}
@@ -388,7 +388,7 @@ def broadcast_task(kind: str, task: Any, detail: str = "") -> None:
 def broadcast_aanya(busy: bool, user_id: Any = None) -> None:
     """The foreground manager went busy (an /ask turn began) or idle (the
     last in-flight turn ended). Emitted by the server's own in-flight
-    counter, so it fires for every client that talks to this server (PWA,
+    counter, so it fires for every client that talks to this server (desktop app,
     desktop, voice in server mode), not just the one that asked."""
     if not has_subscribers():
         return

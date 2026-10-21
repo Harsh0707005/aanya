@@ -77,7 +77,7 @@ def test_editing_env_in_an_editor_does_not_trigger_a_restart(tree: Path):
 
 
 def test_a_frontend_build_does_not_trigger_a_restart(tree: Path):
-    """Real incident: after the PWA moved to Next.js, the server restarted 27
+    """Real incident: after the old web app moved to Next.js, the server restarted 27
     times in 30 minutes and served intermittent 502s (each restart leaves the
     reverse proxy with no upstream for a moment).
 

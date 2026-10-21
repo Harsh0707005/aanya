@@ -312,9 +312,9 @@ def _media_input(msg: "whatsapp_cloud.InboundMessage") -> tuple[str, list[dict],
     if kind == "audio":
         transcript = ""
         try:
-            from .pwa import _transcribe_bytes
+            from .chat_api import transcribe_bytes
 
-            transcript = (_transcribe_bytes(data, filename, mime) or "").strip()
+            transcript = (transcribe_bytes(data, filename, mime) or "").strip()
         except Exception as exc:  # noqa: BLE001
             print(f"[whatsapp_agent] transcription failed: {type(exc).__name__}: {exc}",
                   file=sys.stderr, flush=True)

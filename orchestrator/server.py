@@ -15,7 +15,7 @@ Endpoints:
     GET  /tasks           — background tasks and their status/results
     GET  /tasks/{id}      — one task
     POST /tasks/{id}/cancel
-    WS   /ws              — live activity + task events (replaces PWA polling)
+    WS   /ws              — live activity + task events (replaces polling)
     WS   /device/ws       — app-native outbound device link (desktop Mac)
     GET  /schedules       — scheduled jobs
     GET  /monitors        — aanya's monitors (the watchers system) + scheduled jobs
@@ -31,7 +31,7 @@ Endpoints:
     POST /connectors/apps/{slug}/accounts/{id}/rename — rename one account ({name})
     GET  /settings/coding-concurrency — max concurrent Cursor/Claude Code agents
     POST /settings/coding-concurrency — update that limit
-    GET  /conversations           — list durable chat threads (see pwa.py)
+    GET  /conversations           — list durable chat threads (see chat_api.py)
     POST /conversations           — start a new one
     GET  /conversations/{id}/messages — its exchange history
     POST /transcribe       — push-to-talk: one audio clip in, text out
@@ -45,7 +45,6 @@ Endpoints:
     POST /webhook/github  — GitHub push webhook (HMAC auth, no bearer token)
     GET  /webhook/whatsapp — Meta WhatsApp Cloud API verify handshake
     POST /webhook/whatsapp — Meta WhatsApp Cloud API inbound messages
-    GET  /                — the aanya PWA (client/index.html + static assets)
 
 Auth: a bearer token in `Authorization: Bearer <token>` — either the master
 token (AANYA_API_TOKEN, compared in constant time) or a live session token.
@@ -105,7 +104,7 @@ from .waitlist import router as waitlist_router
 from . import limits as ask_limits
 from .usage_api import router as usage_router
 from .logs import router as logs_router
-from .pwa import router as pwa_router
+from .chat_api import router as chat_router
 from .learn.api import router as learn_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -201,7 +200,7 @@ ws_hub.set_busy_provider(_ask_busy)
 
 # Process start time — this pipeline restarts the process on every deploy
 # (see autodeploy.py), so this doubles as "when was this build last
-# deployed/restarted", surfaced via /health for the PWA's "last updated"
+# deployed/restarted", surfaced via /health for the app's "last updated"
 # indicator. Captured once at import, not per-request.
 _STARTED_AT = datetime.now(timezone.utc).isoformat()
 
@@ -438,7 +437,7 @@ def _resolved_user(
 
 def _ws_token(websocket: WebSocket) -> str:
     """Bearer header if present, else ``?token=`` — browsers can't set
-    Authorization on the WebSocket constructor, so the PWA uses the query
+    Authorization on the WebSocket constructor, so a browser-based client uses the query
     param. Programmatic clients (tests, other services) can still send the
     header, which we prefer when both are supplied so the token stays out
     of access logs that record the request-target."""
@@ -526,7 +525,7 @@ class AskRequest(BaseModel):
     # system-prompt addendum — brief spoken-style replies. Defaults False so
     # the phone web UI and plain API callers are unchanged.
     voice: bool = False
-    # Set by the PWA client (see client/app.js) once it has created/selected a
+    # Set by the desktop app once it has created/selected a
     # durable thread via POST /conversations. Optional and additive: callers
     # that never send it (aanya-voice, aanya-chat's remote mode, curl) behave
     # exactly as before — core.run's own conversation_id default is None.
@@ -693,7 +692,7 @@ async def _user_scope_middleware(request: Request, call_next):
     Deliberately non-raising and NEVER records a lockout failure (that stays
     the exclusive job of `_resolve_token`/the real auth dependencies) — runs
     on every request, including unauthenticated ones (/health, the static
-    PWA shell, the GitHub webhook), where it just leaves the context unbound
+    the GitHub webhook), where it just leaves the context unbound
     (falls back to the owner, exactly like every non-HTTP entry point).
     """
     from starlette.concurrency import run_in_threadpool
@@ -723,15 +722,15 @@ async def _user_scope_middleware(request: Request, call_next):
         user_scope.reset_current_user_id(token)
 
 
-app.include_router(pwa_router, dependencies=[Depends(_require_auth)])
+app.include_router(chat_router, dependencies=[Depends(_require_auth)])
 # Learn mode (teach by demonstration): upload / list / delete recordings. Same auth.
 app.include_router(learn_router, dependencies=[Depends(_require_auth)])
 # WhatsApp number linking (desktop app): link/unlink this account's number.
-# Same bearer auth as the PWA router — the caller is linked to whoever is
+# Same bearer auth as the chat API router — the caller is linked to whoever is
 # signed in. (The inbound WhatsApp webhook itself is separate and unauthed.)
 app.include_router(whatsapp_router, dependencies=[Depends(_require_auth)])
 
-# No blanket auth dependency here, unlike pwa_router above — signup/login
+# No blanket auth dependency here, unlike chat_router above — signup/login
 # must be reachable with no token at all, and logout/whoami need the
 # concrete resolved user, so each route in auth.py applies its own auth
 # requirement (or none) individually.
@@ -779,7 +778,7 @@ app.add_middleware(
 # FastAPI/Starlette run every sync (`def`, not `async def`) route handler —
 # and, for /ask/stream, every poll of its generator (see _SSE_COMMENT above)
 # — via anyio's worker threadpool, whose default capacity is only 40 tokens
-# process-wide. Several long-lived SSE streams (one per open PWA tab/device
+# process-wide. Several long-lived SSE streams (one per open app window/device
 # with an active background task) plus ordinary sync endpoints all draw from
 # that SAME pool, so raise it well above what this personal-scale server
 # would ever need concurrently. Must run inside a live event loop (that's
@@ -1058,7 +1057,7 @@ def ask(payload: AskRequest) -> AskResponse:
             raise HTTPException(status_code=500, detail=detail) from exc
         # A send_file call this turn (foreground only — a dispatched
         # background task's attachments surface on conversation reload
-        # instead, via pwa.format_pwa_messages' tasks_store catch-up) is
+        # instead, via chat_api.format_chat_messages' tasks_store catch-up) is
         # already merged onto the exchange's trace by core.run() itself;
         # surface it here so the caller doesn't have to reload to see it.
         files: list[dict] = []
@@ -1232,7 +1231,7 @@ _STREAM_TAIL_SECONDS = 2700  # 45 min — same order as reload max_defer
 # every ~1s, releasing the thread token back to the pool between polls, and
 # also keeps real bytes moving over the wire so an idle-connection timeout
 # somewhere in the path (mobile NAT, a proxy) can't silently kill the stream
-# and surface as "Load failed" in the PWA.
+# and surface as "Load failed" in the app.
 _SSE_COMMENT = ": keep-alive\n\n"
 
 
@@ -1264,7 +1263,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
             — status / task banners; ``task_id`` present for background workers
         {"type":"task","task_id":"t1","status":"done","title":"...","result":"..."}
             — structured background-task lifecycle (started/done/failed/…)
-            so the PWA can update the chat bubble with the real result
+            so the app can update the chat bubble with the real result
         {"type":"answer","answer":"...","spoken":"..."?,"display":"..."?,
          "screen_context_signal":"..."?,"screen_context_candidates":[...]?}
             — final reply (once). `answer` is the full text. `spoken` and
@@ -1478,7 +1477,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         # exchange's trace by core.run() itself (foreground case;
                         # a dispatched background task's files surface on
                         # conversation reload instead) — surface it here too so
-                        # the PWA doesn't need to reload to see it.
+                        # the app doesn't need to reload to see it.
                         answer_files = get_exchange_trace(exchange_id).get("attachments") or []
                         answer_text = result.get("answer", "")
                         if scrub_for_caller:
@@ -2552,7 +2551,7 @@ def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
 
     ``ws_hub.snapshot_with_backfill`` is process-wide (every live task +
     log line); apply the same visibility rule as GET /tasks so a non-owner
-    PWA never paints another user's workers on connect. Owner scope
+    app never paints another user's workers on connect. Owner scope
     unchanged (NULL + OWNER_USER_ID).
     """
     # Same ownership predicate GET /tasks uses, so the two can never disagree
@@ -2582,7 +2581,7 @@ def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
-    """Persistent live feed for the PWA: activity lines, task lifecycle,
+    """Persistent live feed for the app: activity lines, task lifecycle,
     and per-task log entries, without polling GET /tasks.
 
     Auth is the same bearer token as every other endpoint. Browsers pass it
@@ -3049,15 +3048,15 @@ def main() -> None:
 
     load_dotenv()
 
-    # AANYA_MODE selects thin-client behavior on the CLIENT surfaces (aanya,
-    # aanya-chat, aanya-voice, aanya-tui — see remote_client.py); this process
+    # AANYA_MODE selects thin-client behavior on the CLIENT surfaces (aanya-voice —
+    # see remote_client.py); this process
     # is the brain those clients talk to, so it always runs core.run() itself
     # regardless of AANYA_MODE. Just flag the likely-a-mistake case.
     if os.environ.get("AANYA_MODE", "local").strip().lower() == "server":
         print(
             "[server] note: AANYA_MODE=server has no effect on aanya-server itself "
             "— it always runs the real brain here. That setting is for client "
-            "surfaces (aanya / aanya-chat / aanya-voice / aanya-tui) that should "
+            "surfaces (aanya-voice) that should "
             "talk to a remote server instead.",
             file=sys.stderr,
         )

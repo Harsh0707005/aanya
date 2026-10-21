@@ -41,7 +41,7 @@ def normalize_source_kind(source_kind) -> str:
     return kind if kind in SOURCE_KINDS else "task"
 
 # How many recent activity entries a task keeps. Bounded so a long worker
-# can't unbounded-grow memory; old entries drop first. Sized for the PWA
+# can't unbounded-grow memory; old entries drop first. Sized for the app
 # task-inspection drawer (and task_status) to show a useful live trail.
 _MAX_ACTIVITY = 80
 
@@ -54,7 +54,7 @@ _persist_lock = threading.Lock()
 
 def _persist_activity_line(conversation_id: str, task_id: str, message: str) -> None:
     """Best-effort: append one activity line onto the parent exchange so a
-    PWA reload mid-task still shows the thoughts/log stream."""
+    an app reload mid-task still shows the thoughts/log stream."""
     now = time.monotonic()
     with _persist_lock:
         last = _last_persist_at.get(task_id, 0.0)
@@ -88,7 +88,7 @@ class Task:
     title: str          # short human label, written by the manager, for announcements
     request: str        # the actual instruction the worker's core.run executes
     # Chat thread the manager turn that dispatched this task belonged to —
-    # PWA clients use it to map a WS completion event back to the right
+    # The app uses it to map a WS completion event back to the right
     # conversation even after the originating /ask/stream has ended.
     conversation_id: str | None = None
     # What kind of run this is: "task" (default — a normal conversation-owned

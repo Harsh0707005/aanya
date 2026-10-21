@@ -1,4 +1,4 @@
-"""File upload storage and attachment context injection for the PWA API.
+"""File upload storage and attachment context injection for the chat API.
 
 Uploaded files land under ``~/.aanya/uploads/`` with UUID-prefixed names.
 ``augment_query()`` turns attachment metadata into prompt text prepended to
@@ -251,7 +251,7 @@ def display_query(query: str) -> str:
     """User-visible chat text: strip auto-injected ``[Attached File: …]``
     blocks that ``augment_query`` prepends for the model.
 
-    The augmented form is what gets logged / replayed into the LLM; the PWA
+    The augmented form is what gets logged / replayed into the LLM; the app
     bubble must show only what the user actually typed. Safe on already-
     polluted history rows — strips every leading attachment block.
     """
