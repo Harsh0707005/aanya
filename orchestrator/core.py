@@ -584,7 +584,13 @@ def _worth_learning_from(source, query: str, action_records: list[dict], exchang
 
 def _quota_record(usage_totals: dict) -> None:
     """Add this run's token usage to the user's daily ledger (production only,
-    best-effort — see quota.py)."""
+    best-effort — see quota.py). Outcome evals read the same totals here."""
+    try:
+        from .evals import sandbox as _sandbox
+
+        _sandbox.note_usage(usage_totals)
+    except Exception:
+        pass
     try:
         from . import quota
 

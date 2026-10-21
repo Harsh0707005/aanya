@@ -54,6 +54,7 @@ aanya-watchers = "orchestrator.watchers.daemon:main"
 aanya-harvest = "orchestrator.image_harvest.cli:main"
 aanya-desktop = "orchestrator.desktop_launcher:main"
 aanya-humanise = "orchestrator.humanise.cli:main"
+aanya-eval = "orchestrator.evals.runner:main"
 
 [build-system]
 requires = ["setuptools>=68"]

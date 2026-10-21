@@ -271,6 +271,18 @@ def _execute_routed(name: str, arguments: dict, cancel_event, info: dict, _depth
         info["confirm"] = held[1]
         info["args"] = call_args
         return held[0]
+    # Outcome evals (orchestrator/evals): inside a sandbox a tool may be
+    # stubbed or blocked; the call is recorded either way. One ContextVar read
+    # when no sandbox is active.
+    try:
+        from ..evals import sandbox as _sandbox
+
+        stubbed = _sandbox.intercept(name, call_args)
+    except Exception:
+        stubbed = None
+    if stubbed is not None:
+        info["args"] = call_args
+        return stubbed
     props = (tool.schema().get("parameters") or {}).get("properties") or {}
     runs_on = (getattr(tool, "runs_on", None) or "server").strip().lower() or "server"
     where = "auto"
