@@ -205,25 +205,19 @@ token like a root password:
 - Every tool call is recorded in the `actions` table — that's your audit log.
 - Keep port 22 restricted to your own IP.
 
-## Thin client from a Mac (optional)
+## Syncing a Mac with the server (optional)
 
-Once `aanya-server` is up, a local Mac can keep its own surfaces
-(the desktop app — wake word, STT/TTS)
-and send only the "thinking" step to the remote brain. In that Mac's `.env`:
+A Mac that runs its own local brain can copy its long-term state (memories,
+conversations, meetings) to and from `aanya-server` with
+`aanya-admin sync [--pull|--push|--full]`. In that Mac's `.env`:
 
 ```bash
-AANYA_MODE=server
 AANYA_SERVER_URL=https://aanya.yourdomain.com
 AANYA_API_TOKEN=<same token as on the server>
 ```
 
-`AANYA_MODE=local` (the default) is today's behavior — brain runs on the Mac,
-`AANYA_SERVER_URL` is ignored. `AANYA_MODE` has no effect on `aanya-server`
-itself. Schedules still fire on the server (the Mac thin client does not start
-a local scheduler).
-
 **If the server is on the self-signed-cert fallback** (no domain arranged —
-see above), the Mac's thin client will fail every request with
+see above), every sync request from the Mac fails with
 `SSLCertVerificationError: self-signed certificate` — `requests` correctly
 refuses an untrusted cert by default, and deliberately can't be told to just
 skip verification here (that would trust *anyone's* certificate on this
@@ -290,7 +284,6 @@ otherwise repeat step 4 after any manual re-provision.
 - **Memory starts empty.** Migrating your Mac's Postgres is a separate step.
 - **OAuth integrations** (Google/Outlook) open a browser to sign in, which a
   headless box can't do — those need a device-code flow or a token copied over.
-- **No local/device tools** — `run_shell` etc. operate on the *server*, not
-  your Mac. Thin-client mode (`AANYA_MODE=server` on a Mac) already routes
-  thinking remotely; a future device-agent split would let the server also
-  call tools that run on the Mac.
+- **Device tools need the desktop app connected** — with no device linked,
+  Mac-only tools refuse instead of running on the server. The desktop app's
+  device link (docs/device_link.md) is what lets the server run them on your Mac.

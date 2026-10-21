@@ -6,8 +6,9 @@ brain when the brain runs on aanya-server. The desktop app dials **out** to
 open; the server pushes tool calls down that connection and awaits a result.
 No reverse-SSH tunnel, no hand-enrolled key, no Remote Login.
 
-The legacy SSH reverse-tunnel bridge (`device_bridge.py` +
-`POST /device/register`) remains as an optional advanced mode. Routing
+The legacy SSH reverse-tunnel bridge (the desktop app's
+`desktop/lib/device-bridge.js` + `POST /device/register`, opt-in with
+`AANYA_DESKTOP_BRIDGE_SSH=1`) remains as an optional advanced mode. Routing
 treats both transports the same at the decision layer and picks the
 right call path from `DeviceInfo.transport`.
 

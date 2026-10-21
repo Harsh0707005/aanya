@@ -3,8 +3,9 @@
 Normal users' Macs dial OUT to ``WS /device/ws`` (bearer session token) and
 keep the socket open. The server pushes tool calls down that connection and
 awaits a result frame — no reverse-SSH tunnel, no hand-enrolled key, no
-Remote Login. The legacy SSH bridge in ``device_bridge.py`` remains for
-advanced / already-enrolled setups; this module is the default path.
+Remote Login. The desktop app's legacy SSH bridge (``desktop/lib/device-bridge.js``,
+opt-in) remains for advanced / already-enrolled setups; this module is the
+default path.
 
 **Per-user isolation (fail closed).** Links are keyed by ``(user_id,
 device_id)`` exactly like ``DeviceRegistry``. A call for ``(user_a, dev)``

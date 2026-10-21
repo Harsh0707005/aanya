@@ -209,7 +209,7 @@ function bridgeKnownHostsFile(homeDir) {
 }
 
 /**
- * Stable per-device id — reused across Python thin-client and Electron.
+ * Stable per-device id, kept in the same file across app restarts.
  * Creates ~/.aanya/device_id as `<hostname>-<8 hex>` (mode 0600) when absent.
  * Falls back to hostname-only if the file cannot be written — never throws.
  */
@@ -596,7 +596,7 @@ function runShellCommand(command, timeoutSeconds, spawnImpl) {
 
 /**
  * Minimal JSON HTTP(S) client. Never throws — returns { status, body, error }.
- * Supports optional CA pin via AANYA_SERVER_CA_CERT (same idea as remote_client).
+ * Supports optional CA pin via AANYA_SERVER_CA_CERT (same idea as orchestrator/server_connection.py).
  */
 function runHttpRequest({
   method = 'POST',

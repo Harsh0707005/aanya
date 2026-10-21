@@ -902,14 +902,6 @@ def test_lock_returns_deferred_when_held(monkeypatch, tmp_path):
         ss._sync_lock.release()
 
 
-def test_maybe_sync_respects_aanya_sync_off(monkeypatch):
-    monkeypatch.setenv("AANYA_SYNC", "0")
-    monkeypatch.setenv("AANYA_SERVER_URL", "https://example.invalid")
-    monkeypatch.setenv("AANYA_API_TOKEN", "tok")
-    # Must not raise even with a bogus URL.
-    ss.maybe_sync("pull")
-
-
 def test_cli_main_help(capsys):
     with pytest.raises(SystemExit) as ei:
         ss.main(["--help"])

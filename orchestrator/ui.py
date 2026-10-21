@@ -85,7 +85,7 @@ def write_line(line: str, stream=None, *, task_id: str | None = None) -> None:
 
     Local-mode callers keep printing exactly as before; when aanya-server has
     an ``/ask/stream`` session open, the same line is also queued for the
-    thin client. Best-effort — a mirror failure must never break the agent.
+    client. Best-effort — a mirror failure must never break the agent.
     """
     stream = stream or sys.stderr
     print(line, file=stream, flush=True)

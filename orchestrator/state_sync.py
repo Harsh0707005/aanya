@@ -1,7 +1,7 @@
 """Bidirectional, incremental sync of aanya's long-term Postgres state.
 
-Keeps the Mac (local) and aanya-server brains aligned on memories, conversations,
-meetings, etc. when switching ``AANYA_MODE`` between ``local`` and ``server``.
+Keeps a Mac's local brain and aanya-server aligned on memories, conversations,
+meetings, etc.
 
 Design (copy/merge only — NEVER deletes):
   - Incremental tables use a per-table watermark (max effective timestamp already
@@ -19,8 +19,8 @@ State file: ``~/.aanya/sync_state.json`` (or ``$AANYA_STATE_DIR/sync_state.json`
 Each side only tracks what IT has received — the protocol is stateless across
 HTTP calls.
 
-CLI: ``aanya-admin sync [--pull|--push|--full]``. Auto-sync hooks are best-effort
-and never raise into the user flow (disable with ``AANYA_SYNC=0``).
+CLI: ``aanya-admin sync [--pull|--push|--full]``. Connection settings come from
+``server_connection.py``.
 """
 
 from __future__ import annotations
@@ -272,7 +272,6 @@ TABLES = _DEFAULT_TABLES
 # ---------------------------------------------------------------------------
 
 _sync_lock = threading.Lock()
-_first_ask_sync_done = False
 
 
 def state_path() -> Path:
@@ -1351,22 +1350,6 @@ class SyncBusy(RuntimeError):
     """Server returned 409 — sync deferred."""
 
 
-def _sync_enabled() -> bool:
-    return os.environ.get("AANYA_SYNC", "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
-
-
-def _can_reach_server() -> bool:
-    return bool(
-        os.environ.get("AANYA_SERVER_URL", "").strip()
-        and os.environ.get("AANYA_API_TOKEN", "").strip()
-    )
-
-
 def run_sync(
     direction: str = "full",
     *,
@@ -1382,11 +1365,11 @@ def run_sync(
         return {"ok": False, "deferred": True, "reason": "sync already in progress"}
 
     try:
-        from .remote_client import (
-            RemoteAskError,
-            _auth_headers,
-            _server_url,
-            _tls_verify,
+        from .server_connection import (
+            ServerConnectionError,
+            auth_headers,
+            server_url,
+            tls_verify,
         )
         import requests
 
@@ -1416,17 +1399,17 @@ def run_sync(
                 "push": push if direction in {"full", "push"} else {},
             }
 
-            url = f"{_server_url()}/sync"
+            url = f"{server_url()}/sync"
             try:
                 resp = requests.post(
                     url,
                     json=body,
-                    headers=_auth_headers(),
+                    headers=auth_headers(),
                     timeout=_SYNC_TIMEOUT,
-                    verify=_tls_verify(),
+                    verify=tls_verify(),
                 )
             except requests.RequestException as exc:
-                raise RemoteAskError(f"sync request failed: {exc}") from exc
+                raise ServerConnectionError(f"sync request failed: {exc}") from exc
 
             if resp.status_code == 409:
                 raise SyncBusy("server busy; sync deferred")
@@ -1436,11 +1419,11 @@ def run_sync(
                     detail = str(resp.json())
                 except Exception:
                     detail = (resp.text or "")[:300]
-                raise RemoteAskError(f"sync failed ({resp.status_code}): {detail}")
+                raise ServerConnectionError(f"sync failed ({resp.status_code}): {detail}")
 
             data = resp.json()
             if not isinstance(data, dict) or not data.get("ok"):
-                raise RemoteAskError(f"sync response not ok: {data!r}")
+                raise ServerConnectionError(f"sync response not ok: {data!r}")
 
             # Advance pushed watermarks after a successful round trip — but only
             # for a table where the server actually PROCESSED every row we
@@ -1540,46 +1523,6 @@ def run_sync(
                     pass
     finally:
         _sync_lock.release()
-
-
-def maybe_sync(direction: str = "full") -> None:
-    """Best-effort sync for auto hooks — NEVER raises into the caller."""
-    if not _sync_enabled() or not _can_reach_server():
-        return
-    try:
-        summary = run_sync(direction)
-        if summary.get("deferred"):
-            return
-        pushed = sum(summary.get("pushed", {}).values())
-        pulled = sum(summary.get("pulled", {}).values())
-        print(
-            f"[state_sync] {direction}: pushed={pushed} pulled_applied={pulled}",
-            file=sys.stderr,
-        )
-    except SyncBusy:
-        print("[state_sync] server busy; sync deferred", file=sys.stderr)
-    except Exception as exc:
-        print(f"[state_sync] {direction} failed: {exc}", file=sys.stderr)
-
-
-def maybe_sync_background(direction: str = "push") -> None:
-    """Fire-and-forget daemon sync (post-ask push)."""
-    if not _sync_enabled() or not _can_reach_server():
-        return
-
-    def _run() -> None:
-        maybe_sync(direction)
-
-    threading.Thread(target=_run, name="aanya-state-sync", daemon=True).start()
-
-
-def note_first_ask_pull() -> None:
-    """Once per process: best-effort pull before the first remote ask."""
-    global _first_ask_sync_done
-    if _first_ask_sync_done:
-        return
-    _first_ask_sync_done = True
-    maybe_sync("pull")
 
 
 # ---------------------------------------------------------------------------

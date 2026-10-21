@@ -1,6 +1,6 @@
 """Process-wide WebSocket fan-out for live activity and background tasks.
 
-The desktop app (and any other thin client) keeps one persistent ``/ws`` connection
+The desktop app (and any other client) keeps one persistent ``/ws`` connection
 instead of polling ``GET /tasks``. Worker threads emit events through the
 same paths they already use (``activity.publish``, ``runner._emit``,
 ``TaskRegistry.add_activity``); this module fans those out to every
@@ -403,7 +403,7 @@ def task_conversation_id(task_id: str | None) -> str | None:
     """The conversation a task was dispatched from, or None (no task, no
     conversation, or the task no longer exists). Shared by ``broadcast_task_log``
     and ``activity.publish`` so every WS event that names a task ALSO names its
-    owning conversation explicitly — a thin client should never have to guess
+    owning conversation explicitly — a client should never have to guess
     which conversation a live update belongs to from DOM presence or timing."""
     if not task_id:
         return None

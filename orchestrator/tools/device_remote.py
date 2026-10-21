@@ -1,6 +1,6 @@
 """device_remote — operate the user's local device from aanya-server.
 
-When a thin client / the desktop app is connected (legacy reverse-SSH
+When the desktop app is connected (legacy reverse-SSH
 bridge OR the app-native outbound WebSocket link — see ``device_link.py``),
 this tool talks to that connection to run commands on the USER'S OWN
 machine (shell, open apps, read/copy files, etc.).
@@ -196,7 +196,7 @@ register(
         name="device_remote",
         description=(
             "Operate the user's OWN machine (the Mac running their aanya "
-            "desktop app / thin client) when one is connected via the device "
+            "desktop app) when one is connected via the device "
             "link or bridge. This is the ONLY way to touch that machine when "
             "the brain is running on the server — the server is a SEPARATE "
             "box, and run_shell/terminal without a connected device would act "

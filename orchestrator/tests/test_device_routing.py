@@ -9,11 +9,16 @@ failure mode being prevented.
 
 from __future__ import annotations
 
+import json
+import os
+import secrets
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from orchestrator import device_bridge, device_routing
+from orchestrator import device_routing
 from orchestrator.device_registry import registry as global_registry
 from orchestrator.tools.base import Tool
 from orchestrator.tools.registry import execute, registered_names
@@ -38,7 +43,6 @@ def _reset(monkeypatch):
     monkeypatch.setenv("AANYA_HEADLESS", "1")
     yield
     global_registry.clear()
-    device_bridge.stop()
     # Drop any disposable tools this file registered so they can't leak
     # into later test modules in a full-suite run.
     from orchestrator.tools import registry as reg_mod
@@ -48,15 +52,65 @@ def _reset(monkeypatch):
     _EPHEMERAL_TOOLS.clear()
 
 
+class _FakeDeviceHandler(BaseHTTPRequestHandler):
+    """A device's local bridge, as the server's router talks to it: bearer
+    auth, GET /ping, POST /run {command, timeout} -> {stdout, stderr,
+    exit_code, timed_out}. Same protocol the desktop app's SSH bridge serves."""
+
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def _send(self, status: int, body: dict) -> None:
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _authorized(self) -> bool:
+        expected = os.environ.get("AANYA_API_TOKEN", "")
+        header = self.headers.get("Authorization", "")
+        supplied = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        return bool(expected and supplied) and secrets.compare_digest(supplied, expected)
+
+    def do_GET(self):  # noqa: N802
+        if not self._authorized():
+            return self._send(401, {"error": "invalid or missing token"})
+        if self.path.rstrip("/") == "/ping":
+            return self._send(200, {"ok": True})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):  # noqa: N802
+        if not self._authorized():
+            return self._send(401, {"error": "invalid or missing token"})
+        if self.path.rstrip("/") != "/run":
+            return self._send(404, {"error": "not found"})
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = json.loads(self.rfile.read(length) or b"{}")
+        command = body.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return self._send(400, {"error": "command is required"})
+        timeout = max(1, int(body.get("timeout", 60)))
+        try:
+            r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=timeout)
+            self._send(200, {"stdout": r.stdout, "stderr": r.stderr,
+                             "exit_code": r.returncode, "timed_out": False})
+        except subprocess.TimeoutExpired:
+            self._send(200, {"stdout": "", "stderr": f"timed out after {timeout}s",
+                             "exit_code": -1, "timed_out": True})
+
+
 @pytest.fixture
 def local_bridge(monkeypatch):
+    """A stand-in device listening on a free local port; yields that port."""
     monkeypatch.setenv("AANYA_API_TOKEN", "test-bridge-token")
-    monkeypatch.setenv("AANYA_BRIDGE", "1")
-    device_bridge.stop()
-    port = device_bridge.start(skip_tunnel=True, skip_register=True)
-    assert port is not None and port > 0
-    yield port
-    device_bridge.stop()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeDeviceHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
 
 
 def _register_fake_device_tool(*, bridgeable: bool, name: str = "fake_mac_tool"):

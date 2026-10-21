@@ -312,7 +312,7 @@ def test_task_conversation_id_lookup(client):
 
 
 def test_broadcast_task_log_includes_conversation_id(client):
-    """A thin client must be able to tell which chat thread a live task_log
+    """A client must be able to tell which chat thread a live task_log
     line belongs to WITHOUT guessing from whatever conversation happens to
     be open — this is what makes a task's activity stay pinned to the
     conversation it was dispatched from even while another one is on screen."""

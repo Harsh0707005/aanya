@@ -1,4 +1,4 @@
-"""Mirror live agent activity to remote thin-client streams.
+"""Mirror live agent activity to remote client streams (the desktop app).
 
 Local surfaces already print status via ``core._status``, ``ui.print_task_event``,
 and nested ``↳`` sub-status lines. When aanya-server has listeners — an
@@ -241,7 +241,7 @@ def publish_line(text: str, *, task_id: str | None = None) -> None:
     """Convenience: mirror one already-formatted status line.
 
     Includes ``task_id`` on the event when known (explicit arg, or the
-    current thread's run label) so the app / thin clients can route a line to
+    current thread's run label) so the app can route a line to
     the right background-worker pane without re-parsing ANSI status text.
     """
     if not text:

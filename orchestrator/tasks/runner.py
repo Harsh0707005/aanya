@@ -917,7 +917,7 @@ def dispatch(
         except Exception as exc:
             print(f"[tasks] supervisor attach failed: {exc}", file=sys.stderr, flush=True)
     # Attribute this task to any active /ask/stream session on this thread so
-    # the worker's later status lines reach the thin client that spawned it.
+    # the worker's later status lines reach the client that spawned it.
     try:
         from .. import activity
 

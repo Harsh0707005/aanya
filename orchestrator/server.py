@@ -39,7 +39,7 @@ Endpoints:
                              the desktop app's built-in engine plays
     POST /summarize        — full answer text in, short spoken form out.
                              One plain completion. Does not run the agent.
-    POST /device/register — thin-client registers its reverse-tunnel bridge
+    POST /device/register — the desktop app's SSH bridge registers its tunnel
     POST /device/heartbeat — keep the device marked live (~every 20s)
     GET  /device/list     — currently connected devices
     POST /webhook/github  — GitHub push webhook (HMAC auth, no bearer token)
@@ -124,7 +124,7 @@ _AUTH_LOCKOUT_SECONDS = 900
 def _auth_lockout_enabled() -> bool:
     """Whether the auth-failure lockout is on. Read from `AANYA_AUTH_LOCKOUT`
     at CALL time (so it can be flipped without a reload); default OFF. Truthy
-    values match device_bridge's `_truthy_env`: 1/true/yes/on."""
+    values: 1/true/yes/on."""
     return (os.environ.get("AANYA_AUTH_LOCKOUT") or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
@@ -1212,7 +1212,7 @@ def summarize_for_speech(payload: SummarizeRequest) -> SummarizeResponse:
 
 # How long after the answer we keep the SSE connection open so background
 # tasks spawned by this request can still stream their progress. Bounded so
-# a stuck worker can't pin a client forever; the thin client also returns as
+# a stuck worker can't pin a client forever; the client also returns as
 # soon as it sees the answer event and keeps reading in the background.
 _STREAM_TAIL_SECONDS = 2700  # 45 min — same order as reload max_defer
 
@@ -3047,19 +3047,6 @@ def main() -> None:
     from dotenv import load_dotenv
 
     load_dotenv()
-
-    # AANYA_MODE selects thin-client behavior on client machines (see
-    # remote_client.py); this process
-    # is the brain those clients talk to, so it always runs core.run() itself
-    # regardless of AANYA_MODE. Just flag the likely-a-mistake case.
-    if os.environ.get("AANYA_MODE", "local").strip().lower() == "server":
-        print(
-            "[server] note: AANYA_MODE=server has no effect on aanya-server itself "
-            "— it always runs the real brain here. That setting is for client "
-            "machines that should "
-            "talk to a remote server instead.",
-            file=sys.stderr,
-        )
 
     if not _expected_token():
         print(
