@@ -1,11 +1,10 @@
-"""Tests for the voice event bus and the HUD's availability gating.
+"""Tests for the voice event bus and the voice loop's shared control flags
+(mute, skip, typed input, barge-in).
 
-The bus is what lets an on-screen HUD exist without disturbing the terminal, so
-the properties that matter most are the negative ones: costs nothing when
-nobody is listening, and a broken renderer can never take the voice loop down.
-
-The AppKit panel itself isn't unit-tested here — it needs a window server, so
-it's verified by launching it for real (see the commit for what was checked).
+The bus lets another surface (the desktop notch, via the relay) follow the
+voice loop, so the properties that matter most are the negative ones: costs
+nothing when nobody is listening, and a broken subscriber can never take the
+voice loop down.
 """
 
 import sys
@@ -92,104 +91,6 @@ def test_audio_publishes_levels_for_the_waveform():
 
     src = inspect.getsource(audio.record_utterance)
     assert 'events.publish("level"' in src
-
-
-# ---------------- HUD gating ----------------
-
-def test_hud_unavailable_off_macos(monkeypatch):
-    import importlib
-
-    monkeypatch.setattr(sys, "platform", "linux")
-    import orchestrator.hud as hud
-
-    importlib.reload(hud)
-    ok, reason = hud.available()
-    assert ok is False and "macOS" in reason
-    importlib.reload(hud)  # restore for other tests
-
-
-def test_hud_opt_out_via_env(monkeypatch):
-    import orchestrator.voice_cli as vc
-
-    for value in ("0", "false", "no", "off", "OFF"):
-        monkeypatch.setenv("AANYA_HUD", value)
-        assert vc._hud_wanted() is False, value
-
-    monkeypatch.delenv("AANYA_HUD", raising=False)
-    assert vc._hud_wanted() is True  # default on where it can work
-
-
-def test_server_and_cli_do_not_import_the_gui():
-    """The Linux server must never pull in AppKit — it isn't installable there."""
-    import orchestrator.cli  # noqa: F401
-    import orchestrator.server  # noqa: F401
-
-    assert not any(m.startswith("orchestrator.hud.panel") for m in sys.modules)
-
-
-# ---------------- scrolling waveform ----------------
-# The Voice Memos look: each bar is one moment's loudness, newest at the RIGHT,
-# history travelling LEFT, mirrored about the centre line.
-
-def _wave():
-    """A WaveView without a window server — only the pure list logic is used."""
-    from orchestrator.hud import panel
-
-    view = panel.WaveView.alloc().initWithFrame_(panel.NSMakeRect(0, 0, 300, 34))
-    view._active = True
-    return view, panel
-
-
-def test_new_sample_enters_at_the_right():
-    view, panel = _wave()
-    for _ in range(panel._WAVE_BARS):
-        view.pushLevel_(0.0)
-    view.pushLevel_(9000.0)
-    peak = max(range(len(view._levels)), key=lambda i: view._levels[i])
-    assert peak == len(view._levels) - 1
-
-
-def test_history_scrolls_leftwards():
-    view, panel = _wave()
-    for _ in range(panel._WAVE_BARS):
-        view.pushLevel_(0.0)
-    view.pushLevel_(9000.0)
-    before = max(range(len(view._levels)), key=lambda i: view._levels[i])
-    for _ in range(3):
-        view.pushLevel_(0.0)
-    after = max(range(len(view._levels)), key=lambda i: view._levels[i])
-    assert after == before - 3, "the loud slice must travel left as time passes"
-
-
-def test_history_length_is_fixed():
-    view, panel = _wave()
-    for _ in range(panel._WAVE_BARS * 3):
-        view.pushLevel_(1000.0)
-    assert len(view._levels) == panel._WAVE_BARS
-
-
-def test_auto_gain_makes_quiet_and_loud_speech_both_visible():
-    """Self-calibrating, so it doesn't depend on a full-scale constant that
-    would be wrong on a different mic."""
-    from orchestrator.hud import panel
-
-    quiet, _ = _wave()
-    for _ in range(40):
-        quiet.pushLevel_(400.0)
-    loud, _ = _wave()
-    for _ in range(40):
-        loud.pushLevel_(9000.0)
-    # Both settle into a usable part of the range rather than one being flat.
-    assert quiet._levels[-1] > 0.4
-    assert loud._levels[-1] > 0.4
-
-
-def test_going_inactive_clears_the_trace():
-    view, _ = _wave()
-    for _ in range(10):
-        view.pushLevel_(5000.0)
-    view.setActive_(False)
-    assert max(view._levels) == 0.0
 
 
 def test_level_events_carry_amplitude_not_spectrum():
@@ -419,51 +320,6 @@ def test_record_utterance_skips_entirely_when_already_muted(monkeypatch):
         audio.muted.clear()
 
 
-def test_hud_idle_fade_respects_muted_pill():
-    """While muted, finishing an idle fade must not order the panel out."""
-    import inspect
-
-    from orchestrator.hud import panel
-
-    src = inspect.getsource(panel.HudPanel._finish_idle_fade)
-    assert "_muted()" in src and "set_compact(True)" in src
-    assert "_apply_alpha(0.0)" in src  # unmuted path still hides
-
-
-def test_pill_drag_threshold_ignores_small_jitter():
-    """A few px of mouse travel must stay a click; further travel is a drag."""
-    from orchestrator.hud import panel
-
-    assert not panel._movement_is_drag(0, 0)
-    assert not panel._movement_is_drag(2, 2)  # ~2.8 < 4px threshold
-    assert panel._movement_is_drag(4, 0)
-    assert panel._movement_is_drag(0, 4)
-    assert panel._movement_is_drag(3, 3)  # ~4.24
-
-
-def test_hud_pill_click_waits_for_mouse_up_not_mouse_down():
-    """Dragging must never unmute: pill unmute is deferred past the threshold.
-
-    PyObjC turns NSView methods into selectors, so inspect.getsource on the
-    bound method fails — read the module text instead (same pattern as other
-    HUD structural checks that can't instantiate AppKit in CI).
-    """
-    import inspect
-
-    from orchestrator.hud import panel
-
-    src = inspect.getsource(panel)
-    # Mic press starts a gesture; unmute only runs after mouseUp if not dragged.
-    assert 'begin_pill_gesture(event, "unmute")' in src
-    assert 'action == "unmute"' in src and "pill_clicked()" in src
-    assert 'g["dragging"]' in src
-    assert "_pill_origin" in src and "_PILL_GRAB" in src
-    # Immediate unmute on mouseDown would be the old bug — the pill branch
-    # must route through the gesture, not call pill_clicked inline.
-    pill_down = src.split("class ControlButton")[1].split("def drawRect_")[0]
-    assert "pill_clicked" not in pill_down
-
-
 # ---------------- barge-in master toggle (default OFF) ----------------
 
 def test_barge_in_disabled_by_default():
@@ -563,23 +419,6 @@ def test_speak_locked_skips_monitor_when_barge_in_disabled():
 
 
 # ---------------- HUD skip-speaking button + file trigger ----------------
-
-def test_hud_skip_button_uses_shared_stop_playback():
-    """Skip must call tts.stop_playback — the same path barge-in uses — and
-    suppress re-show until speaking clears (avoids a one-tick flash)."""
-    import inspect
-
-    from orchestrator.hud import panel
-
-    src = inspect.getsource(panel)
-    assert 'kind == "skip"' in src or '_kind == "skip"' in src
-    assert "skip_speech" in src
-    assert "tts.stop_playback()" in src
-    assert "_skip_suppressed" in src
-    assert "self._skip_timer" in src  # timer must be retained on self
-    # Hidden in compact / pill mode.
-    skip_compact = src[src.index("def set_compact") : src.index("def toggle_compact")]
-    assert "_skip_btn.setHidden_(True)" in skip_compact
 
 
 def test_loop_skip_watcher_mirrors_snip_and_stops_playback():
@@ -759,56 +598,6 @@ def test_wait_while_muted_yields_to_keyboard_input():
     audio.keyboard_input.clear()
 
 
-def test_hud_keyboard_button_wires_shared_flag_and_submit():
-    """HUD must toggle audio.keyboard_input and submit via the shared helper."""
-    import inspect
-
-    from orchestrator.hud import panel
-
-    src = inspect.getsource(panel)
-    assert 'kind == "keyboard"' in src or '_kind == "keyboard"' in src
-    assert "toggle_keyboard_input" in src
-    assert "submit_keyboard_input" in src
-    assert "cancel_keyboard_input" in src
-    assert "audio.keyboard_input.set()" in src
-    assert "audio.submit_typed_command" in src
-    assert "audio.cancel_keyboard_input" in src
-    assert "_draw_keyboard_icon" in src
-    # Bottom-right placement (footer y ≈ _PAD).
-    assert "_kb_btn" in src and "_kb_field" in src
-    # Hidden in compact / pill mode.
-    compact = src[src.index("def set_compact") : src.index("def toggle_compact")]
-    assert "_kb_btn.setHidden_(compact)" in compact
-    # Auto-focus on icon click (deferred past the button mouse-up).
-    assert "_focus_keyboard_field" in src
-    assert "AppHelper.callAfter(self._focus_keyboard_field)" in src
-    assert "makeFirstResponder_(self._kb_field)" in src
-    assert "selectText_(None)" in src
-    # Borderless NSPanel must allow key status or focus silently fails.
-    assert "canBecomeKeyWindow" in src
-    assert "KeyableHudPanel" in src
-    # Accessory policy has no Edit menu — Cmd+V must be wired on the field.
-    assert "KeyboardInputField" in src
-    assert "performKeyEquivalent_" in src
-    assert '"paste:"' in src or "'paste:'" in src
-    # Clicks must re-key the accessory panel and not start a window drag
-    # (movable-by-background + bezel-less field otherwise eats refocus /
-    # click-to-caret). Chrome dragging is handed off in PanelView while
-    # keyboard mode disables movableByWindowBackground.
-    assert "acceptsFirstMouse_" in src
-    assert "mouseDownCanMoveWindow" in src
-    assert "performWindowDragWithEvent_" in src
-    assert "setMovableByWindowBackground_(False)" in src
-    # Minimal field chrome — not a boxed bezel.
-    assert "setBezeled_(False)" in src
-    assert "setBordered_(False)" in src
-    assert "setDrawsBackground_(False)" in src
-    assert "setFocusRingType_(_FOCUS_RING_NONE)" in src
-    # Typed text still joins the same voice-loop path (no separate brain).
-    submit = inspect.getsource(panel.HudPanel.submit_keyboard_input)
-    assert "audio.submit_typed_command" in submit
-
-
 def test_detectors_abort_listen_when_keyboard_input():
     """Same mid-listen abort as mute — idle is spent inside listen_for_command."""
     import inspect
@@ -826,95 +615,3 @@ def test_detectors_abort_listen_when_keyboard_input():
         )
 
 
-def test_hud_browser_projection_is_true_16x9_pip():
-    """Projection thumbnail must be a real, correctly-shaped PiP that reserves
-    transcript space and never shows black letterbox bars.
-
-    Guards the regressions that made the live HUD look broken across several
-    fix commits: stretched JPEG scaling, a full-width squat frame, a
-    height-sizable scroll view that could redraw under the thumbnail,
-    right-alignment instead of centering, and a hardcoded 16:9 box height
-    that letterboxed real captured frames whose actual aspect ratio differs.
-    """
-    import inspect
-
-    from AppKit import NSImageScaleAxesIndependently, NSImageScaleProportionallyUpOrDown
-
-    from orchestrator.hud import panel
-
-    # `_PROJ_H` is only the FALLBACK used before frame 1 — still 16:9 at the
-    # fixed width, but the real box height now tracks each frame's actual
-    # aspect ratio (see below) instead of assuming this forever.
-    assert panel._PROJ_W > 0
-    assert abs(panel._PROJ_H / panel._PROJ_W - 9.0 / 16.0) < 1e-9
-    assert panel._PROJ_W < panel._PANEL_W - 2 * panel._PAD  # not full-width
-    assert panel._PROJ_H_MIN < panel._PROJ_H < panel._PROJ_H_MAX  # fallback is sane
-
-    # Horizontally centered in the panel, not right-aligned.
-    assert panel._PROJ_X == (panel._PANEL_W - panel._PROJ_W) / 2.0
-    assert 0 <= panel._PROJ_X <= panel._PANEL_W - panel._PROJ_W
-
-    # Must letterbox-fit, never stretch-to-fill (AxesIndependently was the bug) —
-    # safe now that the box is sized to the frame's own ratio, so fit and fill
-    # produce the same result and there is nothing left to letterbox.
-    assert panel._IMAGE_SCALE_PROPORTIONAL == NSImageScaleProportionallyUpOrDown
-    assert panel._IMAGE_SCALE_PROPORTIONAL != NSImageScaleAxesIndependently
-
-    resize = inspect.getsource(panel.HudPanel._resize_to_fit)
-    assert "self._proj_h" in resize  # dynamic height, not a fixed constant
-    assert "_FOOTER_H + proj_h" in resize  # scroll raised above the PiP band
-    assert "animate" in resize
-
-    apply = inspect.getsource(panel.HudPanel._apply_projection)
-    # Reserve space before the thumbnail is shown on first frame.
-    assert "animate=False" in apply
-    # Adopts the real frame's aspect ratio rather than trusting a fixed one.
-    assert "natural_height" in apply
-    assert "self._proj_h = natural_h" in apply
-
-    build = inspect.getsource(panel.HudPanel._build)
-    # Manual layout only — AppKit must not expand the scroll into the PiP band.
-    assert "self._scroll.setAutoresizingMask_(0)" in build
-    assert "self._proj_view.setAutoresizingMask_(0)" in build
-    assert "_PROJ_X" in build  # centered placement, not _PANEL_W - _PAD - _PROJ_W
-
-    view_src = inspect.getsource(panel.BrowserProjectionView)
-    assert "setImageScaling_(_IMAGE_SCALE_PROPORTIONAL)" in view_src
-    assert "_layout_subviews" in view_src
-    assert "_label_bg" in view_src  # overlay bar, not a cramped external strip
-    assert "_compute_natural_height" in view_src
-
-
-def test_hud_browser_projection_natural_height_matches_real_aspect_ratio():
-    """The box height computed for a captured frame must match that frame's
-    OWN pixel aspect ratio at the fixed width — not the 16:9 fallback — so a
-    browser window shaped differently than 16:9 never letterboxes."""
-    from AppKit import NSBitmapImageFileTypeJPEG, NSBitmapImageRep, NSMakeRect
-
-    from orchestrator.hud.panel import (
-        _PROJ_H_MAX,
-        _PROJ_H_MIN,
-        _PROJ_W,
-        BrowserProjectionView,
-    )
-
-    view = BrowserProjectionView.alloc().initWithFrame_(NSMakeRect(0, 0, _PROJ_W, 100))
-    assert view.natural_height is None  # nothing seen yet
-
-    # Build a real, tiny JPEG at a DELIBERATELY non-16:9 ratio (4:3) via
-    # AppKit itself (no extra dependency) so a regression back to a
-    # hardcoded 16:9 box would be caught.
-    w, h = 400, 300
-    rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
-        None, w, h, 8, 3, False, False, "NSCalibratedRGBColorSpace", 0, 0
-    )
-    jpeg_data = rep.representationUsingType_properties_(NSBitmapImageFileTypeJPEG, {})
-    jpeg_bytes = bytes(jpeg_data)
-    assert jpeg_bytes[:2] == b"\xff\xd8"  # real JPEG, not a placeholder
-
-    view.setJpeg_url_(jpeg_bytes, "https://example.com")
-
-    assert view.natural_height is not None
-    expected = _PROJ_W * h / w  # 4:3, not 16:9
-    assert abs(view.natural_height - expected) < 1.0
-    assert _PROJ_H_MIN <= view.natural_height <= _PROJ_H_MAX

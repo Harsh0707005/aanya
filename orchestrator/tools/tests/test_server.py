@@ -248,13 +248,6 @@ def test_agent_error_becomes_500_not_a_crash(client, monkeypatch):
     assert r.status_code == 500 and "model exploded" in r.json()["error"]
 
 
-def test_ui_is_served_without_embedding_the_token(client):
-    c, _ = client
-    html = c.get("/").text
-    assert "<title>aanya" in html
-    assert TOKEN not in html  # token is entered client-side, never served
-
-
 # ---------------------------------------------------------------------
 # AANYA_AUTH_LOCKOUT — default OFF. These pin that default so the lockout
 # can't be silently re-enabled (see docs/auth_lockout.md).

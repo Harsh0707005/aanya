@@ -58,7 +58,7 @@ Work on a remote server is the common case of this. Give the box's identity (acc
 
 ## The task `title` is invisible to the worker — put every real instruction in `request`
 
-The worker never sees `title`. It is a display label for the registry and the terminal/HUD banners (`▶ [t2] started — <title>`) — the worker's own prompt is built from `request` alone. Naming a task "Cursor: implement the toggle" communicates nothing to the worker about using `cursor_agent`; it just looks that way to you and the user.
+The worker never sees `title`. It is a display label for the registry and the terminal and desktop-app banners (`▶ [t2] started — <title>`) — the worker's own prompt is built from `request` alone. Naming a task "Cursor: implement the toggle" communicates nothing to the worker about using `cursor_agent`; it just looks that way to you and the user.
 
 This has caused a real failure: a task titled "Cursor: implement local/server toggle" was dispatched right after the user said "finish that with cursor," but the `request` body never said which agent to use, so the worker fell back to the general default rule and picked `claude_code` instead — the title's intent never reached it. A later dispatch worked correctly only because its `request` text happened to mention "Cursor" while describing prior context, not because of the title.
 

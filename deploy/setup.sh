@@ -397,15 +397,6 @@ fi
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 log "Application code in place."
 
-# Build the Next.js static export served by FastAPI. Node is guaranteed by
-# Step 4, and npm ci keeps production assets reproducible on every deploy.
-log "Building Next.js PWA static export"
-if [[ -f "$APP_DIR/web/package.json" ]]; then
-    sudo -u "$APP_USER" -H bash -c "cd '$APP_DIR/web' && npm ci && npm run build"
-else
-    warn "No web/package.json found — FastAPI will serve the legacy client/ shell."
-fi
-
 # ---------------------------------------------------------------------------
 # Step 5 — Postgres: ensure service is up, role + database exist
 # ---------------------------------------------------------------------------

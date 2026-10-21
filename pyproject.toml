@@ -19,13 +19,12 @@ dependencies = [
     "requests>=2.31",
     "fpdf2>=2.7",  # simple text->PDF for make_file (notes/docs over WhatsApp)
     "mcp>=2.0",  # stdio client for MCP servers (orchestrator/mcp_client.py) — browser tools via Playwright MCP
-    "websockets>=12.0",  # CDP screencast client for HUD live browser projection (orchestrator/browser/projector.py)
+    "websockets>=12.0",  # CDP client for reading the automation browser's session cookies (tools/browser_mcp.py)
     "PyNaCl>=1.5",
     "responses>=0.25",
     "cryptography>=42.0",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
-    "textual>=0.86",
     "python-multipart>=0.0.9",
     "pypdf>=5.0",
     "Pillow>=10.0",  # image ops for CAPTCHA solving (orchestrator/captcha/imageops.py) and other tools
@@ -42,31 +41,23 @@ dependencies = [
 # Only needed to (re)train the custom "aanya" wake-word model — not for
 # day-to-day use of aanya/aanya-voice. Install with: pip install -e .[training]
 training = ["torch>=2.0", "datasets>=2.0", "scipy>=1.10", "soundfile>=0.12", "onnxscript>=0.1"]
-# Floating on-screen HUD for voice mode. macOS-only (PyObjC won't build on
-# Linux), so it is NOT a base dependency — the server deploys without it and
-# voice mode falls back to terminal-only wherever it's absent.
-hud = ["pyobjc-framework-Cocoa>=10.0"]
-# Native macOS desktop control (Accessibility tree + CGEvent input) for the
-# desktop_control tool. macOS-only for the same reason as `hud` — the server
-# deploys to Linux, where these frameworks won't install, and the tool then
-# reports itself unavailable instead of breaking the load.
-desktop = ["pyobjc-framework-Quartz>=12.0", "pyobjc-framework-ApplicationServices>=12.0", "pyobjc-framework-Vision>=12.0"]
+# Native macOS integration: desktop control (Accessibility tree + CGEvent
+# input), screen context (screen_probe), meetings and voice echo-cancel.
+# macOS-only (PyObjC won't build on Linux), so it is NOT a base dependency —
+# the server deploys without it and those tools report themselves unavailable.
+desktop = ["pyobjc-framework-Cocoa>=10.0", "pyobjc-framework-Quartz>=12.0", "pyobjc-framework-ApplicationServices>=12.0", "pyobjc-framework-Vision>=12.0"]
 
 [project.scripts]
-aanya = "orchestrator.cli:main"
-aanya-chat = "orchestrator.text_manager_cli:main"
+aanya-admin = "orchestrator.admin_cli:main"
 aanya-voice = "orchestrator.voice_cli:main"
 aanya-scheduler = "orchestrator.scheduler_cli:main"
 aanya-server = "orchestrator.server:main"
-aanya-autostart = "orchestrator.autostart:main"
 aanya-reload = "orchestrator.reloader:main"
 aanya-record-wakeword = "orchestrator.voice.wakeword_training.record_samples:main"
-aanya-tui = "orchestrator.tui:main"
 aanya-transcribe = "orchestrator.tools.audio_transcribe:main"
 aanya-watchers = "orchestrator.watchers.daemon:main"
 aanya-harvest = "orchestrator.image_harvest.cli:main"
 aanya-desktop = "orchestrator.desktop_launcher:main"
-aanya-notch = "orchestrator.notch_cli:main"
 aanya-humanise = "orchestrator.humanise.cli:main"
 
 [build-system]

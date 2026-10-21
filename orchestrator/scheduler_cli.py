@@ -1,7 +1,7 @@
 """`aanya-scheduler` — the standalone scheduler daemon.
 
 Run this (e.g. at login via launchd, or just in a spare terminal) so scheduled
-tasks fire even when aanya-voice / aanya-chat aren't open. It's safe to run
+tasks fire even when the desktop app and aanya-voice aren't open. It's safe to run
 alongside them — the store's SKIP LOCKED claim guarantees a job fires once.
 """
 

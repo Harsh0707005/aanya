@@ -19,7 +19,7 @@ State file: ``~/.aanya/sync_state.json`` (or ``$AANYA_STATE_DIR/sync_state.json`
 Each side only tracks what IT has received — the protocol is stateless across
 HTTP calls.
 
-CLI: ``aanya sync [--pull|--push|--full]``. Auto-sync hooks are best-effort
+CLI: ``aanya-admin sync [--pull|--push|--full]``. Auto-sync hooks are best-effort
 and never raise into the user flow (disable with ``AANYA_SYNC=0``).
 """
 
@@ -1589,7 +1589,7 @@ def note_first_ask_pull() -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        prog="aanya sync",
+        prog="aanya-admin sync",
         description="Bidirectional incremental sync of long-term Postgres state "
         "with aanya-server (never deletes).",
     )

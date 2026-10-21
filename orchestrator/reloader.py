@@ -6,21 +6,20 @@ It does **not** rewrite any entrypoint — it wraps the normal launch.
 
 Restarts are safe: memory, schedules, exchanges, and workflows live in
 Postgres. Only in-memory background tasks are lost (same as a manual quit).
-HUD chat turns and the active voice session id are snapshotted under
+The active voice session is snapshotted under
 ``~/.aanya/`` and restored when this supervisor respawns the child with
 ``AANYA_IS_RELOAD=1`` — a cold / manual launch still starts fresh.
 
 Usage (auto-reload)::
 
     .venv/bin/aanya-reload aanya-voice
-    .venv/bin/aanya-reload aanya-chat
     .venv/bin/aanya-reload aanya-server
     python -m orchestrator.reloader aanya-scheduler
 
 Normal launch (no reload)::
 
     .venv/bin/aanya-voice
-    .venv/bin/aanya-chat
+    .venv/bin/aanya-server
 """
 
 from __future__ import annotations
@@ -527,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "command",
         nargs="+",
-        help="entrypoint to run, e.g. aanya-voice / aanya-chat / aanya-server",
+        help="entrypoint to run, e.g. aanya-voice / aanya-server",
     )
     parser.add_argument(
         "--watch-root",

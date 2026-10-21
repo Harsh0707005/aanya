@@ -280,21 +280,6 @@ def test_detail_store_unreachable_is_200_degraded(client):
     assert "db down" in body["note"]
 
 
-def test_monitors_route_wins_over_the_static_mount(client):
-    """A route registered after the PwaStaticFiles mount at "/" would be
-    swallowed by it (the mount serves index.html for anything unmatched), so
-    this pins that /monitors is JSON and not the PWA shell."""
-    api, srv = client
-    _fake_snapshot(srv)
-    srv._watcher_daemon_alive = lambda: True
-
-    r = api.get("/monitors", headers=GOOD)
-    assert r.headers["content-type"].startswith("application/json")
-    assert "<!DOCTYPE html" not in r.text
-    # ...and the static mount is still doing its own job.
-    assert api.get("/").status_code == 200
-
-
 # ----------------------------------------------------------- derivation
 
 def test_found_prefers_an_explicit_payload_signal(client):

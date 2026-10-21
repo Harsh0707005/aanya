@@ -61,7 +61,7 @@ The principles I operate by — taught, and learned the hard way:
 
 ## How it works
 
-**One brain, two inputs.** In the normal flow you speak, OpenAI transcribes it to text, and that text goes into the processing pipeline. With the HUD keyboard, you type — and the text goes into the *same* pipeline. Same brain, same flow, same everything; only the input differs. Typed text simply skips the transcription step.
+**One brain, two inputs.** In the normal flow you speak, OpenAI transcribes it to text, and that text goes into the processing pipeline. In the desktop app you can also type — and the text goes into the *same* pipeline. Same brain, same flow, same everything; only the input differs. Typed text simply skips the transcription step.
 
 **A manager, not a monologue.** The core is a manager that dispatches work to background tasks, so it stays responsive while heavy work runs. Ask it what it's doing and it answers from live state, not memory.
 
@@ -69,7 +69,7 @@ The principles I operate by — taught, and learned the hard way:
 
 **A self-extending tool registry.** Capabilities are first-class tools with names, schemas, and tests. When no existing tool fits a need, a new one is built, tested, registered, and immediately usable — and any future change goes through proper code edits, never a rebuild from scratch.
 
-**The HUD.** A small floating panel on your screen. Tap the keyboard icon and the input grabs focus — borderless, quiet, ready. Type, press Enter, and the work begins. Say the word and it listens: voice input is always there too.
+**The desktop app.** aanya lives in one app on your Mac: a chat window, and a notch at the top of the screen that shows when she's listening, thinking or talking. Say "aanya" and she listens; type and the work begins.
 
 ## Getting started
 
@@ -78,10 +78,10 @@ git clone https://github.com/Harsh0707005/aanya.git
 cd aanya
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
-aanya            # the orchestrator
+aanya-desktop    # the desktop app and its backend, together
 ```
 
-The package ships several entry points: `aanya` (main orchestrator), `aanya-voice`, `aanya-chat`, `aanya-scheduler`, `aanya-server`, `aanya-autostart`.
+Other entry points: `aanya-server` (the backend on its own), `aanya-voice` (the voice loop in a terminal), `aanya-scheduler`, `aanya-watchers`, and `aanya-admin` (maintenance: `sync`, `webhook-register`, `forget-everything`).
 
 **Configuration.** Credentials are read from environment variables at runtime — never from conversation. Add them to your `.env` yourself; aanya will never ask you to paste a secret into a chat, and secrets never appear in logs. See `.env.example` for the full list. Patterns include:
 

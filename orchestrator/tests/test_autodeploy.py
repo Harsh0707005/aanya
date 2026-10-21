@@ -169,16 +169,18 @@ def test_deploy_script_content(tmp_path):
     assert str(q._marker_path) in script
     assert "rm -f" in script
     assert "secret" not in script.lower()
-    # Next.js PWA must rebuild after pull so FastAPI's web/out mount stays fresh.
+    # The public website must rebuild after pull (its out/ isn't in git).
     assert "npm ci" in script and "npm run build" in script
-    assert 'cd "$REPO/web"' in script
+    assert 'cd "$REPO/website"' in script
+    # The web app is gone; nothing should try to build it.
+    assert 'cd "$REPO/web"' not in script
     # Python deps must be re-synced after pull, or a commit that adds/changes
     # a dependency leaves the service crash-looping with no recovery.
     assert '"$REPO/.venv/bin/pip" install -e "$REPO" -q' in script
     assert "syncing python deps" in script
     assert "deps synced" in script
     assert "dep sync failed" in script
-    # Guards on the venv actually existing, mirroring the web-build guard.
+    # Guards on the venv actually existing, mirroring the website-build guard.
     assert '[ -x "$REPO/.venv/bin/pip" ]' in script
     assert "skipping dep sync" in script
     # A dep-sync failure must fail the round (leave the marker, exit nonzero)
@@ -199,17 +201,16 @@ def test_deploy_script_content(tmp_path):
     assert "exit 1" in import_fail_block
 
 
-def test_deploy_script_dep_sync_runs_before_web_build(tmp_path):
+def test_deploy_script_dep_sync_runs_before_website_build(tmp_path):
     q = _queue(tmp_path)
     script = q._deploy_script()
     # Dep sync must come immediately after a successful pull and BEFORE the
-    # web build block — a web-build failure exits the round early, and the
-    # app being importable must not be skipped just because the PWA static
-    # export failed to rebuild (this is the exact production outage the dep
-    # sync was added to prevent).
+    # website build — the app being importable must never wait on, or be
+    # skipped by, a static-site build (a missing dep after a pull is the exact
+    # production outage the dep sync was added to prevent).
     pull_idx = script.index("pull --ff-only")
     dep_sync_idx = script.index("syncing python deps")
-    web_build_idx = script.index("building web/")
+    web_build_idx = script.index("building website/")
     marker_cleared_idx = script.index('rm -f "$MARKER"')
     assert pull_idx < dep_sync_idx < web_build_idx < marker_cleared_idx
 
@@ -218,7 +219,7 @@ def test_deploy_script_lock_taken_before_round_loop(tmp_path):
     q = _queue(tmp_path)
     script = q._deploy_script()
     # The lock must be acquired once, up front, after the "nothing to
-    # deploy" short-circuit but before any round (pull/dep-sync/web-build)
+    # deploy" short-circuit but before any round (pull/dep-sync/website-build)
     # work — never per-round, and never before checking there's even
     # something pending.
     no_marker_idx = script.index("no marker; nothing to deploy")

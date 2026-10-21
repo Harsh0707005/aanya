@@ -84,7 +84,6 @@ from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from starlette.websockets import WebSocketDisconnect
 from pydantic import BaseModel, Field, model_validator
 
@@ -228,13 +227,6 @@ def _git_commit() -> str | None:
 
 
 _git_commit._cache = None
-
-class PwaStaticFiles(StarletteStaticFiles):
-    """StaticFiles — cache headers applied globally by middleware."""
-
-    async def get_response(self, path: str, scope):
-        return await super().get_response(path, scope)
-
 
 def _client_ip(request: Request) -> str:
     """Caller's IP. Honours X-Forwarded-For because this runs behind a reverse
@@ -1902,11 +1894,6 @@ def _public_input(row: dict) -> dict:
 # `manager()` here would start a second copy inside the server. The daemon's
 # HTTP routes are those methods. A scheduled monitor has no live thread —
 # `enabled` on the schedules row is the whole switch, and `cancel` deletes it.
-#
-# Registered HERE, before the PwaStaticFiles mount at the bottom of this
-# module: that mount serves the PWA at "/" and swallows any unmatched path,
-# so a route registered after it would never be reached. Starlette matches in
-# registration order, so these win.
 
 _MONITORS_DEFAULT_EVENTS = 50
 _MONITORS_MAX_EVENTS = 200
@@ -3053,29 +3040,6 @@ def _http_exception_handler(request: Request, exc: HTTPException) -> JSONRespons
     return JSONResponse(
         status_code=exc.status_code, content={"error": exc.detail}, headers=exc.headers
     )
-
-
-# The PWA client (Next.js static export when available; legacy client/
-# otherwise). It contains the chat UI, manifest, service worker, and icons.
-# Mounted LAST and deliberately unauthenticated: this is the same trade-off
-# web_ui.py's page made before it — the served files contain no secrets (the
-# API token lives only in the browser's localStorage, entered by the user),
-# so there's nothing here worth gating behind auth, and gating it would break
-# installability (a browser needs the manifest/icons reachable to offer
-# "Add to Home Screen"). Every *route* under this path (/ask, /conversations,
-# /transcribe, /tasks, /ws, /schedules, /device, /sync, /health, /webhook)
-# is still fully authenticated above — this only serves static files, and
-# FastAPI matches those specific routes first since they were registered
-# earlier in this module.
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_NEXT_EXPORT_DIR = _REPO_ROOT / "web" / "out"
-_CLIENT_DIR = (
-    _NEXT_EXPORT_DIR
-    if (_NEXT_EXPORT_DIR / "index.html").is_file()
-    else _REPO_ROOT / "client"
-)
-if _CLIENT_DIR.is_dir():
-    app.mount("/", PwaStaticFiles(directory=str(_CLIENT_DIR), html=True), name="pwa")
 
 
 def main() -> None:
