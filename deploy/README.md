@@ -208,7 +208,7 @@ token like a root password:
 ## Thin client from a Mac (optional)
 
 Once `aanya-server` is up, a local Mac can keep its own surfaces
-(the desktop app, or `aanya-voice` — wake word, STT/TTS)
+(the desktop app — wake word, STT/TTS)
 and send only the "thinking" step to the remote brain. In that Mac's `.env`:
 
 ```bash

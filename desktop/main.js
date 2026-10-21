@@ -41,7 +41,7 @@ const { createBrowserTools } = require('./lib/device-browser');
 let userBrowser = null; // only used to open aanya's browser for the person
 const walkthroughState = require('./lib/walkthrough-state');
 const { createNotchController } = require('./lib/notch-window');
-const voiceRelay = require('./lib/voice-relay');
+const { voiceAvailability } = require('./lib/wake-onnx');
 
 // Bundled per-version walkthroughs, generated from website/data/release-notes.json
 // by scripts/build-walkthroughs.js. Missing or malformed data degrades to "no
@@ -1142,7 +1142,7 @@ function registerIpc() {
 
   ipcMain.handle('notch:probe', async () => {
     try {
-      return await voiceRelay.probe();
+      return voiceAvailability();
     } catch (err) {
       return {
         available: false,
@@ -1725,16 +1725,6 @@ function settingsForRenderer() {
   return masked;
 }
 
-/**
- * The developer-only Python voice socket (~/.aanya/voice_events.sock) is only
- * watched in a dev checkout, or when explicitly asked for. A packaged app
- * never polls for it and never shows anything about it.
- */
-function voiceRelayWanted() {
-  if (/^(1|true|yes|on)$/i.test(String(process.env.AANYA_VOICE_RELAY || '').trim())) return true;
-  return !app.isPackaged;
-}
-
 /** Lazy notch controller — created once after app is ready. */
 function getNotch() {
   if (!notchController) {
@@ -1742,7 +1732,6 @@ function getNotch() {
       getEnabled: () => !!(settings && settings.voiceNotch),
       isQuitting: () => quitting,
       getAuth: voiceAuth,
-      useRelay: voiceRelayWanted(),
       onMicDenied,
       micAccess: {
         status: () => {

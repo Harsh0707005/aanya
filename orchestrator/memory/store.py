@@ -255,7 +255,7 @@ _schema_lock = threading.Lock()
 # strictly needed once the flag above is in place — that alone removes the
 # race for the overwhelming majority of real traffic, since most connections
 # share one long-running process — but this is the standard, cheap idiom for
-# the residual case: two SEPARATE processes (e.g. aanya-voice and a
+# the residual case: two SEPARATE processes (e.g. aanya-server and a
 # freshly-spawned consolidation subprocess) racing their very first
 # _connect() call against a cold database. Shared across every self-migrating
 # module in this project on purpose — schema DDL is rare and fast, so one

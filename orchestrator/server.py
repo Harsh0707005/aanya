@@ -521,13 +521,13 @@ class AttachmentMeta(BaseModel):
 
 class AskRequest(BaseModel):
     text: str = Field(default="", description="What to ask aanya.")
-    # Thin clients (aanya-voice) set this so the remote brain loads the voice
+    # The desktop app sets this for spoken turns so the brain loads the voice
     # system-prompt addendum — brief spoken-style replies. Defaults False so
-    # the phone web UI and plain API callers are unchanged.
+    # typed turns and plain API callers are unchanged.
     voice: bool = False
     # Set by the desktop app once it has created/selected a
     # durable thread via POST /conversations. Optional and additive: callers
-    # that never send it (aanya-voice, aanya-chat's remote mode, curl) behave
+    # that never send it (WhatsApp, curl) behave
     # exactly as before — core.run's own conversation_id default is None.
     conversation_id: str | None = None
     # Uploaded file metadata from POST /upload — injected into the prompt by
@@ -3048,15 +3048,15 @@ def main() -> None:
 
     load_dotenv()
 
-    # AANYA_MODE selects thin-client behavior on the CLIENT surfaces (aanya-voice —
-    # see remote_client.py); this process
+    # AANYA_MODE selects thin-client behavior on client machines (see
+    # remote_client.py); this process
     # is the brain those clients talk to, so it always runs core.run() itself
     # regardless of AANYA_MODE. Just flag the likely-a-mistake case.
     if os.environ.get("AANYA_MODE", "local").strip().lower() == "server":
         print(
             "[server] note: AANYA_MODE=server has no effect on aanya-server itself "
             "— it always runs the real brain here. That setting is for client "
-            "surfaces (aanya-voice) that should "
+            "machines that should "
             "talk to a remote server instead.",
             file=sys.stderr,
         )

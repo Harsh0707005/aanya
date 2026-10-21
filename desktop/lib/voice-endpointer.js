@@ -1,7 +1,9 @@
 'use strict';
 
 /**
- * Faithful port of orchestrator/voice/audio.py's `_Endpointer` + `_looks_like_speech`.
+ * Faithful port of the original Python `_Endpointer` + `_looks_like_speech`
+ * (orchestrator/voice/audio.py, since removed; scripts/fixtures/
+ * endpointer-reference.json holds its decisions for the parity test).
  * Adaptive statistical logic — small numeric differences vs Python are OK;
  * do not simplify the gates away.
  */

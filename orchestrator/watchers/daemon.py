@@ -3,8 +3,7 @@ ONLY, never exposed beyond this machine. It owns the live watcher threads
 (orchestrator/watchers/manager.py) and is the thing orchestrator/tools/
 watchers.py's `manage_watchers` tool talks to over plain HTTP.
 
-Why a separate process rather than a thread inside aanya-voice/aanya-chat/
-aanya-server: watcher sources like the browser DOM observer and the web page diff need to keep running even when no
+Why a separate process rather than a thread inside aanya-server: watcher sources like the browser DOM observer and the web page diff need to keep running even when no
 interactive aanya session is open — the exact same reasoning `aanya-
 scheduler` already exists for as its own standalone process alongside the
 in-process schedules/runner.py thread (see orchestrator/scheduler_cli.py).
@@ -28,10 +27,8 @@ create ~/Library/LaunchAgents/com.aanya.watchers.plist with a
 ProgramArguments of [<venv>/bin/python, -m, orchestrator.watchers.daemon],
 WorkingDirectory set to this repo root (so .env is found), RunAtLoad true,
 KeepAlive true, and StandardOutPath/StandardErrorPath under
-~/Library/Logs/aanya/. `launchctl load` it once. Not written to disk here —
-same reasoning as aanya-autostart's own plist: this is a machine-specific,
-opt-in step for the user to take (see orchestrator/autostart.py for how the
-existing aanya-voice login-item setup builds and installs its own).
+~/Library/Logs/aanya/. `launchctl load` it once. Not written to disk here:
+this is a machine-specific, opt-in step for the user to take.
 """
 
 from __future__ import annotations

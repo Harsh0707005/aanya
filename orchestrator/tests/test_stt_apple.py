@@ -4,7 +4,7 @@ import wave
 
 import pytest
 
-from orchestrator.voice import stt, stt_apple
+from orchestrator.voice import stt_apple
 
 
 def _wav_bytes(seconds=0.2):
@@ -13,49 +13,6 @@ def _wav_bytes(seconds=0.2):
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
         w.writeframes(b"\x00\x00" * int(16000 * seconds))
     return buf.getvalue()
-
-
-def test_default_is_whisper(monkeypatch):
-    monkeypatch.delenv("VOICE_STT_ENGINE", raising=False)
-    assert not stt_apple.enabled()
-    assert stt_apple.transcribe_pcm16(b"\x00\x00" * 100) is None
-
-
-def test_native_mode_skips_openai(monkeypatch):
-    monkeypatch.setenv("VOICE_STT_ENGINE", "apple")
-    monkeypatch.delenv("VOICE_STT_FALLBACK", raising=False)
-    monkeypatch.setattr(stt_apple, "transcribe_pcm16", lambda pcm: "hello from apple")
-    monkeypatch.setattr(stt, "_get_client", lambda: pytest.fail("OpenAI must not be called in native mode"))
-    assert stt.transcribe_pcm16(b"\x01\x00" * 1600) == "hello from apple"
-
-
-def test_native_failure_is_nothing_said_not_openai(monkeypatch):
-    monkeypatch.setenv("VOICE_STT_ENGINE", "apple")
-    monkeypatch.delenv("VOICE_STT_FALLBACK", raising=False)
-    monkeypatch.setattr(stt_apple, "transcribe_pcm16", lambda pcm: None)
-    monkeypatch.setattr(stt, "_get_client", lambda: pytest.fail("OpenAI must not be called"))
-    assert stt.transcribe_pcm16(b"\x01\x00" * 1600) == ""
-
-
-def test_fallback_flag_allows_whisper(monkeypatch):
-    monkeypatch.setenv("VOICE_STT_ENGINE", "apple")
-    monkeypatch.setenv("VOICE_STT_FALLBACK", "whisper")
-    monkeypatch.setattr(stt_apple, "transcribe_pcm16", lambda pcm: None)
-    called = {}
-
-    class _Res:
-        text = "from whisper"; segments = []
-
-    class _Client:
-        class audio:
-            class transcriptions:
-                @staticmethod
-                def create(**kw):
-                    called["yes"] = True
-                    return _Res()
-
-    monkeypatch.setattr(stt, "_get_client", lambda: _Client())
-    assert stt.transcribe_pcm16(b"\x01\x00" * 1600) == "from whisper" and called
 
 
 def test_non_wav_is_not_handled_natively(monkeypatch):
@@ -94,28 +51,6 @@ def test_real_engine_hears_speech(monkeypatch, tmp_path):
     if text is None:
         pytest.skip("Apple speech helper unavailable here")
     assert "time" in text.lower()
-
-
-def test_stage_lines_name_engine_and_time(monkeypatch, capsys):
-    monkeypatch.setenv("VOICE_STT_ENGINE", "apple")
-    monkeypatch.setattr(stt_apple, "transcribe_pcm16", lambda pcm: "hi there")
-    stt.transcribe_pcm16(b"\x01\x00" * 32000)
-    err = capsys.readouterr().err
-    assert "transcription done" in err and "Apple SpeechAnalyzer" in err and "2.0s audio" in err
-
-    monkeypatch.delenv("VOICE_STT_ENGINE")
-
-    class _Res:
-        text = "from whisper"; segments = []
-
-    class _Client:
-        class audio:
-            class transcriptions:
-                create = staticmethod(lambda **kw: _Res())
-
-    monkeypatch.setattr(stt, "_get_client", lambda: _Client())
-    stt.transcribe_pcm16(b"\x01\x00" * 16000)
-    assert "OpenAI whisper-1 (cloud)" in capsys.readouterr().err
 
 
 def test_stage_logs_off_in_production_and_when_disabled(monkeypatch, capsys):

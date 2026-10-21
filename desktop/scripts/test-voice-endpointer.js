@@ -2,29 +2,25 @@
 'use strict';
 
 /**
- * Compare JS Endpointer decisions against Python `_Endpointer` on the same blocks.
+ * Check the JS Endpointer's decisions on a fixed set of blocks against the
+ * reference decisions in fixtures/endpointer-reference.json. That file was
+ * produced by the original Python `_Endpointer` (orchestrator/voice/audio.py,
+ * since removed) that this port was tuned to match; on the day it was
+ * captured the two agreed on 220/220 blocks.
  * Run: node desktop/scripts/test-voice-endpointer.js
- * Skips cleanly when .venv is missing.
  */
 
 const assert = require('assert');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
 const { Endpointer, rms, looksLikeSpeech } = require('../lib/voice-endpointer');
 
-const REPO_ROOT = path.join(__dirname, '..', '..');
-const VENV_PY = path.join(REPO_ROOT, '.venv', 'bin', 'python');
+const REFERENCE = path.join(__dirname, 'fixtures', 'endpointer-reference.json');
 
 let passed = 0;
 function pass(label) {
   console.log(`PASS  ${label}`);
   passed += 1;
-}
-
-function skip(label) {
-  console.log(`SKIP  ${label}`);
 }
 
 /** Synthetic speech-ish + silence blocks (deterministic). */
@@ -67,52 +63,6 @@ function runJs(blocks, speakerLevel) {
   return decisions;
 }
 
-function runPython(blocks, speakerLevel) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aanya-ep-'));
-  const binPath = path.join(tmp, 'blocks.bin');
-  const metaPath = path.join(tmp, 'meta.json');
-  const outPath = path.join(tmp, 'out.json');
-  // Concatenate Int16 blocks
-  const all = Buffer.alloc(blocks.length * 480 * 2);
-  for (let i = 0; i < blocks.length; i++) {
-    Buffer.from(blocks[i].buffer, blocks[i].byteOffset, blocks[i].byteLength)
-      .copy(all, i * 480 * 2);
-  }
-  fs.writeFileSync(binPath, all);
-  fs.writeFileSync(metaPath, JSON.stringify({
-    n_blocks: blocks.length,
-    block_samples: 480,
-    speaker_level: speakerLevel,
-  }));
-
-  const script = `
-import json, sys, numpy as np
-from pathlib import Path
-sys.path.insert(0, ${JSON.stringify(REPO_ROOT)})
-from orchestrator.voice.audio import _Endpointer, _rms
-
-meta = json.loads(Path(${JSON.stringify(metaPath)}).read_text())
-raw = np.fromfile(${JSON.stringify(binPath)}, dtype=np.int16)
-n = meta["n_blocks"]
-bs = meta["block_samples"]
-ep = _Endpointer(30, speaker_level=float(meta["speaker_level"]))
-out = []
-for i in range(n):
-    block = raw[i*bs:(i+1)*bs]
-    out.append(ep.feed(block, _rms(block)))
-Path(${JSON.stringify(outPath)}).write_text(json.dumps(out))
-`;
-  const r = spawnSync(VENV_PY, ['-c', script], {
-    encoding: 'utf8',
-    timeout: 60000,
-    env: { ...process.env, PYTHONPATH: REPO_ROOT },
-  });
-  if (r.status !== 0) {
-    throw new Error(`python endpointer failed: ${r.stderr || r.stdout}`);
-  }
-  return JSON.parse(fs.readFileSync(outPath, 'utf8'));
-}
-
 function main() {
   // Unit: looksLikeSpeech rejects silence / accepts harmonic
   const silence = new Int16Array(480);
@@ -132,13 +82,7 @@ function main() {
   assert.ok(js.includes('keep') || js.includes('stop') || js.includes('waiting'));
   pass(`JS endpointer produced ${js.length} decisions`);
 
-  if (!fs.existsSync(VENV_PY)) {
-    skip('.venv missing — Python parity not run');
-    console.log(`\n${passed} passed`);
-    return;
-  }
-
-  const py = runPython(blocks, 2000);
+  const py = JSON.parse(fs.readFileSync(REFERENCE, 'utf8'));
   assert.strictEqual(py.length, js.length);
   let agree = 0;
   for (let i = 0; i < js.length; i++) {
@@ -148,7 +92,7 @@ function main() {
   console.log(`  agreement ${agree}/${js.length} (${(ratio * 100).toFixed(1)}%)`);
   // Overwhelming majority — spectral float diffs can flip a few edge blocks.
   assert.ok(ratio >= 0.85, `agreement ${ratio} < 0.85`);
-  pass(`JS↔Python endpointer agreement ≥85% (${(ratio * 100).toFixed(1)}%)`);
+  pass(`JS endpointer matches the reference decisions ≥85% (${(ratio * 100).toFixed(1)}%)`);
   console.log(`\n${passed} passed`);
 }
 

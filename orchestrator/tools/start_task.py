@@ -9,7 +9,7 @@ from .registry import register
 # and, for code tasks, edit the same files concurrently. This happened for real:
 # Whisper hallucinated a command out of room noise, and the manager (with the
 # original request still in recent-turn history) re-dispatched an in-flight
-# tool-build as a second task. The transcript filter in voice/stt.py addresses
+# tool-build as a second task. The transcript filter in chat_api.py addresses
 # that cause; this guard is the structural backstop, catching a duplicate
 # whatever the reason (garbled audio, the user repeating themselves, the model
 # losing track of what it already started).

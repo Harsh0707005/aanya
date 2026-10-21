@@ -9,9 +9,6 @@
  * itself is not resized per phase.
  *
  * When enabled, starts the built-in voice engine (mic + wake + brain).
- * The Python socket relay is a developer-only secondary event source for
- * people who also run aanya-voice from the repo (opts.useRelay); packaged
- * builds never start it. The built-in engine is authoritative when running.
  *
  * The engine runs only while signed in (opts.getAuth), and restarts when the
  * token changes so it never talks to the brain as a stale or previous user.
@@ -29,7 +26,6 @@ const {
   BAND_H,
   notchRect,
 } = require('./notch-geometry');
-const { createVoiceRelay } = require('./voice-relay');
 const { createVoiceEngine } = require('./voice-engine');
 const { modelsPresent, wakeModelsDir } = require('./wake-onnx');
 
@@ -80,7 +76,6 @@ function defaultMicAccess() {
  *   isQuitting?: () => boolean,
  *   onStatusChange?: function,
  *   getAuth?: () => ({ signedIn: boolean, token: string, serverUrl: string }),
- *   useRelay?: boolean,
  *   micAccess?: { status: () => string, ask: () => Promise<boolean> },
  *   onMicDenied?: (info: { status: string }) => void,
  *   createEngine?: function,
@@ -93,13 +88,11 @@ function createNotchController(opts = {}) {
   const onStatusChange = typeof opts.onStatusChange === 'function' ? opts.onStatusChange : () => {};
   const startEngine = opts.startEngine !== false;
   const getAuth = typeof opts.getAuth === 'function' ? opts.getAuth : null;
-  const useRelay = opts.useRelay !== false;
   const micAccess = opts.micAccess || defaultMicAccess();
   const onMicDenied = typeof opts.onMicDenied === 'function' ? opts.onMicDenied : () => {};
   const makeEngine = typeof opts.createEngine === 'function' ? opts.createEngine : createVoiceEngine;
 
   let win = null;
-  let relay = null;
   let engine = null;
   let engineState = 'disconnected';
   let engineReason = '';
@@ -265,22 +258,6 @@ function createNotchController(opts = {}) {
     }
   }
 
-  function handleRelayStatus({ state, detail }) {
-    // Built-in engine wins when it is running.
-    if (builtinActive) return;
-    // A missing developer socket is the normal case, not a problem: it only
-    // updates status and never shows the notch. The surface is driven by the
-    // relay's EVENTS, which only arrive while it is genuinely connected.
-    engineState = state || 'disconnected';
-    engineReason = detail || '';
-    sendStatusToSurface();
-    try {
-      onStatusChange(status());
-    } catch {
-      /* ignore */
-    }
-  }
-
   function notifyStatus() {
     sendStatusToSurface();
     try {
@@ -393,20 +370,6 @@ function createNotchController(opts = {}) {
       /* ignore */
     }
     return win;
-  }
-
-  function ensureRelay() {
-    if (relay) return;
-    relay = createVoiceRelay({
-      onEvent: (kind, data) => {
-        // When the built-in engine is active it owns the surface; drop
-        // socket events so two sources don't fight over phases.
-        if (builtinActive) return;
-        handleVoiceEvent(kind, data);
-      },
-      onStatus: handleRelayStatus,
-    });
-    relay.start();
   }
 
   function serial(fn) {
@@ -537,7 +500,6 @@ function createNotchController(opts = {}) {
         hideWindow();
         return;
       }
-      if (useRelay) ensureRelay();
       ensureWindow();
       if (startEngine) {
         // Fire-and-forget — never throw into the app.
@@ -552,12 +514,6 @@ function createNotchController(opts = {}) {
     clearHideTimer();
     try {
       stopEngine().catch(() => {});
-    } catch { /* ignore */ }
-    try {
-      if (relay) {
-        relay.stop();
-        relay = null;
-      }
     } catch { /* ignore */ }
     try {
       if (win && !win.isDestroyed()) {
@@ -576,12 +532,6 @@ function createNotchController(opts = {}) {
       if (!getEnabled()) {
         clearHideTimer();
         try { stopEngine().catch(() => {}); } catch { /* ignore */ }
-        try {
-          if (relay) {
-            relay.stop();
-            relay = null;
-          }
-        } catch { /* ignore */ }
         try {
           if (win && !win.isDestroyed()) {
             win.removeAllListeners();
@@ -644,18 +594,6 @@ function createNotchController(opts = {}) {
         if (!modelsPresent(wakeModelsDir())) {
           eng = 'unavailable';
           reason = reason || 'Wake-word models missing from the app bundle.';
-        }
-      }
-
-      // Prefer relay status only when built-in is not the authority.
-      if (!builtinActive && relay) {
-        const st = relay.status();
-        if (st.state === 'connected') {
-          eng = 'connected';
-          reason = st.detail || reason;
-        } else if (eng !== 'unavailable' && eng !== 'connected' && eng !== 'connecting') {
-          eng = st.state === 'connecting' ? 'connecting' : eng;
-          reason = st.detail || reason;
         }
       }
 

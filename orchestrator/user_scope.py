@@ -220,7 +220,7 @@ def effective_user_id() -> uuid.UUID:
     nothing is bound — e.g. a one-shot CLI run, a background worker thread
     that never re-bound the context, or any store call made outside a
     request at all. This is what keeps every existing non-HTTP entry point
-    (aanya, aanya-voice, aanya-chat, aanya-scheduler, aanya-watchers, ...)
+    (aanya-scheduler, aanya-watchers, ...)
     behaving exactly as it did before this feature existed."""
     return current_user_id() or OWNER_USER_ID
 

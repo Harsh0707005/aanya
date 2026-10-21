@@ -1,10 +1,38 @@
+"""`aanya-record-wakeword [count]` — record yourself saying "aanya" for
+training the wake-word model the desktop app uses (see train.py)."""
+
 import sys
 from pathlib import Path
 
-from ..audio import SAMPLE_RATE, pcm16_to_wav_bytes, record_utterance
+from ..wav import SAMPLE_RATE, pcm16_to_wav_bytes
 
 _DEFAULT_COUNT = 30
 _OUTPUT_DIR = Path(__file__).parent / "positive_samples"
+
+_TAKE_SECONDS = 2.5          # long enough for one "aanya" said after Enter
+_BLOCK = 480                 # 30 ms blocks for trimming
+_PAD_BLOCKS = 5              # keep ~150 ms of quiet either side of the word
+_MIN_RMS = 300.0             # below this the whole take counts as silence
+
+
+def record_utterance() -> bytes:
+    """Record one take and trim the silence around the word. b"" if nothing was said."""
+    import numpy as np
+    import sounddevice as sd
+
+    audio = sd.rec(int(_TAKE_SECONDS * SAMPLE_RATE), samplerate=SAMPLE_RATE,
+                   channels=1, dtype="int16")
+    sd.wait()
+    samples = audio.reshape(-1)
+    blocks = samples[: len(samples) // _BLOCK * _BLOCK].reshape(-1, _BLOCK).astype(np.float64)
+    rms = np.sqrt((blocks ** 2).mean(axis=1))
+    peak = float(rms.max()) if len(rms) else 0.0
+    if peak < _MIN_RMS:
+        return b""
+    loud = np.nonzero(rms >= max(_MIN_RMS, 0.1 * peak))[0]
+    first = max(0, int(loud[0]) - _PAD_BLOCKS)
+    last = min(len(rms), int(loud[-1]) + 1 + _PAD_BLOCKS)
+    return samples[first * _BLOCK : last * _BLOCK].tobytes()
 
 
 def main() -> None:

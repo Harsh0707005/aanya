@@ -197,7 +197,7 @@ def test_crash_loop_guard_backs_off_on_rapid_exits():
 def test_resolve_command_prefers_venv_sibling(tmp_path: Path, monkeypatch):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    script = fake_bin / "aanya-voice"
+    script = fake_bin / "aanya-server"
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o755)
     fake_python = fake_bin / "python"
@@ -205,7 +205,7 @@ def test_resolve_command_prefers_venv_sibling(tmp_path: Path, monkeypatch):
     fake_python.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(fake_python))
 
-    resolved = R._resolve_command(["aanya-voice", "--flag"])
+    resolved = R._resolve_command(["aanya-server", "--flag"])
     assert resolved[0] == str(script)
     assert resolved[1:] == ["--flag"]
 

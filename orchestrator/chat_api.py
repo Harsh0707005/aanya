@@ -63,11 +63,14 @@ _DO_NOT_DISPATCH_AGAIN_RE = re.compile(r"Do NOT dispatch this work again\s*\.?",
 # a runaway client, not a tuned expectation.
 _MAX_AUDIO_BYTES = 20 * 1024 * 1024
 
-# Mirrors voice/stt.py's own calibration (see its module docstring for the
-# measured separation): real speech scores 0.001-0.014, non-speech/silence
-# scores 0.92+. Duplicated rather than imported — this endpoint deliberately
-# does not touch the voice/ package (the always-listening HUD pipeline);
-# it only shares the *idea*, via OpenAI's own per-segment signal.
+# Whisper hallucinates plausible words ("Thank you for watching.") from room
+# noise or silence. Rather than blocklist phrases (endless, and language-
+# specific), use Whisper's OWN per-segment `no_speech_prob` from verbose_json.
+# Measured on this setup:
+#     real speech (incl. 10%-volume, and buried in heavy noise): 0.001 - 0.014
+#     room noise / pure digital silence:                         0.921 - 0.943
+# ~65x separation, so 0.6 sits in a very wide empty band — it cannot plausibly
+# discard real speech, while catching the non-speech hallucinations.
 _NO_SPEECH_THRESHOLD = 0.6
 
 

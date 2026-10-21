@@ -5,7 +5,7 @@ and nested ``↳`` sub-status lines. When aanya-server has listeners — an
 ``/ask/stream`` session and/or authenticated WebSocket clients — those same
 emissions are ALSO forwarded in real time.
 
-Design (mirrors ``voice/events.py``):
+Design:
   - Zero cost when nothing is listening — ``publish`` is a list check + return.
   - A broken/slow subscriber must never break the agent loop.
   - Local-mode printing is unchanged: this module only ADDS a fan-out.

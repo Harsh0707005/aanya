@@ -9,8 +9,7 @@ schedule_task/manage_projects/etc. already use — so aanya handles it
 autonomously with the full tool set, no special-casing anywhere else in the
 agent loop.
 
-Kept as a separate process (not a thread inside aanya-voice/aanya-chat/
-aanya-server) because watchers like the browser DOM
+Kept as a separate process (not a thread inside aanya-server) because watchers like the browser DOM
 observer need to keep running even when no interactive aanya session is
 open — same reasoning `aanya-scheduler` already exists for as its own
 process. This tool module itself stays deliberately light (just `requests`

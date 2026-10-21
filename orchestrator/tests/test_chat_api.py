@@ -553,7 +553,7 @@ def test_ask_passes_conversation_id_through(client, monkeypatch):
 
 
 def test_ask_conversation_id_defaults_to_none(client, monkeypatch):
-    """Existing thin clients (aanya-voice, aanya-chat) never send this field —
+    """Callers that never send this field (WhatsApp, curl) —
     behaviour for them must be byte-identical to before this feature."""
     c, srv = client
     seen = {}

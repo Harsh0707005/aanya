@@ -6,19 +6,16 @@ It does **not** rewrite any entrypoint — it wraps the normal launch.
 
 Restarts are safe: memory, schedules, exchanges, and workflows live in
 Postgres. Only in-memory background tasks are lost (same as a manual quit).
-The active voice session is snapshotted under
-``~/.aanya/`` and restored when this supervisor respawns the child with
-``AANYA_IS_RELOAD=1`` — a cold / manual launch still starts fresh.
+A child respawned by this supervisor gets ``AANYA_IS_RELOAD=1`` so it can
+tell a reload from a cold / manual launch.
 
 Usage (auto-reload)::
 
-    .venv/bin/aanya-reload aanya-voice
     .venv/bin/aanya-reload aanya-server
     python -m orchestrator.reloader aanya-scheduler
 
 Normal launch (no reload)::
 
-    .venv/bin/aanya-voice
     .venv/bin/aanya-server
 """
 
@@ -399,7 +396,7 @@ def run_reloader(
     # crashed. So if the reload-triggered respawn died quickly (a transient
     # import/syntax error — exactly the likely case while actively editing
     # code, which is when reload fires) the retry silently reverted to a
-    # cold start, and reload_session.begin_or_restore() unconditionally
+    # cold start, and a child restoring its session would unconditionally
     # discards the saved HUD/session snapshot on a cold start. The eventual
     # working process therefore came up with no memory of the conversation,
     # even though the restart really was reload-triggered. Never explicitly
@@ -526,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "command",
         nargs="+",
-        help="entrypoint to run, e.g. aanya-voice / aanya-server",
+        help="entrypoint to run, e.g. aanya-server / aanya-scheduler",
     )
     parser.add_argument(
         "--watch-root",

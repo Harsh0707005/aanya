@@ -6,7 +6,7 @@ same paths they already use (``activity.publish``, ``runner._emit``,
 ``TaskRegistry.add_activity``); this module fans those out to every
 authenticated socket.
 
-Design (mirrors ``activity.py`` / ``voice/events.py``):
+Design (mirrors ``activity.py``):
   - Zero cost when nothing is listening — ``broadcast`` is a list check.
   - A broken/slow subscriber must never break the agent loop.
   - Thread-safe: worker threads enqueue via ``call_soon_threadsafe``;

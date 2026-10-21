@@ -2,7 +2,7 @@
 
 Opt-in with ``VOICE_STT_ENGINE=apple`` in .env. Unset or ``whisper`` keeps the
 OpenAI path exactly as it was. When enabled, audio never leaves the machine for
-transcription: ``stt.transcribe_pcm16`` and the server's ``/transcribe`` hand the
+transcription: the server's ``/transcribe`` (and learn mode) hand the
 audio to a small Swift helper (``apple_stt/``) that stays running between calls
 so the speech model is already warm.
 
@@ -201,11 +201,6 @@ def transcribe_wav_bytes(data: bytes) -> str | None:
             os.unlink(path)
         except OSError:
             pass
-
-
-def transcribe_pcm16(pcm: bytes) -> str | None:
-    from .audio import pcm16_to_wav_bytes
-    return transcribe_wav_bytes(pcm16_to_wav_bytes(pcm))
 
 
 def transcribe_segments(wav_path: str, timeout_s: float = 600.0) -> list[dict] | None:

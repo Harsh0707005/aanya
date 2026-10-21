@@ -2,8 +2,9 @@
 from your recordings in wakeword_training/positive_samples/ (see
 record_samples.py) plus openWakeWord's small negative-data samples.
 
-Not needed for day-to-day use of aanya-voice — only run this once (or again
-if you want to retrain with more/better recordings). Needs a few extra
+This is how the desktop app's wake-word model is made. Only run it again to
+retrain with more/better recordings, then copy the result into
+desktop/assets/wake/ (the app reads it from there). Needs a few extra
 packages beyond the base project:
 
     pip install -e .[training]
@@ -254,7 +255,7 @@ def main() -> None:
     example_input = torch.zeros((1, n_frames, embedding_dim))
     torch.onnx.export(model, args=example_input, f=str(_OUTPUT_MODEL))
     print(f"\nSaved trained model to {_OUTPUT_MODEL}")
-    print("aanya-voice will now use it automatically (no PICOVOICE_ACCESS_KEY needed).")
+    print("To use it in the desktop app, copy aanya.onnx and aanya.onnx.data into desktop/assets/wake/.")
 
 
 if __name__ == "__main__":

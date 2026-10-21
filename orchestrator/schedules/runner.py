@@ -2,7 +2,7 @@
 loop (core.run) exactly as if the user had asked, then notify the result.
 
 Runs in two places, safely (the store's SKIP LOCKED claim prevents double-fire):
-  - as a daemon thread inside aanya-voice / aanya-chat (fires while they're up),
+  - as a daemon thread inside aanya-server (fires while it's up),
   - as the standalone `aanya-scheduler` process (fires when nothing else is up).
 """
 
@@ -179,6 +179,6 @@ def run_forever() -> None:
 
 
 def start_background() -> None:
-    """Start the scheduler as a daemon thread (for use inside aanya-voice /
+    """Start the scheduler as a daemon thread (for use inside aanya-server /
     aanya-chat). Idempotent-ish: safe to run alongside the standalone daemon."""
     threading.Thread(target=run_forever, daemon=True).start()

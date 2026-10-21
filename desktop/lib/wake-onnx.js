@@ -2,7 +2,9 @@
 
 /**
  * Wake-word ONNX pipeline — bit-exact port of openwakeword's AudioFeatures
- * front-end + OpenWakeWordDetector from orchestrator/voice/wake.py.
+ * front-end + the OpenWakeWordDetector from the original Python voice loop
+ * (orchestrator/voice/wake.py, since removed). The model is trained by
+ * orchestrator/voice/wakeword_training/.
  *
  * Pipeline (proved delta 0.00e+0 vs Python on 5 real clips):
  *   int16 window (48000) → float32 raw (NO scale)
@@ -553,6 +555,34 @@ function createWakeScorer(opts = {}) {
   };
 }
 
+/**
+ * Can the app's built-in voice engine run on this Mac? Checks that the
+ * wake-word models are in the app bundle and the ONNX runtime loads.
+ * Used by Settings to say whether voice is available.
+ * @returns {{ available: boolean, reason: string }}
+ */
+function voiceAvailability() {
+  try {
+    if (!modelsPresent(wakeModelsDir())) {
+      return { available: false, reason: 'Wake-word models missing from the app bundle.' };
+    }
+    try {
+      require('onnxruntime-node');
+    } catch (err) {
+      return {
+        available: false,
+        reason: `Wake-word runtime unavailable: ${err && err.message ? err.message : err}`,
+      };
+    }
+    return { available: true, reason: 'built-in voice engine' };
+  } catch (err) {
+    return {
+      available: false,
+      reason: err && err.message ? err.message : 'built-in probe failed',
+    };
+  }
+}
+
 module.exports = {
   SAMPLE_RATE,
   WINDOW_SAMPLES,
@@ -578,4 +608,5 @@ module.exports = {
   scoreWindow,
   loadSessions,
   createWakeScorer,
+  voiceAvailability,
 };

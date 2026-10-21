@@ -1,4 +1,4 @@
-"""Thin-client mode: let a local surface (`aanya-voice`) send the
+"""Thin-client mode: let a local client send the
 user's text to a REMOTE `aanya-server` (`orchestrator/server.py`) and just
 render the reply, instead of running `core.run()` on this machine.
 

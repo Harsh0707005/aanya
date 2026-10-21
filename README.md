@@ -81,7 +81,7 @@ pip install -e .
 aanya-desktop    # the desktop app and its backend, together
 ```
 
-Other entry points: `aanya-server` (the backend on its own), `aanya-voice` (the voice loop in a terminal), `aanya-scheduler`, `aanya-watchers`, and `aanya-admin` (maintenance: `sync`, `webhook-register`, `forget-everything`).
+Other entry points: `aanya-server` (the backend on its own), `aanya-scheduler`, `aanya-watchers`, and `aanya-admin` (maintenance: `sync`, `webhook-register`, `forget-everything`).
 
 **Configuration.** Credentials are read from environment variables at runtime — never from conversation. Add them to your `.env` yourself; aanya will never ask you to paste a secret into a chat, and secrets never appear in logs. See `.env.example` for the full list. Patterns include:
 

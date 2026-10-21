@@ -61,7 +61,6 @@ function setup({ auth, mic = 'granted', askResult = true } = {}) {
   const ctl = createNotchController({
     getEnabled: () => true,
     getAuth: () => state.auth,
-    useRelay: false,
     createEngine: fakeEngineFactory(log),
     micAccess: {
       status: () => state.mic,
