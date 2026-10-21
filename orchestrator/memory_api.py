@@ -8,6 +8,9 @@ memory layer: a person only ever sees or changes their own rows.
     GET    /memory/items?section=&q=&limit=&offset=
                                            facts; section is about | work |
                                            preferences | review (may be out of date)
+    POST   /memory/items        {text, type?}
+                                           save a fact the person stated themselves
+                                           (type user | feedback; deduped like `remember`)
     PATCH  /memory/items/{id}   {text}     correct a fact (re-embedded; trusted fully)
     POST   /memory/items/{id}/confirm      "still true": trusted fully, check-by clock restarts
     DELETE /memory/items/{id}              forget it, including older wordings
@@ -241,6 +244,66 @@ def list_items(section: str = "about", q: str = "", limit: int = 50, offset: int
 
 class EditRequest(BaseModel):
     text: str = Field(..., description="The corrected wording.")
+
+
+class CreateRequest(BaseModel):
+    text: str = Field(..., description="The fact, in the person's own words.")
+    type: str = Field("user", description="user (about you) or feedback (how you like things done).")
+
+
+_STATED_TYPES = ("user", "feedback")
+
+
+@router.post("/memory/items")
+def create_item(body: CreateRequest) -> dict:
+    """Save a fact the person stated directly (the desktop's first-run setup
+    uses this for "what do you want help with"). Goes through the same
+    dedup/supersession path as the `remember` tool, so saying it twice
+    updates the one memory instead of adding a second."""
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(400, "A memory can't be empty.")
+    if len(text) > _MAX_TEXT:
+        raise HTTPException(400, f"That's too long for one memory (max {_MAX_TEXT} characters).")
+    type_ = (body.type or "user").strip().lower()
+    if type_ not in _STATED_TYPES:
+        raise HTTPException(400, "type must be user or feedback.")
+    from .memory import consolidate
+
+    try:
+        memory_id, _ = consolidate._store_fact(None, {"type": type_, "content": text, "confidence": 1.0})
+    except Exception as exc:  # noqa: BLE001
+        print(f"[memory_api] could not save a stated fact: {exc}", file=sys.stderr)
+        raise HTTPException(503, "Couldn't save that right now. Please try again in a moment.")
+    if memory_id is None:
+        # An exact duplicate of something already known: say so, with the
+        # existing row when it can be found, instead of pretending to add one.
+        existing = _find_by_text(text)
+        if existing is not None:
+            return {**existing, "created": False}
+        return {"created": False, "id": None, "text": text, "kind": type_}
+    item = _get_or_404(memory_id)
+    return {**item, "created": True}
+
+
+def _find_by_text(text: str) -> dict | None:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        scope_sql, scope_params = user_scope.scope_clause()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM memories WHERE content = %s AND superseded_by IS NULL AND NOT archived "
+                f"AND {scope_sql} ORDER BY id DESC LIMIT 1",
+                (text, *scope_params),
+            )
+            row = cur.fetchone()
+            return _fetch_item(cur, row[0]) if row else None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        conn.close()
 
 
 @router.patch("/memory/items/{memory_id}")

@@ -202,10 +202,17 @@
       showEmptyChat();
     }
 
-    // Last, so the app behind it is real rather than mid-boot. Main has
-    // already decided whether THIS profile just updated onto a version with a
-    // walkthrough; when it hasn't, this is a no-op.
-    await wtBoot();
+    // Last, so the app behind it is real rather than mid-boot. First-run setup
+    // (once per signed-in person; renderer/onboarding.js, main decides) takes
+    // precedence: someone meeting aanya for the first time does not also need
+    // "what's new". Otherwise main has already decided whether THIS profile
+    // just updated onto a version with a walkthrough; when it hasn't, wtBoot
+    // is a no-op.
+    let onboarded = false;
+    if (window.AanyaOnboarding && typeof window.AanyaOnboarding.boot === 'function') {
+      try { onboarded = await window.AanyaOnboarding.boot({ user: state.auth && state.auth.user }); } catch { onboarded = false; }
+    }
+    if (!onboarded) await wtBoot();
   }
 
   async function applyAuthStatus(auth) {
@@ -240,8 +247,21 @@
     }, 50);
   }
 
+  /** The aanya menu's "Set Up aanya…" and Settings' "Set up again": the
+      first-run setup, on request, for the signed-in person. */
+  function runSetupAgain() {
+    if (!(window.AanyaOnboarding && typeof window.AanyaOnboarding.replay === 'function')) return;
+    closeOverlaySurfaces();
+    closeSettings();
+    if (wt.open) wtClose(null);
+    window.AanyaOnboarding.replay({ user: state.auth && state.auth.user }).catch(() => {});
+  }
+
   function clearAppStateForSignOut() {
     if (wt.open) wtClose(null); // no mark: nothing changed about having seen it
+    if (window.AanyaOnboarding && window.AanyaOnboarding.getState && window.AanyaOnboarding.getState().open) {
+      try { window.AanyaOnboarding.close(null); } catch { /* optional surface */ }
+    }
     // Wipe in-memory conversation/task state so the next user never sees it.
     state.conversations = [];
     state.total = 0;
@@ -909,6 +929,7 @@
     { const b = $('#set-wa-unlink'); if (b) b.addEventListener('click', unlinkWhatsApp); }
     { const p = $('#set-wa-phone'); if (p) p.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); linkWhatsApp(); } }); }
     $('#set-open-browser').addEventListener('click', () => openAanyaBrowser());
+    $('#set-run-setup').addEventListener('click', () => runSetupAgain());
     $('#set-signout').addEventListener('click', async () => {
       closeSettings();
       await doSignOut();
@@ -1087,6 +1108,7 @@
       case 'delete-current': if (state.currentId) deleteConversation(state.currentId); break;
       case 'check-updates': openUpdatePanelAndCheck(); break;
       case 'whats-new': wtReplay(); break;
+      case 'setup': runSetupAgain(); break;
       case 'open-browser': openAanyaBrowser(); break;
     }
   }
@@ -6607,6 +6629,21 @@
   // Lets another surface (memory.js: "where did this come from") open a chat.
   window.AanyaChat = {
     openConversation: (id) => { closeOverlaySurfaces(); return openConversation(id); },
+    // First-run setup's "try asking": a new chat with the words ready to send
+    // (not sent — the person presses Enter, so the first thing aanya does is
+    // something they chose).
+    startWith: (text) => {
+      closeOverlaySurfaces();
+      return Promise.resolve(newChat()).then(() => {
+        const input = $('#composer-input');
+        input.value = String(text || '');
+        autosize(input);
+        updateSendEnabled();
+        input.focus();
+        try { input.setSelectionRange(input.value.length, input.value.length); } catch { /* ignore */ }
+      });
+    },
+    toast,
   };
 
   // Small, documented handle so desktop/scripts/verify-walkthrough.js can drive

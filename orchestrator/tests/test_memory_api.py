@@ -143,6 +143,33 @@ def test_edit_rewrites_and_trusts_the_fact(tag, monkeypatch):
     assert e.value.status_code == 400
 
 
+def test_a_stated_fact_is_saved_once_and_scoped(tag, monkeypatch):
+    """POST /memory/items (the desktop's first-run setup): saved as the caller's
+    own `user` memory, trusted fully; the same words again do not add a second
+    row; another user cannot see it; bad input is refused."""
+    import orchestrator.memory.consolidate as consolidate
+    import orchestrator.memory.embeddings as embeddings
+
+    monkeypatch.setattr(embeddings, "embed", lambda text: EMB)
+    monkeypatch.setattr(consolidate, "embed", lambda text: EMB)
+    text = f"{tag} mainly wants help with email and calendar"
+    with as_(A):
+        first = api.create_item(api.CreateRequest(text=text))
+        assert first["created"] is True and first["text"] == text and first["confirmed"] is True
+        again = api.create_item(api.CreateRequest(text=text))
+        assert again["created"] is False and again["id"] == first["id"]
+        with pytest.raises(HTTPException) as e:
+            api.create_item(api.CreateRequest(text="  "))
+        assert e.value.status_code == 400
+        with pytest.raises(HTTPException) as e:
+            api.create_item(api.CreateRequest(text=f"{tag} x", type="project"))
+        assert e.value.status_code == 400
+    rows = _sql("SELECT user_id, type, confidence FROM memories WHERE content = %s", (text,))
+    assert len(rows) == 1 and rows[0][0] == A and rows[0][1] == "user" and float(rows[0][2]) == 1.0
+    with as_(B):
+        assert all(i["text"] != text for i in api.list_items("about", q=tag)["items"])
+
+
 def test_edit_reports_when_it_cannot_save(tag, monkeypatch):
     import orchestrator.memory.embeddings as embeddings
 

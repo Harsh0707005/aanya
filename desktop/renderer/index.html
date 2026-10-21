@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="learn.css" />
   <link rel="stylesheet" href="memory.css" />
+  <link rel="stylesheet" href="onboarding.css" />
 </head>
 <body>
   <div id="signin" hidden>
@@ -257,6 +258,11 @@
         <button type="button" id="set-open-browser" class="ghost-btn">Open aanya’s browser</button>
       </div>
       <p class="hint">aanya browses in her own Chrome window. Open it to sign in to sites ahead of time — she uses those logins, and they stay signed in.</p>
+      <label>Setup</label>
+      <div class="row set-browser-row">
+        <button type="button" id="set-run-setup" class="ghost-btn">Set up aanya again</button>
+      </div>
+      <p class="hint">The first-run setup: what you need help with, connecting apps, voice and screen access.</p>
       <div id="set-whatsapp" class="set-whatsapp" hidden>
         <label for="set-wa-phone">WhatsApp</label>
         <p class="hint" id="set-wa-hint">Link your WhatsApp number to chat with aanya right from WhatsApp — same memory, apps and tasks.</p>
@@ -381,6 +387,7 @@
        shared by the Connectors tab and the chat's Connect cards) and
        app-cards.js (app lines in the chat). Loaded before app.js. -->
   <script src="connectors-apps.js"></script>
+  <script src="onboarding-model.js"></script>
   <script src="app-cards.js"></script>
   <script src="worklog.js"></script>
   <script src="ask-cards.js"></script>
@@ -398,5 +405,9 @@
   <script src="learn.js"></script>
   <!-- memory.js: the "Memory" surface (what aanya knows; see, correct, delete) — same pattern. -->
   <script src="memory.js"></script>
+  <!-- onboarding.js: first-run setup, once per signed-in person (decisions in
+       onboarding-model.js, its own CSS). app.js calls AanyaOnboarding.boot()
+       at the end of bootApp(). -->
+  <script src="onboarding.js"></script>
 </body>
 </html>

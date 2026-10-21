@@ -1,0 +1,512 @@
+{
+  "theme": "light",
+  "home": "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/ob-home",
+  "steps": [
+    {
+      "open": true,
+      "index": 0,
+      "total": 6,
+      "stepId": "welcome",
+      "interests": [],
+      "apps": [],
+      "appsLoaded": false,
+      "appsError": null,
+      "perms": {
+        "microphone": "not-determined",
+        "screen": "denied",
+        "platform": "darwin"
+      },
+      "voiceOn": false,
+      "source": "new-user"
+    },
+    {
+      "open": true,
+      "index": 1,
+      "total": 6,
+      "stepId": "interests",
+      "interests": [
+        "code",
+        "email"
+      ],
+      "apps": [
+        {
+          "slug": "gmail",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "googlecalendar",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "slack",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "notion",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "github",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "googledrive",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "outlook",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "linear",
+          "status": "disconnected",
+          "phase": "idle"
+        }
+      ],
+      "appsLoaded": true,
+      "appsError": null,
+      "perms": {
+        "microphone": "not-determined",
+        "screen": "denied",
+        "platform": "darwin"
+      },
+      "voiceOn": false,
+      "source": "new-user"
+    },
+    {
+      "open": true,
+      "index": 2,
+      "total": 6,
+      "stepId": "apps",
+      "interests": [
+        "code",
+        "email"
+      ],
+      "apps": [
+        {
+          "slug": "github",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "linear",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "jira",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "gmail",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "googlecalendar",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "outlook",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "slack",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "notion",
+          "status": "disconnected",
+          "phase": "idle"
+        }
+      ],
+      "appsLoaded": true,
+      "appsError": null,
+      "perms": {
+        "microphone": "not-determined",
+        "screen": "denied",
+        "platform": "darwin"
+      },
+      "voiceOn": false,
+      "source": "new-user"
+    },
+    {
+      "open": true,
+      "index": 3,
+      "total": 6,
+      "stepId": "access",
+      "interests": [
+        "code",
+        "email"
+      ],
+      "apps": [
+        {
+          "slug": "github",
+          "status": "connected",
+          "phase": "connected"
+        },
+        {
+          "slug": "linear",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "jira",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "gmail",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "googlecalendar",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "outlook",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "slack",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "notion",
+          "status": "disconnected",
+          "phase": "idle"
+        }
+      ],
+      "appsLoaded": true,
+      "appsError": null,
+      "perms": {
+        "microphone": "granted",
+        "screen": "denied",
+        "platform": "darwin"
+      },
+      "voiceOn": true,
+      "source": "new-user"
+    },
+    {
+      "open": true,
+      "index": 4,
+      "total": 6,
+      "stepId": "how",
+      "interests": [
+        "code",
+        "email"
+      ],
+      "apps": [
+        {
+          "slug": "github",
+          "status": "connected",
+          "phase": "connected"
+        },
+        {
+          "slug": "linear",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "jira",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "gmail",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "googlecalendar",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "outlook",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "slack",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "notion",
+          "status": "disconnected",
+          "phase": "idle"
+        }
+      ],
+      "appsLoaded": true,
+      "appsError": null,
+      "perms": {
+        "microphone": "granted",
+        "screen": "denied",
+        "platform": "darwin"
+      },
+      "voiceOn": true,
+      "source": "new-user"
+    },
+    {
+      "open": true,
+      "index": 5,
+      "total": 6,
+      "stepId": "done",
+      "interests": [
+        "code",
+        "email"
+      ],
+      "apps": [
+        {
+          "slug": "github",
+          "status": "connected",
+          "phase": "connected"
+        },
+        {
+          "slug": "linear",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "jira",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "gmail",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "googlecalendar",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "outlook",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "slack",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "notion",
+          "status": "disconnected",
+          "phase": "idle"
+        }
+      ],
+      "appsLoaded": true,
+      "appsError": null,
+      "perms": {
+        "microphone": "granted",
+        "screen": "denied",
+        "platform": "darwin"
+      },
+      "voiceOn": true,
+      "source": "new-user"
+    }
+  ],
+  "realDecision": {
+    "supported": true,
+    "show": true,
+    "reason": "new-user",
+    "resume": false,
+    "userKey": "legacy",
+    "interests": []
+  },
+  "realPermissions": {
+    "platform": "darwin",
+    "microphone": "granted",
+    "screen": "granted"
+  },
+  "view": {
+    "theme": "light",
+    "hasSetup": true
+  },
+  "bridgeKeys": 52,
+  "booted": true,
+  "appInert": true,
+  "connectWaiting": {
+    "state": {
+      "slug": "github",
+      "status": "disconnected",
+      "phase": "waiting"
+    },
+    "opened": [
+      "https://connect.example.test/github"
+    ],
+    "rowText": "GitHubFinish signing in in the browser window that just opened.Waiting for youCancel"
+  },
+  "connectDone": {
+    "state": {
+      "slug": "github",
+      "status": "connected",
+      "phase": "connected"
+    },
+    "polls": {
+      "github": 2
+    },
+    "kicker": "Step 3 · 1 connected"
+  },
+  "access": {
+    "settings": [
+      {
+        "voiceNotch": true
+      }
+    ],
+    "pills": [
+      "Allowed",
+      "Turned off for aanya"
+    ]
+  },
+  "done": {
+    "state": {
+      "open": true,
+      "index": 5,
+      "total": 6,
+      "stepId": "done",
+      "interests": [
+        "code",
+        "email"
+      ],
+      "apps": [
+        {
+          "slug": "github",
+          "status": "connected",
+          "phase": "connected"
+        },
+        {
+          "slug": "linear",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "jira",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "gmail",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "googlecalendar",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "outlook",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "slack",
+          "status": "disconnected",
+          "phase": "idle"
+        },
+        {
+          "slug": "notion",
+          "status": "disconnected",
+          "phase": "idle"
+        }
+      ],
+      "appsLoaded": true,
+      "appsError": null,
+      "perms": {
+        "microphone": "granted",
+        "screen": "denied",
+        "platform": "darwin"
+      },
+      "voiceOn": true,
+      "source": "new-user"
+    },
+    "prompts": [
+      "What’s open and assigned to me on GitHub?",
+      "Set up a new project folder on my Mac with a git repo and a README",
+      "Draft a polite follow-up to an email I never got a reply to"
+    ],
+    "summary": "1 app connected · voice on",
+    "title": "You’re set, Leo.",
+    "nextLabel": "Start chatting"
+  },
+  "afterPrompt": {
+    "open": false,
+    "rootHidden": true,
+    "appInert": false,
+    "composer": "What’s open and assigned to me on GitHub?",
+    "marks": [
+      {
+        "outcome": "completed",
+        "userKey": "user:test",
+        "interests": [
+          "code",
+          "email"
+        ]
+      }
+    ],
+    "memory": [
+      {
+        "text": "Mainly wants aanya’s help with: coding and projects and email and calendar.",
+        "type": "user"
+      }
+    ]
+  },
+  "replayed": true,
+  "afterSkip": {
+    "open": false,
+    "marks": [
+      {
+        "outcome": "completed",
+        "userKey": "user:test",
+        "interests": [
+          "code",
+          "email"
+        ]
+      },
+      {
+        "outcome": "skipped",
+        "userKey": "user:test",
+        "interests": []
+      }
+    ],
+    "memory": [
+      {
+        "text": "Mainly wants aanya’s help with: coding and projects and email and calendar.",
+        "type": "user"
+      }
+    ]
+  },
+  "screenshots": [
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-1-welcome.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-2-interests.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-2-interests-narrow.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-3-apps.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-3-apps-waiting.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-3-apps-connected.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-4-access.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-4-access-on.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-5-how.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-6-done.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-7-after.png"
+  ]
+}

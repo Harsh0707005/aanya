@@ -40,6 +40,7 @@ const localPaths = require('./lib/local-paths');
 const { createBrowserTools } = require('./lib/device-browser');
 let userBrowser = null; // only used to open aanya's browser for the person
 const walkthroughState = require('./lib/walkthrough-state');
+const onboardingState = require('./lib/onboarding-state');
 const { createNotchController } = require('./lib/notch-window');
 const { voiceAvailability } = require('./lib/wake-onnx');
 
@@ -73,6 +74,8 @@ process.on('unhandledRejection', (reason) => {
 
 /** System Settings → Privacy & Security → Microphone. */
 const MIC_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone';
+/** System Settings → Privacy & Security → Screen & System Audio Recording. */
+const SCREEN_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
 
 /** Public release feed — main-process only; never sent to the renderer. */
 const UPDATE_FEED_URL =
@@ -757,6 +760,11 @@ function buildMenu() {
               label: "What's New…",
               click: () => sendToRenderer('menu:action', 'whats-new'),
             },
+            {
+              label: 'Set Up aanya…',
+              enabled: signedIn,
+              click: () => sendToRenderer('menu:action', 'setup'),
+            },
             { type: 'separator' },
             ...accountItems,
             {
@@ -788,6 +796,11 @@ function buildMenu() {
               {
                 label: "What's New…",
                 click: () => sendToRenderer('menu:action', 'whats-new'),
+              },
+              {
+                label: 'Set Up aanya…',
+                enabled: signedIn,
+                click: () => sendToRenderer('menu:action', 'setup'),
               },
               {
                 label: 'Settings…',
@@ -1580,6 +1593,87 @@ function registerIpc() {
       walkthroughState.saveState(userDataPath(), next);
       return { ok: true, outcome: next.seen[version] || null };
     } catch (err) {
+      return { ok: false, reason: (err && err.message) || 'failed' };
+    }
+  });
+
+  // ── First-run setup (onboarding) ──
+  // Keyed by the signed-in PERSON (lib/onboarding-state.js), not the version:
+  // a fresh install shows it, and so does a new account on an old profile.
+  // get() decides and counts the show; get({force:true}) is the aanya menu's
+  // "Set Up aanya…" and ignores what was recorded. Nothing here talks to a
+  // server; the renderer draws.
+  function onboardingUserKey() {
+    try {
+      return onboardingState.userKeyFor(authManager ? authManager.status() : null);
+    } catch {
+      return null;
+    }
+  }
+
+  ipcMain.handle('onboarding:get', async (_e, payload) => {
+    const force = !!(payload && payload.force);
+    const userKey = onboardingUserKey();
+    let interests = [];
+    try {
+      const state = onboardingState.loadState(userDataPath());
+      if (force) {
+        const entry = userKey && state.users[userKey];
+        return { supported: true, show: !!userKey, reason: 'requested', resume: false, userKey, interests: entry ? entry.interests || [] : [] };
+      }
+      const result = onboardingState.decide({ userKey, state });
+      if (result.show) onboardingState.saveState(userDataPath(), result.nextState);
+      interests = result.interests || [];
+      console.error(`[onboarding] user=${userKey || 'none'} show=${result.show} reason=${result.reason}`);
+      return { supported: true, show: result.show, reason: result.reason, resume: result.resume, userKey, interests };
+    } catch (err) {
+      console.error('[onboarding] could not decide:', err && err.message ? err.message : err);
+      return { supported: true, show: false, reason: 'unavailable', resume: false, userKey, interests };
+    }
+  });
+
+  ipcMain.handle('onboarding:mark', async (_e, payload) => {
+    const outcome = payload && typeof payload.outcome === 'string' ? payload.outcome.trim() : '';
+    const userKey = (payload && typeof payload.userKey === 'string' && payload.userKey.trim()) || onboardingUserKey();
+    if (!userKey) return { ok: false, reason: 'no-user' };
+    try {
+      const state = onboardingState.loadState(userDataPath());
+      const next = onboardingState.markOutcome(state, userKey, outcome, {
+        interests: payload && Array.isArray(payload.interests) ? payload.interests : undefined,
+      });
+      onboardingState.saveState(userDataPath(), next);
+      return { ok: true, status: next.users[userKey] ? next.users[userKey].status : null };
+    } catch (err) {
+      return { ok: false, reason: (err && err.message) || 'failed' };
+    }
+  });
+
+  // macOS privacy status for what setup offers to turn on. Never prompts on
+  // its own: `permissions:askMic` is the only call that shows a system dialog
+  // (there is no programmatic prompt for Screen Recording — the pane opens).
+  function mediaStatus(kind) {
+    if (process.platform !== 'darwin') return 'unknown';
+    try { return systemPreferences.getMediaAccessStatus(kind); } catch { return 'unknown'; }
+  }
+
+  ipcMain.handle('permissions:get', async () => ({
+    platform: process.platform,
+    microphone: mediaStatus('microphone'),
+    screen: mediaStatus('screen'),
+  }));
+
+  ipcMain.handle('permissions:askMic', async () => {
+    if (process.platform !== 'darwin') return { granted: false, status: 'unknown' };
+    let granted = false;
+    try { granted = await systemPreferences.askForMediaAccess('microphone'); } catch { granted = false; }
+    if (granted) micDialogShown = false;
+    return { granted, status: mediaStatus('microphone') };
+  });
+
+  ipcMain.handle('permissions:openSettings', async (_e, payload) => {
+    const pane = payload && payload.pane === 'screen' ? 'screen' : 'microphone';
+    const url = pane === 'screen' ? SCREEN_SETTINGS_URL : MIC_SETTINGS_URL;
+    try { await shell.openExternal(url); return { ok: true }; } catch (err) {
       return { ok: false, reason: (err && err.message) || 'failed' };
     }
   });

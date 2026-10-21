@@ -64,6 +64,16 @@ contextBridge.exposeInMainWorld('aanya', {
   // "show me anyway" path (the aanya menu's what's new item).
   walkthroughGet: (payload) => invoke('walkthrough:get', payload || {}),
   walkthroughMark: (payload) => invoke('walkthrough:mark', payload || {}),
+  // First-run setup (onboarding), keyed by the signed-in person. get() asks
+  // main whether THIS person should see it now; get({force:true}) is the
+  // aanya menu's "Set Up aanya…". mark() records completed/skipped + choices.
+  onboardingGet: (payload) => invoke('onboarding:get', payload || {}),
+  onboardingMark: (payload) => invoke('onboarding:mark', payload || {}),
+  // macOS privacy: read microphone/screen status, ask for the mic (the only
+  // prompt the OS lets us trigger), or open the right System Settings pane.
+  permissionsGet: () => invoke('permissions:get', {}),
+  permissionsAskMic: () => invoke('permissions:askMic', {}),
+  permissionsOpenSettings: (payload) => invoke('permissions:openSettings', payload || {}),
   updateGet: () => invoke('update:get', {}),
   updateCheck: () => invoke('update:check', {}),
   updateInstall: () => invoke('update:install', {}),
