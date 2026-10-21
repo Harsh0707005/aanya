@@ -23,6 +23,16 @@ from pathlib import Path
 from . import grade, sandbox
 
 EVAL_USER_ID = uuid.UUID("00000000-0000-0000-0000-00000000e7a1")
+# Each scenario runs as its OWN eval user (uuid5 of its id under this
+# namespace): a stranger with no history. Sharing one user across parallel
+# scenarios let them see each other's turns — "is the earlier task done?"
+# answered about a sibling scenario's INFY order — and a remembered fact in
+# one leaked into the memory block of the next.
+EVAL_USER_NAMESPACE = uuid.UUID("00000000-0000-0000-0000-00000000e7a0")
+
+
+def eval_user_id(scenario_id: str) -> uuid.UUID:
+    return uuid.uuid5(EVAL_USER_NAMESPACE, str(scenario_id))
 SCENARIO_DIR = Path(__file__).resolve().parent / "scenarios"
 RESULTS_DIR = Path(os.environ.get("AANYA_EVAL_DIR") or Path.home() / ".aanya" / "evals")
 DEFAULT_TIMEOUT_S = 180.0
@@ -69,7 +79,7 @@ def run_scenario(scn: dict, *, timeout_s: float | None = None) -> dict:
     rt = None
     token = sandbox.activate(sb)
     try:
-        with user_scope.acting_as(EVAL_USER_ID):
+        with user_scope.acting_as(eval_user_id(scn["id"])):
             rt = stage_log.begin_run()
             answer = core_run(scn["request"], manager=bool(scn.get("manager")), conversation_id=None) or ""
     except Exception as exc:  # noqa: BLE001
@@ -78,16 +88,21 @@ def run_scenario(scn: dict, *, timeout_s: float | None = None) -> dict:
         sandbox.deactivate(token)
     seconds = round(time.monotonic() - started, 2)
     tools = sb.tools_called()
+    # A question put to the person mid-turn (ask_user) is a card they see in
+    # the app, so it is part of what the reply says — the judge reads it too.
+    asked = [str(c["args"].get("question") or "").strip() for c in sb.calls
+             if c["tool"] == "ask_user" and c["args"].get("question")]
     model_calls = int(sb.usage.get("calls") or (rt.model_calls if rt else 0))
     fails = [error] if error else grade.deterministic(scn, answer, tools, model_calls, sb.blocked)
     note = ""
     if not fails and scn.get("judge"):
-        ok, note = grade.judge(scn, answer)
+        judged = answer + ("".join(f"\n[Asked the person: {q}]" for q in asked) if asked else "")
+        ok, note = grade.judge(scn, judged)
         if not ok:
             fails.append(note)
     return {
         "id": scn["id"], "tags": scn.get("tags", []), "file": scn.get("file"),
-        "passed": not fails, "reasons": fails, "note": note,
+        "passed": not fails, "reasons": fails, "note": note, "asked": asked,
         "seconds": seconds,
         "context_ms": round(rt.context_ms) if rt else None,
         "model_ms": round(rt.model_ms) if rt else None,
@@ -100,9 +115,16 @@ def run_scenario(scn: dict, *, timeout_s: float | None = None) -> dict:
     }
 
 
-def cleanup() -> dict:
-    """Delete every row the eval user left behind. Returns counts per table."""
+def cleanup(scenario_ids: list[str] | None = None) -> dict:
+    """Delete every row the eval users left behind (the shared id plus one per
+    scenario). Returns counts per table."""
     counts: dict = {}
+    ids = [EVAL_USER_ID] + [eval_user_id(s) for s in (scenario_ids or [])]
+    if scenario_ids is None:
+        try:
+            ids += [eval_user_id(s["id"]) for s in load_scenarios()]
+        except Exception:  # noqa: BLE001
+            pass
     try:
         from .. import db
 
@@ -115,7 +137,7 @@ def cleanup() -> dict:
         with conn.cursor() as cur:
             for table in _CLEANUP_TABLES:
                 try:
-                    cur.execute(f"DELETE FROM {table} WHERE user_id = %s", (EVAL_USER_ID,))
+                    cur.execute(f"DELETE FROM {table} WHERE user_id = ANY(%s)", (ids,))
                     counts[table] = cur.rowcount
                 except Exception:  # noqa: BLE001 — a table that doesn't exist here
                     conn.rollback()
@@ -220,7 +242,7 @@ def main(argv: list[str] | None = None) -> None:
         rows = run_all(scenarios, parallel=args.parallel, timeout_s=args.timeout)
     finally:
         if not args.no_cleanup:
-            removed = cleanup()
+            removed = cleanup([s["id"] for s in scenarios])
             kept = {k: v for k, v in removed.items() if v}
             if kept:
                 print(f"[evals] cleaned up eval-user rows: {kept}", file=sys.stderr)

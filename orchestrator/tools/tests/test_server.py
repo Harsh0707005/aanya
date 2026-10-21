@@ -45,7 +45,7 @@ def test_ask_with_valid_token(client):
     c, _ = client
     r = c.post("/ask", json={"text": "hi"}, headers={**GOOD, **_ip(1)})
     assert r.status_code == 200
-    assert r.json() == {"answer": "answered:hi"}
+    assert r.json()["answer"] == "answered:hi"
 
 
 def test_ask_without_token_is_rejected(client):
@@ -195,7 +195,10 @@ def test_excluded_tools_are_passed_into_the_agent(client, monkeypatch):
     monkeypatch.setattr(srv, "core_run", lambda text, **kw: seen.update(kw) or "ok")
     monkeypatch.setenv("AANYA_HEADLESS", "1")
     c.post("/ask", json={"text": "hi"}, headers={**GOOD, **_ip(9)})
-    assert seen["exclude_tools"] == {"screen_capture"}
+    # Every device-only tool, not just screen_capture: with the brain remote and
+    # no device connected for this user none of them can run.
+    assert "screen_capture" in seen["exclude_tools"]
+    assert seen["exclude_tools"] == srv.headless_excluded_tools()
     assert seen["manager"] is True
     assert seen["source"] == "api"
     assert seen["voice"] is False

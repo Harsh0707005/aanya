@@ -153,3 +153,84 @@ def test_openai_reasoning_effort_passthrough(monkeypatch):
     monkeypatch.setenv("OPENAI_REASONING_EFFORT", "low")
     p.complete([Message(role="user", content="hi")])
     assert seen["reasoning_effort"] == "low"
+
+
+def _fake_openai_client(seen):
+    class _Client:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw):
+                    seen.clear()
+                    seen.update(kw)
+
+                    class R:
+                        model = "m"
+                        choices = [type("C", (), {"message": type("M", (), {"content": "ok", "tool_calls": None})()})()]
+                        usage = None
+
+                        def model_dump(self):
+                            return {}
+
+                    return R()
+
+    return _Client()
+
+
+def test_reasoning_effort_hint_reaches_openai_unless_env_overrides(monkeypatch):
+    from orchestrator.providers import hints
+    from orchestrator.providers import openai_provider as op
+    from orchestrator.providers.base import Message
+
+    seen = {}
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.delenv("OPENAI_REASONING_EFFORT", raising=False)
+    monkeypatch.setattr(op, "OpenAI", lambda api_key=None: _fake_openai_client(seen))
+    msgs = [Message(role="user", content="hi")]
+
+    gpt5 = op.OpenAIProvider(model="gpt-5-2025-08-07")
+    gpt5.complete(msgs)
+    assert "reasoning_effort" not in seen                   # no hint, no env: API default
+    tok = hints.set_reasoning_effort("low")
+    try:
+        gpt5.complete(msgs)
+        assert seen["reasoning_effort"] == "low"            # the run's hint
+        op.OpenAIProvider(model="gpt-4o").complete(msgs)
+        assert "reasoning_effort" not in seen               # a model that rejects the parameter
+        monkeypatch.setenv("OPENAI_REASONING_EFFORT", "high")
+        gpt5.complete(msgs)
+        assert seen["reasoning_effort"] == "high"           # the environment wins
+    finally:
+        hints.reset_reasoning_effort(tok)
+    assert hints.reasoning_effort.get() is None
+
+
+def test_effort_hint_per_run_kind():
+    from orchestrator.providers import hints
+
+    assert hints.effort_for_run("quick", worker=False) == "low"
+    assert hints.effort_for_run("standard", worker=False) == "low"
+    assert hints.effort_for_run("deep", worker=False) is None
+    assert hints.effort_for_run("standard", worker=True) is None
+
+
+def test_core_sets_the_effort_hint_for_the_run_and_resets_it(monkeypatch):
+    """A foreground standard turn runs the provider under the 'low' hint; a
+    worker turn under none; and nothing leaks past the run."""
+    from orchestrator.providers import hints
+    from orchestrator.providers.base import Response
+
+    seen = []
+
+    class _P:
+        def complete(self, messages, tools=None, system=None):
+            seen.append(hints.reasoning_effort.get())
+            return Response(content="done", model="m", tool_calls=[], raw={}, usage=None)
+
+    monkeypatch.setattr(core, "load_provider", lambda *a, **k: _P())
+    monkeypatch.setenv("AANYA_NO_LEARN", "1")
+    monkeypatch.setenv("AANYA_SUPERVISOR", "0")
+    core.run("what is 2 plus 2")
+    core.run("what is 2 plus 2", source="task:t9:worker brief")
+    assert seen == ["low", None]
+    assert hints.reasoning_effort.get() is None

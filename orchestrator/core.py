@@ -903,6 +903,54 @@ def _speaks_to_everyday_user() -> bool:
     return uid is not None and not user_scope.is_owner(uid)
 
 
+_PERSON_CACHE: dict = {}
+_PERSON_CACHE_TTL_S = 300.0
+
+
+def _person_block() -> str:
+    """Who the signed-in person is — name and email from their account — so
+    the model addresses them, and signs anything written on their behalf,
+    as THEM. Without this a stranger was never named anywhere in the prompt,
+    and the model fell back to guessing from whatever name it could see
+    (an eval signed a new user's email with the owner's name).
+
+    Only for a real account: the owner pseudo-user (master token) and a run
+    with no resolved user have no row. Per-request context, not the cached
+    system prefix, because it differs per person. Cached per user for a few
+    minutes so it is not a database read on every turn; a store outage just
+    leaves the line out."""
+    from . import user_scope
+
+    uid = user_scope.current_user_id()
+    if uid is None or user_scope.is_owner_identity(uid):
+        return ""
+    now = time.monotonic()
+    hit = _PERSON_CACHE.get(uid)
+    if hit and now - hit[0] < _PERSON_CACHE_TTL_S:
+        return hit[1]
+    text = ""
+    try:
+        from . import auth_store
+
+        row = auth_store.get_user(uid)
+        if row:
+            name = str(row.get("display_name") or "").strip()
+            email = str(row.get("email") or "").strip()
+            who = name or email
+            if who:
+                text = (
+                    f"The person you are talking to is {who}"
+                    + (f" ({email})" if name and email else "")
+                    + ". Use their name when it helps; sign anything written on their "
+                    "behalf with their name, never anyone else's; and never assume "
+                    "facts about them that they or your memory have not given you."
+                )
+    except Exception:
+        text = ""
+    _PERSON_CACHE[uid] = (now, text)
+    return text
+
+
 def _with_request_context(query: str, context_parts: list[str]) -> str:
     """The current request with its per-request context attached IN the
     message, clearly fenced off from the user's own words.
@@ -1019,6 +1067,15 @@ def run(
     from . import effort as _effort
 
     effort_level = _effort.assess(query)
+    # How hard the model should think, as a per-run hint the OpenAI adapter
+    # reads (providers/hints.py): 'low' for a turn someone is waiting on,
+    # the API default for deep requests and background work. Reset with the
+    # rest of the run's context below.
+    from .providers import hints as _hints
+
+    _effort_hint_token = _hints.set_reasoning_effort(
+        _hints.effort_for_run(effort_level, _is_worker_source(source))
+    )
     _stage_rt = stage_log.begin_run()
     _pf0 = time.monotonic()
     (
@@ -1165,6 +1222,10 @@ def run(
     except Exception:
         pass
     context_parts: list[str] = [datetime_block(), _effort.guidance(effort_level)]
+    try:
+        context_parts.append(_person_block())
+    except Exception:
+        pass
     if not _is_worker_source(source):
         try:
             from . import user_input as _user_input
@@ -1298,6 +1359,7 @@ def run(
         outbound_files.clear(scratch_key)
         outbound_files.set_current(None)
         conv_store.reset_current_id(conv_token)
+        _hints.reset_reasoning_effort(_effort_hint_token)
 
 
 # Consecutive IDENTICAL tool calls (same tool, same arguments, same result)

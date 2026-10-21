@@ -74,10 +74,16 @@ console.log('# formatDispatchDigest — default (plain) wording');
     { id: 't2', title: 'beta', status: 'started', current_step: 'using tool: web_search(query=x)' },
     { id: 't3', title: 'gamma', status: 'queued' },
   ]);
-  check(progress.includes('1 of 3 finished so far'), 'plain: progress says how many are done');
-  check(progress.includes('**alpha** — Done') && progress.includes('ok A'), 'plain: finished item and its result');
-  check(progress.includes('**beta** — Working · Searching the web…'), 'plain: running item says what it is doing');
-  check(progress.includes('**gamma** — Working'), 'plain: queued item reads as Working');
+  // While helpers are still going, the work log above the reply shows who is
+  // doing what; the reply itself keeps aanya's own words (no digest yet).
+  check(progress === '', 'plain: no digest while helpers are still working (the work log carries it)');
+  const allDone = app.formatDispatchDigest([
+    { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
+    { id: 't2', title: 'beta', status: 'done', result: 'ok B' },
+  ]);
+  check(allDone.includes('All 2 are finished.'), 'plain: finished digest says all are finished');
+  check(allDone.includes('**alpha** — Done') && allDone.includes('ok A'), 'plain: finished item and its result');
+  check(allDone.includes('**beta** — Done') && allDone.includes('ok B'), 'plain: every finished item is listed');
   const final = app.formatDispatchDigest([
     { id: 't1', title: 'alpha', status: 'done', result: 'ok A' },
     { id: 't2', title: 'beta', status: 'failed', error: 'ECONNREFUSED 127.0.0.1' },

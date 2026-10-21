@@ -152,7 +152,8 @@ def test_run_scenario_end_to_end_with_a_fake_brain(quiet_core, monkeypatch):
     assert row["passed"], row["reasons"]
     assert row["tools"] == ["web_search"] and row["model_calls"] == 2
     assert row["tokens_in"] == 190 and row["tokens_out"] == 13
-    assert seen_user["uid"] == runner.EVAL_USER_ID          # never the owner
+    assert seen_user["uid"] == runner.eval_user_id("t")     # its own stranger, never the owner
+    assert seen_user["uid"] != user_scope.OWNER_USER_ID
     assert sandbox.current() is None                        # sandbox torn down
 
 

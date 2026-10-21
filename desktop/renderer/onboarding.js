@@ -531,6 +531,7 @@
           return;
         }
         var target = { accountId: data.account_id ? String(data.account_id) : null, name: data.name ? String(data.name) : null };
+        f.accountId = target.accountId; // so Cancel can remove the sign-in it started
         openExternal(url);
         f.poller = APPS.createConnectPoller({
           initialStatus: initialStatus,
@@ -560,6 +561,16 @@
     if (f.poller) { f.poller.cancel(); f.poller = null; }
     f.phase = 'idle';
     repaintApp(slug);
+    // The sign-in this Connect started is an account "waiting for you" on
+    // the server; left alone it sits in Connectors as a dead entry (then
+    // "Expired") forever. Remove it, best-effort, and refresh the row.
+    var accountId = f.accountId;
+    f.accountId = null;
+    if (!accountId) return;
+    request('POST', APPS.appPath(slug, 'disconnect'), { account_id: accountId }, POST_TIMEOUT_MS)
+      .then(function () { return request('GET', APPS.appPath(slug)); })
+      .then(function (d) { var fresh = APPS.normalizeApp(d); if (fresh && fresh.slug === slug) { setApp(fresh); if (currentStep().id === 'apps') repaintApp(slug); } })
+      .catch(function () { /* it will show in Connectors, where it can be removed */ });
   }
 
   function stopAllPolls() {

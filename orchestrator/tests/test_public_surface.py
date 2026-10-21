@@ -156,3 +156,11 @@ def test_reply_stream_to_another_user_is_clean(stranger_client, monkeypatch):
     for banned in ("deepseek", "composio", "model call", "cached"):
         assert banned not in low, banned
     assert "3 new emails" in body
+
+
+def test_scrub_answer_leaves_links_and_code_spans_intact():
+    link = "https://connect.composio.dev/link/lk_P3k6uRyDxgt3"
+    out = ps.scrub_answer(f"Connect Gmail: {link} — Composio opens a sign-in. Paste `https://composio.dev/x` too.")
+    assert link in out                                   # the host inside a URL is never rewritten
+    assert "`https://composio.dev/x`" in out             # nor inside a code span
+    assert "the app connection opens a sign-in" in out   # the plain word still is

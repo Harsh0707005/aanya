@@ -76,7 +76,10 @@ def _iso(ts) -> str | None:
 def _source(src: str | None, at, conversation_id: str | None, title: str | None) -> dict:
     """Where a fact came from, in words a person understands."""
     if src is None and at is None:
-        return {"kind": "unknown", "label": "Saved before aanya kept track of sources"}
+        # No turn behind it: told to aanya directly (the first-run setup's
+        # "what you need" answer, an import) — or, for old rows, saved before
+        # sources were kept. Either way it came from the person, not a task.
+        return {"kind": "direct", "label": "Something you told aanya directly"}
     src = src or ""
     task_title = src.split(":", 2)[2].strip() if src.count(":") >= 2 else ""
     if src.startswith("task:"):

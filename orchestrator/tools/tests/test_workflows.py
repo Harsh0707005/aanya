@@ -221,7 +221,7 @@ def test_dedup_skips_a_near_identical_save(fake_store, fake_embed):
     wm._save_workflow("Check disk", "Check free disk space on the server", "direct", steps)
     result = wm._save_workflow("Check disk again", "Check free disk space on the server",
                                 "direct", steps)
-    assert "Already have a very similar workflow" in result
+    assert "Already have a workflow for this" in result
     assert len(fake_store.rows) == 1  # no second row inserted
 
 
@@ -638,7 +638,8 @@ def test_a_big_task_gate_only_counts_successful_calls():
 # store module's tests — DATABASE_URL is unset here, so _connect() -> None
 # for real, not simulated.)
 
-def test_store_degrades_to_none_or_empty_without_a_database():
+def test_store_degrades_to_none_or_empty_without_a_database(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     assert store.create("t", "d", None, "direct", "[]", "[]") is None
     assert store.get(1) is None
     assert store.all_workflows() == []

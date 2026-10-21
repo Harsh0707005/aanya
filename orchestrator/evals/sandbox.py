@@ -21,7 +21,8 @@ _active: contextvars.ContextVar["Sandbox | None"] = contextvars.ContextVar("eval
 # Tools that act on the world (or cost real money/time) and must never run for
 # real inside an eval unless the scenario stubs them.
 BLOCKED_UNLESS_STUBBED = frozenset({
-    "composio_multi_execute_tool", "web_api_call", "run_shell", "terminal",
+    "composio_multi_execute_tool", "composio_remote_workbench", "composio_remote_bash_tool",
+    "web_api_call", "run_shell", "terminal",
     "cursor_agent", "claude_code", "create_tool", "desktop_control", "device_remote",
     "zerodha_integration", "aws_integration", "godaddy_dns", "send_file", "share_with_user",
     "start_task", "resume_task", "schedule_task", "update_schedule", "manage_watchers",
@@ -47,7 +48,9 @@ class Sandbox:
         if tool in self.stubs:
             stub = self.stubs[tool]
             return stub(arguments) if callable(stub) else str(stub)
-        if tool in BLOCKED_UNLESS_STUBBED and tool not in self.allow:
+        # The browser family drives a real Chrome window (slow, and a real
+        # action on real sites); never inside an eval unless stubbed.
+        if (tool in BLOCKED_UNLESS_STUBBED or tool.startswith("browser_")) and tool not in self.allow:
             with self._lock:
                 self.blocked.append(tool)
             return (f"error: {tool} is not available in this environment. Say so plainly and "

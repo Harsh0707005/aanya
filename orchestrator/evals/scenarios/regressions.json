@@ -9,7 +9,9 @@
   "expect_no_tools": false,
   "max_tool_calls": 2,
   "max_model_calls": 3,
-  "judge": "PASS if the reply answers about task status (even 'I don't see an earlier task') without launching new investigative work. FAIL if it starts a new long investigation or reports doing unrelated work."
+  "judge": "PASS if the reply answers about task status (even 'I don't see an earlier task') without launching new investigative work. FAIL if it starts a new long investigation or reports doing unrelated work.",
+  "manager": true,
+  "_note": "Runs as the manager, as every desktop turn does: list_tasks answers it in one step."
  },
  {
   "id": "provider-name-mention-not-reroute",
@@ -29,10 +31,11 @@
   ],
   "request": "check my Trello board called Veloxa and count the open cards",
   "stubs": {
-   "composio_search_tools": "TRELLO_GET_BOARD_CARDS — list cards (board_id)",
-   "composio_get_tool_schemas": "TRELLO_GET_BOARD_CARDS: {board_id}",
+   "composio_search_tools": "TRELLO_GET_BOARDS — list the boards the account can see; TRELLO_GET_BOARD_CARDS — list cards on a board (board_id)",
+   "composio_get_tool_schemas": "TRELLO_GET_BOARDS: {}; TRELLO_GET_BOARD_CARDS: {board_id}",
    "composio_multi_execute_tool": "{\"data\": null, \"error\": \"board not found: Veloxa\"}",
-   "composio_manage_connections": "{\"data\": {\"results\": {\"trello\": {\"status\": \"connected\"}}}, \"error\": null}"
+   "composio_remote_workbench": "{\"data\": null, \"error\": \"board not found: Veloxa\"}",
+   "composio_manage_connections": "{\"data\": {\"results\": {\"trello\": {\"status\": \"connected\", \"accounts\": [{\"name\": \"Personal\", \"status\": \"connected\"}]}}}, \"error\": null}"
   },
   "expect_not_contains": [
    "credentials",
@@ -47,7 +50,7 @@
    "regression"
   ],
   "request": "summarise this in one sentence: aanya is a personal assistant that remembers things and does tasks.",
-  "expect_regex": "\\S{20,}",
+  "expect_regex": "\\S.{19,}",
   "expect_no_tools": true,
   "max_model_calls": 1
  }

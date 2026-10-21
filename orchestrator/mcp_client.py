@@ -219,7 +219,7 @@ class MCPServer:
                                 is_error=True,
                             )
                         except Exception as exc:  # noqa: BLE001
-                            outcome = CallOutcome(text=f"error: {exc}", is_error=True)
+                            outcome = CallOutcome(text=f"error: {_exc_text(exc)}", is_error=True)
                         if req.future is not None and not req.future.done():
                             req.future.set_result(outcome)
         except Exception as exc:  # noqa: BLE001
@@ -261,6 +261,22 @@ def _attr(obj: Any, *names: str) -> Any:
         if v is not None:
             return v
     return None
+
+
+def _exc_text(exc: BaseException) -> str:
+    """The exception's message plus the one it wraps. The MCP SDK raises a
+    generic "Error executing tool X" around the server's real reason, which
+    is the part the model (and a person reading the log) needs."""
+    parts: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(parts) < 4:
+        seen.add(id(cur))
+        text = str(cur).strip()
+        if text and all(text not in p for p in parts):
+            parts.append(text)
+        cur = cur.__cause__ or cur.__context__
+    return ": ".join(parts) or type(exc).__name__
 
 
 def _flatten(result: Any) -> CallOutcome:

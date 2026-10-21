@@ -17,6 +17,7 @@ import asyncio
 import base64
 
 from mcp.server.mcpserver import MCPServer, Image
+from mcp.server.mcpserver.exceptions import ToolError
 
 server = MCPServer("fake-for-tests")
 
@@ -34,7 +35,9 @@ def echo(text: str) -> str:
 @server.tool()
 def boom() -> str:
     """Always fails."""
-    raise RuntimeError("kaboom")
+    # A ToolError carries its message to the client; the SDK (mcp 2.x) masks
+    # any other exception as "Error executing tool boom".
+    raise ToolError("kaboom")
 
 
 @server.tool()

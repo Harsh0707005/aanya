@@ -382,7 +382,7 @@ def test_schedule_title_lookup_does_not_confirm_other_users_ids(world):
 # ------------------------------------------------------------------ pending turns, learning gate
 def test_pending_turn_text_is_only_visible_to_its_asker(world, monkeypatch):
     t = world
-    monkeypatch.setattr(pending_turns, "_alive", lambda pid, cid: False)   # treat as interrupted
+    monkeypatch.setattr(pending_turns, "_alive", lambda pid, cid, row_id=None: False)   # treat as interrupted
     with as_(A):
         pid = pending_turns.begin("conv-" + t, f"{t} my unanswered question")
     assert pid

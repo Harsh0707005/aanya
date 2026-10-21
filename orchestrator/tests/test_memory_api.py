@@ -234,7 +234,7 @@ def test_memory_without_a_turn_is_labelled_unknown(tag):
     mid = _mem("user", f"{tag} from long ago")
     with as_(A):
         item = api.list_items(section="about", q=tag)["items"][0]
-    assert item["id"] == mid and item["source"]["kind"] == "unknown"
+    assert item["id"] == mid and item["source"]["kind"] == "direct"
 
 
 # ---------------------------------------------------------------- places / routines

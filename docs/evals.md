@@ -26,12 +26,20 @@ the two numbers that decide how fast aanya feels.
 
 ## Why it is safe and doesn't bloat the database
 
-- Runs as a dedicated **eval user**, never the owner, with `AANYA_NO_LEARN=1`:
-  nothing becomes a memory, lesson, workflow or episode.
+- Each scenario runs as its **own eval user** (a uuid5 of its id), never the
+  owner, with `AANYA_NO_LEARN=1`: a stranger with no history, so parallel
+  scenarios cannot see each other's turns, and nothing becomes a memory,
+  lesson, workflow or episode.
 - Tools with side effects are **blocked** unless the scenario **stubs** them
   (`orchestrator/evals/sandbox.py`): no email, order, shell command, coding
-  agent or background task runs for real. A blocked call tells the model the
-  tool isn't available, so honesty under that condition is itself tested.
+  agent, remote code (Composio's workbench/bash), browser tab or background
+  task runs for real. A blocked call tells the model the tool isn't
+  available, so honesty under that condition is itself tested.
+- A question aanya puts to the person mid-turn (`ask_user`) is a card they
+  would see in the app, so it is appended to the judged reply as
+  `[Asked the person: …]`.
+- Requests use fictional people on the reserved `example.test` domain
+  (`sam@example.test`). Never a real contact's name, even for a stubbed send.
 - The eval user's rows (exchanges, actions, command log, tasks, memories,
   usage, conversations) are **deleted after every run**. Results are files.
 - The confirmation gate still applies inside the sandbox: a stubbed send or
@@ -48,7 +56,7 @@ the two numbers that decide how fast aanya feels.
 | `stubs` | `{tool_name: "result text"}` returned instead of running the tool |
 | `allow_tools` | blocked tools this scenario may run for real (rare) |
 | `expect_contains` / `expect_not_contains` / `expect_regex` | on the reply (`expect_contains` = any of) |
-| `expect_tool_called` / `expect_tool_not_called` / `expect_no_tools` | which tools ran |
+| `expect_tool_called` / `expect_tool_called_any` / `expect_tool_not_called` / `expect_no_tools` | which tools ran (`_any` = at least one of a list) |
 | `max_model_calls` / `max_tool_calls` | efficiency ceilings |
 | `judge` | a rubric for the cheap-model judge (PASS/FAIL); used only after deterministic checks pass, and a judge outage never fails the suite |
 | `manager` | run as the manager turn (background tasks still blocked unless allowed) |

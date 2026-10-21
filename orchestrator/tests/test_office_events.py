@@ -110,6 +110,8 @@ def test_overlapping_turns_are_edge_triggered(client):
     class _Sink:
         task_ids = None
         _closed = False
+        is_admin = True
+        user_id = None
 
         def wants(self, ev):
             return True

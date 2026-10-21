@@ -228,7 +228,7 @@ def test_schedule_task_rejects_bad_precheck_and_stores_good_one(monkeypatch):
     from orchestrator.tools import load_tools
     load_tools()
     created = {}
-    monkeypatch.setattr(st.store, "create", lambda t, r, k, s, n: created.update(spec=s) or 42)
+    monkeypatch.setattr(st.store, "create", lambda t, r, k, s, n, **kw: created.update(spec=s) or 42)
     bad = st._schedule_task("m", "Check mail.", "interval", every_seconds=600,
                             check_tool="composio_multi_execute_tool", check_args={"bogus": 1}, fire_when="changed")
     assert bad.startswith("error:") and "unknown parameter" in bad

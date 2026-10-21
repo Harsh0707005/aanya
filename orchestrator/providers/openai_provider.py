@@ -1,5 +1,6 @@
 import json
 import os
+import re
 
 from openai import OpenAI
 
@@ -137,8 +138,15 @@ def _to_openai_messages(messages: list[Message]) -> list[dict]:
     return out
 
 
+def _takes_reasoning_effort(model: str) -> bool:
+    """Only the reasoning families accept `reasoning_effort`; gpt-4o-class
+    models reject the request outright ("Unrecognized request argument")."""
+    m = (model or "").lower()
+    return m.startswith("gpt-5") or bool(re.match(r"^o\d", m))
+
+
 class OpenAIProvider(ModelProvider):
-    def __init__(self, model: str | None = None) -> None:
+    def __init__(self, model: str | None = None) -> None:  # noqa: D107
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is not set")
@@ -160,10 +168,16 @@ class OpenAIProvider(ModelProvider):
         if system:
             openai_messages.insert(0, {"role": "system", "content": system})
         # OPENAI_REASONING_EFFORT=minimal|low|medium|high for reasoning models
-        # (gpt-5 family). Unset = the API default. Measured on a trivial turn:
-        # no difference (0 reasoning tokens either way); matters on real work.
+        # (gpt-5 family) overrides everything; otherwise the run's own hint
+        # (providers/hints.py: 'low' for a foreground quick/standard turn,
+        # the API default for deep requests and background work). A model
+        # that does not take the parameter (gpt-4o) gets none.
+        from . import hints as _hints
+
         effort = os.environ.get("OPENAI_REASONING_EFFORT", "").strip().lower()
-        if effort in {"minimal", "low", "medium", "high"}:
+        if effort not in {"minimal", "low", "medium", "high"}:
+            effort = (_hints.reasoning_effort.get() or "").strip().lower()
+        if effort in {"minimal", "low", "medium", "high"} and _takes_reasoning_effort(self._model):
             kwargs["reasoning_effort"] = effort
 
         result = self._client.chat.completions.create(

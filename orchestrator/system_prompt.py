@@ -8,6 +8,11 @@ _VOICE_ADDENDUM_PATH = _PROMPTS_DIR / "voice_addendum.md"
 _MANAGER_ADDENDUM_PATH = _PROMPTS_DIR / "manager_addendum.md"
 
 
+def project_root() -> str:
+    """The checkout this code runs from (the `orchestrator` package's parent)."""
+    return str(Path(__file__).resolve().parent.parent)
+
+
 def load_stable_system_prompt(voice: bool = False, manager: bool = False) -> str:
     """The part of the system prompt that is byte-identical from one request
     to the next for a given mode (voice / manager) — the base prompt and its
@@ -21,6 +26,13 @@ def load_stable_system_prompt(voice: bool = False, manager: bool = False) -> str
     clock and the per-request context now travel in the request message
     instead (see core.run / datetime_block)."""
     prompt = _BASE_PATH.read_text().strip()
+    # The base prompt names where aanya's own source lives (for self-
+    # maintenance through a coding agent). It is THIS checkout, wherever that
+    # is — never a literal path: a hardcoded owner path leaked the owner's
+    # username to every user, and a model that read it signed a stranger's
+    # email with the owner's name. Constant per process, so the cached prefix
+    # is unaffected.
+    prompt = prompt.replace("{{PROJECT_ROOT}}", project_root())
     if voice:
         prompt = f"{prompt}\n\n{_VOICE_ADDENDUM_PATH.read_text().strip()}"
     # The manager addendum comes LAST so its dispatch policy sits closest to the

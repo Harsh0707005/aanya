@@ -166,7 +166,8 @@
     if (!text.trim() || DROP.test(text)) return '';
     if (/(?:^|\s|[→┃])\s*note:/i.test(text)) {
       // Her own words: kept, minus internal plumbing names, paths, addresses.
-      return text.replace(/\bcomposio\b/gi, 'apps').replace(PATH, '').replace(LOCAL_URL, '').replace(/[ \t]{2,}/g, ' ').trimEnd();
+      // The word swap never touches a URL (a sign-in link's host stays whole).
+      return text.replace(/https?:\/\/[^\s<>()\[\]"']+|\bcomposio\b/gi, (m) => (/^https?:/i.test(m) ? m : 'apps')).replace(PATH, '').replace(LOCAL_URL, '').replace(/[ \t]{2,}/g, ' ').trimEnd();
     }
     text = text.replace(/\bthinking\s*\([^)]*\)/gi, 'thinking');
     if (/↳\s*(?:cursor|claude)/i.test(text)) return text.replace(/↳.*$/, '↳ working on the code');

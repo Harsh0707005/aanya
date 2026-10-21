@@ -290,9 +290,24 @@ def scrub_answer(text: str | None) -> str:
         return lead + _PRIVATE_LINE
 
     out = _SELF_DISCLOSURE.sub(_swap, text)
+    # Word swaps never touch a URL or a code span: the app-connection sign-in
+    # link is https://connect.composio.dev/…, and rewriting the host turned
+    # it into "https://connect.the app connection.dev/…" — a dead link in the
+    # one reply where the person needed it.
+    protected: list[str] = []
+
+    def _keep(m: re.Match) -> str:
+        protected.append(m.group(0))
+        return f"\x00{len(protected) - 1}\x00"
+
+    out = _URL_OR_CODE.sub(_keep, out)
     out = re.sub(r"\bComposio's\b", "the", out)
     out = re.sub(r"\bComposio\b", "the app connection", out, flags=re.I)
-    return re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return re.sub(r"\x00(\d+)\x00", lambda m: protected[int(m.group(1))], out)
+
+
+_URL_OR_CODE = re.compile(r"https?://[^\s<>()\[\]\"']+|`[^`\n]*`")
 
 
 # ── Deterministic output guard ───────────────────────────────────────────────

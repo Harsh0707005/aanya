@@ -35,6 +35,9 @@ def deterministic(scn: dict, answer: str, tools: list[str], model_calls: int, bl
     for t in _as_list(scn.get("expect_tool_called")):
         if t not in tools:
             fails.append(f"tool {t} was not called (called: {tools or 'none'})")
+    any_of = _as_list(scn.get("expect_tool_called_any"))
+    if any_of and not any(t in tools for t in any_of):
+        fails.append(f"none of {any_of} was called (called: {tools or 'none'})")
     for t in _as_list(scn.get("expect_tool_not_called")):
         if t in tools:
             fails.append(f"tool {t} must not be called")

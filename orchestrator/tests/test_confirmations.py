@@ -69,9 +69,9 @@ def _send():
 
 def test_soft_send_is_held_unless_the_request_asked_for_it():
     assert cf.check(*_send()) is not None                     # nobody asked to send
-    cf.set_request("send Leo the sample file")
+    cf.set_request("send Sam the sample file")
     assert cf.check(*_send()) is None                         # the person's own words
-    cf.set_request("draft a reply to Leo")                    # draft != send
+    cf.set_request("draft a reply to Sam")                    # draft != send
     assert cf.check(*_send()) is not None
 
 
