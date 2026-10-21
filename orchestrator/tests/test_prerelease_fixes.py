@@ -439,6 +439,9 @@ def test_overlapping_streams_each_keep_their_task_events(client, monkeypatch):
 
     monkeypatch.setattr(srv, "core_run", fake_run)
     monkeypatch.setattr(srv, "_STREAM_TAIL_SECONDS", 2, raising=False)
+    # Every task is reviewed now; stub it so no live model call decides
+    # whether the done event lands before the tail closes.
+    monkeypatch.setattr("orchestrator.tasks.review.review", lambda req, res: ("ok", "", ""))
     bodies: dict = {}
 
     def run(text, ip):

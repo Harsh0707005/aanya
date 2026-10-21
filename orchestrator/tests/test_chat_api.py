@@ -1303,6 +1303,9 @@ def test_ask_stream_forwards_worker_activity_after_manager_ack(client, monkeypat
     monkeypatch.setattr(srv, "core_run", fake_run)
     monkeypatch.setattr("orchestrator.core.run", fake_run)
     monkeypatch.setattr(srv, "_STREAM_TAIL_SECONDS", 8)
+    # Every task is reviewed now; stub it so no live model call decides
+    # whether the done event lands before the tail closes.
+    monkeypatch.setattr("orchestrator.tasks.review.review", lambda req, res: ("ok", "", ""))
 
     with c.stream(
         "POST",
