@@ -1,15 +1,23 @@
 """The reviewer sub-agent + the developer-style adjudication loop.
 
-review(): an independent, unbiased pass over a completed task's result (a fresh
-provider call with only the reviewer prompt — no aanya persona, memory, or
-tools) to catch hallucinations/failures. Returns (verdict, severity, note).
+review(): an independent, unbiased pass over ANY completed task's result (a
+fresh provider call with only the reviewer prompt — no aanya persona, memory,
+or tools) to catch hallucinations, failures, and — the point of running it on
+every task — a success claimed without the real effect being verified. Uses
+the cheap model (like the spoken-summary pass) so one call per task stays
+cheap. Returns (verdict, severity, note).
 
 adjudicate(): when the reviewer raises a SEVERE concern, this hands the result
 back to aanya — like a developer responding to a code review — to decide
 whether the concern is valid and FIX the result, or push back if the reviewer
-is wrong. It's a full worker pass (has tools) so it can actually re-verify/redo.
+is wrong. It's a full worker pass (has tools) so it can actually re-verify/redo
+the real state the cheap text-only reviewer couldn't check itself.
 
-Both are best-effort: any failure degrades gracefully and never blocks a task.
+record_outcome_lesson(): on a flagged outcome, store a durable feedback memory
+so the mistake compounds into future behaviour, the way a failed tool call
+already writes a tool lesson.
+
+All are best-effort: any failure degrades gracefully and never blocks a task.
 """
 
 import re
@@ -29,6 +37,30 @@ def _clip(text: str) -> str:
     return text if len(text) <= _MAX_CHARS else text[:_MAX_CHARS] + "\n...[truncated]"
 
 
+def _cheap_provider():
+    """The cheap model (same choice as the spoken-summary pass), so running the
+    reviewer on every task is affordable. Falls back to the default provider."""
+    try:
+        from ..config import _PROVIDERS, load_provider, resolve_provider_name
+        from ..spoken import spoken_model_name
+        import os
+
+        raw = os.environ.get("MODEL_PROVIDER", "claude")
+        key = resolve_provider_name(raw) or (raw or "claude").strip().lower()
+        cls = _PROVIDERS.get(key)
+        model = spoken_model_name(key)
+        if cls is None:
+            return load_provider()
+        try:
+            return cls(model=model) if model else cls()
+        except TypeError:
+            return cls()
+    except Exception:
+        from ..config import load_provider
+
+        return load_provider()
+
+
 def review(request: str, result: str) -> tuple[str, str, str]:
     """Return (verdict, severity, note): verdict is 'ok' or 'concerns';
     severity is '', 'minor', 'major', or 'critical'; note is a short reason.
@@ -41,7 +73,6 @@ def review(request: str, result: str) -> tuple[str, str, str]:
     Wrapped in busy_marker.busy() so the reloader can see this as busy too."""
     try:
         from .. import busy_marker
-        from ..config import load_provider
         from ..providers.base import Message
 
         system = _REVIEWER_PROMPT_PATH.read_text().strip()
@@ -50,7 +81,7 @@ def review(request: str, result: str) -> tuple[str, str, str]:
             f"RESULT THE WORKER PRODUCED:\n{_clip(result)}\n\nReview it."
         )
         with busy_marker.busy():
-            response = load_provider().complete([Message(role="user", content=content)], system=system)
+            response = _cheap_provider().complete([Message(role="user", content=content)], system=system)
         text = (response.content or "").strip()
         if not text.upper().startswith("CONCERNS"):
             return "ok", "", ""
@@ -122,3 +153,29 @@ def adjudicate(
     except Exception as exc:
         print(f"[review] warning: adjudication failed: {exc}", file=sys.stderr)
         return result
+
+
+def record_outcome_lesson(request: str, note: str) -> None:
+    """Store a durable feedback memory from a flagged task outcome, so the same
+    mistake compounds into future behaviour the way a failed tool call writes a
+    tool lesson. Deduped by the memory store (a repeat of the same lesson is a
+    no-op), best-effort, and never blocks the task. Only called on a real
+    concern, which is the minority of tasks, so it stays cheap."""
+    note = (note or "").strip()
+    if not note:
+        return
+    try:
+        from ..memory import consolidate, store
+
+        ask = " ".join((request or "").split())[:160]
+        content = (
+            f"On a task to “{ask}” a review flagged: {note}. "
+            "When a task's job is to achieve or change something, verify the real "
+            "effect before reporting success."
+        )
+        consolidate._store_fact(
+            store.all_memories(),
+            {"type": "feedback", "content": content, "confidence": 0.9},
+        )
+    except Exception as exc:  # learning must never break a task
+        print(f"[review] warning: failed to record outcome lesson: {exc}", file=sys.stderr)

@@ -40,6 +40,13 @@ requires_db = pytest.mark.skipif(not _db_available(), reason="DATABASE_URL not u
 
 
 @pytest.fixture(autouse=True)
+def _skip_review(monkeypatch):
+    """These test task lifecycle/activity/thoughts, not the reviewer. Every task
+    now ends with a review pass; neutralize it so it can't make a real provider
+    call or alter the result here."""
+    monkeypatch.setattr("orchestrator.tasks.review.review", lambda req, res: ("ok", "", ""))
+
+@pytest.fixture(autouse=True)
 def _isolated_task_registry(monkeypatch):
     """Same isolation as test_task_progress.py — runner._registry is a
     module-level singleton shared process-wide."""

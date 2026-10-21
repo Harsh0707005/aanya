@@ -15,6 +15,13 @@ from orchestrator.tasks.registry import TaskRegistry, TaskStatus
 
 
 @pytest.fixture(autouse=True)
+def _skip_review(monkeypatch):
+    """These test task lifecycle/activity/thoughts, not the reviewer. Every task
+    now ends with a review pass; neutralize it so it can't make a real provider
+    call or alter the result here."""
+    monkeypatch.setattr("orchestrator.tasks.review.review", lambda req, res: ("ok", "", ""))
+
+@pytest.fixture(autouse=True)
 def _isolated_task_registry(monkeypatch):
     """runner._registry is a module-level singleton shared by the whole
     process (including other test files, e.g. test_server.py's /tasks

@@ -1,7 +1,8 @@
 """Real incident: a reload restart landed exactly during the reviewer's own
 provider call (`tasks/review.review()`), because that call goes straight to
 `load_provider().complete()` and never through `core.run()` — the only place
-`busy_marker` (the reload-defer signal) is hooked. core.run() had already
+`busy_marker` (the reload-defer signal) is hooked. (review() now uses
+_cheap_provider() for that call, wrapped the same way.) core.run() had already
 returned and released busy_marker by the time review() started, so the
 reloader saw "not busy" and killed the task mid-review.
 
@@ -43,10 +44,9 @@ def test_review_marks_busy_during_the_provider_call(monkeypatch):
             seen["during"] = _mine()
             return _FakeResponse("OK. Looks fine.")
 
-    # review() imports load_provider from ..config lazily inside the try —
-    # patch it at the source module so that import resolves to the fake.
-    import orchestrator.config as config_mod
-    monkeypatch.setattr(config_mod, "load_provider", lambda: _FakeProvider())
+    # review() gets its provider from _cheap_provider() (the cheap model) —
+    # patch that so it resolves to the fake.
+    monkeypatch.setattr(review_mod, "_cheap_provider", lambda: _FakeProvider())
 
     assert _mine() == 0
     verdict, severity, note = review_mod.review("do the thing", "did the thing")
@@ -60,8 +60,7 @@ def test_review_clears_busy_marker_even_when_the_provider_raises(monkeypatch):
         def complete(self, messages, system=None):
             raise RuntimeError("network blip")
 
-    import orchestrator.config as config_mod
-    monkeypatch.setattr(config_mod, "load_provider", lambda: _BoomProvider())
+    monkeypatch.setattr(review_mod, "_cheap_provider", lambda: _BoomProvider())
 
     assert _mine() == 0
     verdict, severity, note = review_mod.review("do the thing", "did the thing")
@@ -76,8 +75,7 @@ def test_review_still_parses_concerns_correctly_with_the_wrap_in_place(monkeypat
         def complete(self, messages, system=None):
             return _FakeResponse("CONCERNS [critical]: fabricated a precise figure")
 
-    import orchestrator.config as config_mod
-    monkeypatch.setattr(config_mod, "load_provider", lambda: _ConcernedProvider())
+    monkeypatch.setattr(review_mod, "_cheap_provider", lambda: _ConcernedProvider())
 
     verdict, severity, note = review_mod.review("do the thing", "did the thing")
     assert verdict == "concerns"

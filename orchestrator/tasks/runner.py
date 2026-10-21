@@ -50,12 +50,6 @@ MANAGER_ONLY_TOOLS = {
     "start_task", "list_tasks", "task_status", "cancel_task", "resume_task", "send_thought",
 }
 
-# The reviewer + adjudication loop runs ONLY for code-specific tasks — ones
-# that built a tool or changed/updated code. Those are where an independent
-# review catches real bugs; running it on research/lookup answers adds cost for
-# little gain. A task counts as code work if the worker used one of these.
-CODE_TOOLS = {"create_tool", "cursor_agent", "claude_code"}
-
 # Videos, images and decks are made with the coding agents too, but the
 # reviewer judges code correctness. On these it argued about wording and cost a
 # whole second run, so they skip review. A task counts as one when its run
@@ -1022,8 +1016,6 @@ def _run_task_body(
         # Imported lazily to avoid a circular import (core -> tools -> runner).
         from ..core import run as core_run
 
-        # Track which tools the worker used, so review runs only on code tasks.
-        used_tools: set[str] = set()
         # A worker can silently try a bad/nonexistent tool, hit "error:", and
         # switch approach with nothing audible to show for it. Speak the FIRST
         # such failure per task (a heads-up, not a play-by-play — a retry loop
@@ -1031,7 +1023,6 @@ def _run_task_body(
         failure_announced = False
 
         def _on_tool_start(tool_name: str) -> None:
-            used_tools.add(tool_name)
             # Live activity, for free, for every task — no worker cooperation
             # needed. task_progress (below) lets a worker add richer notes on
             # top of this, but this alone already answers "what's it doing".
@@ -1134,19 +1125,19 @@ def _run_task_body(
             )
             _persist(task, source)
             _emit_terminal("failed", task, source, conversation_id)
-        elif not (used_tools & CODE_TOOLS) or _is_media_task(
-            task, _worker_attachments(source, conversation_id)
-        ):
-            # Not a code task (no tool-build / code change), or one whose
-            # deliverable is a video/image/deck — skip review; it's only worth
-            # the cost on generated/changed code.
+        elif _is_media_task(task, _worker_attachments(source, conversation_id)):
+            # A video/image/deck deliverable can't be judged from its text —
+            # skip review for those only.
             _registry.update(task.id, status=TaskStatus.DONE, result=result, finished_at=time.time())
             _persist(task, source)
             _emit_terminal("done", task, source, conversation_id)
         else:
-            # Code task: independent reviewer sub-agent — an unbiased pass over
-            # the generated/changed code to catch bugs/failure before reporting.
-            from .review import SEVERE, adjudicate, review
+            # Every task ends by checking it actually worked: an independent,
+            # cheap reviewer pass over the result (catches fabrication, over-
+            # confidence, and a success claimed without the real effect being
+            # verified). A severe concern is handed to adjudication, which has
+            # tools to re-check the real state the reviewer couldn't.
+            from .review import SEVERE, adjudicate, record_outcome_lesson, review
 
             _registry.add_activity(task.id, "independent review in progress...")
             _emit("reviewing", task)  # visible + spoken: the reviewer is now checking this
@@ -1168,8 +1159,10 @@ def _run_task_body(
             verdict, severity, note = review(brief, result)
             rechecked = False
             # Severe concern -> hand it back to aanya (developer answering a
-            # reviewer) to fix or push back before the user hears the result.
+            # reviewer) to fix or push back before the user hears the result,
+            # and record a durable lesson so the mistake compounds.
             if verdict == "concerns" and severity in SEVERE:
+                record_outcome_lesson(task.request, note)
                 if task.cancel_event.is_set():
                     _registry.update(task.id, status=TaskStatus.CANCELLED, finished_at=time.time())
                     _persist(task, source)
