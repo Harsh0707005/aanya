@@ -159,6 +159,12 @@ class OpenAIProvider(ModelProvider):
         openai_messages = _to_openai_messages(messages)
         if system:
             openai_messages.insert(0, {"role": "system", "content": system})
+        # OPENAI_REASONING_EFFORT=minimal|low|medium|high for reasoning models
+        # (gpt-5 family). Unset = the API default. Measured on a trivial turn:
+        # no difference (0 reasoning tokens either way); matters on real work.
+        effort = os.environ.get("OPENAI_REASONING_EFFORT", "").strip().lower()
+        if effort in {"minimal", "low", "medium", "high"}:
+            kwargs["reasoning_effort"] = effort
 
         result = self._client.chat.completions.create(
             model=self._model,

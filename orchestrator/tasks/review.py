@@ -163,7 +163,7 @@ def record_outcome_lesson(request: str, note: str) -> None:
             "effect before reporting success."
         )
         consolidate._store_fact(
-            store.all_memories(),
+            None,  # nearest-memories dedup via the vector index
             {"type": "feedback", "content": content, "confidence": 0.9},
         )
     except Exception as exc:  # learning must never break a task

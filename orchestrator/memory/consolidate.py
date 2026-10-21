@@ -216,7 +216,7 @@ def _fact_entity_ids(fact: dict) -> set[int]:
 
 
 def _store_fact(
-    existing: list[dict],
+    existing: list[dict] | None,
     fact: dict,
     source_exchange_id: int | None = None,
     entity_index: dict[int, set[int]] | None = None,
@@ -227,7 +227,14 @@ def _store_fact(
     `source_exchange_id` is the provenance stamp (which exchange this came
     from). `entity_index` maps existing memory id -> entity ids, enabling the
     stricter same-entity paraphrase check; without it only the global bar
-    applies."""
+    applies.
+
+    ``existing=None`` means "dedup against the nearest memories only": the
+    candidates come from the vector index (store.nearest_memories) instead of
+    a full all_memories() snapshot — one ANN query instead of loading every
+    embedding (46 MB at ~8k memories). Right for a single fact saved mid-turn
+    (the `remember` tool, an outcome lesson); a batch pass keeps passing its
+    shared snapshot so facts also dedup against each other."""
     content = (fact.get("content") or "").strip()
     type_ = fact.get("type")
     if not content or type_ not in _MEMORY_TYPES:
@@ -248,6 +255,8 @@ def _store_fact(
     embedding = embed(content)
     if embedding is None:
         return None, set()
+    if existing is None:
+        existing = store.nearest_memories(embedding, limit=60) or store.all_memories()
 
     # Dedup / supersession against existing memories: the BEST match, not the
     # first one over the bar. Same type + shared entity lowers the bar so a

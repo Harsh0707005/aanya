@@ -105,7 +105,30 @@ def _usage_weights() -> dict:
     return weights
 
 
+_stable_top: dict[int, set] = {}
+
+
+def stable_usage_top(n: int) -> set[str]:
+    """The n most-used tools, computed ONCE per process (not re-read every
+    120 s like the lightweight selector) so the core tool list — and with it
+    the cached prompt prefix — does not drift between turns. Empty when usage
+    is unavailable."""
+    if n <= 0:
+        return set()
+    hit = _stable_top.get(n)
+    if hit is not None:
+        return hit
+    try:
+        weights = _usage_weights() or {}
+        top = {k for k, _ in sorted(weights.items(), key=lambda kv: -kv[1])[:n]}
+    except Exception:
+        top = set()
+    _stable_top[n] = top
+    return top
+
+
 def reset_cache() -> None:
+    _stable_top.clear()
     """Drop the cached usage weights (tests, and after a tool is built)."""
     with _lock:
         _cached.clear()

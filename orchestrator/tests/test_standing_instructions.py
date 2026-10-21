@@ -41,7 +41,7 @@ def test_question_check_sees_the_persons_own_messages_when_the_window_is_full(mo
     notes = [Message(role="assistant", content=f"[Background task {i} completed: long result]") for i in range(8)]
     monkeypatch.setattr(history, "turns_for_conversation", lambda cid: notes)
     monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: _rows())
-    monkeypatch.setattr(retrieval, "relevant_memories", lambda q: "")
+    monkeypatch.setattr(retrieval, "relevant_memories", lambda *a, **k: "")
     ctx = user_input._context_for("which credential should I use?", "c1")
     assert "Earlier, the person said:" in ctx
     assert "I'm going AFK, decide yourself" in ctx

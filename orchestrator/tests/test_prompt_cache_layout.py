@@ -82,8 +82,12 @@ def test_messages_are_append_only_across_turns(hermetic):
         assert later[:len(earlier)] == earlier, "an earlier message was rewritten between turns"
 
 
-def test_full_disclosure_is_the_default_and_sends_every_schema(hermetic, monkeypatch):
+def test_full_disclosure_sends_every_schema(hermetic, monkeypatch):
+    # The default is now "core" (full schemas for the core set, one-line stubs
+    # for the rest); "full" is still available and must still send everything.
     monkeypatch.setattr(core, "_LIGHTWEIGHT_DISCLOSURE_THRESHOLD", 0)
+    assert core._disclosure_mode() == "core"
+    monkeypatch.setenv("AANYA_TOOL_DISCLOSURE", "full")
     assert core._disclosure_mode() == "full"
     tools = core._build_tool_list(set(), set(), "anything")
     assert [t["name"] for t in tools] == ["echo_tool", "other_tool"]
@@ -93,6 +97,10 @@ def test_full_disclosure_is_the_default_and_sends_every_schema(hermetic, monkeyp
 
 
 def test_tool_list_is_reused_unless_the_registry_changes(hermetic, monkeypatch):
+    # In "core" mode a tool CALLED this run becomes unlocked and the list is
+    # rebuilt once for it; "full" mode has nothing to unlock, so it is built
+    # exactly once per run.
+    monkeypatch.setenv("AANYA_TOOL_DISCLOSURE", "full")
     built = []
     real = core._build_tool_list
     monkeypatch.setattr(core, "_build_tool_list", lambda *a, **k: built.append(1) or real(*a, **k))

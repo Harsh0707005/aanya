@@ -61,7 +61,7 @@ def run_harness(monkeypatch):
     monkeypatch.setattr(core.history, "recent_turns", recent_turns)
     monkeypatch.setattr(core.history, "turns_for_conversation", turns_for_conversation)
     monkeypatch.setattr(core.history, "recent_work", lambda: "")
-    monkeypatch.setattr(core.retrieval, "relevant_memories", lambda q: "")
+    monkeypatch.setattr(core.retrieval, "relevant_memories", lambda *a, **k: "")
     monkeypatch.setattr(core.retrieval, "learned_workflows", lambda: "")
     monkeypatch.setattr(core.retrieval, "tool_lessons", lambda names: "")
     monkeypatch.setattr(core.saved_workflows, "relevant_workflows", lambda q: "")

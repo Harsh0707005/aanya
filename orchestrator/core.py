@@ -130,8 +130,42 @@ def _disclosure_mode() -> str:
     the full catalogue. Even there the list is computed ONCE per run and only
     rebuilt when a tool is unlocked or the registry itself changes.
     """
-    mode = os.environ.get("AANYA_TOOL_DISCLOSURE", "full").strip().lower()
-    return "lightweight" if mode == "lightweight" else "full"
+    mode = os.environ.get("AANYA_TOOL_DISCLOSURE", "core").strip().lower()
+    return mode if mode in {"full", "lightweight", "core"} else "core"
+
+
+# "core" (the default since 2026-10-21): full schemas for a STABLE everyday set
+# — the always-full meta tools, _CORE_TOOLS, the tools this machine actually
+# uses most (usage top-N computed once per process, so the list doesn't drift
+# between turns and stays inside the cached prefix), their families, and
+# anything unlocked this run — and a one-line stub for everything else, with
+# get_tool_schema to fetch the rest on demand. Measured: the full catalogue is
+# ~50k tokens of a ~68k-token prompt, and gpt-5 spends 6-11 s on that prompt
+# where it spends ~1 s on a small one; stubs cut the prompt roughly in half.
+_CORE_TOOLS = frozenset({
+    "web_search", "read_file", "make_file", "send_file", "view_image", "screen_capture",
+    "remember", "search_memory", "update_memory", "forget",
+    "run_shell", "wait_for", "web_api_call",
+    "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_fill_form",
+    "browser_wait_for", "browser_find",
+    "composio_search_tools", "composio_get_tool_schemas", "composio_multi_execute_tool",
+    "composio_manage_connections", "app_accounts",
+    "start_task", "list_tasks", "task_status", "cancel_task", "send_thought", "task_note", "task_progress",
+    "schedule_task", "list_schedules", "ask_user", "mac_notification", "site_note", "app_note",
+})
+_CORE_USAGE_TOP_N = 12
+_STUB_DESCRIPTION_CHARS = 160
+
+
+def _stub_description(text: str) -> str:
+    """The first sentence of a tool description, capped, for a stubbed tool."""
+    t = " ".join((text or "").split())
+    cut = t.find(". ")
+    if 0 < cut < _STUB_DESCRIPTION_CHARS:
+        t = t[: cut + 1]
+    if len(t) > _STUB_DESCRIPTION_CHARS:
+        t = t[: _STUB_DESCRIPTION_CHARS - 1].rstrip() + "…"
+    return t
 
 # When a single model response requests several tool calls, they're independent
 # by construction (the model chose them without seeing each other's results), so
@@ -688,6 +722,26 @@ def _switch_provider_after_failure(exc, provider, tried: list[str]):
     first = tried[0]
     raise provider_errors.ProviderUnavailable(first, reason, detail, tried) from exc
 
+def warm_up() -> None:
+    """Pay the cold-start costs before the first person asks: the tool
+    registry, the embeddings client and the vector store connection. Measured:
+    the first relevant_memories() of a process took 2.6 s, the next 0.2 s.
+    Best-effort; meant for a daemon thread at server start."""
+    try:
+        from .tools import load_tools
+
+        load_tools()
+    except Exception:
+        pass
+    try:
+        from .memory import embeddings, store
+
+        embeddings.embed("warm up")
+        store.vector_available()
+    except Exception:
+        pass
+
+
 def _is_worker_source(source) -> bool:
     """Whether this run is a background worker (dispatched by the manager, a
     schedule, or a watcher) rather than the user-facing loop."""
@@ -700,6 +754,7 @@ def _gather_preflight(
     *,
     source: str | None = None,
     conversation_id: str | None = None,
+    quick: bool = False,
 ) -> tuple[list, str, str, str, str, str, str, str, str, str]:
     """Gather the independent pre-flight context blocks concurrently.
 
@@ -722,7 +777,7 @@ def _gather_preflight(
     from . import projects as _projects
     from . import site_memory as _site_memory
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=11) as pool:  # one per lookup: nothing queues
         # Chat threads pass conversation_id so history is the opened chat, not
         # the global recent window. Voice / REPL / one-shot / workers leave it
         # None and keep the existing recent_turns() behaviour unchanged.
@@ -743,7 +798,12 @@ def _gather_preflight(
             f_turns = _submit(history.turns_for_conversation, conversation_id)
         else:
             f_turns = _submit(history.recent_turns)
-        f_memory = _submit(retrieval.relevant_memories, query)
+        # Quick turns skip the memory rerank (a model call); the normal path
+        # keeps the plain one-argument call so existing seams stay valid.
+        if quick:
+            f_memory = _submit(lambda: retrieval.relevant_memories(query, rerank=False))
+        else:
+            f_memory = _submit(retrieval.relevant_memories, query)
         f_workflows = _submit(retrieval.learned_workflows)
         f_lessons = _submit(retrieval.tool_lessons, tool_names)
         f_projects = _submit(_projects.prompt_block)
@@ -795,29 +855,33 @@ def _build_tool_list(
     meta = [s for s in full if s["name"] in _ALWAYS_FULL_TOOLS]
     content = [s for s in full if s["name"] not in _ALWAYS_FULL_TOOLS]
 
-    if _disclosure_mode() == "full" or len(content) <= _LIGHTWEIGHT_DISCLOSURE_THRESHOLD:
+    mode = _disclosure_mode()
+    if mode == "full" or len(content) <= _LIGHTWEIGHT_DISCLOSURE_THRESHOLD:
         return full
 
-    # Past the threshold, spend a small budget of full schemas on the tools
-    # this request is most likely to need — scored from recent use and from how
-    # well each tool's own name/description matches the request. Anything
-    # already unlocked via get_tool_schema during this run stays unlocked.
-    unlocked = unlocked | tool_selection.select_full_schema_tools(
-        query, content, always=set(unlocked), families=tool_families()
-    )
+    if mode == "core":
+        chosen = set(unlocked) | _CORE_TOOLS | tool_selection.stable_usage_top(_CORE_USAGE_TOP_N)
+        unlocked = tool_selection._expand_families(chosen, tool_families())
+    else:
+        # lightweight: a small per-request budget of full schemas, scored from
+        # recent use and how well each tool's own description matches the
+        # request. Anything unlocked via get_tool_schema this run stays unlocked.
+        unlocked = unlocked | tool_selection.select_full_schema_tools(
+            query, content, always=set(unlocked), families=tool_families()
+        )
 
     result = list(meta)
     for schema in content:
         if schema["name"] in unlocked:
             result.append(schema)
             continue
+        desc = _stub_description(schema["description"]) if mode == "core" else schema["description"]
         result.append(
             {
                 "name": schema["name"],
                 "description": (
-                    schema["description"]
-                    + f" Call get_tool_schema(['{schema['name']}']) first to see its exact parameters "
-                    "before calling it."
+                    desc + f" Call get_tool_schema(['{schema['name']}']) first to see its exact "
+                    "parameters before calling it."
                 ),
                 "parameters": {"type": "object", "properties": {}},
             }
@@ -949,6 +1013,12 @@ def run(
     # worker inside _gather_preflight — a bare ThreadPoolExecutor thread
     # would otherwise start empty and assemble the owner's context.
     tool_names = [s["name"] for s in (all_schemas() or []) if s["name"] not in excluded]
+    # How much work this request deserves, from the person's own words
+    # (effort.py). Assessed before the preflight so a quick turn can skip the
+    # memory rerank's model call.
+    from . import effort as _effort
+
+    effort_level = _effort.assess(query)
     _stage_rt = stage_log.begin_run()
     _pf0 = time.monotonic()
     (
@@ -964,7 +1034,8 @@ def run(
         global_block,
         knowledge_block,
     ) = _gather_preflight(
-        query, tool_names, source=source, conversation_id=conversation_id
+        query, tool_names, source=source, conversation_id=conversation_id,
+        quick=(effort_level == _effort.QUICK),
     )
     _stage_rt.context_ms = (time.monotonic() - _pf0) * 1000
     stage_log.emit("chat: context ready", "memory, history, projects", _stage_rt.context_ms)
@@ -1086,11 +1157,7 @@ def run(
         )
 
     # ---- Per-request context: rides WITH the request, not in the system ---
-    # How much work this request deserves, from the user's own words (see
-    # effort.py). Rides with the request so the cached prefix is untouched.
-    from . import effort as _effort
-
-    effort_level = _effort.assess(query)
+    # (effort_level was assessed above, before the preflight.)
     try:
         from . import user_input as _ui_req
 
@@ -1549,7 +1616,7 @@ def _tools_for_turn(prev_tools, prev_key, unlocked: set[str], excluded: set[str]
         catalogue = json.dumps(all_schemas(), sort_keys=True, default=str)
     except Exception:
         catalogue = ""
-    key = (hash(catalogue), frozenset(unlocked) if _disclosure_mode() == "lightweight" else None)
+    key = (hash(catalogue), frozenset(unlocked) if _disclosure_mode() != "full" else None)
     if prev_tools is not None and key == prev_key:
         return prev_tools, key
     return _build_tool_list(unlocked, excluded, query), key

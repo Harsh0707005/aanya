@@ -22,10 +22,9 @@ def _remember(content: str, type: str = "user", entities=None) -> str:
         return "error: can't save memory — embeddings are unavailable (no OPENAI_API_KEY set)."
     # Reuse consolidation's dedup + supersession + entity-attach. confidence 1.0
     # because the user asked for this explicitly (strongest provenance).
-    existing = store.all_memories()
     ents = [str(e) for e in (entities or []) if str(e).strip()]
     mem_id, _ent_ids = consolidate._store_fact(
-        existing,
+        None,  # dedup against the nearest memories via the vector index, not a full load
         {"type": type, "content": content, "confidence": 1.0, "entities": ents},
     )
     if mem_id is None:

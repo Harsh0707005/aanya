@@ -550,7 +550,7 @@ def llm_filter(query: str, hits: list[dict], timeout_s: float = _RERANK_TIMEOUT_
     return [h for h in chosen if not (h["id"] in seen or seen.add(h["id"]))]
 
 
-def relevant_memories(query: str, max_tokens: int | None = None) -> str:
+def relevant_memories(query: str, max_tokens: int | None = None, rerank: bool = True) -> str:
     """Formatted, token-budgeted block for the system prompt: relevant entity
     summaries (a cheap 'what is this thing'), the highest-scoring current
     memories, and any relevant past episodes (stories). Empty string when
@@ -578,7 +578,7 @@ def relevant_memories(query: str, max_tokens: int | None = None) -> str:
     # to every other user.
     ep_thread = _threading.Thread(target=contextvars.copy_context().run, args=(_eps,), daemon=True)
     ep_thread.start()
-    if hits and rerank_enabled():
+    if hits and rerank and rerank_enabled():
         hits = llm_filter(query, hits)
     ep_thread.join(timeout=_RERANK_TIMEOUT_S + 4)
     episodes = ep_box.get("v") or []

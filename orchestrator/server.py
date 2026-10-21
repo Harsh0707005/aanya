@@ -3045,10 +3045,17 @@ def _http_exception_handler(request: Request, exc: HTTPException) -> JSONRespons
 
 def main() -> None:
     """Entry point for the `aanya-server` console script."""
+    import threading
+
     import uvicorn
     from dotenv import load_dotenv
 
     load_dotenv()
+    # Pay the cold-start costs (tool registry, embeddings client, vector
+    # store) now, in the background, not on the first person's first turn.
+    from . import core as _core
+
+    threading.Thread(target=_core.warm_up, name="aanya-warm-up", daemon=True).start()
 
     if not _expected_token():
         print(
