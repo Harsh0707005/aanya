@@ -882,6 +882,20 @@ def run(
         except _quota.QuotaExceeded as _exc:
             return _exc.message
 
+    # Outward-action confirmations (orchestrator/confirmations.py): the gate
+    # reads this run's request to see what the person already asked for, and a
+    # user-facing turn counts as the person replying to any pending hold.
+    from . import confirmations as _confirm
+
+    _confirm_token = _confirm.set_request(query)
+    if not _is_worker_source(source):
+        try:
+            from . import user_scope as _us
+
+            _confirm.note_user_turn(_us.effective_user_id(), query)
+        except Exception:
+            pass
+
     ui.set_run_label(source)  # group this run's status lines (worker vs manager)
     # Explicit per-turn routing ("ask Claude for this", "use OpenAI", …) —
     # override applies to THIS run only; default MODEL_PROVIDER is untouched
@@ -1200,6 +1214,7 @@ def run(
         )
     finally:
         _provenance.end(provenance_token)
+        _confirm.reset_request(_confirm_token)
         if proc_run is not None:
             _proc_guard.end_run(*proc_run)
         if mission_token is not None:

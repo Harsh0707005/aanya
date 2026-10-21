@@ -139,9 +139,20 @@ def _log_command(name: str, info: dict, result: str, started: float) -> None:
     #   server scope: everything else that ran on this box.
     # Never allowed to break a tool call.
     try:
-        if name == "get_tool_schema" or "route" not in info:
-            return  # bookkeeping noise / unknown tool / invalid args — nothing ran
+        if name == "get_tool_schema":
+            return  # bookkeeping noise
         from .. import command_log
+
+        if "route" not in info:
+            if info.get("confirm"):
+                # Held for the person's go-ahead: worth a line in their log.
+                command_log.record(
+                    scope=command_log.SCOPE_SERVER, tool=name, status="asked",
+                    args_preview=", ".join(f"{k}={v}" for k, v in (info.get("args") or {}).items()),
+                    summary=f"Asked you first: aanya wanted to {info['confirm']}",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
+            return  # unknown tool / invalid args — nothing ran
 
         route = info["route"]
         runs_on = info.get("runs_on", "server")
@@ -165,11 +176,15 @@ def _log_command(name: str, info: dict, result: str, started: float) -> None:
         except Exception:
             pass
         args = info.get("args") or {}
+        from .. import plain_log
+
+        scope = command_log.SCOPE_DEVICE if is_device else command_log.SCOPE_SERVER
         command_log.record(
-            scope=command_log.SCOPE_DEVICE if is_device else command_log.SCOPE_SERVER,
+            scope=scope,
             tool=name,
             status=status,
             args_preview=", ".join(f"{k}={v}" for k, v in args.items()),
+            summary=plain_log.summarize(name, args, status, scope, getattr(device, "name", None)),
             duration_ms=int((time.monotonic() - started) * 1000),
             device_id=getattr(device, "device_id", None),
             device_name=getattr(device, "name", None),
@@ -243,6 +258,19 @@ def _execute_routed(name: str, arguments: dict, cancel_event, info: dict, _depth
     # execute on the server. `where` is an optional routing hint the model
     # may pass; handlers do not declare it, so it is popped here.
     call_args = dict(arguments or {})
+    # Outward / irreversible actions (send, publish, pay, delete) are put to
+    # the person before they run — one rule here, not in the prompt. See
+    # orchestrator/confirmations.py. Logged as status "asked".
+    try:
+        from .. import confirmations as _confirm
+
+        held = _confirm.check(name, call_args)
+    except Exception:
+        held = None
+    if held is not None:
+        info["confirm"] = held[1]
+        info["args"] = call_args
+        return held[0]
     props = (tool.schema().get("parameters") or {}).get("properties") or {}
     runs_on = (getattr(tool, "runs_on", None) or "server").strip().lower() or "server"
     where = "auto"

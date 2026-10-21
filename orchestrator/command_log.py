@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS command_log (
 );
 CREATE INDEX IF NOT EXISTS command_log_created_idx ON command_log (created_at DESC);
 CREATE INDEX IF NOT EXISTS command_log_scope_user_idx ON command_log (scope, user_id, created_at DESC);
+ALTER TABLE command_log ADD COLUMN IF NOT EXISTS summary TEXT;
 """
 
 # Same once-per-process DDL + shared advisory lock as logging_store.py (see
@@ -83,6 +84,7 @@ _SCHEMA_LOCK_KEY = 727001
 _COLUMNS = (
     "id", "created_at", "user_id", "scope", "tool", "args_preview", "status",
     "duration_ms", "device_id", "device_name", "source", "conversation_id", "message",
+    "summary",
 )
 
 _ring: collections.deque = collections.deque(maxlen=_RING_MAX)
@@ -166,8 +168,10 @@ def record(
     source: str | None = None,
     conversation_id: str | None = None,
     message: str | None = None,
+    summary: str | None = None,
 ) -> None:
-    """Log one command. Never raises."""
+    """Log one command. Never raises. ``summary`` is the plain-words line the
+    person's activity view shows (orchestrator/plain_log.py)."""
     try:
         if scope not in _SCOPES:
             return
@@ -192,6 +196,7 @@ def record(
             "conversation_id": conversation_id,
             "args_preview": preview,
             "message": message,
+            "summary": (summary or "")[:300] or None,
         }
         _publish(row)
         _enqueue_write(row)
@@ -263,13 +268,14 @@ def _write_batch(batch: list[dict]) -> None:
                     cur.execute(
                         "INSERT INTO command_log (id, created_at, user_id, scope, tool, "
                         "args_preview, status, duration_ms, device_id, device_name, source, "
-                        "conversation_id, message) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                        "conversation_id, message, summary) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                         "ON CONFLICT (id) DO NOTHING",
                         (
                             r["id"], r["created_at"], r["user_id"], r["scope"], r["tool"],
                             r["args_preview"], r["status"], r["duration_ms"], r["device_id"],
                             r["device_name"], r["source"], r["conversation_id"], r["message"],
+                            r.get("summary"),
                         ),
                     )
             conn.commit()

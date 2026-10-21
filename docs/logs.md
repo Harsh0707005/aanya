@@ -38,7 +38,7 @@ and the query is scoped to the caller. A malformed `user_id` from an admin is 40
  "args_preview": "command=ls -la", "message": null}
 ```
 
-`status` is `ok | error | refused | info`. `tool` is `null` for `info` lines,
+`status` is `ok | error | refused | asked | info` (`asked`: an outward action held for the person's go-ahead — see `orchestrator/confirmations.py`). Every tool row also carries `summary`, a plain-words line ("Gmail: sent an email", "Ran a command on your Mac") the app shows by default; `tool`/`args_preview` are for Developer mode. `tool` is `null` for `info` lines,
 which carry `message`. Admin responses add `user_email` to rows that have a
 `user_id`; non-admin responses never include it. `id` is microseconds-since-epoch,
 strictly increasing, so it is a valid `after_id` cursor across live and stored rows.

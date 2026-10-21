@@ -128,7 +128,12 @@ class _Scheduler:
         def _admit(running_total: int) -> tuple[bool, str]:
             return capacity.check("worker", running_total)
 
-        return cls(_opt("AANYA_MAX_WORKERS"), _opt("AANYA_MAX_WORKERS_PER_USER"), admit=_admit)
+        from .. import deployment
+
+        # Production: a per-user ceiling by default so one person can't take the
+        # whole box; dev (the owner alone) keeps no ceiling. 0 = none.
+        per_user = deployment.env_int("AANYA_MAX_WORKERS_PER_USER", 0, 3)
+        return cls(_opt("AANYA_MAX_WORKERS"), per_user if per_user > 0 else None, admit=_admit)
 
     def acquire(self, user: str) -> None:
         with self._lock:
@@ -224,7 +229,7 @@ def _slot_user(task) -> str:
 def _worker_max_seconds() -> int:
     from .. import deployment
 
-    return deployment.env_int("AANYA_WORKER_MAX_SECONDS", 0, 0)
+    return deployment.env_int("AANYA_WORKER_MAX_SECONDS", 0, 6 * 3600)
 
 # Run once per process, on the first dispatch — not at bare module import, so
 # hermetic tests that merely import this module don't pay a DB round trip.

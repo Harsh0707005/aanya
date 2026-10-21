@@ -58,7 +58,7 @@ AWS, GoDaddy and Zerodha are not in the tab. They read keys from the owner's `.e
 
 ## Limits
 
-See `docs/multi_user_limits.md`. Per-user limits are off by default: no daily allowance, no request rate, no in-flight cap, no per-user task cap, no task time limit. Usage is still metered (cost units: uncached input ×1, cached ×0.1, output ×5) and background tasks start as the server has room for them (live CPU load and free memory), not up to a fixed count. Each limit comes back by setting its env var (`AANYA_QUOTA_DAILY_UNITS`, `AANYA_RATE_ASK_PER_MIN`, `AANYA_MAX_INFLIGHT_PER_USER`, `AANYA_MAX_WORKERS_PER_USER`, `AANYA_WORKER_MAX_SECONDS`). The owner and admins are always exempt. `GET /usage` shows a user their own numbers; `GET /admin/usage` shows everyone.
+See `docs/multi_user_limits.md`. Per-user limits are ON by default (since 2026-10-21): a daily allowance of 2,000,000 units, 20 requests a minute, 3 in flight, 3 background tasks at once, a 6-hour cap per task. Usage is metered (cost units: uncached input ×1, cached ×0.1, output ×5) and background tasks start as the server has room for them (live CPU load and free memory), not up to a fixed count. Each limit turns off with `0` in its env var (`AANYA_QUOTA_DAILY_UNITS`, `AANYA_RATE_ASK_PER_MIN`, `AANYA_MAX_INFLIGHT_PER_USER`, `AANYA_MAX_WORKERS_PER_USER`, `AANYA_WORKER_MAX_SECONDS`). Outward actions (send, post, pay, delete) are put to the person before they run — `orchestrator/confirmations.py`, `AANYA_CONFIRM_ACTIONS=0` disables. The owner and admins are always exempt. `GET /usage` shows a user their own numbers; `GET /admin/usage` shows everyone.
 
 ## Shared knowledge
 

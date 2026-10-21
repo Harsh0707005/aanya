@@ -62,8 +62,9 @@ _W_UNCACHED = 1.0
 _W_CACHED = 0.1
 _W_OUTPUT = 5.0
 
-# 0 = unlimited. No daily allowance for now; set AANYA_QUOTA_DAILY_UNITS to bring one back.
-_DEFAULT_DAILY_UNITS = 0
+# Production default daily allowance per user (about 2M uncached-input-token
+# equivalents a day); dev is unlimited. AANYA_QUOTA_DAILY_UNITS=0 turns it off.
+_DEFAULT_DAILY_UNITS = 2_000_000
 _SCHEMA_LOCK_KEY = 727001  # shared with every other self-migrating store
 
 _SCHEMA = """

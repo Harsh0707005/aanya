@@ -4,10 +4,11 @@ Production mode only (`AANYA_DEPLOYMENT=production`). With `AANYA_DEPLOYMENT=dev
 (the default) none of this is active: nothing is recorded, refused or capped, the
 worker pool is the same 5 slots as before, and there is no wall-clock cap.
 
-**Production defaults: no per-user limits.** The daily quota, request rate,
-in-flight cap, per-user task cap and task time limit all default to off (0 or
-the whole pool). Usage is still recorded. Each one turns on by setting its env
-var below.
+**Production defaults: per-user limits are ON** (since 2026-10-21) so a new
+person can't run up the bill or take the whole box: daily quota 2,000,000
+units, 20 requests/min (burst 8), 3 in flight, 3 background tasks at once, and
+a 6-hour cap per task. Set any env var below to `0` to turn that one off;
+dev (the owner alone) has none of them.
 
 The owner (master token) and any `users.is_admin` account are exempt from the
 quota and the request limits.
@@ -30,7 +31,7 @@ A run already in flight is never killed; one run can overshoot the limit once.
 Cost units: `uncached_input*1 + cached_input*0.1 + output*5` (weights track
 DeepSeek's ~$0.14 / $0.0028 / $0.28 per M). Settings:
 
-- `AANYA_QUOTA_DAILY_UNITS` (production default 0 = unlimited)
+- `AANYA_QUOTA_DAILY_UNITS` (production default 2,000,000; 0 = unlimited)
 - per-user override: `usage_limits(user_id, daily_units)` (`quota.set_limit`)
 
 The check fails OPEN if Postgres is unreachable.
@@ -38,8 +39,8 @@ The check fails OPEN if Postgres is unreachable.
 ## Rate limits (`orchestrator/limits.py`)
 
 Per authenticated user, on `/ask` and `/ask/stream`: a token bucket
-(`AANYA_RATE_ASK_PER_MIN`, default 0 = off; `AANYA_RATE_ASK_BURST` 8) and a concurrent in-flight
-cap (`AANYA_MAX_INFLIGHT_PER_USER`, default 0 = off). HTTP 429 + `Retry-After`, body
+(`AANYA_RATE_ASK_PER_MIN`, production default 20, 0 = off; `AANYA_RATE_ASK_BURST` 8) and a concurrent in-flight
+cap (`AANYA_MAX_INFLIGHT_PER_USER`, production default 3, 0 = off). HTTP 429 + `Retry-After`, body
 `{detail, error:"rate_limited", reason:"rate"|"inflight", retry_after_s}`.
 
 State is in-process: run the proxy with per-USER affinity so one user's traffic
@@ -52,7 +53,7 @@ for one more right now (`orchestrator/capacity.py`: load average per core and
 free memory, counting what was admitted in the last 45 s); the first one always
 starts. Waiters re-check every half second, so a drop in load starts work even
 when nothing finished. `AANYA_MAX_WORKERS` and `AANYA_MAX_WORKERS_PER_USER`
-are optional ceilings on top (unset by default). When several tasks wait, the
+are ceilings on top (per-user defaults to 3 in production, none in dev). When several tasks wait, the
 scheduler grants the OLDEST queued task of the user currently running the
 FEWEST tasks (ties: the user whose oldest queued task is older), never exceeding
 a per-user ceiling if one is set. Cursor / Claude Code agents are admitted the
@@ -60,7 +61,7 @@ same way (`coding_concurrency.py`; optional ceiling `AANYA_CODING_CONCURRENCY`).
 `GET /admin/usage` → `scheduler` shows the live numbers and, when tasks are
 queued, `waiting_because`.
 
-`AANYA_WORKER_MAX_SECONDS` (default 0 = unlimited) cooperatively
+`AANYA_WORKER_MAX_SECONDS` (production default 21600 = 6h; 0 = unlimited) cooperatively
 cancels a worker that runs too long and marks it FAILED ("stopped: exceeded the
 maximum run time"). This intentionally differs from dev, where the 4-minute
 watchdog only notifies and never cancels (an explicit owner requirement).

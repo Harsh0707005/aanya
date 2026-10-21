@@ -4690,7 +4690,7 @@
     const status = String(row.status || 'ok');
     const line = document.createElement('div');
     line.className = 'log-line cmd-line' +
-      (status === 'error' ? ' lvl-error' : status === 'refused' ? ' lvl-warn' : status === 'info' ? ' lvl-sub' : '');
+      (status === 'error' ? ' lvl-error' : (status === 'refused' || status === 'asked') ? ' lvl-warn' : status === 'info' ? ' lvl-sub' : '');
 
     const mk = (cls, text) => {
       const el = document.createElement('span');
@@ -4699,14 +4699,18 @@
       return el;
     };
     line.appendChild(mk('cmd-time', fmtClock(row.created_at)));
-    if (row.tool) {
+    // Plain words for people ("Gmail: sent an email", "Asked you first: …");
+    // the tool name and its arguments only with Developer mode on.
+    if (row.tool && row.summary && !isDevMode()) {
+      line.appendChild(mk('cmd-args', String(row.summary)));
+    } else if (row.tool) {
       line.appendChild(mk('cmd-tool', String(row.tool)));
       if (row.args_preview) line.appendChild(mk('cmd-args', String(row.args_preview)));
     } else {
       line.appendChild(mk('cmd-args', String(row.message || '')));
     }
     const meta = [];
-    if (row.tool) meta.push(status);
+    if (row.tool && (isDevMode() || status !== 'ok')) meta.push(status === 'asked' ? 'waiting for you' : status);
     if (state.cmdLog.scope === 'device' && row.device_name) meta.push(String(row.device_name));
     if (state.cmdLog.scope === 'server' && row.user_email) meta.push(String(row.user_email));
     if (row.duration_ms != null && row.tool) meta.push(`${row.duration_ms} ms`);

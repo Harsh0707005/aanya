@@ -308,8 +308,17 @@ def test_actions_and_connect_requests_become_chat_lines(monkeypatch):
     # Running an app action announces it, with the account when one is named.
     import types as _t
     monkeypatch.setattr(composio_link, "execute", lambda slug, args: {"data": {"ok": 1}, "error": None})
-    registry.execute("composio_multi_execute_tool", {"tools": [{"tool_slug": "GMAIL_SEND_EMAIL", "arguments": {}, "account": "Work"}],
-                                                     "sync_response_to_workbench": False})
+    # A send is an outward action the registry holds for the person's go-ahead
+    # (orchestrator/confirmations.py) unless their own request asked for it —
+    # give this run such a request, as a real turn would.
+    from orchestrator import confirmations
+
+    _tok = confirmations.set_request("send the email to Leo")
+    try:
+        registry.execute("composio_multi_execute_tool", {"tools": [{"tool_slug": "GMAIL_SEND_EMAIL", "arguments": {}, "account": "Work"}],
+                                                         "sync_response_to_workbench": False})
+    finally:
+        confirmations.reset_request(_tok)
     assert any("using app gmail: Gmail · Send email · Work" in l for l in lines)
     # A connections call that leaves an app waiting shows a Connect card and tells aanya not to paste the link.
     monkeypatch.setattr(composio_link, "execute", lambda slug, args: {"data": {"results": {"gmail": {"status": "initiated", "redirect_url": "https://x"}}}, "error": None})
