@@ -56,3 +56,16 @@ def _default_stt_engine(monkeypatch):
     monkeypatch.delenv("VOICE_STT_FALLBACK", raising=False)
     monkeypatch.delenv("VOICE_TTS_ENGINE", raising=False)
     monkeypatch.delenv("VOICE_TTS_FALLBACK", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _never_email_for_real(monkeypatch):
+    """No test may reach the real email API. A full-suite run on 2026-10-21
+    posted a waitlist thank-you to Resend (rejected only because the address
+    was on example.com); the operator notice would have gone out. Every test
+    gets a sink sender; a test that installs its own fake still wins."""
+    from orchestrator import notify
+
+    monkeypatch.setattr(notify, "_SENDER", lambda api_key, payload: {"id": "test-sink", "sunk": True})
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("RESEND_DOITAANYA_API_KEY", raising=False)
