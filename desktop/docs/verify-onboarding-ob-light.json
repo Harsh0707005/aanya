@@ -354,7 +354,7 @@
     "opened": [
       "https://connect.example.test/github"
     ],
-    "rowText": "GitHubFinish signing in in the browser window that just opened.Waiting for youCancel"
+    "rowText": "GitHubdeveloper toolsWaiting for youCancelFinish signing in in the browser window that just opened."
   },
   "connectDone": {
     "state": {
@@ -497,16 +497,16 @@
     ]
   },
   "screenshots": [
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-1-welcome.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-2-interests.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-2-interests-narrow.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-3-apps.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-3-apps-waiting.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-3-apps-connected.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-4-access.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-4-access-on.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-5-how.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-6-done.png",
-    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots/ob-light-7-after.png"
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-1-welcome.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-2-interests.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-2-interests-narrow.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-3-apps.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-3-apps-waiting.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-3-apps-connected.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-4-access.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-4-access-on.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-5-how.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-6-done.png",
+    "/private/tmp/claude-501/-Users-harshmaster-Desktop-Projects-agent/4facd0a3-4f81-4eba-8f69-4594e99cdaeb/scratchpad/shots2/ob-light-7-after.png"
   ]
 }

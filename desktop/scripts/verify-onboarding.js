@@ -49,7 +49,10 @@ if (!HOME) {
   process.exit(2);
 }
 
-const ELECTRON = path.join(DESKTOP_DIR, 'node_modules', '.bin', 'electron');
+// The real binary, not node_modules/.bin/electron: that is a shell wrapper,
+// and killing it leaves the actual Electron process (and its helpers) alive,
+// reparented to launchd.
+const ELECTRON = require(path.join(DESKTOP_DIR, 'node_modules', 'electron'));
 const PROFILE = path.join(HOME, 'Library', 'Application Support', 'aanya-dev');
 const SETTINGS = path.join(PROFILE, 'settings.json');
 const LOG = path.join(HOME, 'app.log');
@@ -164,6 +167,10 @@ function launch() {
 async function stop(child) {
   try { process.kill(child.pid, 'SIGKILL'); } catch { /* already gone */ }
   await sleep(600);
+  // Belt and braces: nothing from this harness may outlive it.
+  try {
+    require('child_process').execFileSync('pkill', ['-9', '-f', `node_modules/electron/dist/.*--remote-debugging-port=${PORT}`], { stdio: 'ignore' });
+  } catch { /* nothing left to kill */ }
   for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
     try { fs.rmSync(path.join(PROFILE, name), { force: true }); } catch { /* ignore */ }
   }
