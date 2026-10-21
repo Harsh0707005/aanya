@@ -82,7 +82,9 @@ def test_media_tasks_still_skip_review(monkeypatch):
     assert reviewed == [] and task.status == TaskStatus.DONE
 
 
-def test_reviewer_uses_the_cheap_model(monkeypatch):
+def test_reviewer_uses_the_cheap_utility_model(monkeypatch):
+    import orchestrator.config as config
+
     seen = {}
 
     class FakeProvider:
@@ -93,11 +95,14 @@ def test_reviewer_uses_the_cheap_model(monkeypatch):
             from orchestrator.providers.base import Response
             return Response(model=seen["model"] or "x", content="OK")
 
-    monkeypatch.setitem(review.__dict__, "_cheap_provider", review._cheap_provider)
-    monkeypatch.setenv("MODEL_PROVIDER", "deepseek")
-    monkeypatch.setenv("AANYA_SPOKEN_MODEL", "cheap-test-model")
-    monkeypatch.setattr("orchestrator.config._PROVIDERS", {"deepseek": FakeProvider})
-    monkeypatch.setattr("orchestrator.config.resolve_provider_name", lambda raw: "deepseek")
+    # Force the utility role to resolve to a stub provider with a known cheap
+    # model, and confirm review() goes through provider_for_role("utility").
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "x")
+    monkeypatch.setenv("AANYA_UTILITY_ORDER", "deepseek")
+    monkeypatch.setenv("AANYA_UTILITY_MODEL_DEEPSEEK", "cheap-test-model")
+    monkeypatch.setitem(config._PROVIDERS, "deepseek", FakeProvider)
+    monkeypatch.setattr(config, "_ORIGINAL_LOAD_PROVIDER", config.load_provider)
+    config._unhealthy.clear()
     verdict, _, _ = review.review("req", "res")
     assert seen["model"] == "cheap-test-model"
     assert verdict == "ok"

@@ -556,6 +556,16 @@ def _run_parallel(calls, source, on_tool_start, cancel_event, excluded=None) -> 
     return [o for o in outcomes if o is not None]
 
 
+# Captured so the default (judgment) provider path can tell when a test has
+# replaced load_provider (the long-standing model-stubbing seam) and use that
+# stub instead of resolving a real capable provider.
+_ORIGINAL_LOAD_PROVIDER = load_provider
+
+
+def _provider_is_patched() -> bool:
+    return load_provider is not _ORIGINAL_LOAD_PROVIDER
+
+
 _WORKER_SOURCE_KINDS = ("task", "schedule", "watcher", "ephemeral")
 
 
@@ -638,8 +648,15 @@ def _switch_provider_after_failure(exc, provider, tried: list[str]):
     (provider, provider_name), or None for an error that isn't the provider's
     (re-raised unchanged). When no provider is left, raises ProviderUnavailable
     so the caller is told which model failed and why, not a raw API error."""
+    import itertools
+
     from . import provider_errors
-    from .config import fallback_providers, provider_key
+    from .config import (
+        fallback_providers,
+        mark_provider_unhealthy,
+        provider_key,
+        role_candidates,
+    )
 
     reason = provider_errors.classify(exc)
     if reason is None:
@@ -647,10 +664,18 @@ def _switch_provider_after_failure(exc, provider, tried: list[str]):
     key = provider_key(provider)
     if key is None:  # a test stand-in: nothing sensible to fall back to
         return None
+    # Remember this provider refused (out of credits / bad key) so role
+    # selection stops picking it until it recovers.
+    mark_provider_unhealthy(key)
     if key not in tried:
         tried.append(key)
     detail = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:300]
-    for alt_key, alt in fallback_providers(exclude=set(tried)):
+    # Prefer the judgment order (next-best CAPABLE model) for the continuation,
+    # then the generic configured order. The first match returns immediately.
+    for alt_key, alt in itertools.chain(
+        role_candidates("judgment", exclude=set(tried)),
+        fallback_providers(exclude=set(tried)),
+    ):
         _status(f"{provider_errors.display_name(key)} failed ({reason}: {detail[:120]}); "
                 f"continuing with {provider_errors.display_name(alt_key)}")
         return alt, type(alt).__name__
@@ -862,9 +887,19 @@ def run(
     # override applies to THIS run only; default MODEL_PROVIDER is untouched
     # and the next run loads it again. Never inferred, never persisted.
     override = detect_provider_override(query)
-    # Call with no args on the default path so existing monkeypatches
-    # (lambda: fake) keep working; only pass a name when routing.
-    provider = load_provider(override) if override is not None else load_provider()
+    # Judgment work — the manager turn, planning, background workers — uses the
+    # best capable provider (Claude > OpenAI > DeepSeek, first configured and
+    # healthy; see config.provider_for_role). An explicit per-turn override
+    # ("ask OpenAI for this") still wins and applies to THIS run only.
+    # load_provider() with no args is kept on the override-less path when a
+    # monkeypatch has replaced it, so existing test stubs work unchanged.
+    if override is not None:
+        provider = load_provider(override)
+    elif _provider_is_patched():
+        provider = load_provider()
+    else:
+        from .config import provider_for_role
+        provider = provider_for_role("judgment")
     provider_name = type(provider).__name__
     if override:
         _status(f"routing this turn to {override}...")

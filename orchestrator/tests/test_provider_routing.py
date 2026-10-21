@@ -186,6 +186,13 @@ def routing_env(monkeypatch):
             return providers[self._label]
 
     monkeypatch.setenv("MODEL_PROVIDER", "deepseek")
+    # Judgment routing needs API keys present and a clean health cache so a
+    # normal turn deterministically picks the first judgment provider (claude).
+    for _k in ("claude", "openai", "deepseek", "gemini"):
+        monkeypatch.setenv(config._API_KEY_ENV[_k], "x")
+    monkeypatch.delenv("AANYA_JUDGMENT_ORDER", raising=False)
+    monkeypatch.setattr(config, "_ORIGINAL_LOAD_PROVIDER", config.load_provider)
+    config._unhealthy.clear()
     monkeypatch.setitem(config._PROVIDERS, "deepseek", _Factory("deepseek"))
     monkeypatch.setitem(config._PROVIDERS, "claude", _Factory("claude"))
     monkeypatch.setitem(config._PROVIDERS, "openai", _Factory("openai"))
@@ -202,11 +209,12 @@ def routing_env(monkeypatch):
     return providers
 
 
-def test_normal_turn_uses_default_deepseek(routing_env):
+def test_normal_turn_uses_the_best_judgment_provider(routing_env):
+    # No override -> the judgment provider (claude first), not MODEL_PROVIDER.
     answer = core.run("what is 12 times 12")
-    assert answer == "answer-from-deepseek"
-    assert routing_env["deepseek"].calls == 1
-    assert routing_env["claude"].calls == 0
+    assert answer == "answer-from-claude"
+    assert routing_env["claude"].calls == 1
+    assert routing_env["deepseek"].calls == 0
     assert routing_env["openai"].calls == 0
 
 
@@ -231,11 +239,12 @@ def test_ask_gemini_routes_to_gemini(routing_env):
     assert routing_env["deepseek"].calls == 0
 
 
-def test_override_is_per_run_only_then_default_resumes(routing_env):
-    assert core.run("ask Claude for this: hi") == "answer-from-claude"
-    assert core.run("plain follow-up with no routing") == "answer-from-deepseek"
+def test_override_is_per_run_only_then_judgment_resumes(routing_env):
+    # Override to openai for one run; the next plain run returns to judgment.
+    assert core.run("use openai for this: hi") == "answer-from-openai"
+    assert core.run("plain follow-up with no routing") == "answer-from-claude"
+    assert routing_env["openai"].calls == 1
     assert routing_env["claude"].calls == 1
-    assert routing_env["deepseek"].calls == 1
 
 
 def test_routed_turn_still_gets_system_prompt(routing_env):

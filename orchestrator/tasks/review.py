@@ -38,23 +38,12 @@ def _clip(text: str) -> str:
 
 
 def _cheap_provider():
-    """The cheap model (same choice as the spoken-summary pass), so running the
+    """The cheap 'utility' model (config.provider_for_role), so running the
     reviewer on every task is affordable. Falls back to the default provider."""
     try:
-        from ..config import _PROVIDERS, load_provider, resolve_provider_name
-        from ..spoken import spoken_model_name
-        import os
+        from ..config import provider_for_role
 
-        raw = os.environ.get("MODEL_PROVIDER", "claude")
-        key = resolve_provider_name(raw) or (raw or "claude").strip().lower()
-        cls = _PROVIDERS.get(key)
-        model = spoken_model_name(key)
-        if cls is None:
-            return load_provider()
-        try:
-            return cls(model=model) if model else cls()
-        except TypeError:
-            return cls()
+        return provider_for_role("utility")
     except Exception:
         from ..config import load_provider
 

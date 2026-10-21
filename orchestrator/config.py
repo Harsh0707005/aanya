@@ -1,5 +1,6 @@
 import os
 import re
+import time
 
 from .providers.base import ModelProvider
 from .providers.claude_provider import ClaudeProvider
@@ -132,6 +133,123 @@ def fallback_providers(exclude: set[str] | frozenset = frozenset()):
             continue
 
 
+# ---------------------------------------------------------------------------
+# Model roles: a capable brain where judgment matters, cheap models elsewhere.
+#
+# "judgment" — planning, managing, the manager turn, background workers,
+#   adjudication: use the best capable provider. Order is a preference; the
+#   first that is configured AND currently healthy wins.
+# "utility" — trivial/internal calls (the reviewer, spoken summaries, the
+#   inspectors): use a cheap model.
+#
+# A provider that refuses a call (out of credits, bad key) is marked unhealthy
+# for a short TTL so the resolver stops picking it and self-heals when credits
+# return. The per-provider model is overridable; see the AANYA_*_MODEL_* envs
+# below and in .env.example.
+
+_API_KEY_ENV = {
+    "claude": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "grok": "GROK_API_KEY",
+}
+
+_DEFAULT_JUDGMENT_ORDER = ["claude", "openai", "deepseek", "gemini"]
+_DEFAULT_UTILITY_ORDER = ["deepseek", "openai", "gemini", "claude"]
+
+# Capable model per provider for judgment work (None = the adapter's own
+# default, i.e. its *_MODEL env). DeepSeek/Gemini are last-resort for judgment,
+# so they keep their configured model rather than a guessed capable id.
+_JUDGMENT_MODELS = {
+    "claude": ("AANYA_JUDGMENT_MODEL_CLAUDE", "claude-sonnet-4-5"),
+    "openai": ("AANYA_JUDGMENT_MODEL_OPENAI", None),  # OPENAI_MODEL is already a capable gpt-5
+    "deepseek": ("AANYA_JUDGMENT_MODEL_DEEPSEEK", None),
+    "gemini": ("AANYA_JUDGMENT_MODEL_GEMINI", None),
+}
+# Cheap model per provider for utility work.
+_UTILITY_MODELS = {
+    "deepseek": ("AANYA_UTILITY_MODEL_DEEPSEEK", "deepseek-v4-flash"),
+    "openai": ("AANYA_UTILITY_MODEL_OPENAI", "gpt-5-mini"),
+    "gemini": ("AANYA_UTILITY_MODEL_GEMINI", None),  # GEMINI_MODEL is already a flash
+    "claude": ("AANYA_UTILITY_MODEL_CLAUDE", "claude-haiku-4-5-20251001"),
+}
+
+_UNHEALTHY_TTL = 600  # seconds a refusing provider is skipped before re-trying it
+_unhealthy: dict[str, float] = {}
+
+
+def mark_provider_unhealthy(key: str | None, ttl: float = _UNHEALTHY_TTL) -> None:
+    """Skip this provider in role selection for a while (it refused a call)."""
+    if key:
+        _unhealthy[key] = time.time() + ttl
+
+
+def _is_healthy(key: str) -> bool:
+    return _unhealthy.get(key, 0.0) <= time.time()
+
+
+def _has_api_key(key: str) -> bool:
+    env = _API_KEY_ENV.get(key)
+    return bool(env and os.environ.get(env, "").strip())
+
+
+def _role_order(role: str) -> list[str]:
+    env = os.environ.get(
+        "AANYA_JUDGMENT_ORDER" if role == "judgment" else "AANYA_UTILITY_ORDER", ""
+    ).strip()
+    if env:
+        order = [resolve_provider_name(p) for p in re.split(r"[,\s]+", env)]
+        order = [p for p in order if p]
+        if order:
+            return order
+    return _DEFAULT_JUDGMENT_ORDER if role == "judgment" else _DEFAULT_UTILITY_ORDER
+
+
+def _role_model(role: str, key: str) -> str | None:
+    env_name, default = (_JUDGMENT_MODELS if role == "judgment" else _UTILITY_MODELS).get(
+        key, (None, None)
+    )
+    if env_name and (v := os.environ.get(env_name, "").strip()):
+        return v
+    return default
+
+
+def _instantiate(key: str, model: str | None) -> ModelProvider:
+    cls = _PROVIDERS[key]
+    if not model:
+        return cls()
+    try:
+        return cls(model=model)
+    except TypeError:  # an adapter that can't take a model keeps its default
+        return cls()
+
+
+def role_candidates(role: str, exclude: set[str] | frozenset = frozenset()):
+    """Yield (key, provider) for a role, best first, skipping providers that
+    are excluded, have no API key, or are currently marked unhealthy."""
+    for key in _role_order(role):
+        if key in exclude or key not in _PROVIDERS or not _has_api_key(key) or not _is_healthy(key):
+            continue
+        try:
+            yield key, _instantiate(key, _role_model(role, key))
+        except Exception:
+            continue
+
+
+def provider_for_role(role: str) -> ModelProvider:
+    """The best configured, healthy provider for ``role`` ('judgment' or
+    'utility'). Falls back to the process default (MODEL_PROVIDER) if nothing in
+    the role order is usable — so this never leaves the caller without a model."""
+    # A test (or caller) that replaced load_provider is using the established
+    # seam for stubbing the model — honour it instead of resolving a real one.
+    if load_provider is not _ORIGINAL_LOAD_PROVIDER:
+        return load_provider()
+    for _key, provider in role_candidates(role):
+        return provider
+    return load_provider()
+
+
 def load_provider(name: str | None = None) -> ModelProvider:
     """Load a ModelProvider.
 
@@ -192,3 +310,8 @@ def load_vision_provider() -> ModelProvider:
 
     model = (os.environ.get("VISION_MODEL") or "").strip() or None
     return provider_cls(model=model)
+
+
+# Captured after load_provider is defined so provider_for_role can tell when a
+# test has replaced it (the model-stubbing seam) and defer to that stub.
+_ORIGINAL_LOAD_PROVIDER = load_provider
