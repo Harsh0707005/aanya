@@ -13,6 +13,10 @@ lightweight token-budget guards in this codebase use, and cheap enough to run
 on every turn with no new dependency.
 """
 
+from datetime import datetime, timezone
+
+from .freshness import is_time_sensitive
+
 _DEFAULT_TOKEN_BUDGET = 2600
 _CHARS_PER_TOKEN = 4
 # How many memories one single entity may contribute to the block — without
@@ -71,6 +75,24 @@ def _similar(a: str, b: str, threshold: float = 0.72) -> bool:
     return len(wa & wb) / len(wa | wb) >= threshold
 
 
+# A recalled fact carries its age once it is this old, so the model can tell
+# yesterday's note from one written months ago and check the old ones.
+_SHOW_AGE_AFTER_DAYS = 14
+
+
+def _age_days(ts) -> int | None:
+    if ts is None:
+        return None
+    if isinstance(ts, str):
+        try:
+            ts = datetime.fromisoformat(ts)
+        except ValueError:
+            return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return max(0, int((datetime.now(timezone.utc) - ts).total_seconds() // 86400))
+
+
 def assemble(
     entity_summaries: list[dict],
     hits: list[dict],
@@ -108,8 +130,13 @@ def assemble(
 
     for m in hits:
         conf = m.get("confidence") or 0.7
-        tag = m["type"] if conf >= 0.85 else f"{m['type']}, unconfirmed"
-        budget.add(f"- ({tag}) {m['content']}", entity_ids=m.get("entity_ids") or [])
+        tags = [m["type"]] if conf >= 0.85 else [m["type"], "unconfirmed"]
+        age = _age_days(m.get("created_at"))
+        if age is not None and age >= _SHOW_AGE_AFTER_DAYS:
+            tags.append(f"noted {age} days ago")
+        if is_time_sensitive(m.get("content") or ""):
+            tags.append("may have changed")
+        budget.add(f"- ({', '.join(tags)}) {m['content']}", entity_ids=m.get("entity_ids") or [])
 
     if episodes:
         lines = ["", "Relevant past episodes (things we did together):"]

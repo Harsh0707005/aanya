@@ -1,0 +1,158 @@
+/* "Memory" surface (renderer/memory.js). Uses the app's own tokens
+   (--panel, --text, --text-dim, --line, --hover, --brand…) so it follows the
+   light/dark theme with the rest of the window, and the same layout as
+   Teach aanya (learn.css). */
+
+.mm-nav { padding: 0 8px 8px; flex-shrink: 0; }
+.mm-nav-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 36px;
+  text-align: left; padding: 0 8px 0 12px; border-radius: 10px; color: var(--text-dim);
+  background: transparent; border: 0; font: inherit; cursor: pointer;
+}
+.mm-nav-item:hover { background: var(--hover); color: var(--text); }
+.mm-nav-item.is-active { background: var(--active-row, var(--hover)); color: var(--text); }
+.mm-nav-item:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.mm-nav-dot {
+  width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0;
+  border: 1.5px solid var(--text-faint, var(--text-dim));
+}
+.mm-nav-label { flex: 1; min-width: 0; }
+.mm-nav-badge {
+  font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; border-radius: 999px; padding: 1px 6px;
+  color: var(--text); background: color-mix(in srgb, var(--warn, #e08a5e) 28%, transparent);
+}
+
+/* Same layer and left edge as the other surfaces; positionSurface() keeps
+   --mm-left on the sidebar's right edge (0 while the sidebar is collapsed). */
+#aanya-memory {
+  position: absolute; top: 0; right: 0; bottom: 0; left: var(--mm-left, 268px); z-index: 30;
+  display: flex; flex-direction: column; background: var(--panel); overflow: hidden;
+}
+#aanya-memory[hidden] { display: none; }
+
+.mm-head {
+  display: flex; align-items: flex-start; gap: 12px; padding: 18px 24px 12px;
+  -webkit-app-region: drag;
+}
+.mm-head > * { -webkit-app-region: no-drag; }
+.mm-head > .mm-head-titles { -webkit-app-region: drag; }
+#app.sidebar-collapsed .mm-head { padding-left: 84px; }
+.mm-sidebar-toggle { display: none; place-items: center; margin-top: -4px; }
+#app.sidebar-collapsed .mm-head .mm-sidebar-toggle { display: grid; }
+
+/* While Memory is up, no conversation row reads as selected. */
+#app.aanya-mm-open #convo-list .convo-item.active { background: transparent; }
+#app.aanya-mm-open #convo-list .convo-item.active::before { transform: scaleY(0); }
+#app.aanya-mm-open #convo-list .convo-item.active .ci-title { color: var(--text-dim); font-weight: 400; }
+
+.mm-head-titles { flex: 1; min-width: 0; }
+.mm-title { font-size: 17px; font-weight: 600; color: var(--text); }
+.mm-sub { margin-top: 4px; color: var(--text-dim); font-size: 13px; line-height: 1.45; max-width: 64ch; }
+.mm-iconbtn {
+  width: 30px; height: 30px; border-radius: 8px; border: 0; background: transparent;
+  color: var(--text-dim); font-size: 20px; line-height: 1; cursor: pointer;
+}
+.mm-iconbtn:hover { background: var(--hover); color: var(--text); }
+
+.mm-tabs {
+  display: flex; gap: 2px; padding: 0 20px; border-bottom: 1px solid var(--line);
+  overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
+}
+.mm-tabs::-webkit-scrollbar { display: none; }
+.mm-tab {
+  flex-shrink: 0; height: 36px; padding: 0 10px; border: 0; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--text-dim); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;
+}
+.mm-tab:hover { color: var(--text); }
+.mm-tab.is-active { color: var(--text); border-bottom-color: var(--brand); font-weight: 600; }
+.mm-tab:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.mm-tab-review { color: var(--warn-ink, var(--text)); }
+.mm-count { font-size: 11.5px; color: var(--text-faint, var(--text-dim)); font-variant-numeric: tabular-nums; margin-left: 2px; }
+
+.mm-body { flex: 1; overflow-y: auto; padding: 16px 24px 32px; display: grid; gap: 12px; align-content: start; }
+.mm-tools { display: flex; gap: 8px; }
+.mm-tools[hidden] { display: none; }
+.mm-input {
+  flex: 1; max-width: 420px; height: 34px; padding: 0 12px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 13px;
+}
+.mm-input:focus { outline: 2px solid var(--brand); outline-offset: -1px; }
+.mm-list { display: grid; gap: 10px; }
+
+.mm-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: space-between;
+  font-size: 13px; line-height: 1.45; color: var(--text); border-radius: 10px; padding: 10px 12px;
+  background: color-mix(in srgb, var(--warn, #e08a5e) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn, #e08a5e) 32%, transparent);
+}
+
+.mm-card {
+  border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;
+  background: var(--bg, transparent); display: grid; gap: 6px;
+}
+.mm-outdated { border-color: color-mix(in srgb, var(--warn, #e08a5e) 45%, var(--line)); }
+.mm-text { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--text); max-width: 80ch; white-space: pre-wrap; word-break: break-word; }
+.mm-text-dim { color: var(--text-dim); font-size: 13px; }
+.mm-meta { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; font-size: 12px; color: var(--text-dim); }
+.mm-src { color: var(--text-dim); font-size: 12px; }
+.mm-src-link {
+  border: 0; background: transparent; padding: 0; font: inherit; font-size: 12px; cursor: pointer;
+  color: var(--brand-ink, var(--brand)); text-align: left;
+}
+.mm-src-link:hover { text-decoration: underline; }
+.mm-pills { display: flex; gap: 6px; }
+.mm-pill {
+  font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px;
+  border: 1px solid var(--line); color: var(--text-dim); width: max-content;
+}
+.mm-pill-warn {
+  color: var(--text); border-color: color-mix(in srgb, var(--warn, #e08a5e) 45%, transparent);
+  background: color-mix(in srgb, var(--warn, #e08a5e) 14%, transparent);
+}
+.mm-actions { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
+.mm-hint { font-size: 12px; color: var(--text-faint, var(--text-dim)); }
+
+.mm-edit-text {
+  width: 100%; box-sizing: border-box; min-height: 64px; resize: vertical; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; font-size: 13.5px; line-height: 1.5;
+}
+.mm-edit-text:focus { outline: 2px solid var(--brand); outline-offset: -1px; }
+
+.mm-place-head { display: flex; align-items: center; gap: 10px; }
+.mm-place-name { font-weight: 600; color: var(--text); font-size: 13.5px; overflow-wrap: anywhere; }
+.mm-notes { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 4px; }
+.mm-notes li {
+  display: flex; gap: 10px; align-items: baseline; justify-content: space-between;
+  font-size: 13px; line-height: 1.45; color: var(--text);
+}
+.mm-notes li > span { min-width: 0; overflow-wrap: anywhere; }
+.mm-note-del { font-size: 12px; flex-shrink: 0; opacity: 0.75; }
+.mm-notes li:hover .mm-note-del, .mm-note-del:focus-visible { opacity: 1; }
+
+.mm-btn {
+  height: 34px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--line);
+  background: transparent; color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.mm-btn:hover { background: var(--hover); }
+.mm-btn:disabled { opacity: 0.55; cursor: default; }
+.mm-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.mm-btn-small { height: 28px; padding: 0 10px; font-size: 12px; flex-shrink: 0; }
+.mm-btn-go { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
+.mm-btn-go:hover { filter: brightness(1.05); background: var(--brand); }
+.mm-btn-danger { background: #c93a3f; border-color: #c93a3f; color: #fff; }
+.mm-btn-danger:hover { background: #d9474c; }
+.mm-more { justify-self: start; }
+.mm-linkbtn {
+  border: 0; background: transparent; color: var(--brand-ink, var(--brand)); font: inherit;
+  font-size: 13px; padding: 0; cursor: pointer;
+}
+.mm-linkbtn:hover { text-decoration: underline; }
+.mm-linkbtn:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
+
+.mm-muted { margin: 0; font-size: 13px; color: var(--text-dim); line-height: 1.5; max-width: 70ch; }
+.mm-err { margin: 0; font-size: 13px; color: var(--danger, #c93a3f); }
+.mm-errrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.mm-dev {
+  margin: 0; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-dim);
+  white-space: pre-wrap; word-break: break-word;
+}

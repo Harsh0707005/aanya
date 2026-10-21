@@ -1150,6 +1150,11 @@ def run(
     from . import proc_guard as _proc_guard
 
     proc_run = _proc_guard.begin_run(source or "") if _is_worker_source(source) else None
+    # Memories saved during this turn get its exchange as their source once
+    # the turn is logged (see memory/provenance.py).
+    from .memory import provenance as _provenance
+
+    provenance_token = _provenance.begin()
     try:
         return _run_loop(
             provider, provider_name, messages, system, query, source,
@@ -1159,6 +1164,7 @@ def run(
             effort_level=effort_level,
         )
     finally:
+        _provenance.end(provenance_token)
         if proc_run is not None:
             _proc_guard.end_run(*proc_run)
         if mission_token is not None:
@@ -1671,6 +1677,9 @@ def _run_loop(
                 source=_log_source(source),
                 conversation_id=conversation_id,
             )
+            from .memory import provenance as _provenance
+
+            _provenance.attach(exchange_id)
             if usage_totals.get("calls"):
                 _status(_usage_summary(usage_totals))
                 _rt_done = stage_log.current()
@@ -1930,6 +1939,9 @@ def _run_loop(
             source=_log_source(source),
             conversation_id=conversation_id,
         )
+        from .memory import provenance as _provenance
+
+        _provenance.attach(exchange_id)
         # A partial success before running out of budget can still have
         # produced a real file worth keeping (see the success path above).
         from . import outbound_files as _outbound_files

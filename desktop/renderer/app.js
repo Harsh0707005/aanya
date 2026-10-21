@@ -1056,7 +1056,7 @@
   // menu command that means "show me the chat" (or Office) has to take them
   // away, or the command runs behind a surface the user can still see.
   function closeOverlaySurfaces() {
-    for (const name of ['AanyaMonitors', 'AanyaConnectors', 'AanyaLearn']) {
+    for (const name of ['AanyaMonitors', 'AanyaConnectors', 'AanyaLearn', 'AanyaMemory']) {
       const mod = window[name];
       if (mod && typeof mod.close === 'function') {
         try { mod.close(); } catch { /* optional surface */ }
@@ -6599,6 +6599,11 @@
     };
     return;
   }
+
+  // Lets another surface (memory.js: "where did this come from") open a chat.
+  window.AanyaChat = {
+    openConversation: (id) => { closeOverlaySurfaces(); return openConversation(id); },
+  };
 
   // Small, documented handle so desktop/scripts/verify-walkthrough.js can drive
   // the real controller over CDP (read state, step, skip) instead of a second

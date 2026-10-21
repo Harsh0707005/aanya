@@ -392,7 +392,7 @@
   function open() {
     init();
     if (!els.surface) return;
-    ['AanyaConnectors', 'AanyaMonitors'].forEach(function (n) {
+    ['AanyaConnectors', 'AanyaMonitors', 'AanyaMemory'].forEach(function (n) {
       if (window[n] && typeof window[n].close === 'function') { try { window[n].close(); } catch (e) { /* ignore */ } }
     });
     state.open = true;

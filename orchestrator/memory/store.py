@@ -625,20 +625,29 @@ def insert_memory(
     """Insert a memory, returning its new id (needed to attach entities).
     Stamped with the effective user (defaults to the owner — see
     user_scope.py) so a fresh memory is always attributable, even though
-    pre-existing rows stay NULL."""
+    pre-existing rows stay NULL. Time-sensitive wording gets a check-by date
+    (freshness.py), and a memory saved without a source is noted so the
+    turn's exchange becomes its source when the turn is logged
+    (provenance.py)."""
+    from . import provenance
+    from .freshness import check_by
+
     conn = _connect()
     if conn is None:
         return None
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO memories (type, content, embedding, confidence, source_exchange_id, user_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                (type_, content, embedding, confidence, source_exchange_id, user_scope.stamp_user_id()),
+                "INSERT INTO memories (type, content, embedding, confidence, source_exchange_id, user_id, valid_until) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (type_, content, embedding, confidence, source_exchange_id, user_scope.stamp_user_id(),
+                 check_by(content)),
             )
             new_id = cur.fetchone()[0]
             _write_vector(cur, "memory_vectors", "memory_id", new_id, embedding)
         conn.commit()
+        if source_exchange_id is None:
+            provenance.note(new_id)
         return new_id
     except Exception as exc:
         print(f"[orchestrator] warning: failed to save memory: {exc}", file=sys.stderr)
@@ -667,7 +676,14 @@ def supersede_memory(old_id: int, new_id: int) -> None:
         conn.close()
 
 
-def update_memory(memory_id: int, content: str, embedding: list[float]) -> bool:
+def update_memory(
+    memory_id: int, content: str, embedding: list[float], confidence: float | None = None
+) -> bool:
+    """Rewrite a memory in place. The check-by date follows the new wording
+    (see freshness.py); ``confidence`` is set when given (1.0 for a person's
+    own correction)."""
+    from .freshness import check_by
+
     conn = _connect()
     if conn is None:
         return False
@@ -678,8 +694,9 @@ def update_memory(memory_id: int, content: str, embedding: list[float]) -> bool:
             # let any user rewrite any other user's memory.
             scope_sql, scope_params = user_scope.scope_clause()
             cur.execute(
-                f"UPDATE memories SET content = %s, embedding = %s WHERE id = %s AND {scope_sql}",
-                (content, embedding, memory_id, *scope_params),
+                "UPDATE memories SET content = %s, embedding = %s, valid_until = %s, "
+                f"confidence = COALESCE(%s, confidence) WHERE id = %s AND {scope_sql}",
+                (content, embedding, check_by(content), confidence, memory_id, *scope_params),
             )
             ok = cur.rowcount > 0
             if ok:
@@ -694,14 +711,29 @@ def update_memory(memory_id: int, content: str, embedding: list[float]) -> bool:
 
 
 def delete_memory(memory_id: int) -> bool:
+    """Forget a memory, including every older wording it replaced (rows whose
+    superseded_by chain leads to it) — forgetting must not leave the old text
+    stored. Returns True if the memory existed for this user."""
     conn = _connect()
     if conn is None:
         return False
     try:
         with conn.cursor() as cur:
             scope_sql, scope_params = user_scope.scope_clause()
-            cur.execute(f"DELETE FROM memories WHERE id = %s AND {scope_sql}", (memory_id, *scope_params))
-            ok = cur.rowcount > 0
+            cur.execute(f"SELECT 1 FROM memories WHERE id = %s AND {scope_sql}", (memory_id, *scope_params))
+            ok = cur.fetchone() is not None
+            if ok:
+                cur.execute(
+                    f"""
+                    WITH RECURSIVE chain(id) AS (
+                        SELECT %s::int
+                        UNION
+                        SELECT m.id FROM memories m JOIN chain c ON m.superseded_by = c.id
+                    )
+                    DELETE FROM memories WHERE id IN (SELECT id FROM chain) AND {scope_sql}
+                    """,
+                    (memory_id, *scope_params),
+                )
         conn.commit()
         return ok
     except Exception as exc:
@@ -742,6 +774,58 @@ def archive_stale_memories(older_than_days: int = 90, max_access_count: int = 0)
     except Exception as exc:
         print(f"[orchestrator] warning: failed to archive stale memories: {exc}", file=sys.stderr)
         return 0
+    finally:
+        conn.close()
+
+
+def set_memory_sources(memory_ids: list[int], exchange_id: int) -> None:
+    """Record ``exchange_id`` as the source of memories saved without one."""
+    if not memory_ids:
+        return
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(
+                "UPDATE memories SET source_exchange_id = %s "
+                f"WHERE id = ANY(%s) AND source_exchange_id IS NULL AND {scope_sql}",
+                (exchange_id, list(memory_ids), *scope_params),
+            )
+        conn.commit()
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to record memory sources: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def confirm_memory(memory_id: int) -> bool:
+    """A person said this memory is still true: trust it fully and restart its
+    check-by clock (a time-sensitive fact gets a fresh date; anything else
+    loses its expiry). It comes back out of archive if it was there."""
+    from .freshness import check_by
+
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            scope_sql, scope_params = user_scope.scope_clause()
+            cur.execute(f"SELECT content FROM memories WHERE id = %s AND {scope_sql}", (memory_id, *scope_params))
+            row = cur.fetchone()
+            if row is None:
+                return False
+            cur.execute(
+                "UPDATE memories SET valid_until = %s, confidence = 1.0, archived = FALSE "
+                f"WHERE id = %s AND {scope_sql}",
+                (check_by(row[0]), memory_id, *scope_params),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        print(f"[orchestrator] warning: failed to confirm memory: {exc}", file=sys.stderr)
+        return False
     finally:
         conn.close()
 

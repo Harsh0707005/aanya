@@ -644,6 +644,9 @@ def _consolidate_group(provider, exchanges: list[dict]) -> tuple[bool, dict]:
     archived = store.archive_stale_memories(
         older_than_days=_ARCHIVE_OLDER_THAN_DAYS, max_access_count=_ARCHIVE_MAX_ACCESS_COUNT
     )
+    from . import hygiene
+
+    cleaned = hygiene.run()
 
     stats.update({
         "saved": saved,
@@ -654,6 +657,7 @@ def _consolidate_group(provider, exchanges: list[dict]) -> tuple[bool, dict]:
         "lessons_merged": lessons_merged,
         "procedures_merged": procedures_merged,
         "archived": archived,
+        **cleaned,
         "procedures_mined": 0,
     })
     return True, stats
