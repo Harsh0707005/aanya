@@ -155,12 +155,13 @@ _API_KEY_ENV = {
     "grok": "GROK_API_KEY",
 }
 
-_DEFAULT_JUDGMENT_ORDER = ["claude", "openai", "deepseek", "gemini"]
+_DEFAULT_JUDGMENT_ORDER = ["claude", "deepseek", "openai", "gemini"]
 _DEFAULT_UTILITY_ORDER = ["deepseek", "openai", "gemini", "claude"]
 
 # Capable model per provider for judgment work (None = the adapter's own
-# default, i.e. its *_MODEL env). DeepSeek/Gemini are last-resort for judgment,
-# so they keep their configured model rather than a guessed capable id.
+# default, i.e. its *_MODEL env). When Claude has no credits the foreground
+# falls to DeepSeek (the brain it ran on for months) before OpenAI, so an
+# out-of-credits Claude restores the familiar behaviour instead of gpt-5.
 _JUDGMENT_MODELS = {
     "claude": ("AANYA_JUDGMENT_MODEL_CLAUDE", "claude-sonnet-4-5"),
     "openai": ("AANYA_JUDGMENT_MODEL_OPENAI", None),  # OPENAI_MODEL is already a capable gpt-5

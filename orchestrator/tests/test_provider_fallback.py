@@ -123,10 +123,10 @@ def _roles(monkeypatch):
     config._unhealthy.clear()
 
 
-def test_judgment_prefers_claude_then_openai_then_deepseek(_roles):
+def test_judgment_prefers_claude_then_deepseek_then_openai(_roles):
     assert config.role_candidates.__name__  # present
     keys = [k for k, _ in config.role_candidates("judgment")]
-    assert keys[:3] == ["claude", "openai", "deepseek"]
+    assert keys[:3] == ["claude", "deepseek", "openai"]
 
 
 def test_utility_prefers_the_cheap_deepseek_model(_roles):
@@ -143,7 +143,7 @@ def test_judgment_claude_uses_a_capable_model(_roles):
 def test_an_unhealthy_provider_is_skipped_until_it_recovers(_roles, monkeypatch):
     config.mark_provider_unhealthy("claude", ttl=600)
     assert type(config.provider_for_role("judgment")) is _Stub
-    assert next(config.role_candidates("judgment"))[0] == "openai"
+    assert next(config.role_candidates("judgment"))[0] == "deepseek"
     # Expire the TTL -> claude is tried again.
     config._unhealthy["claude"] = 0.0
     assert next(config.role_candidates("judgment"))[0] == "claude"
@@ -156,7 +156,7 @@ def test_order_is_overridable_by_env(_roles, monkeypatch):
 
 def test_a_provider_without_a_key_is_skipped(_roles, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    assert next(config.role_candidates("judgment"))[0] == "openai"
+    assert next(config.role_candidates("judgment"))[0] == "deepseek"
 
 
 def test_role_resolver_honours_a_patched_load_provider(monkeypatch):
