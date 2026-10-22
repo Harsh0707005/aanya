@@ -111,6 +111,23 @@ def _write(dest: Path, content: str) -> bool:
         return False
 
 
+_UNICODE_ASCII = {
+    "\u2014": "-", "\u2013": "-", "\u2012": "-", "\u2212": "-",   # — – ‒ −
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u2032": "'",   # ‘ ’ ‚ ′
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2033": '"',   # “ ” „ ″
+    "\u2026": "...", "\u2022": "- ", "\u00a0": " ", "\u2009": " ", # … • nbsp thin-sp
+    "\u2192": "->", "\u2190": "<-", "\u00b7": "- ", "\u2013": "-",
+}
+
+
+def _latin1(line: str) -> str:
+    """Map common typographic Unicode to ASCII so fpdf's latin-1 core fonts
+    show a real dash/quote instead of a '?' replacement character."""
+    for u, a in _UNICODE_ASCII.items():
+        line = line.replace(u, a)
+    return line.encode("latin-1", "replace").decode("latin-1")
+
+
 def _wrap_token(line: str, limit: int = 100) -> str:
     """Insert soft breaks into any unbroken run longer than `limit` chars so
     fpdf can lay it out (a long URL / no-space string otherwise errors with
@@ -127,6 +144,7 @@ def _wrap_token(line: str, limit: int = 100) -> str:
 def _write_pdf(dest: Path, content: str) -> bool:
     try:
         from fpdf import FPDF
+        from fpdf.enums import XPos, YPos
     except Exception:  # noqa: BLE001 — library not installed
         return False
     try:
@@ -136,8 +154,12 @@ def _write_pdf(dest: Path, content: str) -> bool:
         pdf.set_font("Helvetica", size=11)
         width = pdf.epw  # effective page width — multi_cell(0,…) errors on fpdf2 2.8.x
         for line in content.split("\n"):
-            safe = line.encode("latin-1", "replace").decode("latin-1")  # core fonts are latin-1
-            pdf.multi_cell(width, 6, _wrap_token(safe) or " ")
+            safe = _latin1(line)  # typographic unicode -> ascii, then latin-1
+            # Explicit new_x=LMARGIN, new_y=NEXT: fpdf2 2.8.x defaults multi_cell
+            # to new_x=RIGHT, so every line after the first would start at the
+            # right margin and render OFF the page (text present but invisible).
+            pdf.multi_cell(width, 6, _wrap_token(safe) or " ",
+                           new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         pdf.output(str(dest))
         return dest.is_file() and dest.stat().st_size > 0
     except Exception:  # noqa: BLE001

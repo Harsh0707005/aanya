@@ -64,3 +64,31 @@ def test_production_is_attachment_only_no_local_path(monkeypatch, tmp_path):
     # No workspace file on the shared server, and no invented local path reported.
     assert not (tmp_path / "ws").exists()
     assert "attached" in out and "~/Documents" not in out
+
+
+def test_pdf_lines_render_on_page_not_off_right_edge(tmp_path):
+    """fpdf2 2.8.x defaults multi_cell to new_x=RIGHT, which put every line
+    after the first off the right edge — present in the file but invisible.
+    Assert multiple lines start near the LEFT margin and all stay on-page."""
+    pytest.importorskip("fpdf")
+    from pypdf import PdfReader
+    dest = tmp_path / "multi.pdf"
+    body = "\n".join(f"Line number {i} with some words" for i in range(1, 8))
+    assert make_file._write_pdf(dest, body)
+    page = PdfReader(str(dest)).pages[0]
+    width = float(page.mediabox.width)
+    xs = []
+    page.extract_text(visitor_text=lambda t, cm, tm, *a: xs.append(tm[4]) if t.strip() else None)
+    assert xs, "no text drawn"
+    assert all(0 <= x <= width for x in xs), "text drawn off the page"
+    near_left = [x for x in xs if x < width * 0.25]
+    assert len(near_left) >= 5, "lines are not starting at the left margin (off-page regression)"
+
+
+def test_pdf_unicode_dashes_become_ascii_not_question_marks(tmp_path):
+    pytest.importorskip("fpdf")
+    from pypdf import PdfReader
+    dest = tmp_path / "dash.pdf"
+    assert make_file._write_pdf(dest, "Title — Subtitle ’ done")
+    text = "\n".join((p.extract_text() or "") for p in PdfReader(str(dest)).pages)
+    assert "?" not in text and "-" in text
