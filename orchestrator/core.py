@@ -1377,6 +1377,37 @@ _REPEAT_ABORT_AT = 6
 # fail LOUDLY with the reason instead of pretending the work is complete.
 _EMPTY_REPLY_LIMIT = 2
 
+# A reply that only PROMISES to act ("on it — delivering now. One moment.") and
+# makes no tool call ends the run having done nothing: the loop stops the moment
+# the model returns text with no tool_calls. gpt-5 in particular likes to
+# acknowledge-then-stop. Catch a short, forward-looking stall and push the model
+# to actually do it this turn. Capped so it can never loop; length-bounded so a
+# real (long) answer or worker report is never mistaken for a stall.
+_STALL_LIMIT = 2
+_STALL_MAX_CHARS = 600
+_STALL_MARKERS = (
+    "one moment", "give me a moment", "give me a sec", "give me a second",
+    "hang on", "bear with me", "working on it", "delivering now",
+    "coming right up", "stand by", "standby", "right away",
+    "doing that now", "do that now", "on it—", "on it -", "on it,", "on it.",
+)
+_STALL_RE = re.compile(
+    r"\b(i['\u2019]ll|i will|let me|i'?m going to|i am going to|going to)\b"
+    r"[^.?!\n]{0,70}\b(now|shortly|right now|in a (?:moment|sec|second))\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_stall(text: str) -> bool:
+    """A short reply that announces it is about to act, with no tool call."""
+    text = (text or "").strip()
+    if not text or len(text) > _STALL_MAX_CHARS:
+        return False
+    low = text.lower()
+    if any(m in low for m in _STALL_MARKERS):
+        return True
+    return bool(_STALL_RE.search(text))
+
 
 def _finish_reason(response) -> str:
     """Best-effort provider stop reason from the raw response, for the
@@ -1741,6 +1772,7 @@ def _run_loop(
     info = _InfoGainTracker()
     looping = False
     empty_replies = 0
+    stall_replies = 0
     providers_tried: list[str] = []
     failure_head = ""  # set when the run stops early for a reason other than the cap
     tools = None
@@ -1848,6 +1880,20 @@ def _run_loop(
             return "(cancelled)"
 
         if not response.tool_calls:
+            # A reply that only promises to act, with no tool call, would end
+            # the run having done nothing. Push back once or twice, then let it
+            # through so this can never loop.
+            if _looks_like_stall(response.content) and stall_replies < _STALL_LIMIT:
+                stall_replies += 1
+                _status("model said it would act but made no tool call — "
+                        f"nudging to actually do it ({stall_replies}/{_STALL_LIMIT})")
+                messages.append(Message(role="user", content=(
+                    "You replied that you are about to do it, but you made no tool "
+                    "call, so nothing actually happened. Do the work NOW in this turn "
+                    "using the tools, and reply only once it is genuinely done — never "
+                    "reply that you are about to do something and then stop."
+                )))
+                continue
             # Images/videos this turn made and the answer names are shown in
             # the chat itself rather than as a bare path.
             from . import outbound_files as _outbound_files
@@ -1916,6 +1962,7 @@ def _run_loop(
                     trigger_background_reflection(exchange_id)
             return response.content
 
+        stall_replies = 0
         messages.append(Message(role="assistant", content=response.content, tool_calls=response.tool_calls))
         # Words she writes alongside tool calls ("Nothing on Google Flights
         # under £80, checking Skyscanner next.") are her progress updates:
