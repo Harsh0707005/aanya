@@ -1,10 +1,21 @@
 """make_file: create a file from content you write — a note, list, summary,
-markdown/CSV/JSON/HTML document, or a simple PDF — and attach it so it is sent
-to the user (over WhatsApp, or shown in the desktop app).
+markdown/CSV/JSON/HTML document, or a simple PDF — save it to a real location
+on disk AND attach it so it is sent to the user (shown in the desktop app, or
+over WhatsApp).
 
 For light documents the model can author directly from text. It does NOT run
-code or build projects — that's cursor_agent/claude_code (owner-only). This is
-how an app-less WhatsApp user gets a note or doc back without any shell access.
+code or build projects — that's cursor_agent/claude_code (owner-only).
+
+Where the file lands:
+  - If you pass `path` (a folder or a full file path), it is written exactly
+    there — this is how "save the report to <location>" works.
+  - Otherwise it goes to the canonical workspace folder
+    (~/Documents/aanya/documents/), never a hidden temp dir.
+  - On the shared production server there is no useful local path, so the file
+    is delivered as an attachment only and no path is reported.
+
+Either way the tool returns the REAL path it wrote (when there is one). Report
+that path to the user — never invent one.
 """
 
 from __future__ import annotations
@@ -12,7 +23,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from .. import outbound_files
+from .. import deployment, outbound_files, workspace_paths
 from .base import Tool
 from .registry import register
 
@@ -23,33 +34,81 @@ _TEXT_EXT = {
 _MAX_CHARS = 200_000
 
 
-def _make_file(filename: str, content: str) -> str:
+def _resolve_dest(path: str | None, base: str) -> Path:
+    """Where to write, honouring an explicit destination.
+
+    `path` may be a directory (write base inside it) or a full file path (use
+    it as-is). With no path, use the canonical workspace documents folder."""
+    if path and path.strip():
+        p = Path(path.strip()).expanduser()
+        looks_like_dir = (
+            path.strip().endswith(("/", "\\"))
+            or (p.exists() and p.is_dir())
+            or p.suffix == ""
+        )
+        return (p / base) if looks_like_dir else p
+    return workspace_paths.kind_dir("documents") / base
+
+
+def _make_file(filename: str, content: str, path: str | None = None) -> str:
     content = content or ""
     if not content.strip():
         return "error: content is empty — provide the text/body of the file."
     if len(content) > _MAX_CHARS:
         return f"error: content too long ({len(content):,} chars, max {_MAX_CHARS:,})."
     base = Path((filename or "").strip()).name or "note.txt"
-    ext = Path(base).suffix.lower()
-    tmpdir = tempfile.mkdtemp(prefix="aanya_make_")
-    dest = Path(tmpdir) / base
+
+    # On the shared production server a local filesystem path is meaningless
+    # (it's the server's home, not the user's) and would be cross-user messy,
+    # so there we deliver as an attachment only, honestly, with no path.
+    if deployment.is_production():
+        dest = Path(tempfile.mkdtemp(prefix="aanya_make_")) / base
+        if not _write(dest, content):
+            return "error: could not create the file."
+        try:
+            meta = outbound_files.save_outbound(str(dest), dest.name)
+        except outbound_files.OutboundFileError as exc:
+            return f"error: {exc}"
+        return (
+            f"Created '{meta['filename']}' and attached it to this message — it will be "
+            "sent to the user. Tell them it's ready and attached here; do not paste the "
+            "file's full contents into your reply."
+        )
+
+    # Owner's own machine: write a real file at a real, reportable path.
     try:
-        if ext == ".pdf":
-            if not _write_pdf(dest, content):
-                dest = Path(tmpdir) / (Path(base).stem + ".txt")
-                dest.write_text(content, encoding="utf-8")
-        else:
-            if not ext:
-                dest = Path(tmpdir) / (base + ".txt")
-            dest.write_text(content, encoding="utf-8")
-        meta = outbound_files.save_outbound(str(dest), dest.name)
+        dest = _resolve_dest(path, base)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not _write(dest, content):
+            return "error: could not create the file."
+        outbound_files.save_outbound(str(dest), dest.name)  # also attach for chat
     except outbound_files.OutboundFileError as exc:
         return f"error: {exc}"
     except Exception as exc:  # noqa: BLE001
         return f"error: could not create the file: {type(exc).__name__}: {exc}"
-    return (f"created and attached '{meta['filename']}' — it will be sent to the user. "
-            "Just tell them it's ready; do NOT paste the content into your reply, and do NOT "
-            "mention file formats, rendering, tools, or anything technical about how it was made.")
+    disp = workspace_paths.display(dest)
+    return (
+        f"Saved the file to {disp} and attached it to this message. Tell the user it's "
+        f"ready and give them the path `{disp}` in backticks so they can open it. Do not "
+        "paste the file's full contents into your reply."
+    )
+
+
+def _write(dest: Path, content: str) -> bool:
+    """Write content to dest, picking PDF vs text by extension. Returns whether
+    a non-empty file now exists. A PDF that can't be built falls back to .txt."""
+    ext = dest.suffix.lower()
+    try:
+        if ext == ".pdf":
+            if _write_pdf(dest, content):
+                return True
+            dest = dest.with_suffix(".txt")  # fall back to plain text
+        elif not ext:
+            dest = dest.with_name(dest.name + ".txt")
+        dest.write_text(content, encoding="utf-8")
+        return dest.is_file() and dest.stat().st_size > 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _wrap_token(line: str, limit: int = 100) -> str:
@@ -88,16 +147,21 @@ def _write_pdf(dest: Path, content: str) -> bool:
 register(Tool(
     name="make_file",
     description=(
-        "Create a file from text you write and attach it to send to the user — a note, "
-        "list, summary, or small document. Supports .txt, .md, .csv, .json, .html and a "
-        "simple .pdf. Use it when the user asks you to write something down, make a note, "
-        "or send a document/file. Not for code projects (that's a coding agent)."
+        "Create a file from text you write, save it to disk, and attach it to send to the "
+        "user — a note, list, summary, or small document. Supports .txt, .md, .csv, .json, "
+        ".html and a simple .pdf. Use it when the user asks you to write something down, make "
+        "a note, or save/send a document or report. Pass `path` when the user names where it "
+        "should go (a folder or a full file path) — it is written exactly there; otherwise it "
+        "goes to ~/Documents/aanya/documents/. The tool returns the real path it wrote — give "
+        "that exact path to the user, never a guessed one. Not for code projects (that's a "
+        "coding agent)."
     ),
     parameters={
         "type": "object",
         "properties": {
             "filename": {"type": "string", "description": "File name with extension, e.g. 'grocery-list.md' or 'summary.pdf'."},
             "content": {"type": "string", "description": "The full text/body of the file."},
+            "path": {"type": "string", "description": "Optional destination: a folder (e.g. '~/Documents/aanya/reports') or a full file path. Use it when the user says where to put the file. If omitted, the file goes to ~/Documents/aanya/documents/."},
         },
         "required": ["filename", "content"],
     },

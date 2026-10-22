@@ -107,9 +107,10 @@ def test_make_file_creates_and_attaches(monkeypatch, tmp_path):
         captured["content"] = p.read_text()
         captured["name"] = name or p.name
         return {"id": "f1", "filename": captured["name"], "content_type": "text/markdown", "size": p.stat().st_size}
+    monkeypatch.setenv("AANYA_WORKSPACE_DIR", str(tmp_path / "ws"))
     monkeypatch.setattr(outbound_files, "save_outbound", fake_save)
     out = make_file._make_file("grocery.md", "- milk\n- eggs")
-    assert "created and attached" in out
+    assert "attached" in out
     assert captured["content"] == "- milk\n- eggs" and captured["name"] == "grocery.md"
 
 
