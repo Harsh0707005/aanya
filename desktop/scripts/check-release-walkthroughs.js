@@ -67,7 +67,11 @@ function main() {
     for (const e of errors) fail(`walkthrough data: ${e}`);
     return;
   }
-  const committed = fs.readFileSync(BUNDLE_PATH, 'utf8');
+  // Compare line-ending-agnostically: a Windows checkout (git autocrlf) hands
+  // back the committed file with \r\n, while the regenerated string is \n —
+  // the bytes differed on the Windows CI runner while the CONTENT was current,
+  // and the macOS runner passed the same check on the same commit.
+  const committed = fs.readFileSync(BUNDLE_PATH, 'utf8').replace(/\r\n/g, '\n');
   if (committed !== `${JSON.stringify(data, null, 2)}\n`) {
     fail('desktop/lib/walkthroughs.json is out of date with website/data/release-notes.json — run `npm run build:walkthroughs`');
   }

@@ -1,0 +1,40 @@
+# Line endings: every text file is LF in the repo AND in every checkout,
+# whatever the platform. Without this, git's autocrlf on a Windows machine
+# (GitHub's windows runners included) checks text out as CRLF, so anything
+# that byte-compares or hashes a committed file against regenerated content
+# diverges on Windows only — the desktop release's `check:release` failed
+# exactly this way while the macOS job passed on the same commit.
+#
+# `text=auto` lets git keep detecting binaries (png, onnx, fonts…) as binary,
+# so only genuine text is normalised. The PowerShell helper and batch files are
+# listed explicitly: PowerShell reads LF fine, and keeping them LF means the
+# repo never carries two line-ending conventions.
+* text=auto eol=lf
+*.ps1 text eol=lf
+*.psm1 text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binaries — never touch line endings.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.onnx binary
+*.wav binary
+*.mp3 binary
+*.mp4 binary
+*.mov binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.pdf binary
+*.zip binary
+*.dmg binary
+*.exe binary
+*.dll binary
+*.p12 binary
+*.pem text eol=lf
