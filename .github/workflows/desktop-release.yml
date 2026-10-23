@@ -203,3 +203,163 @@ jobs:
             echo "- **min_macos:** 13.0"
             echo "- **signing:** ad-hoc only (no Developer ID, not notarized; Apple Developer Program not used)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build-and-upload-windows:
+    name: Build unsigned x64 Windows installer + upload
+    runs-on: windows-latest
+    # Runs in parallel with the macOS job. Both derive the SAME version from the
+    # run number / override, so the two installers share a version without the
+    # jobs needing to talk. Each writes its OWN manifest (latest.json for macOS,
+    # latest-win.json here), so the parallel S3 writes never clobber each other.
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Derive version
+        id: version
+        env:
+          VERSION_OVERRIDE: ${{ github.event.inputs.version }}
+        run: |
+          if [ -n "${VERSION_OVERRIDE}" ]; then
+            VERSION="${VERSION_OVERRIDE}"
+          else
+            VERSION="1.0.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
+
+      - name: Install dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Check the release has decided about a walkthrough
+        working-directory: desktop
+        run: npm run check:release
+
+      - name: Stamp package.json version
+        working-directory: desktop
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
+
+      - name: Build x64 NSIS installer (unsigned)
+        # No Authenticode certificate configured, so the installer is unsigned
+        # (SmartScreen will warn until a cert is added). after-sign.js no-ops off
+        # macOS, so the mac signing path is never touched here.
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run build:win
+
+      - name: Locate installer and compute checksum
+        id: artifact
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          EXE=$(find dist -maxdepth 1 -name 'aanya-desktop-*-setup.exe' -type f | head -n 1)
+          if [ -z "$EXE" ] || [ ! -f "$EXE" ]; then
+            echo "::error::No aanya-desktop-*-setup.exe produced under desktop/dist/"
+            ls -la dist/ || true
+            exit 1
+          fi
+          EXE_ABS="$(cd "$(dirname "$EXE")" && pwd)/$(basename "$EXE")"
+          SIZE_BYTES=$(wc -c < "$EXE_ABS" | tr -d ' ')
+          SHA256=$(sha256sum "$EXE_ABS" | awk '{print $1}')
+          echo "EXE path: $EXE_ABS"
+          echo "Size (bytes): $SIZE_BYTES"
+          echo "SHA256: $SHA256"
+          echo "exe_path=$EXE_ABS" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=$SIZE_BYTES" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Upload installer + latest alias + manifest to S3
+        env:
+          EXE_PATH: ${{ steps.artifact.outputs.exe_path }}
+          SIZE_BYTES: ${{ steps.artifact.outputs.size_bytes }}
+          SHA256: ${{ steps.artifact.outputs.sha256 }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BUCKET: aanya-releases-014490262341
+          REGION: ap-south-1
+        run: |
+          set -euo pipefail
+          VERSIONED_KEY="desktop/aanya-desktop-${VERSION}-x64-setup.exe"
+          LATEST_KEY="desktop/aanya-desktop-latest-x64-setup.exe"
+          MANIFEST_KEY="desktop/latest-win.json"
+          EXE_URL="https://${BUCKET}.s3.${REGION}.amazonaws.com/${VERSIONED_KEY}"
+          RELEASED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          echo "Uploading versioned installer → s3://${BUCKET}/${VERSIONED_KEY}"
+          aws s3 cp "$EXE_PATH" "s3://${BUCKET}/${VERSIONED_KEY}" \
+            --content-type "application/octet-stream" \
+            --no-progress
+
+          echo "Uploading latest alias → s3://${BUCKET}/${LATEST_KEY}"
+          aws s3 cp "$EXE_PATH" "s3://${BUCKET}/${LATEST_KEY}" \
+            --content-type "application/octet-stream" \
+            --no-progress
+
+          MANIFEST=$(jq -n \
+            --arg version "$VERSION" \
+            --arg exe_url "$EXE_URL" \
+            --arg sha256 "$SHA256" \
+            --argjson size_bytes "$SIZE_BYTES" \
+            --arg released_at "$RELEASED_AT" \
+            --arg min_windows "10" \
+            '{
+              version: $version,
+              exe_url: $exe_url,
+              sha256: $sha256,
+              size_bytes: $size_bytes,
+              released_at: $released_at,
+              min_windows: $min_windows
+            }')
+
+          echo "Manifest:"
+          echo "$MANIFEST" | jq .
+          echo "$MANIFEST" | jq -e . >/dev/null
+
+          echo "Uploading manifest → s3://${BUCKET}/${MANIFEST_KEY}"
+          echo "$MANIFEST" | aws s3 cp - "s3://${BUCKET}/${MANIFEST_KEY}" \
+            --content-type "application/json" \
+            --cache-control "no-cache" \
+            --no-progress
+
+          {
+            echo "EXE_URL=$EXE_URL"
+            echo "RELEASED_AT=$RELEASED_AT"
+          } >> "$GITHUB_ENV"
+
+      - name: Release summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA256: ${{ steps.artifact.outputs.sha256 }}
+          SIZE_BYTES: ${{ steps.artifact.outputs.size_bytes }}
+        run: |
+          {
+            echo "## aanya desktop release (Windows)"
+            echo ""
+            echo "- **version:** \`${VERSION}\`"
+            echo "- **sha256:** \`${SHA256}\`"
+            echo "- **size_bytes:** ${SIZE_BYTES}"
+            echo "- **exe_url:** ${EXE_URL}"
+            echo "- **released_at:** ${RELEASED_AT}"
+            echo "- **min_windows:** 10"
+            echo "- **signing:** unsigned (no Authenticode certificate; SmartScreen will warn)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
