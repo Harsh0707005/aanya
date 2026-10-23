@@ -230,8 +230,10 @@ def send_email(
     html: str,
     text: str | None = None,
     account_name: str | None = None,
+    bcc: list[str] | None = None,
 ) -> dict:
-    """Low-level send. Never raises — returns an ok/skipped/error envelope."""
+    """Low-level send. Never raises — returns an ok/skipped/error envelope.
+    ``bcc`` (optional) is passed straight to Resend as its ``bcc`` list."""
     try:
         email = (to or "").strip()
         if not email:
@@ -259,6 +261,9 @@ def send_email(
         rt = reply_to()
         if rt:
             payload["reply_to"] = rt
+        bcc_list = [str(b).strip() for b in (bcc or []) if str(b or "").strip()]
+        if bcc_list:
+            payload["bcc"] = bcc_list
 
         send_fn = _SENDER if _SENDER is not None else _default_http_send
         result = send_fn(api_key, payload)
