@@ -517,13 +517,57 @@ function truncateOutput(buf, maxBytes) {
 }
 
 /**
- * Run a shell command with a hard timeout; kill the WHOLE process group on
- * expiry (detached:true + process.kill(-pid)) so a backgrounded child cannot
- * outlive the call — mirrors orchestrator/bounded_subprocess.py.
+ * argv + spawn options for a shell command, per platform. On macOS/Linux a
+ * detached `/bin/sh -c` so the WHOLE process group can be killed with
+ * process.kill(-pid); on Windows `cmd.exe /d /s /c` (ComSpec), hidden window,
+ * killed with taskkill /T (process.kill(-pid) is a no-op there).
  */
-function runShellCommand(command, timeoutSeconds, spawnImpl) {
+function shellSpawnSpec(command, platform = process.platform) {
+  if (platform === 'win32') {
+    const comspec = process.env.ComSpec || process.env.COMSPEC || 'cmd.exe';
+    return {
+      file: comspec,
+      args: ['/d', '/s', '/c', String(command)],
+      options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: process.env },
+      win: true,
+    };
+  }
+  return {
+    file: '/bin/sh',
+    args: ['-c', String(command)],
+    options: { detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: process.env },
+    win: false,
+  };
+}
+
+/** Kill a spawned shell child's whole tree, per platform. */
+function killShellTree(child, win, spawn) {
+  if (!child || !child.pid) return;
+  if (win) {
+    try {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      return;
+    } catch { /* fall through to child.kill */ }
+    try { child.kill(); } catch { /* ignore */ }
+    return;
+  }
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Run a shell command with a hard timeout; kill the WHOLE process tree on
+ * expiry so a backgrounded child cannot outlive the call — mirrors
+ * orchestrator/bounded_subprocess.py. Cross-platform: `/bin/sh -c` +
+ * process-group kill on macOS/Linux, `cmd.exe /c` + taskkill on Windows.
+ */
+function runShellCommand(command, timeoutSeconds, spawnImpl, platform = process.platform) {
   const spawn = spawnImpl || defaultSpawn;
   const timeoutS = Math.max(1, Number(timeoutSeconds) || DEFAULT_RUN_TIMEOUT_S);
+  const spec = shellSpawnSpec(command, platform);
   return new Promise((resolve) => {
     let stdout = Buffer.alloc(0);
     let stderr = Buffer.alloc(0);
@@ -531,11 +575,7 @@ function runShellCommand(command, timeoutSeconds, spawnImpl) {
     let timedOut = false;
     let child;
     try {
-      child = spawn('/bin/sh', ['-c', String(command)], {
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: process.env,
-      });
+      child = spawn(spec.file, spec.args, spec.options);
     } catch (err) {
       resolve({
         stdout: '',
@@ -561,11 +601,7 @@ function runShellCommand(command, timeoutSeconds, spawnImpl) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        if (child.pid) process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      }
+      killShellTree(child, spec.win, spawn);
       // Give pipes a moment to drain, then force-finish.
       setTimeout(() => finish(-1), 250);
     }, timeoutS * 1000);
@@ -1747,6 +1783,7 @@ module.exports = {
   resolveBaseRemotePort,
   bridgeKnownHostsFile,
   runShellCommand,
+  shellSpawnSpec,
   aanyaDir,
   killTunnelNow,
   parentWatchdogArgs,

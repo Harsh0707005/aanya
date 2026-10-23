@@ -38,9 +38,22 @@ const DEFAULT_TIMEOUT_S = 3600;
 const STDOUT_CAP = 16 * 1024 * 1024;
 const STDERR_CAP = 256 * 1024;
 
-// Where the CLIs are usually installed. A Finder-launched app has a bare PATH,
-// so we probe explicit dirs as well as whatever PATH the (augmented) env has.
-function _candidateDirs(env, homedir) {
+// Where the CLIs are usually installed. A Finder/Explorer-launched app has a
+// bare PATH, so we probe explicit dirs as well as whatever PATH the (augmented)
+// env has. Windows: the npm global prefix (%APPDATA%\npm) and per-user Programs.
+function _candidateDirs(env, homedir, platform) {
+  if (platform === 'win32') {
+    const sep = ';';
+    const pathKey = Object.keys(env || {}).find((k) => k.toLowerCase() === 'path') || 'PATH';
+    const fromPath = String((env && env[pathKey]) || '').split(sep).filter(Boolean);
+    const appdata = (env && env.APPDATA) || '';
+    const localapp = (env && env.LOCALAPPDATA) || '';
+    return [
+      appdata ? path.win32.join(appdata, 'npm') : '',
+      localapp ? path.win32.join(localapp, 'Programs') : '',
+      ...fromPath,
+    ].filter(Boolean);
+  }
   const fromPath = String((env && env.PATH) || '').split(':').filter(Boolean);
   return [
     path.join(homedir, '.local', 'bin'),
@@ -56,20 +69,32 @@ const _ENV_OVERRIDE = Object.freeze({
   claude: 'AANYA_CLAUDE_CLI',
 });
 
+// On Windows a CLI is a .cmd/.exe/.bat, not a bare name; try the shims npm and
+// the installers produce, in order. POSIX: just the bare name.
+function _binNames(name, platform) {
+  return platform === 'win32'
+    ? [`${name}.cmd`, `${name}.exe`, `${name}.bat`, name]
+    : [name];
+}
+
 /**
- * Absolute path to a coding CLI on this Mac, or null. Checks an env override
- * first (AANYA_CURSOR_AGENT / AANYA_CLAUDE_CLI), then the usual install dirs.
- * Every seam is injectable so tests never touch the real filesystem.
+ * Absolute path to a coding CLI on this machine, or null. Checks an env
+ * override first (AANYA_CURSOR_AGENT / AANYA_CLAUDE_CLI), then the usual
+ * install dirs, trying the platform's executable extensions. Every seam is
+ * injectable so tests never touch the real filesystem.
  */
-function resolveCodingBin(name, { env = process.env, existsSync = fs.existsSync, homedir = os.homedir() } = {}) {
+function resolveCodingBin(name, { env = process.env, existsSync = fs.existsSync, homedir = os.homedir(), platform = process.platform } = {}) {
   const override = String((env && env[_ENV_OVERRIDE[name]]) || '').trim();
   if (override) return existsSync(override) ? override : null;
+  const join = platform === 'win32' ? path.win32.join : path.join;
   const seen = new Set();
-  for (const dir of _candidateDirs(childEnv(env), homedir)) {
+  for (const dir of _candidateDirs(childEnv(env, platform), homedir, platform)) {
     if (!dir || seen.has(dir)) continue;
     seen.add(dir);
-    const p = path.join(dir, name);
-    if (existsSync(p)) return p;
+    for (const binName of _binNames(name, platform)) {
+      const p = join(dir, binName);
+      if (existsSync(p)) return p;
+    }
   }
   return null;
 }
@@ -132,6 +157,7 @@ function createCodingTools(opts = {}) {
   const env = opts.env || process.env;
   const existsSync = opts.existsSync || fs.existsSync;
   const homedir = opts.homedir || os.homedir();
+  const platform = opts.platform || process.platform;
   const fail = (error) => ({ ok: false, error });
 
   function _run(label, bin, argv, cwd, timeoutS) {
@@ -147,11 +173,23 @@ function createCodingTools(opts = {}) {
         if (timer) clearTimeout(timer);
         resolve(r);
       };
+      // On Windows the CLI is usually a .cmd shim, which recent Node refuses to
+      // spawn directly (EINVAL). Front it with cmd.exe so the shim runs AND Node
+      // still quotes every arg (incl. a prompt with spaces/quotes) — never
+      // shell:true, which would leave the prompt unquoted.
+      let file = bin;
+      let args = argv;
+      if (platform === 'win32') {
+        const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+        file = comspec;
+        args = ['/d', '/s', '/c', bin, ...argv];
+      }
       try {
-        child = spawn(bin, argv, {
+        child = spawn(file, args, {
           cwd,
-          env: childEnv(env),
+          env: childEnv(env, platform),
           stdio: ['ignore', 'pipe', 'pipe'],
+          ...(platform === 'win32' ? { windowsHide: true } : {}),
         });
       } catch (err) {
         done(fail(`error: could not start ${label}: ${(err && err.message) || err}`));
@@ -165,7 +203,7 @@ function createCodingTools(opts = {}) {
       if (child.stderr) child.stderr.on('data', (c) => { if (stderr.length < STDERR_CAP) stderr += String(c); });
       child.on('error', (err) => {
         done(fail(err && err.code === 'ENOENT'
-          ? `error: ${label} was not found on this Mac`
+          ? `error: ${label} was not found on this computer`
           : `error: could not start ${label}: ${(err && err.message) || err}`));
       });
       child.on('close', (code) => {
@@ -189,10 +227,10 @@ function createCodingTools(opts = {}) {
   async function cursor_agent(args = {}, callOpts = {}) {
     const prompt = String(args.prompt || '').trim();
     if (!prompt) return fail("error: 'prompt' is required");
-    const bin = resolveCodingBin('cursor-agent', { env, existsSync, homedir });
+    const bin = resolveCodingBin('cursor-agent', { env, existsSync, homedir, platform });
     if (!bin) {
       return fail('error: Cursor\'s command-line agent (cursor-agent) is not installed on this '
-        + 'Mac. Install it from Cursor (Cursor menu → Install "cursor-agent" command), then retry.');
+        + 'computer. Install it from Cursor (Cursor menu → Install "cursor-agent" command), then retry.');
     }
     const ws = resolveWorkspace(args.workspace, { homedir, existsSync });
     if (ws.error) return fail(ws.error);
@@ -202,9 +240,9 @@ function createCodingTools(opts = {}) {
   async function claude_code(args = {}, callOpts = {}) {
     const prompt = String(args.prompt || '').trim();
     if (!prompt) return fail("error: 'prompt' is required");
-    const bin = resolveCodingBin('claude', { env, existsSync, homedir });
+    const bin = resolveCodingBin('claude', { env, existsSync, homedir, platform });
     if (!bin) {
-      return fail('error: Claude Code (the `claude` command) is not installed on this Mac. '
+      return fail('error: Claude Code (the `claude` command) is not installed on this computer. '
         + 'Install it from https://claude.com/claude-code, then retry.');
     }
     const ws = resolveWorkspace(args.workspace, { homedir, existsSync });

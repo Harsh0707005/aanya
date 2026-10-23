@@ -68,8 +68,25 @@ function b64Len(nBytes) {
  * launched from Finder gets a bare PATH (/usr/bin:/bin:…), which would hide
  * ffmpeg / npx installed via Homebrew.
  */
-function childEnv(env) {
+function childEnv(env, platform = process.platform) {
   const base = env || process.env;
+  if (platform === 'win32') {
+    // Windows: PATH uses ';', and the CLIs we shell out to (npx, cursor-agent,
+    // claude) live under the npm global prefix and per-user Programs dir. PATH
+    // on Windows is case-insensitive but the key may be `Path`.
+    const key = Object.keys(base).find((k) => k.toLowerCase() === 'path') || 'PATH';
+    const appdata = base.APPDATA || '';
+    const localapp = base.LOCALAPPDATA || '';
+    const extra = [
+      appdata ? `${appdata}\\npm` : '',
+      localapp ? `${localapp}\\Microsoft\\WindowsApps` : '',
+      localapp ? `${localapp}\\Programs` : '',
+    ].filter(Boolean);
+    const have = String(base[key] || '').split(';').filter(Boolean);
+    const merged = have.slice();
+    for (const d of extra) if (!merged.includes(d)) merged.push(d);
+    return { ...base, [key]: merged.join(';') };
+  }
   const extra = ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin'];
   const have = String(base.PATH || '').split(':').filter(Boolean);
   const merged = have.slice();

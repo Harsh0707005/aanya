@@ -1124,7 +1124,10 @@ function registerIpc() {
       // Turning voice on again is a fresh request: explain a denied mic again.
       if (patch.voiceNotch && !settings.voiceNotch) micDialogShown = false;
       settings.voiceNotch = patch.voiceNotch;
-      try { getNotch().refresh(); } catch { /* best-effort */ }
+      // Voice/notch is macOS-only for now; never start the surface off macOS.
+      if (process.platform === 'darwin') {
+        try { getNotch().refresh(); } catch { /* best-effort */ }
+      }
     }
     if (patch.devMode !== undefined) {
       if (typeof patch.devMode !== 'boolean') throw new Error('devMode must be boolean');
@@ -2082,7 +2085,7 @@ app.whenReady().then(async () => {
     // Voice notch surface — only when the setting is on, and only now that we
     // know who is signed in. refresh() is idempotent.
     try {
-      if (settings && settings.voiceNotch) {
+      if (process.platform === 'darwin' && settings && settings.voiceNotch) {
         getNotch().refresh();
       }
     } catch {

@@ -563,6 +563,12 @@ function createWakeScorer(opts = {}) {
  */
 function voiceAvailability() {
   try {
+    // Voice mode (wake word + the notch surface + mic capture) is macOS-only
+    // for now; off macOS the Settings toggle stays hidden so it can't be turned
+    // on and start a surface that has no implementation there.
+    if (process.platform !== 'darwin') {
+      return { available: false, reason: 'Voice mode is available on macOS only for now.' };
+    }
     if (!modelsPresent(wakeModelsDir())) {
       return { available: false, reason: 'Wake-word models missing from the app bundle.' };
     }

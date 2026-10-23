@@ -197,7 +197,23 @@ function isAuthStopStatus(status) {
  * downloaded app has none, and advertising it would make the brain route
  * native-app control to a Mac that can only answer with an error.
  */
-function defaultCapabilities({ env = process.env, localAvailable, codingAvailable } = {}) {
+// Capabilities that depend on macOS-native machinery (screencapture, AppKit,
+// Accessibility, osascript) and have no Windows/Linux implementation yet. They
+// are dropped from the advertised set off macOS so the brain never routes a
+// Mac-only tool to a machine that can only answer with an error. The
+// cross-platform set (run_shell, terminal, family:browser via Playwright, and
+// family:coding when a CLI is present) is advertised everywhere.
+const MAC_ONLY_CAPABILITIES = Object.freeze([
+  'mac_notification',   // osascript
+  'screen_capture',     // screencapture
+  'view_image',         // reads a local image via mac media tools
+  'image_locate',       // mac media tools
+  'browser_vision',     // reads a mac-side screenshot file
+  'desktop_control',    // repo Python + macOS Accessibility (also gated on canLocal)
+]);
+
+function defaultCapabilities({ env = process.env, localAvailable, codingAvailable, platform = process.platform } = {}) {
+  const isMac = platform === 'darwin';
   const canLocal = typeof localAvailable === 'function'
     ? !!localAvailable()
     : localToolsAvailable({ env });
@@ -205,6 +221,7 @@ function defaultCapabilities({ env = process.env, localAvailable, codingAvailabl
     ? !!codingAvailable()
     : codingToolsAvailable({ env });
   return CAPABILITIES.filter((c) => {
+    if (!isMac && MAC_ONLY_CAPABILITIES.includes(c)) return false;
     if (c === 'desktop_control') return canLocal;
     if (c === 'family:coding') return canCode;
     return true;
@@ -624,7 +641,7 @@ function createDeviceLink(opts = {}) {
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const caps = Array.isArray(opts.capabilities)
     ? opts.capabilities.slice()
-    : defaultCapabilities({ env, localAvailable: opts.localAvailable, codingAvailable: opts.codingAvailable });
+    : defaultCapabilities({ env, localAvailable: opts.localAvailable, codingAvailable: opts.codingAvailable, platform: opts.platform });
   // Learn mode lives in the app (it owns the recorder and the on-screen
   // indicator); only advertise it when the app actually wired a controller
   // AND this Mac can record (the recorder is installed or buildable here).
@@ -1216,6 +1233,7 @@ module.exports = {
   isAuthStopStatus,
   isToolSupported,
   CAPABILITIES,
+  MAC_ONLY_CAPABILITIES,
   defaultCapabilities,
   IMPLEMENTED_TOOLS,
   MIN_BACKOFF_MS,
