@@ -104,6 +104,40 @@ function buildKillArgs(cfg) {
   return ['-f', '--', `--user-data-dir=${cfg.profileDir}`];
 }
 
+// ── Linux ────────────────────────────────────────────────────────
+// No `open -na`: the browser binary is started directly. Chromium-family
+// browsers by their usual command names, Flatpak/Snap shims included (their
+// export dirs are on childEnv's PATH). AANYA_BROWSER_APP names one explicitly.
+const LINUX_BROWSER_COMMANDS = Object.freeze([
+  'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'brave-browser', 'brave',
+  'microsoft-edge', 'microsoft-edge-stable', 'vivaldi', 'vivaldi-stable', 'opera',
+  'com.google.Chrome', 'org.chromium.Chromium', 'com.brave.Browser', 'com.microsoft.Edge',
+]);
+
+/** The Linux browser to launch: the configured command first, then the usual names. */
+function findLinuxBrowser({ env = process.env, which } = {}) {
+  const configured = String(env.AANYA_BROWSER_APP || '').trim();
+  const cands = configured && configured !== DEFAULT_APP ? [configured, ...LINUX_BROWSER_COMMANDS] : LINUX_BROWSER_COMMANDS;
+  for (const c of cands) {
+    if (c.startsWith('/')) { try { if (fs.existsSync(c)) return c; } catch { /* next */ } continue; }
+    const p = which(c);
+    if (p) return p;
+  }
+  return null;
+}
+
+/** Chrome flags for a direct launch (Linux): same profile/port as the Mac path. */
+function buildLinuxLaunchArgs(cfg, { start = 'about:blank', env } = {}) {
+  return [
+    `--remote-debugging-port=${cfg.port}`,
+    `--user-data-dir=${cfg.profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    ...extensionArgs(env || cfg.env),
+    start,
+  ];
+}
+
 /**
  * The browser bridge shipped inside the app, run on Electron's own built-in
  * Node, so a Mac without Node.js installed still has the browser tools (most
@@ -564,15 +598,30 @@ function createBrowserTools(opts = {}) {
     }
   }
 
-  function launchChrome() {
+  const whichImpl = opts.which || ((cmd) => require('./linux/screen').which(cmd, { env }));
+  const linuxBrowser = () => findLinuxBrowser({ env, which: whichImpl });
+  const canLaunch = () => platform === 'darwin' || (platform === 'linux' && !!linuxBrowser());
+  const noBrowserError = () => (platform === 'linux'
+    ? `error: no Chromium-family browser found on this computer (looked for ${LINUX_BROWSER_COMMANDS.slice(0, 6).join(', ')}…). `
+      + 'Install Google Chrome or Chromium, or set AANYA_BROWSER_APP to its command.'
+    : `error: nothing is listening at ${cfg.cdp} and launching the automation browser is only supported on macOS and Linux.`);
+
+  /** Start our own browser instance, detached. On macOS `open -gna` keeps it behind the user's work. */
+  function launchChrome({ start = 'about:blank', background = true } = {}) {
     try { fs.mkdirSync(cfg.outputDir, { recursive: true }); } catch { /* ignore */ }
-    const child = spawn('open', buildLaunchArgs(cfg), {
-      detached: true,
-      stdio: 'ignore',
-      env: cenv,
-    });
+    let child;
+    if (platform === 'linux') {
+      const bin = linuxBrowser();
+      if (!bin) return false;
+      child = spawn(bin, buildLinuxLaunchArgs(cfg, { start, env }), { detached: true, stdio: 'ignore', env: cenv });
+    } else {
+      const args = buildLaunchArgs(cfg).filter((a) => background || a !== '-g');
+      if (start !== 'about:blank') args[args.length - 1] = start;
+      child = spawn('open', args, { detached: true, stdio: 'ignore', env: cenv });
+    }
     if (child && typeof child.on === 'function') child.on('error', () => {});
     if (child && typeof child.unref === 'function') child.unref();
+    return true;
   }
 
   // ── browser_ensure ──
@@ -581,8 +630,8 @@ function createBrowserTools(opts = {}) {
     const relaunch = args.relaunch === true;
     try {
       if (relaunch) {
-        if (platform !== 'darwin') {
-          return fail('error: relaunching the automation browser is only supported on macOS');
+        if (!canLaunch()) {
+          return fail(platform === 'linux' ? noBrowserError() : 'error: relaunching the automation browser is only supported on macOS and Linux');
         }
         bridge.stop(); // its CDP connection dies with the browser
         await runCmd(spawn, 'pkill', buildKillArgs(cfg), { timeoutMs: 10_000, env: cenv });
@@ -591,17 +640,13 @@ function createBrowserTools(opts = {}) {
 
       let alive = await cdpAlive();
       if (!alive) {
-        if (platform !== 'darwin') {
-          return fail(
-            `error: nothing is listening at ${cfg.cdp} and launching the automation `
-            + 'browser is only supported on macOS.',
-          );
-        }
+        if (!canLaunch()) return fail(noBrowserError());
         launchChrome();
         alive = await waitCdp(relaunch ? 25 : 20);
         if (!alive) {
+          const what = platform === 'linux' ? (linuxBrowser() || 'the browser') : cfg.app;
           return fail(
-            `error: launched ${cfg.app} but ${cfg.cdp} never answered — check that ${cfg.app} `
+            `error: launched ${what} but ${cfg.cdp} never answered — check that it `
             + 'is installed, then call browser_ensure again with relaunch=true.',
           );
         }
@@ -722,17 +767,17 @@ function createBrowserTools(opts = {}) {
   }
 
   async function open_for_user({ url } = {}) {
-    if (platform !== 'darwin') return fail('Opening aanya’s browser is only available on a Mac for now.');
+    if (!canLaunch()) {
+      return fail(platform === 'linux'
+        ? 'No Chrome or Chromium was found on this computer. Install one, then try again.'
+        : 'Opening aanya’s browser is only available on a Mac or Linux for now.');
+    }
     const start = typeof url === 'string' && /^https?:\/\//i.test(url) ? url : '';
     try {
       if (!(await cdpAlive())) {
-        const args = buildLaunchArgs(cfg).filter((a) => a !== '-g');
-        if (start) args[args.length - 1] = start;
-        const child = spawn('open', args, { detached: true, stdio: 'ignore', env: cenv });
-        if (child && typeof child.on === 'function') child.on('error', () => {});
-        if (child && typeof child.unref === 'function') child.unref();
+        launchChrome({ start: start || 'about:blank', background: false });
         if (!(await waitCdp(20))) {
-          return fail(`Couldn’t start ${cfg.app}. Check that it is installed, then try again.`);
+          return fail(`Couldn’t start ${platform === 'linux' ? 'the browser' : cfg.app}. Check that it is installed, then try again.`);
         }
       } else if (fetchImpl) {
         // Already running (maybe with no window): open a tab so there is one.
@@ -741,8 +786,14 @@ function createBrowserTools(opts = {}) {
         } catch { /* a window may already be open */ }
       }
       const pid = await ourBrowserPid();
-      const script = pid && activatePidScript(pid);
-      if (script) await quickRun('osascript', ['-l', 'JavaScript', '-e', script]);
+      if (platform === 'linux') {
+        // Best-effort: raise our window on X11; on Wayland the compositor decides.
+        const xd = whichImpl('xdotool');
+        if (pid && xd) await quickRun(xd, ['search', '--pid', String(pid), '--onlyvisible', '--class', '.', 'windowactivate']);
+      } else {
+        const script = pid && activatePidScript(pid);
+        if (script) await quickRun('osascript', ['-l', 'JavaScript', '-e', script]);
+      }
       return { ok: true, payload: { app: cfg.app, profileDir: cfg.profileDir } };
     } catch (err) {
       return fail(`Couldn’t open aanya’s browser: ${(err && err.message) || err}`);
@@ -770,6 +821,9 @@ module.exports = {
   McpBridge,
   browserConfig,
   buildLaunchArgs,
+  buildLinuxLaunchArgs,
+  findLinuxBrowser,
+  LINUX_BROWSER_COMMANDS,
   buildKillArgs,
   buildMcpArgs,
   bundledBridge,

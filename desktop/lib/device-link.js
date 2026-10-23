@@ -43,6 +43,10 @@ const { createCodingTools, codingToolsAvailable } = require('./device-coding');
 const { createHelperClient, winHelperAvailable } = require('./win/helper-client');
 const { createWinMediaTools } = require('./device-win-media');
 const { createWinLocalTools } = require('./device-win-desktop');
+// Linux: screenshots/images through Electron (or the desktop's own tools) and
+// desktop_control through xdotool on X11 — lib/device-linux-*.js.
+const { createLinuxMediaTools } = require('./device-linux-media');
+const { createLinuxLocalTools, linuxDesktopAvailable } = require('./device-linux-desktop');
 
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
@@ -205,10 +209,21 @@ function isAuthStopStatus(status) {
 // Capabilities with NO implementation off macOS (osascript notifications; the
 // browser-screenshot reader). Dropped from the advertised set off macOS so the
 // brain never routes them to a machine that can only answer with an error.
+// Linux implements browser_read_file (device-linux-media), so only the
+// notification is Mac-only there — see PLATFORM_DROPS.
 const MAC_ONLY_CAPABILITIES = Object.freeze([
   'mac_notification',   // osascript
   'browser_vision',     // reads a mac-side screenshot file
 ]);
+const PLATFORM_DROPS = Object.freeze({
+  win32: MAC_ONLY_CAPABILITIES,
+  linux: Object.freeze(['mac_notification']),
+});
+
+// Linux: the screen/image tools work everywhere the app runs (Electron
+// captures the screen itself, with the desktop's own tools as a fallback);
+// desktop_control needs an X11 session with xdotool.
+const LINUX_MEDIA_CAPABILITIES = Object.freeze(['screen_capture', 'view_image', 'image_locate']);
 
 // Capabilities the Windows desktop helper (lib/win) provides: screen capture,
 // local image reading, and desktop_control via UI Automation + input + OCR.
@@ -218,24 +233,31 @@ const WIN_HELPER_CAPABILITIES = Object.freeze([
 ]);
 
 function defaultCapabilities({
-  env = process.env, localAvailable, codingAvailable, winDesktopAvailable, platform = process.platform,
+  env = process.env, localAvailable, codingAvailable, winDesktopAvailable, linuxDesktopAvailable: linuxDesktop, platform = process.platform,
 } = {}) {
   const isMac = platform === 'darwin';
   const isWin = platform === 'win32';
+  const isLinux = platform === 'linux';
   // macOS: desktop_control needs the repo checkout (device-local). Windows: the
-  // built-in helper. Elsewhere: nothing drives the desktop yet.
+  // built-in helper. Linux: xdotool on an X11 session. Elsewhere: nothing
+  // drives the desktop.
   const canLocal = typeof localAvailable === 'function'
     ? !!localAvailable()
     : (isMac ? localToolsAvailable({ env }) : false);
   const canWin = isWin && (typeof winDesktopAvailable === 'function'
     ? !!winDesktopAvailable()
     : winHelperAvailable({ platform }));
+  const canLinux = isLinux && (typeof linuxDesktop === 'function'
+    ? !!linuxDesktop()
+    : linuxDesktopAvailable({ env, platform }));
   const canCode = typeof codingAvailable === 'function'
     ? !!codingAvailable()
     : codingToolsAvailable({ env });
+  const drops = PLATFORM_DROPS[platform] || (isMac ? [] : MAC_ONLY_CAPABILITIES);
   return CAPABILITIES.filter((c) => {
-    if (!isMac && MAC_ONLY_CAPABILITIES.includes(c)) return false;
-    if (c === 'desktop_control') return isMac ? canLocal : canWin;
+    if (drops.includes(c)) return false;
+    if (c === 'desktop_control') return isMac ? canLocal : (isWin ? canWin : canLinux);
+    if (isLinux && LINUX_MEDIA_CAPABILITIES.includes(c)) return true;
     if (!isMac && WIN_HELPER_CAPABILITIES.includes(c)) return canWin;
     if (c === 'family:coding') return canCode;
     return true;
@@ -667,27 +689,34 @@ function createDeviceLink(opts = {}) {
     ? opts.capabilities.slice()
     : defaultCapabilities({
       env, localAvailable: opts.localAvailable, codingAvailable: opts.codingAvailable,
-      winDesktopAvailable: opts.winDesktopAvailable, platform,
+      winDesktopAvailable: opts.winDesktopAvailable, linuxDesktopAvailable: opts.linuxDesktopAvailable, platform,
     });
   // Learn mode lives in the app (it owns the recorder and the on-screen
   // indicator); only advertise it when the app actually wired a controller
-  // AND this Mac can record (the recorder is installed or buildable here).
+  // AND this machine can record (the Mac recorder is installed or buildable
+  // here; Linux records through Electron itself).
   const learnAvailable = typeof opts.learnAvailable === 'function'
     ? opts.learnAvailable
-    : () => learnRecorderAvailable({ env });
+    : () => learnRecorderAvailable({ env, platform });
   const learnImpl = opts.learnImpl && learnAvailable() ? opts.learnImpl : null;
   if (learnImpl && !caps.includes('learn_mode')) caps.push('learn_mode');
   const spawnImpl = opts.spawnImpl || defaultSpawn;
   const runShellImpl = opts.runShellImpl || runShellCommand;
   // Windows routes the media wire tools and local_tool(desktop_control) to the
-  // helper; macOS keeps its screencapture/sips + repo-Python implementations.
+  // helper; Linux to the Electron/CLI media tools and xdotool; macOS keeps its
+  // screencapture/sips + repo-Python implementations.
+  const linuxMedia = platform === 'linux' && !opts.mediaImpl
+    ? createLinuxMediaTools({ spawn: spawnImpl, env, capture: opts.linuxCapture, imageOps: opts.imageOps })
+    : null;
   const mediaImpl = opts.mediaImpl
+    || linuxMedia
     || (winHelper ? createWinMediaTools({ helper: winHelper, env }) : createMediaTools({ spawn: spawnImpl, env }));
   // Lazy: no browser / node process exists until the first browser call.
-  const browserImpl = opts.browserImpl || createBrowserTools({ spawn: spawnImpl, env });
+  const browserImpl = opts.browserImpl || createBrowserTools({ spawn: spawnImpl, env, platform });
   const httpImpl = opts.httpImpl || createHttpTools();
   const localImpl = opts.localImpl
-    || (winHelper ? createWinLocalTools({ helper: winHelper }) : createLocalTools({ spawn: spawnImpl, env }));
+    || (winHelper ? createWinLocalTools({ helper: winHelper })
+      : (linuxMedia ? createLinuxLocalTools({ media: linuxMedia, spawn: spawnImpl, env }) : createLocalTools({ spawn: spawnImpl, env })));
   const codingImpl = opts.codingImpl || createCodingTools({ spawn: spawnImpl, env });
 
   function shutdownBrowser() {
@@ -1266,6 +1295,8 @@ module.exports = {
   CAPABILITIES,
   MAC_ONLY_CAPABILITIES,
   WIN_HELPER_CAPABILITIES,
+  LINUX_MEDIA_CAPABILITIES,
+  PLATFORM_DROPS,
   defaultCapabilities,
   IMPLEMENTED_TOOLS,
   MIN_BACKOFF_MS,

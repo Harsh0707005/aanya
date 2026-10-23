@@ -706,8 +706,23 @@ def device_prompt_block(user_id=None) -> str:
             still_out = ["mac_notification", *[t for t in still_out if t != "mac_notification"]]
         out_s = ", ".join(still_out) if still_out else "(none)"
         win_note = ""
+        if any((d.platform or "").strip().lower().startswith("linux") for d in live):
+            win_note += (
+                " LINUX DEVICE NOTES: run_shell/terminal there run /bin/sh (bash is "
+                "usually present; apt/dnf/pacman/snap/flatpak vary by distribution — "
+                "check which exists before installing anything; xdg-open opens files "
+                "and URLs). desktop_control has NO accessibility tree on Linux: "
+                "read_ui_tree/find_element/click_element/type_into_element are "
+                "unsupported there, so use find_text/click_text (OCR, needs "
+                "tesseract) for a text label and look_at_screen/"
+                "click_where_vision_says for anything else; click_at/type_text/"
+                "key_combo/scroll go through xdotool (X11 sessions only — on "
+                "Wayland only screenshots work). In key_combo, 'cmd' is sent as "
+                "Ctrl. There is no drag-to-select (look_at_region captures the "
+                "full screen). Prefer the shell for system, app and file work."
+            )
         if any((d.platform or "").strip().lower().startswith("win") for d in live):
-            win_note = (
+            win_note += (
                 " WINDOWS DEVICE NOTES: run_shell/terminal there run PowerShell "
                 "(full .NET/COM/WMI, winget, services, registry, Get/Set-Clipboard, "
                 "Start-Process) — prefer PowerShell for system, app and file work; "

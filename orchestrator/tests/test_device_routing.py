@@ -523,3 +523,22 @@ def test_coding_agent_without_a_coding_device_refuses_not_runs_on_server(monkeyp
     out = execute("claude_code", {"prompt": "x"})
     assert out.startswith("error:") and "Nothing was run on the server" in out
     assert "does not advertise support for it" in out
+
+
+def test_device_prompt_block_adds_linux_notes(monkeypatch):
+    """A connected Linux device gets the Linux-specific guidance (no UI tree,
+    OCR/vision for targets, xdotool input, X11 only); a Mac does not."""
+    monkeypatch.setenv("AANYA_BRAIN_REMOTE", "1")
+    global_registry.register(
+        USER, "linux-1", 0, "Dev's PC", transport="ws",
+        capabilities=["run_shell", "terminal", "screen_capture", "desktop_control", "family:browser"],
+        platform="linux",
+    )
+    block = device_routing.device_prompt_block(USER)
+    assert "LINUX DEVICE NOTES" in block
+    assert "NO accessibility tree" in block
+    assert "find_text/click_text" in block
+    assert "WINDOWS DEVICE NOTES" not in block
+    global_registry.unregister(USER, "linux-1")
+    global_registry.register(USER, "mac-9", 0, "A Mac", transport="ws", capabilities=["run_shell"], platform="darwin")
+    assert "LINUX DEVICE NOTES" not in device_routing.device_prompt_block(USER)

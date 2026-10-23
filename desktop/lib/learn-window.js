@@ -28,6 +28,7 @@
 const path = require('path');
 const { createLearnMode, settingsUrl } = require('./learn-mode');
 const { resolveRepoRoot } = require('./device-local');
+const { createElectronRecorder } = require('./linux/learn-recorder');
 
 const SHORTCUT = 'CommandOrControl+Shift+L';
 const PILL_W = 300;
@@ -36,7 +37,7 @@ const PILL_H = 44;
 function installLearnMode({
   ipcMain, BrowserWindow, globalShortcut, screen,
   getAuth, sendToRenderer, desktopDir, appVersion, deviceName,
-  electronApp, shell,
+  electronApp, shell, desktopCapturer, session, platform = process.platform,
 }) {
   let pill = null;
   let tick = null;
@@ -96,17 +97,31 @@ function installLearnMode({
   async function openSettings(key) {
     const url = settingsUrl(String(key || ''));
     if (!url) return { ok: false, error: 'unknown permission' };
+    // The x-apple.systempreferences: panes exist only on macOS.
+    if (platform !== 'darwin') return { ok: false, error: 'system settings panes are not available on this platform' };
     if (!shellRef || typeof shellRef.openExternal !== 'function') return { ok: false, error: 'not available' };
     await shellRef.openExternal(url);
     return { ok: true, opened: key };
   }
 
+  // Linux records through Electron itself (lib/linux/learn-recorder.js); macOS
+  // keeps the Swift recorder (the default inside createLearnMode).
+  let recorder = null;
+  if (platform === 'linux') {
+    try {
+      recorder = createElectronRecorder({ BrowserWindow, ipcMain, desktopCapturer, session, desktopDir });
+    } catch (err) {
+      try { console.error('[learn] linux recorder unavailable:', err && err.message); } catch { /* ignore */ }
+    }
+  }
   const controller = createLearnMode({
     repoRoot: resolveRepoRoot({}),
     getAuth,
     appVersion,
     deviceName,
     onChange: pushState,
+    platform,
+    ...(recorder ? { recorder } : {}),
   });
 
   function showPill() {

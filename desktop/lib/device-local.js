@@ -72,8 +72,12 @@ function localToolsAvailable({ env = process.env, existsSync = fs.existsSync, ba
  * ~/.aanya/bin/aanya_learn_rec, or buildable from a repo checkout's source.
  */
 function learnRecorderAvailable({
-  env = process.env, existsSync = fs.existsSync, baseDir = __dirname, homedir = os.homedir(),
+  env = process.env, existsSync = fs.existsSync, baseDir = __dirname, homedir = os.homedir(), platform = process.platform,
 } = {}) {
+  // Linux records through Electron itself (lib/linux/learn-recorder.js): no
+  // separate binary to build or install.
+  if (platform === 'linux') return true;
+  if (platform !== 'darwin') return false;
   if (existsSync(path.join(homedir, '.aanya', 'bin', 'aanya_learn_rec'))) return true;
   const repo = resolveRepoRoot({ env, existsSync, baseDir });
   return !!repo && existsSync(path.join(repo, 'orchestrator', 'learn', 'recorder', 'main.swift'));

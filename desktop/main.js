@@ -13,6 +13,9 @@ const {
   globalShortcut,
   systemPreferences,
   protocol,
+  desktopCapturer,
+  session,
+  nativeImage,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -23,6 +26,7 @@ const updaterLib = require('./lib/updater');
 const { createDeviceBridge } = require('./lib/device-bridge');
 const { createDeviceLink } = require('./lib/device-link');
 const { installLearnMode } = require('./lib/learn-window');
+const { createElectronEyes } = require('./lib/linux/electron-eyes');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
@@ -86,6 +90,13 @@ const UPDATE_FEED_URL =
 // app's styled ::-webkit-scrollbar / scrollbar-color rules always apply.
 if (process.platform === 'darwin') {
   app.commandLine.appendSwitch('disable-features', 'OverlayScrollbar');
+}
+if (process.platform === 'linux') {
+  // Run natively on Wayland when the session is Wayland (X11 otherwise), and
+  // let desktopCapturer / getDisplayMedia use the PipeWire portal there —
+  // that is what screen capture and teach mode need on a Wayland desktop.
+  app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
 }
 
 const DESKTOP_DIR = __dirname;
@@ -2018,6 +2029,8 @@ app.whenReady().then(async () => {
     // before the device link so the link can advertise the learn_mode tool.
     learnMode = installLearnMode({
       ipcMain, BrowserWindow, globalShortcut, screen,
+      // Linux records through Electron itself (lib/linux/learn-recorder.js).
+      desktopCapturer, session,
       getAuth: () => ({ baseUrl: sharedDeviceAuth.getServerUrl(), token: sharedDeviceAuth.getToken() }),
       sendToRenderer,
       desktopDir: __dirname,
@@ -2031,11 +2044,20 @@ app.whenReady().then(async () => {
   try {
     // Default path: outbound WS /device/ws — starts on sign-in (incl. cold
     // start with a restored session). No SSH / key / Remote Login required.
+    // Linux: screenshots and image ops come from Electron (desktopCapturer /
+    // nativeImage) so no screenshot tool or ImageMagick is needed on the box.
+    let linuxEyes = null;
+    if (process.platform === 'linux') {
+      try { linuxEyes = createElectronEyes({ desktopCapturer, screen, nativeImage }); } catch (err) {
+        console.error('[device-link] linux eyes unavailable:', err && err.message ? err.message : err);
+      }
+    }
     deviceLink = createDeviceLink({
       ...sharedDeviceAuth,
       userDataDir: userDataPath(),
       appVersion: app.getVersion(),
       learnImpl: learnMode ? learnMode.controller : null,
+      ...(linuxEyes ? { linuxCapture: linuxEyes.capture, imageOps: linuxEyes.imageOps } : {}),
     });
   } catch (err) {
     console.error('[device-link] failed to create:', err && err.message ? err.message : err);
@@ -2114,7 +2136,11 @@ app.whenReady().then(async () => {
       currentVersion: app.getVersion(),
       exePath: app.getPath('exe'),
       userDataDir: userDataPath(),
-      feedUrl: UPDATE_FEED_URL,
+      // Each platform has its own manifest beside the macOS one (latest.json →
+      // latest-win.json / latest-linux.json); the updater picks by platform.
+      feedUrl: updaterLib.feedUrlFor(UPDATE_FEED_URL, process.platform),
+      platform: process.platform,
+      appImagePath: process.env.APPIMAGE || null,
       log: (msg) => {
         try { console.error('[updater]', msg); } catch { /* ignore */ }
       },

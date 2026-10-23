@@ -1019,10 +1019,14 @@ async function testBrowserEnsure() {
     }
     assert.ok(!r.ok && r.error.startsWith('error: launched Google Chrome') && r.error.includes('relaunch=true'));
 
-    // non-mac: never tries to launch
-    ({ tools, cmds } = browserTools(env, { platform: 'linux', httpGet: async () => ({ error: 'ECONNREFUSED' }) }));
+    // Linux without a Chromium-family browser on the PATH: says what to install, never launches
+    ({ tools, cmds } = browserTools(env, { platform: 'linux', which: () => null, httpGet: async () => ({ error: 'ECONNREFUSED' }) }));
     r = await tools.browser_ensure({}, { timeoutS: 60 });
-    assert.ok(!r.ok && r.error.startsWith('error:') && r.error.includes('macOS'));
+    assert.ok(!r.ok && r.error.startsWith('error:') && r.error.includes('no Chromium-family browser'), r.error);
+    // any other platform: never tries to launch
+    ({ tools, cmds } = browserTools(env, { platform: 'freebsd', httpGet: async () => ({ error: 'ECONNREFUSED' }) }));
+    r = await tools.browser_ensure({}, { timeoutS: 60 });
+    assert.ok(!r.ok && r.error.startsWith('error:') && r.error.includes('macOS and Linux'), r.error);
     assert.strictEqual(cmds.filter((c) => c.cmd === 'open').length, 0);
     pass('browser_ensure: reachable / launch+poll / never-up error / non-mac, exact success text');
   } finally {

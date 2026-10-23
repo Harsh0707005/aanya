@@ -95,17 +95,34 @@ function isUpgrade(currentVersion, latestVersion) {
 
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 
+// Each platform's release job writes its own manifest (desktop/latest.json,
+// latest-win.json, latest-linux.json) with its own URL key. The updater reads
+// the one for the platform it runs on; `url` is the normalised download link.
+const PLATFORM_FEEDS = Object.freeze({
+  darwin: { file: 'latest.json', urlKey: 'dmg_url', minKey: 'min_macos', ext: 'dmg' },
+  win32: { file: 'latest-win.json', urlKey: 'exe_url', minKey: 'min_windows', ext: 'exe' },
+  linux: { file: 'latest-linux.json', urlKey: 'appimage_url', minKey: 'min_glibc', ext: 'AppImage' },
+});
+
+/** The manifest URL for a platform, given the macOS one (…/desktop/latest.json). */
+function feedUrlFor(baseFeedUrl, platform = process.platform) {
+  const f = PLATFORM_FEEDS[platform] || PLATFORM_FEEDS.darwin;
+  return String(baseFeedUrl || '').replace(/latest\.json$/, f.file);
+}
+
 /**
  * @returns {{ ok: true, manifest: object } | { ok: false, reason: string }}
  */
-function validateManifest(obj) {
+function validateManifest(obj, platform = 'darwin') {
+  const feed = PLATFORM_FEEDS[platform] || PLATFORM_FEEDS.darwin;
   if (!obj || typeof obj !== 'object') return { ok: false, reason: 'not_object' };
   if (typeof obj.version !== 'string' || !obj.version.trim()) {
     return { ok: false, reason: 'missing_version' };
   }
   if (!parseVersion(obj.version).valid) return { ok: false, reason: 'bad_version' };
-  if (typeof obj.dmg_url !== 'string' || !obj.dmg_url.startsWith('https://')) {
-    return { ok: false, reason: 'bad_dmg_url' };
+  const url = obj[feed.urlKey];
+  if (typeof url !== 'string' || !url.startsWith('https://')) {
+    return { ok: false, reason: `bad_${feed.urlKey}` };
   }
   if (typeof obj.sha256 !== 'string' || !SHA256_RE.test(obj.sha256.trim())) {
     return { ok: false, reason: 'bad_sha256' };
@@ -116,18 +133,19 @@ function validateManifest(obj) {
   if (typeof obj.released_at !== 'string' || !obj.released_at) {
     return { ok: false, reason: 'missing_released_at' };
   }
-  if (typeof obj.min_macos !== 'string' || !obj.min_macos) {
+  if (platform === 'darwin' && (typeof obj.min_macos !== 'string' || !obj.min_macos)) {
     return { ok: false, reason: 'missing_min_macos' };
   }
   return {
     ok: true,
     manifest: {
       version: obj.version.trim(),
-      dmg_url: obj.dmg_url,
+      url,
+      [feed.urlKey]: url,
       sha256: obj.sha256.trim().toLowerCase(),
       size_bytes: obj.size_bytes,
       released_at: obj.released_at,
-      min_macos: obj.min_macos,
+      ...(obj[feed.minKey] != null ? { [feed.minKey]: obj[feed.minKey] } : {}),
     },
   };
 }
@@ -442,9 +460,15 @@ function createUpdater(deps) {
     now = () => Date.now(),
     log = () => {},
     timers = { setTimeout, clearTimeout },
+    platform = process.platform,
+    // Linux: the running AppImage (set by the AppImage runtime); null when the
+    // app was extracted or run from a checkout, in which case we can't self-replace.
+    appImagePath = process.env.APPIMAGE || null,
   } = deps || {};
 
   const note = typeof log === 'function' ? log : () => {};
+  const isMac = platform === 'darwin';
+  let stagedInstallerPath = null; // Linux/Windows: the verified AppImage / installer
 
   let phase = isPackaged ? 'idle' : 'disabled';
   let latestVersion = null;
@@ -590,7 +614,7 @@ function createUpdater(deps) {
       } catch {
         throw new Error('malformed feed');
       }
-      const v = validateManifest(parsed);
+      const v = validateManifest(parsed, platform);
       if (!v.ok) throw new Error(v.reason || 'invalid manifest');
       return v.manifest;
     } finally {
@@ -836,10 +860,14 @@ function createUpdater(deps) {
     if (phase === 'ready' && stagedAppPath && fs.existsSync(stagedAppPath)) {
       return statusObject();
     }
+    if (phase === 'ready' && stagedInstallerPath && fs.existsSync(stagedInstallerPath)) {
+      return statusObject();
+    }
     downloading = true;
 
     const version = manifest.version;
-    const destName = `aanya-desktop-${version}-arm64.dmg`;
+    const destName = isMac ? `aanya-desktop-${version}-arm64.dmg`
+      : (platform === 'win32' ? `aanya-desktop-${version}-x64-setup.exe` : `aanya-desktop-${version}-x86_64.AppImage`);
     let destPath;
     let verified = false;
     try {
@@ -888,7 +916,7 @@ function createUpdater(deps) {
           error: null,
           progress: { received: 0, total: manifest.size_bytes, percent: 0, bytesPerSec: 0 },
         });
-        await _downloadToFile(manifest.dmg_url, destPath, {
+        await _downloadToFile(manifest.url || manifest.dmg_url, destPath, {
           onProgress: (p) => {
             const total = p.total || manifest.size_bytes;
             setState({
@@ -959,10 +987,53 @@ function createUpdater(deps) {
 
     // Staging is the heavy work — async, non-blocking for the UI. Stays on
     // phase `verifying` until the staged .app is ready (or fails calmly).
+    // Linux/Windows have nothing to stage: the verified file IS the installer.
     if (verified) {
-      await stageVerifiedDmg();
+      if (isMac) await stageVerifiedDmg();
+      else {
+        stagedInstallerPath = stagedDmgPath;
+        setState({ phase: 'ready', message: `Version ${manifest.version} is ready. Restart to install it.`, error: null, progress: null });
+      }
     }
     return statusObject();
+  }
+
+  /**
+   * Linux: replace the running AppImage in place (write beside it, chmod,
+   * rename over — the mounted old file stays valid until we exit), then start
+   * the new one detached. Windows: run the NSIS installer silently; it
+   * relaunches the app itself (--force-run). The caller quits afterwards.
+   */
+  function _installFile({ relaunch }) {
+    if (!stagedInstallerPath || !fs.existsSync(stagedInstallerPath)) return { ok: false, reason: 'not_ready' };
+    try {
+      if (platform === 'win32') {
+        const child = spawnImpl(stagedInstallerPath, ['/S', ...(relaunch ? ['--force-run'] : [])], { detached: true, stdio: 'ignore', windowsHide: true });
+        if (child && typeof child.unref === 'function') child.unref();
+        return { ok: true };
+      }
+      if (!appImagePath || !fs.existsSync(appImagePath)) {
+        note('install: not running from an AppImage; cannot self-replace');
+        return { ok: false, reason: 'not_appimage' };
+      }
+      const tmp = `${appImagePath}.new`;
+      fs.copyFileSync(stagedInstallerPath, tmp);
+      fs.chmodSync(tmp, 0o755);
+      fs.renameSync(tmp, appImagePath);
+      try { fs.unlinkSync(stagedInstallerPath); } catch { /* ignore */ }
+      if (relaunch) {
+        // The AppImage runtime sets APPIMAGE/APPDIR/OWD for the running app;
+        // a fresh launch must not inherit them.
+        const env = { ...process.env };
+        for (const k of ['APPIMAGE', 'APPDIR', 'OWD', 'ARGV0']) delete env[k];
+        const child = spawnImpl(appImagePath, [], { detached: true, stdio: 'ignore', env });
+        if (child && typeof child.unref === 'function') child.unref();
+      }
+      return { ok: true };
+    } catch (e) {
+      note('install file failed: ' + (e && e.message));
+      return { ok: false, reason: 'install_failed' };
+    }
   }
 
   /**
@@ -1019,7 +1090,8 @@ function createUpdater(deps) {
     if (!isPackaged) {
       return { ok: false, reason: 'disabled' };
     }
-    if (phase !== 'ready' || !stagedAppPath || !fs.existsSync(stagedAppPath)) {
+    const staged = isMac ? stagedAppPath : stagedInstallerPath;
+    if (phase !== 'ready' || !staged || !fs.existsSync(staged)) {
       return { ok: false, reason: 'not_ready' };
     }
     if (installInProgress) {
@@ -1033,10 +1105,12 @@ function createUpdater(deps) {
       progress: null,
     });
     try {
-      const result = _prepareSwap({ relaunch: !!relaunch });
+      const result = isMac ? _prepareSwap({ relaunch: !!relaunch }) : _installFile({ relaunch: !!relaunch });
       if (!result.ok) {
         installInProgress = false;
-        const calm = "Couldn't prepare the update. Your current version is unchanged.";
+        const calm = result.reason === 'not_appimage'
+          ? `The update was downloaded to ${stagedInstallerPath}. aanya isn't running from an AppImage, so open that file to use the new version.`
+          : "Couldn't prepare the update. Your current version is unchanged.";
         setState({
           phase: 'failed',
           message: calm,
@@ -1057,6 +1131,7 @@ function createUpdater(deps) {
   function applyOnQuit() {
     try {
       if (!isPackaged) return false;
+      if (!isMac) return false; // Linux/Windows install only when asked (Restart & install)
       if (phase !== 'ready') return false;
       if (installInProgress) return false;
       if (!stagedAppPath || !manifest) return false;
@@ -1131,6 +1206,7 @@ function createUpdater(deps) {
     _internal: {
       getManifest: () => manifest,
       getStagedDmgPath: () => stagedDmgPath,
+      getStagedInstallerPath: () => stagedInstallerPath,
       getStagedAppPath: () => stagedAppPath,
       getLastError: () => lastError,
       getFailureCount: () => failures,
@@ -1157,6 +1233,8 @@ module.exports = {
   compareVersions,
   isUpgrade,
   validateManifest,
+  feedUrlFor,
+  PLATFORM_FEEDS,
   resolveBundlePath,
   verifyChecksum,
   formatBytes,

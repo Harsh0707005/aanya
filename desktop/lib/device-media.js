@@ -87,7 +87,17 @@ function childEnv(env, platform = process.platform) {
     for (const d of extra) if (!merged.includes(d)) merged.push(d);
     return { ...base, [key]: merged.join(';') };
   }
-  const extra = ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin'];
+  // Linux: a desktop-launched AppImage inherits the session's PATH, which can
+  // miss per-user npm/pip installs (cursor-agent, claude) and snap/flatpak
+  // shims; macOS: the Homebrew prefixes a Finder-launched app never sees.
+  const home = base.HOME || '';
+  const extra = platform === 'linux'
+    ? [
+      home ? `${home}/.local/bin` : '',
+      home ? `${home}/.npm-global/bin` : '',
+      '/usr/local/bin', '/usr/bin', '/bin', '/snap/bin', '/var/lib/flatpak/exports/bin',
+    ].filter(Boolean)
+    : ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin'];
   const have = String(base.PATH || '').split(':').filter(Boolean);
   const merged = have.slice();
   for (const d of extra) if (!merged.includes(d)) merged.push(d);
