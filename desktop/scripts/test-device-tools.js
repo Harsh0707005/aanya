@@ -190,13 +190,14 @@ function testCapabilities() {
   for (const c of [
     'run_shell', 'terminal', 'mac_notification', 'screen_capture', 'view_image',
     'image_locate', 'browser_vision', 'desktop_control', 'family:browser',
+    'family:coding',
   ]) {
     assert.ok(CAPABILITIES.includes(c), `advertises ${c}`);
   }
-  assert.strictEqual(CAPABILITIES.length, 9, 'exactly the 3 old + 6 new');
+  assert.strictEqual(CAPABILITIES.length, 10, 'the base set incl. family:browser + family:coding');
   const hello = link.buildHelloFrame({ deviceId: 'd1', name: 'M', platform: 'darwin' });
   assert.deepStrictEqual(hello.capabilities, [...CAPABILITIES]);
-  pass('capabilities: exactly the three old + the six new ones, in hello');
+  pass('capabilities: base set incl. family:browser + family:coding, in hello');
 }
 
 function testGate() {
@@ -206,6 +207,11 @@ function testGate() {
   }
   for (const t of ['run_shell', 'terminal', 'mac_notification', 'screen_capture', 'view_image', 'image_locate']) {
     assert.ok(isToolSupported(t, CAPABILITIES), `${t} accepted`);
+  }
+  // coding agents carried by family:coding; not without it
+  for (const t of ['cursor_agent', 'claude_code']) {
+    assert.ok(isToolSupported(t, CAPABILITIES), `${t} carried by family:coding`);
+    assert.ok(!isToolSupported(t, CAPABILITIES.filter((c) => c !== 'family:coding')), `${t} needs family:coding`);
   }
   // advertised strings that are NOT wire tools, and unknown names: rejected
   for (const t of ['desktop_control', 'browser_vision', 'family:browser', 'browser_navigate',
@@ -1541,6 +1547,7 @@ function testAdvertisedCapabilitiesAreImplemented() {
     browser_vision: 'browser_read_file',
     desktop_control: 'local_tool',
     'family:browser': 'browser_mcp',
+    'family:coding': 'cursor_agent',
   };
   assert.deepStrictEqual([...link.CAPABILITIES].sort(), Object.keys(backing).sort(), 'no unbacked / unlisted capability');
   for (const cap of link.CAPABILITIES) {

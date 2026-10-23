@@ -668,5 +668,9 @@ register(
         handler=_claude_code,
         # Not concurrency-safe: spawns a long autonomous agent that mutates the workspace.
         parallel_safe=False,
+        # Runs on the user's own Mac (via the device link) when the brain is remote,
+        # locally when the brain is the owner's Mac — see cursor_agent for the full note.
+        runs_on="either",
+        family="coding",
     )
 )

@@ -7,9 +7,10 @@ In `production` the server is SHARED. Most tools are fine for any signed-in
 user, but a few act on the SERVER ITSELF — its filesystem, its processes, its
 code — and would let one user read another's (or the platform's) secrets or
 modify the running service. A shell tool is the obvious one, but so is
-`read_file` (`/opt/aanya/.env` holds every API key) and `cursor_agent` (a
-coding agent with --force in the server's repo). So in production every tool
-belongs to exactly one class:
+`read_file` (`/opt/aanya/.env` holds every API key). The coding agents
+(`cursor_agent`/`claude_code`) are NOT in this bucket — like a shell, they
+run on the USER'S own Mac via the device link, never on the server (DEVICE
+class, below). So in production every tool belongs to exactly one class:
 
   PLATFORM      runs on the server for any user; touches only that user's own
                 scoped data or public services (memory, schedules, tasks,
@@ -85,7 +86,9 @@ _CREDENTIALED = {
 _OWNER_ONLY = {
     # the server's own filesystem / processes / code
     "read_file", "send_file", "word_count_file", "audio_transcribe", "meetings",
-    "create_tool", "cursor_agent", "claude_code", "manage_projects", "manage_watchers",
+    # cursor_agent / claude_code are NOT here: they are DEVICE-class (runs_on=
+    # "either", family="coding") and route to the user's own Mac, never the server.
+    "create_tool", "manage_projects", "manage_watchers",
     # unmetered platform spend / heavy compute
     "image_harvester", "instagram_profiles", "captcha_solve", "whatsapp_tone_analysis",
     # per-user credential isolation cannot cover these (verified in the vault audit):

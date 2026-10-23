@@ -37,6 +37,7 @@ const { createMediaTools } = require('./device-media');
 const { createBrowserTools } = require('./device-browser');
 const { createHttpTools } = require('./device-http');
 const { createLocalTools, localToolsAvailable, learnRecorderAvailable } = require('./device-local');
+const { createCodingTools, codingToolsAvailable } = require('./device-coding');
 
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
@@ -82,6 +83,10 @@ const CAPABILITIES = Object.freeze([
   // "This device can carry every tool whose family is 'browser'" — the
   // server's capability gate understands family:<name>.
   'family:browser',
+  // The coding agents (cursor_agent/claude_code). Advertised only when a CLI is
+  // actually installed here — filtered out in defaultCapabilities otherwise,
+  // like desktop_control. The brain's family="coding" tools route here.
+  'family:coding',
 ]);
 
 /**
@@ -103,6 +108,9 @@ const IMPLEMENTED_TOOLS = Object.freeze([
   'browser_cookies',
   'http_request',
   'local_tool',
+  // Coding agents run on this Mac — carried by family:coding (see TOOL_CARRIERS).
+  'cursor_agent',
+  'claude_code',
   // Learn mode (teach by demonstration). Advertised only when the app passes
   // a learnImpl — see createDeviceLink.
   'learn_mode',
@@ -129,6 +137,9 @@ const TOOL_CARRIERS = Object.freeze({
   // + http_request, so the browser family carries the request half too.
   http_request: ['family:browser'],
   local_tool: LOCAL_TOOLS,
+  // One capability (family:coding) carries both coding agents.
+  cursor_agent: ['family:coding'],
+  claude_code: ['family:coding'],
 });
 
 const USE_SESSION_REFUSAL =
@@ -186,11 +197,18 @@ function isAuthStopStatus(status) {
  * downloaded app has none, and advertising it would make the brain route
  * native-app control to a Mac that can only answer with an error.
  */
-function defaultCapabilities({ env = process.env, localAvailable } = {}) {
+function defaultCapabilities({ env = process.env, localAvailable, codingAvailable } = {}) {
   const canLocal = typeof localAvailable === 'function'
     ? !!localAvailable()
     : localToolsAvailable({ env });
-  return CAPABILITIES.filter((c) => c !== 'desktop_control' || canLocal);
+  const canCode = typeof codingAvailable === 'function'
+    ? !!codingAvailable()
+    : codingToolsAvailable({ env });
+  return CAPABILITIES.filter((c) => {
+    if (c === 'desktop_control') return canLocal;
+    if (c === 'family:coding') return canCode;
+    return true;
+  });
 }
 
 function buildHelloFrame({
@@ -326,6 +344,7 @@ async function executeCall(frame, {
   browserImpl,
   httpImpl,
   localImpl,
+  codingImpl,
   learnImpl,
 } = {}) {
   const id = String((frame && frame.id) || '');
@@ -434,6 +453,11 @@ async function executeCall(frame, {
     if (tool === 'http_request') {
       const http = httpImpl || createHttpTools();
       return toResultFrame(id, await http.http_request(args, { timeoutS }));
+    }
+
+    if (tool === 'cursor_agent' || tool === 'claude_code') {
+      const coding = codingImpl || createCodingTools({ spawn: spawnImpl });
+      return toResultFrame(id, await coding[tool](args, { timeoutS }));
     }
 
     if (tool === 'learn_mode') {
@@ -600,7 +624,7 @@ function createDeviceLink(opts = {}) {
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const caps = Array.isArray(opts.capabilities)
     ? opts.capabilities.slice()
-    : defaultCapabilities({ env, localAvailable: opts.localAvailable });
+    : defaultCapabilities({ env, localAvailable: opts.localAvailable, codingAvailable: opts.codingAvailable });
   // Learn mode lives in the app (it owns the recorder and the on-screen
   // indicator); only advertise it when the app actually wired a controller
   // AND this Mac can record (the recorder is installed or buildable here).
@@ -616,6 +640,7 @@ function createDeviceLink(opts = {}) {
   const browserImpl = opts.browserImpl || createBrowserTools({ spawn: spawnImpl, env });
   const httpImpl = opts.httpImpl || createHttpTools();
   const localImpl = opts.localImpl || createLocalTools({ spawn: spawnImpl, env });
+  const codingImpl = opts.codingImpl || createCodingTools({ spawn: spawnImpl, env });
 
   function shutdownBrowser() {
     try { browserImpl.shutdown(); } catch { /* ignore */ }
@@ -826,6 +851,7 @@ function createDeviceLink(opts = {}) {
       browserImpl,
       httpImpl,
       localImpl,
+      codingImpl,
       learnImpl,
     });
     send(result);
@@ -1162,6 +1188,7 @@ function createDeviceLink(opts = {}) {
         browserImpl,
         httpImpl,
         localImpl,
+        codingImpl,
         learnImpl,
       }),
       getSocket: () => socket,

@@ -42,7 +42,9 @@ def test_owner_is_unrestricted_in_production(prod):
 
 def test_non_owner_cannot_run_server_filesystem_or_code_tools(prod):
     with _as(OTHER):
-        for name in ("read_file", "cursor_agent", "claude_code", "create_tool", "send_file",
+        # These act on the SERVER itself — owner-only. (cursor_agent/claude_code
+        # are NOT here: they route to the user's own Mac — see the coding test below.)
+        for name in ("read_file", "create_tool", "send_file",
                      "manage_watchers", "meetings", "word_count_file"):
             msg = policy.refusal(registry._REGISTRY[name], {})
             assert msg and msg.startswith("error:") and "Nothing was run" in msg, name
@@ -51,10 +53,33 @@ def test_non_owner_cannot_run_server_filesystem_or_code_tools(prod):
         assert out.startswith("error:") and "shared aanya server" in out
 
 
+def test_coding_agents_run_on_the_users_mac_not_the_server(prod, monkeypatch):
+    """cursor_agent/claude_code are DEVICE-class: a non-owner's coding request
+    routes to THEIR Mac via the device link (like run_shell), never the shared
+    server, and they are not hidden from the model or blanket-refused as
+    owner-only."""
+    from orchestrator import device_routing
+
+    monkeypatch.setattr(device_routing, "brain_is_remote", lambda: True)
+    with _as(OTHER):
+        for name in ("cursor_agent", "claude_code"):
+            tool = registry._REGISTRY[name]
+            assert policy.classify(tool) == policy.DEVICE, name
+            # policy.refusal does not block a device tool — routing handles it.
+            assert policy.refusal(tool, {}) is None, name
+            # offered to the model, not hidden.
+            assert name not in policy.hidden_tools([tool]), name
+            # with no Mac connected it refuses loudly (never runs on the server).
+            route = device_routing.plan_route(tool, user_id=OTHER)
+            assert route.mode == "refuse" and "no device is connected" in route.message, name
+
+
 def test_non_owner_tool_list_hides_owner_only_tools(prod):
     with _as(OTHER):
         hidden = policy.hidden_tools(list(registry._REGISTRY.values()))
-    assert {"read_file", "cursor_agent", "create_tool", "claude_code"} <= hidden
+    assert {"read_file", "create_tool"} <= hidden
+    # coding agents are device tools now — offered, not hidden.
+    assert "cursor_agent" not in hidden and "claude_code" not in hidden
     assert "web_search" not in hidden and "remember" not in hidden and "run_shell" not in hidden
 
 

@@ -480,3 +480,46 @@ def test_no_device_refusal_wording_unchanged():
     assert result.startswith(_NO_DEVICE_REFUSAL_SNIPPET)
     assert "Nothing was run on the server" in result
     assert calls == []
+
+
+def test_coding_agent_routes_to_a_coding_capable_device_with_a_long_budget(monkeypatch):
+    """cursor_agent (family='coding', runs_on='either') routes to a ws device
+    advertising family:coding, and the device-link call carries the long coding
+    budget — not the 60s generic default — so a multi-minute build isn't cut."""
+    from orchestrator import device_link
+    from orchestrator.tools.registry import _REGISTRY
+
+    assert _REGISTRY["cursor_agent"].family == "coding"
+    assert _REGISTRY["cursor_agent"].runs_on == "either"
+
+    # The one-time "use Cursor on your Mac?" consent card is covered by
+    # test_agent_permissions; disable it here to isolate routing.
+    monkeypatch.setenv("AANYA_AGENT_PERMISSION", "0")
+    global_registry.register(
+        USER, "ws-coding", 0, "WS Mac",
+        transport="ws", capabilities=["family:coding"], platform="darwin",
+    )
+    seen = {}
+
+    def fake_call(user_id, device_id, tool, args=None, timeout_s=60.0):
+        seen.update(device_id=device_id, tool=tool, timeout_s=timeout_s)
+        return {"ok": True, "payload": {"text": "edited the file"}}
+
+    monkeypatch.setattr(device_link.hub, "call", fake_call)
+    out = execute("cursor_agent", {"prompt": "add a hindi option"})
+    assert out == "edited the file"
+    assert seen["device_id"] == "ws-coding" and seen["tool"] == "cursor_agent"
+    assert seen["timeout_s"] == device_routing._CODING_TIMEOUT_S  # minutes, not 60s
+
+
+def test_coding_agent_without_a_coding_device_refuses_not_runs_on_server(monkeypatch):
+    """A device that advertises only shell cannot carry a coding agent; it
+    refuses loudly and never runs cursor-agent on the server."""
+    monkeypatch.setenv("AANYA_AGENT_PERMISSION", "0")
+    global_registry.register(
+        USER, "ws-shell", 0, "WS Mac",
+        transport="ws", capabilities=["run_shell"], platform="darwin",
+    )
+    out = execute("claude_code", {"prompt": "x"})
+    assert out.startswith("error:") and "Nothing was run on the server" in out
+    assert "does not advertise support for it" in out

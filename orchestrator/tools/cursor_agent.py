@@ -562,5 +562,13 @@ register(
         handler=_cursor_agent,
         # Not concurrency-safe: spawns a long autonomous agent that mutates the workspace.
         parallel_safe=False,
+        # A coding agent operates on a WORKSPACE. On the owner's own Mac the brain
+        # runs it locally (runs_on="either", where="auto" → local when the brain is
+        # the Mac). When the brain is remote (a shared server), the workspace that
+        # matters is the USER'S Mac, so it routes over the device link to run there —
+        # NOT on the server. family="coding" lets one desktop capability (family:coding)
+        # advertise both coding agents at once, mirroring family:browser.
+        runs_on="either",
+        family="coding",
     )
 )

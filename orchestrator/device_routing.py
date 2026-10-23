@@ -38,6 +38,11 @@ SERVER = "server"
 DEVICE = "device"
 EITHER = "either"
 
+# A coding agent on the Mac runs for minutes — same ceiling as cursor_agent/
+# claude_code's _MAX_TOTAL_SECONDS. Used as the device-link call budget when a
+# family="coding" tool is routed to the device and no explicit timeout is given.
+_CODING_TIMEOUT_S = 3600
+
 # Refusal when a Mac-only (or explicitly-forced-to-device) tool is called and
 # no device is connected for this user. Tests pin this exact wording —
 # including the leading "error:" so the agent treats it as a hard failure
@@ -608,10 +613,19 @@ def execute_on_device(
             return executor(device, args)
         # Any other advertised tool: the device returns
         # {"text": "<tool output>"} and we pass it through.
+        # A coding agent (family="coding") runs for minutes, not seconds — give
+        # it the same ceiling the local executors use (cursor_agent/claude_code's
+        # own _MAX_TOTAL_SECONDS) instead of the 60s generic default, or the link
+        # would cut it off mid-build.
+        default_timeout = (
+            _CODING_TIMEOUT_S
+            if (getattr(tool, "family", None) or "").strip() == "coding"
+            else 60
+        )
         try:
-            timeout_s = float(args.get("timeout") or args.get("timeout_seconds") or 60)
+            timeout_s = float(args.get("timeout") or args.get("timeout_seconds") or default_timeout)
         except (TypeError, ValueError):
-            timeout_s = 60.0
+            timeout_s = float(default_timeout)
         result = _call_via_link(
             device,  # type: ignore[arg-type]
             tool.name,
