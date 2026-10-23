@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    aanya Windows desktop helper — the compiled "hands and eyes" for Windows.
+
+    Same JSON-lines protocol as lib/win/aanya-win-helper.ps1 (which stays as the
+    no-build fallback), but on FlaUI's UIA3 engine: the real IUIAutomation COM
+    interfaces (Interop.UIAutomationClient), with cache requests (one
+    cross-process call per tree walk instead of one per property), full
+    pattern coverage, and the richer trees modern apps expose — Office,
+    WinUI3/UWP, Chromium/Electron (Teams, Slack, VS Code, Chrome).
+
+    Targets .NET Framework 4.8, which ships with every Windows 10 (1903+) and
+    11, so users install nothing. Built by the release workflow on
+    windows-latest (dotnet SDK preinstalled) into desktop/resources/win-helper,
+    shipped as a Windows extraResource; lib/win/helper-client.js prefers the
+    exe when present. It also compiles on macOS/Linux (reference assemblies),
+    which is how it is compile-checked outside CI.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>AanyaWinHelper</AssemblyName>
+    <RootNamespace>Aanya.WinHelper</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Version>1.0.0</Version>
+    <!-- Copy every referenced assembly next to the exe: the app ships the whole folder. -->
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- Reference assemblies let net48 compile on a non-Windows build box. -->
+    <AutomaticallyUseReferenceAssembliesForNetFramework>true</AutomaticallyUseReferenceAssembliesForNetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- UIA3 engine. 4.0.0 is the long-stable release whose net48 target pulls
+         Interop.UIAutomationClient (the generated IUIAutomation interop). -->
+    <PackageReference Include="FlaUI.UIA3" Version="4.0.0" />
+    <!-- JSON on net48 (netstandard2.0 build). -->
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+    <!-- Windows.Media.Ocr and friends from .NET Framework. -->
+    <PackageReference Include="Microsoft.Windows.SDK.Contracts" Version="10.0.28000.2705" />
+    <PackageReference Include="System.Runtime.WindowsRuntime" Version="4.7.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+</Project>

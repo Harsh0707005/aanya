@@ -10,7 +10,7 @@
 const assert = require('assert');
 const { EventEmitter } = require('events');
 
-const { createHelperClient, winHelperAvailable, powershellArgv } = require('../lib/win/helper-client');
+const { createHelperClient, winHelperAvailable, powershellArgv, resolveHelperCommand, EXE_NAME } = require('../lib/win/helper-client');
 const { createWinMediaTools } = require('../lib/device-win-media');
 const { createWinDesktopControl, createWinLocalTools, ACTIONS, normCombo } = require('../lib/device-win-desktop');
 const link = require('../lib/device-link');
@@ -48,6 +48,35 @@ function fakeHelperSpawn(answer, { dieAfter = Infinity } = {}) {
 }
 
 const PNG = 'iVBORw0KGgo='; // any base64
+
+// ── which helper runs: compiled UIA3 exe first, PowerShell fallback ──────────
+function testHelperCommand() {
+  const R = 'C:\\app\\resources';
+  const exe = `${R}\\win-helper\\${EXE_NAME}`.replace(/\//g, '\\');
+  const isExe = (p) => String(p).replace(/\//g, '\\').endsWith(`win-helper\\${EXE_NAME}`);
+  // exe present → preferred, run directly (no powershell in front)
+  let c = resolveHelperCommand({ platform: 'win32', env: {}, resourcesDir: R, scriptPath: 'S.ps1', existsSync: (p) => isExe(p) || p === 'S.ps1' });
+  assert.strictEqual(c.engine, 'exe');
+  assert.ok(isExe(c.file), c.file);
+  assert.deepStrictEqual(c.args, []);
+  // no exe → PowerShell script
+  c = resolveHelperCommand({ platform: 'win32', env: {}, resourcesDir: R, scriptPath: 'S.ps1', existsSync: (p) => p === 'S.ps1' });
+  assert.strictEqual(c.engine, 'powershell');
+  assert.strictEqual(c.file, 'powershell.exe');
+  assert.deepStrictEqual(c.args.slice(-2), ['-File', 'S.ps1']);
+  // forced to the script even when the exe exists (debugging)
+  c = resolveHelperCommand({ platform: 'win32', env: { AANYA_WIN_HELPER: 'powershell' }, resourcesDir: R, scriptPath: 'S.ps1', existsSync: () => true });
+  assert.strictEqual(c.engine, 'powershell');
+  // forced to the exe with none present → null (no silent fallback)
+  c = resolveHelperCommand({ platform: 'win32', env: { AANYA_WIN_HELPER: 'exe' }, resourcesDir: R, scriptPath: 'S.ps1', existsSync: (p) => p === 'S.ps1' });
+  assert.strictEqual(c, null);
+  // neither present → null, and winHelperAvailable agrees
+  assert.strictEqual(resolveHelperCommand({ platform: 'win32', env: {}, resourcesDir: R, scriptPath: 'S.ps1', existsSync: () => false }), null);
+  assert.ok(!winHelperAvailable({ platform: 'win32', resourcesDir: R, scriptPath: 'S.ps1', env: {}, existsSync: () => false }));
+  assert.ok(winHelperAvailable({ platform: 'win32', resourcesDir: R, scriptPath: 'S.ps1', env: {}, existsSync: (p) => isExe(p) }), 'exe alone is enough');
+  pass('helper command: compiled UIA3 exe preferred, PowerShell script as fallback, env override, honest null');
+  assert.strictEqual(exe.length > 0, true);
+}
 
 // ── helper-client protocol ───────────────────────────────────────────────────
 async function testHelperClient() {
@@ -301,6 +330,7 @@ async function testWiring() {
 }
 
 (async () => {
+  testHelperCommand();
   await testHelperClient();
   await testMedia();
   await testDesktopControl();

@@ -14,8 +14,9 @@
     "build": "electron-builder",
     "prebuild:mac": "node scripts/build-walkthroughs.js",
     "build:mac": "electron-builder --mac --arm64",
-    "prebuild:win": "node scripts/build-walkthroughs.js",
+    "prebuild:win": "node scripts/build-walkthroughs.js && npm run build:win-helper",
     "build:win": "electron-builder --win --x64",
+    "build:win-helper": "dotnet build win-helper/AanyaWinHelper.csproj -c Release -o resources/win-helper",
     "test:profile": "node scripts/test-profile-paths.js",
     "test:updater": "node scripts/test-updater.js",
     "test:media-protocol": "node scripts/test-media-protocol.js",
@@ -156,6 +157,15 @@
         }
       ],
       "icon": "assets/icon-1024.png",
+      "extraResources": [
+        {
+          "from": "resources/win-helper",
+          "to": "win-helper",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ],
       "protocols": [
         {
           "name": "aanya",

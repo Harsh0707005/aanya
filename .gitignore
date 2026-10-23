@@ -13,3 +13,8 @@ orchestrator/voice/wakeword_training/training_data/
 
 # macOS
 **/.DS_Store
+
+# Windows desktop helper build output (built in CI / by npm run build:win-helper; shipped as an extraResource)
+desktop/resources/win-helper/
+desktop/win-helper/bin/
+desktop/win-helper/obj/

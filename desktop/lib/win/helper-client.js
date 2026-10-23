@@ -23,18 +23,59 @@ const fs = require('fs');
 const { spawn: defaultSpawn } = require('child_process');
 
 const SCRIPT_PATH = path.join(__dirname, 'aanya-win-helper.ps1');
+const EXE_NAME = 'AanyaWinHelper.exe';
 const DEFAULT_TIMEOUT_S = 60;
 // A helper that produced nothing for this long on a call is assumed wedged.
 const MAX_LINE_BYTES = 64 * 1024 * 1024; // screenshots ride in base64
 
 /**
- * Can the Windows helper run here? Windows PowerShell 5.1 ships with every
- * Windows 10/11, so on win32 this is "is the script present". Never true off
- * Windows — the script uses Windows-only .NET assemblies.
+ * Where the compiled helper (desktop/win-helper, built by `npm run
+ * build:win-helper` / the release workflow) lives: the app's resources dir
+ * when packaged (shipped as the `win-helper` extraResource), else
+ * desktop/resources/win-helper in a checkout.
  */
-function winHelperAvailable({ platform = process.platform, existsSync = fs.existsSync, scriptPath = SCRIPT_PATH } = {}) {
+function defaultResourcesDir({ baseDir = __dirname } = {}) {
+  try {
+    // eslint-disable-next-line global-require
+    const { app } = require('electron');
+    if (app && typeof app.isPackaged === 'boolean' && app.isPackaged && process.resourcesPath) {
+      return process.resourcesPath;
+    }
+  } catch { /* not inside Electron (tests, scripts) */ }
+  return path.join(baseDir, '..', '..', 'resources');
+}
+
+function helperExePath({ resourcesDir } = {}) {
+  return path.join(resourcesDir || defaultResourcesDir(), 'win-helper', EXE_NAME);
+}
+
+/**
+ * Which helper to run. The compiled FlaUI/UIA3 exe is preferred whenever it
+ * is present (richer trees for Office/WinUI/Chromium, cache requests, faster);
+ * the PowerShell script is the no-build fallback. AANYA_WIN_HELPER=powershell
+ * forces the script (debugging); =exe refuses to fall back.
+ */
+function resolveHelperCommand({
+  platform = process.platform, env = process.env, existsSync = fs.existsSync,
+  scriptPath = SCRIPT_PATH, resourcesDir, powershell = 'powershell.exe',
+} = {}) {
+  const force = String(env.AANYA_WIN_HELPER || '').trim().toLowerCase();
+  const exe = helperExePath({ resourcesDir });
+  const haveExe = force !== 'powershell' && existsSync(exe);
+  if (haveExe) return { file: exe, args: [], engine: 'exe' };
+  if (force === 'exe') return null;
+  if (existsSync(scriptPath)) return { file: powershell, args: powershellArgv(scriptPath), engine: 'powershell' };
+  return null;
+}
+
+/**
+ * Can the Windows helper run here? Windows PowerShell 5.1 ships with every
+ * Windows 10/11, so on win32 this is "is the script (or the compiled exe)
+ * present". Never true off Windows — both use Windows-only .NET assemblies.
+ */
+function winHelperAvailable({ platform = process.platform, existsSync = fs.existsSync, scriptPath = SCRIPT_PATH, resourcesDir, env = process.env } = {}) {
   if (platform !== 'win32') return false;
-  return existsSync(scriptPath);
+  return resolveHelperCommand({ platform, env, existsSync, scriptPath, resourcesDir }) !== null;
 }
 
 function powershellArgv(scriptPath) {
@@ -48,8 +89,13 @@ function createHelperClient(opts = {}) {
   const spawn = opts.spawn || defaultSpawn;
   const env = opts.env || process.env;
   const scriptPath = opts.scriptPath || SCRIPT_PATH;
-  const exe = opts.powershell || 'powershell.exe';
+  const existsSync = opts.existsSync || fs.existsSync;
   const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const commandOpts = {
+    platform: opts.platform || process.platform, env, existsSync, scriptPath,
+    resourcesDir: opts.resourcesDir, powershell: opts.powershell || 'powershell.exe',
+  };
+  let engine = null;
 
   let child = null;
   let buffer = '';
@@ -78,9 +124,12 @@ function createHelperClient(opts = {}) {
 
   function start() {
     if (child) return child;
+    const cmd = resolveHelperCommand(commandOpts);
+    if (!cmd) throw new Error('no Windows desktop helper is available (neither the compiled helper nor the PowerShell script was found)');
+    engine = cmd.engine;
     let c;
     try {
-      c = spawn(exe, powershellArgv(scriptPath), {
+      c = spawn(cmd.file, cmd.args, {
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -160,6 +209,8 @@ function createHelperClient(opts = {}) {
     call,
     kill,
     isRunning: () => !!child,
+    /** 'exe' (compiled FlaUI/UIA3) or 'powershell' once started; null before. */
+    engine: () => engine,
     scriptPath,
   };
 }
@@ -167,7 +218,11 @@ function createHelperClient(opts = {}) {
 module.exports = {
   createHelperClient,
   winHelperAvailable,
+  resolveHelperCommand,
+  helperExePath,
+  defaultResourcesDir,
   powershellArgv,
   SCRIPT_PATH,
+  EXE_NAME,
   DEFAULT_TIMEOUT_S,
 };
