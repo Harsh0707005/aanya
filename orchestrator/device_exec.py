@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import functools
 import os
 import re
@@ -309,15 +310,89 @@ def execute_image_locate(device, args: dict) -> str:
 
 @_never_raise
 def execute_desktop_control(device, args: dict) -> str:
-    """Desktop control is macOS Accessibility work — the Mac runs the action
-    itself (with its own Python) and returns the text."""
-    payload, err = _call_tool(device, "desktop_control", dict(args or {}), 120.0)
+    """The device runs the desktop action itself and returns text.
+
+    macOS: Accessibility work in the Mac's own Python; the payload is just
+    ``{text}``. Windows: the desktop helper has no vision model, so a look_at_*
+    action returns the SCREENSHOT (``images``) and click_where_vision_says
+    returns a ``vision_request`` — the brain finishes those here, the same way
+    screen_capture already works: vision analysis on the pixels, and for a
+    click, vision's normalized point → pixel coordinates → one more device
+    call (click_at). A payload without those keys is passed through unchanged,
+    so the Mac path is byte-identical."""
+    args = dict(args or {})
+    payload, err = _call_tool(device, "desktop_control", args, 120.0)
     if err:
         return err
+    if _images(payload):
+        return _finish_desktop_vision(device, args, payload)
     text = payload.get("text")
     if text is None:
         return f"error: device payload missing 'text': {payload!r}"
     return str(text)
+
+
+def _finish_desktop_vision(device, args: dict, payload: dict) -> str:
+    """Brain-side half of a Windows look_at_* / click_where_vision_says."""
+    from . import vision
+    from .tools import desktop_control as dc
+
+    img = _images(payload)[0]
+    meta = _meta(payload)
+    req = payload.get("vision_request") if isinstance(payload.get("vision_request"), dict) else None
+    context = str(meta.get("context") or "").strip() or _NEUTRAL_SCREEN_CONTEXT
+    note = str(meta.get("note") or "").strip()
+
+    if req is None or req.get("kind") != "click":
+        # look_at_screen / look_at_window / look_at_region: describe the pixels.
+        question = str(args.get("question") or meta.get("question") or "").strip()
+        answer = vision.analyze(img["data"], question, context)
+        return f"{note}{answer}" if note and not str(answer).startswith("error") else answer
+
+    # click_where_vision_says: locate on the screenshot, then click there.
+    description = str(req.get("description") or args.get("description") or "").strip()
+    if not description:
+        return "error: description is required for click_where_vision_says."
+    prompt = dc._VISION_CLICK_PROMPT.format(description=description).replace("the user's Mac screen", "the user's screen")
+    answer = vision.analyze(img["data"], prompt, context)
+    if (answer or "").startswith("error:"):
+        return answer
+    data = dc._extract_json(answer)
+    if data is None:
+        return f"error: vision did not return coordinates for {description!r}; it said: {_clip(answer)}"
+    if "error" in data and ("x" not in data or "y" not in data):
+        return f"error: vision could not locate {description!r}: {data.get('error')}. Nothing was clicked."
+    try:
+        fx, fy = float(data["x"]), float(data["y"])
+    except (KeyError, TypeError, ValueError):
+        return f"error: vision returned unusable coordinates for {description!r}: {_clip(answer)}. Nothing was clicked."
+    if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+        return f"error: vision returned non-normalized coordinates ({fx}, {fy}) — expected 0..1 fractions. Nothing was clicked."
+    # The screenshot covers `captured` (or the whole virtual screen); map the
+    # fraction back onto those physical pixels — origin top-left, DPI-aware.
+    area = meta.get("captured") or meta.get("screen") or {}
+    try:
+        bx, by = float(area.get("x", 0)), float(area.get("y", 0))
+        bw, bh = float(area.get("width") or img.get("width") or 0), float(area.get("height") or img.get("height") or 0)
+    except (TypeError, ValueError):
+        bx, by, bw, bh = 0.0, 0.0, float(img.get("width") or 0), float(img.get("height") or 0)
+    if bw <= 0 or bh <= 0:
+        return "error: the device did not report the screen size, so the click position cannot be computed."
+    px, py = dc._fraction_to_points(fx, fy, (bx, by, bw, bh))
+    px, py = int(round(px)), int(round(py))
+    vision_note = str(data.get("note") or "")
+    if req.get("dry_run"):
+        return f"dry run: would click at ({px}, {py}) for {description!r} (vision: {vision_note or 'located'}); nothing was done."
+    click_args = {"action": "click_at", "x": px, "y": py, "button": req.get("button") or "left", "clicks": int(req.get("clicks") or 1)}
+    payload2, err2 = _call_tool(device, "desktop_control", click_args, 60.0)
+    if err2:
+        return err2
+    if payload2.get("is_error"):
+        return str(payload2.get("text") or "error: the click failed on the device.")
+    return json.dumps(
+        {"ok": True, "clicked_at": [px, py], "normalized": [fx, fy], "target": description, "vision_note": vision_note},
+        ensure_ascii=False,
+    )
 
 
 # ------------------------------------------------------------------ browser

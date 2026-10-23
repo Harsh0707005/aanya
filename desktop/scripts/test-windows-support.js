@@ -54,20 +54,29 @@ function testChildEnv() {
   pass('childEnv: Windows PATH (; + npm dir), macOS unchanged');
 }
 
-// ── shellSpawnSpec: cmd.exe on Windows, /bin/sh on POSIX ─────────────────────
+// ── shellSpawnSpec: PowerShell on Windows (cmd.exe on request), /bin/sh on POSIX ──
 function testShellSpec() {
-  const w = bridge.shellSpawnSpec('dir /b', 'win32');
-  assert.ok(/cmd\.exe$/i.test(w.file) || w.file.toLowerCase().includes('cmd'), 'uses ComSpec/cmd.exe');
-  assert.deepStrictEqual(w.args, ['/d', '/s', '/c', 'dir /b']);
+  // Phase 1: PowerShell is the Windows workhorse and the default shell there.
+  const w = bridge.shellSpawnSpec('Get-Process | Select -First 3', 'win32', {});
+  assert.strictEqual(w.file, 'powershell.exe');
+  assert.deepStrictEqual(w.args.slice(0, 5), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
+  assert.strictEqual(w.args[5], 'Get-Process | Select -First 3');
+  assert.strictEqual(w.shell, 'powershell');
   assert.strictEqual(w.win, true);
   assert.strictEqual(w.options.windowsHide, true);
+
+  // AANYA_WIN_SHELL=cmd restores plain cmd.exe.
+  const c = bridge.shellSpawnSpec('dir /b', 'win32', { AANYA_WIN_SHELL: 'cmd', ComSpec: 'C:\\Windows\\System32\\cmd.exe' });
+  assert.strictEqual(c.file, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepStrictEqual(c.args, ['/d', '/s', '/c', 'dir /b']);
+  assert.strictEqual(c.shell, 'cmd');
 
   const p = bridge.shellSpawnSpec('ls -la', 'darwin');
   assert.strictEqual(p.file, '/bin/sh');
   assert.deepStrictEqual(p.args, ['-c', 'ls -la']);
   assert.strictEqual(p.win, false);
   assert.strictEqual(p.options.detached, true);
-  pass('shellSpawnSpec: cmd.exe /d /s /c on Windows; /bin/sh -c (detached) on macOS');
+  pass('shellSpawnSpec: PowerShell by default on Windows, cmd.exe on request; /bin/sh -c (detached) on macOS');
 }
 
 // ── resolveCodingBin on Windows finds the .cmd shim ──────────────────────────
@@ -109,25 +118,31 @@ async function testCodingRunWindows() {
   pass('createCodingTools (win32): runs the .cmd via cmd.exe with the prompt as a discrete arg');
 }
 
-// ── capabilities: Windows drops the mac-only ones, keeps the portable set ────
+// ── capabilities: Windows advertises what actually works there ───────────────
 function testCapabilitiesWindows() {
-  const caps = link.defaultCapabilities({
-    env: {}, platform: 'win32', localAvailable: () => false, codingAvailable: () => true,
+  // Without the desktop helper: shell + browser + coding only.
+  const bare = link.defaultCapabilities({
+    env: {}, platform: 'win32', localAvailable: () => false, codingAvailable: () => true, winDesktopAvailable: () => false,
   });
-  for (const gone of link.MAC_ONLY_CAPABILITIES) {
-    assert.ok(!caps.includes(gone), `${gone} not advertised on Windows`);
+  for (const gone of [...link.MAC_ONLY_CAPABILITIES, ...link.WIN_HELPER_CAPABILITIES]) {
+    assert.ok(!bare.includes(gone), `${gone} not advertised without the helper`);
   }
-  assert.ok(caps.includes('run_shell') && caps.includes('terminal'), 'shell tools advertised');
-  assert.ok(caps.includes('family:browser'), 'Playwright browser advertised (cross-platform)');
-  assert.ok(caps.includes('family:coding'), 'coding advertised when a CLI is present');
-  // without a coding CLI it drops too
-  const noCode = link.defaultCapabilities({ env: {}, platform: 'win32', localAvailable: () => false, codingAvailable: () => false });
-  assert.ok(!noCode.includes('family:coding'), 'no coding CLI → family:coding dropped');
+  assert.ok(bare.includes('run_shell') && bare.includes('terminal'), 'shell tools advertised');
+  assert.ok(bare.includes('family:browser'), 'Playwright browser advertised (cross-platform)');
+  assert.ok(bare.includes('family:coding'), 'coding advertised when a CLI is present');
 
-  // macOS keeps everything (gated bits aside)
+  // With the helper (Phases 2+3): screen, images and desktop_control too.
+  const full = link.defaultCapabilities({
+    env: {}, platform: 'win32', localAvailable: () => false, codingAvailable: () => false, winDesktopAvailable: () => true,
+  });
+  for (const has of link.WIN_HELPER_CAPABILITIES) assert.ok(full.includes(has), `${has} advertised with the helper`);
+  for (const gone of link.MAC_ONLY_CAPABILITIES) assert.ok(!full.includes(gone), `${gone} never advertised on Windows`);
+  assert.ok(!full.includes('family:coding'), 'no coding CLI → family:coding dropped');
+
+  // macOS keeps everything (gated bits aside) — byte-identical to before.
   const mac = link.defaultCapabilities({ env: {}, platform: 'darwin', localAvailable: () => true, codingAvailable: () => true });
-  assert.ok(mac.includes('screen_capture') && mac.includes('desktop_control') && mac.includes('mac_notification'), 'macOS unchanged');
-  pass('defaultCapabilities: Windows advertises only portable tools; macOS unchanged');
+  assert.ok(mac.includes('screen_capture') && mac.includes('desktop_control') && mac.includes('mac_notification') && mac.includes('browser_vision'), 'macOS unchanged');
+  pass('defaultCapabilities: Windows advertises shell/browser/coding, plus screen+desktop_control with the helper; macOS unchanged');
 }
 
 (async () => {

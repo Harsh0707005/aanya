@@ -38,6 +38,11 @@ const { createBrowserTools } = require('./device-browser');
 const { createHttpTools } = require('./device-http');
 const { createLocalTools, localToolsAvailable, learnRecorderAvailable } = require('./device-local');
 const { createCodingTools, codingToolsAvailable } = require('./device-coding');
+// Windows "eyes and hands": one persistent PowerShell helper (UI Automation,
+// screen capture, input, OCR) behind the same wire tools the Mac implements.
+const { createHelperClient, winHelperAvailable } = require('./win/helper-client');
+const { createWinMediaTools } = require('./device-win-media');
+const { createWinLocalTools } = require('./device-win-desktop');
 
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
@@ -197,32 +202,41 @@ function isAuthStopStatus(status) {
  * downloaded app has none, and advertising it would make the brain route
  * native-app control to a Mac that can only answer with an error.
  */
-// Capabilities that depend on macOS-native machinery (screencapture, AppKit,
-// Accessibility, osascript) and have no Windows/Linux implementation yet. They
-// are dropped from the advertised set off macOS so the brain never routes a
-// Mac-only tool to a machine that can only answer with an error. The
-// cross-platform set (run_shell, terminal, family:browser via Playwright, and
-// family:coding when a CLI is present) is advertised everywhere.
+// Capabilities with NO implementation off macOS (osascript notifications; the
+// browser-screenshot reader). Dropped from the advertised set off macOS so the
+// brain never routes them to a machine that can only answer with an error.
 const MAC_ONLY_CAPABILITIES = Object.freeze([
   'mac_notification',   // osascript
-  'screen_capture',     // screencapture
-  'view_image',         // reads a local image via mac media tools
-  'image_locate',       // mac media tools
   'browser_vision',     // reads a mac-side screenshot file
-  'desktop_control',    // repo Python + macOS Accessibility (also gated on canLocal)
 ]);
 
-function defaultCapabilities({ env = process.env, localAvailable, codingAvailable, platform = process.platform } = {}) {
+// Capabilities the Windows desktop helper (lib/win) provides: screen capture,
+// local image reading, and desktop_control via UI Automation + input + OCR.
+// Advertised on Windows only when the helper can run (PowerShell + script).
+const WIN_HELPER_CAPABILITIES = Object.freeze([
+  'screen_capture', 'view_image', 'image_locate', 'desktop_control',
+]);
+
+function defaultCapabilities({
+  env = process.env, localAvailable, codingAvailable, winDesktopAvailable, platform = process.platform,
+} = {}) {
   const isMac = platform === 'darwin';
+  const isWin = platform === 'win32';
+  // macOS: desktop_control needs the repo checkout (device-local). Windows: the
+  // built-in helper. Elsewhere: nothing drives the desktop yet.
   const canLocal = typeof localAvailable === 'function'
     ? !!localAvailable()
-    : localToolsAvailable({ env });
+    : (isMac ? localToolsAvailable({ env }) : false);
+  const canWin = isWin && (typeof winDesktopAvailable === 'function'
+    ? !!winDesktopAvailable()
+    : winHelperAvailable({ platform }));
   const canCode = typeof codingAvailable === 'function'
     ? !!codingAvailable()
     : codingToolsAvailable({ env });
   return CAPABILITIES.filter((c) => {
     if (!isMac && MAC_ONLY_CAPABILITIES.includes(c)) return false;
-    if (c === 'desktop_control') return canLocal;
+    if (c === 'desktop_control') return isMac ? canLocal : canWin;
+    if (!isMac && WIN_HELPER_CAPABILITIES.includes(c)) return canWin;
     if (c === 'family:coding') return canCode;
     return true;
   });
@@ -458,6 +472,10 @@ async function executeCall(frame, {
 
     if (MEDIA_TOOLS.has(tool)) {
       const media = mediaImpl || createMediaTools({ spawn: spawnImpl });
+      if (typeof media[tool] !== 'function') {
+        // e.g. browser_read_file on a platform whose media impl lacks it.
+        return { type: 'result', id, ok: false, error: `tool '${tool}' is not supported by this device` };
+      }
       return toResultFrame(id, await media[tool](args, { timeoutS }));
     }
 
@@ -639,9 +657,18 @@ function createDeviceLink(opts = {}) {
   const randomFn = opts.randomFn || Math.random;
   const env = opts.env || process.env;
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const platform = opts.platform || process.platform;
+  // Windows: one lazily-started, long-lived PowerShell helper shared by the
+  // media and desktop tools (see lib/win). Created only on Windows.
+  const winHelper = platform === 'win32'
+    ? (opts.winHelper || createHelperClient({ spawn: opts.spawnImpl, env, log: (m) => { try { console.error(m); } catch { /* ignore */ } } }))
+    : null;
   const caps = Array.isArray(opts.capabilities)
     ? opts.capabilities.slice()
-    : defaultCapabilities({ env, localAvailable: opts.localAvailable, codingAvailable: opts.codingAvailable, platform: opts.platform });
+    : defaultCapabilities({
+      env, localAvailable: opts.localAvailable, codingAvailable: opts.codingAvailable,
+      winDesktopAvailable: opts.winDesktopAvailable, platform,
+    });
   // Learn mode lives in the app (it owns the recorder and the on-screen
   // indicator); only advertise it when the app actually wired a controller
   // AND this Mac can record (the recorder is installed or buildable here).
@@ -652,11 +679,15 @@ function createDeviceLink(opts = {}) {
   if (learnImpl && !caps.includes('learn_mode')) caps.push('learn_mode');
   const spawnImpl = opts.spawnImpl || defaultSpawn;
   const runShellImpl = opts.runShellImpl || runShellCommand;
-  const mediaImpl = opts.mediaImpl || createMediaTools({ spawn: spawnImpl, env });
+  // Windows routes the media wire tools and local_tool(desktop_control) to the
+  // helper; macOS keeps its screencapture/sips + repo-Python implementations.
+  const mediaImpl = opts.mediaImpl
+    || (winHelper ? createWinMediaTools({ helper: winHelper, env }) : createMediaTools({ spawn: spawnImpl, env }));
   // Lazy: no browser / node process exists until the first browser call.
   const browserImpl = opts.browserImpl || createBrowserTools({ spawn: spawnImpl, env });
   const httpImpl = opts.httpImpl || createHttpTools();
-  const localImpl = opts.localImpl || createLocalTools({ spawn: spawnImpl, env });
+  const localImpl = opts.localImpl
+    || (winHelper ? createWinLocalTools({ helper: winHelper }) : createLocalTools({ spawn: spawnImpl, env }));
   const codingImpl = opts.codingImpl || createCodingTools({ spawn: spawnImpl, env });
 
   function shutdownBrowser() {
@@ -1234,6 +1265,7 @@ module.exports = {
   isToolSupported,
   CAPABILITIES,
   MAC_ONLY_CAPABILITIES,
+  WIN_HELPER_CAPABILITIES,
   defaultCapabilities,
   IMPLEMENTED_TOOLS,
   MIN_BACKOFF_MS,

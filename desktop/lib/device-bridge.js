@@ -522,21 +522,37 @@ function truncateOutput(buf, maxBytes) {
  * process.kill(-pid); on Windows `cmd.exe /d /s /c` (ComSpec), hidden window,
  * killed with taskkill /T (process.kill(-pid) is a no-op there).
  */
-function shellSpawnSpec(command, platform = process.platform) {
+function shellSpawnSpec(command, platform = process.platform, env = process.env) {
   if (platform === 'win32') {
-    const comspec = process.env.ComSpec || process.env.COMSPEC || 'cmd.exe';
+    // PowerShell is the Windows workhorse (full .NET/COM/WMI, winget, services,
+    // registry, clipboard, window management) and still runs the cmd-style
+    // one-liners a model tends to write (dir, cd, type…). AANYA_WIN_SHELL=cmd
+    // restores plain cmd.exe for anyone who needs it.
+    const useCmd = String(env.AANYA_WIN_SHELL || '').trim().toLowerCase() === 'cmd';
+    if (useCmd) {
+      const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+      return {
+        file: comspec,
+        args: ['/d', '/s', '/c', String(command)],
+        options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env },
+        win: true,
+        shell: 'cmd',
+      };
+    }
     return {
-      file: comspec,
-      args: ['/d', '/s', '/c', String(command)],
-      options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: process.env },
+      file: 'powershell.exe',
+      args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', String(command)],
+      options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env },
       win: true,
+      shell: 'powershell',
     };
   }
   return {
     file: '/bin/sh',
     args: ['-c', String(command)],
-    options: { detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: process.env },
+    options: { detached: true, stdio: ['ignore', 'pipe', 'pipe'], env },
     win: false,
+    shell: 'sh',
   };
 }
 

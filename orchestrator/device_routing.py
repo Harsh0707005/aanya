@@ -705,9 +705,25 @@ def device_prompt_block(user_id=None) -> str:
         if "mac_notification" not in reachable:
             still_out = ["mac_notification", *[t for t in still_out if t != "mac_notification"]]
         out_s = ", ".join(still_out) if still_out else "(none)"
+        win_note = ""
+        if any((d.platform or "").strip().lower().startswith("win") for d in live):
+            win_note = (
+                " WINDOWS DEVICE NOTES: run_shell/terminal there run PowerShell "
+                "(full .NET/COM/WMI, winget, services, registry, Get/Set-Clipboard, "
+                "Start-Process) — prefer PowerShell for system, app and file work; "
+                "most 'control my computer' requests need no GUI clicking. "
+                "desktop_control works through UI Automation: roles are UIA control "
+                "types (Button, Edit, MenuItem, CheckBox, ListItem, Hyperlink…; AX names "
+                "like AXButton are accepted), element ids are the same dotted paths. In "
+                "key_combo, 'cmd' is sent as Ctrl. There is no drag-to-select "
+                "(look_at_region captures the full screen). Accessibility-first still "
+                "applies: read_ui_tree/find_element → click_element/type_into_element, "
+                "click_text (OCR, precise) for a text label vision can't resolve, and "
+                "look_at_screen/click_where_vision_says only when UIA exposes nothing."
+            )
         return (
             "Connected device(s) — you are running on the SERVER. The user's "
-            "own Mac is a SEPARATE machine and is currently CONNECTED:\n"
+            "own computer is a SEPARATE machine and is currently CONNECTED:\n"
             f"{devices}\n"
             "Tools listed under each device's reachable set are automatically "
             "routed there while it is connected (a `family:X` entry covers every "
@@ -719,6 +735,7 @@ def device_prompt_block(user_id=None) -> str:
             "device_remote(action='run', command=...)); never assume it "
             "happened locally on the server. Device-purposed tools still NOT "
             f"reachable from here: {out_s} — say so instead of pretending."
+            f"{win_note}"
         )
     return (
         "The user's Mac is NOT connected this turn (no aanya desktop app "
