@@ -252,14 +252,121 @@ jobs:
         working-directory: desktop
         run: npm version "$VERSION" --no-git-tag-version --allow-same-version
 
-      - name: Build x64 NSIS installer (unsigned)
-        # No Authenticode certificate configured, so the installer is unsigned
-        # (SmartScreen will warn until a cert is added). after-sign.js no-ops off
-        # macOS, so the mac signing path is never touched here.
+      # Windows code signing via Microsoft Artifact Signing (formerly Trusted
+      # Signing) — Microsoft's recommended path for non-Store apps: no hardware
+      # token, keys in an HSM, CI-native. electron-builder 26 signs through its
+      # `win.azureSignOptions`: it installs the TrustedSigning PowerShell module
+      # itself and runs Invoke-TrustedSigning, authenticating with the Azure
+      # EnvironmentCredential variables below. Gated on the secrets exactly like
+      # the macOS job: absent → the build stays unsigned and still ships.
+      # Setup + the honest SmartScreen picture: desktop/docs/WINDOWS-SIGNING.md
+      - name: Prepare Windows signing (Artifact Signing, else SSL.com eSigner)
+        # Precedence: Microsoft Artifact Signing (electron-builder's native
+        # win.azureSignOptions) → SSL.com eSigner (the custom sign hook
+        # scripts/win-sign-esigner.js, for regions Artifact Signing doesn't
+        # serve, India included) → unsigned. Only the chosen provider's secrets
+        # are exported to later steps.
+        env:
+          AZ_TENANT: ${{ secrets.AZURE_TENANT_ID }}
+          AZ_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
+          AZ_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          SIGN_ENDPOINT: ${{ secrets.WIN_SIGN_ENDPOINT }}
+          SIGN_ACCOUNT: ${{ secrets.WIN_SIGN_ACCOUNT }}
+          SIGN_PROFILE: ${{ secrets.WIN_SIGN_PROFILE }}
+          SIGN_PUBLISHER: ${{ secrets.WIN_SIGN_PUBLISHER }}
+          ES_USER: ${{ secrets.ESIGNER_USERNAME }}
+          ES_PASS: ${{ secrets.ESIGNER_PASSWORD }}
+          ES_TOTP: ${{ secrets.ESIGNER_TOTP_SECRET }}
+          ES_CRED: ${{ secrets.ESIGNER_CREDENTIAL_ID }}
+          # Override if SSL.com moves the download; default is their public page.
+          CST_URL: ${{ vars.CODESIGNTOOL_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "${AZ_TENANT}" ] && [ -n "${AZ_CLIENT}" ] && [ -n "${AZ_SECRET}" ] \
+             && [ -n "${SIGN_ENDPOINT}" ] && [ -n "${SIGN_ACCOUNT}" ] && [ -n "${SIGN_PROFILE}" ] && [ -n "${SIGN_PUBLISHER}" ]; then
+            echo "Artifact Signing configured — the installer and app will be signed."
+            {
+              echo "WIN_SIGNED=true"
+              echo "WIN_SIGNING_NOTE=Microsoft Artifact Signing (publisher: ${SIGN_PUBLISHER}; profile: ${SIGN_PROFILE})"
+              echo "AZURE_TENANT_ID=${AZ_TENANT}"
+              echo "AZURE_CLIENT_ID=${AZ_CLIENT}"
+              echo "AZURE_CLIENT_SECRET=${AZ_SECRET}"
+              echo "WIN_SIGN_ENDPOINT=${SIGN_ENDPOINT}"
+              echo "WIN_SIGN_ACCOUNT=${SIGN_ACCOUNT}"
+              echo "WIN_SIGN_PROFILE=${SIGN_PROFILE}"
+              echo "WIN_SIGN_PUBLISHER=${SIGN_PUBLISHER}"
+            } >> "$GITHUB_ENV"
+          elif [ -n "${ES_USER}" ] && [ -n "${ES_PASS}" ] && [ -n "${ES_TOTP}" ]; then
+            echo "SSL.com eSigner configured — downloading CodeSignTool."
+            DIR="$RUNNER_TEMP/codesigntool"
+            mkdir -p "$DIR"
+            URL="${CST_URL:-https://www.ssl.com/download/codesigntool-for-windows/}"
+            curl -fsSL -o "$DIR/cst.zip" "$URL"
+            if ! unzip -tq "$DIR/cst.zip" >/dev/null 2>&1; then
+              echo "::error::CodeSignTool download from $URL is not a zip (SSL.com may have moved it). Set the repo variable CODESIGNTOOL_URL to the direct zip URL."
+              exit 1
+            fi
+            unzip -q "$DIR/cst.zip" -d "$DIR/x"
+            BAT=$(find "$DIR/x" -iname 'CodeSignTool.bat' | head -n 1)
+            if [ -z "$BAT" ]; then
+              echo "::error::CodeSignTool.bat not found inside the downloaded zip"
+              ls -R "$DIR/x" | head -50
+              exit 1
+            fi
+            echo "CodeSignTool at: $BAT"
+            {
+              echo "WIN_SIGNED=true"
+              echo "WIN_SIGNING_NOTE=SSL.com eSigner (OV, cloud HSM) via CodeSignTool"
+              echo "CODE_SIGN_TOOL_PATH=$(dirname "$BAT")"
+              echo "ESIGNER_USERNAME=${ES_USER}"
+              echo "ESIGNER_PASSWORD=${ES_PASS}"
+              echo "ESIGNER_TOTP_SECRET=${ES_TOTP}"
+              echo "ESIGNER_CREDENTIAL_ID=${ES_CRED}"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::No Windows signing secrets (Artifact Signing: AZURE_TENANT_ID/AZURE_CLIENT_ID/AZURE_CLIENT_SECRET + WIN_SIGN_*; or eSigner: ESIGNER_USERNAME/PASSWORD/TOTP_SECRET) — building UNSIGNED. SmartScreen will warn. See desktop/docs/WINDOWS-SIGNING.md"
+            {
+              echo "WIN_SIGNED=false"
+              echo "WIN_SIGNING_NOTE=unsigned (no signing secrets; SmartScreen will warn)"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Build x64 NSIS installer
+        # Signed when the step above found the secrets (electron-builder reads
+        # the AZURE_* env and the --config overrides), unsigned otherwise.
+        # after-sign.js no-ops off macOS, so the mac signing path is untouched.
         working-directory: desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run build:win
+        run: |
+          set -euo pipefail
+          if [ "${WIN_SIGNED:-false}" = "true" ]; then
+            npm run build:win -- \
+              --config.win.azureSignOptions.endpoint="${WIN_SIGN_ENDPOINT}" \
+              --config.win.azureSignOptions.codeSigningAccountName="${WIN_SIGN_ACCOUNT}" \
+              --config.win.azureSignOptions.certificateProfileName="${WIN_SIGN_PROFILE}" \
+              --config.win.azureSignOptions.publisherName="${WIN_SIGN_PUBLISHER}"
+          else
+            npm run build:win
+          fi
+
+      - name: Verify the installer's signature
+        # Signed build: the installer must carry a valid Authenticode signature
+        # or the release is refused (never ship a half-signed build as "signed").
+        # Unsigned build: just records that fact.
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Filter 'aanya-desktop-*-setup.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Error 'no installer found'; exit 1 }
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "Signature status: $($sig.Status)  signer: $($sig.SignerCertificate.Subject)"
+          if ($env:WIN_SIGNED -eq 'true') {
+            if ($sig.Status -ne 'Valid') { Write-Error "installer is NOT validly signed ($($sig.Status)) although signing was configured"; exit 1 }
+            if (-not $sig.TimeStamperCertificate) { Write-Error 'installer signature is not timestamped'; exit 1 }
+          } else {
+            Write-Host 'unsigned build (expected: no signing secrets)'
+          }
 
       - name: Locate installer and compute checksum
         id: artifact
@@ -361,5 +468,5 @@ jobs:
             echo "- **exe_url:** ${EXE_URL}"
             echo "- **released_at:** ${RELEASED_AT}"
             echo "- **min_windows:** 10"
-            echo "- **signing:** unsigned (no Authenticode certificate; SmartScreen will warn)"
+            echo "- **signing:** ${WIN_SIGNING_NOTE:-unsigned}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
