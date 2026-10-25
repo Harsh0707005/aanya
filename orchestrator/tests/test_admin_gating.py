@@ -410,13 +410,17 @@ def test_admin_reads_a_users_conversation_and_ownership_is_enforced(client, crea
     convo_ids: list[str] = []
     exchange_ids: list[int] = []
     try:
+        # The exchange is logged AS user A (stamped with their user_id), the way
+        # a real turn is. The earlier version logged it unstamped, which the
+        # admin's owner scope happened to match, so this test passed while the
+        # live panel showed "0 messages" for every real user's conversation.
         with user_scope.acting_as(uid_a):
             cid = conversations.create_conversation("admin read test", source="test")
-        assert cid is not None
-        convo_ids.append(cid)
-        eid = logging_store.log_exchange(
-            "test", "test-model", f"question {marker}", f"answer {marker}", conversation_id=cid
-        )
+            assert cid is not None
+            convo_ids.append(cid)
+            eid = logging_store.log_exchange(
+                "test", "test-model", f"question {marker}", f"answer {marker}", conversation_id=cid
+            )
         assert eid is not None
         exchange_ids.append(eid)
 

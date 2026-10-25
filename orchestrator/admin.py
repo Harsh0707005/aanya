@@ -237,11 +237,18 @@ def get_user_conversation_messages(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="conversation not found")
 
-    exchanges = conversations.conversation_exchanges(conversation_id)
+    # The exchange rows ARE user-stamped (``exchanges.user_id``), and
+    # ``conversation_exchanges`` filters by the effective user. Reading them
+    # under the admin's own scope returned nothing for any other user's
+    # conversation ("0 messages" in the admin panel while the thread was full),
+    # so the read happens as the conversation's owner, same as the check above.
+    with user_scope.acting_as(uid):
+        exchanges = conversations.conversation_exchanges(conversation_id)
+        interrupted = pending_turns.interrupted(conversation_id)
     messages = chat_api.format_chat_messages(exchanges)
     # Same as the chat API endpoint: a turn that was sent but never answered (the
     # app was closed mid-reply) is shown as the user's text + interrupted flag.
-    for turn in pending_turns.interrupted(conversation_id):
+    for turn in interrupted:
         messages.append(
             {
                 "id": f"pending-{turn['id']}",
