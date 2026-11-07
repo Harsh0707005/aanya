@@ -154,6 +154,13 @@ def guard(name: str, arguments: dict | None, cancel_event=None) -> str | None:
     Shows the permission card the first time an agent is used."""
     if name not in AGENTS or not enabled():
         return None
+    # On the shared server a confined user's agent runs in THEIR server
+    # workspace, not on their computer — there is nothing on their machine to
+    # ask permission for. The card is about the owner's / dev Mac.
+    from . import user_workspace
+
+    if user_workspace.confined():
+        return None
     state = status(name)
     if state is None or state:
         return None

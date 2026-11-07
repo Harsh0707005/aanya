@@ -190,11 +190,11 @@ function testCapabilities() {
   for (const c of [
     'run_shell', 'terminal', 'mac_notification', 'screen_capture', 'view_image',
     'image_locate', 'browser_vision', 'desktop_control', 'family:browser',
-    'family:coding',
+    'family:coding', 'fetch_file', 'save_file',
   ]) {
     assert.ok(CAPABILITIES.includes(c), `advertises ${c}`);
   }
-  assert.strictEqual(CAPABILITIES.length, 10, 'the base set incl. family:browser + family:coding');
+  assert.strictEqual(CAPABILITIES.length, 12, 'the base set incl. family:browser + family:coding + file transfer');
   const hello = link.buildHelloFrame({ deviceId: 'd1', name: 'M', platform: 'darwin' });
   assert.deepStrictEqual(hello.capabilities, [...CAPABILITIES]);
   pass('capabilities: base set incl. family:browser + family:coding, in hello');
@@ -1552,6 +1552,8 @@ function testAdvertisedCapabilitiesAreImplemented() {
     desktop_control: 'local_tool',
     'family:browser': 'browser_mcp',
     'family:coding': 'cursor_agent',
+    fetch_file: 'fetch_file',
+    save_file: 'save_file',
   };
   assert.deepStrictEqual([...link.CAPABILITIES].sort(), Object.keys(backing).sort(), 'no unbacked / unlisted capability');
   for (const cap of link.CAPABILITIES) {

@@ -641,3 +641,99 @@ def execute_web_api_call(device, args: dict) -> str:
     return wac.classify_response(
         m, u, target_host, status, headers, str(payload.get("body") or ""), len(cookies)
     )
+
+
+# ---------------------------------------------------------------- file transfer
+# fetch_from_device / save_to_device (tools/device_files.py). The device reads
+# or writes the file on the person's computer; the bytes travel over the link
+# (inline base64 up to INLINE_LIMIT_BYTES, else through the app's own
+# authenticated POST /upload) and the brain finishes the call inside the
+# user's workspace. The user's own bytes only ever land in THEIR folder.
+_FILE_LINK_TIMEOUT_S = 600.0
+
+
+def _human_size(n: int) -> str:
+    n = int(n or 0)
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+@_never_raise
+def execute_fetch_from_device(device, args: dict) -> str:
+    from . import attachments, user_workspace
+    from .tools import device_files as _df
+
+    path = str((args or {}).get("path") or "").strip()
+    if not path:
+        return "error: 'path' (the file on the person's computer) is required."
+    payload, err = _call(
+        device, "fetch_file",
+        {"path": path, "inline_limit": _df.INLINE_LIMIT_BYTES, "max_bytes": _df.MAX_FETCH_BYTES},
+        _FILE_LINK_TIMEOUT_S,
+    )
+    if err:
+        return err
+    name = user_workspace.safe_filename(str(payload.get("name") or Path(path).name))
+    folder = user_workspace.subdir("files")
+    dest = user_workspace.unique_destination(folder, name)
+    b64 = payload.get("b64")
+    upload_id = str(payload.get("upload_id") or "").strip()
+    try:
+        if b64:
+            dest.write_bytes(base64.b64decode(b64, validate=False))
+        elif upload_id:
+            src = attachments.resolve_upload(upload_id)
+            if src is None:
+                return "error: the device uploaded the file but it could not be found on the server (upload not owned by this user?)."
+            os.link(src, dest) if not dest.exists() else None
+            if not dest.exists():
+                import shutil
+
+                shutil.copyfile(src, dest)
+        else:
+            return f"error: the device returned no file data for {path!r}: {_clip(json.dumps(payload))}"
+    except (binascii.Error, OSError) as exc:
+        return f"error: could not store the fetched file: {exc}"
+    size = dest.stat().st_size
+    return (
+        f"Fetched {name} ({_human_size(size)}) from the person's computer into your working folder: "
+        f"{dest}. Work on that copy (coding agents and file tools see it there); the original on "
+        "their computer is untouched. When you are done, send_file attaches the result to the chat "
+        "and save_to_device writes it back onto their computer."
+    )
+
+
+@_never_raise
+def execute_save_to_device(device, args: dict) -> str:
+    from . import outbound_files, user_workspace
+
+    path = str((args or {}).get("path") or "").strip()
+    if not path:
+        return "error: 'path' (a file in your working folder) is required."
+    src, err = user_workspace.confine(path)
+    if err:
+        return err
+    if src is None or not src.is_file():
+        return f"error: no such file: {path}"
+    try:
+        meta = outbound_files.save_outbound(str(src))
+    except outbound_files.OutboundFileError as exc:
+        return f"error: {exc}"
+    destination = str((args or {}).get("destination") or "").strip()
+    payload, err = _call(
+        device, "save_file",
+        {"file_id": meta["id"], "filename": meta["filename"], "size": meta["size"], "destination": destination},
+        _FILE_LINK_TIMEOUT_S,
+    )
+    if err:
+        return err + " (The file is still attached to this chat message.)"
+    saved = str(payload.get("saved_path") or payload.get("text") or "").strip()
+    return (
+        f"Saved {meta['filename']} ({_human_size(meta['size'])}) onto the person's computer"
+        + (f" at {saved}" if saved else "")
+        + ", and attached it to this message as well. Tell them where it is in plain words "
+        "(e.g. 'in your Downloads folder')."
+    )

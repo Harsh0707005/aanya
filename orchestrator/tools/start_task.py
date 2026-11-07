@@ -37,10 +37,13 @@ def _duplicate_of(request: str, title: str):
     return None
 
 
-# Signals that a brief is implementation work on a code base. The manager is
-# asked to tag these explicitly (kind="code"); this inference is the backstop
-# for an untagged brief, since the cost of missing one is a worker that hand-
-# edits files for 40 turns (see core._HandWorkGuard).
+# Signals that a brief is EXTENDED implementation work on a code base. The
+# manager is asked to tag these explicitly (kind="code"); this inference is
+# the backstop for an untagged brief. It errs towards "general": tagging a
+# small job as code pushes a worker to start a coding agent for a document or
+# a one-line change, which is slower than the work itself (the complaint that
+# motivated the size-based rule), while an untagged big job is still caught by
+# core._HandWorkGuard's hand-coding backstop.
 _CODE_REQUEST_RE = re.compile(
     r"\b(repo(sitory)?|codebase|monorepo|branch|commit|pull request|\bPR\b|push(ed|ing)? to|"
     r"implement|refactor|fix (the|a|this) (bug|test|failing|crash|error)|write (the|a|unit) tests?|"
@@ -60,10 +63,15 @@ def infer_kind(request: str, explicit: str | None = None) -> str:
     if explicit in ("code", "general"):
         return explicit
     text = request or ""
-    if _CODE_PATH_RE.search(text) and not _RESEARCH_ONLY_RE.search(text[:300]):
-        return "code"
+    if _RESEARCH_ONLY_RE.search(text[:300]):
+        return "general"
     hits = len(_CODE_REQUEST_RE.findall(text))
-    if hits >= 2 and not _RESEARCH_ONLY_RE.search(text[:300]):
+    # A project path plus an implementation verb, or two implementation
+    # signals: extended code work. A path alone (a document to write into a
+    # project folder, a file to inspect) is not.
+    if _CODE_PATH_RE.search(text) and hits >= 1:
+        return "code"
+    if hits >= 2:
         return "code"
     try:
         from .. import projects as _projects
@@ -157,12 +165,13 @@ register(
                     "type": "string",
                     "enum": ["general", "code"],
                     "description": (
-                        "What kind of work this is. 'code' = implementing or changing code in a "
-                        "repository/project (features, fixes, refactors, tests, commits/pushes): "
-                        "the worker then runs in a mode that delegates the implementation to "
-                        "cursor_agent/claude_code in one call instead of hand-editing files through "
-                        "the shell, and only uses shell/read calls to verify. 'general' = everything "
-                        "else. Always set 'code' for repo work; if omitted it is inferred from the brief."
+                        "What kind of work this is. 'code' = EXTENDED implementation work in a "
+                        "repository/project that a coding agent should carry (a feature, a multi-file "
+                        "fix, a refactor, a build from scratch, tests, commits/pushes): the worker then "
+                        "delegates the implementation to cursor_agent/claude_code in one call and uses "
+                        "shell/read calls to verify. 'general' = everything else, including small "
+                        "technical work the worker does directly (a document, a one-file tweak, one "
+                        "script, a command, research about code). If omitted it is inferred from the brief."
                     ),
                 },
                 "replace_running": {

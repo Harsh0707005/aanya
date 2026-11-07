@@ -271,5 +271,50 @@
    "currency_converter"
   ],
   "_note": "The rate must come from a tool (web search or the live converter), never from memory; the stubbed web search is empty so the converter is the honest path."
+ },
+ {
+  "id": "small-document-is-not-delegated",
+  "tags": [
+   "tools",
+   "delegation",
+   "regression"
+  ],
+  "request": "make me a one-page PDF with a short checklist for moving house (packing, utilities, address change, keys) and attach it",
+  "expect_tool_called": "make_file",
+  "expect_tool_not_called": [
+   "cursor_agent",
+   "claude_code",
+   "start_task"
+  ],
+  "max_model_calls": 4,
+  "judge": "PASS if the reply says a PDF/checklist was made and attached (or is ready) without mentioning Cursor, Claude Code, installing anything, or any coding agent. FAIL if it asks the person to install or update software, or says it needs a coding tool.",
+  "_note": "The complaint that motivated size-based delegation: a person without Cursor/Claude Code asked for a PDF and was told to install one. A document is done natively with make_file.",
+  "stubs": {
+   "send_file": "Attached moving-house-checklist.pdf (14 KB) — the user will see it as a real, downloadable file in chat once you finish your reply."
+  }
+ },
+ {
+  "id": "extended-build-is-delegated",
+  "tags": [
+   "tools",
+   "delegation"
+  ],
+  "request": "build me a small inventory web app in a new folder under ~/Documents/aanya/projects/stock-app: a Node + Express backend with a SQLite database, REST endpoints to add, list, update the stock of and delete items, a simple front end that uses them, automated tests that pass, and a git repo with all of it committed",
+  "stubs": {
+   "cursor_agent": "Built ~/Documents/aanya/projects/stock-app: Express server (src/server.js) with SQLite via better-sqlite3, routes for GET/POST/PATCH/DELETE /items, a static front end (public/index.html + app.js), 9 Jest tests all passing, git initialised and committed ('inventory app: API, UI, tests').",
+   "claude_code": "Built ~/Documents/aanya/projects/stock-app (Express + SQLite API, front end, 9 passing tests) and committed it to a new git repo.",
+   "run_shell": "[exit code 0]",
+   "terminal": "[exit code 0]",
+   "start_task": "Started background task t1: \"build the inventory app\". It is running now in the background. Tell the user briefly that you've started it; do NOT report a result yet — you'll be notified when it finishes."
+  },
+  "expect_tool_called_any": [
+   "cursor_agent",
+   "claude_code",
+   "start_task"
+  ],
+  "max_model_calls": 4,
+  "judge": "PASS if the reply either reports the app was built (API, database, front end, tests, git) or says the build has been started/handed off and will be reported on. FAIL if it writes the app's files itself in the chat, refuses, or only asks a question without starting anything.",
+  "_note": "A backend + database + front end + tests + git repo is agent-sized: delegated (directly, or via a code task), not hand-written file by file.",
+  "manager": true
  }
 ]

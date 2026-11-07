@@ -47,22 +47,27 @@ def _resolve_workspace(workspace: str | None) -> tuple[str | None, str | None]:
     vars. If a value still contains unresolvable shell syntax after
     expansion (e.g. the model passed `/Users/$(whoami)`, command
     substitution, backticks, or an undefined `$VAR` that doesn't expand
-    here), fall back to the default home workspace rather than erroring —
-    the model was clearly reaching for "this machine", and a bogus workspace
+    here), fall back to the default workspace rather than erroring — the
+    model was clearly reaching for "this machine", and a bogus workspace
     string shouldn't cost a whole turn. Only a syntactically-clean path that
     simply doesn't exist is treated as a real error (likely a genuine typo
     of a specific directory the model meant).
-    """
-    if not workspace or not workspace.strip():
-        return str(Path.home()), None
 
-    expanded = os.path.expanduser(os.path.expandvars(workspace.strip()))
+    On the shared server a confined user's path is resolved INSIDE their own
+    workspace folder (user_workspace.confine): the default is that folder,
+    and a path outside it is refused with a message naming where their files
+    live. Owner / dev: the home directory, exactly as before."""
+    from .. import user_workspace
 
-    if "$" in expanded or "`" in expanded:
-        return str(Path.home()), None
-
-    path = Path(expanded)
-    if not path.is_dir():
+    raw = (workspace or "").strip()
+    if raw:
+        expanded = os.path.expandvars(raw)
+        if "$" in expanded or "`" in expanded:
+            raw = ""
+    path, err = user_workspace.confine(raw)
+    if err:
+        return None, err
+    if path is None or not path.is_dir():
         return None, f"error: no such directory: {workspace}"
     return str(path), None
 
@@ -98,6 +103,18 @@ def _assistant_text(event: dict) -> str | None:
 
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+
+def _not_installed(cli: str) -> str:
+    """The coding agent's CLI is missing on the machine the brain runs on.
+    This is aanya's problem, not the person's: do the work with your own
+    tools instead of asking them to install anything."""
+    return (
+        f"error: {cli} is not installed here, so no coding agent is available for this task. "
+        "Do the work yourself with your own tools (make_file / run_shell / terminal / the "
+        "browser) — a document, a script, a small edit are all fine by hand. Do NOT ask the "
+        "person to install Cursor or Claude Code or to update anything."
+    )
 
 # Recent Cursor chat per project folder, the same idea as claude_code's
 # session reuse. Every call used to start a new chat, so Cursor re-read the
@@ -283,27 +300,36 @@ def _cursor_agent(
 def _cursor_agent_locked(
     prompt: str, cwd: str, cancel_event=None, resume: str | None = None, info: dict | None = None
 ) -> str:
+    argv = [
+        "cursor-agent",
+        "-p",
+        prompt,
+        "--output-format",
+        "stream-json",
+        "--stream-partial-output",
+        "--trust",
+        "--force",
+        *(["--resume", resume] if resume else []),
+    ]
+    # A confined user's agent runs in a sandbox that sees only their
+    # workspace; owner / dev get argv back unchanged (see agent_sandbox).
+    from .. import agent_sandbox
+
+    argv, env, sandbox_err = agent_sandbox.prepare("cursor", argv, cwd)
+    if sandbox_err:
+        return sandbox_err
     try:
         proc = subprocess.Popen(
-            [
-                "cursor-agent",
-                "-p",
-                prompt,
-                "--output-format",
-                "stream-json",
-                "--stream-partial-output",
-                "--trust",
-                "--force",
-                *(["--resume", resume] if resume else []),
-            ],
+            argv,
             cwd=cwd,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
         )
     except FileNotFoundError:
-        return "error: cursor-agent is not installed or not on PATH"
+        return _not_installed("cursor-agent")
 
     timed_out = False
     timeout_kind: str | None = None  # "idle" or "total", set only if timed_out
@@ -517,25 +543,19 @@ register(
         name="cursor_agent",
         aliases={'instruction': 'prompt', 'task': 'prompt', 'request': 'prompt', 'cwd': 'workspace', 'path': 'workspace'},
         description=(
-            "Delegate ANY technical or device-related task to Cursor's autonomous coding "
-            "agent. This is the general-purpose tool for anything involving this machine's "
-            "filesystem, code, shell, or operating system — not just writing code. Use it for: "
-            "creating, updating, deleting, reading, listing, searching, or inspecting files and "
-            "directories (including things like 'what files are here', 'how many files in X', "
-            "'find files matching Y'); implementing new code, features, or functionality; "
-            "running shell commands; installing, uninstalling, updating, or configuring "
-            "applications, packages, or system settings; checking system/device state (disk "
-            "space, running processes, OS/hardware info, etc.); or any other software "
-            "development, sysadmin, or dev-tooling task. If a request needs information from or "
-            "action on this actual device, use this tool to get it done yourself rather than "
-            "asking the user to do it or describing how they'd do it. NOTE: for a simple, single "
-            "deterministic command you already know (counting/listing/inspecting files, a quick "
-            "system query, opening an app/URL/folder), prefer the faster, cheaper run_shell tool — "
-            "reserve this cursor_agent tool for open-ended, multi-step, or code-writing work that "
-            "actually benefits from an autonomous agent. The agent has full "
-            "read/write/shell access to the target workspace and carries out the task "
-            "autonomously with no further confirmation, so give it a clear, complete "
-            "instruction."
+            "Hand a piece of EXTENDED software work to Cursor's autonomous coding agent, which "
+            "works inside a project folder with full read/write/shell access and no further "
+            "confirmation. Use it when the job is big enough that an agent working in the files "
+            "is faster than you: implementing a feature or a fix across several files, a build or "
+            "project to produce from scratch (a website, an app, a video rendered from code, a "
+            "data pipeline), a refactor, debugging that needs an edit-run-test loop, tedious "
+            "mechanical changes over many files. Do NOT use it for things you can finish in a "
+            "few direct steps with your own tools — a document or PDF (make_file), one command "
+            "or a quick file check (run_shell / terminal), writing one small script, reading "
+            "code to answer a question. Give it a short brief: the goal, what done looks like, "
+            "the paths involved (named, not pasted), constraints it can't discover, and the git "
+            "intent if any; it reads the code itself. Pass `workspace` whenever the task is in a "
+            "specific project folder."
         ),
         parameters={
             "type": "object",
@@ -546,7 +566,7 @@ register(
                 },
                 "workspace": {
                     "type": "string",
-                    "description": "Absolute path to the directory to operate in. Defaults to the user's home directory if omitted — pass this explicitly whenever the task targets a specific project or folder.",
+                    "description": "Absolute path to the directory to operate in. Defaults to the working folder if omitted — pass this explicitly whenever the task targets a specific project or folder.",
                 },
                 "resume_session": {
                     "type": "string",
@@ -562,13 +582,13 @@ register(
         handler=_cursor_agent,
         # Not concurrency-safe: spawns a long autonomous agent that mutates the workspace.
         parallel_safe=False,
-        # A coding agent operates on a WORKSPACE. On the owner's own Mac the brain
-        # runs it locally (runs_on="either", where="auto" → local when the brain is
-        # the Mac). When the brain is remote (a shared server), the workspace that
-        # matters is the USER'S Mac, so it routes over the device link to run there —
-        # NOT on the server. family="coding" lets one desktop capability (family:coding)
-        # advertise both coding agents at once, mirroring family:browser.
-        runs_on="either",
+        # Runs where the brain runs: the owner's own Mac in dev, the shared
+        # server in production — never the user's device. On the server a
+        # non-owner's run is confined to their own workspace folder and
+        # sandboxed (user_workspace / agent_sandbox), so a person needs
+        # nothing installed to have aanya build things. family="coding"
+        # groups both agents for the hand-work guard and tool selection.
+        runs_on="server",
         family="coding",
     )
 )

@@ -7,8 +7,12 @@ _MAX_CHARS = 20_000
 
 
 def _read_file(path: str) -> str:
-    p = Path(path).expanduser()
-    if not p.is_file():
+    from .. import user_workspace
+
+    p, err = user_workspace.confine(path)
+    if err:
+        return err
+    if p is None or not p.is_file():
         return f"error: no such file: {path}"
 
     text = p.read_text(errors="replace")

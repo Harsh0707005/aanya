@@ -38,6 +38,7 @@ const { createBrowserTools } = require('./device-browser');
 const { createHttpTools } = require('./device-http');
 const { createLocalTools, localToolsAvailable, learnRecorderAvailable } = require('./device-local');
 const { createCodingTools, codingToolsAvailable } = require('./device-coding');
+const { createFileTools } = require('./device-files');
 // Windows "eyes and hands": one persistent PowerShell helper (UI Automation,
 // screen capture, input, OCR) behind the same wire tools the Mac implements.
 const { createHelperClient, winHelperAvailable } = require('./win/helper-client');
@@ -94,8 +95,13 @@ const CAPABILITIES = Object.freeze([
   'family:browser',
   // The coding agents (cursor_agent/claude_code). Advertised only when a CLI is
   // actually installed here — filtered out in defaultCapabilities otherwise,
-  // like desktop_control. The brain's family="coding" tools route here.
+  // like desktop_control. (Since the brain moved the agents to the server this
+  // is only used by an older brain; a current one never routes them here.)
   'family:coding',
+  // File transfer with the person's workspace on the server (device-files.js):
+  // the brain's fetch_from_device / save_to_device tools.
+  'fetch_file',
+  'save_file',
 ]);
 
 /**
@@ -123,6 +129,8 @@ const IMPLEMENTED_TOOLS = Object.freeze([
   // Learn mode (teach by demonstration). Advertised only when the app passes
   // a learnImpl — see createDeviceLink.
   'learn_mode',
+  'fetch_file',
+  'save_file',
 ]);
 
 const MEDIA_TOOLS = new Set([
@@ -399,6 +407,7 @@ async function executeCall(frame, {
   localImpl,
   codingImpl,
   learnImpl,
+  filesImpl,
 } = {}) {
   const id = String((frame && frame.id) || '');
   const tool = String((frame && frame.tool) || '').trim();
@@ -515,6 +524,13 @@ async function executeCall(frame, {
     if (tool === 'cursor_agent' || tool === 'claude_code') {
       const coding = codingImpl || createCodingTools({ spawn: spawnImpl });
       return toResultFrame(id, await coding[tool](args, { timeoutS }));
+    }
+
+    if (tool === 'fetch_file' || tool === 'save_file') {
+      if (!filesImpl) {
+        return { type: 'result', id, ok: false, error: 'file transfer is not available in this app' };
+      }
+      return toResultFrame(id, await filesImpl[tool](args));
     }
 
     if (tool === 'learn_mode') {
@@ -718,6 +734,12 @@ function createDeviceLink(opts = {}) {
     || (winHelper ? createWinLocalTools({ helper: winHelper })
       : (linuxMedia ? createLinuxLocalTools({ media: linuxMedia, spawn: spawnImpl, env }) : createLocalTools({ spawn: spawnImpl, env })));
   const codingImpl = opts.codingImpl || createCodingTools({ spawn: spawnImpl, env });
+  // File transfer uses the same server address and session token this link
+  // signs in with, so an upload/download is the person's own.
+  const filesImpl = opts.filesImpl || createFileTools({
+    getServerUrl: () => (typeof opts.getServerUrl === 'function' ? opts.getServerUrl() : ''),
+    getToken: () => (typeof opts.getToken === 'function' ? opts.getToken() : ''),
+  });
 
   function shutdownBrowser() {
     try { browserImpl.shutdown(); } catch { /* ignore */ }
@@ -930,6 +952,7 @@ function createDeviceLink(opts = {}) {
       localImpl,
       codingImpl,
       learnImpl,
+      filesImpl,
     });
     send(result);
   }
@@ -1267,6 +1290,7 @@ function createDeviceLink(opts = {}) {
         localImpl,
         codingImpl,
         learnImpl,
+        filesImpl,
       }),
       getSocket: () => socket,
       getPhase: () => phase,

@@ -26,7 +26,7 @@ from ..timeout_inspector import (
     should_extend,
 )
 from .base import Tool
-from .cursor_agent import _resolve_workspace  # reuse identical workspace handling
+from .cursor_agent import _not_installed, _resolve_workspace  # reuse identical workspace handling
 from .registry import register
 
 # Was a flat 900s kill regardless of activity — real incident: claude-code was
@@ -345,6 +345,38 @@ def _claude_code(
     return text
 
 
+def _subscription_login_available() -> bool:
+    """Whether Claude Code can sign in with the owner's subscription here:
+    macOS keeps the OAuth session in the Keychain (assumed present, as this
+    tool always did); elsewhere a `~/.claude/.credentials.json` that has not
+    expired, or a `CLAUDE_CODE_OAUTH_TOKEN`. On a server with neither, the
+    API key is the only credential and must NOT be stripped."""
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
+        return True
+    if sys.platform == "darwin":
+        return True
+    try:
+        data = json.loads((Path.home() / ".claude" / ".credentials.json").read_text())
+        exp = (data.get("claudeAiOauth") or {}).get("expiresAt")
+        if exp is None:
+            return True
+        return float(exp) / 1000.0 > time.time() + 60
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _own_env() -> dict:
+    """Environment for an unconfined (owner / dev) run. The orchestrator loads
+    .env (ANTHROPIC_API_KEY) into os.environ, and Claude Code prefers an API
+    key env var over an OAuth login — so when a subscription login exists the
+    key is stripped to bill the subscription, and kept otherwise."""
+    env = dict(os.environ)
+    if _subscription_login_available():
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    return env
+
+
 def _claude_code_locked(
     prompt: str,
     cwd: str,
@@ -358,30 +390,33 @@ def _claude_code_locked(
     chosen_effort = _resolve_effort(effort)
     fallback = _fallback_for(chosen_model)
 
-    # The orchestrator loads .env (which contains ANTHROPIC_API_KEY) into
-    # os.environ at startup, and Claude Code always prefers an API key env var
-    # over the user's OAuth subscription login — so stripping it makes headless
-    # runs bill to the user's Claude subscription instead of API credits.
-    env = dict(os.environ)
-    env.pop("ANTHROPIC_API_KEY", None)
-    env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    argv = [
+        "claude",
+        "-p",
+        prompt,
+        "--model",
+        chosen_model,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--dangerously-skip-permissions",
+        *(["--effort", chosen_effort] if chosen_effort else []),
+        *(["--fallback-model", fallback] if fallback else []),
+        *(["--resume", resume_session] if resume_session else []),
+    ]
+    # A confined user's agent runs in a sandbox with its own minimal
+    # environment (the real credential stays outside, behind the loopback
+    # proxy); owner / dev get argv back unchanged and the env built below.
+    from .. import agent_sandbox
 
+    argv, env, sandbox_err = agent_sandbox.prepare("claude", argv, cwd)
+    if sandbox_err:
+        return sandbox_err
+    if env is None:
+        env = _own_env()
     try:
         proc = subprocess.Popen(
-            [
-                "claude",
-                "-p",
-                prompt,
-                "--model",
-                chosen_model,
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--dangerously-skip-permissions",
-                *(["--effort", chosen_effort] if chosen_effort else []),
-                *(["--fallback-model", fallback] if fallback else []),
-                *(["--resume", resume_session] if resume_session else []),
-            ],
+            argv,
             cwd=cwd,
             env=env,
             stdout=subprocess.PIPE,
@@ -390,7 +425,7 @@ def _claude_code_locked(
             bufsize=1,
         )
     except FileNotFoundError:
-        return "error: claude (Claude Code) is not installed or not on PATH"
+        return _not_installed("claude (Claude Code)")
 
     timed_out = False
     timeout_kind: str | None = None  # "idle" or "total", set only if timed_out
@@ -617,22 +652,19 @@ register(
         name="claude_code",
         aliases={'instruction': 'prompt', 'task': 'prompt', 'request': 'prompt', 'cwd': 'workspace', 'path': 'workspace'},
         description=(
-            "Delegate a technical/dev task to Claude Code (Anthropic's coding agent) running "
-            "headless on this machine, INSTEAD of Cursor. Same capabilities and autonomy as "
-            "cursor_agent — full read/write/shell access to the workspace, carries out the task "
-            "with no further confirmation — just backed by Claude Code rather than Cursor. "
-            "IMPORTANT: cursor_agent is the DEFAULT for all technical/dev work. Only use this "
-            "claude_code tool when the user EXPLICITLY asks for Claude Code (e.g. 'use claude "
-            "code to ...', 'do this with claude code'). If the user did not name Claude Code, use "
-            "cursor_agent, not this. Give a clear, complete instruction, and pass workspace "
-            "explicitly whenever the task targets a specific project or folder (defaults to the "
-            "user's home directory). Pick the model and effort to fit the job, like a lead "
-            "choosing who to hand it to: haiku for small mechanical edits (rename, a typo, a "
-            "one-file tweak, a quick lookup in the repo); sonnet (the default) for normal "
-            "feature work, fixes and tests; opus for hard reasoning — a tricky bug, a "
-            "refactor across many files or layers, architecture/design decisions; fable only "
-            "for the hardest, longest work or when quality matters most. A model the user "
-            "names always wins."
+            "Hand a piece of EXTENDED software work to Claude Code (Anthropic's coding agent) "
+            "INSTEAD of Cursor — same capabilities and autonomy as cursor_agent (full read/write/"
+            "shell access to the workspace, no further confirmation), and the same rule for when "
+            "to use an agent at all: only work big enough that an agent in the files beats doing "
+            "it yourself (multi-file features or fixes, something to build from scratch, a "
+            "refactor, an edit-run-test loop) — never a document, one command or a small script. "
+            "cursor_agent is the DEFAULT; use claude_code when the user names Claude Code or when "
+            "Cursor is unavailable. Short brief, paths named not pasted, `workspace` set for a "
+            "project folder. Pick the model and effort to fit the job, like a lead choosing who to "
+            "hand it to: haiku for small mechanical edits; sonnet (the default) for normal feature "
+            "work, fixes and tests; opus for hard reasoning — a tricky bug, a refactor across many "
+            "files or layers, architecture/design decisions; fable only for the hardest, longest "
+            "work or when quality matters most. A model the user names always wins."
         ),
         parameters={
             "type": "object",
@@ -643,7 +675,7 @@ register(
                 },
                 "workspace": {
                     "type": "string",
-                    "description": "Absolute path to the directory to operate in. Defaults to the user's home directory if omitted — pass this explicitly whenever the task targets a specific project or folder.",
+                    "description": "Absolute path to the directory to operate in. Defaults to the working folder if omitted — pass this explicitly whenever the task targets a specific project or folder.",
                 },
                 "model": {
                     "type": "string",
@@ -668,9 +700,10 @@ register(
         handler=_claude_code,
         # Not concurrency-safe: spawns a long autonomous agent that mutates the workspace.
         parallel_safe=False,
-        # Runs on the user's own Mac (via the device link) when the brain is remote,
-        # locally when the brain is the owner's Mac — see cursor_agent for the full note.
-        runs_on="either",
+        # Runs where the brain runs (see cursor_agent for the full note): the
+        # owner's Mac in dev, the shared server in production — confined and
+        # sandboxed per user there, never the user's own device.
+        runs_on="server",
         family="coding",
     )
 )

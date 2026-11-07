@@ -1202,15 +1202,18 @@ def run(
         # Appended LAST so the shared prefix above stays byte-identical with
         # every non-code run (prompt caching).
         system += (
-            "\n\nTHIS IS A CODE TASK. The implementation — reading the relevant source, "
-            "making the changes, running the tests, committing/pushing if asked — is done by "
-            "a coding agent, not by you by hand: call cursor_agent (or claude_code ONLY if the "
-            "user explicitly asked for Claude Code) ONCE with the complete brief, the repo path "
-            "as `workspace`, the exact intended end state and the git instructions. Do not cat/"
-            "sed/grep source files into your context or edit files through the shell; you have "
-            f"a small allowance of {_CODE_PROFILE_HAND_CALLS} hand tool calls for orientation "
-            "and for verifying the agent's result (git status/log, a targeted test), after "
-            "which hand calls are refused until you delegate."
+            "\n\nTHIS IS A CODE TASK: the manager judged the implementation large enough that a "
+            "coding agent working in the files will be faster than doing it by hand. Hand the "
+            "implementation — reading the relevant source, making the changes, running the tests, "
+            "committing/pushing if asked — to cursor_agent (or claude_code if the user asked for "
+            "Claude Code or Cursor is unavailable) in ONE call with a short brief: the goal, what "
+            "done looks like, the repo path as `workspace`, the git intent. Use your own shell/read "
+            "calls for orientation and to verify its result (git status/log, a targeted test), not "
+            f"to cat/sed/grep source into your context and edit it yourself; after about "
+            f"{_CODE_PROFILE_HAND_CALLS} such calls without delegating you are reminded, and a "
+            "worker that keeps hand-editing source is eventually refused. If no coding agent is "
+            "available here, the task is yours to do by hand — do it, and never ask the person to "
+            "install anything."
         )
 
     # ---- Per-request context: rides WITH the request, not in the system ---
@@ -1222,6 +1225,14 @@ def run(
     except Exception:
         pass
     context_parts: list[str] = [datetime_block(), _effort.guidance(effort_level)]
+    try:
+        from . import user_workspace as _user_workspace
+
+        _ws_block = _user_workspace.prompt_block()
+        if _ws_block:
+            context_parts.append(_ws_block)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         context_parts.append(_person_block())
     except Exception:
@@ -1521,7 +1532,8 @@ class _InfoGainTracker:
 # ---------------------------------------------------------------------------
 _CODING_AGENTS = {"cursor_agent", "claude_code"}
 _HAND_TOOLS = {"run_shell", "terminal", "read_file"}
-_CODE_PROFILE_HAND_CALLS = 8     # hand calls allowed per agent call in a code task
+_CODE_PROFILE_HAND_CALLS = 8     # hand calls per agent call in a code task before the reminder
+_CODE_PROFILE_REFUSE_AT = 20     # ... and before hand calls are refused (workers only)
 _HAND_CODING_WARN_AT = 8         # source-file touches before the note
 _HAND_CODING_REFUSE_AT = 16      # source-file touches before refusing (workers only)
 _CODE_FILE_RE = re.compile(
@@ -1536,14 +1548,60 @@ _SOURCE_CMD_RE = re.compile(
 )
 
 
+def coding_agent_available() -> bool:
+    """Whether a coding agent can actually run for THIS run. The agents run
+    where the brain runs, so this is: a CLI on this machine's PATH (and, for a
+    confined user on the shared server, the sandbox that confines it). When
+    false the guard never refuses — the work is aanya's to do by hand, and
+    the person is never asked to install anything."""
+    import shutil
+
+    if not (shutil.which("cursor-agent") or shutil.which("claude")):
+        return False
+    try:
+        from . import agent_sandbox, user_workspace
+
+        if user_workspace.confined() and agent_sandbox.enabled() and not agent_sandbox.available():
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
 class _HandWorkGuard:
-    def __init__(self, profile: str | None, worker: bool):
+    """Keeps a run from hand-coding what a coding agent should do — by
+    judgement of size, not category, and only where an agent exists.
+
+    * Code task (profile "code"): after _CODE_PROFILE_HAND_CALLS hand calls
+      with no agent call, ONE reminder; a WORKER is refused further hand
+      calls at _CODE_PROFILE_REFUSE_AT (the allowance resets after each agent
+      call so verification still works). The user-facing loop is only reminded.
+    * Any worker, whatever its profile, that keeps reading/writing source
+      files by hand: a note at _HAND_CODING_WARN_AT touches, refusal at
+      _HAND_CODING_REFUSE_AT.
+    * No coding agent available (no CLI here, or no sandbox for a confined
+      user): nothing is ever refused; one note says the work is aanya's own.
+    """
+
+    def __init__(self, profile: str | None, worker: bool, agent_available: bool | None = None):
         self.code_profile = profile == "code"
         self.worker = worker
         self.hand_calls_since_agent = 0
         self.source_touches = 0
         self.agent_calls = 0
         self.warned = False
+        self.code_reminded = False
+        self.unavailable_noted = False
+        self._agent_available = agent_available
+
+    @property
+    def agent_available(self) -> bool:
+        if self._agent_available is None:
+            try:
+                self._agent_available = coding_agent_available()
+            except Exception:  # noqa: BLE001
+                self._agent_available = True
+        return self._agent_available
 
     @staticmethod
     def touches_source(call) -> bool:
@@ -1559,27 +1617,28 @@ class _HandWorkGuard:
         """A refusal message when this call must not run, else None."""
         if call.name in _CODING_AGENTS:
             return None
+        if not self.agent_available or not self.worker:
+            return None
         if self.code_profile and call.name in _HAND_TOOLS \
-                and self.hand_calls_since_agent >= _CODE_PROFILE_HAND_CALLS:
+                and self.hand_calls_since_agent >= _CODE_PROFILE_REFUSE_AT:
             return (
-                f"refused: this is a CODE task and you have already used {self.hand_calls_since_agent} "
-                "hand tool calls (run_shell/terminal/read_file) without delegating. Do not read or "
-                "edit source files yourself — hand the whole implementation to cursor_agent (or "
-                "claude_code only if the user asked for Claude Code) in ONE call with a precise, "
-                "complete brief: the repo path as `workspace`, the exact intended end state, and "
-                "the git instructions (branch / commit / push). After it returns you get a fresh "
-                "allowance of hand calls to VERIFY its result (git status/log, a targeted test)."
+                f"refused: this is a CODE task and you have made {self.hand_calls_since_agent} "
+                "hand tool calls (run_shell/terminal/read_file) without delegating — that is "
+                "hand-coding a job the manager sized for a coding agent. Hand the implementation "
+                "to cursor_agent (or claude_code) in ONE call with a short brief: the repo path as "
+                "`workspace`, the goal and done-condition, the git intent. After it returns you get "
+                "a fresh allowance of hand calls to VERIFY its result."
             )
         if (
-            self.worker and not self.code_profile and self.agent_calls == 0
+            not self.code_profile and self.agent_calls == 0
             and self.touches_source(call) and self.source_touches >= _HAND_CODING_REFUSE_AT
         ):
             return (
                 f"refused: you have read/edited source files by hand {self.source_touches} times in "
                 "this run without ever delegating to a coding agent — that is hand-coding, which is "
                 "slow, bloats your context with whole files, and wastes steps. Delegate the "
-                "implementation to cursor_agent (workspace = the repo path, full brief, git "
-                "instructions) and use shell/read calls only to verify what it did."
+                "implementation to cursor_agent (workspace = the repo path, short brief, git "
+                "intent) and use shell/read calls only to verify what it did."
             )
         return None
 
@@ -1595,21 +1654,45 @@ class _HandWorkGuard:
             self.source_touches += 1
 
     def warning(self) -> str | None:
-        """The one-time nudge, once hand-coding is unmistakable and no agent has been called."""
-        if self.warned or self.agent_calls or self.source_touches < _HAND_CODING_WARN_AT:
-            return None
-        self.warned = True
-        return (
-            f"Note: you have now read or edited source files by hand {self.source_touches} times "
-            "in this run and have not delegated to a coding agent. If this is implementation "
-            "work (writing or changing code in a project), stop doing it by hand: give the whole "
-            "job to cursor_agent in ONE call with a precise brief and the repo path as `workspace`, "
-            "then verify its result. Continue by hand only if the request is genuinely about "
-            "READING code to answer a question."
-            + ("" if not self.worker else
-               f" As a background worker, source-file hand calls will be refused after "
-               f"{_HAND_CODING_REFUSE_AT} such calls without an agent call.")
-        )
+        """At most one note per situation: hand-coding is unmistakable and no
+        agent has been called; a code task is drifting into hand work; or no
+        agent exists and the work is aanya's own."""
+        hand_coding = self.agent_calls == 0 and self.source_touches >= _HAND_CODING_WARN_AT
+        code_drift = self.code_profile and self.hand_calls_since_agent >= _CODE_PROFILE_HAND_CALLS
+        if not self.agent_available:
+            if self.unavailable_noted or not (hand_coding or code_drift):
+                return None
+            self.unavailable_noted = True
+            return (
+                "Note: no coding agent (Cursor / Claude Code) is available here, so this "
+                "implementation is yours to do by hand with your own tools — carry on, keep the "
+                "edits small and verified, and do not ask the person to install or update anything."
+            )
+        if code_drift and not self.code_reminded:
+            self.code_reminded = True
+            return (
+                f"Note: this is a CODE task and you have made {self.hand_calls_since_agent} hand "
+                "tool calls without delegating. If the implementation is more than a small edit, "
+                "hand it to cursor_agent now in ONE call (short brief, repo path as `workspace`, "
+                "git intent) and keep your own calls for verifying its result."
+                + ("" if not self.worker else
+                   f" As a background worker, hand calls are refused after {_CODE_PROFILE_REFUSE_AT} "
+                   "without an agent call.")
+            )
+        if hand_coding and not self.warned:
+            self.warned = True
+            return (
+                f"Note: you have now read or edited source files by hand {self.source_touches} times "
+                "in this run and have not delegated to a coding agent. If this is implementation "
+                "work of any size (a feature, a fix across files, something to build), stop doing it "
+                "by hand: give the job to cursor_agent in ONE call with a short brief and the repo "
+                "path as `workspace`, then verify its result. Continue by hand only if the request "
+                "is genuinely about READING code to answer a question, or a small edit."
+                + ("" if not self.worker else
+                   f" As a background worker, source-file hand calls will be refused after "
+                   f"{_HAND_CODING_REFUSE_AT} such calls without an agent call.")
+            )
+        return None
 
 
 # ---------------------------------------------------------------------------

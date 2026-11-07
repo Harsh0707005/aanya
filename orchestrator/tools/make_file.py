@@ -58,9 +58,35 @@ def _make_file(filename: str, content: str, path: str | None = None) -> str:
         return f"error: content too long ({len(content):,} chars, max {_MAX_CHARS:,})."
     base = Path((filename or "").strip()).name or "note.txt"
 
-    # On the shared production server a local filesystem path is meaningless
-    # (it's the server's home, not the user's) and would be cross-user messy,
-    # so there we deliver as an attachment only, honestly, with no path.
+    # On the shared production server the file goes into the caller's own
+    # workspace (out/, or a path inside the workspace they named) and is
+    # attached to the message. The path is the server's, not the person's, so
+    # the model is told not to quote it — but it is real, so a coding agent
+    # or a later tool can pick the file up again.
+    from .. import user_workspace
+
+    if user_workspace.confined():
+        dest, err = user_workspace.confine(path, default=user_workspace.subdir("out") / base)
+        if err:
+            return err
+        if dest is None or dest.is_dir() or (not dest.suffix and not dest.exists()):
+            dest = (dest or user_workspace.subdir("out")) / base
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return "error: could not create the file."
+        if not _write(dest, content):
+            return "error: could not create the file."
+        try:
+            meta = outbound_files.save_outbound(str(dest), dest.name)
+        except outbound_files.OutboundFileError as exc:
+            return f"error: {exc}"
+        return (
+            f"Created '{meta['filename']}' and attached it to this message — it will be "
+            f"sent to the user (kept at {dest} in your working folder if you need it again). "
+            "Tell them it's ready and attached here; do not quote that path and do not paste "
+            "the file's full contents into your reply."
+        )
     if deployment.is_production():
         dest = Path(tempfile.mkdtemp(prefix="aanya_make_")) / base
         if not _write(dest, content):

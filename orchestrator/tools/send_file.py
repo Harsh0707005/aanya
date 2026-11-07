@@ -16,8 +16,13 @@ def _send_file(path: str, caption: str = "") -> str:
     path = (path or "").strip()
     if not path:
         return "error: 'path' is required — the file must already exist on disk."
+    from .. import user_workspace
+
+    resolved, err = user_workspace.confine(path)
+    if err:
+        return err
     try:
-        meta = outbound_files.save_outbound(path)
+        meta = outbound_files.save_outbound(str(resolved))
     except outbound_files.OutboundFileError as exc:
         return f"error: {exc}"
     except Exception as exc:  # noqa: BLE001 — never let a bad path crash the run

@@ -351,9 +351,45 @@ ensure_cursor_cli() {
     log "Cursor CLI ready: $(/usr/local/bin/agent --version 2>/dev/null || /usr/local/bin/cursor-agent --version 2>/dev/null || echo "$bin")"
 }
 
+# The coding agents run ON this server for every signed-in person, each inside
+# a bubblewrap sandbox that sees only that person's own workspace folder
+# (orchestrator/agent_sandbox.py). Without bwrap a non-owner's coding request
+# fails closed. Ubuntu 24.04 restricts unprivileged user namespaces, so the
+# stock per-binary AppArmor exception for /usr/bin/bwrap is installed too
+# (the same profile Ubuntu ships with newer apparmor packages).
+ensure_sandbox() {
+  if ! command -v bwrap >/dev/null 2>&1; then
+    log "Installing bubblewrap (per-user sandbox for the coding agents)..."
+    apt-get install -y bubblewrap
+  fi
+  if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] \
+     && [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == "1" ]] \
+     && [[ ! -f /etc/apparmor.d/bwrap ]] && [[ ! -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
+    log "Allowing /usr/bin/bwrap to create user namespaces (AppArmor exception)..."
+    cat > /etc/apparmor.d/bwrap <<'APPARMOR'
+abi <abi/4.0>,
+include <tunables/global>
+
+# Ubuntu restricts unprivileged user namespaces; this per-binary exception
+# lets bubblewrap sandbox each person's coding agent in its own namespace.
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+APPARMOR
+    apparmor_parser -r /etc/apparmor.d/bwrap || warn "apparmor_parser failed — sandboxed coding agents will not start until this profile loads."
+  fi
+  if sudo -u "$APP_USER" -H bwrap --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /bin /bin --proc /proc --dev /dev --unshare-pid -- /bin/true 2>/dev/null; then
+    log "Sandbox ready: bwrap runs as $APP_USER."
+  else
+    warn "bwrap could not start a sandbox as $APP_USER — non-owner coding-agent calls will fail closed until it can."
+  fi
+}
+
 ensure_nodejs
 ensure_claude_code
 ensure_cursor_cli
+ensure_sandbox
 # Make sure the just-linked bins are visible to subsequent steps in THIS shell.
 export PATH="/usr/local/bin:/home/$APP_USER/.local/bin:$PATH"
 log "Coding-agent CLIs installed (claude, cursor-agent/agent/cursor)."

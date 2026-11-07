@@ -482,47 +482,49 @@ def test_no_device_refusal_wording_unchanged():
     assert calls == []
 
 
-def test_coding_agent_routes_to_a_coding_capable_device_with_a_long_budget(monkeypatch):
-    """cursor_agent (family='coding', runs_on='either') routes to a ws device
-    advertising family:coding, and the device-link call carries the long coding
-    budget — not the 60s generic default — so a multi-minute build isn't cut."""
+def test_coding_agents_stay_on_the_brain_even_when_a_device_could_carry_them(monkeypatch):
+    """cursor_agent / claude_code are runs_on='server': they run where the
+    brain runs (the owner's Mac in dev, the server in production), never over
+    the device link — even when the connected app still advertises
+    family:coding (an older build). The link is never called."""
     from orchestrator import device_link
     from orchestrator.tools.registry import _REGISTRY
 
-    assert _REGISTRY["cursor_agent"].family == "coding"
-    assert _REGISTRY["cursor_agent"].runs_on == "either"
-
-    # The one-time "use Cursor on your Mac?" consent card is covered by
-    # test_agent_permissions; disable it here to isolate routing.
-    monkeypatch.setenv("AANYA_AGENT_PERMISSION", "0")
+    for name in ("cursor_agent", "claude_code"):
+        assert _REGISTRY[name].family == "coding"
+        assert _REGISTRY[name].runs_on == "server"
     global_registry.register(
         USER, "ws-coding", 0, "WS Mac",
-        transport="ws", capabilities=["family:coding"], platform="darwin",
+        transport="ws", capabilities=["family:coding", "run_shell"], platform="darwin",
     )
-    seen = {}
-
-    def fake_call(user_id, device_id, tool, args=None, timeout_s=60.0):
-        seen.update(device_id=device_id, tool=tool, timeout_s=timeout_s)
-        return {"ok": True, "payload": {"text": "edited the file"}}
-
-    monkeypatch.setattr(device_link.hub, "call", fake_call)
-    out = execute("cursor_agent", {"prompt": "add a hindi option"})
-    assert out == "edited the file"
-    assert seen["device_id"] == "ws-coding" and seen["tool"] == "cursor_agent"
-    assert seen["timeout_s"] == device_routing._CODING_TIMEOUT_S  # minutes, not 60s
+    called = []
+    monkeypatch.setattr(device_link.hub, "call", lambda *a, **k: called.append(a) or {"ok": True, "payload": {"text": "x"}})
+    for name in ("cursor_agent", "claude_code"):
+        route = device_routing.plan_route(_REGISTRY[name], user_id=USER)
+        assert route.mode == "local", name
+    # and with NO device at all a server tool is still local — no refusal
+    global_registry.unregister(USER, "ws-coding")
+    assert device_routing.plan_route(_REGISTRY["cursor_agent"], user_id=USER).mode == "local"
+    assert called == []
 
 
-def test_coding_agent_without_a_coding_device_refuses_not_runs_on_server(monkeypatch):
-    """A device that advertises only shell cannot carry a coding agent; it
-    refuses loudly and never runs cursor-agent on the server."""
-    monkeypatch.setenv("AANYA_AGENT_PERMISSION", "0")
-    global_registry.register(
-        USER, "ws-shell", 0, "WS Mac",
-        transport="ws", capabilities=["run_shell"], platform="darwin",
-    )
-    out = execute("claude_code", {"prompt": "x"})
-    assert out.startswith("error:") and "Nothing was run on the server" in out
-    assert "does not advertise support for it" in out
+def test_file_transfer_tools_route_to_the_device_as_fetch_file_and_save_file():
+    """fetch_from_device / save_to_device are device tools carried by the
+    fetch_file / save_file capabilities, and wire_call renames them."""
+    from orchestrator.tools.registry import _REGISTRY
+
+    assert _REGISTRY["fetch_from_device"].runs_on == "device"
+    assert _REGISTRY["save_to_device"].runs_on == "device"
+    assert device_routing.wire_call("fetch_from_device", {"path": "~/a.pdf"}) == ("fetch_file", {"path": "~/a.pdf"})
+    assert device_routing.wire_call("save_to_device", {"path": "/w/out/a.pdf"})[0] == "save_file"
+    global_registry.register(USER, "ws-files", 0, "WS Mac", transport="ws",
+                             capabilities=["run_shell", "fetch_file", "save_file"], platform="darwin")
+    assert device_routing.plan_route(_REGISTRY["fetch_from_device"], user_id=USER).mode == "device"
+    global_registry.unregister(USER, "ws-files")
+    global_registry.register(USER, "ws-old", 0, "Old app", transport="ws", capabilities=["run_shell"], platform="darwin")
+    route = device_routing.plan_route(_REGISTRY["fetch_from_device"], user_id=USER)
+    assert route.mode == "refuse" and "does not advertise support" in route.message
+    assert "install" not in route.message.lower() or "don't ask" in route.message.lower()
 
 
 def test_device_prompt_block_adds_linux_notes(monkeypatch):

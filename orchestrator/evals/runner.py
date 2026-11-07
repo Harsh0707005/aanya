@@ -64,6 +64,11 @@ def load_scenarios(only: str | None = None) -> list[dict]:
 def _env_for_eval() -> None:
     os.environ.setdefault("AANYA_NO_LEARN", "1")        # nothing learned from evals
     os.environ.setdefault("AANYA_SUPERVISOR", "0")      # no missions spawned behind a run
+    # The one-time "allow Cursor / Claude Code on your Mac" card is a UI step
+    # with nobody to answer it here; the agents themselves are stubbed or
+    # blocked by the sandbox, so the card would only hide whether the model
+    # chose to delegate.
+    os.environ.setdefault("AANYA_AGENT_PERMISSION", "0")
     os.environ.setdefault("AANYA_MEMORY_HYGIENE", "0")
 
 

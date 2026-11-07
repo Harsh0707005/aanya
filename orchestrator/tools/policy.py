@@ -6,11 +6,14 @@ everything and changes nothing.
 In `production` the server is SHARED. Most tools are fine for any signed-in
 user, but a few act on the SERVER ITSELF — its filesystem, its processes, its
 code — and would let one user read another's (or the platform's) secrets or
-modify the running service. A shell tool is the obvious one, but so is
-`read_file` (`/opt/aanya/.env` holds every API key). The coding agents
-(`cursor_agent`/`claude_code`) are NOT in this bucket — like a shell, they
-run on the USER'S own Mac via the device link, never on the server (DEVICE
-class, below). So in production every tool belongs to exactly one class:
+modify the running service. A shell tool is the obvious one; so would be an
+unconfined `read_file` (`/opt/aanya/.env` holds every API key). The coding
+agents (`cursor_agent`/`claude_code`) and the file tools (`read_file`,
+`send_file`, `make_file`) ARE allowed for every user, because they are
+confined: each person has a workspace folder of their own on the server
+(user_workspace.py), the file tools refuse any path outside it, and the
+agents run in a sandbox that can see nothing else (agent_sandbox.py). So in
+production every tool belongs to exactly one class:
 
   PLATFORM      runs on the server for any user; touches only that user's own
                 scoped data or public services (memory, schedules, tasks,
@@ -52,9 +55,14 @@ _PLATFORM = {
     "remember", "search_memory", "update_memory", "forget", "site_note", "app_note", "query_actions",
     # a WhatsApp user saving their own name/email during onboarding
     "whatsapp_contact",
-    # create a note/doc from content the model writes, attached to send to the
-    # user (safe: only writes to the per-user outbound store, no arbitrary path)
-    "make_file",
+    # files: confined to the caller's own workspace folder for a non-owner
+    # (user_workspace.confine inside each handler), attached via the per-user
+    # outbound store
+    "make_file", "read_file", "send_file",
+    # the coding agents: run on the server, in the caller's workspace, sandboxed
+    "cursor_agent", "claude_code",
+    # bring a file over from / write a file onto the person's own computer
+    "fetch_from_device", "save_to_device",
     # read-only shared know-how (orchestrator/global_memory), the same for everyone
     "global_knowledge",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped
@@ -84,10 +92,9 @@ _CREDENTIALED = {
 # Device-class tools are discovered from Tool.runs_on ("device" / "either"),
 # not listed here, so a new Mac tool needs no edit in this file.
 _OWNER_ONLY = {
-    # the server's own filesystem / processes / code
-    "read_file", "send_file", "word_count_file", "audio_transcribe", "meetings",
-    # cursor_agent / claude_code are NOT here: they are DEVICE-class (runs_on=
-    # "either", family="coding") and route to the user's own Mac, never the server.
+    # the server's own filesystem / processes / code (read_file / send_file /
+    # the coding agents are PLATFORM: confined per user, see above)
+    "word_count_file", "audio_transcribe", "meetings",
     "create_tool", "manage_projects", "manage_watchers",
     # unmetered platform spend / heavy compute
     "image_harvester", "instagram_profiles", "captcha_solve", "whatsapp_tone_analysis",

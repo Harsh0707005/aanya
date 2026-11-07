@@ -42,42 +42,70 @@ def test_owner_is_unrestricted_in_production(prod):
 
 def test_non_owner_cannot_run_server_filesystem_or_code_tools(prod):
     with _as(OTHER):
-        # These act on the SERVER itself — owner-only. (cursor_agent/claude_code
-        # are NOT here: they route to the user's own Mac — see the coding test below.)
-        for name in ("read_file", "create_tool", "send_file",
-                     "manage_watchers", "meetings", "word_count_file"):
+        # These act on the SERVER itself — owner-only. (read_file / send_file and
+        # the coding agents are NOT here: they are confined to the caller's own
+        # workspace folder instead — see the tests below.)
+        for name in ("create_tool", "manage_watchers", "meetings", "word_count_file"):
             msg = policy.refusal(registry._REGISTRY[name], {})
             assert msg and msg.startswith("error:") and "Nothing was run" in msg, name
-        # and through the registry, the handler is never reached
-        out = registry.execute("read_file", {"path": "/etc/hosts"})
+        out = registry.execute("create_tool", {"name": "x", "description": "y", "specification": "z",
+                                               "example_requests": ["q"]})
         assert out.startswith("error:") and "shared aanya server" in out
 
 
-def test_coding_agents_run_on_the_users_mac_not_the_server(prod, monkeypatch):
-    """cursor_agent/claude_code are DEVICE-class: a non-owner's coding request
-    routes to THEIR Mac via the device link (like run_shell), never the shared
-    server, and they are not hidden from the model or blanket-refused as
-    owner-only."""
-    from orchestrator import device_routing
+def test_non_owner_file_tools_are_confined_to_their_workspace(prod, tmp_path, monkeypatch):
+    """read_file / send_file are allowed for everyone but a non-owner's path
+    must lie inside THEIR workspace: /etc/hosts (or the server's .env) is
+    refused with a message naming where their files live; a file inside the
+    workspace reads fine."""
+    from orchestrator import credentials, user_workspace
 
+    monkeypatch.setattr(credentials, "_aanya_root", lambda: tmp_path)
+    with _as(OTHER):
+        assert policy.classify(registry._REGISTRY["read_file"]) == policy.PLATFORM
+        assert policy.refusal(registry._REGISTRY["read_file"], {}) is None
+        out = registry.execute("read_file", {"path": "/etc/hosts"})
+        assert out.startswith("error:") and "outside your workspace" in out
+        out = registry.execute("read_file", {"path": "/opt/aanya/.env"})
+        assert out.startswith("error:") and "outside your workspace" in out
+        ws = user_workspace.root()
+        assert ws == tmp_path / "users" / str(OTHER) / "workspace"
+        (ws / "out" / "note.txt").write_text("hello from the workspace")
+        assert registry.execute("read_file", {"path": "out/note.txt"}) == "hello from the workspace"
+        assert registry.execute("read_file", {"path": str(ws / "out" / "note.txt")}) == "hello from the workspace"
+
+
+def test_coding_agents_run_on_the_server_in_the_users_workspace(prod, monkeypatch, tmp_path):
+    """cursor_agent/claude_code are PLATFORM: they run on the server for any
+    user (not routed to their Mac, not owner-only, not hidden), inside that
+    user's workspace and sandbox. With no sandbox available the call fails
+    closed for a non-owner — nothing runs unconfined."""
+    from orchestrator import agent_sandbox, credentials, device_routing
+
+    monkeypatch.setattr(credentials, "_aanya_root", lambda: tmp_path)
     monkeypatch.setattr(device_routing, "brain_is_remote", lambda: True)
+    monkeypatch.setattr(agent_sandbox, "available", lambda: False)
     with _as(OTHER):
         for name in ("cursor_agent", "claude_code"):
             tool = registry._REGISTRY[name]
-            assert policy.classify(tool) == policy.DEVICE, name
-            # policy.refusal does not block a device tool — routing handles it.
+            assert tool.runs_on == "server", name
+            assert policy.classify(tool) == policy.PLATFORM, name
             assert policy.refusal(tool, {}) is None, name
-            # offered to the model, not hidden.
             assert name not in policy.hidden_tools([tool]), name
-            # with no Mac connected it refuses loudly (never runs on the server).
+            # a server tool is never routed to a device
             route = device_routing.plan_route(tool, user_id=OTHER)
-            assert route.mode == "refuse" and "no device is connected" in route.message, name
+            assert route.mode == "local", name
+            out = registry.execute(name, {"prompt": "make a site"})
+            assert out.startswith("error:") and "sandbox" in out and "install" in out, out
 
 
 def test_non_owner_tool_list_hides_owner_only_tools(prod):
     with _as(OTHER):
         hidden = policy.hidden_tools(list(registry._REGISTRY.values()))
-    assert {"read_file", "create_tool"} <= hidden
+    assert "create_tool" in hidden
+    # confined, not hidden: a non-owner reads and sends files inside their workspace
+    assert "read_file" not in hidden and "send_file" not in hidden
+    assert "cursor_agent" not in hidden and "claude_code" not in hidden
     # coding agents are device tools now — offered, not hidden.
     assert "cursor_agent" not in hidden and "claude_code" not in hidden
     assert "web_search" not in hidden and "remember" not in hidden and "run_shell" not in hidden

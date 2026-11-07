@@ -100,13 +100,29 @@ def save_upload(data: bytes, filename: str, content_type: str = "") -> dict:
     file_access.record_owner(upload_id)
 
     ct = _guess_content_type(safe, content_type)
-    return {
+    meta = {
         "id": upload_id,
         "filename": safe,
         "content_type": ct,
         "size": len(data),
         "path": str(dest),
     }
+    # On the shared server the person's workspace is where their tools and
+    # coding agents look, so the upload is placed there too (a hard link:
+    # one copy on disk), under its own name.
+    try:
+        from . import user_workspace
+
+        if user_workspace.confined():
+            ws = user_workspace.unique_destination(user_workspace.subdir("files"), safe)
+            try:
+                os.link(dest, ws)
+            except OSError:
+                ws.write_bytes(data)
+            meta["workspace_path"] = str(ws)
+    except Exception:  # noqa: BLE001 — the upload itself succeeded
+        pass
+    return meta
 
 
 def _resolve_upload_path(path: str) -> Path | None:
@@ -316,6 +332,9 @@ def augment_query(text: str, attachments: list[dict] | None) -> str:
             continue
         filename = meta.get("filename") or meta.get("name") or "attachment"
         body = _attachment_body(meta)
+        ws_path = str(meta.get("workspace_path") or "").strip()
+        if ws_path:
+            body = f"(saved in your working folder at {ws_path} — use that path with your tools)\n" + body
         blocks.append(format_attachment_block(filename, body))
 
     if not blocks:

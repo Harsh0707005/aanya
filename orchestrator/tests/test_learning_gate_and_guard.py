@@ -55,10 +55,18 @@ def test_watcher_source_is_repeating_and_task_is_not():
 
 
 # ---------------------------------------------------------------- hand-coding guard
-def test_code_profile_refuses_hand_calls_past_budget_and_resets_after_agent():
-    g = core._HandWorkGuard("code", worker=True)
+def test_code_profile_reminds_then_refuses_workers_and_resets_after_agent():
+    g = core._HandWorkGuard("code", worker=True, agent_available=True)
     shell = _Call("run_shell", {"command": "git status"})
     for _ in range(core._CODE_PROFILE_HAND_CALLS):
+        assert g.check(shell) is None
+        g.note(shell)
+    # past the allowance: a reminder (once), still allowed
+    assert g.check(shell) is None
+    note = g.warning()
+    assert note and "CODE task" in note and "cursor_agent" in note
+    assert g.warning() is None
+    for _ in range(core._CODE_PROFILE_REFUSE_AT - core._CODE_PROFILE_HAND_CALLS):
         assert g.check(shell) is None
         g.note(shell)
     refused = g.check(shell)
@@ -68,6 +76,31 @@ def test_code_profile_refuses_hand_calls_past_budget_and_resets_after_agent():
     assert g.check(agent) is None
     g.note(agent)
     assert g.check(shell) is None
+
+
+def test_code_profile_never_refuses_the_user_facing_loop():
+    g = core._HandWorkGuard("code", worker=False, agent_available=True)
+    shell = _Call("run_shell", {"command": "git status"})
+    for _ in range(core._CODE_PROFILE_REFUSE_AT + 5):
+        assert g.check(shell) is None
+        g.note(shell)
+    note = g.warning()
+    assert note and "CODE task" in note and "refused" not in note
+
+
+def test_no_coding_agent_available_means_no_refusal_and_one_note():
+    """The complaint that motivated this: a person without Cursor/Claude Code
+    asked for a document and was told to install one. With no agent available
+    nothing is ever refused, and the one note says the work is aanya's own."""
+    g = core._HandWorkGuard("code", worker=True, agent_available=False)
+    read = _Call("run_shell", {"command": "cat orchestrator/core.py"})
+    for _ in range(core._CODE_PROFILE_REFUSE_AT + 10):
+        assert g.check(read) is None
+        g.note(read)
+    note = g.warning()
+    assert note and "no coding agent" in note.lower() and "install" in note
+    assert "refused" not in note.lower()
+    assert g.warning() is None
 
 
 def test_backstop_warns_then_refuses_workers_only():
@@ -99,9 +132,10 @@ def test_source_touch_detection_is_about_code_files_not_any_shell():
 
 
 def test_run_loop_with_code_profile_refuses_then_delegates(monkeypatch):
-    """A code-profile worker that hand-reads past the allowance gets refused
-    results, and a cursor_agent call still goes through."""
+    """A code-profile worker that hand-reads past the refusal point gets
+    refused results, and a cursor_agent call still goes through."""
     monkeypatch.setenv("AANYA_NO_LEARN", "1")
+    monkeypatch.setattr(core, "coding_agent_available", lambda: True)
     calls_made = []
 
     def fake_execute(name, arguments, cancel_event=None):
@@ -109,7 +143,7 @@ def test_run_loop_with_code_profile_refuses_then_delegates(monkeypatch):
         return f"ok {name}"
 
     monkeypatch.setattr(core, "execute", fake_execute)
-    n = core._CODE_PROFILE_HAND_CALLS
+    n = core._CODE_PROFILE_REFUSE_AT
 
     class Provider:
         def __init__(self):

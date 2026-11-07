@@ -28,7 +28,7 @@
     "test:device-link": "node scripts/test-device-link.js",
     "test:learn-mode": "node scripts/test-learn-mode.js",
     "test:device-tools": "node scripts/test-device-tools.js",
-    "test:device-coding": "node scripts/test-device-coding.js",
+    "test:device-coding": "node scripts/test-device-coding.js && node scripts/test-device-files.js",
     "test:windows-support": "node scripts/test-windows-support.js",
     "test:win-desktop": "node scripts/test-win-desktop.js",
     "test:win-sign": "node scripts/test-win-sign.js",

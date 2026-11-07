@@ -99,6 +99,10 @@ DEVICE_EXECUTORS: dict[str, str] = {
     "browser_vision": "execute_browser_vision",
     "web_api_probe": "execute_web_api_probe",
     "web_api_call": "execute_web_api_call",
+    # file transfer: bytes come up / go down the link, the brain finishes the
+    # call in the user's workspace (tools/device_files.py)
+    "fetch_from_device": "execute_fetch_from_device",
+    "save_to_device": "execute_save_to_device",
 }
 # Family whose remaining members (the mounted Playwright-MCP tools) all go
 # through the one generic executor.
@@ -205,6 +209,14 @@ def device_can_carry(device: DeviceInfo | object, tool: Tool | object) -> bool:
     if caps:
         if tool_name in caps:
             return True
+        # A brain tool may travel under a different wire name (fetch_from_device
+        # -> fetch_file); the app advertises what it implements, the wire name.
+        try:
+            wire_name = wire_call(tool_name)[0]
+        except Exception:  # noqa: BLE001
+            wire_name = tool_name
+        if wire_name != tool_name and wire_name in caps:
+            return True
         family = (getattr(tool, "family", None) or "").strip()
         return bool(family) and f"family:{family}" in caps
     return bool(getattr(tool, "bridgeable", False))
@@ -228,9 +240,11 @@ def _capability_refusal(tool: Tool | object, device: DeviceInfo | object) -> str
         "connected device does not advertise support for it (the app on their "
         "Mac may be an older version, or the capability is not available "
         "there). Nothing was run on the server. "
-        f"{cap_note} Ask the user to update/restart the aanya desktop app on "
-        "their Mac, or use device_remote(action='run', command=...) for a "
-        "shell equivalent if one exists."
+        f"{cap_note} Do the work another way if one exists (a shell command on "
+        "their Mac via run_shell, or your own tools on this side); only if "
+        "nothing else works, tell the user that part isn't available from "
+        "their app right now — don't ask a non-technical person to install "
+        "or update anything."
     )
 
 
@@ -480,6 +494,8 @@ def wire_call(tool_name: str, args: dict | None = None) -> tuple[str, dict]:
     call: ``(wire_tool_name, wire_args)``.
 
       desktop_control     -> local_tool    {name: desktop_control, arguments: args}
+      fetch_from_device   -> fetch_file    {path, inline_limit}
+      save_to_device      -> save_file     {file_id, filename, destination}
       browser_connect     -> browser_ensure {relaunch?}
       browser_<playwright> -> browser_mcp   {name: <tool>, arguments: args}
       anything else       -> unchanged (run_shell, terminal, screen_capture,
@@ -489,6 +505,10 @@ def wire_call(tool_name: str, args: dict | None = None) -> tuple[str, dict]:
     a = dict(args or {})
     if tool_name == "desktop_control":
         return "local_tool", {"name": "desktop_control", "arguments": a}
+    if tool_name == "fetch_from_device":
+        return "fetch_file", a
+    if tool_name == "save_to_device":
+        return "save_file", a
     if tool_name == "browser_connect":
         return "browser_ensure", ({"relaunch": True} if a.get("relaunch") else {})
     if tool_name.startswith("browser_") and tool_name not in _NOT_PLAYWRIGHT and tool_name not in {
