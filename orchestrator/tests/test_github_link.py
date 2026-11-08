@@ -1,6 +1,6 @@
-"""Per-user GitHub access (github_link) and the git_repo tool.
+"""Per-user GitHub access (github_link, through Composio) and the git_repo tool.
 
-The vault is replaced by an in-memory dict and GitHub by small fakes; git
+Composio is replaced by a small in-memory fake and GitHub's API by stubs; git
 itself is real, against a bare repository in a temp dir standing in for
 github.com.
 """
@@ -10,55 +10,86 @@ import json
 import subprocess
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 
-from orchestrator import credentials, github_link, user_scope, user_workspace
+from orchestrator import composio_link, github_link, user_scope, user_workspace
 from orchestrator.tools import git_repo
 
 OTHER = uuid.uuid4()
-MASTER = "test-master-token"
+
+
+class FakeComposio:
+    """Just enough of composio_link for github_link: per-user connected
+    accounts, the token behind each, and connect/disconnect."""
+
+    def __init__(self):
+        self.accounts: dict[str, list[dict]] = {}      # composio user id -> [{id, name, status}]
+        self.tokens: dict[str, str] = {}                # account id -> access token
+        self.connects: list[str] = []
+        self.removed: list[str] = []
+
+    def uid(self, user_id=None):
+        return str(user_id if user_id is not None else user_scope.effective_user_id())
+
+    def connect_github(self, user_id, token, name="GitHub", status="connected"):
+        acc_id = f"ca_{len(self.tokens) + 1}"
+        self.accounts.setdefault(self.uid(user_id), []).append({"id": acc_id, "name": name, "status": status})
+        self.tokens[acc_id] = token
+        return acc_id
+
+    # --- what composio_link exposes -------------------------------------
+    def _accounts(self, user_id=None):
+        rows = self.accounts.get(self.uid(user_id), [])
+        return {"github": list(rows)} if rows else {}
+
+    def client(self):
+        fake = self
+
+        class _Accounts:
+            def get(self, account_id):
+                return SimpleNamespace(state=SimpleNamespace(val=SimpleNamespace(access_token=fake.tokens.get(account_id))))
+
+        return SimpleNamespace(connected_accounts=_Accounts())
+
+    def connect(self, slug, name=None, account_id=None):
+        assert slug == "github"
+        self.connects.append(self.uid())
+        return {"slug": slug, "redirect_url": "https://connect.composio.dev/link/abc123", "name": name or "GitHub",
+                "account_id": "ca_pending"}
+
+    def disconnect(self, slug, account_id=None):
+        rows = self.accounts.pop(self.uid(), [])
+        self.removed += [r["id"] for r in rows]
+        return {"slug": slug, "removed": len(rows)}
 
 
 @pytest.fixture
 def gh(monkeypatch):
-    """Configured OAuth app + an in-memory vault keyed by (user, name)."""
-    monkeypatch.setenv("AANYA_GITHUB_CLIENT_ID", "cid")
-    monkeypatch.setenv("AANYA_GITHUB_CLIENT_SECRET", "csecret")
-    monkeypatch.setenv("AANYA_PUBLIC_URL", "https://aanya.example.test")
-    store: dict[tuple, str] = {}
+    """Composio configured, backed by FakeComposio; GitHub's /user answers for
+    any token as 'maya'."""
+    monkeypatch.setenv("COMPOSIO_API_KEY", "ck_test")
+    fake = FakeComposio()
+    monkeypatch.setattr(composio_link, "composio_user_id", lambda uid=None: fake.uid(uid))
+    monkeypatch.setattr(composio_link, "_accounts", fake._accounts)
+    monkeypatch.setattr(composio_link, "client", fake.client)
+    monkeypatch.setattr(composio_link, "connect", fake.connect)
+    monkeypatch.setattr(composio_link, "disconnect", fake.disconnect)
+    github_link._cache.clear()
 
-    def _uid(user_id):
-        return user_id if user_id is not None else user_scope.effective_user_id()
+    def fake_get(url, **kw):
+        assert kw["headers"]["Authorization"].startswith("Bearer ")
+        if url.endswith("/user"):
+            return _Resp(200, {"login": "maya", "id": 42, "email": None})
+        if url.endswith("/user/emails"):
+            return _Resp(200, [{"email": "maya@example.test", "primary": True, "verified": True}])
+        raise AssertionError(f"unexpected GET {url}")
 
-    monkeypatch.setattr(credentials, "set", lambda name, value, user_id=None: store.__setitem__((_uid(user_id), name), value))
-    monkeypatch.setattr(credentials, "get", lambda name, user_id=None: store.get((_uid(user_id), name)))
-    monkeypatch.setattr(credentials, "delete", lambda name, user_id=None: store.pop((_uid(user_id), name), None) is not None)
-    return store
-
-
-# ------------------------------------------------------------------ state
-def test_state_round_trips_and_rejects_forgery_and_age(gh):
-    st = github_link.make_state(OTHER, now=1000.0)
-    assert github_link.read_state(st, now=1000.0 + 60) == OTHER
-    assert github_link.read_state(st, now=1000.0 + github_link._STATE_TTL_S + 1) is None
-    body, sig = st.split(".")
-    assert github_link.read_state(body + "." + ("0" * len(sig)), now=1000.0) is None
-    assert github_link.read_state("garbage") is None
-    assert github_link.read_state("") is None
+    monkeypatch.setattr(github_link.requests, "get", fake_get)
+    return fake
 
 
-def test_authorize_url_carries_scopes_redirect_and_signed_state(gh):
-    url = github_link.authorize_url(OTHER)
-    assert url.startswith("https://github.com/login/oauth/authorize?")
-    assert "client_id=cid" in url and "scope=repo+read%3Auser+user%3Aemail" in url
-    assert "redirect_uri=https%3A%2F%2Faanya.example.test%2Fgithub%2Fcallback" in url
-    state = url.split("state=")[1].split("&")[0]
-    assert github_link.read_state(state) == OTHER
-
-
-# ------------------------------------------------------------------ routes
 class _Resp:
     def __init__(self, status, payload):
         self.status_code = status
@@ -70,67 +101,63 @@ class _Resp:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
+            exc = github_link.requests.HTTPError(f"HTTP {self.status_code}")
+            exc.response = self
+            raise exc
 
 
-@pytest.fixture
-def client(monkeypatch, gh):
-    monkeypatch.setenv("AANYA_API_TOKEN", MASTER)
-    monkeypatch.delenv("AANYA_DEPLOYMENT", raising=False)
-    from orchestrator import server as srv
-
-    return TestClient(srv.app)
-
-
-def test_callback_exchanges_the_code_and_stores_the_connection(client, gh, monkeypatch):
-    calls = []
-
-    def fake_post(url, **kw):
-        calls.append(("post", url, kw))
-        assert kw["data"]["code"] == "the-code" and kw["data"]["client_secret"] == "csecret"
-        return _Resp(200, {"access_token": "gho_real"})
-
-    def fake_get(url, **kw):
-        calls.append(("get", url, kw))
-        assert kw["headers"]["Authorization"] == "Bearer gho_real"
-        if url.endswith("/user"):
-            return _Resp(200, {"login": "maya", "id": 42, "email": None})
-        return _Resp(200, [{"email": "maya@example.test", "primary": True, "verified": True}])
-
-    monkeypatch.setattr(github_link.requests, "post", fake_post)
-    monkeypatch.setattr(github_link.requests, "get", fake_get)
-
-    state = github_link.make_state(user_scope.OWNER_USER_ID)
-    r = client.get(f"/github/callback?code=the-code&state={state}")
-    assert r.status_code == 200 and "Connected as maya" in r.text
-    assert gh[(user_scope.OWNER_USER_ID, "GITHUB_TOKEN")] == "gho_real"
-    assert gh[(user_scope.OWNER_USER_ID, "GITHUB_LOGIN")] == "maya"
-    assert gh[(user_scope.OWNER_USER_ID, "GITHUB_EMAIL")] == "maya@example.test"
-    # the token never appears in the page
-    assert "gho_real" not in r.text
-
-    r = client.get("/github/status", headers={"Authorization": f"Bearer {MASTER}"})
-    assert r.status_code == 200 and r.json()["connected"] is True and r.json()["login"] == "maya"
-
-    r = client.post("/github/connect", headers={"Authorization": f"Bearer {MASTER}"})
-    assert r.status_code == 200 and r.json()["url"].startswith("https://github.com/login/oauth/authorize?")
-
-    monkeypatch.setattr(github_link.requests, "delete", lambda *a, **k: _Resp(204, {}))
-    r = client.post("/github/disconnect", headers={"Authorization": f"Bearer {MASTER}"})
-    assert r.status_code == 200 and r.json()["disconnected"] is True
-    assert (user_scope.OWNER_USER_ID, "GITHUB_TOKEN") not in gh
+# ------------------------------------------------------------------ connection
+def test_connection_is_read_from_composio_and_cached(gh):
+    assert github_link.status() == {"configured": True, "connected": False, "login": None, "account": None,
+                                    "scopes": github_link.SCOPES}
+    gh.connect_github(user_scope.OWNER_USER_ID, "gho_real", name="Work")
+    st = github_link.status()
+    assert st["connected"] and st["login"] == "maya" and st["account"] == "Work"
+    assert github_link.token() == "gho_real" and github_link.email() == "maya@example.test"
+    # cached: a change in Composio is not seen until the cache is dropped
+    gh.tokens["ca_1"] = "gho_rotated"
+    assert github_link.token() == "gho_real"
+    github_link.forget_cache()
+    assert github_link.token() == "gho_rotated"
 
 
-def test_callback_refuses_bad_state_and_needs_auth_elsewhere(client, gh):
-    assert client.get("/github/callback?code=x&state=forged").status_code == 400
-    assert client.get("/github/status").status_code == 401
-    assert client.post("/github/connect").status_code == 401
+def test_a_not_connected_answer_is_never_cached(gh):
+    assert github_link.connected() is False
+    gh.connect_github(user_scope.OWNER_USER_ID, "gho_new")
+    assert github_link.connected() is True        # seen at once, no five-minute wait
 
 
-def test_connect_route_is_503_when_not_configured(client, monkeypatch):
-    monkeypatch.delenv("AANYA_GITHUB_CLIENT_ID")
-    r = client.post("/github/connect", headers={"Authorization": f"Bearer {MASTER}"})
-    assert r.status_code == 503
+def test_connections_are_per_user(gh):
+    gh.connect_github(OTHER, "gho_other")
+    assert github_link.token() is None
+    with user_scope.acting_as(OTHER):
+        assert github_link.token() == "gho_other"
+    # a pending (unfinished) account is not a connection
+    gh.connect_github(user_scope.OWNER_USER_ID, "gho_pending", status="pending")
+    assert github_link.token() is None
+
+
+def test_a_dead_token_reads_as_not_connected(gh, monkeypatch):
+    gh.connect_github(user_scope.OWNER_USER_ID, "gho_dead")
+    monkeypatch.setattr(github_link.requests, "get", lambda url, **kw: _Resp(401, {"message": "Bad credentials"}))
+    assert github_link.status()["connected"] is False
+    assert github_link._cache == {}
+
+
+def test_connect_link_and_forget_go_through_composio(gh):
+    link = github_link.connect_link()
+    assert link["url"].startswith("https://connect.composio.dev/") and gh.connects == [gh.uid()]
+    gh.connect_github(user_scope.OWNER_USER_ID, "gho_real")
+    assert github_link.connected()
+    assert github_link.forget() is True and gh.removed == ["ca_1"]
+    assert github_link.connected() is False
+
+
+def test_unconfigured_composio_means_no_connection(gh, monkeypatch):
+    monkeypatch.delenv("COMPOSIO_API_KEY")
+    gh.connect_github(user_scope.OWNER_USER_ID, "gho_real")
+    assert github_link.configured() is False and github_link.token() is None
+    assert github_link.status()["configured"] is False
 
 
 # ------------------------------------------------------------------ git_repo
@@ -161,9 +188,7 @@ def workspace(monkeypatch, tmp_path, gh, remote):
     projects = tmp_path / "projects"
     projects.mkdir()
     monkeypatch.setattr(user_workspace, "subdir", lambda name, user_id=None: projects)
-    gh[(user_scope.OWNER_USER_ID, "GITHUB_TOKEN")] = "gho_t"
-    gh[(user_scope.OWNER_USER_ID, "GITHUB_LOGIN")] = "maya"
-    gh[(user_scope.OWNER_USER_ID, "GITHUB_EMAIL")] = "maya@example.test"
+    gh.connect_github(user_scope.OWNER_USER_ID, "gho_t")
     monkeypatch.setattr(git_repo, "_clone_url", lambda full: str(remote))
     # origin is the bare path here, not a github.com URL, so name it as the real one would read
     monkeypatch.setattr(git_repo, "_origin_full_name", lambda rp, tok: "acme/widget")
@@ -237,26 +262,27 @@ def test_repo_actions_need_a_clone(workspace, tmp_path):
     assert git_repo._git_repo("push", path=str(bad)).startswith("error:")
 
 
-def test_confined_user_without_access_is_told_to_ask(monkeypatch, gh, tmp_path):
+def test_confined_user_without_access_is_told_to_ask(monkeypatch, gh):
     monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
-    monkeypatch.setattr(credentials, "_aanya_root", lambda: tmp_path)
     with user_scope.acting_as(OTHER):
         st = json.loads(git_repo._git_repo("status"))
         assert st["configured"] and not st["connected"] and "Ask them" in st["note"]
         assert git_repo._git_repo("clone", repo="acme/widget").startswith("not connected:")
         assert git_repo._git_repo("list_repos").startswith("not connected:")
         link = json.loads(git_repo._git_repo("connect"))
-        assert link["url"].startswith("https://github.com/login/oauth/authorize?")
-        assert github_link.read_state(link["url"].split("state=")[1].split("&")[0]) == OTHER
+        assert link["url"].startswith("https://connect.composio.dev/") and "Connectors tab" in link["next"]
+        assert gh.connects == [str(OTHER)]
         # connected: the tool goes quiet about permission
-        gh[(OTHER, "GITHUB_TOKEN")] = "gho_o"
+        gh.connect_github(OTHER, "gho_o")
         assert json.loads(git_repo._git_repo("status"))["connected"] is True
         assert json.loads(git_repo._git_repo("connect"))["connected"] is True
+        assert json.loads(git_repo._git_repo("disconnect"))["disconnected"] is True
+        assert json.loads(git_repo._git_repo("status"))["connected"] is False
 
 
 def test_unconfigured_server_says_so(monkeypatch, gh):
-    monkeypatch.delenv("AANYA_GITHUB_CLIENT_ID")
-    assert git_repo._git_repo("connect").startswith("error: GitHub access is not configured")
+    monkeypatch.delenv("COMPOSIO_API_KEY")
+    assert git_repo._git_repo("connect").startswith("error: app connections (Composio) are not configured")
     assert json.loads(git_repo._git_repo("status"))["configured"] is False
 
 

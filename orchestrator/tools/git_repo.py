@@ -238,23 +238,25 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
     if action == "status":
         st = github_link.status()
         if not st["configured"]:
-            st["note"] = ("GitHub access is not configured on this aanya; for the owner, git uses this machine's "
-                          "own credentials.")
+            st["note"] = ("App connections (Composio) are not configured on this aanya, so GitHub cannot be "
+                          "connected; for the owner, git uses this machine's own credentials.")
         elif not st["connected"]:
             st["note"] = _ASK_PERMISSION
         return json.dumps(st)
     if action == "connect":
         if not github_link.configured():
-            return "error: GitHub access is not configured on this aanya (AANYA_GITHUB_CLIENT_ID/SECRET are unset)."
+            return "error: app connections (Composio) are not configured on this aanya, so GitHub cannot be connected."
         if tok:
             return json.dumps({"connected": True, "login": github_link.login(), "note": "Already connected."})
-        from .. import user_scope
-
-        url = github_link.authorize_url(user_scope.effective_user_id())
-        return json.dumps({"url": url, "scopes": github_link.SCOPES,
+        try:
+            link = github_link.connect_link()
+        except Exception as exc:  # noqa: BLE001
+            return f"error: could not start the GitHub connection: {getattr(exc, 'message', exc)}"
+        return json.dumps({"url": link["url"], "account": link.get("name"), "scopes": github_link.SCOPES,
                            "next": "Give the person this link only after they agreed; it opens GitHub's own "
-                                   "authorization page (read and push to their repositories). When they say they "
-                                   "have approved it, call git_repo(action='status')."})
+                                   "authorization page (read and push to their repositories) through Composio, the "
+                                   "same as connecting GitHub from the Connectors tab. When they say they have "
+                                   "approved it, call git_repo(action='status')."})
     if action == "disconnect":
         return json.dumps({"disconnected": github_link.forget()})
 

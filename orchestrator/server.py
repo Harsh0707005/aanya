@@ -99,7 +99,6 @@ from .logging_store import (
     update_exchange_trace,
 )
 from .auth import router as auth_router
-from .github_link import router as github_router
 from .admin import router as admin_router
 from .waitlist import router as waitlist_router
 from . import limits as ask_limits
@@ -738,10 +737,6 @@ app.include_router(whatsapp_router, dependencies=[Depends(_require_auth)])
 # concrete resolved user, so each route in auth.py applies its own auth
 # requirement (or none) individually.
 app.include_router(auth_router)
-# Per-user GitHub access (github_link.py): /github/callback is reached by the
-# browser straight from GitHub with no bearer token, so this router applies its
-# own auth per route too.
-app.include_router(github_router)
 # Admin user-approval endpoints — admin.py applies its own per-route auth
 # (owner/master token OR an is_admin session).
 app.include_router(admin_router)
