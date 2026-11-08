@@ -1636,7 +1636,11 @@ function registerIpc() {
         return { supported: true, show: !!userKey, reason: 'requested', resume: false, userKey, interests: entry ? entry.interests || [] : [] };
       }
       const result = onboardingState.decide({ userKey, state });
-      if (result.show) onboardingState.saveState(userDataPath(), result.nextState);
+      // Always save: the file then also says why setup did or did not show at
+      // the last launch (user key, reason, app version) — the one thing a
+      // "it showed again" report needs.
+      onboardingState.saveState(userDataPath(), onboardingState.withDecision(result.show ? result.nextState : state,
+        { userKey, show: result.show, reason: result.reason, version: app.getVersion() }));
       interests = result.interests || [];
       console.error(`[onboarding] user=${userKey || 'none'} show=${result.show} reason=${result.reason}`);
       return { supported: true, show: result.show, reason: result.reason, resume: result.resume, userKey, interests };

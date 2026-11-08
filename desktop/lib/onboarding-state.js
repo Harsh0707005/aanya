@@ -67,10 +67,17 @@ function loadState(userDataDir) {
         interests: Array.isArray(v.interests) ? v.interests.filter((x) => typeof x === 'string') : [],
       };
     }
-    return { schema: SCHEMA, users: clean };
+    const last = parsed.lastDecision && typeof parsed.lastDecision === 'object' ? parsed.lastDecision : null;
+    return last ? { schema: SCHEMA, users: clean, lastDecision: last } : { schema: SCHEMA, users: clean };
   } catch {
     return emptyState();
   }
+}
+
+/** The state with a note of the latest launch decision (never changes who was shown what). */
+function withDecision(state, { userKey, show, reason, version } = {}) {
+  const base = state && typeof state === 'object' && state.users ? state : emptyState();
+  return { ...base, lastDecision: { at: new Date().toISOString(), userKey: userKey || null, show: !!show, reason: reason || null, version: version || null } };
 }
 
 function saveState(userDataDir, state) {
@@ -177,6 +184,7 @@ module.exports = {
   saveState,
   userKeyFor,
   decide,
+  withDecision,
   markOutcome,
   reset,
 };

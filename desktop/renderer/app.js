@@ -1556,12 +1556,12 @@
       return false; // never let the tour break a launch
     }
     if (!payload || !payload.show) return false;
-    return wtShow({
-      version: payload.version,
-      title: payload.title,
-      steps: payload.steps,
-      source: payload.reason,
-    });
+    // An update used to open the full tour over the app, which read as
+    // "set-up again" every time a version with a tour landed. Now it is one
+    // line; the tour itself waits in the aanya menu (what's new). Main has
+    // already recorded this version as seen, so the line shows once.
+    toast(`Updated to ${payload.version || 'a new version'}. What's new is in the aanya menu.`);
+    return false;
   }
 
   /** The "user asked for it" path — the aanya menu's what's new item. */
