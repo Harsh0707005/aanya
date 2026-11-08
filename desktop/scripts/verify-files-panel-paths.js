@@ -163,6 +163,29 @@ async function main() {
   check('pdf: toolbar offers Open but not Save (it is already on disk)', s.openEx >= 1 && s.save === 0, JSON.stringify({ open: s.openEx, save: s.save }));
   log(`pdf page canvas ${s.pdfW}x${s.pdfH} (ink ${Number(s.pdfInk).toFixed(4)}) inside a view ${s.viewH}px tall`);
   await shot('03-pdf.png');
+  // zoom: shape kept, anchored, pannable, re-rendered sharp; fit returns
+  const zoomSnap = () => cdp.evaluate(() => {
+    const pane = document.getElementById('files-pane');
+    const view = pane.querySelector('.fv-view');
+    const c = pane.querySelector('canvas.fv-page');
+    const r = c.getBoundingClientRect();
+    const fit = pane.querySelector('[data-act="zoomfit"] span');
+    return { cssW: Math.round(r.width), cssH: Math.round(r.height), bmpW: c.width, bmpH: c.height,
+      cssRatio: r.width / r.height, bmpRatio: c.width / c.height, dpr: window.devicePixelRatio,
+      scrollW: view.scrollWidth, clientW: view.clientWidth, pannable: view.classList.contains('is-pannable'), label: fit ? fit.textContent : '' };
+  });
+  const z0 = await zoomSnap();
+  await cdp.evaluate(() => { document.querySelector('#files-pane [data-act="zoomin"]').click(); document.querySelector('#files-pane [data-act="zoomin"]').click(); });
+  await new Promise((r) => setTimeout(r, 600));
+  const z1 = await zoomSnap();
+  check('pdf zoom: 156% label, page wider than the pane and pannable', z1.label === '156%' && z1.scrollW > z1.clientW + 20 && z1.pannable, JSON.stringify(z1));
+  check('pdf zoom: the page keeps its shape (no squeeze)', Math.abs(z1.cssRatio - z0.cssRatio) < 0.02 && Math.abs(z1.bmpRatio - z1.cssRatio) < 0.02, JSON.stringify({ before: z0.cssRatio.toFixed(3), after: z1.cssRatio.toFixed(3), bitmap: z1.bmpRatio.toFixed(3) }));
+  check('pdf zoom: re-rendered sharp at the new size (bitmap grew with the css size)', Math.abs(z1.bmpW - Math.round(z1.cssW * z1.dpr)) <= 2 * z1.dpr && z1.bmpW > z0.bmpW, JSON.stringify({ bmpW: z1.bmpW, cssW: z1.cssW, dpr: z1.dpr, before: z0.bmpW }));
+  await shot('03b-pdf-zoomed.png');
+  await cdp.evaluate(() => document.querySelector('#files-pane [data-act="zoomfit"]').click());
+  await new Promise((r) => setTimeout(r, 600));
+  const z2 = await zoomSnap();
+  check('pdf zoom: Fit width returns to the pane width', z2.label === 'Fit width' && z2.scrollW <= z2.clientW + 2 && Math.abs(z2.cssW - z0.cssW) <= 2, JSON.stringify({ label: z2.label, cssW: z2.cssW, before: z0.cssW }));
 
   // ── 4. missing ──
   await openPath(missingPath);

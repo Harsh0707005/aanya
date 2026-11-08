@@ -690,6 +690,9 @@
   async function renderPdfInto(tab, rt, view, pages) {
     const token = (rt.pdfToken = (rt.pdfToken || 0) + 1);
     const stale = () => rt.pdfToken !== token || !view.isConnected;
+    rt.pdfView = view;
+    rt.pdfPagesEl = pages;
+    wirePdfGestures(tab, rt, view, pages);
     try {
       const pdfjs = await ensurePdfJs();
       if (stale()) return;
@@ -700,27 +703,39 @@
         if (sub && activeTab() && activeTab().key === tab.key) sub.textContent = metaLine(tab, rt, rt.info);
       }
       if (stale()) return;
+      const zoom = rt.ui.zoom || 1;
       const avail = Math.max(120, view.clientWidth - PDF_PAD * 2);
       const dpr = Math.min(3, window.devicePixelRatio || 1);
-      pages.replaceChildren();
+      const keepLeft = view.scrollLeft;
+      const keepTop = view.scrollTop;
+      const frag = document.createDocumentFragment();
       for (let n = 1; n <= rt.pdfDoc.numPages; n++) {
         const page = await rt.pdfDoc.getPage(n);
         if (stale()) return;
         const base = page.getViewport({ scale: 1 });
-        const scale = (avail / base.width) * (rt.ui.zoom || 1);
+        const scale = (avail / base.width) * zoom;
         const vp = page.getViewport({ scale });
         const canvas = el('canvas', 'fv-page');
         canvas.width = Math.round(vp.width * dpr);
         canvas.height = Math.round(vp.height * dpr);
+        canvas.dataset.w = String(Math.round(vp.width));
+        canvas.dataset.h = String(Math.round(vp.height));
         canvas.style.width = `${Math.round(vp.width)}px`;
         canvas.style.height = `${Math.round(vp.height)}px`;
         canvas.dataset.page = String(n);
         canvas.setAttribute('aria-label', `Page ${n} of ${rt.pdfDoc.numPages}`);
-        pages.append(canvas);
+        frag.append(canvas);
         const ctx = canvas.getContext('2d', { alpha: false });
         await page.render({ canvasContext: ctx, viewport: vp, transform: dpr === 1 ? null : [dpr, 0, 0, dpr, 0, 0] }).promise;
         if (stale()) return;
       }
+      // Swap all pages at once so the scroll position survives a re-render
+      // (emptying the container first would clamp it to the top).
+      pages.replaceChildren(frag);
+      rt.pdfRenderedZoom = zoom;
+      view.scrollLeft = keepLeft;
+      view.scrollTop = keepTop;
+      updatePdfChrome(rt, view);
       // Re-fit when the pane is resized (the sidebar is draggable).
       if (!rt.pdfRo && typeof ResizeObserver === 'function') {
         let last = view.clientWidth;
@@ -746,10 +761,96 @@
     }
   }
 
+  function clampZoom(z) {
+    return Math.min(PDF_ZOOM_MAX, Math.max(PDF_ZOOM_MIN, Math.round(z * 100) / 100));
+  }
+
+  /** Zoom to `zoom`, keeping the document point under `anchor` (view-relative
+   * px) where it is. The existing canvases are CSS-scaled at once (aspect
+   * kept), and a sharp re-render follows once the gesture settles. */
+  function setPdfZoom(tab, rt, zoom, anchor) {
+    const view = rt.pdfView;
+    const pages = rt.pdfPagesEl;
+    if (!view || !pages || !view.isConnected) return;
+    zoom = clampZoom(zoom);
+    const prev = rt.ui.zoom || 1;
+    if (zoom === prev) return;
+    const f = zoom / prev;
+    const ax = anchor ? anchor.x : view.clientWidth / 2;
+    const ay = anchor ? anchor.y : view.clientHeight / 2;
+    const sl = view.scrollLeft;
+    const st = view.scrollTop;
+    rt.ui.zoom = zoom;
+    const rz = rt.pdfRenderedZoom || prev;
+    for (const c of pages.querySelectorAll('canvas.fv-page')) {
+      c.style.width = `${Math.round(Number(c.dataset.w) * zoom / rz)}px`;
+      c.style.height = `${Math.round(Number(c.dataset.h) * zoom / rz)}px`;
+    }
+    view.scrollLeft = Math.max(0, (sl + ax) * f - ax);
+    view.scrollTop = Math.max(0, (st + ay) * f - ay);
+    updatePdfChrome(rt, view);
+    clearTimeout(rt.pdfZoomTimer);
+    rt.pdfZoomTimer = setTimeout(() => { if (view.isConnected && rt.pdfRenderedZoom !== rt.ui.zoom) renderPdfInto(tab, rt, view, pages); }, 220);
+  }
+
+  /** The zoom label/buttons and the pan cursor, without rebuilding the pane. */
+  function updatePdfChrome(rt, view) {
+    const z = rt.ui.zoom || 1;
+    const fit = els.pane.querySelector('[data-act="zoomfit"]');
+    if (fit) {
+      const span = fit.querySelector('span') || fit;
+      span.textContent = z === 1 ? 'Fit width' : `${Math.round(z * 100)}%`;
+      fit.setAttribute('aria-pressed', z !== 1 ? 'true' : 'false');
+    }
+    const pannable = view.scrollWidth > view.clientWidth + 2 || view.scrollHeight > view.clientHeight + 2;
+    view.classList.toggle('is-pannable', pannable);
+  }
+
+  /** Pinch (ctrl+wheel) and double-click zoom at the cursor; drag to pan. */
+  function wirePdfGestures(tab, rt, view, pages) {
+    if (view._pdfWired) return;
+    view._pdfWired = true;
+    const anchorOf = (e) => { const r = view.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+    view.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;          // a trackpad pinch arrives as ctrl+wheel
+      e.preventDefault();
+      const f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002));
+      setPdfZoom(tab, rt, (rt.ui.zoom || 1) * f, anchorOf(e));
+    }, { passive: false });
+    view.addEventListener('dblclick', (e) => {
+      if (!e.target.closest('canvas.fv-page')) return;
+      e.preventDefault();
+      setPdfZoom(tab, rt, (rt.ui.zoom || 1) > 1.05 ? 1 : 2, anchorOf(e));
+    });
+    let drag = null;
+    view.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || !e.target.closest('canvas.fv-page')) return;
+      if (!view.classList.contains('is-pannable')) return;
+      drag = { x: e.clientX, y: e.clientY, sl: view.scrollLeft, st: view.scrollTop, moved: false };
+      view.classList.add('is-panning');
+      e.preventDefault();
+    });
+    const move = (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+      view.scrollLeft = drag.sl - dx;
+      view.scrollTop = drag.st - dy;
+    };
+    const end = () => { if (!drag) return; drag = null; view.classList.remove('is-panning'); };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', end);
+    view.addEventListener('scroll', () => updatePdfChrome(rt, view), { passive: true });
+  }
+
   function dropPdf(rt) {
     if (!rt) return;
     rt.pdfToken = (rt.pdfToken || 0) + 1;
     if (rt.pdfRo) { try { rt.pdfRo.disconnect(); } catch { /* ignore */ } rt.pdfRo = null; }
+    clearTimeout(rt.pdfZoomTimer);
+    rt.pdfView = null;
+    rt.pdfPagesEl = null;
     if (rt.pdfDoc) { try { rt.pdfDoc.destroy(); } catch { /* ignore */ } rt.pdfDoc = null; }
     rt.pdfBytes = null;
   }
@@ -882,9 +983,9 @@
       case 'jump': deps.jumpToOrigin(tab); break;
       case 'retry': load(tab.key); renderAll(); break;
       case 'fit': rt.ui.fit = !rt.ui.fit; renderPane(); break;
-      case 'zoomin': rt.ui.zoom = Math.min(PDF_ZOOM_MAX, Math.round(((rt.ui.zoom || 1) + 0.25) * 100) / 100); renderPane(); break;
-      case 'zoomout': rt.ui.zoom = Math.max(PDF_ZOOM_MIN, Math.round(((rt.ui.zoom || 1) - 0.25) * 100) / 100); renderPane(); break;
-      case 'zoomfit': rt.ui.zoom = 1; renderPane(); break;
+      case 'zoomin': setPdfZoom(tab, rt, (rt.ui.zoom || 1) * 1.25); break;
+      case 'zoomout': setPdfZoom(tab, rt, (rt.ui.zoom || 1) / 1.25); break;
+      case 'zoomfit': setPdfZoom(tab, rt, 1); break;
       case 'wrap': rt.ui.wrap = !rt.ui.wrap; renderPane(); break;
       case 'md': rt.ui.md = btn.dataset.mode; renderPane(); break;
       case 'copy': if (rt && rt.text) copyText(rt.text.text, btn, 'Copy'); break;
