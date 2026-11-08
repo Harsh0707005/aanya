@@ -144,13 +144,12 @@
 
     // 1. Extension first — the server's content-type is a guess from the same
     //    filename, and an extension is more specific than "text/plain".
-    // PDFs have no inline viewer: Electron 37's built-in PDF viewer, embedded
-    // (<iframe>/<embed>/<object>, any sizing) in this app, only ever laid out
-    // 150px of height when measured on the running app, and enabling it needs a
-    // CSP amendment. A card with "Open in default app" / "Save as…" beats a
-    // viewer that shows the top 150px of a page.
+    // PDFs render inline through Chromium's own PDF viewer in an <iframe> on a
+    // blob: URL (webPreferences.plugins + CSP frame-src blob:). An earlier try
+    // measured 150px of height — the iframe had no definite height inside the
+    // flex pane; it is now absolutely positioned over the stage.
     if (ext === 'pdf' || (!ext && mime === 'application/pdf')) {
-      return v('card', 'PDF document', '', 'pdf', 'pdf');
+      return v('pdf', 'PDF document', '', 'pdf');
     }
     if (IMAGE_EXTS.has(ext)) return v('image', `${ext === 'jpg' ? 'JPEG' : ext.toUpperCase()} image`, '', 'image');
     if (UNSUPPORTED_IMAGE_EXTS.has(ext)) {
@@ -166,7 +165,7 @@
     }
 
     // 2. Fall back to the content-type when the name told us nothing.
-    if (mime === 'application/pdf') return v('card', 'PDF document', '', 'pdf', 'pdf');
+    if (mime === 'application/pdf') return v('pdf', 'PDF document', '', 'pdf');
     if (IMAGE_MIMES.has(mime)) return v('image', `${mime.split('/')[1].replace('svg+xml', 'SVG').toUpperCase()} image`, '', 'image');
     if (mime.startsWith('image/')) return v('card', 'Image', '', 'image', 'unsupported-image');
     if (mime === 'text/markdown') return v('markdown', 'Markdown', 'Markdown', 'text');

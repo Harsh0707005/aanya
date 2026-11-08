@@ -686,6 +686,7 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
+      plugins: true, // Chromium's PDF viewer, for the files panel's inline PDF preview
     },
   };
   if (typeof bounds.x === 'number' && typeof bounds.y === 'number') {

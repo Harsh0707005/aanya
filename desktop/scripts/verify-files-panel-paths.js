@@ -97,6 +97,10 @@ async function main() {
       imgW: img ? img.naturalWidth : 0,
       imgH: img ? img.naturalHeight : 0,
       imgSrc: img ? String(img.src).slice(0, 5) : '',
+      pdfW: (() => { const f = pane && pane.querySelector('iframe.fv-pdf'); return f ? Math.round(f.getBoundingClientRect().width) : 0; })(),
+      pdfH: (() => { const f = pane && pane.querySelector('iframe.fv-pdf'); return f ? Math.round(f.getBoundingClientRect().height) : 0; })(),
+      pdfSrc: (() => { const f = pane && pane.querySelector('iframe.fv-pdf'); return f ? String(f.src).slice(0, 5) : ''; })(),
+      viewH: (() => { const v = pane && pane.querySelector('.fv-view'); return v ? Math.round(v.getBoundingClientRect().height) : 0; })(),
       status: r.status, error: r.error, infoKind: r.info && r.info.kind, reason: r.reason,
       origin: q('.fv-origin'),
       head: q('.fv-name'),
@@ -146,8 +150,9 @@ async function main() {
   await openPath(pdfPath);
   await settle();
   s = await snap();
-  check('pdf: no inline viewer -> a card, never a blank pane', s.status === 'card' && s.kind === 'card' && /PDF document/.test(s.text), JSON.stringify({ status: s.status, text: s.text.slice(0, 90) }));
-  check('pdf: card offers Open but not Save (it is already on disk)', s.openEx >= 1 && s.save === 0, JSON.stringify({ open: s.openEx, save: s.save }));
+  check('pdf: renders inline in a frame that fills the pane (not the 150px default)', s.status === 'ready' && s.infoKind === 'pdf' && s.pdfH >= 300 && s.pdfW >= 200 && s.pdfSrc === 'blob:', JSON.stringify({ status: s.status, kind: s.infoKind, w: s.pdfW, h: s.pdfH, src: s.pdfSrc }));
+  check('pdf: toolbar offers Open but not Save (it is already on disk)', s.openEx >= 1 && s.save === 0, JSON.stringify({ open: s.openEx, save: s.save }));
+  log(`pdf frame ${s.pdfW}x${s.pdfH} inside a view ${s.viewH}px tall`);
   await shot('03-pdf.png');
 
   // ── 4. missing ──

@@ -33,8 +33,8 @@ function testKinds() {
     ['anim.gif', 'application/octet-stream', 'image'],
     ['scan.tiff', 'image/tiff', 'card'],
     ['iphone.heic', 'image/heic', 'card'],
-    ['report.pdf', 'application/pdf', 'card'], // no inline PDF viewer (see lib/viewer.js)
-    ['REPORT.PDF', '', 'card'],
+    ['report.pdf', 'application/pdf', 'pdf'], // inline through Chromium's PDF viewer (see lib/viewer.js)
+    ['REPORT.PDF', '', 'pdf'],
     ['notes.md', 'text/markdown', 'markdown'],
     ['README.markdown', '', 'markdown'],
     ['main.py', 'text/x-python', 'code'],
@@ -60,8 +60,8 @@ function testKinds() {
   }
   // Extension wins over a misleading content-type; content-type is the fallback.
   assert.strictEqual(kind('x.png', 'text/plain'), 'image');
-  assert.strictEqual(kind('noext', 'application/pdf'), 'card');
-  assert.strictEqual(V.resolveViewer({ filename: 'a.pdf' }).reason, 'pdf');
+  assert.strictEqual(kind('noext', 'application/pdf'), 'pdf');
+  assert.strictEqual(V.resolveViewer({ filename: 'a.pdf' }).kind, 'pdf');
   assert.strictEqual(V.resolveViewer({ filename: 'a.pdf' }).iconKind, 'pdf', 'still gets the PDF glyph');
   assert.strictEqual(kind('noext', 'text/plain'), 'text');
   assert.strictEqual(kind('noext', 'text/markdown'), 'markdown');
@@ -80,7 +80,7 @@ function testLabelsAndIcons() {
   assert.strictEqual(l('a.png').label, 'PNG image');
   assert.strictEqual(l('a.jpg').label, 'JPEG image');
   assert.strictEqual(l('a.pdf').label, 'PDF document');
-  assert.strictEqual(l('a.pdf').kind, 'card');
+  assert.strictEqual(l('a.pdf').kind, 'pdf');
   assert.strictEqual(l('a.py').label, 'Python source');
   assert.strictEqual(l('a.py').language, 'Python');
   assert.strictEqual(l('a.zip').label, 'ZIP archive');
@@ -438,15 +438,16 @@ function testRendererUsesTheSameModule() {
   }
   assert.strictEqual(typeof ctx.AanyaText.stripAnsi, 'function');
   assert.strictEqual(ctx.AanyaText.stripAnsi('\x1b[31mx\x1b[0m'), 'x');
-  // The CSP is EXACTLY this one: no frame-src / object-src (so no
-  // <iframe>/<embed>/<object> at all), no inline script, and the only remote
-  // origin is Composio's logo host, for app logos in Connectors (img-src only).
+  // The CSP is EXACTLY this one: frame-src is blob: ONLY (the files panel's
+  // inline PDF viewer; never a remote page), no object-src, no inline script,
+  // and the only remote origin is Composio's logo host, for app logos in
+  // Connectors (img-src only).
   // aanya-media: is the app's own scheme for images/videos aanya sends back
   // (desktop/lib/media-protocol.js), the only thing <video> may load.
   const csp = html.match(/Content-Security-Policy"\s+content="([^"]+)"/)[1];
   assert.strictEqual(
     csp,
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: aanya-media: https://logos.composio.dev; media-src aanya-media: blob:; font-src 'self'; connect-src 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: aanya-media: https://logos.composio.dev; media-src aanya-media: blob:; frame-src blob:; font-src 'self'; connect-src 'none'",
     'CSP unchanged',
   );
   pass('renderer loads the same lib modules (UMD), CSP unchanged');

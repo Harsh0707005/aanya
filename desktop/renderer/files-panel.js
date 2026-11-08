@@ -348,6 +348,9 @@
         if (info.kind === 'image') {
           rt.blobUrl = URL.createObjectURL(new Blob([bytes], { type: V.imageMime(filename, contentType) }));
           rt.status = 'ready';
+        } else if (info.kind === 'pdf') {
+          rt.blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+          rt.status = 'ready';
         } else {
           const dec = V.decodeTextPreview(bytes);
           if (dec.ok) {
@@ -715,6 +718,18 @@
       });
       img.addEventListener('click', () => { rt.ui.fit = !rt.ui.fit; renderPane(); });
       view.append(img);
+      return view;
+    }
+    if (info.kind === 'pdf') {
+      // Chromium's PDF viewer, in a frame that fills the stage. The frame is
+      // absolutely positioned: a percentage height inside the flex pane gave
+      // it 150px (the replaced-element default), which is what made the old
+      // card the better option.
+      view.classList.add('fv-pdfstage');
+      const frame = el('iframe', 'fv-pdf');
+      frame.title = tab.filename;
+      frame.src = `${rt.blobUrl}#toolbar=1&navpanes=0`;
+      view.append(frame);
       return view;
     }
     // text / code / markdown
