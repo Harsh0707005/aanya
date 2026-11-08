@@ -280,6 +280,14 @@ def test_confined_user_without_access_is_told_to_ask(monkeypatch, gh):
         assert json.loads(git_repo._git_repo("status"))["connected"] is False
 
 
+def test_api_actions_without_a_token_ask_even_for_the_owner(gh, workspace):
+    """Dev mode, owner, no GitHub in Composio: clone/push may use the machine's
+    own git, but a new repo or a PR needs GitHub's API, so the tool asks
+    instead of failing (the worker otherwise treats it as a dead end)."""
+    gh.accounts.clear(); github_link._cache.clear()
+    assert git_repo._git_repo("create_repo", repo="new-thing").startswith("not connected:")
+
+
 def test_unconfigured_server_says_so(monkeypatch, gh):
     monkeypatch.delenv("COMPOSIO_API_KEY")
     assert git_repo._git_repo("connect").startswith("error: app connections (Composio) are not configured")

@@ -305,8 +305,10 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
                                         "action='pull_request' from here.")})
 
         if action == "create_repo":
-            if not tok:
-                return "error: creating a GitHub repository needs a connected GitHub account (action='connect')."
+            if not tok:   # an API action: the machine's own git credentials cannot do this, even for the owner
+                return _ASK_PERMISSION if github_link.configured() else (
+                    "error: creating a GitHub repository needs a connected GitHub account, and app connections "
+                    "(Composio) are not configured on this aanya.")
             name = re.sub(r"[^A-Za-z0-9_.-]+", "-", (repo or "").strip()).strip("-")
             if not name:
                 return "error: 'repo' must be the name for the new repository."
@@ -392,8 +394,12 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
                                        "for a direct push, and tell them the branch name."})
 
         if action == "pull_request":
-            if not tok or not full:
-                return "error: opening a pull request needs a connected GitHub account and an origin on github.com."
+            if not full:
+                return "error: opening a pull request needs an origin on github.com."
+            if not tok:
+                return _ASK_PERMISSION if github_link.configured() else (
+                    "error: opening a pull request needs a connected GitHub account, and app connections (Composio) "
+                    "are not configured on this aanya.")
             head = _current_branch(rp, tok)
             base_branch = (base or "").strip() or _default_branch(rp, tok, full)
             if head == base_branch:
