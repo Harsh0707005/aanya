@@ -19,7 +19,7 @@ concurrency:
 jobs:
   build-and-upload:
     name: Build unsigned arm64 DMG + upload
-    runs-on: macos-14
+    runs-on: macos-15
     outputs:
       version: ${{ steps.version.outputs.version }}
 
