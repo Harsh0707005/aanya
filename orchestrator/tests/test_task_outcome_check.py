@@ -150,3 +150,16 @@ def test_record_outcome_lesson_writes_and_dedups(monkeypatch):
             cur.execute("DELETE FROM memories WHERE content LIKE %s", (f"%{tag}%",))
         conn.commit()
         conn.close()
+
+
+def test_adjudication_keeps_only_the_answer_written_to_the_person():
+    """The adjudicated result lands in the person's chat as the task's result;
+    everything the model says to the reviewer before FINAL ANSWER: is dropped
+    (a live run showed "Fair catch — the reviewer is right…" as the result)."""
+    from orchestrator.tasks.review import final_answer_for_user
+
+    raw = ("Fair catch — the path and commit line in my last message were wrong.\n\n"
+           "FINAL ANSWER:\nDone. The tool is in your private repo: https://github.com/x/y (29 tests pass).")
+    assert final_answer_for_user(raw) == "Done. The tool is in your private repo: https://github.com/x/y (29 tests pass)."
+    assert final_answer_for_user("**Final answer:** All built.") == "All built."
+    assert final_answer_for_user("No marker, unchanged.") == "No marker, unchanged."

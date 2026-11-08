@@ -39,7 +39,7 @@ def test_posts_to_the_current_task():
     try:
         result = _task_progress_tool("step 2/5: parsed the account list")
         assert "Progress noted" in result
-        assert task.summary()["current_step"] == "step 2/5: parsed the account list"
+        assert task.summary()["current_step"] == "progress: step 2/5: parsed the account list"  # tagged so the chat shows it as the helper's own words
     finally:
         task_progress.set_current(None)
 

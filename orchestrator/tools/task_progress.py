@@ -24,7 +24,8 @@ def _task_progress_tool(update: str = "") -> str:
     task_id = _task_progress.current_task_id()
     if task_id is None:
         return "error: no active background task — task_progress only has an effect inside a background task."
-    if not runner.registry().add_activity(task_id, update):
+    # "progress:" so the chat can show it as the helper's own words (not a tool step).
+    if not runner.registry().add_activity(task_id, f"progress: {update}"):
         return f"error: task '{task_id}' no longer exists."
     return "Progress noted — the manager can see this now."
 

@@ -96,6 +96,21 @@ def _keep_report(answer: str, result: str) -> str:
     return answer
 
 
+_FINAL_MARKER = re.compile(r"\**\s*final answer\s*:?\s*\**\s*:?[ \t]*\n?", re.I)
+
+
+def final_answer_for_user(text: str) -> str:
+    """Keep only what follows the last FINAL ANSWER: marker (the part written to
+    the person); a reply without the marker is returned as is."""
+    if not text:
+        return text
+    hits = list(_FINAL_MARKER.finditer(text))
+    if not hits:
+        return text
+    tail = text[hits[-1].end():].strip()
+    return tail or text
+
+
 def adjudicate(
     request: str,
     result: str,
@@ -124,8 +139,12 @@ def adjudicate(
             "address that SPECIFIC issue (e.g. re-check just the one fact in question, or fetch just "
             "the one piece of evidence the reviewer says is missing), then produce a corrected result. "
             "If the reviewer is WRONG, keep your result and briefly say why the concern doesn't apply — "
-            "that case needs no extra tool calls at all. Then give ONLY your final answer for the user "
-            "(corrected or defended) — not a meta-discussion of the review."
+            "that case needs no extra tool calls at all.\n\n"
+            "FORMAT OF YOUR REPLY: the person who asked for this task will read your reply AS the task's "
+            "result, in their chat, and they never see the reviewer or this exchange. So end your reply with a "
+            "line that says exactly FINAL ANSWER: and, after it, the complete report for the person — written to "
+            "THEM (what was done, where it is, any real caveat), never to the reviewer: no 'fair catch', no "
+            "'the reviewer is right', no 'my last message was wrong'. Anything before that line is discarded."
         )
         run_kwargs = {
             "voice": True,
@@ -138,6 +157,7 @@ def adjudicate(
             prompt,
             **run_kwargs,
         )
+        answer = final_answer_for_user(answer)
         return _keep_report(answer, result)
     except Exception as exc:
         print(f"[review] warning: adjudication failed: {exc}", file=sys.stderr)

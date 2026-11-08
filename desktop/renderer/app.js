@@ -3625,6 +3625,20 @@
     if (state.currentId === inp.conversation_id) syncProcessingLabel();
   }
 
+  /** A helper finished while the person was elsewhere: one system notice. */
+  function notifyTaskFinished(t, conversationId) {
+    const looking = conversationId === state.currentId && document.hasFocus() && !document.hidden;
+    if (looking) return;
+    const st = String(t.status || '').toLowerCase();
+    const title = t.title ? String(t.title) : 'your task';
+    const head = st === 'done' ? `Finished: ${title}` : st === 'failed' || st === 'error' ? `Couldn’t finish: ${title}` : `Stopped: ${title}`;
+    const first = String((st === 'done' ? t.result : t.error) || '').split(/\n/).map((l) => l.trim()).find(Boolean) || '';
+    try {
+      const n = new Notification(head, { body: first.length > 140 ? `${first.slice(0, 139)}…` : first, silent: false });
+      n.onclick = () => { window.focus(); if (conversationId) openConversation(conversationId); };
+    } catch { /* notifications unavailable */ }
+  }
+
   function notifyNeedsYou(inp) {
     const looking = inp.conversation_id === state.currentId && document.hasFocus() && !document.hidden;
     if (looking) return;
@@ -5198,6 +5212,9 @@
       elapsed_seconds: event.elapsed_seconds !== undefined ? event.elapsed_seconds : prev.elapsed_seconds,
     };
     asst._tasks.set(id, next);
+    if (next.status && isTerminal(next.status) && !(prev.status && isTerminal(prev.status))) {
+      notifyTaskFinished(next, event.conversation_id || state.currentId);
+    }
     if (!asst._wl) {
       // A reply drawn from history, or one restored after switching away:
       // give it a work log so its helpers show live too.

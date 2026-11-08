@@ -37,8 +37,19 @@
 
   /** "note: …" anywhere in a progress line → the note's text, else ''. */
   function noteText(line) {
-    const m = /(?:^|\s|[→↳┃])\s*note:\s*([\s\S]+)$/i.exec(strip(line));
+    const m = /(?:^|\s|[→↳┃])\s*(?:note|progress):\s*([\s\S]+)$/i.exec(strip(line));
     return m ? m[1].trim() : '';
+  }
+
+  // A helper's log line that is neither a tool step nor machinery, but a
+  // sentence in its own words ("tests pass, pushing now") — worth showing.
+  const MACHINERY = /^(→|↳|┃|✓|✗|◆|thinking\b|tool\b|using\b|tokens this run|delivered your thought|from the manager|\[|cleaned up|note:|progress:)/i;
+  function sentenceNote(line) {
+    const t = strip(line).replace(/^[\s→↳┃]+/, '').trim();
+    if (t.length < 12 || t.length > 400 || !/\s/.test(t)) return '';
+    if (MACHINERY.test(t) || /^(thinking|working on it)/i.test(t)) return '';
+    if (!/[A-Za-z]{3}/.test(t)) return '';
+    return t.length > 200 ? `${t.slice(0, 197)}…` : t;
   }
 
   // "using web search..." (a helper's own log) → web_search.
@@ -235,7 +246,9 @@
       if (tool) phrase = P().toolPhrase(tool);
       else if (step && step.kind === 'tool' && step.name) phrase = P().toolPhrase(step.name);
       else phrase = P().stepPhrase(message);
-      if (phrase && !TRANSIENT.test(phrase)) { h.phrase = phrase.replace(/…$/, ''); this.render(); }
+      if (phrase && !TRANSIENT.test(phrase)) { h.phrase = phrase.replace(/…$/, ''); this.render(); return; }
+      const said = !phrase && !tool && !(step && step.kind === 'tool') ? sentenceNote(message) : '';
+      if (said) { h.note = said; this.render(); }
     }
 
     /** The reply itself has arrived (helpers may still be going). */
@@ -298,7 +311,7 @@
       const totals = new Map();
       for (const i of this.items) {
         if (i.type === 'step') totals.set(i.base, (totals.get(i.base) || 0) + i.count);
-        if (i.type === 'helpers') totals.set(this.helperLine(), 0);
+        if (i.type === 'helpers') totals.set(this.helperLine().replace(/^(\d+ helpers|A helper) did this$/, (m, who) => (who === 'A helper' ? 'handed this to a helper' : `handed this to ${who}`)), 0);
       }
       const phrases = [...totals].map(([base, n]) => (n ? countPhrase(base, n) : base));
       const shown = phrases.slice(0, 3);
@@ -308,16 +321,23 @@
       return { text: text || 'Worked on it', took };
     }
 
+    helpersRunning() {
+      return [...this.helpers.values()].some((h) => !TERMINAL.has(h.status));
+    }
+
     helperLine() {
       const n = this.helpers.size;
-      return n === 1 ? 'Handed this to a helper' : `Handed this to ${n} helpers`;
+      if (this.helpersRunning()) return n === 1 ? 'A helper is working on this' : `${n} helpers are working on this`;
+      return n === 1 ? 'A helper did this' : `${n} helpers did this`;
     }
 
     renderItem(i) {
       if (i.type === 'note') return `<div class="wl-note">${esc(i.text)}</div>`;
       if (i.type === 'helpers') {
         const rows = [...this.helpers.values()].map((h) => this.renderHelper(h)).join('');
-        return `<div class="wl-row is-done"><span class="wl-ico">${ICON.done}</span><span class="wl-text">${esc(this.helperLine())}</span></div>`
+        const running = this.helpersRunning();
+        const ico = running ? DOTS : `<span class="wl-ico">${ICON.done}</span>`;
+        return `<div class="wl-row${running ? ' is-live' : ' is-done'}">${ico}<span class="wl-text">${esc(this.helperLine())}</span></div>`
           + `<div class="wl-helpers">${rows}</div>`;
       }
       const shown = i.details.slice(0, 2);
