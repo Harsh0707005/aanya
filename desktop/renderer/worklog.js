@@ -241,6 +241,12 @@
       if (!h) return;
       const note = noteText(message);
       if (note) { h.note = note.length > 200 ? `${note.slice(0, 197)}…` : note; this.render(); return; }
+      const raw = strip(message);
+      // A refused or failed call did not do what its phrase says: drop it so
+      // "Running a command" never stays up over work that went elsewhere.
+      if (/✗\s*tool\b|\bfailed\s+—|\brefused:/i.test(raw)) { h.phrase = ''; this.render(); return; }
+      // A coding agent's own step line means the agent is the one working now.
+      if (/↳\s*(?:cursor|claude)/i.test(raw)) { h.phrase = 'Writing code'; this.render(); return; }
       let phrase = '';
       const tool = helperLogTool(message);
       if (tool) phrase = P().toolPhrase(tool);

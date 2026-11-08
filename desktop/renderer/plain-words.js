@@ -17,8 +17,10 @@
   // by family (browser_*, *_integration) and then to a neutral line, so a
   // tool aanya builds for herself later still reads naturally.
   const TOOL_PHRASES = {
-    run_shell: 'Working on your Mac…',
-    terminal: 'Working on your Mac…',
+    // Neutral on purpose: for the owner these run on the server, for others
+    // on their computer, and a refused call ran nowhere at all.
+    run_shell: 'Running a command…',
+    terminal: 'Running a command…',
     wait_for: 'Waiting for something to finish…',
     read_file: 'Reading a file…',
     view_image: 'Looking at an image…',

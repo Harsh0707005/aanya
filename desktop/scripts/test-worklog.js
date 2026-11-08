@@ -66,6 +66,15 @@ wl.helperLog('t1', 'tokens this run: 1,234 in (90% from cache)');
 assert.doesNotMatch(wl.el.innerHTML, /tokens this run/, 'machinery lines never become notes');
 assert.match(wl.el.innerHTML, /Compare pricing[\s\S]*Searching the web/);
 assert.match(wl.el.innerHTML, /Found the CEO on LinkedIn/);
+// a refused shell call must not leave "Running a command" as the status; the agent's own step line takes over
+wl.helperLog('t1', 'using run shell...');
+assert.match(wl.el.innerHTML, /Running a command/);
+assert.doesNotMatch(wl.el.innerHTML, /Working on your Mac/, 'shell tools are not described as the Mac — they may run anywhere, or nowhere');
+wl.helperLog('t1', "✗ tool run_shell failed — error: `run_shell` cannot run on the shared aanya server.");
+assert.doesNotMatch(wl.el.innerHTML, /Running a command/, 'a refused call drops its phrase');
+wl.helperLog('t1', '↳ claude-code: editing /x/workspace/projects/linkbox/index.html');
+assert.match(wl.el.innerHTML, /Writing code/, "the coding agent's step line sets the status");
+assert.match(wl.el.innerHTML, /Found the CEO on LinkedIn/, 'the other helper is untouched');
 console.log('PASS  helpers: one row each, live status, their notes');
 
 // reply arrives while helpers still run: stays live until they finish
