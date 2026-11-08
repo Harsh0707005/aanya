@@ -249,3 +249,23 @@ def test_proxy_prefers_a_setup_token_and_needs_some_credential(upstream, monkeyp
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     assert anthropic_proxy.start() is None
+
+
+def test_confined_agent_workspace_is_created_when_missing(prod_root, monkeypatch):
+    """A worker's first call names projects/<new-name>; inside the user's own
+    workspace that folder is created rather than refused (a live run lost a
+    turn to 'no such directory' and then asked the agent to mkdir it)."""
+    from orchestrator.tools import cursor_agent
+
+    with user_scope.acting_as(OTHER):
+        root = user_workspace.root()
+        cwd, err = cursor_agent._resolve_workspace(str(root / "projects" / "brand-new"))
+        assert err is None and cwd == str(root / "projects" / "brand-new")
+        assert (root / "projects" / "brand-new").is_dir()
+        # outside the workspace is still refused, not created
+        cwd, err = cursor_agent._resolve_workspace("/opt/aanya/projects/x")
+        assert cwd is None and err
+    # dev / owner: a missing folder stays an error (a typo, not a request)
+    monkeypatch.delenv("AANYA_DEPLOYMENT", raising=False)
+    cwd, err = cursor_agent._resolve_workspace(str(prod_root / "nope" / "missing"))
+    assert cwd is None and err and "no such directory" in err

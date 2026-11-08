@@ -67,8 +67,20 @@ def _resolve_workspace(workspace: str | None) -> tuple[str | None, str | None]:
     path, err = user_workspace.confine(raw)
     if err:
         return None, err
-    if path is None or not path.is_dir():
+    if path is None:
         return None, f"error: no such directory: {workspace}"
+    if not path.is_dir():
+        # A confined user's path is by construction inside their own workspace,
+        # so a project folder that does not exist yet is simply created — the
+        # agent is about to build in it. Elsewhere a missing folder is still a
+        # typo worth reporting.
+        if user_workspace.confined() and not path.exists():
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return None, f"error: could not create {workspace}: {exc}"
+        else:
+            return None, f"error: no such directory: {workspace}"
     return str(path), None
 
 
