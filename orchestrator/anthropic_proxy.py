@@ -57,6 +57,26 @@ def has_credential() -> bool:
     return bool(credential_headers())
 
 
+OAUTH_BETA = "oauth-2025-04-20"
+
+
+def with_credential(headers: dict[str, str]) -> dict[str, str]:
+    """Add the real credential to an outgoing header dict. A subscription
+    token is only accepted by the API alongside the ``oauth-2025-04-20`` beta
+    flag, which Claude Code sends itself when it knows it is in OAuth mode —
+    but inside the sandbox it holds a placeholder API key and does not, so the
+    proxy adds the flag to whatever ``anthropic-beta`` list arrived."""
+    cred = credential_headers()
+    headers.update(cred)
+    if "Authorization" in cred:
+        key = next((k for k in headers if k.lower() == "anthropic-beta"), "anthropic-beta")
+        flags = [f.strip() for f in (headers.get(key) or "").split(",") if f.strip()]
+        if OAUTH_BETA not in flags:
+            flags.append(OAUTH_BETA)
+        headers[key] = ",".join(flags)
+    return headers
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "aanya-anthropic-proxy"
@@ -68,7 +88,7 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length > 0 else None
         headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP_BY_HOP}
-        headers.update(credential_headers())
+        with_credential(headers)
         parts = urlsplit(upstream())
         conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(parts.hostname, parts.port, timeout=600)

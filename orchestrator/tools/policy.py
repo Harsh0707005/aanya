@@ -88,6 +88,8 @@ _CREDENTIALED = {
     "composio_search_tools", "composio_get_tool_schemas", "composio_manage_connections",
     "composio_multi_execute_tool", "composio_remote_bash_tool", "composio_remote_workbench",
     "app_accounts",
+    # the person's own GitHub: token in their vault slot, git runs outside the sandbox (tools/git_repo.py)
+    "git_repo",
 }
 # Device-class tools are discovered from Tool.runs_on ("device" / "either"),
 # not listed here, so a new Mac tool needs no edit in this file.

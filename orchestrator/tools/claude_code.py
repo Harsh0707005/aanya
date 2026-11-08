@@ -345,6 +345,21 @@ def _claude_code(
     return text
 
 
+_USAGE_LIMIT_RE = re.compile(r"usage limit|rate limit|rate_limit|too many requests|limit (?:has been )?reached|out of (?:usage|credits)|credit balance", re.I)
+
+
+def _explain_error(text: str) -> str:
+    """Claude Code's own error text, plus what it means here when the shared
+    credential has run dry: on the server every run bills one Claude
+    subscription (CLAUDE_CODE_OAUTH_TOKEN) or one API account, so a usage
+    limit is a shared, temporary condition — not something the person did."""
+    if _USAGE_LIMIT_RE.search(text or ""):
+        return (f"{text} — the Claude account aanya's agents run on has hit its usage limit for now. "
+                "Use cursor_agent if it is available, do the work yourself if it is small, or tell the person "
+                "plainly that the coding agent is at its limit and when to try again; do not retry claude_code in a loop.")
+    return text
+
+
 def _subscription_login_available() -> bool:
     """Whether Claude Code can sign in with the owner's subscription here:
     macOS keeps the OAuth session in the Keychain (assumed present, as this
@@ -625,7 +640,9 @@ def _claude_code_locked(
             f"judged it stuck{diagnosis}; it was stopped"
         )
     if result_text is not None:
-        return f"error: {result_text or 'claude-code reported an error'}" if is_error else result_text
+        if is_error:
+            return f"error: {_explain_error(result_text or 'claude-code reported an error')}"
+        return result_text
 
     # No terminal `result` event — but the work may well be done. Surface
     # claude-code's own last message rather than a content-free error, so the

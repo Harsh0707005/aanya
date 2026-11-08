@@ -215,6 +215,14 @@ def test_proxy_prefers_a_setup_token_and_needs_some_credential(upstream, monkeyp
     hdrs = {k.lower(): v for k, v in _Upstream.seen[-1]["headers"].items()}
     assert hdrs["authorization"] == "Bearer sk-ant-oat01-xyz"
     assert "x-api-key" not in hdrs
+    # a subscription token is only accepted with the oauth beta flag, which the
+    # sandboxed Claude Code (holding a placeholder API key) does not send itself
+    assert hdrs["anthropic-beta"] == anthropic_proxy.OAUTH_BETA
+    req = urllib.request.Request(base + "/v1/messages", data=b"{}", method="POST",
+                                 headers={"x-api-key": "placeholder", "Anthropic-Beta": "fine-grained-tool-streaming-2025-05-14"})
+    urllib.request.urlopen(req, timeout=10).read()
+    hdrs = {k.lower(): v for k, v in _Upstream.seen[-1]["headers"].items()}
+    assert hdrs["anthropic-beta"] == "fine-grained-tool-streaming-2025-05-14," + anthropic_proxy.OAUTH_BETA
     anthropic_proxy.stop()
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
