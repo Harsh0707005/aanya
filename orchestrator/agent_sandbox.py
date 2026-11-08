@@ -159,6 +159,19 @@ def sandbox_env(kind: str, home: Path) -> dict[str, str]:
     return env
 
 
+def _resolv_targets() -> list[str]:
+    """Files /etc/resolv.conf resolves to that live outside the read-only
+    system dirs (typically /run/systemd/resolve/stub-resolv.conf)."""
+    out: list[str] = []
+    try:
+        real = os.path.realpath("/etc/resolv.conf")
+    except OSError:
+        return out
+    if real.startswith("/run/") or real.startswith("/var/"):
+        out.append(real)
+    return out
+
+
 def bwrap_argv(kind: str, argv: list[str], cwd: str, workspace: Path, home: Path, env: dict[str, str]) -> list[str]:
     """The bubblewrap command line (pure: no filesystem writes)."""
     bw = bwrap_path() or "bwrap"
@@ -172,6 +185,12 @@ def bwrap_argv(kind: str, argv: list[str], cwd: str, workspace: Path, home: Path
     cmd += ["--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/var",
             "--tmpfs", "/home", "--tmpfs", "/root"]
+    # DNS. On systemd-resolved hosts /etc/resolv.conf is a symlink into /run,
+    # which is an empty tmpfs in here — so name lookups failed and Cursor
+    # could not reach its API (Claude Code never noticed: it talks to the
+    # loopback proxy). Bind the real file back in at its real path.
+    for target in _resolv_targets():
+        cmd += ["--ro-bind-try", target, target]
     if os.path.isdir("/opt"):
         cmd += ["--tmpfs", "/opt"]
         for d in _cli_dirs(kind):

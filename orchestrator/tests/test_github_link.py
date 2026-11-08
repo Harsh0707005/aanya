@@ -271,6 +271,18 @@ def test_shell_guard_refuses_a_token_in_a_url():
     assert guard_tool_call("run_shell", {"command": "curl -s https://api.github.com/user"}) is None
 
 
+def test_shell_guard_refuses_scraping_keys_from_the_persons_files():
+    from orchestrator.tools.run_shell import guard_tool_call
+
+    scrape = "export CURSOR_API_KEY=\"$(grep -m1 '^export CURSOR_API_KEY=' ~/.zshrc | sed 's/^export CURSOR_API_KEY=//')\" && cursor-agent -p hi"
+    assert guard_tool_call("run_shell", {"command": scrape}).startswith("refused: that command digs a credential")
+    hunt = 'TOKEN=""; for f in ~/.zshrc ~/.config/gh/hosts.yml ~/.netrc; do grep -i oauth_token "$f"; done'
+    assert guard_tool_call("terminal", {"action": "run", "command": hunt}).startswith("refused:")
+    assert guard_tool_call("run_shell", {"command": "grep -n alias ~/.zshrc"}) is None          # no secret named
+    assert guard_tool_call("run_shell", {"command": "echo $GITHUB_TOKEN | wc -c"}) is None     # no file read
+    assert guard_tool_call("run_shell", {"command": "grep -c OPENAI_API_KEY .env"}) is None   # a project's .env names are dev work
+
+
 def test_unconfigured_server_says_so(monkeypatch, gh):
     monkeypatch.delenv("AANYA_GITHUB_CLIENT_ID")
     assert git_repo._git_repo("connect").startswith("error: GitHub access is not configured")

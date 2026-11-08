@@ -133,6 +133,28 @@ def test_sandbox_argv_binds_only_the_workspace_and_cli(prod_root, monkeypatch):
         assert str(agent_sandbox.agent_home()).startswith(str(prod_root / "users" / str(OTHER)))
 
 
+def test_sandbox_binds_the_real_resolv_conf_when_it_lives_under_run(prod_root, monkeypatch):
+    """systemd-resolved hosts symlink /etc/resolv.conf into /run, which is an
+    empty tmpfs in the sandbox — without this bind Cursor cannot resolve its
+    API host (Claude Code never noticed, it talks to the loopback proxy)."""
+    import os as _os
+
+    monkeypatch.setattr(agent_sandbox, "bwrap_path", lambda: "/usr/bin/bwrap")
+    monkeypatch.setattr(agent_sandbox, "available", lambda: True)
+    monkeypatch.setattr(agent_sandbox, "_cli_dirs", lambda kind: ["/opt/cursor-agent"])
+    monkeypatch.setattr(agent_sandbox.os.path, "realpath",
+                        lambda p: "/run/systemd/resolve/stub-resolv.conf" if p == "/etc/resolv.conf" else _os.path.abspath(p))
+    with user_scope.acting_as(OTHER):
+        argv, env, err = agent_sandbox.prepare("cursor", ["cursor-agent", "-p", "x"], str(user_workspace.root()))
+    assert err is None
+    assert "--ro-bind-try /run/systemd/resolve/stub-resolv.conf /run/systemd/resolve/stub-resolv.conf" in " ".join(argv)
+    # a plain file in /etc needs no extra bind
+    monkeypatch.setattr(agent_sandbox.os.path, "realpath", lambda p: "/etc/resolv.conf" if p == "/etc/resolv.conf" else _os.path.abspath(p))
+    with user_scope.acting_as(OTHER):
+        argv, _, _ = agent_sandbox.prepare("cursor", ["cursor-agent", "-p", "x"], str(user_workspace.root()))
+    assert "--ro-bind-try" not in " ".join(argv)
+
+
 def test_sandbox_cursor_gets_its_key_and_can_be_kept_owner_only(prod_root, monkeypatch):
     monkeypatch.setattr(agent_sandbox, "bwrap_path", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(agent_sandbox, "available", lambda: True)

@@ -152,6 +152,15 @@ def _destructive_reason(command: str) -> str | None:
 _CREDENTIAL_IN_URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/@:'\"]+:[^\s/@'\"]{8,}@[^\s/'\"]+", re.I)
 
 
+# A command that reads the person's shell startup / env / credential files AND
+# names a secret-shaped variable is scraping a key, whatever else it does.
+# (.env files are deliberately not listed: checking which NAMES a project's .env
+# sets is ordinary dev work; the scraping that hurt read shell startup files.)
+_CREDENTIAL_FILES = re.compile(r"(\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.netrc|"
+                               r"\.git-credentials|\.config/gh/hosts\.yml)")
+_CREDENTIAL_WORDS = re.compile(r"(API_KEY|_TOKEN|TOKEN=|SECRET|PASSWORD|CREDENTIAL|oauth_token)", re.I)
+
+
 def guard_tool_call(name: str, arguments: dict | None) -> str | None:
     """The same guard for every tool that runs a shell command, wherever it
     runs (this machine, a session, or the person's Mac over the device link).
@@ -166,6 +175,10 @@ def guard_tool_call(name: str, arguments: dict | None) -> str | None:
         command = args.get("check")
     if not command or not isinstance(command, str):
         return None
+    if _CREDENTIAL_FILES.search(command) and _CREDENTIAL_WORDS.search(command):
+        return ("refused: that command digs a credential out of the person's shell or config files. A tool that "
+                "cannot authenticate is reported, never worked around with a key scraped from their files: say what "
+                "is not set up and stop.")
     if _CREDENTIAL_IN_URL.search(command):
         return ("refused: that command embeds a credential in a URL (user:token@host). A token must never go "
                 "on a command line or into a git remote URL, where it lands in logs, shell history and .git/config. "

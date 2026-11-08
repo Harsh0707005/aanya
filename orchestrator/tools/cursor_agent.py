@@ -535,7 +535,9 @@ def _cursor_agent_locked(
             )
         return last_assistant
     tail = f" Last output: {last_raw}" if last_raw else ""
-    return f"error: cursor-agent exited {rc} with no result.{tail}"
+    hint = (" Cursor did not get started here; try claude_code for this task instead of doing the work by hand."
+            if "Failed to reach" in last_raw or "Authentication required" in last_raw else "")
+    return f"error: cursor-agent exited {rc} with no result.{tail}{hint}"
 
 
 register(
