@@ -144,10 +144,10 @@
 
     // 1. Extension first — the server's content-type is a guess from the same
     //    filename, and an extension is more specific than "text/plain".
-    // PDFs render inline through Chromium's own PDF viewer in an <iframe> on a
-    // blob: URL (webPreferences.plugins + CSP frame-src blob:). An earlier try
-    // measured 150px of height — the iframe had no definite height inside the
-    // flex pane; it is now absolutely positioned over the stage.
+    // PDFs render inline: bundled pdf.js draws each page onto a canvas in the
+    // files panel (renderer/files-panel.js renderPdfInto). Chromium's own
+    // viewer in an <iframe> painted only a strip inside this app, whatever the
+    // frame's size, so it is not used.
     if (ext === 'pdf' || (!ext && mime === 'application/pdf')) {
       return v('pdf', 'PDF document', '', 'pdf');
     }

@@ -97,9 +97,13 @@ async function main() {
       imgW: img ? img.naturalWidth : 0,
       imgH: img ? img.naturalHeight : 0,
       imgSrc: img ? String(img.src).slice(0, 5) : '',
-      pdfW: (() => { const f = pane && pane.querySelector('iframe.fv-pdf'); return f ? Math.round(f.getBoundingClientRect().width) : 0; })(),
-      pdfH: (() => { const f = pane && pane.querySelector('iframe.fv-pdf'); return f ? Math.round(f.getBoundingClientRect().height) : 0; })(),
-      pdfSrc: (() => { const f = pane && pane.querySelector('iframe.fv-pdf'); return f ? String(f.src).slice(0, 5) : ''; })(),
+      pdfPages: pane ? pane.querySelectorAll('canvas.fv-page').length : 0,
+      pdfW: (() => { const c = pane && pane.querySelector('canvas.fv-page'); return c ? Math.round(c.getBoundingClientRect().width) : 0; })(),
+      pdfH: (() => { const c = pane && pane.querySelector('canvas.fv-page'); return c ? Math.round(c.getBoundingClientRect().height) : 0; })(),
+      pdfInk: (() => { const c = pane && pane.querySelector('canvas.fv-page'); if (!c) return 0; try { const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let dark = 0, n = 0; for (let i = 0; i < d.length; i += 16) { n++; if (d[i] < 128 && d[i + 1] < 128 && d[i + 2] < 128) dark++; } return n ? dark / n : 0; } catch (e) { return -1; } })(),
+      pdfPagesMeta: q('.fv-sub[data-role="meta"]'),
+      consoleErr: (window.__pdfErr || []).slice(-3),
+      errorStack: r.errorStack || '',
       viewH: (() => { const v = pane && pane.querySelector('.fv-view'); return v ? Math.round(v.getBoundingClientRect().height) : 0; })(),
       status: r.status, error: r.error, infoKind: r.info && r.info.kind, reason: r.reason,
       origin: q('.fv-origin'),
@@ -147,12 +151,17 @@ async function main() {
   await shot('02-png.png');
 
   // ── 3. pdf ──
+  try {
+    const v = await cdp.evaluate(async () => { const m = await import('./vendor/pdfjs/pdf.min.mjs'); return { version: m.version, build: m.build, hasToHex: typeof Uint8Array.prototype.toHex, ua: navigator.userAgent.match(/Chrome\/[\d.]+/)[0] }; });
+    log(`pdf.js loaded in the renderer: ${JSON.stringify(v)}`);
+  } catch (e) { log(`pdf.js import failed: ${e.message}`); }
   await openPath(pdfPath);
   await settle();
   s = await snap();
-  check('pdf: renders inline in a frame that fills the pane (not the 150px default)', s.status === 'ready' && s.infoKind === 'pdf' && s.pdfH >= 300 && s.pdfW >= 200 && s.pdfSrc === 'blob:', JSON.stringify({ status: s.status, kind: s.infoKind, w: s.pdfW, h: s.pdfH, src: s.pdfSrc }));
+  check('pdf: drawn inline — a page canvas that fits the pane, with real ink on it', s.status === 'ready' && s.infoKind === 'pdf' && s.pdfPages >= 1 && s.pdfW >= Math.round(s.viewH > 0 ? 0 : 0) && s.pdfW >= 200 && s.pdfH >= 200 && s.pdfInk > 0.002, JSON.stringify({ status: s.status, kind: s.infoKind, pages: s.pdfPages, w: s.pdfW, h: s.pdfH, ink: Number(s.pdfInk).toFixed(4), error: s.error, stack: s.errorStack, console: s.consoleErr }));
+  check('pdf: page count in the meta line', /1 page/.test(s.pdfPagesMeta), s.pdfPagesMeta);
   check('pdf: toolbar offers Open but not Save (it is already on disk)', s.openEx >= 1 && s.save === 0, JSON.stringify({ open: s.openEx, save: s.save }));
-  log(`pdf frame ${s.pdfW}x${s.pdfH} inside a view ${s.viewH}px tall`);
+  log(`pdf page canvas ${s.pdfW}x${s.pdfH} (ink ${Number(s.pdfInk).toFixed(4)}) inside a view ${s.viewH}px tall`);
   await shot('03-pdf.png');
 
   // ── 4. missing ──

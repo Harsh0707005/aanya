@@ -291,6 +291,7 @@
     const rt = runtime.get(key);
     if (rt && rt.blobUrl) {
       try { URL.revokeObjectURL(rt.blobUrl); } catch { /* ignore */ }
+      dropPdf(rt);
     }
     runtime.delete(key);
   }
@@ -304,6 +305,7 @@
     const token = (rt.token = Math.random());
     if (rt.blobUrl) {
       try { URL.revokeObjectURL(rt.blobUrl); } catch { /* ignore */ }
+      dropPdf(rt);
       rt.blobUrl = '';
     }
     try {
@@ -349,7 +351,8 @@
           rt.blobUrl = URL.createObjectURL(new Blob([bytes], { type: V.imageMime(filename, contentType) }));
           rt.status = 'ready';
         } else if (info.kind === 'pdf') {
-          rt.blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+          rt.pdfBytes = bytes;          // rendered page by page by pdf.js (see renderPdfInto)
+          rt.ui.zoom = rt.ui.zoom || 1;
           rt.status = 'ready';
         } else {
           const dec = V.decodeTextPreview(bytes);
@@ -554,6 +557,7 @@
     const size = rt.size || tab.size;
     if (size) parts.push(V.formatBytes(size));
     if (rt.dims) parts.push(`${rt.dims.w} × ${rt.dims.h}`);
+    if (rt.pdfPages) parts.push(`${rt.pdfPages} ${rt.pdfPages === 1 ? 'page' : 'pages'}`);
     if (rt.text && rt.status === 'ready') parts.push(`${rt.text.lines.toLocaleString()} ${rt.text.lines === 1 ? 'line' : 'lines'}`);
     return parts.join(' · ');
   }
@@ -630,6 +634,11 @@
       left.append(tbButton('fit', rt.ui.fit ? 'Actual size' : 'Fit', root.Icons.expand(14), {
         pressed: !rt.ui.fit, title: 'Toggle between fit-to-panel and actual size',
       }));
+    } else if (info.kind === 'pdf') {
+      const z = rt.ui.zoom || 1;
+      left.append(tbButton('zoomout', '−', null, { title: 'Zoom out' }));
+      left.append(tbButton('zoomfit', z === 1 ? 'Fit width' : `${Math.round(z * 100)}%`, null, { pressed: z !== 1, title: 'Fit the page to the panel' }));
+      left.append(tbButton('zoomin', '+', null, { title: 'Zoom in' }));
     } else if (V.isTextKind(info.kind)) {
       if (info.kind === 'markdown') {
         const seg = el('div', 'fv-seg');
@@ -657,6 +666,92 @@
     }
     bar.append(left, right);
     return bar;
+  }
+
+  // ── PDF: pdf.js, bundled (renderer/vendor/pdfjs), drawn page by page onto
+  // canvases that fit the pane's width. Chromium's own viewer in an <iframe>
+  // painted only a strip of the frame inside this app, whatever the frame's
+  // size — so the pages are drawn here, like any other content.
+  let pdfjsPromise = null;
+  function ensurePdfJs() {
+    if (!pdfjsPromise) {
+      pdfjsPromise = import('./vendor/pdfjs/pdf.min.mjs').then((m) => {
+        m.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdfjs/pdf.worker.min.mjs', document.baseURI).href;
+        return m;
+      }).catch((err) => { pdfjsPromise = null; throw err; });
+    }
+    return pdfjsPromise;
+  }
+
+  const PDF_PAD = 14;
+  const PDF_ZOOM_MIN = 0.5;
+  const PDF_ZOOM_MAX = 3;
+
+  async function renderPdfInto(tab, rt, view, pages) {
+    const token = (rt.pdfToken = (rt.pdfToken || 0) + 1);
+    const stale = () => rt.pdfToken !== token || !view.isConnected;
+    try {
+      const pdfjs = await ensurePdfJs();
+      if (stale()) return;
+      if (!rt.pdfDoc) {
+        rt.pdfDoc = await pdfjs.getDocument({ data: rt.pdfBytes.slice(0) }).promise;
+        rt.pdfPages = rt.pdfDoc.numPages;
+        const sub = els.pane.querySelector('.fv-sub[data-role="meta"]');
+        if (sub && activeTab() && activeTab().key === tab.key) sub.textContent = metaLine(tab, rt, rt.info);
+      }
+      if (stale()) return;
+      const avail = Math.max(120, view.clientWidth - PDF_PAD * 2);
+      const dpr = Math.min(3, window.devicePixelRatio || 1);
+      pages.replaceChildren();
+      for (let n = 1; n <= rt.pdfDoc.numPages; n++) {
+        const page = await rt.pdfDoc.getPage(n);
+        if (stale()) return;
+        const base = page.getViewport({ scale: 1 });
+        const scale = (avail / base.width) * (rt.ui.zoom || 1);
+        const vp = page.getViewport({ scale });
+        const canvas = el('canvas', 'fv-page');
+        canvas.width = Math.round(vp.width * dpr);
+        canvas.height = Math.round(vp.height * dpr);
+        canvas.style.width = `${Math.round(vp.width)}px`;
+        canvas.style.height = `${Math.round(vp.height)}px`;
+        canvas.dataset.page = String(n);
+        canvas.setAttribute('aria-label', `Page ${n} of ${rt.pdfDoc.numPages}`);
+        pages.append(canvas);
+        const ctx = canvas.getContext('2d', { alpha: false });
+        await page.render({ canvasContext: ctx, viewport: vp, transform: dpr === 1 ? null : [dpr, 0, 0, dpr, 0, 0] }).promise;
+        if (stale()) return;
+      }
+      // Re-fit when the pane is resized (the sidebar is draggable).
+      if (!rt.pdfRo && typeof ResizeObserver === 'function') {
+        let last = view.clientWidth;
+        let timer = null;
+        rt.pdfRo = new ResizeObserver(() => {
+          if (!view.isConnected) return;
+          const w = view.clientWidth;
+          if (Math.abs(w - last) < 8) return;
+          last = w;
+          clearTimeout(timer);
+          timer = setTimeout(() => { if (view.isConnected) renderPdfInto(tab, rt, view, pages); }, 150);
+        });
+        rt.pdfRo.observe(view);
+      }
+    } catch (err) {
+      if (stale()) return;
+      rt.status = 'card';
+      rt.reason = 'pdf';
+      rt.error = err && err.message ? err.message : String(err);
+      rt.errorStack = err && err.stack ? String(err.stack).slice(0, 600) : '';
+      rt.info = { ...(rt.info || {}), kind: 'card' };
+      renderAll();
+    }
+  }
+
+  function dropPdf(rt) {
+    if (!rt) return;
+    rt.pdfToken = (rt.pdfToken || 0) + 1;
+    if (rt.pdfRo) { try { rt.pdfRo.disconnect(); } catch { /* ignore */ } rt.pdfRo = null; }
+    if (rt.pdfDoc) { try { rt.pdfDoc.destroy(); } catch { /* ignore */ } rt.pdfDoc = null; }
+    rt.pdfBytes = null;
   }
 
   function renderView(tab, rt, info) {
@@ -721,15 +816,10 @@
       return view;
     }
     if (info.kind === 'pdf') {
-      // Chromium's PDF viewer, in a frame that fills the stage. The frame is
-      // absolutely positioned: a percentage height inside the flex pane gave
-      // it 150px (the replaced-element default), which is what made the old
-      // card the better option.
-      view.classList.add('fv-pdfstage');
-      const frame = el('iframe', 'fv-pdf');
-      frame.title = tab.filename;
-      frame.src = `${rt.blobUrl}#toolbar=1&navpanes=0`;
-      view.append(frame);
+      view.classList.add('fv-pdfdoc');
+      const pages = el('div', 'fv-pages');
+      view.append(pages);
+      renderPdfInto(tab, rt, view, pages);
       return view;
     }
     // text / code / markdown
@@ -792,6 +882,9 @@
       case 'jump': deps.jumpToOrigin(tab); break;
       case 'retry': load(tab.key); renderAll(); break;
       case 'fit': rt.ui.fit = !rt.ui.fit; renderPane(); break;
+      case 'zoomin': rt.ui.zoom = Math.min(PDF_ZOOM_MAX, Math.round(((rt.ui.zoom || 1) + 0.25) * 100) / 100); renderPane(); break;
+      case 'zoomout': rt.ui.zoom = Math.max(PDF_ZOOM_MIN, Math.round(((rt.ui.zoom || 1) - 0.25) * 100) / 100); renderPane(); break;
+      case 'zoomfit': rt.ui.zoom = 1; renderPane(); break;
       case 'wrap': rt.ui.wrap = !rt.ui.wrap; renderPane(); break;
       case 'md': rt.ui.md = btn.dataset.mode; renderPane(); break;
       case 'copy': if (rt && rt.text) copyText(rt.text.text, btn, 'Copy'); break;

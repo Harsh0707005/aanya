@@ -72,13 +72,14 @@
   },
   "devDependencies": {
     "electron": "37.10.3",
-    "electron-builder": "26.15.3"
+    "electron-builder": "26.15.3",
+    "pdfjs-dist": "^5.3.93"
   },
   "build": {
     "afterSign": "scripts/after-sign.js",
     "appId": "app.aanya.desktop",
     "productName": "aanya",
-    "copyright": "Copyright \u00a9 aanya",
+    "copyright": "Copyright © aanya",
     "directories": {
       "output": "dist"
     },
@@ -135,7 +136,7 @@
       "hardenedRuntime": false,
       "minimumSystemVersion": "13.0",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "aanya listens for the wake word \u201caanya\u201d so you can talk to it.",
+        "NSMicrophoneUsageDescription": "aanya listens for the wake word “aanya” so you can talk to it.",
         "NSAppleEventsUsageDescription": "aanya asks apps like your web browser which page is open, so it can understand what you're looking at when you ask about your screen.",
         "NSCameraUsageDescription": "aanya doesn't use your camera.",
         "NSBluetoothAlwaysUsageDescription": "aanya doesn't use Bluetooth.",
