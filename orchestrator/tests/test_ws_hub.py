@@ -685,3 +685,28 @@ def test_wants_never_raises_and_defaults_to_non_admin():
     assert conn.wants({"type": "task", "task_id": "t1"}) is False
     assert conn.wants({"type": "aanya", "state": "idle"}) is True
     assert conn.wants(None) is False  # type: ignore[arg-type]
+
+
+def test_task_events_say_whether_they_are_the_receivers_own(client):
+    """An admin's socket carries everyone's task events; each one says whether
+    the task is the receiver's own, so the office draws only that person's
+    workers. The master token is the owner: a NULL-owned task is its own, a
+    task stamped with another user's id is not."""
+    import uuid as _uuid
+
+    c, srv = client
+    mine = srv.task_runner.registry().create(title="mine", request="r")
+    other = srv.task_runner.registry().create(title="someone else's", request="r")
+    other.user_id = _uuid.uuid4()
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers=_ip(21)) as ws:
+        _drain_hello(ws)
+        for task in (mine, other):
+            th = threading.Thread(target=lambda task=task: srv.task_runner._emit("started", task))
+            th.start()
+            th.join()
+        seen = {}
+        for _ in range(2):
+            ev = ws.receive_json()
+            assert ev["type"] == "task"
+            seen[ev["task_id"]] = ev["mine"]
+        assert seen == {mine.id: True, other.id: False}

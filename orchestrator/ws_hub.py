@@ -291,17 +291,26 @@ def broadcast(event: dict) -> None:
             return
         conns = list(_connections)
     scrubbed = None
+    # Task-scoped events say whether the task is the RECEIVER's own ("mine"),
+    # so an admin's app — which is allowed to see everyone's tasks — can still
+    # draw only that person's workers (office mode). Per connection, since the
+    # same event goes to several people.
+    tid = event.get("task_id")
+    tagged = bool(tid) and event.get("type") in ("task", "task_log", "activity")
     for conn in conns:
         try:
             if conn.wants(event):
                 if conn.is_admin or not _scrub_for(conn):
-                    conn.put(event)
+                    payload = event
                 else:
                     # Someone other than the owner: no internal step text.
                     if scrubbed is None:
                         scrubbed = _public_event(event)
-                    if scrubbed:
-                        conn.put(scrubbed)
+                    payload = scrubbed
+                if payload:
+                    if tagged:
+                        payload = {**payload, "mine": _task_owned_by(str(tid), conn.user_id)}
+                    conn.put(payload)
         except Exception:
             pass
 

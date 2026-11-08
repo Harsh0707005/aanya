@@ -323,6 +323,7 @@
   function reconcileSnapshot(tasks) {
     const seen = new Set();
     for (const t of tasks || []) {
+      if (t && t.mine === false) continue;
       const rec = upsertTask(t);
       if (!rec) continue;
       seen.add(rec.id);
@@ -346,6 +347,10 @@
   // ── Event intake (called by app.js) ──────────────────────────
   function handleWsEvent(ev) {
     if (!ev || !ev.type) return;
+    // The office is the signed-in person's own floor. An admin's socket also
+    // carries other people's tasks (tagged mine:false by the server); they are
+    // never drawn here. Events without the tag (an older server) are kept.
+    if (ev.mine === false && (ev.type === 'task' || ev.type === 'task_log' || ev.type === 'activity')) return;
     switch (ev.type) {
       case 'snapshot':
         world.serverBusy = !!ev.aanya_busy;

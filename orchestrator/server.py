@@ -2572,7 +2572,7 @@ def _ws_snapshot_for_caller(*, is_admin: bool = False) -> dict:
     }
     visible_ids = {t.id for t in task_runner.tasks_for_caller()}
     snap["tasks"] = [
-        t for t in (snap.get("tasks") or [])
+        {**t, "mine": True} for t in (snap.get("tasks") or [])
         if str(t.get("id") or t.get("task_id") or "") in visible_ids
     ]
     # task_log lines are admin-only on /ws (see ws_hub._ADMIN_ONLY_EVENTS);
