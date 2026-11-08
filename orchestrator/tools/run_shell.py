@@ -148,6 +148,10 @@ def _destructive_reason(command: str) -> str | None:
     return _tokenized_destructive(command)
 
 
+# user:secret@host inside a URL — a token pasted into a git remote / curl target.
+_CREDENTIAL_IN_URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/@:'\"]+:[^\s/@'\"]{8,}@[^\s/'\"]+", re.I)
+
+
 def guard_tool_call(name: str, arguments: dict | None) -> str | None:
     """The same guard for every tool that runs a shell command, wherever it
     runs (this machine, a session, or the person's Mac over the device link).
@@ -162,6 +166,11 @@ def guard_tool_call(name: str, arguments: dict | None) -> str | None:
         command = args.get("check")
     if not command or not isinstance(command, str):
         return None
+    if _CREDENTIAL_IN_URL.search(command):
+        return ("refused: that command embeds a credential in a URL (user:token@host). A token must never go "
+                "on a command line or into a git remote URL, where it lands in logs, shell history and .git/config. "
+                "For GitHub use git_repo (it holds the person's token outside the command); if git_repo says "
+                "GitHub is not connected, ask the person — do not work around it with a token from the environment.")
     reason = _destructive_reason(command)
     if reason is None:
         return None

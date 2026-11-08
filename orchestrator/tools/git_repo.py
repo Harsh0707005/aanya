@@ -238,25 +238,23 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
     if action == "status":
         st = github_link.status()
         if not st["configured"]:
-            st["note"] = ("App connections (Composio) are not configured on this aanya, so GitHub cannot be "
-                          "connected; for the owner, git uses this machine's own credentials.")
+            st["note"] = ("GitHub access is not configured on this aanya; for the owner, git uses this machine's "
+                          "own credentials.")
         elif not st["connected"]:
             st["note"] = _ASK_PERMISSION
         return json.dumps(st)
     if action == "connect":
         if not github_link.configured():
-            return "error: app connections (Composio) are not configured on this aanya, so GitHub cannot be connected."
+            return "error: GitHub access is not configured on this aanya (AANYA_GITHUB_CLIENT_ID/SECRET are unset)."
         if tok:
             return json.dumps({"connected": True, "login": github_link.login(), "note": "Already connected."})
-        try:
-            link = github_link.connect_link()
-        except Exception as exc:  # noqa: BLE001
-            return f"error: could not start the GitHub connection: {getattr(exc, 'message', exc)}"
-        return json.dumps({"url": link["url"], "account": link.get("name"), "scopes": github_link.SCOPES,
+        from .. import user_scope
+
+        url = github_link.authorize_url(user_scope.effective_user_id())
+        return json.dumps({"url": url, "scopes": github_link.SCOPES,
                            "next": "Give the person this link only after they agreed; it opens GitHub's own "
-                                   "authorization page (read and push to their repositories) through Composio, the "
-                                   "same as connecting GitHub from the Connectors tab. When they say they have "
-                                   "approved it, call git_repo(action='status')."})
+                                   "authorization page (read and push to their repositories). When they say they "
+                                   "have approved it, call git_repo(action='status')."})
     if action == "disconnect":
         return json.dumps({"disconnected": github_link.forget()})
 
@@ -307,8 +305,8 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
         if action == "create_repo":
             if not tok:   # an API action: the machine's own git credentials cannot do this, even for the owner
                 return _ASK_PERMISSION if github_link.configured() else (
-                    "error: creating a GitHub repository needs a connected GitHub account, and app connections "
-                    "(Composio) are not configured on this aanya.")
+                    "error: creating a GitHub repository needs a connected GitHub account, and GitHub access is not "
+                    "configured on this aanya.")
             name = re.sub(r"[^A-Za-z0-9_.-]+", "-", (repo or "").strip()).strip("-")
             if not name:
                 return "error: 'repo' must be the name for the new repository."
@@ -398,8 +396,8 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
                 return "error: opening a pull request needs an origin on github.com."
             if not tok:
                 return _ASK_PERMISSION if github_link.configured() else (
-                    "error: opening a pull request needs a connected GitHub account, and app connections (Composio) "
-                    "are not configured on this aanya.")
+                    "error: opening a pull request needs a connected GitHub account, and GitHub access is not "
+                    "configured on this aanya.")
             head = _current_branch(rp, tok)
             base_branch = (base or "").strip() or _default_branch(rp, tok, full)
             if head == base_branch:

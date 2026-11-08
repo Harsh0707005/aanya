@@ -1,4 +1,4 @@
-"""Per-user GitHub access for the server's coding agents, through Composio.
+"""Per-user GitHub access for the server's coding agents.
 
 How the big hosted coding agents handle a person's repository: they never
 touch the laptop's folder. The repo is cloned from GitHub into the agent's
@@ -6,126 +6,170 @@ own sandbox, the work goes on a branch, and git carries it back (push, pull
 request). Only commits move, never files. aanya does the same on the
 shared server, and for that the server needs to act on GitHub AS THE USER.
 
-The permission is the person's ordinary GitHub connection in Composio — the
-same one the Connectors tab and the onboarding offer, under the same aanya
-user id as every other app (composio_link.py). Composio's managed GitHub app
-asks for ``repo`` (clone, push, pull requests), ``user`` (name and commit
-email) and a few more, and Composio hands the connected account's access
-token back to the server (``connected_accounts.get(...).state.val``). Nothing
-extra to register, no callback route, no second consent screen: when a
-request first concerns one of the person's repositories and GitHub is not
-connected, aanya asks in plain words and gives them the Composio sign-in
-link. The token is read here, held briefly in memory, and spent only by
-``git_repo`` (tools/git_repo.py), which runs git OUTSIDE the agent sandbox —
-the agent commits locally, git_repo fetches and pushes as the person. The
-token is never placed in an agent's environment.
+This module is that permission. When a request first concerns one of the
+person's repositories, aanya asks them in plain words whether its server
+may connect to their GitHub (read and push to their repositories). If they
+agree they open a GitHub authorization page (aanya's own OAuth app); the
+callback lands here, and the token is stored in that user's slot of the
+credential vault (credentials.py) under ``GITHUB_TOKEN`` — encrypted, read
+only under their identity, and never placed in a sandboxed agent's
+environment: the agent commits locally, and ``git_repo`` (tools/git_repo.py)
+does the fetch/push OUTSIDE the sandbox with the token, so the token can be
+spent on the person's behalf but never read by what runs for them.
 
-Owner / dev: with no Composio key, or no GitHub account connected, ``token()``
-is None and git simply runs with the machine's own credentials.
+Why not the person's GitHub connection in Composio (the Connectors tab)?
+Tried on 2026-11-08: Composio never hands the application a connected
+account's token — ``connected_accounts.get(...).state.val.access_token`` is
+the literal string "REDACTED", for Composio-managed and custom auth configs
+alike (docs: "Connected-account API responses redact credentials by default"),
+and git clone/push cannot go through Composio's proxy. So GitHub for CODE is
+aanya's own OAuth app below; Composio's GitHub connection stays what it is
+(issues, API actions through Composio tools).
+
+Configuration (platform names, server-wide):
+    AANYA_GITHUB_CLIENT_ID / AANYA_GITHUB_CLIENT_SECRET   the OAuth app
+    AANYA_GITHUB_REDIRECT_URL   optional; default <public base>/github/callback,
+                                the public base being AANYA_PUBLIC_URL or the
+                                request's own host.
+
+Routes (orchestrator/server.py includes the router with no blanket auth; each
+route states its own):
+    POST /github/connect     (auth)   -> {"url": <GitHub authorize link>}
+    GET  /github/callback    (public) GitHub redirects the browser here
+    GET  /github/status      (auth)   -> {"configured", "connected", "login"}
+    POST /github/disconnect  (auth)   revokes the token at GitHub and forgets it
+
+Owner / dev: the owner's Mac already has git credentials, so for the owner
+``token()`` may be None and git simply runs with the machine's own setup; the
+owner can still connect (their vault slot) if they want pushes from the server.
 """
 
 from __future__ import annotations
 
-import sys
-import threading
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
 import time
+import urllib.parse
+import uuid
 
 import requests
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from . import composio_link
+from . import credentials, user_scope
 
-TOOLKIT = "github"
+router = APIRouter()
+_bearer = HTTPBearer(auto_error=False)
+
+SCOPES = "repo read:user user:email"
+_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
+_TOKEN_URL = "https://github.com/login/oauth/access_token"
 API = "https://api.github.com"
+_STATE_TTL_S = 15 * 60
 _HTTP_TIMEOUT = 20
-# What Composio's managed GitHub app is granted (it also asks for gist,
-# notifications, project, workflow and codespace). ``repo`` is what git needs.
-SCOPES = "repo user"
-_CACHE_TTL_S = 5 * 60
 
-_lock = threading.Lock()
-# composio user id -> (monotonic time, {"token", "login", "email", "account_id", "name"})
-# Only a FOUND connection is cached: a person who has just approved the link
-# must see "connected" on the next status call, not five minutes later.
-_cache: dict[str, tuple[float, dict]] = {}
+# Vault names (GITHUB_ prefix = an integration credential, per user).
+TOKEN_NAME = "GITHUB_TOKEN"
+LOGIN_NAME = "GITHUB_LOGIN"
+EMAIL_NAME = "GITHUB_EMAIL"
 
 
 # ---------------------------------------------------------------------------
-# the connection
+# configuration
 # ---------------------------------------------------------------------------
+
+
+def client_id() -> str:
+    return (os.environ.get("AANYA_GITHUB_CLIENT_ID") or "").strip()
+
+
+def client_secret() -> str:
+    return (os.environ.get("AANYA_GITHUB_CLIENT_SECRET") or "").strip()
 
 
 def configured() -> bool:
-    """Composio is set up (COMPOSIO_API_KEY), so GitHub can be connected."""
-    return composio_link.configured()
+    return bool(client_id() and client_secret())
 
 
-def _account(user_id=None) -> dict | None:
-    """The user's connected GitHub account in Composio (oldest connected one)."""
-    rows = composio_link._accounts(user_id).get(TOOLKIT, [])
-    live = [r for r in rows if r.get("status") == "connected" and r.get("id")]
-    return live[0] if live else None
+def _public_base(request: Request | None) -> str:
+    env = (os.environ.get("AANYA_PUBLIC_URL") or "").strip().rstrip("/")
+    if env:
+        return env
+    if request is None:
+        return ""
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}"
 
 
-def _access_token(account_id: str) -> str | None:
-    acc = composio_link.client().connected_accounts.get(account_id)
-    val = getattr(getattr(acc, "state", None), "val", None)
-    tok = getattr(val, "access_token", None)
-    return tok if isinstance(tok, str) and tok else None
+def redirect_url(request: Request | None = None) -> str:
+    explicit = (os.environ.get("AANYA_GITHUB_REDIRECT_URL") or "").strip()
+    if explicit:
+        return explicit
+    return _public_base(request) + "/github/callback"
 
 
-def _resolve(user_id=None, *, refresh: bool = False) -> dict:
-    """{"token", "login", "email", "account_id", "name"} for the user's
-    connected GitHub, or {} when there is none (or Composio is unset)."""
-    if not configured():
-        return {}
-    key = composio_link.composio_user_id(user_id)
-    now = time.monotonic()
-    if not refresh:
-        with _lock:
-            hit = _cache.get(key)
-        if hit and now - hit[0] < _CACHE_TTL_S:
-            return hit[1]
-    info: dict = {}
+# ---------------------------------------------------------------------------
+# signed state: the callback arrives from the browser with no bearer token,
+# so the state carries the user id, signed with the OAuth client secret.
+# ---------------------------------------------------------------------------
+
+
+def _sign(payload: bytes) -> str:
+    return hmac.new(client_secret().encode(), payload, hashlib.sha256).hexdigest()[:40]
+
+
+def make_state(user_id: uuid.UUID, now: float | None = None) -> str:
+    exp = int((now if now is not None else time.time()) + _STATE_TTL_S)
+    payload = f"{user_id}:{exp}:{secrets.token_urlsafe(8)}".encode()
+    body = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    return f"{body}.{_sign(payload)}"
+
+
+def read_state(state: str, now: float | None = None) -> uuid.UUID | None:
+    """The user id the state was issued for, or None when forged/expired."""
     try:
-        acc = _account(user_id)
-        if acc:
-            tok = _access_token(acc["id"])
-            if tok:
-                info = {"token": tok, "account_id": acc["id"], "name": acc.get("name"),
-                        "login": None, "email": None}
-                try:
-                    info["login"], info["email"] = _whoami(tok)
-                except requests.HTTPError as exc:
-                    if getattr(exc.response, "status_code", None) in (401, 403):
-                        info = {}      # the token is dead: not connected, not cached
-                except Exception:  # noqa: BLE001 — git can still run; identity falls back
-                    pass
-    except Exception as exc:  # noqa: BLE001
-        print(f"[github] could not read the GitHub connection: {exc}", file=sys.stderr)
-        info = {}
-    if info:
-        with _lock:
-            _cache[key] = (now, info)
-    return info
+        body, sig = (state or "").split(".", 1)
+        payload = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        if not hmac.compare_digest(sig, _sign(payload)):
+            return None
+        uid_s, exp_s, _nonce = payload.decode().split(":", 2)
+        if int(exp_s) < (now if now is not None else time.time()):
+            return None
+        return uuid.UUID(uid_s)
+    except (ValueError, TypeError):
+        return None
 
 
-def forget_cache(user_id=None) -> None:
-    if not configured():
-        return
-    with _lock:
-        _cache.pop(composio_link.composio_user_id(user_id), None)
+# ---------------------------------------------------------------------------
+# stored connection
+# ---------------------------------------------------------------------------
 
 
 def token(user_id=None) -> str | None:
-    return _resolve(user_id).get("token")
+    try:
+        return credentials.get(TOKEN_NAME, user_id)
+    except Exception:
+        return None
 
 
 def login(user_id=None) -> str | None:
-    return _resolve(user_id).get("login")
+    try:
+        return credentials.get(LOGIN_NAME, user_id)
+    except Exception:
+        return None
 
 
 def email(user_id=None) -> str | None:
-    return _resolve(user_id).get("email")
+    try:
+        return credentials.get(EMAIL_NAME, user_id)
+    except Exception:
+        return None
 
 
 def connected(user_id=None) -> bool:
@@ -133,42 +177,40 @@ def connected(user_id=None) -> bool:
 
 
 def status(user_id=None) -> dict:
-    info = _resolve(user_id)
     return {
         "configured": configured(),
-        "connected": bool(info.get("token")),
-        "login": info.get("login"),
-        "account": info.get("name"),
+        "connected": connected(user_id),
+        "login": login(user_id),
         "scopes": SCOPES,
     }
 
 
-def connect_link(name: str | None = None) -> dict:
-    """Start connecting the caller's GitHub through Composio.
-
-    Returns {"url", "name", "account_id"}; the person opens the url (GitHub's
-    own authorization page, via Composio). Raises composio_link.AppsError when
-    Composio is unset or refuses (e.g. an account by that name is connected).
-    """
-    res = composio_link.connect(TOOLKIT, name)
-    forget_cache()
-    return {"url": res["redirect_url"], "name": res.get("name"), "account_id": res.get("account_id")}
-
-
-def forget(user_id=None) -> bool:
-    """Disconnect every GitHub account of the caller in Composio."""
-    try:
-        res = composio_link.disconnect(TOOLKIT)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[github] disconnect failed: {exc}", file=sys.stderr)
-        return False
-    forget_cache(user_id)
-    return bool(res.get("removed"))
+def authorize_url(user_id: uuid.UUID, request: Request | None = None) -> str:
+    if not configured():
+        raise RuntimeError("GitHub access is not configured on this aanya (AANYA_GITHUB_CLIENT_ID/SECRET)")
+    params = {
+        "client_id": client_id(),
+        "redirect_uri": redirect_url(request),
+        "scope": SCOPES,
+        "state": make_state(user_id),
+        "allow_signup": "false",
+    }
+    return _AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
 
 
-# ---------------------------------------------------------------------------
-# small GitHub API helpers used by git_repo
-# ---------------------------------------------------------------------------
+def _exchange_code(code: str, request: Request | None) -> str:
+    resp = requests.post(
+        _TOKEN_URL,
+        data={"client_id": client_id(), "client_secret": client_secret(), "code": code,
+              "redirect_uri": redirect_url(request)},
+        headers={"Accept": "application/json"},
+        timeout=_HTTP_TIMEOUT,
+    )
+    data = resp.json() if resp.content else {}
+    tok = (data.get("access_token") or "").strip()
+    if resp.status_code != 200 or not tok:
+        raise RuntimeError(data.get("error_description") or data.get("error") or f"GitHub answered {resp.status_code}")
+    return tok
 
 
 def api_headers(tok: str) -> dict[str, str]:
@@ -193,6 +235,36 @@ def _whoami(tok: str) -> tuple[str, str]:
     if not mail:
         mail = f"{data.get('id', 0)}+{user_login}@users.noreply.github.com"
     return user_login, mail
+
+
+def store(user_id: uuid.UUID, tok: str, user_login: str, mail: str) -> None:
+    with user_scope.acting_as(user_id):
+        credentials.set(TOKEN_NAME, tok, user_id)
+        credentials.set(LOGIN_NAME, user_login, user_id)
+        credentials.set(EMAIL_NAME, mail, user_id)
+
+
+def forget(user_id=None) -> bool:
+    tok = token(user_id)
+    if tok and configured():
+        try:  # best-effort revoke so the grant disappears from the person's GitHub settings too
+            requests.delete(f"{API}/applications/{client_id()}/token", auth=(client_id(), client_secret()),
+                            json={"access_token": tok}, headers={"Accept": "application/vnd.github+json"},
+                            timeout=_HTTP_TIMEOUT)
+        except Exception:  # noqa: BLE001
+            pass
+    removed = False
+    for name in (TOKEN_NAME, LOGIN_NAME, EMAIL_NAME):
+        try:
+            removed = credentials.delete(name, user_id) or removed
+        except Exception:  # noqa: BLE001
+            pass
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# small GitHub API helpers used by git_repo
+# ---------------------------------------------------------------------------
 
 
 def list_repos(tok: str, query: str | None = None, limit: int = 30) -> list[dict]:
@@ -248,3 +320,61 @@ def create_repo(tok: str, name: str, private: bool = True, description: str = ""
         raise RuntimeError(resp.json().get("errors", [{}])[0].get("message") or "GitHub refused to create the repository")
     resp.raise_for_status()
     return resp.json()
+
+
+# ---------------------------------------------------------------------------
+# routes
+# ---------------------------------------------------------------------------
+
+
+def _caller(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(_bearer)):
+    from . import server as srv
+
+    return srv._resolved_user(request, creds)
+
+
+@router.get("/github/status")
+def github_status(resolved=Depends(_caller)) -> dict:
+    with user_scope.acting_as(resolved.user_id):
+        return status(resolved.user_id)
+
+
+@router.post("/github/connect")
+def github_connect(request: Request, resolved=Depends(_caller)) -> dict:
+    if not configured():
+        raise HTTPException(status_code=503, detail="GitHub access is not configured on this aanya")
+    return {"url": authorize_url(resolved.user_id, request), "scopes": SCOPES}
+
+
+@router.post("/github/disconnect")
+def github_disconnect(resolved=Depends(_caller)) -> dict:
+    with user_scope.acting_as(resolved.user_id):
+        removed = forget(resolved.user_id)
+    return {"disconnected": removed}
+
+
+_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>aanya · GitHub</title>
+<style>body{{font:16px/1.5 -apple-system,system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;height:100vh;margin:0}}
+main{{max-width:28rem;padding:2rem;text-align:center}}h1{{font-size:1.25rem;margin:0 0 .5rem}}p{{color:#bbb;margin:0}}</style></head>
+<body><main><h1>{title}</h1><p>{text}</p></main></body></html>"""
+
+
+@router.get("/github/callback", response_class=HTMLResponse)
+def github_callback(request: Request, code: str | None = Query(default=None), state: str | None = Query(default=None),
+                    error: str | None = Query(default=None), error_description: str | None = Query(default=None)):
+    if not configured():
+        return HTMLResponse(_PAGE.format(title="Not set up", text="GitHub access is not configured on this aanya."), status_code=503)
+    uid = read_state(state or "")
+    if uid is None:
+        return HTMLResponse(_PAGE.format(title="That link has expired", text="Ask aanya to connect GitHub again."), status_code=400)
+    if error or not code:
+        return HTMLResponse(_PAGE.format(title="GitHub was not connected",
+                                         text=error_description or error or "No authorization code came back."), status_code=400)
+    try:
+        tok = _exchange_code(code, request)
+        user_login, mail = _whoami(tok)
+        store(uid, tok, user_login, mail)
+    except Exception as exc:  # noqa: BLE001 — shown to the person, never a 500 page
+        return HTMLResponse(_PAGE.format(title="GitHub was not connected", text=str(exc)[:300]), status_code=502)
+    return HTMLResponse(_PAGE.format(title=f"Connected as {user_login}",
+                                     text="aanya can now read and push to your repositories. You can close this tab and go back to aanya."))
