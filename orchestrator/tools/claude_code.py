@@ -422,7 +422,7 @@ def _claude_code_locked(
     # A confined user's agent runs in a sandbox with its own minimal
     # environment (the real credential stays outside, behind the loopback
     # proxy); owner / dev get argv back unchanged and the env built below.
-    from .. import agent_sandbox
+    from .. import agent_cgroup, agent_sandbox
 
     argv, env, sandbox_err = agent_sandbox.prepare("claude", argv, cwd)
     if sandbox_err:
@@ -430,6 +430,10 @@ def _claude_code_locked(
     if env is None:
         env = _own_env()
     try:
+        # Each run gets its own memory allowance (orchestrator/agent_cgroup.py):
+        # a runaway build is killed by the kernel inside its own cgroup instead
+        # of taking the brain down. No-op where cgroups are not delegated.
+        allowance = agent_cgroup.Allowance("claude")
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -438,8 +442,10 @@ def _claude_code_locked(
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            preexec_fn=allowance.preexec_fn(),
         )
     except FileNotFoundError:
+        allowance.finish()
         return _not_installed("claude (Claude Code)")
 
     timed_out = False
@@ -617,6 +623,7 @@ def _claude_code_locked(
             is_error = bool(event.get("is_error")) or subtype.startswith("error")
 
     proc.wait()
+    out_of_memory = allowance.finish()
 
     if interrupted and not cancelled:
         if info is not None:
@@ -628,6 +635,8 @@ def _claude_code_locked(
         # announcement). core.run's own cancel_event check right after this
         # call is what actually stops the run.
         return "(cancelled)"
+    if out_of_memory:
+        return "error: " + allowance.note("claude-code")
     if timed_out:
         diagnosis = f" — {timeout_diagnosis}" if timeout_diagnosis else ""
         if timeout_kind == "idle":

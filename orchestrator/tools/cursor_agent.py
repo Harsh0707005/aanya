@@ -325,12 +325,16 @@ def _cursor_agent_locked(
     ]
     # A confined user's agent runs in a sandbox that sees only their
     # workspace; owner / dev get argv back unchanged (see agent_sandbox).
-    from .. import agent_sandbox
+    from .. import agent_cgroup, agent_sandbox
 
     argv, env, sandbox_err = agent_sandbox.prepare("cursor", argv, cwd)
     if sandbox_err:
         return sandbox_err
     try:
+        # Each run gets its own memory allowance (orchestrator/agent_cgroup.py):
+        # a runaway build is killed by the kernel inside its own cgroup instead
+        # of taking the brain down. No-op where cgroups are not delegated.
+        allowance = agent_cgroup.Allowance("cursor")
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -339,8 +343,10 @@ def _cursor_agent_locked(
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            preexec_fn=allowance.preexec_fn(),
         )
     except FileNotFoundError:
+        allowance.finish()
         return _not_installed("cursor-agent")
 
     timed_out = False
@@ -501,6 +507,7 @@ def _cursor_agent_locked(
             is_error = bool(event.get("is_error"))
 
     proc.wait()
+    out_of_memory = allowance.finish()
 
     if interrupted and not cancelled:
         if info is not None:
@@ -513,6 +520,8 @@ def _cursor_agent_locked(
         # after this call returns) is what actually stops the run; this string
         # is mostly for the action log, since the model rarely sees it.
         return "(cancelled)"
+    if out_of_memory:
+        return "error: " + allowance.note("cursor-agent")
     if timed_out:
         diagnosis = f" — {timeout_diagnosis}" if timeout_diagnosis else ""
         if timeout_kind == "idle":

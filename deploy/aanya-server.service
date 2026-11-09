@@ -25,5 +25,14 @@ StandardError=journal
 PrivateTmp=true
 ProtectSystem=full
 
+# Each coding-agent run gets its own cgroup with a memory cap
+# (orchestrator/agent_cgroup.py), so a runaway build is killed on its own
+# instead of the kernel's OOM killer picking the brain. That needs the unit's
+# cgroup delegated to the service user, with the service's own processes in a
+# subgroup so controllers can be enabled for siblings. Without these two
+# lines the cap is skipped (one warning in the journal), nothing else changes.
+Delegate=memory pids
+DelegateSubgroup=supervisor
+
 [Install]
 WantedBy=multi-user.target
