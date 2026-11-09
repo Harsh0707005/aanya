@@ -290,14 +290,15 @@ def retrieve(
         for m in near:
             by_id.setdefault(m["id"], m)
             cosine[m["id"]] = m["cosine"]
-    if not use_vectors:
-        all_mem = store.all_memories(include_superseded=include_superseded, include_archived=include_archived)
-        if not all_mem and not by_id:
-            return []
-        for m in all_mem:
+    if not use_vectors and q_emb is not None:
+        # No pgvector: the same top-N from a shared, cached per-user matrix
+        # (store.scan_nearest_memories), never a per-turn read of every row.
+        for m in store.scan_nearest_memories(
+            q_emb, limit=_CANDIDATE_POOL,
+            include_superseded=include_superseded, include_archived=include_archived,
+        ):
             by_id.setdefault(m["id"], m)
-        if q_emb is not None:
-            cosine.update(_cosine_scores(q_emb, by_id))
+            cosine[m["id"]] = m["cosine"]
 
     # --- keyword ------------------------------------------------------------
     kw_rows = store.keyword_search(
@@ -393,8 +394,11 @@ def relevant_episodes(
     # Same split as retrieve(): indexed top-N when pgvector is present (plus
     # the entity-linked episodes, which are force-considered), full scan
     # otherwise. 20 nearest is far more than the 0.35 floor ever admits.
-    if q_emb is not None and store.vector_available():
-        near = store.nearest_episodes(q_emb, limit=20)
+    if q_emb is not None:
+        if store.vector_available():
+            near = store.nearest_episodes(q_emb, limit=20)
+        else:
+            near = store.scan_nearest_episodes(q_emb, limit=20)
         episodes = {ep["id"]: ep for ep in near}
         for ep in entity_ep_rows:
             episodes.setdefault(ep["id"], ep)

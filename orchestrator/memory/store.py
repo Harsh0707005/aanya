@@ -646,6 +646,7 @@ def insert_memory(
             new_id = cur.fetchone()[0]
             _write_vector(cur, "memory_vectors", "memory_id", new_id, embedding)
         conn.commit()
+        invalidate_scan_cache()
         if source_exchange_id is None:
             provenance.note(new_id)
         return new_id
@@ -670,6 +671,7 @@ def supersede_memory(old_id: int, new_id: int) -> None:
                 (new_id, old_id, *scope_params),
             )
         conn.commit()
+        invalidate_scan_cache()
     except Exception as exc:
         print(f"[orchestrator] warning: failed to supersede memory: {exc}", file=sys.stderr)
     finally:
@@ -702,6 +704,7 @@ def update_memory(
             if ok:
                 _write_vector(cur, "memory_vectors", "memory_id", memory_id, embedding)
         conn.commit()
+        invalidate_scan_cache()
         return ok
     except Exception as exc:
         print(f"[orchestrator] warning: failed to update memory: {exc}", file=sys.stderr)
@@ -735,6 +738,7 @@ def delete_memory(memory_id: int) -> bool:
                     (memory_id, *scope_params),
                 )
         conn.commit()
+        invalidate_scan_cache()
         return ok
     except Exception as exc:
         print(f"[orchestrator] warning: failed to delete memory: {exc}", file=sys.stderr)
@@ -770,6 +774,7 @@ def archive_stale_memories(older_than_days: int = 90, max_access_count: int = 0)
             )
             n = cur.rowcount
         conn.commit()
+        invalidate_scan_cache()
         return n
     except Exception as exc:
         print(f"[orchestrator] warning: failed to archive stale memories: {exc}", file=sys.stderr)
@@ -2260,6 +2265,7 @@ def insert_episode(title, narrative, outcome, embedding, entity_ids, started_at,
                     (eid, ent),
                 )
         conn.commit()
+        invalidate_scan_cache()
         return eid
     except Exception as exc:
         print(f"[orchestrator] warning: failed to save episode: {exc}", file=sys.stderr)
@@ -2787,6 +2793,221 @@ def nearest_episodes(q_emb, limit: int = 20) -> list[dict]:
         ]
     except Exception as exc:
         print(f"[orchestrator] warning: vector episode search failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Full-scan semantic search WITHOUT pgvector, from one shared matrix per user
+# ---------------------------------------------------------------------------
+# Before this, the no-pgvector path (the EC2 server) read EVERY memory row —
+# content, metadata and a 1536-float embedding as a Python list — on every
+# turn, scored it in Python, and threw it away. One turn of the owner's
+# 3.7k-row corpus is ~200 MB of Python objects. Thirty concurrent turns in a
+# load test (2026-11-09) did that thirty times at once: the brain reached
+# 14 GB resident, the box went into swap and stopped answering.
+#
+# Now each (user, visibility) pair has ONE L2-normalised float32 matrix
+# (3.7k x 1536 x 4 B = 23 MB), built once, shared by every concurrent turn,
+# streamed in from the database in batches so the build itself never holds
+# the whole corpus as Python lists, rebuilt after `_SCAN_TTL_SECONDS` or when
+# a memory/episode is written, and with at most `_SCAN_BUILD_SLOTS` builds in
+# flight process-wide. A query is one matrix-vector product; only the top
+# `limit` rows are then read from the table, so the result has exactly the
+# shape nearest_memories()/nearest_episodes() return.
+_SCAN_TTL_SECONDS = 120.0
+_SCAN_MAX_ENTRIES = 16          # per process: users x visibility variants
+_SCAN_BUILD_SLOTS = 2
+_SCAN_BATCH = 500
+_scan_cache: dict = {}
+_scan_cache_lock = threading.Lock()
+_scan_build_locks: dict = {}
+_scan_build_slots = threading.BoundedSemaphore(_SCAN_BUILD_SLOTS)
+
+
+def invalidate_scan_cache() -> None:
+    """Drop every cached matrix (called after any memory/episode write)."""
+    with _scan_cache_lock:
+        _scan_cache.clear()
+
+
+def _scan_key(table: str, include_superseded: bool, include_archived: bool) -> tuple:
+    return (table, str(user_scope.effective_user_id()), bool(include_superseded), bool(include_archived))
+
+
+def _scan_source_sql(table: str, include_superseded: bool, include_archived: bool) -> tuple[str, tuple]:
+    if table == "memories":
+        where, params = _memory_where(include_superseded, include_archived)
+        return f"SELECT id, embedding FROM memories{where} AND embedding IS NOT NULL", params
+    scope_sql, scope_params = user_scope.scope_clause("user_id")
+    return f"SELECT id, embedding FROM episodes WHERE {scope_sql} AND embedding IS NOT NULL", scope_params
+
+
+def _build_scan_matrix(table: str, include_superseded: bool, include_archived: bool):
+    """ids (int64 array) and a row-normalised float32 matrix, or None."""
+    import numpy as np
+
+    conn = _connect()
+    if conn is None:
+        return None
+    sql, params = _scan_source_sql(table, include_superseded, include_archived)
+    ids: list[int] = []
+    chunks: list = []
+    try:
+        # A server-side cursor streams the rows in batches, so the build holds
+        # one batch of Python lists at a time, not the whole corpus.
+        with conn.cursor(name=f"aanya_scan_{os.getpid()}_{threading.get_ident()}") as cur:
+            cur.itersize = _SCAN_BATCH
+            cur.execute(sql, params)
+            batch_ids: list[int] = []
+            batch_vecs: list = []
+            for row in cur:
+                emb = row[1]
+                if not emb or len(emb) != _VECTOR_DIM:
+                    continue  # another embeddings model's vector: incomparable
+                batch_ids.append(int(row[0]))
+                batch_vecs.append(emb)
+                if len(batch_vecs) >= _SCAN_BATCH:
+                    chunks.append(np.asarray(batch_vecs, dtype=np.float32))
+                    ids.extend(batch_ids)
+                    batch_ids, batch_vecs = [], []
+            if batch_vecs:
+                chunks.append(np.asarray(batch_vecs, dtype=np.float32))
+                ids.extend(batch_ids)
+        conn.commit()
+    except Exception as exc:
+        print(f"[orchestrator] warning: could not build the {table} scan matrix: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+    if not ids:
+        return {"ids": np.zeros(0, dtype=np.int64), "mat": np.zeros((0, _VECTOR_DIM), dtype=np.float32)}
+    mat = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+    norms = np.linalg.norm(mat, axis=1)
+    keep = norms > 0
+    mat = mat[keep] / norms[keep][:, None]
+    return {"ids": np.asarray(ids, dtype=np.int64)[keep], "mat": mat}
+
+
+def _scan_matrix(table: str, include_superseded: bool, include_archived: bool):
+    import time as _time
+
+    key = _scan_key(table, include_superseded, include_archived)
+    now = _time.monotonic()
+    with _scan_cache_lock:
+        hit = _scan_cache.get(key)
+        if hit is not None and now - hit["built_at"] < _SCAN_TTL_SECONDS:
+            return hit
+        lock = _scan_build_locks.setdefault(key, threading.Lock())
+    with lock:  # concurrent turns for the same user wait for ONE build
+        with _scan_cache_lock:
+            hit = _scan_cache.get(key)
+            if hit is not None and _time.monotonic() - hit["built_at"] < _SCAN_TTL_SECONDS:
+                return hit
+        with _scan_build_slots:  # and the process builds at most two at once
+            built = _build_scan_matrix(table, include_superseded, include_archived)
+        if built is None:
+            return None
+        built["built_at"] = _time.monotonic()
+        with _scan_cache_lock:
+            if len(_scan_cache) >= _SCAN_MAX_ENTRIES and key not in _scan_cache:
+                oldest = min(_scan_cache, key=lambda k: _scan_cache[k]["built_at"])
+                _scan_cache.pop(oldest, None)
+            _scan_cache[key] = built
+        return built
+
+
+def _scan_top(entry, q_emb, limit: int) -> list[tuple[int, float]]:
+    """(id, cosine) for the `limit` nearest rows of a cached matrix."""
+    import numpy as np
+
+    if entry is None or entry["ids"].size == 0:
+        return []
+    q = np.asarray(q_emb, dtype=np.float32)
+    if q.ndim != 1 or q.shape[0] != entry["mat"].shape[1]:
+        return []
+    qn = float(np.linalg.norm(q))
+    if qn == 0:
+        return []
+    sims = entry["mat"] @ (q / qn)
+    k = min(int(limit), sims.shape[0])
+    if k <= 0:
+        return []
+    idx = np.argpartition(-sims, k - 1)[:k]
+    idx = idx[np.argsort(-sims[idx])]
+    return [(int(entry["ids"][i]), float(sims[i])) for i in idx]
+
+
+def scan_nearest_memories(
+    q_emb,
+    limit: int = 150,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+) -> list[dict]:
+    """nearest_memories() for a database WITHOUT pgvector: same filters, same
+    shape (all_memories() dicts plus 'cosine', nearest first), computed from
+    the shared per-user matrix instead of a per-turn full read."""
+    ranked = _scan_top(_scan_matrix("memories", include_superseded, include_archived), q_emb, limit)
+    if not ranked:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        where, where_params = _memory_where(include_superseded, include_archived)
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_MEMORY_COLS} FROM memories{where} AND id = ANY(%s)",
+                (*where_params, [mid for mid, _ in ranked]),
+            )
+            rows = {r[0]: _row_to_memory(r) for r in cur.fetchall()}
+        out = []
+        for mid, cos in ranked:
+            m = rows.get(mid)
+            if m is None:
+                continue  # written/hidden since the matrix was built
+            m["cosine"] = cos
+            out.append(m)
+        return out
+    except Exception as exc:
+        print(f"[orchestrator] warning: scan memory search failed: {exc}", file=sys.stderr)
+        return []
+    finally:
+        conn.close()
+
+
+def scan_nearest_episodes(q_emb, limit: int = 20) -> list[dict]:
+    """nearest_episodes() without pgvector (all_episodes() shape + 'cosine')."""
+    ranked = _scan_top(_scan_matrix("episodes", False, False), q_emb, limit)
+    if not ranked:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    try:
+        scope_sql, scope_params = user_scope.scope_clause("user_id")
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT id, title, narrative, outcome, embedding, created_at FROM episodes "
+                f"WHERE {scope_sql} AND id = ANY(%s)",
+                (*scope_params, [eid for eid, _ in ranked]),
+            )
+            rows = {
+                r[0]: {"id": r[0], "title": r[1], "narrative": r[2], "outcome": r[3],
+                       "embedding": r[4], "created_at": r[5]}
+                for r in cur.fetchall()
+            }
+        out = []
+        for eid, cos in ranked:
+            ep = rows.get(eid)
+            if ep is None:
+                continue
+            ep["cosine"] = cos
+            out.append(ep)
+        return out
+    except Exception as exc:
+        print(f"[orchestrator] warning: scan episode search failed: {exc}", file=sys.stderr)
         return []
     finally:
         conn.close()
