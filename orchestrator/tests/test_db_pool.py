@@ -333,3 +333,13 @@ def test_store_modules_work_end_to_end_in_production_mode(prod, monkeypatch):
         if mid:
             store.delete_memory(mid)
     assert _settled()["in_use"] == 0
+
+
+def test_pool_defaults_fit_thirty_concurrent_turns(monkeypatch):
+    """Each turn's pre-flight is 11 concurrent lookups; the defaults must take
+    a burst of 30 turns (330 requests) without failing any fast."""
+    for name in ("AANYA_DB_POOL_MIN", "AANYA_DB_POOL_MAX", "AANYA_DB_POOL_MAX_WAITING", "AANYA_DB_POOL_TIMEOUT"):
+        monkeypatch.delenv(name, raising=False)
+    s = db.pool_settings()
+    assert s["max_size"] >= 50 and s["max_waiting"] >= 330
+    assert s["max_size"] + 20 <= 100  # background processes + Postgres' default max_connections

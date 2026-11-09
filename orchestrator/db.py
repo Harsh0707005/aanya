@@ -52,10 +52,20 @@ Production details that matter:
   parent's sockets): the pool key includes the pid.
 
 Settings (production defaults): ``AANYA_DB_POOL_MIN`` 2, ``AANYA_DB_POOL_MAX``
-20, ``AANYA_DB_POOL_TIMEOUT`` 10 s (how long a caller waits for a free
-connection), ``AANYA_DB_POOL_MAX_WAITING`` 200 (callers queued before new ones
+50, ``AANYA_DB_POOL_TIMEOUT`` 10 s (how long a caller waits for a free
+connection), ``AANYA_DB_POOL_MAX_WAITING`` 1000 (callers queued before new ones
 fail fast), ``AANYA_DB_POOL_MAX_LIFETIME`` 1800 s, ``AANYA_DB_POOL_MAX_IDLE``
 600 s, ``AANYA_DB_POOL_CHECK`` 1 (validate on checkout).
+
+Why 50 / 1000 (2026-11-09 load test, 30 people chatting at once on the live
+box): every turn's pre-flight fires 11 store lookups concurrently, so 30
+turns are 330 connection requests at once. With max 20 and 200 waiting the
+excess failed instantly ("already 200 requests waiting"), the rest waited the
+full 10 s per lookup and timed out, and answers took 60-200 s with no memory
+in them. The lookups themselves take tens of milliseconds, so a wider pool
+and a longer queue clear the same burst in about a second. 50 stays under
+Postgres' default ``max_connections`` of 100 together with the background
+processes; raise both together if the pool is widened further.
 """
 
 from __future__ import annotations
@@ -123,12 +133,12 @@ def _bool_env(name: str, default: bool) -> bool:
 
 def pool_settings() -> dict:
     mn = max(0, _int_env("AANYA_DB_POOL_MIN", 2))
-    mx = max(1, _int_env("AANYA_DB_POOL_MAX", 20))
+    mx = max(1, _int_env("AANYA_DB_POOL_MAX", 50))
     return {
         "min_size": min(mn, mx),
         "max_size": mx,
         "timeout": _float_env("AANYA_DB_POOL_TIMEOUT", 10.0),
-        "max_waiting": max(0, _int_env("AANYA_DB_POOL_MAX_WAITING", 200)),
+        "max_waiting": max(0, _int_env("AANYA_DB_POOL_MAX_WAITING", 1000)),
         "max_lifetime": _float_env("AANYA_DB_POOL_MAX_LIFETIME", 1800.0),
         "max_idle": _float_env("AANYA_DB_POOL_MAX_IDLE", 600.0),
         "check": _bool_env("AANYA_DB_POOL_CHECK", True),

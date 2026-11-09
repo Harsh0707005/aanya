@@ -12,6 +12,11 @@ EnvironmentFile=/opt/aanya/.env
 # into both /usr/local/bin and ~__USER__/.local/bin; keep both on PATH so
 # either install layout works under systemd's otherwise-minimal environment.
 Environment=PATH=/home/__USER__/.local/bin:/usr/local/bin:/usr/bin:/bin
+# A threaded Python process on glibc otherwise grows one malloc arena per
+# thread and keeps the peak: after a burst of 30 concurrent turns the brain
+# sat at 4.2 GB resident with nothing running. Two arenas keep the footprint
+# close to what is actually in use.
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/aanya/.venv/bin/aanya-reload aanya-server
 Restart=always
 RestartSec=5
