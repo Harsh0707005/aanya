@@ -32,6 +32,7 @@ import re
 import sys
 import threading
 
+from .. import db
 from . import store
 
 # Source kinds whose request text repeats verbatim run after run.
@@ -79,8 +80,13 @@ def _conn():
         with _schema_lock:
             if not _schema_ready:
                 try:
+                    fp = db.schema_fingerprint(__file__)  # once per code version, not per process
+                    if db.schema_current(conn, __name__, fp):
+                        _schema_ready = True
+                        return conn
                     with conn.cursor() as cur:
                         cur.execute(_DDL)
+                        db.mark_schema_current(cur, __name__, fp)
                     conn.commit()
                     _schema_ready = True
                 except Exception as exc:

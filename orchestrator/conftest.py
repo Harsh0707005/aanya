@@ -41,6 +41,8 @@ def _restore_dev_schema_shape():
             cur.execute("DROP INDEX IF EXISTS app_landmarks_uniq_user_idx")
             cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS app_landmarks_uniq_idx ON app_landmarks (app, kind, lower(note))")
             cur.execute("DROP INDEX IF EXISTS lessons_uniq_user_idx")
+            # the fingerprints say "schema current" — not after a shape change
+            cur.execute("DELETE FROM schema_applied WHERE to_regclass('schema_applied') IS NOT NULL")
             cur.execute("SELECT 1 FROM pg_constraint WHERE conname = 'lessons_tool_name_lesson_key'")
             if cur.fetchone() is None:
                 cur.execute("ALTER TABLE lessons ADD CONSTRAINT lessons_tool_name_lesson_key UNIQUE (tool_name, lesson)")

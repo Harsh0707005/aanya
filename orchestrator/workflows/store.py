@@ -89,6 +89,10 @@ def _ensure_schema(conn) -> None:
     with _schema_lock:
         if _schema_ready:
             return
+        fp = db.schema_fingerprint(__file__)  # once per code version, not per process
+        if db.schema_current(conn, __name__, fp):
+            _schema_ready = True
+            return
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
             cur.execute(_SCHEMA)
@@ -98,6 +102,7 @@ def _ensure_schema(conn) -> None:
             # doesn't yet carry request-scoped user identity — see that
             # module's docstring on the propagation gap.
             user_scope.add_user_id_column(cur, "workflows")
+            db.mark_schema_current(cur, __name__, fp)
         conn.commit()
         _schema_ready = True
 

@@ -372,12 +372,23 @@ def production_isolation_schema(cur) -> None:
     )
 
 
+def _schema_fingerprint() -> str:
+    return db.schema_fingerprint(__file__)
+
+
 def _ensure_schema(conn) -> None:
     global _schema_ready
     if _schema_ready:
         return
     with _schema_lock:
         if _schema_ready:  # another thread in this process may have just finished
+            return
+        # Once per code version, not once per process (see db.schema_current):
+        # the detached learner subprocesses used to re-run the 17 ALTER
+        # TABLEs below on every spawn and deadlock the brain's reads.
+        fp = _schema_fingerprint()
+        if db.schema_current(conn, __name__, fp):
+            _schema_ready = True
             return
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
@@ -403,6 +414,7 @@ def _ensure_schema(conn) -> None:
 
                 shared_knowledge.production_schema(cur, "lessons")
                 production_isolation_schema(cur)
+            db.mark_schema_current(cur, __name__, fp)
         conn.commit()
         _schema_ready = True
 
@@ -1737,6 +1749,11 @@ def exchanges_since_marker() -> tuple[list[dict], int]:
             cur.execute("SELECT consolidated_through_id FROM memory_state WHERE id = 1")
             row = cur.fetchone()
             marker = row[0] if row else 0
+            # End this transaction before touching `exchanges`: holding the
+            # memory_state lock while waiting on exchanges is one half of the
+            # AB/BA deadlock with the schema DDL (which locks them the other
+            # way round).
+            conn.commit()
             cur.execute(
                 "SELECT id, query, response, user_id, source FROM exchanges WHERE id > %s "
                 "AND (source IS NULL OR source NOT LIKE 'ephemeral:%%') ORDER BY id",

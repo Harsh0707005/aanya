@@ -22,6 +22,7 @@ Runnable directly: `python -m orchestrator.workflows.capture <exchange_id>`.
 
 import json
 import subprocess
+import threading
 import sys
 from pathlib import Path
 
@@ -148,11 +149,24 @@ def main(exchange_id: int) -> None:
     _save_if_reusable(parsed, exchange_id)
 
 
+_children: list = []
+_children_lock = threading.Lock()
+_MAX_CHILDREN = 2
+
+
 def trigger_background_capture(exchange_id: int) -> None:
     """Spawn a fully detached process so the current call is never delayed —
-    identical pattern to consolidate.trigger_background_consolidation()."""
+    identical pattern to consolidate.trigger_background_consolidation().
+
+    At most `_MAX_CHILDREN` capture processes at once; past that the exchange
+    is skipped (capture is best-effort learning, and a burst of turns must
+    not become a burst of Python processes)."""
+    with _children_lock:
+        _children[:] = [c for c in _children if c.poll() is None]
+        if len(_children) >= _MAX_CHILDREN:
+            return
     try:
-        subprocess.Popen(
+        child = subprocess.Popen(
             [sys.executable, "-m", "orchestrator.workflows.capture", str(exchange_id)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -161,6 +175,8 @@ def trigger_background_capture(exchange_id: int) -> None:
             cwd=str(_REPO_ROOT),
             env=user_scope.subprocess_env(),  # act as the run's user, not the owner
         )
+        with _children_lock:
+            _children.append(child)
     except Exception as exc:
         print(f"[workflows] warning: failed to start background capture: {exc}", file=sys.stderr)
 

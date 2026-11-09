@@ -18,6 +18,8 @@ import json
 import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -160,19 +162,38 @@ def should_consolidate() -> bool:
     return len(exchanges) >= _CONSOLIDATION_THRESHOLD
 
 
+_spawn_lock = threading.Lock()
+_last_child = None
+_last_spawn_at = 0.0
+_MIN_SPAWN_GAP_S = 60.0
+
+
 def trigger_background_consolidation() -> None:
-    """Spawn a fully detached process so the current call is never delayed."""
-    try:
-        subprocess.Popen(
-            [sys.executable, "-m", "orchestrator.memory.consolidate"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            cwd=str(_REPO_ROOT),
-        )
-    except Exception as exc:
-        print(f"[memory] warning: failed to start background consolidation: {exc}", file=sys.stderr)
+    """Spawn a fully detached process so the current call is never delayed.
+
+    At most ONE child at a time, and never two within a minute: after a burst
+    of turns every turn's end satisfies should_consolidate() until the marker
+    advances, and spawning a full Python process per turn (30 in a minute in
+    the 2026-11-09 load test) cost more CPU than the turns themselves. One
+    child drains the whole backlog anyway."""
+    global _last_child, _last_spawn_at
+    with _spawn_lock:
+        if _last_child is not None and _last_child.poll() is None:
+            return
+        if time.monotonic() - _last_spawn_at < _MIN_SPAWN_GAP_S:
+            return
+        try:
+            _last_child = subprocess.Popen(
+                [sys.executable, "-m", "orchestrator.memory.consolidate"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                cwd=str(_REPO_ROOT),
+            )
+            _last_spawn_at = time.monotonic()
+        except Exception as exc:
+            print(f"[memory] warning: failed to start background consolidation: {exc}", file=sys.stderr)
 
 
 def _refresh_entity_summary(provider, entity_id: int, entity_name: str) -> None:

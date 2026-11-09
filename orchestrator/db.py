@@ -412,3 +412,81 @@ def reset_outage_state() -> None:
 
 
 atexit.register(close_pools, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# schema fingerprints: run a module's DDL once per CODE VERSION, not once per
+# PROCESS
+# ---------------------------------------------------------------------------
+# Every self-migrating module ran its CREATE TABLE / ALTER TABLE ... IF NOT
+# EXISTS block on first use in each process. Harmless for one long-lived
+# brain; not for the detached learner subprocesses (consolidation, workflow
+# capture) that are spawned per turn: each new process re-ran the memory
+# store's 17 ALTER TABLEs, each taking a brief AccessExclusiveLock. Under a
+# burst of 30 turns (2026-11-09) those ALTERs queued behind the brain's own
+# reads, every new SELECT on `exchanges`/`memories` then queued behind the
+# pending ALTER, and the whole second wave answered in 85-90 s with 24
+# deadlocks logged — the same memory_state/exchanges AB/BA cycle fixed once
+# before, back by another route.
+#
+# A module now records a fingerprint of the code that produced its schema in
+# `schema_applied`; a later process whose fingerprint matches skips the DDL
+# with one plain SELECT (AccessShareLock on a one-row table). Any edit to the
+# module file (or to the shared helpers the DDL calls) changes the
+# fingerprint, so the DDL runs again exactly once per deploy — never stale,
+# never per process. A database without the table (fresh, or restored from
+# an older dump) simply runs the DDL.
+_SCHEMA_APPLIED_DDL = (
+    "CREATE TABLE IF NOT EXISTS schema_applied ("
+    " module TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,"
+    " applied_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+)
+
+
+def schema_fingerprint(*paths: str, extra: str = "") -> str:
+    """sha256 over the given source files plus the deployment mode and the
+    shared DDL helpers every module's schema block may call."""
+    import hashlib
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    files = list(paths) + [os.path.join(here, "user_scope.py"), os.path.join(here, "shared_knowledge.py")]
+    h = hashlib.sha256()
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                h.update(fh.read())
+        except OSError:
+            h.update(b"missing:" + f.encode())
+        h.update(b"\0")
+    h.update(("production" if deployment.is_production() else "dev").encode())
+    h.update(extra.encode())
+    return h.hexdigest()[:32]
+
+
+def schema_current(conn, module: str, fingerprint: str) -> bool:
+    """True when this module's DDL already ran for exactly this code version.
+    Never raises; a missing table or any error means 'run the DDL'."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('schema_applied')")
+            if cur.fetchone()[0] is None:
+                return False
+            cur.execute("SELECT fingerprint FROM schema_applied WHERE module = %s", (module,))
+            row = cur.fetchone()
+        return bool(row and row[0] == fingerprint)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def mark_schema_current(cur, module: str, fingerprint: str) -> None:
+    """Record that the DDL ran (same transaction as the DDL itself)."""
+    cur.execute(_SCHEMA_APPLIED_DDL)
+    cur.execute(
+        "INSERT INTO schema_applied (module, fingerprint) VALUES (%s, %s) "
+        "ON CONFLICT (module) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, applied_at = now()",
+        (module, fingerprint),
+    )
