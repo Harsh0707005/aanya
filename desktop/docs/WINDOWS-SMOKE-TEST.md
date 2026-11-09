@@ -21,9 +21,9 @@ pass/fail, because the brain's prompt is tuned to the helper's wording.
 2. Install, launch, sign in with a normal (non-owner) account.
 3. Confirm the device link is up: Settings should show the device connected,
    and the brain's device block (ask aanya "what can you do on this computer?")
-   should list **run_shell, terminal, family:browser, screen_capture, view_image,
-   image_locate, desktop_control** (+ `family:coding` only if `cursor-agent` /
-   `claude` is installed). ✎ If `desktop_control`/`screen_capture` are missing,
+   should list **run_shell, terminal, family:browser, browser_vision, screen_capture,
+   view_image, image_locate, desktop_control** (+ `family:coding` only if
+   `cursor-agent` / `claude` is installed). ✎ If `desktop_control`/`screen_capture` are missing,
    the helper was not found — go to §1 before anything else.
 
 ## 1. Which engine is running (the one check that matters most)
@@ -137,6 +137,31 @@ With Notepad showing a menu bar:
 2. "Open Calculator" → `Start-Process calc` or `launch_app`.
 3. "Install 7-Zip with winget" (optional) → `winget install …`.
 
+## 8. Browser (aanya's own Chrome/Edge)
+
+aanya browses in HER OWN browser window on its own profile
+(`%USERPROFILE%\.aanya\chrome-profile`, remote debugging on :9222), never in
+your browser. The app finds Chrome, else Edge (always present on Windows 10/11),
+else Brave/Chromium/Vivaldi, under Program Files and the per-user Programs
+folder; `AANYA_BROWSER_APP` can name an `.exe` path or a command on PATH.
+
+1. "Open the Python website and tell me the latest version" → a new browser
+   window appears (Chrome or Edge, `about:blank` then python.org), the answer
+   comes from the page. ✎ note which browser opened. If instead you get
+   "no Chromium-family browser found on this PC", none of the five is installed
+   where expected — install Chrome, or set `AANYA_BROWSER_APP`.
+2. Ask aanya "take a screenshot of that page and describe it" → `browser_vision`
+   reads the file the bridge wrote under `%USERPROFILE%\.aanya\browser`. ✎
+3. **File → Open aanya's Browser** (or Settings → "Open aanya's browser") → the
+   same window comes to the front so you can sign in to a site. Sign in to
+   something harmless, then ask aanya to read a page that needs that login. ✎
+4. Ask aanya to "restart your browser" → `browser_ensure(relaunch=true)`: only
+   aanya's instance is killed (PowerShell `Win32_Process` matched on its
+   `--user-data-dir`); your own Chrome/Edge windows must stay open. ✎ confirm.
+
+The bridge itself (Playwright MCP) runs on Electron's own Node, so no Node.js
+install is needed; the console window of the browser launch is hidden.
+
 ---
 
 ## What a failure means
@@ -149,5 +174,7 @@ With Notepad showing a menu bar:
 | Vision click lands off-target | DPI mismatch | `SetProcessDPIAware` vs per-monitor DPI; note scale % + monitor layout |
 | `ocr unavailable` | no OCR language pack | Settings → Time & language → Language → Options → add Basic typing/OCR |
 | Silent type returns `unsupported` | control has no Value pattern | expected for some controls; `activate=true` falls back |
+| "no Chromium-family browser found on this PC" | Chrome/Edge not in the probed folders | §8; `AANYA_BROWSER_APP=C:\path\to\browser.exe` |
+| "launched msedge.exe but … never answered" | port 9222 taken, or the exe refused the profile dir | `netstat -ano \| findstr 9222`; `AANYA_BROWSER_CDP=http://127.0.0.1:9333` |
 
 Send me the ✎ notes and I'll fix what's wrong in one pass.

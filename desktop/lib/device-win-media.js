@@ -2,7 +2,7 @@
 
 /**
  * Windows "eyes" for the device link — screen_capture / view_image /
- * image_locate — producing the SAME payload shape as device-media.js (the
+ * image_locate / browser_read_file — producing the SAME payload shape as device-media.js (the
  * macOS implementation), so the brain's device_exec executors (vision
  * analysis, coarse-to-fine locate) work unchanged:
  *
@@ -18,7 +18,8 @@
 
 const os = require('os');
 const path = require('path');
-const { b64Len, MAX_B64_CHARS, SCREEN_MAX_EDGE, CAP_EDGES, formatContext } = require('./device-media');
+const fs = require('fs');
+const { b64Len, MAX_B64_CHARS, SCREEN_MAX_EDGE, CAP_EDGES, formatContext, sniffImage } = require('./device-media');
 
 /**
  * Windows-aware path expansion (device-media's expandPath is POSIX-shaped and
@@ -136,7 +137,50 @@ function createWinMediaTools(opts = {}) {
     return { ok: true, payload: payload([entry(r, name, abs)], { text: '', context: `file ${name}`, downscaled: r.downscaled }) };
   }
 
-  return { screen_capture, view_image, image_locate };
+  // ── browser_read_file (Playwright's screenshots under ~/.aanya/browser) ──
+  // The brain's browser_vision reads the file the browser bridge wrote. Same
+  // confinement as the Mac/Linux versions: only files inside that folder. The
+  // helper (System.Drawing) downscales when present; without it a PNG/JPEG
+  // that already fits the wire cap is sent as it is, so browser_vision works
+  // on a PC where the helper script is missing too.
+  const fsp = opts.fsp || fs.promises;
+  async function browser_read_file(args = {}) {
+    try {
+      const filename = args.filename;
+      if (typeof filename !== 'string' || !filename.trim()) return fail("error: 'filename' is required");
+      const base = path.win32.resolve(homedir, '.aanya', 'browser');
+      const raw = filename.trim();
+      const expanded = raw.startsWith('~') ? expandWinPath(raw, { homedir, env }) : raw;
+      const target = path.win32.isAbsolute(expanded) ? path.win32.resolve(expanded) : path.win32.resolve(base, expanded);
+      const rel = path.win32.relative(base, target);
+      const inside = rel === '' || (!rel.startsWith('..') && !path.win32.isAbsolute(rel));
+      if (!inside) return fail('error: path outside ~/.aanya/browser');
+      let st;
+      try { st = await fsp.stat(target); } catch { return fail(`error: no such file: ${target}`); }
+      if (!st.isFile()) return fail(`error: not a file: ${target}`);
+      const name = path.win32.basename(target);
+      const context = `File written by this computer's browser automation: ${name} (${st.size} bytes).`;
+      let r = null;
+      try { r = await fetchFitting('image', { path: target }, SCREEN_MAX_EDGE, 60); } catch { r = null; }
+      if (r && r.ok) {
+        return { ok: true, payload: payload([entry(r, name, target)], { text: `Browser file ${name}.`, context, downscaled: r.downscaled }) };
+      }
+      // No helper: raw bytes, if they are an image small enough to send.
+      const buf = await fsp.readFile(target);
+      const info = sniffImage(buf);
+      if (info.kind === 'other') return fail(`error: not an image file: ${name}`);
+      const data = buf.toString('base64');
+      if (data.length > MAX_B64_CHARS - 1) {
+        return fail((r && r.error) || `error: the image is too large to send (${data.length} base64 chars, limit ${MAX_B64_CHARS - 1})`);
+      }
+      const img = { mime: info.kind === 'jpeg' ? 'image/jpeg' : 'image/png', data, label: name, width: info.width, height: info.height, path: target };
+      return { ok: true, payload: payload([img], { text: `Browser file ${name}.`, context, downscaled: false }) };
+    } catch (err) {
+      return fail(`error: browser_read_file failed: ${(err && err.message) || err}`);
+    }
+  }
+
+  return { screen_capture, view_image, image_locate, browser_read_file };
 }
 
 module.exports = { createWinMediaTools, expandWinPath };

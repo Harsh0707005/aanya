@@ -821,15 +821,12 @@ function buildMenu() {
               { type: 'separator' },
             ]
           : []),
-        ...(isMac
-          ? [
-              {
-                label: 'Open aanya’s Browser',
-                click: () => sendToRenderer('menu:action', 'open-browser'),
-              },
-              { type: 'separator' },
-            ]
-          : []),
+        // aanya's own browser (her Chrome/Edge profile) exists on every platform.
+        {
+          label: 'Open aanya’s Browser',
+          click: () => sendToRenderer('menu:action', 'open-browser'),
+        },
+        { type: 'separator' },
         isMac ? { role: 'close' } : { role: 'quit' },
       ],
     },

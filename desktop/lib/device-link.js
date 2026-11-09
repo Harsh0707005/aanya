@@ -215,16 +215,18 @@ function isAuthStopStatus(status) {
  * native-app control to a Mac that can only answer with an error.
  */
 // Capabilities with NO implementation off macOS (osascript notifications; the
-// browser-screenshot reader). Dropped from the advertised set off macOS so the
-// brain never routes them to a machine that can only answer with an error.
-// Linux implements browser_read_file (device-linux-media), so only the
-// notification is Mac-only there — see PLATFORM_DROPS.
+// browser-screenshot reader). Dropped from the advertised set on an unknown
+// platform so the brain never routes them to a machine that can only answer
+// with an error. Windows (device-win-media) and Linux (device-linux-media)
+// both implement browser_read_file, so only the notification is Mac-only
+// there — see PLATFORM_DROPS. The browser bridge itself (family:browser) runs
+// on all three: aanya's own Chrome/Edge on its own profile.
 const MAC_ONLY_CAPABILITIES = Object.freeze([
   'mac_notification',   // osascript
   'browser_vision',     // reads a mac-side screenshot file
 ]);
 const PLATFORM_DROPS = Object.freeze({
-  win32: MAC_ONLY_CAPABILITIES,
+  win32: Object.freeze(['mac_notification']),
   linux: Object.freeze(['mac_notification']),
 });
 

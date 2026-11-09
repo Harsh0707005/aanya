@@ -754,7 +754,11 @@ def device_prompt_block(user_id=None) -> str:
                 "(look_at_region captures the full screen). Accessibility-first still "
                 "applies: read_ui_tree/find_element → click_element/type_into_element, "
                 "click_text (OCR, precise) for a text label vision can't resolve, and "
-                "look_at_screen/click_where_vision_says only when UIA exposes nothing."
+                "look_at_screen/click_where_vision_says only when UIA exposes nothing. "
+                "The browser_* tools work there exactly as on a Mac: aanya's own "
+                "Chrome (or Edge, which every Windows PC has) on its own profile, "
+                "started on the first browser call — use them for any website work "
+                "rather than driving the person's own browser with desktop_control."
             )
         return (
             "Connected device(s) — you are running on the SERVER. The user's "

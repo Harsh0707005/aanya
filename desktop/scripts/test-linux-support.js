@@ -142,7 +142,7 @@ function testCapabilities() {
   const mac = link.defaultCapabilities({ env: {}, platform: 'darwin', localAvailable: () => true, codingAvailable: () => true });
   assert.ok(mac.includes('mac_notification') && mac.includes('desktop_control'));
   const win = link.defaultCapabilities({ env: {}, platform: 'win32', localAvailable: () => false, codingAvailable: () => false, winDesktopAvailable: () => false });
-  assert.ok(!win.includes('browser_vision') && !win.includes('screen_capture'));
+  assert.ok(win.includes('browser_vision') && !win.includes('screen_capture'), 'Windows reads browser files itself; screen needs the helper');
   assert.strictEqual(local.learnRecorderAvailable({ platform: 'linux', existsSync: () => false, env: {}, homedir: '/home/t' }), true, 'learn mode records through Electron on Linux');
   assert.strictEqual(local.learnRecorderAvailable({ platform: 'win32', existsSync: () => true, env: {}, homedir: 'C:\\u' }), false);
   pass('defaultCapabilities (linux): shell/browser/coding/screen/images, browser_vision kept, desktop_control only with X11+xdotool; learn mode available');
@@ -464,7 +464,7 @@ async function testBrowserLinux() {
   const e = await tools.browser_ensure({}, { timeoutS: 5 });
   assert.ok(!e.ok && /no Chromium-family browser found/.test(e.error) && /AANYA_BROWSER_APP/.test(e.error), e.error);
   const o = await tools.open_for_user({});
-  assert.ok(!o.ok && /No Chrome or Chromium was found/.test(o.error), o.error);
+  assert.ok(!o.ok && /No Chrome, Edge or Chromium was found/.test(o.error), o.error);
   pass('browser (linux): direct Chrome flags, browser lookup incl. AANYA_BROWSER_APP, clear errors with nothing installed');
 }
 

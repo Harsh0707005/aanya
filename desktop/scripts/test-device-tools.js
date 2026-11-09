@@ -1026,7 +1026,7 @@ async function testBrowserEnsure() {
     // any other platform: never tries to launch
     ({ tools, cmds } = browserTools(env, { platform: 'freebsd', httpGet: async () => ({ error: 'ECONNREFUSED' }) }));
     r = await tools.browser_ensure({}, { timeoutS: 60 });
-    assert.ok(!r.ok && r.error.startsWith('error:') && r.error.includes('macOS and Linux'), r.error);
+    assert.ok(!r.ok && r.error.startsWith('error:') && r.error.includes('macOS, Windows and Linux'), r.error);
     assert.strictEqual(cmds.filter((c) => c.cmd === 'open').length, 0);
     pass('browser_ensure: reachable / launch+poll / never-up error / non-mac, exact success text');
   } finally {

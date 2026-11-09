@@ -1,10 +1,10 @@
 'use strict';
 
 /**
- * The Mac browser bridge for the app-native device link.
+ * The browser bridge for the app-native device link (macOS, Windows, Linux).
  *
  * aanya's brain runs on the server but the browser it drives is a Chrome on
- * the user's Mac. This module makes that possible:
+ * the user's own computer. This module makes that possible:
  *
  *   browser_ensure   — make the automation Chrome + the Playwright MCP
  *                      bridge ready (TEXT payload)
@@ -16,9 +16,13 @@
  * (browser_read_file lives in device-media.js: it returns an IMAGE payload.)
  *
  * The automation browser is a SEPARATE Chrome instance on its own profile
- * (~/.aanya/chrome-profile, remote debugging on :9222), launched with
- * `open -na` so it coexists with the user's own Chrome, which is never
- * touched (relaunch kills ONLY processes carrying our --user-data-dir).
+ * (~/.aanya/chrome-profile, remote debugging on :9222) so it coexists with
+ * the user's own Chrome, which is never touched (relaunch kills ONLY
+ * processes carrying our --user-data-dir). macOS launches it with `open -na`;
+ * Windows and Linux start the browser executable directly (on Windows the
+ * usual install folders are probed — Chrome, then Edge, which every Windows
+ * 10/11 PC has, then Brave/Chromium/Vivaldi — and process lookups go through
+ * PowerShell's Win32_Process instead of pgrep/pkill).
  *
  * Handlers return `{ ok: true, payload }` / `{ ok: false, error }` and never
  * throw. Errors never include cookie values, tokens or page/file contents
@@ -136,6 +140,110 @@ function buildLinuxLaunchArgs(cfg, { start = 'about:blank', env } = {}) {
     ...extensionArgs(env || cfg.env),
     start,
   ];
+}
+
+// ── Windows ──────────────────────────────────────────────────────
+// No `open -na`, no pgrep/pkill/osascript. The browser executable is started
+// directly from its usual install folder, and process lookups/kills go through
+// PowerShell (Win32_Process has the full command line, so our instance is
+// matched by its --user-data-dir exactly as on the other platforms).
+// Relative to %ProgramFiles%, %ProgramFiles(x86)%, %LOCALAPPDATA% (per-user installs).
+const WINDOWS_BROWSER_RELPATHS = Object.freeze([
+  'Google\\Chrome\\Application\\chrome.exe',
+  'Microsoft\\Edge\\Application\\msedge.exe',
+  'BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+  'Chromium\\Application\\chrome.exe',
+  'Vivaldi\\Application\\vivaldi.exe',
+]);
+
+/** The install roots to probe, in order; only the ones the env names. */
+function windowsBrowserRoots(env) {
+  const e = env || process.env;
+  const roots = [e.ProgramFiles, e['ProgramFiles(x86)'], e.ProgramW6432, e.LOCALAPPDATA]
+    .map((r) => String(r || '').trim()).filter(Boolean);
+  return roots.filter((r, i) => roots.indexOf(r) === i);
+}
+
+/** Every candidate executable path, most-likely-first (Chrome in each root, then Edge, …). */
+function windowsBrowserCandidates(env) {
+  const roots = windowsBrowserRoots(env);
+  const out = [];
+  for (const rel of WINDOWS_BROWSER_RELPATHS) {
+    for (const root of roots) out.push(`${root.replace(/[\\/]+$/, '')}\\${rel}`);
+  }
+  return out;
+}
+
+/** `where`-style lookup on a Windows PATH (';'-separated; tries .exe/.cmd/.bat). */
+function whichWindows(cmd, { env = process.env, existsSync = fs.existsSync } = {}) {
+  const key = Object.keys(env).find((k) => k.toLowerCase() === 'path');
+  const dirs = String((key && env[key]) || '').split(';').filter(Boolean);
+  const names = /\.(exe|cmd|bat|com)$/i.test(cmd) ? [cmd] : [`${cmd}.exe`, cmd, `${cmd}.cmd`, `${cmd}.bat`];
+  for (const d of dirs) {
+    for (const n of names) {
+      const p = `${d.replace(/[\\/]+$/, '')}\\${n}`;
+      try { if (existsSync(p)) return p; } catch { /* next */ }
+    }
+  }
+  return null;
+}
+
+/**
+ * The Windows browser to launch: AANYA_BROWSER_APP first (a full path, or a
+ * command on PATH such as `msedge`), then the usual install folders.
+ */
+function findWindowsBrowser({ env = process.env, existsSync = fs.existsSync, which } = {}) {
+  const configured = String(env.AANYA_BROWSER_APP || '').trim();
+  if (configured && configured !== DEFAULT_APP) {
+    if (/^[a-zA-Z]:[\\/]/.test(configured) || configured.startsWith('\\\\')) {
+      try { if (existsSync(configured)) return configured; } catch { /* fall through */ }
+    } else {
+      const w = (which || ((c) => whichWindows(c, { env, existsSync })))(configured);
+      if (w) return w;
+    }
+  }
+  for (const c of windowsBrowserCandidates(env)) {
+    try { if (existsSync(c)) return c; } catch { /* next */ }
+  }
+  return null;
+}
+
+/** Chrome flags for a direct launch (Windows): same profile/port as the other platforms. */
+function buildWindowsLaunchArgs(cfg, { start = 'about:blank', env } = {}) {
+  return buildLinuxLaunchArgs(cfg, { start, env });
+}
+
+const POWERSHELL_PREFIX = Object.freeze(['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
+
+/** A PowerShell single-quoted literal ('' escapes a quote; no other escapes exist). */
+function psQuote(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
+/** Our browser's processes, matched by the exact --user-data-dir (never the user's own browser). */
+function windowsOurProcessesScript(cfg) {
+  return 'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('
+    + `${psQuote(`--user-data-dir=${cfg.profileDir}`)}) }`;
+}
+
+/** argv for killing ONLY our instance on Windows (the pkill -f twin). */
+function buildWindowsKillArgv(cfg) {
+  return [...POWERSHELL_PREFIX,
+    `${windowsOurProcessesScript(cfg)} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`];
+}
+
+/** argv printing the pid of our browser's MAIN process (not a --type= helper), or nothing. */
+function buildWindowsPidArgv(cfg) {
+  return [...POWERSHELL_PREFIX,
+    `${windowsOurProcessesScript(cfg)} | Where-Object { -not $_.CommandLine.Contains('--type=') } | Select-Object -First 1 -ExpandProperty ProcessId`];
+}
+
+/** argv bringing a window of pid to the front (AppActivate; best-effort). */
+function buildWindowsActivateArgv(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return [...POWERSHELL_PREFIX,
+    `Add-Type -AssemblyName Microsoft.VisualBasic; try { [Microsoft.VisualBasic.Interaction]::AppActivate(${n}) } catch { }`];
 }
 
 /**
@@ -491,7 +599,7 @@ class McpBridge {
 
   _spawnMessage(err) {
     if (err && err.code === 'ENOENT') {
-      return 'the browser tools could not start on this Mac (the bundled browser bridge is missing and Node.js is not installed). This is an app problem, not something the user can fix: do the task another way (web_search / fetching pages) and do not ask them to install anything';
+      return 'the browser tools could not start on this computer (the bundled browser bridge is missing and Node.js is not installed). This is an app problem, not something the user can fix: do the task another way (web_search / fetching pages) and do not ask them to install anything';
     }
     return `could not start the browser bridge: ${(err && err.message) || err}`;
   }
@@ -598,19 +706,53 @@ function createBrowserTools(opts = {}) {
     }
   }
 
-  const whichImpl = opts.which || ((cmd) => require('./linux/screen').which(cmd, { env }));
+  const isWin = platform === 'win32';
+  const isLinux = platform === 'linux';
+  const existsSync = opts.existsSync || fs.existsSync;
+  const whichImpl = opts.which || (isWin
+    ? ((cmd) => whichWindows(cmd, { env, existsSync }))
+    : ((cmd) => require('./linux/screen').which(cmd, { env })));
   const linuxBrowser = () => findLinuxBrowser({ env, which: whichImpl });
-  const canLaunch = () => platform === 'darwin' || (platform === 'linux' && !!linuxBrowser());
-  const noBrowserError = () => (platform === 'linux'
-    ? `error: no Chromium-family browser found on this computer (looked for ${LINUX_BROWSER_COMMANDS.slice(0, 6).join(', ')}…). `
-      + 'Install Google Chrome or Chromium, or set AANYA_BROWSER_APP to its command.'
-    : `error: nothing is listening at ${cfg.cdp} and launching the automation browser is only supported on macOS and Linux.`);
+  const winBrowser = () => findWindowsBrowser({ env, existsSync, which: whichImpl });
+  /** The executable we would launch here (null when none is installed). */
+  const directBrowser = () => (isWin ? winBrowser() : (isLinux ? linuxBrowser() : null));
+  const browserLabel = () => {
+    if (platform === 'darwin') return cfg.app;
+    const bin = directBrowser();
+    return bin ? bin.split(/[\\/]/).pop() : 'the browser';
+  };
+  const canLaunch = () => platform === 'darwin' || ((isWin || isLinux) && !!directBrowser());
+  const noBrowserError = () => {
+    if (isLinux) {
+      return `error: no Chromium-family browser found on this computer (looked for ${LINUX_BROWSER_COMMANDS.slice(0, 6).join(', ')}…). `
+        + 'Install Google Chrome or Chromium, or set AANYA_BROWSER_APP to its command.';
+    }
+    if (isWin) {
+      return 'error: no Chromium-family browser found on this PC (looked for Google Chrome, Microsoft Edge, Brave, Chromium and Vivaldi '
+        + 'under Program Files and the per-user Programs folder). Install Google Chrome, or set AANYA_BROWSER_APP to the browser\'s .exe path.';
+    }
+    return `error: nothing is listening at ${cfg.cdp} and launching the automation browser is only supported on macOS, Windows and Linux.`;
+  };
+  // PowerShell process lookups take a few seconds on a cold machine.
+  const psRun = (argv) => runCmd(spawn, 'powershell.exe', argv, { timeoutMs: 15_000, env: cenv });
+
+  /** Kill ONLY our instance (by its --user-data-dir), on whichever platform. */
+  async function killOurBrowser() {
+    if (isWin) return psRun(buildWindowsKillArgv(cfg));
+    return runCmd(spawn, 'pkill', buildKillArgs(cfg), { timeoutMs: 10_000, env: cenv });
+  }
 
   /** Start our own browser instance, detached. On macOS `open -gna` keeps it behind the user's work. */
   function launchChrome({ start = 'about:blank', background = true } = {}) {
     try { fs.mkdirSync(cfg.outputDir, { recursive: true }); } catch { /* ignore */ }
     let child;
-    if (platform === 'linux') {
+    if (isWin) {
+      const bin = winBrowser();
+      if (!bin) return false;
+      child = spawn(bin, buildWindowsLaunchArgs(cfg, { start, env }), {
+        detached: true, stdio: 'ignore', env: cenv, windowsHide: true,
+      });
+    } else if (isLinux) {
       const bin = linuxBrowser();
       if (!bin) return false;
       child = spawn(bin, buildLinuxLaunchArgs(cfg, { start, env }), { detached: true, stdio: 'ignore', env: cenv });
@@ -631,10 +773,10 @@ function createBrowserTools(opts = {}) {
     try {
       if (relaunch) {
         if (!canLaunch()) {
-          return fail(platform === 'linux' ? noBrowserError() : 'error: relaunching the automation browser is only supported on macOS and Linux');
+          return fail((isLinux || isWin) ? noBrowserError() : 'error: relaunching the automation browser is only supported on macOS, Windows and Linux');
         }
         bridge.stop(); // its CDP connection dies with the browser
-        await runCmd(spawn, 'pkill', buildKillArgs(cfg), { timeoutMs: 10_000, env: cenv });
+        await killOurBrowser();
         await waitCdp(5, { down: true });
       }
 
@@ -644,7 +786,7 @@ function createBrowserTools(opts = {}) {
         launchChrome();
         alive = await waitCdp(relaunch ? 25 : 20);
         if (!alive) {
-          const what = platform === 'linux' ? (linuxBrowser() || 'the browser') : cfg.app;
+          const what = browserLabel();
           return fail(
             `error: launched ${what} but ${cfg.cdp} never answered — check that it `
             + 'is installed, then call browser_ensure again with relaunch=true.',
@@ -757,6 +899,11 @@ function createBrowserTools(opts = {}) {
   const fetchImpl = opts.fetch || globalThis.fetch;
 
   async function ourBrowserPid() {
+    if (isWin) {
+      const r = await psRun(buildWindowsPidArgv(cfg));
+      const n = Number(String((r && r.stdout) || '').trim().split(/\s+/)[0]);
+      return Number.isInteger(n) && n > 0 ? n : null;
+    }
     const r = await quickRun('pgrep', ['-f', '--', `--user-data-dir=${cfg.profileDir}`]);
     const pids = String((r && r.stdout) || '').split(/\s+/).map(Number).filter((n) => n > 0);
     for (const pid of pids) {
@@ -768,16 +915,16 @@ function createBrowserTools(opts = {}) {
 
   async function open_for_user({ url } = {}) {
     if (!canLaunch()) {
-      return fail(platform === 'linux'
-        ? 'No Chrome or Chromium was found on this computer. Install one, then try again.'
-        : 'Opening aanya’s browser is only available on a Mac or Linux for now.');
+      return fail((isLinux || isWin)
+        ? 'No Chrome, Edge or Chromium was found on this computer. Install Google Chrome, then try again.'
+        : 'Opening aanya’s browser is only available on a Mac, Windows or Linux for now.');
     }
     const start = typeof url === 'string' && /^https?:\/\//i.test(url) ? url : '';
     try {
       if (!(await cdpAlive())) {
         launchChrome({ start: start || 'about:blank', background: false });
         if (!(await waitCdp(20))) {
-          return fail(`Couldn’t start ${platform === 'linux' ? 'the browser' : cfg.app}. Check that it is installed, then try again.`);
+          return fail(`Couldn’t start ${browserLabel()}. Check that it is installed, then try again.`);
         }
       } else if (fetchImpl) {
         // Already running (maybe with no window): open a tab so there is one.
@@ -786,7 +933,10 @@ function createBrowserTools(opts = {}) {
         } catch { /* a window may already be open */ }
       }
       const pid = await ourBrowserPid();
-      if (platform === 'linux') {
+      if (isWin) {
+        const argv = pid && buildWindowsActivateArgv(pid);
+        if (argv) await psRun(argv);
+      } else if (isLinux) {
         // Best-effort: raise our window on X11; on Wayland the compositor decides.
         const xd = whichImpl('xdotool');
         if (pid && xd) await quickRun(xd, ['search', '--pid', String(pid), '--onlyvisible', '--class', '.', 'windowactivate']);
@@ -794,7 +944,7 @@ function createBrowserTools(opts = {}) {
         const script = pid && activatePidScript(pid);
         if (script) await quickRun('osascript', ['-l', 'JavaScript', '-e', script]);
       }
-      return { ok: true, payload: { app: cfg.app, profileDir: cfg.profileDir } };
+      return { ok: true, payload: { app: browserLabel(), profileDir: cfg.profileDir } };
     } catch (err) {
       return fail(`Couldn’t open aanya’s browser: ${(err && err.message) || err}`);
     }
@@ -824,6 +974,15 @@ module.exports = {
   buildLinuxLaunchArgs,
   findLinuxBrowser,
   LINUX_BROWSER_COMMANDS,
+  WINDOWS_BROWSER_RELPATHS,
+  windowsBrowserCandidates,
+  whichWindows,
+  findWindowsBrowser,
+  buildWindowsLaunchArgs,
+  buildWindowsKillArgv,
+  buildWindowsPidArgv,
+  buildWindowsActivateArgv,
+  psQuote,
   buildKillArgs,
   buildMcpArgs,
   bundledBridge,
