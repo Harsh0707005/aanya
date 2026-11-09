@@ -2,6 +2,16 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.49": {
+      "date": "2026-11-10",
+      "kind": "feature",
+      "notes": [
+        "on windows, aanya can now browse the web for you: she opens her own chrome (or edge, which every windows pc has) in a separate window and uses that, never your own browser",
+        "open aanya's browser from the file menu or settings on windows and linux too, to sign in to sites ahead of time; she uses those logins",
+        "she can look at what her browser shows on windows as well, not just read the page text"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.35": {
       "date": "2026-10-19",
       "kind": "feature",
