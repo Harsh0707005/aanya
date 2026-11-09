@@ -518,6 +518,45 @@ def test_usage_and_admin_usage_authz_and_content(client, probe_users):
     assert http.get("/admin/usage", headers=ahdr).status_code == 200
 
 
+def test_admin_usage_adds_up_and_has_a_daily_series(client, probe_users):
+    """The overall block is the per-user rows added together, the daily
+    series covers every day of the window (zeros included, oldest first),
+    and one person's history is readable by an admin only."""
+    http, srv = client
+    a, ahdr = _make_user(probe_users)
+    b, _ = _make_user(probe_users)
+    _ledger(a, input_tokens=1000, cached_tokens=400, output_tokens=10, model_calls=3, runs=2)
+    _ledger(b, input_tokens=200, cached_tokens=0, output_tokens=5, model_calls=1, runs=1)
+    r = http.get("/admin/usage?days=3", headers=OWNER)
+    assert r.status_code == 200
+    data = r.json()
+    rows = {u["user_id"]: u for u in data["users"]}
+    ra, rb = rows[str(a)], rows[str(b)]
+    assert ra["days_active"] == 1 and ra["last_active"] == quota._utc_today().isoformat()
+    assert ra["is_owner"] is False and "tasks" in ra
+    overall = data["overall"]
+    # totals are at least these two people (other probe rows may exist today)
+    assert overall["today"]["input"] >= 1200 and overall["today"]["output"] >= 15
+    assert overall["today"]["units"] >= ra["today"]["units"] + rb["today"]["units"] - 1e-6
+    assert overall["active_users_today"] >= 2 and overall["active_users_window"] >= 2
+    assert overall["today"] == {k: overall["window"][k] for k in overall["today"]} or overall["window"]["input"] >= overall["today"]["input"]
+    daily = overall["daily"]
+    assert len(daily) == 3 and daily[-1]["day"] == quota._utc_today().isoformat()
+    assert [d["day"] for d in daily] == sorted(d["day"] for d in daily)
+    assert daily[-1]["users"] >= 2 and daily[-1]["input"] == overall["today"]["input"]
+    assert all(set(d) >= {"day", "input", "cached", "output", "calls", "runs", "units", "users"} for d in daily)
+    # the per-user sum matches the overall total for today
+    assert sum(u["today"]["input"] for u in data["users"]) == overall["today"]["input"]
+    # one person's history: admin only
+    assert http.get(f"/admin/usage/{a}", headers=ahdr).status_code == 403
+    r = http.get(f"/admin/usage/{a}?days=14", headers=OWNER)
+    assert r.status_code == 200
+    one = r.json()
+    assert one["user_id"] == str(a) and one["window_days"] == 14
+    assert one["today"]["input"] == 1000 and one["history"][0]["input"] == 1000
+    assert one["tasks"] == {"running": 0, "queued": 0}
+
+
 # -------------------------------------------------------------- scheduler
 def _spawn(sched, user, label, granted):
     def run():

@@ -1428,6 +1428,9 @@ export default function AdminPage() {
                   <a className="btn btn-ghost btn-sm" href="/admin/logs">
                     Logs
                   </a>
+                  <a className="btn btn-ghost btn-sm" href="/admin/usage">
+                    Usage
+                  </a>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"

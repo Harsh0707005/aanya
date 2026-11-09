@@ -54,6 +54,8 @@ def my_usage(resolved=Depends(_caller)) -> dict:
 
 @router.get("/admin/usage")
 def all_usage(days: int = 7, _admin=Depends(require_admin)) -> dict:
+    """Every user's usage plus the overall picture: totals for today and the
+    trailing window, how many people were active, and a per-day series."""
     days = max(1, min(int(days), 90))
     stats = task_runner.scheduler_stats()
     users = quota.all_users_usage(days)
@@ -61,6 +63,8 @@ def all_usage(days: int = 7, _admin=Depends(require_admin)) -> dict:
         uid = u["user_id"]
         u["tasks"] = _task_counts(uid)
         u["worker_slots"] = {"running": stats["running"].get(uid, 0), "queued": stats["queued"].get(uid, 0)}
+    overall = quota.overall_usage(days)
+    overall["tasks"] = _task_counts()
     return {
         "enforced": quota.enabled(),
         "day": quota._utc_today().isoformat(),
@@ -68,5 +72,25 @@ def all_usage(days: int = 7, _admin=Depends(require_admin)) -> dict:
         "default_limit_units": quota.default_limit(),
         "scheduler": stats,
         "rate_limiter": limits.limiter().stats(),
+        "overall": overall,
         "users": users,
+    }
+
+
+@router.get("/admin/usage/{user_id}")
+def one_users_usage(user_id: str, days: int = 30, _admin=Depends(require_admin)) -> dict:
+    """One person's day-by-day usage for the window (newest first), their
+    limit, and what is running for them right now."""
+    days = max(1, min(int(days), 365))
+    limit = quota.limit_for(user_id)
+    stats = task_runner.scheduler_stats()
+    return {
+        "user_id": str(user_id),
+        "window_days": days,
+        "limit_units": limit,
+        "unlimited": limit <= 0,
+        "today": quota.today(user_id),
+        "history": quota.history(user_id, days),
+        "tasks": _task_counts(str(user_id)),
+        "worker_slots": {"running": stats["running"].get(str(user_id), 0), "queued": stats["queued"].get(str(user_id), 0)},
     }

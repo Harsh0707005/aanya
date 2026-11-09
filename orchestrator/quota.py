@@ -360,7 +360,12 @@ def history(user_id=None, days: int = 7) -> list[dict]:
 
 
 def all_users_usage(days: int = 7) -> list[dict]:
-    """Admin view: every user's today + trailing-window totals and limit."""
+    """Admin view: every user's today + trailing-window totals and limit.
+
+    Includes anyone the ledger has metered who is not in ``users`` (the owner
+    pseudo-user from the master token), so the per-user list adds up to the
+    overall totals.
+    """
     conn = _connect()
     if conn is None:
         return []
@@ -370,33 +375,96 @@ def all_users_usage(days: int = 7) -> list[dict]:
         since = today_d - timedelta(days=max(1, days) - 1)
         with conn.cursor() as cur:
             cur.execute(
+                "WITH people AS ("
+                "  SELECT id, email, display_name, is_admin FROM users "
+                "  UNION "
+                "  SELECT DISTINCT user_id, NULL::text, NULL::text, FALSE FROM usage_ledger "
+                "  WHERE user_id NOT IN (SELECT id FROM users)"
+                ") "
                 "SELECT u.id, u.email, u.display_name, u.is_admin, "
                 "  COALESCE(t.input_tokens,0), COALESCE(t.cached_tokens,0), COALESCE(t.output_tokens,0), "
                 "  COALESCE(t.model_calls,0), COALESCE(t.runs,0), "
                 "  COALESCE(w.input_tokens,0), COALESCE(w.cached_tokens,0), COALESCE(w.output_tokens,0), "
-                "  COALESCE(w.model_calls,0), COALESCE(w.runs,0), l.daily_units "
-                "FROM users u "
+                "  COALESCE(w.model_calls,0), COALESCE(w.runs,0), l.daily_units, "
+                "  COALESCE(w.days_active,0), a.last_day "
+                "FROM people u "
                 "LEFT JOIN usage_ledger t ON t.user_id = u.id AND t.day = %s "
                 "LEFT JOIN (SELECT user_id, SUM(input_tokens) AS input_tokens, SUM(cached_tokens) AS cached_tokens, "
-                "           SUM(output_tokens) AS output_tokens, SUM(model_calls) AS model_calls, SUM(runs) AS runs "
+                "           SUM(output_tokens) AS output_tokens, SUM(model_calls) AS model_calls, SUM(runs) AS runs, "
+                "           COUNT(*) AS days_active "
                 "           FROM usage_ledger WHERE day >= %s GROUP BY user_id) w ON w.user_id = u.id "
+                "LEFT JOIN (SELECT user_id, MAX(day) AS last_day FROM usage_ledger GROUP BY user_id) a ON a.user_id = u.id "
                 "LEFT JOIN usage_limits l ON l.user_id = u.id "
-                "ORDER BY COALESCE(t.input_tokens,0) + COALESCE(t.output_tokens,0) DESC, u.email",
+                "ORDER BY COALESCE(w.input_tokens,0) - COALESCE(w.cached_tokens,0) * 0.9 + COALESCE(w.output_tokens,0) * 5 DESC, u.email",
                 (today_d, since),
             )
             default = default_limit()
             for r in cur.fetchall():
                 limit = default if r[14] is None else int(r[14])
+                uid = str(r[0])
                 rows.append({
-                    "user_id": str(r[0]), "email": r[1], "display_name": r[2], "is_admin": bool(r[3]),
+                    "user_id": uid, "email": r[1], "display_name": r[2], "is_admin": bool(r[3]),
+                    "is_owner": uid == str(user_scope.OWNER_USER_ID),
                     "today": _row_to_usage(r[4:9]), "window": _row_to_usage(r[9:14]),
                     "limit_units": limit, "unlimited": limit <= 0,
+                    "days_active": int(r[15] or 0),
+                    "last_active": r[16].isoformat() if r[16] else None,
                 })
     except Exception as exc:
         print(f"[quota] warning: all_users_usage failed: {exc}", file=sys.stderr)
     finally:
         conn.close()
     return rows
+
+
+def overall_usage(days: int = 7) -> dict:
+    """Admin view: everyone's usage added up — today, the trailing window,
+    how many people were active, and one row per day of the window (days
+    with no activity included as zeros, oldest first) for a chart."""
+    today_d = _utc_today()
+    since = today_d - timedelta(days=max(1, days) - 1)
+    by_day: dict = {}
+    active_today = active_window = 0
+    conn = _connect()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT day, SUM(input_tokens), SUM(cached_tokens), SUM(output_tokens), "
+                    "       SUM(model_calls), SUM(runs), COUNT(DISTINCT user_id) "
+                    "FROM usage_ledger WHERE day >= %s GROUP BY day",
+                    (since,),
+                )
+                for r in cur.fetchall():
+                    d = _row_to_usage(r[1:6])
+                    d["users"] = int(r[6] or 0)
+                    by_day[r[0]] = d
+                cur.execute(
+                    "SELECT COUNT(DISTINCT user_id) FROM usage_ledger WHERE day >= %s AND runs > 0", (since,)
+                )
+                active_window = int(cur.fetchone()[0] or 0)
+        except Exception as exc:
+            print(f"[quota] warning: overall_usage failed: {exc}", file=sys.stderr)
+        finally:
+            conn.close()
+    daily = []
+    for i in range(max(1, days)):
+        day = since + timedelta(days=i)
+        d = dict(by_day.get(day) or {**_EMPTY, "users": 0})
+        d["day"] = day.isoformat()
+        daily.append(d)
+    window = {k: sum(int(d[k]) for d in daily) for k in ("input", "cached", "output", "calls", "runs")}
+    window["units"] = _units_from_columns(window["input"], window["cached"], window["output"])
+    today_row = by_day.get(today_d) or {**_EMPTY, "users": 0}
+    active_today = int(today_row.get("users") or 0)
+    today_out = {k: today_row[k] for k in ("input", "cached", "output", "calls", "runs", "units")}
+    return {
+        "today": today_out,
+        "window": window,
+        "active_users_today": active_today,
+        "active_users_window": active_window,
+        "daily": daily,
+    }
 
 
 # ------------------------------------------------------------------ check

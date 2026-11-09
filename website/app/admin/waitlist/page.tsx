@@ -173,6 +173,7 @@ export default function AdminWaitlistPage() {
               <a className="btn btn-ghost btn-sm" href="/admin">Users</a>
               <a className="btn btn-ghost btn-sm" href="/admin/whatsapp">WhatsApp</a>
               <a className="btn btn-ghost btn-sm" href="/admin/logs">Logs</a>
+              <a className="btn btn-ghost btn-sm" href="/admin/usage">Usage</a>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => void exportCsv()} disabled={exporting || data.all === 0}>
                 {exporting ? "Exporting…" : "Download CSV"}
               </button>
