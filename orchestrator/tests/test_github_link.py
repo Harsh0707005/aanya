@@ -243,8 +243,9 @@ def test_confined_user_without_access_is_told_to_ask(monkeypatch, gh, tmp_path):
     with user_scope.acting_as(OTHER):
         st = json.loads(git_repo._git_repo("status"))
         assert st["configured"] and not st["connected"] and "Ask them" in st["note"]
-        assert git_repo._git_repo("clone", repo="acme/widget").startswith("not connected:")
-        assert git_repo._git_repo("list_repos").startswith("not connected:")
+        assert st["note"].startswith("hold:")
+        assert git_repo._git_repo("clone", repo="acme/widget").startswith("hold:")
+        assert git_repo._git_repo("list_repos").startswith("hold:")
         link = json.loads(git_repo._git_repo("connect"))
         assert link["url"].startswith("https://github.com/login/oauth/authorize?")
         assert github_link.read_state(link["url"].split("state=")[1].split("&")[0]) == OTHER
@@ -258,7 +259,62 @@ def test_api_actions_without_a_token_ask_even_for_the_owner(gh, workspace):
     """Dev mode, owner, no token: clone/push may use the machine's own git, but a
     new repo or a PR needs GitHub's API, so the tool asks instead of failing."""
     gh.pop((user_scope.OWNER_USER_ID, "GITHUB_TOKEN"), None)
-    assert git_repo._git_repo("create_repo", repo="new-thing").startswith("not connected:")
+    assert git_repo._git_repo("create_repo", repo="new-thing").startswith("hold:")
+
+
+def test_a_background_worker_is_told_to_stop_not_to_ask(monkeypatch, gh, tmp_path):
+    """Inside a dispatched task there is nobody to ask (ask_user is manager-only).
+    The real failure: a worker told "ask them" with no way to tarred the repo on
+    the person's Mac, fetched it and shipped files back by hand. Its message
+    must say stop + report, and never "ask them"."""
+    from orchestrator import ui
+
+    monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
+    monkeypatch.setattr(credentials, "_aanya_root", lambda: tmp_path)
+    with user_scope.acting_as(OTHER):
+        ui.set_run_label("task:t3:add resting-BPM baseline")
+        try:
+            out = git_repo._git_repo("clone", repo="acme/widget")
+            note = json.loads(git_repo._git_repo("status"))["note"]
+        finally:
+            ui.set_run_label(None)
+        for text in (out, note):
+            assert text.startswith("hold:")
+            assert "background worker" in text and "Stop this step" in text
+            assert "manager will ask them" in text
+            assert "Ask them" not in text
+        # back in the foreground the wording is the one that asks
+        assert "Ask them" in git_repo._git_repo("clone", repo="acme/widget")
+
+
+def test_manager_context_states_github_connection_for_a_confined_person(monkeypatch, gh):
+    """The manager learns the GitHub state as a fact in its request context, so it
+    asks for consent BEFORE dispatching — nothing in code guesses whether a
+    request is 'repository work'."""
+    from orchestrator import core
+    from orchestrator.tools import policy
+
+    monkeypatch.setattr(policy, "enforced", lambda: True)
+    core._GITHUB_CACHE.clear()
+    with user_scope.acting_as(OTHER):
+        block = core._github_block()
+        assert "NOT connected" in block and "ask them in one plain sentence" in block
+        assert "background worker cannot ask" in block
+        gh[(OTHER, "GITHUB_TOKEN")] = "gho_o"
+        gh[(OTHER, "GITHUB_LOGIN")] = "octo"
+        core._GITHUB_CACHE.clear()
+        assert "connected as octo" in core._github_block()
+    # the owner / dev mode: no line at all
+    monkeypatch.setattr(policy, "enforced", lambda: False)
+    core._GITHUB_CACHE.clear()
+    with user_scope.acting_as(OTHER):
+        assert core._github_block() == ""
+    # not configured on this aanya: no line either
+    monkeypatch.setattr(policy, "enforced", lambda: True)
+    monkeypatch.delenv("AANYA_GITHUB_CLIENT_ID")
+    core._GITHUB_CACHE.clear()
+    with user_scope.acting_as(OTHER):
+        assert core._github_block() == ""
 
 
 def test_shell_guard_refuses_a_token_in_a_url():

@@ -53,12 +53,44 @@ _PUSH_TIMEOUT = 600
 _GIT_TIMEOUT = 120
 _MAX_OUT = 6000
 
-_ASK_PERMISSION = (
-    "not connected: aanya's server does not have access to this person's GitHub yet. Ask them, in one plain "
-    "sentence, whether aanya may connect to their GitHub to read and push to their repositories. If they agree, "
-    "call git_repo(action='connect') and give them the link it returns; once they say they have approved it, "
-    "check with git_repo(action='status') and carry on. Do not ask them to upload or send the repository."
-)
+def _in_background() -> bool:
+    """True inside a background worker (a dispatched task), which has nobody to
+    ask: `ask_user` is a manager-only tool. Read from the run's status label,
+    the same per-thread marker the terminal output groups by."""
+    try:
+        from .. import ui
+
+        return ui.current_label() is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _not_connected() -> str:
+    """The result for an action that needs the person's GitHub when aanya does
+    not have it. A `hold:` (the registry's own convention for "needs the
+    person's go-ahead", never an error and never a tool lesson), worded for
+    who is reading it.
+
+    A background worker cannot ask the person — only the manager can — so for
+    a worker the only correct move is to stop the step and report the blocker.
+    This is exactly the case where a worker, told "ask them" with no way to,
+    went around it: tarred the repository on the person's computer, fetched
+    it, and shipped files back by hand."""
+    if _in_background():
+        return (
+            "hold: this needs the person's GitHub, and aanya's server is not connected to it yet. Only they "
+            "can grant that, and you are a background worker who cannot ask them. Stop this step: do not "
+            "fetch, copy or ship repository files another way, do not push from their computer, and do not "
+            "look for a token anywhere. End your run reporting exactly this: the work needs aanya connected "
+            "to their GitHub (read and push to their repositories); the manager will ask them and re-dispatch."
+        )
+    return (
+        "hold: aanya's server does not have access to this person's GitHub yet, and that needs their "
+        "go-ahead. Ask them, in one plain sentence, whether aanya may connect to their GitHub to read and push "
+        "to their repositories. If they agree, call git_repo(action='connect') and give them the link it "
+        "returns; once they say they have approved it, check git_repo(action='status') and carry on. Do not "
+        "ask them to upload or send the repository, and do not move repository files another way."
+    )
 
 _askpass_path: str | None = None
 _askpass_lock = threading.Lock()
@@ -241,7 +273,7 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
             st["note"] = ("GitHub access is not configured on this aanya; for the owner, git uses this machine's "
                           "own credentials.")
         elif not st["connected"]:
-            st["note"] = _ASK_PERMISSION
+            st["note"] = _not_connected()
         return json.dumps(st)
     if action == "connect":
         if not github_link.configured():
@@ -261,14 +293,14 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
     # ---- repositories -------------------------------------------------------
     if action == "list_repos":
         if not tok:
-            return _ASK_PERMISSION if github_link.configured() else "error: no GitHub connection to list repositories from."
+            return _not_connected() if github_link.configured() else "error: no GitHub connection to list repositories from."
         try:
             return json.dumps({"repos": github_link.list_repos(tok, query)})
         except Exception as exc:  # noqa: BLE001
             return f"error: could not list repositories: {exc}"
 
     if confined and not tok and action in ("clone", "push", "pull_request", "create_repo"):
-        return _ASK_PERMISSION if github_link.configured() else (
+        return _not_connected() if github_link.configured() else (
             "error: GitHub access is not configured on this aanya, so repositories cannot be fetched or pushed."
         )
 
@@ -304,7 +336,7 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
 
         if action == "create_repo":
             if not tok:   # an API action: the machine's own git credentials cannot do this, even for the owner
-                return _ASK_PERMISSION if github_link.configured() else (
+                return _not_connected() if github_link.configured() else (
                     "error: creating a GitHub repository needs a connected GitHub account, and GitHub access is not "
                     "configured on this aanya.")
             name = re.sub(r"[^A-Za-z0-9_.-]+", "-", (repo or "").strip()).strip("-")
@@ -395,7 +427,7 @@ def _git_repo(action: str, repo: str | None = None, path: str | None = None, bra
             if not full:
                 return "error: opening a pull request needs an origin on github.com."
             if not tok:
-                return _ASK_PERMISSION if github_link.configured() else (
+                return _not_connected() if github_link.configured() else (
                     "error: opening a pull request needs a connected GitHub account, and GitHub access is not "
                     "configured on this aanya.")
             head = _current_branch(rp, tok)

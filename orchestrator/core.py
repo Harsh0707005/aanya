@@ -951,6 +951,64 @@ def _person_block() -> str:
     return text
 
 
+_GITHUB_CACHE: dict = {}
+_GITHUB_CACHE_TTL_S = 60.0
+
+
+def _github_block() -> str:
+    """Whether aanya may act on this person's GitHub — a FACT for the manager,
+    put in front of it before it dispatches anything, so the consent question
+    is asked up front by the one role that can ask.
+
+    Why a fact and not a guess about the request: a worker that hits "not
+    connected" has nobody to ask (`ask_user` is manager-only), and the manager
+    only learned that from the worker's report — which in a real run never
+    came, because the worker shipped repository files by hand and reported
+    success. Telling the manager the state in advance is what lets it ask
+    before any worker runs, without anything in the code deciding what counts
+    as "repository work".
+
+    Only on the shared server for a confined person (the owner/dev runs use the
+    machine's own git). Per-request context, not the cached prefix. Cached per
+    user briefly; a store outage leaves the line out."""
+    try:
+        from . import github_link, user_scope
+        from .tools import policy
+
+        if not policy.enforced() or not github_link.configured():
+            return ""
+        uid = user_scope.current_user_id()
+    except Exception:  # noqa: BLE001
+        return ""
+    if uid is None:
+        return ""
+    now = time.monotonic()
+    hit = _GITHUB_CACHE.get(uid)
+    if hit and now - hit[0] < _GITHUB_CACHE_TTL_S:
+        return hit[1]
+    text = ""
+    try:
+        if github_link.connected(uid):
+            login = github_link.login(uid) or "this person"
+            text = (
+                f"GitHub: connected as {login}. Work on one of their repositories goes through git_repo "
+                "(clone into their workspace, the coding agent works there, commit, push, pull request)."
+            )
+        else:
+            text = (
+                "GitHub: this person's GitHub is NOT connected to aanya. Any work that touches one of their "
+                "repositories (clone, edit, commit, push, pull request) first needs their consent: before "
+                "dispatching it, ask them in one plain sentence whether aanya may connect to their GitHub "
+                "(read and push to their repositories), give them the git_repo connect link when they agree, "
+                "and dispatch only once git_repo(action='status') says connected. A background worker cannot "
+                "ask and is stopped at that point. Work on plain files that are not a repository needs no GitHub."
+            )
+    except Exception:  # noqa: BLE001
+        text = ""
+    _GITHUB_CACHE[uid] = (now, text)
+    return text
+
+
 def _with_request_context(query: str, context_parts: list[str]) -> str:
     """The current request with its per-request context attached IN the
     message, clearly fenced off from the user's own words.
@@ -1238,6 +1296,10 @@ def run(
     except Exception:
         pass
     if not _is_worker_source(source):
+        try:
+            context_parts.append(_github_block())
+        except Exception:
+            pass
         try:
             from . import user_input as _user_input
 
