@@ -52,10 +52,12 @@ const { createLinuxLocalTools, linuxDesktopAvailable } = require('./device-linux
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
-// The server pings every 20s. Nothing at all from it for this long means the
-// socket is half-open (sleep, a Wi-Fi change, a NAT that forgot us): drop it
-// and reconnect instead of believing a dead link is up.
-const SILENCE_TIMEOUT_MS = 45_000;
+// The server pings every 20s. One missed ping is latency on a slow link; two
+// missed (plus headroom for a late second one) means the socket is half-open
+// (sleep, a Wi-Fi change, a NAT that forgot us): drop it and reconnect instead
+// of believing a dead link is up.
+const SERVER_PING_MS = 20_000;
+const SILENCE_TIMEOUT_MS = 2 * SERVER_PING_MS + 15_000;
 const SILENCE_CHECK_MS = 5_000;
 // A handshake that never completes is abandoned (then retried with backoff).
 const HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -1256,13 +1258,13 @@ function createDeviceLink(opts = {}) {
    * The Mac just woke from sleep. The socket may be half-open and a retry may
    * be parked for minutes: drop it and connect again now. Auth latches stay.
    */
-  function nudge() {
+  function nudge(reason) {
     if (!started || !enabled || hardOff()) return status();
     if (isAuthLatched()) return status();
     attempt = 0;
     parked = false;
     if (socket) {
-      dropDeadSocket('woke from sleep');
+      dropDeadSocket(reason || 'woke from sleep');
       return status();
     }
     clearRetry();

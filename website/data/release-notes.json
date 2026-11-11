@@ -2,6 +2,16 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.50": {
+      "date": "2026-11-11",
+      "kind": "fix",
+      "notes": [
+        "on a slow or flaky connection (a phone hotspot, mobile data) aanya no longer gets stuck on \"can't reach aanya\" after the network changes under her: she notices, reconnects on her own, and retry reconnects everything at once",
+        "a request that stops getting an answer now gives up and tries again instead of waiting for minutes",
+        "she is more patient with a slow connection before deciding the link is dead"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.49": {
       "date": "2026-11-10",
       "kind": "feature",

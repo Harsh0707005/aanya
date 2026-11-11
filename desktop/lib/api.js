@@ -109,6 +109,23 @@ class ApiError extends Error {
   }
 }
 
+// Every request through this client is a short JSON exchange, so none may hang.
+// Without a timeout, a keep-alive socket that died under us (a hotspot handing
+// out a new address, a NAT that forgot the flow) hangs a request until the OS
+// gives up on the connection — minutes on Windows — and the health probe that
+// decides "Can't reach aanya" hangs with it. Generous enough for a slow mobile
+// link (a health page measured 3-5s over one); streaming (/ask/stream, uploads,
+// downloads) does not go through request() and keeps its own handling.
+const REQUEST_TIMEOUT_MS = 20_000;
+const HEALTH_TIMEOUT_MS = 8_000;
+
+function withTimeout(signal, ms) {
+  const timeout = AbortSignal.timeout(ms);
+  if (!signal) return timeout;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, timeout]);
+  return signal;
+}
+
 function createApiClient({ getSettings, authState, fetchImpl }) {
   const doFetch = fetchImpl || globalThis.fetch;
 
@@ -157,7 +174,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
     }
   }
 
-  async function request({ method, path, query, body, signal, auth = true, _retried = false }) {
+  async function request({ method, path, query, body, signal, auth = true, timeoutMs = REQUEST_TIMEOUT_MS, _retried = false }) {
     if (!method || typeof method !== 'string') {
       throw new ApiError({ kind: 'http', message: 'method required', raw: 'bad-payload' });
     }
@@ -178,7 +195,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
     const headers = { Accept: 'application/json' };
     const sentToken = auth ? token() : '';
     if (sentToken) headers.Authorization = `Bearer ${sentToken}`;
-    const init = { method: method.toUpperCase(), headers, signal };
+    const init = { method: method.toUpperCase(), headers, signal: withTimeout(signal, timeoutMs) };
     if (body !== undefined && body !== null) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
@@ -216,7 +233,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
       // session expiring: retry once with the current token instead of
       // flagging the new sign-in as failed and clearing it.
       if (auth && !_retried && token() && token() !== sentToken) {
-        return request({ method, path, query, body, signal, auth, _retried: true });
+        return request({ method, path, query, body, signal, auth, timeoutMs, _retried: true });
       }
       markAuthFailed();
       const raw = (data && (data.error || data.detail)) || text || res.statusText;
@@ -283,6 +300,7 @@ function createApiClient({ getSettings, authState, fetchImpl }) {
         method: 'GET',
         path: '/health',
         auth: false,
+        timeoutMs: HEALTH_TIMEOUT_MS,
       });
       // Server returns { status: "ok", started_at, commit, ... }
       const ok = !!(data && (data.ok === true || data.status === 'ok'));

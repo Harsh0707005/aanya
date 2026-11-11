@@ -4,9 +4,11 @@ const WebSocket = require('ws');
 
 const MIN_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 15000;
-// The server pings every 25s; nothing at all for this long means the socket
-// is half-open (common after sleep or a Wi-Fi change) and is dropped.
-const DEAD_MS = 40000;
+// The server pings every 25s. One missed ping is latency on a slow link; two
+// missed (plus headroom for a late second one) means the socket is half-open
+// (common after sleep or a Wi-Fi change) and it is dropped.
+const SERVER_PING_MS = 25000;
+const DEAD_MS = 2 * SERVER_PING_MS + 15000;
 // A handshake that never completes (captive portal, dead route) is abandoned.
 const HANDSHAKE_TIMEOUT_MS = 15000;
 

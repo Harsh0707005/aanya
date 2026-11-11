@@ -155,6 +155,53 @@ async function main() {
     assert.strictEqual(err.kind, 'http');
     assert.strictEqual(authState.status, 'ok');
   }
+  // A request can never hang. A keep-alive socket that died under us (a hotspot
+  // handing out a new address) used to hang a request until the OS gave up —
+  // minutes on Windows — and the health probe behind "Can't reach aanya" with
+  // it. Every request now carries a timeout; a fetch that only ends when its
+  // signal aborts must fail as 'unreachable' within that time, not later.
+  {
+    // AbortSignal.timeout's timer does not keep Node's event loop alive, so a
+    // bare script would exit before it fires; the app's main process never
+    // idles like that. Hold the loop open for the duration of this check.
+    const keepAlive = setTimeout(() => {}, 10_000);
+    const authState = createAuthState();
+    const api = createApiClient({
+      getSettings: () => ({ serverUrl: 'https://example.test', token: 't' }),
+      authState,
+      fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+        assert.ok(init.signal, 'every request carries an abort signal');
+        init.signal.addEventListener('abort', () => reject(init.signal.reason || new Error('aborted')));
+      }),
+    });
+    const t0 = Date.now();
+    let err;
+    try { await api.request({ method: 'GET', path: '/conversations', timeoutMs: 150 }); } catch (e) { err = e; }
+    assert.ok(err, 'a hanging request fails instead of hanging');
+    assert.strictEqual(err.kind, 'unreachable');
+    assert.ok(Date.now() - t0 < 2000, 'and fails at its own timeout, not minutes later');
+    // health() uses its own, shorter timeout and reports not-ok rather than throwing
+    const h = await (async () => {
+      const slow = createApiClient({
+        getSettings: () => ({ serverUrl: 'https://example.test', token: 't' }),
+        authState: createAuthState(),
+        fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+          assert.ok(init.signal, 'health carries an abort signal too');
+          init.signal.addEventListener('abort', () => reject(init.signal.reason || new Error('aborted')));
+          // never resolves on its own
+        }),
+      });
+      // Not waiting 8s in a unit test: just prove the signal is wired and a
+      // caller-supplied signal is honoured alongside it.
+      const ctl = new AbortController();
+      setTimeout(() => ctl.abort(), 50);
+      let out;
+      try { await slow.request({ method: 'GET', path: '/health', auth: false, signal: ctl.signal }); } catch (e) { out = e; }
+      return out;
+    })();
+    assert.strictEqual(h && h.kind, 'unreachable', 'a caller abort still aborts when a timeout is also set');
+    clearTimeout(keepAlive);
+  }
   console.log('test-api-errors: ok');
 }
 

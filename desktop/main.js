@@ -939,6 +939,15 @@ function applyThemeSetting(theme) {
   sendToRenderer('settings:changed', settingsForRenderer());
 }
 
+// Reconnect the two live sockets right now instead of waiting out their
+// backoff / dead-watch. The same thing the wake-from-sleep hook does; a
+// network coming back (a hotspot reassigning its address, Retry pressed)
+// is the same situation.
+function nudgeSockets(reason) {
+  try { if (wsClient && authManager && authManager.status().mode !== 'none') wsClient.nudge(); } catch { /* ignore */ }
+  try { if (deviceLink) deviceLink.nudge(reason); } catch { /* ignore */ }
+}
+
 async function pushHealth() {
   const h = await api.health();
   sendToRenderer('server:health', h);
@@ -949,8 +958,11 @@ async function pushHealth() {
       }, 10000);
     }
   } else if (healthTimer) {
+    // The server is reachable again after a stretch when it was not: the
+    // sockets that dropped meanwhile may be mid-backoff or half-open.
     clearInterval(healthTimer);
     healthTimer = null;
+    nudgeSockets('server reachable again');
   }
   return h;
 }
@@ -1076,7 +1088,8 @@ function registerIpc() {
   });
 
   ipcMain.handle('ws:reconnect', async () => {
-    if (wsClient) wsClient.reconnectNow();
+    // Retry in the app: both sockets, not just the chat one.
+    nudgeSockets('retry pressed');
     return { ok: true };
   });
 
@@ -2119,10 +2132,7 @@ app.whenReady().then(async () => {
   // Back from sleep / a network change: sockets that looked open may be dead
   // (half-open). Reconnect them now instead of waiting for a watchdog.
   try {
-    powerMonitor.on('resume', () => {
-      try { if (wsClient && authManager && authManager.status().mode !== 'none') wsClient.nudge(); } catch { /* ignore */ }
-      try { if (deviceLink) deviceLink.nudge(); } catch { /* ignore */ }
-    });
+    powerMonitor.on('resume', () => nudgeSockets('woke from sleep'));
   } catch (err) {
     console.error('[power] resume hook:', err && err.message ? err.message : err);
   }
