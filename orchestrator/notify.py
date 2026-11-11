@@ -231,9 +231,11 @@ def send_email(
     text: str | None = None,
     account_name: str | None = None,
     bcc: list[str] | None = None,
+    cc: list[str] | None = None,
 ) -> dict:
     """Low-level send. Never raises — returns an ok/skipped/error envelope.
-    ``bcc`` (optional) is passed straight to Resend as its ``bcc`` list."""
+    ``bcc`` / ``cc`` (optional) are passed straight to Resend as its ``bcc`` /
+    ``cc`` lists; blanks are dropped and an empty list leaves the field out."""
     try:
         email = (to or "").strip()
         if not email:
@@ -264,6 +266,9 @@ def send_email(
         bcc_list = [str(b).strip() for b in (bcc or []) if str(b or "").strip()]
         if bcc_list:
             payload["bcc"] = bcc_list
+        cc_list = [str(c).strip() for c in (cc or []) if str(c or "").strip()]
+        if cc_list:
+            payload["cc"] = cc_list
 
         send_fn = _SENDER if _SENDER is not None else _default_http_send
         result = send_fn(api_key, payload)
