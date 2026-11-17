@@ -913,6 +913,14 @@
     });
 
     $('#messages-inner').addEventListener('click', onMessagesClick);
+    // Every bubble grows a small copy button the first time it is hovered or
+    // focused — one place for every way a message gets drawn.
+    for (const ev of ['mouseover', 'focusin']) {
+      $('#messages-inner').addEventListener(ev, (e) => {
+        const msg = e.target.closest && e.target.closest('.msg');
+        if (msg) ensureCopyButton(msg);
+      });
+    }
     watchPathsIn($('#messages-inner'));
     $('#messages-inner').addEventListener('keydown', (e) => {
       const el = e.key === 'Enter' && e.target.closest && e.target.closest('.md-path');
@@ -6316,7 +6324,95 @@
     }
   }
 
+  /** Add the copy button to a bubble's meta row (your message: before the
+   *  time; hers: after it). Idempotent; a bubble with nothing to copy yet is
+   *  left alone and gets it on a later hover. */
+  function ensureCopyButton(msg) {
+    if (msg._copyBtn) return;
+    const isUser = msg.classList.contains('msg-user');
+    let row = msg.querySelector(isUser ? '.msg-meta' : '.asst-time');
+    if (!row) {
+      if (isUser || !msg.querySelector('.answer')) return;
+      row = document.createElement('div');
+      row.className = 'asst-time';
+      msg.appendChild(row);
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'msg-copy';
+    btn.title = 'Copy message';
+    btn.setAttribute('aria-label', 'Copy message');
+    btn.innerHTML = Icons.copy();
+    if (isUser) row.prepend(btn); else row.append(btn);
+    msg._copyBtn = btn;
+  }
+
+  /** What a bubble holds, for the clipboard: your words as typed, or her
+   *  answer as plain text (list markers added, code kept) plus its HTML so a
+   *  rich editor keeps the formatting. null while an answer is still coming. */
+  function messageCopyPayload(msg) {
+    if (msg.classList.contains('msg-user')) {
+      const b = msg.querySelector('.bubble');
+      return { text: (b ? b.textContent : '').trim() };
+    }
+    const ans = msg.querySelector('.answer');
+    if (!ans || ans.querySelector('.answer-skeleton')) return null;
+    const clone = ans.cloneNode(true);
+    for (const el of clone.querySelectorAll('.md-copy, button')) el.remove();
+    const html = clone.innerHTML; // formatting kept, buttons gone, before the text-only markers
+    for (const li of clone.querySelectorAll('li')) {
+      const list = li.parentElement;
+      const marker = list && list.tagName === 'OL'
+        ? `${Array.prototype.indexOf.call(list.children, li) + (Number(list.getAttribute('start')) || 1)}. `
+        : '- ';
+      li.prepend(document.createTextNode(marker));
+    }
+    // innerText needs a laid-out element (a hidden one gives textContent with
+    // no line breaks), so the clone is measured off screen, invisible.
+    const holder = document.createElement('div');
+    holder.style.cssText = 'position:fixed;left:-9999px;top:0;width:640px;opacity:0;pointer-events:none';
+    holder.appendChild(clone);
+    document.body.appendChild(holder);
+    let text = '';
+    try { text = clone.innerText || clone.textContent || ''; } finally { holder.remove(); }
+    return { text: text.replace(/\n{3,}/g, '\n\n').trim(), html };
+  }
+
+  async function writeClipboard(payload) {
+    const { text, html } = payload;
+    if (html && typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/plain': new Blob([text], { type: 'text/plain' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
+        })]);
+        return true;
+      } catch { /* fall through to plain text */ }
+    }
+    try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+  }
+
+  function copyMessageFrom(btn) {
+    const msg = btn.closest('.msg');
+    const payload = msg && messageCopyPayload(msg);
+    if (!payload || !payload.text) { toast('Nothing to copy yet.'); return; }
+    writeClipboard(payload).then((ok) => {
+      if (!ok) { toast('Couldn’t copy to the clipboard.'); return; }
+      btn.classList.add('copied');
+      btn.innerHTML = Icons.check();
+      btn.title = 'Copied';
+      clearTimeout(btn._copiedTimer);
+      btn._copiedTimer = setTimeout(() => {
+        btn.classList.remove('copied');
+        btn.innerHTML = Icons.copy();
+        btn.title = 'Copy message';
+      }, 1400);
+    });
+  }
+
   function onMessagesClick(e) {
+    const copyBtn = e.target.closest('.msg-copy');
+    if (copyBtn) { copyMessageFrom(copyBtn); return; }
     const pathEl = e.target.closest('.md-path');
     if (pathEl && pathEl.dataset.abs) {
       e.preventDefault();

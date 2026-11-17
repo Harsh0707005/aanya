@@ -1168,7 +1168,31 @@ kbd {
   opacity: 0;
   transition: opacity var(--dur) var(--ease);
 }
-.exchange:hover .asst-time { opacity: 1; }
+.exchange:hover .asst-time,
+.exchange:focus-within .asst-time,
+.exchange:focus-within .msg-user .msg-meta { opacity: 1; }
+.msg-meta, .asst-time { display: flex; align-items: center; gap: 6px; min-height: 18px; }
+.msg-user .msg-meta { justify-content: flex-end; }
+/* Copy this message — one small button per bubble, shown with the time. */
+.msg-copy {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  margin: -3px 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.msg-copy svg { width: 14px; height: 14px; }
+.msg-copy:hover, .msg-copy:focus-visible { color: var(--text); background: var(--hover); outline: none; }
+.msg-copy.copied { color: var(--accent, var(--text)); }
+.msg-assistant:has(.answer-skeleton) .msg-copy { display: none; }
 .msg-assistant .answer {
   font-size: var(--font-chat, 15px);
   line-height: 1.6;

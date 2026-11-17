@@ -2,6 +2,15 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.51": {
+      "date": "2026-11-17",
+      "kind": "feature",
+      "notes": [
+        "hover any message and a small copy button appears next to the time: copy what you wrote, or copy aanya's whole answer in one click",
+        "a copied answer keeps its formatting when you paste it into a document or an email, and reads as plain text everywhere else"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.50": {
       "date": "2026-11-11",
       "kind": "fix",
