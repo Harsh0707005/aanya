@@ -10,6 +10,8 @@ identity layer.
   - ``POST /admin/users/{user_id}/approve`` — set status ``active``
   - ``POST /admin/users/{user_id}/decline`` — set status ``declined``
   - ``POST /admin/users/{user_id}/admin`` — set/clear ``is_admin``
+  - ``DELETE /admin/users/{user_id}`` — delete the account and all its data (body ``{"confirm": email}``)
+  - ``GET  /admin/presence`` — who is connected right now (chat sockets + device links)
 
 **Voice day-groups.** ``day:<date>`` items are synthetic groups the chat UIs
 build out of un-threaded voice exchanges — they are not rows in the
@@ -105,6 +107,74 @@ class AdminFlagBody(BaseModel):
     is_admin: bool
 
 
+class DeleteBody(BaseModel):
+    confirm: str = ""
+
+
+def _live_device(info) -> dict:
+    import time
+
+    now = time.monotonic()
+    return {
+        "device_id": info.device_id,
+        "name": info.name,
+        "platform": info.platform,
+        "transport": info.transport,
+        "version": getattr(info, "version", "") or "",
+        "os_version": getattr(info, "os_version", "") or "",
+        "arch": getattr(info, "arch", "") or "",
+        "connected_for_s": int(max(0.0, now - info.registered_at)),
+        "quiet_for_s": int(max(0.0, now - info.last_seen)),
+    }
+
+
+def _presence_map() -> dict[str, dict]:
+    """Who is connected RIGHT NOW, keyed by user id: open chat sockets
+    (the app is running and signed in) and live device links (the app's Mac
+    or PC is reachable for tools)."""
+    out: dict[str, dict] = {}
+    try:
+        from . import ws_hub
+
+        for uid, n in ws_hub.connected_user_ids().items():
+            out.setdefault(uid, {"chat_connections": 0, "devices": []})["chat_connections"] = n
+    except Exception:
+        pass
+    try:
+        from .device_registry import registry as device_registry
+
+        for info in device_registry.list_all_live():
+            out.setdefault(info.user_id, {"chat_connections": 0, "devices": []})["devices"].append(_live_device(info))
+    except Exception:
+        pass
+    for entry in out.values():
+        entry["online"] = bool(entry["chat_connections"] or entry["devices"])
+    return out
+
+
+def _attach_presence(rows: list[dict]) -> list[dict]:
+    """Add ``online`` / ``chat_connections`` / ``devices`` (live) and
+    ``devices_seen`` (what ever connected, with app version and OS) to
+    serialized user rows."""
+    presence = _presence_map()
+    try:
+        from . import device_history
+
+        seen = device_history.for_users([r["id"] for r in rows])
+    except Exception:
+        seen = {}
+    for r in rows:
+        p = presence.get(r["id"]) or {"online": False, "chat_connections": 0, "devices": []}
+        r["online"] = bool(p.get("online"))
+        r["chat_connections"] = int(p.get("chat_connections") or 0)
+        r["devices"] = list(p.get("devices") or [])
+        r["devices_seen"] = list(seen.get(r["id"]) or [])
+        latest = r["devices"][0] if r["devices"] else (r["devices_seen"][0] if r["devices_seen"] else None)
+        r["app_version"] = (latest or {}).get("version") or None
+        r["platform"] = (latest or {}).get("platform") or None
+    return rows
+
+
 @router.get("/admin/users")
 def list_users(
     status_filter: str | None = Query(None, alias="status"),
@@ -117,7 +187,7 @@ def list_users(
     users = auth_store.list_users(limit=limit, offset=offset, status=status_filter)
     total = auth_store.count_users(status=status_filter)
     return {
-        "users": [_public_user(u) for u in users],
+        "users": _attach_presence([_public_user(u) for u in users]),
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -177,6 +247,7 @@ def get_user(
 
     user_out = _public_user(detail)
     user_out["is_owner"] = user_scope.is_owner(uid)
+    _attach_presence([user_out])
 
     return {
         "user": user_out,
@@ -366,6 +437,70 @@ def set_admin_flag(
     out = _public_user(updated)
     out["is_owner"] = user_scope.is_owner(uid)
     return {"ok": True, "user": out}
+
+
+@router.get("/admin/presence")
+def presence(_admin: "auth_store.ResolvedUser" = Depends(require_admin)):
+    """Everyone connected right now: open chat sockets and live device links,
+    keyed by user id. The users list carries the same per row; this is the
+    cheap whole-picture read a dashboard can poll."""
+    pm = _presence_map()
+    return {
+        "users": pm,
+        "online_count": sum(1 for p in pm.values() if p.get("online")),
+        "device_count": sum(len(p.get("devices") or []) for p in pm.values()),
+    }
+
+
+@router.delete("/admin/users/{user_id}")
+def delete_user(
+    user_id: str,
+    body: DeleteBody | None = None,
+    admin: "auth_store.ResolvedUser" = Depends(require_admin),
+):
+    """Delete a person's account and every row stored under their user id
+    (conversations, memories, tasks, schedules, credentials, …) plus their
+    server workspace. One transaction: all or nothing. Guards: never the
+    owner pseudo-user, never an owner-email account, never yourself; the
+    body must repeat the account's email (``{"confirm": email}``)."""
+    uid = _parse_user_id(user_id)
+    if user_scope.is_owner_identity(uid):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="cannot delete the owner pseudo-user")
+    if user_scope.is_owner(uid):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="cannot delete an owner account")
+    if admin.user_id is not None and str(admin.user_id) == str(uid):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="you cannot delete your own account from here")
+    existing = auth_store.get_user_detail(uid)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
+    email = (existing.get("email") or "").strip().lower()
+    confirm = ((body.confirm if body else "") or "").strip().lower()
+    if not confirm or confirm != email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="confirm the deletion by sending the account's email address",
+        )
+    from . import account_delete
+
+    try:
+        result = account_delete.purge_user(uid)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"delete failed: {exc}")
+    # Their live device links lose their registry entries now; the sessions
+    # went with the users row, so the app's next request signs it out.
+    try:
+        from .device_registry import registry as device_registry
+
+        for info in device_registry.list_live(str(uid)):
+            device_registry.unregister(str(uid), info.device_id)
+    except Exception:
+        pass
+    print(
+        f"[admin] event=user.deleted user_id={uid} email={email} actor={admin.user_id} "
+        f"rows={sum(result['tables'].values())}",
+        file=sys.stderr,
+    )
+    return {"ok": True, "event": "user.deleted", "user_id": str(uid), "email": email, "deleted": result}
 
 
 # ---------------------------------------------------------------------------

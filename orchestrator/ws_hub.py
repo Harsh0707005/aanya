@@ -249,6 +249,22 @@ def has_subscribers() -> bool:
         return bool(_connections)
 
 
+def connected_user_ids() -> dict[str, int]:
+    """How many open ``/ws`` sockets each user has right now, keyed by the
+    user id as a string. A chat socket is open while the desktop app is
+    running and signed in, so this is the "online" signal for the admin
+    panel's presence view. Anonymous/unknown connections are left out."""
+    with _lock:
+        conns = list(_connections)
+    counts: dict[str, int] = {}
+    for conn in conns:
+        if conn._closed or conn.user_id is None:
+            continue
+        key = str(conn.user_id)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def reset() -> None:
     """Drop every connection. Tests use this so module state doesn't leak."""
     with _lock:

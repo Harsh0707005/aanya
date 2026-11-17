@@ -2709,6 +2709,9 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
         capabilities = tuple(
             str(c).strip() for c in caps_raw if str(c).strip()
         )
+        app_version = str(raw.get("version") or "").strip()
+        os_version = str(raw.get("os") or raw.get("os_version") or "").strip()
+        arch = str(raw.get("arch") or "").strip()
 
         try:
             device_registry.register(
@@ -2719,6 +2722,9 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
                 platform=platform,
                 transport="ws",
                 capabilities=capabilities,
+                version=app_version,
+                os_version=os_version,
+                arch=arch,
             )
         except ValueError as exc:
             try:
@@ -2727,6 +2733,18 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
             except Exception:
                 pass
             return
+
+        # Remember what connected (app version, OS) so the admin panel can
+        # show it after the device has gone offline too. Best-effort.
+        try:
+            from . import device_history
+
+            device_history.note(
+                uid, device_id, name=name, platform=platform,
+                version=app_version, os_version=os_version, arch=arch,
+            )
+        except Exception:
+            pass
 
         loop = asyncio.get_running_loop()
         link = device_link.DeviceLink(uid, device_id, websocket, loop)
@@ -2749,6 +2767,12 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
         if device_id and link is not None:
             if device_link.hub.unregister(uid, device_id, link):
                 device_registry.unregister(uid, device_id)
+            try:
+                from . import device_history
+
+                device_history.touch(uid, device_id)
+            except Exception:
+                pass
 
 
 @app.get("/schedules", dependencies=[Depends(_require_auth)])

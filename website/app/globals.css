@@ -1016,6 +1016,45 @@ html[data-theme="dark"] .admin-page { --admin-ok: #97b184; }
 .admin-badge--active { background: var(--admin-ok-soft); border-color: color-mix(in srgb, var(--admin-ok) 30%, var(--line)); }
 .admin-badge--active::before { background: var(--admin-ok); }
 .admin-badge--declined, .admin-badge--muted { color: var(--text-2); }
+/* Presence: the app is connected right now. Same green family as "Approved"
+   but filled and pulsing, so the two never read as the same thing. */
+.admin-badge--online { background: var(--admin-ok); color: #fff; border-color: var(--admin-ok); }
+.admin-badge--online::before { background: #fff; animation: admin-pulse 1.8s ease-in-out infinite; }
+@keyframes admin-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .admin-badge--online::before { animation: none; } }
+/* Delete flow */
+.admin-actions--delete { flex-wrap: wrap; align-items: center; max-width: 36rem; }
+.admin-actions--delete .admin-confirm-text { flex-basis: 100%; }
+.admin-confirm-input {
+  flex: 1 1 14rem; min-width: 0; padding: .4rem .6rem; border-radius: .5rem;
+  border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; font-size: var(--step--1);
+}
+.admin-confirm-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.btn-danger, .btn-danger:hover { background: #b3261e; color: #fff; border-color: #b3261e; }
+.btn-danger:disabled { opacity: .5; cursor: not-allowed; }
+.admin-btn-danger { color: #b3261e; }
+html[data-theme="dark"] .admin-btn-danger { color: #f2918a; }
+/* Markdown in a rendered chat reply */
+.admin-md { white-space: normal; }
+.admin-md > :first-child { margin-top: 0; }
+.admin-md > :last-child { margin-bottom: 0; }
+.admin-md p, .admin-md ul, .admin-md ol, .admin-md blockquote, .admin-md pre, .admin-md .md-table { margin: 0 0 .7em; }
+.admin-md ul, .admin-md ol { padding-left: 1.4em; }
+.admin-md li { margin: .15em 0; }
+.admin-md h1, .admin-md h2, .admin-md h3, .admin-md h4, .admin-md h5, .admin-md h6 {
+  font-size: 1em; font-weight: 650; margin: .9em 0 .35em; letter-spacing: 0;
+}
+.admin-md h1 { font-size: 1.15em; } .admin-md h2 { font-size: 1.08em; }
+.admin-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; padding: .1em .35em; border-radius: .35em; background: var(--surface-2); }
+.admin-md pre { padding: .7rem .85rem; border-radius: .6rem; background: var(--surface-2); overflow-x: auto; }
+.admin-md pre code { padding: 0; background: transparent; font-size: .85em; white-space: pre; }
+.admin-md blockquote { border-left: 3px solid var(--line); padding-left: .8em; color: var(--text-2); }
+.admin-md hr { border: 0; border-top: 1px solid var(--line); margin: .9em 0; }
+.admin-md a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.admin-md .md-table { overflow-x: auto; }
+.admin-md table { border-collapse: collapse; font-size: .93em; min-width: 20rem; }
+.admin-md th, .admin-md td { border: 1px solid var(--line); padding: .3em .6em; text-align: left; vertical-align: top; }
+.admin-md th { background: var(--surface-2); font-weight: 600; }
 .admin-badge--role { background: transparent; color: var(--text-2); }
 .admin-badge--role::before { display: none; }
 

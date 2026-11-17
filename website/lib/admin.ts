@@ -15,10 +15,27 @@ export const DETAIL_PAGE_SIZE = 20;
 export type UserStatus = "pending" | "active" | "declined";
 export type StatusFilter = "all" | UserStatus;
 
+/** One desktop app connected right now over the device link, or (in
+ * `devices_seen`) one that connected at some point, with what it reported. */
+export type AdminDevice = {
+  device_id: string;
+  name: string;
+  platform: string;
+  transport?: string;
+  version: string;
+  os_version: string;
+  arch: string;
+  connected_for_s?: number;
+  quiet_for_s?: number;
+  first_seen_at?: string | null;
+  last_seen_at?: string | null;
+};
+
 export type AdminUser = {
   id: string;
   email: string;
   display_name: string;
+  /** Account approval state: pending → active (approved) → declined. Not presence. */
   status: string;
   is_admin: boolean;
   is_owner?: boolean;
@@ -29,6 +46,13 @@ export type AdminUser = {
   approved_at?: string | null;
   declined_at?: string | null;
   approved_by?: string | null;
+  /** Presence, right now: an open chat socket or a live device link. */
+  online?: boolean;
+  chat_connections?: number;
+  devices?: AdminDevice[];
+  devices_seen?: AdminDevice[];
+  app_version?: string | null;
+  platform?: string | null;
 };
 
 /**
@@ -151,14 +175,18 @@ function serverMessage(payload: unknown): string {
 export async function adminRequest<T>(
   path: string,
   token: string,
-  method: "GET" | "POST" = "GET",
+  method: "GET" | "POST" | "DELETE" = "GET",
+  body?: unknown,
 ): Promise<AdminResult<T>> {
   let res: Response;
   try {
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
     res = await fetch(`${AUTH_API}${path}`, {
       method,
       cache: "no-store",
-      headers: { Authorization: `Bearer ${token}` },
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
     return {
@@ -298,8 +326,36 @@ export function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
 }
 
+/** The approval state as a word. "active" is the stored value for an approved
+ * account; it is shown as "Approved" so nobody reads it as "online". */
 export function statusLabel(status: string): string {
+  if (status === "active") return "Approved";
   return status ? status.charAt(0).toUpperCase() + status.slice(1) : "Unknown";
+}
+
+export function platformLabel(platform?: string | null): string {
+  switch ((platform || "").toLowerCase()) {
+    case "darwin":
+    case "mac":
+    case "macos":
+      return "Mac";
+    case "win32":
+    case "windows":
+      return "Windows";
+    case "linux":
+      return "Linux";
+    default:
+      return platform || "";
+  }
+}
+
+/** "2 min", "3 h", "5 d" — for how long a device has been connected or quiet. */
+export function formatDurationShort(seconds?: number | null): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds < 60) return `${Math.round(seconds)} s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
+  if (seconds < 86400) return `${Math.round(seconds / 3600)} h`;
+  return `${Math.round(seconds / 86400)} d`;
 }
 
 /** ids go into a URL path, so only accept what a uuid/slug could contain. */

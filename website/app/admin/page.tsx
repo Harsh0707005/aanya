@@ -12,14 +12,18 @@ import {
   formatConfidence,
   formatDate,
   formatDateTime,
+  formatDurationShort,
   isOwner,
   isPlausibleConversationId,
   isPlausibleUserId,
+  platformLabel,
   statusLabel,
   truncate,
 } from "@/lib/admin";
+import { Markdown } from "@/lib/markdown-lite";
 import type {
   ActionResponse,
+  AdminDevice,
   AdminErrorKind,
   AdminUser,
   ConversationItem,
@@ -46,11 +50,13 @@ type Phase =
   | "error"
   | "ready";
 
-type ActionKind = "approve" | "decline";
+type ActionKind = "approve" | "decline" | "delete";
 
 type RowState = {
   busy?: ActionKind;
   confirm?: ActionKind;
+  /** What the admin has typed into the delete confirmation so far. */
+  deleteText?: string;
   feedback?: { kind: "ok" | "error"; text: string };
 };
 
@@ -80,7 +86,7 @@ type Failure = { kind: AdminErrorKind; message: string };
 const FILTERS: { value: StatusFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "pending", label: "Pending" },
-  { value: "active", label: "Active" },
+  { value: "active", label: "Approved" },
   { value: "declined", label: "Declined" },
 ];
 
@@ -212,6 +218,83 @@ function RoleBadges({ user }: { user: AdminUser }) {
   return null;
 }
 
+/** Presence right now: the app is running and signed in (chat socket) and/or
+ * its computer is reachable for tools (device link). Distinct from the
+ * approval state the StatusBadge shows. */
+function OnlineBadge({ user }: { user: AdminUser }) {
+  if (!user.online) return null;
+  const devices = user.devices ?? [];
+  const what = devices.length
+    ? devices.map((d) => platformLabel(d.platform) || d.name).filter(Boolean).join(", ")
+    : "app open";
+  return (
+    <span className="admin-badge admin-badge--online" title={`Connected now: ${what}`}>
+      Online
+    </span>
+  );
+}
+
+/** "Mac · app 1.0.51 · macOS 15.6" from the newest device we know about. */
+function deviceSummary(user: AdminUser): string | null {
+  const d: AdminDevice | undefined = (user.devices && user.devices[0]) || (user.devices_seen && user.devices_seen[0]);
+  if (!d) return null;
+  const bits = [platformLabel(d.platform) || d.name, d.version ? `app ${d.version}` : null, d.os_version || null];
+  return bits.filter(Boolean).join(" · ");
+}
+
+function DevicesSection({ user }: { user: AdminUser }) {
+  const live = new Map((user.devices ?? []).map((d) => [d.device_id, d]));
+  const seen = user.devices_seen ?? [];
+  const ids = new Set<string>([...live.keys(), ...seen.map((d) => d.device_id)]);
+  if (ids.size === 0) {
+    return (
+      <section className="admin-section" aria-labelledby="admin-dev-h">
+        <div className="admin-section-head">
+          <h2 id="admin-dev-h">Devices</h2>
+          <span className="admin-section-count">0</span>
+        </div>
+        <p className="admin-empty admin-empty--inline">The desktop app has never connected for this account.</p>
+      </section>
+    );
+  }
+  const rows = [...ids].map((id) => {
+    const l = live.get(id);
+    const s = seen.find((d) => d.device_id === id);
+    return { id, live: l, seen: s, d: (l ?? s) as AdminDevice };
+  });
+  return (
+    <section className="admin-section" aria-labelledby="admin-dev-h">
+      <div className="admin-section-head">
+        <h2 id="admin-dev-h">Devices</h2>
+        <span className="admin-section-count">{rows.length}</span>
+      </div>
+      <ul className="admin-items">
+        {rows.map(({ id, live: l, seen: sn, d }) => (
+          <li className="admin-item" key={id}>
+            <div className="admin-item-top">
+              <span className="admin-item-title">{d.name || id}</span>
+              {l ? <span className="admin-badge admin-badge--online">Connected</span> : null}
+            </div>
+            <span className="admin-item-meta">
+              {[
+                platformLabel(d.platform) || null,
+                d.version ? `app ${d.version}` : "app version unknown",
+                d.os_version || null,
+                d.arch || null,
+                l ? `connected ${formatDurationShort(l.connected_for_s) || "just now"}` : null,
+                !l && sn?.last_seen_at ? `last seen ${formatDateTime(sn.last_seen_at)}` : null,
+                sn?.first_seen_at ? `first seen ${formatDate(sn.first_seen_at)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function Pager({
   label,
   offset,
@@ -282,6 +365,7 @@ function UserRow({
   onAsk,
   onCancel,
   onConfirm,
+  onDeleteText,
 }: {
   user: AdminUser;
   row: RowState;
@@ -289,6 +373,7 @@ function UserRow({
   onAsk: (kind: ActionKind) => void;
   onCancel: (kind: ActionKind) => void;
   onConfirm: (kind: ActionKind) => void;
+  onDeleteText: (text: string) => void;
 }) {
   const canApprove = user.status !== "active";
   const canDecline = user.status !== "declined";
@@ -297,10 +382,47 @@ function UserRow({
     meta.push(`${user.session_count} ${user.session_count === 1 ? "session" : "sessions"}`);
   }
   if (user.last_active_at) meta.push(`Last active ${formatDate(user.last_active_at)}`);
+  const device = deviceSummary(user);
+  if (device) meta.push(device);
 
   let actions: ReactNode = null;
   if (!isOwner(user)) {
-    if (row.confirm) {
+    if (row.confirm === "delete") {
+      const typed = (row.deleteText ?? "").trim().toLowerCase();
+      const matches = typed === user.email.trim().toLowerCase();
+      actions = (
+        <div className="admin-actions admin-actions--delete">
+          <span className="admin-confirm-text">
+            Delete this account and everything stored for it — chats, memories, tasks, connected apps?
+            This cannot be undone. Type the email to confirm.
+          </span>
+          <input
+            type="email"
+            className="admin-confirm-input"
+            autoFocus
+            placeholder={user.email}
+            value={row.deleteText ?? ""}
+            onChange={(e) => onDeleteText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && matches) onConfirm("delete");
+              if (e.key === "Escape") onCancel("delete");
+            }}
+            aria-label={`Type ${user.email} to confirm deletion`}
+          />
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            disabled={!matches || Boolean(row.busy)}
+            onClick={() => onConfirm("delete")}
+          >
+            {row.busy === "delete" ? "Deleting…" : "Delete forever"}
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => onCancel("delete")}>
+            Cancel
+          </button>
+        </div>
+      );
+    } else if (row.confirm) {
       const verb = row.confirm === "approve" ? "Approve" : "Decline";
       actions = (
         <div className="admin-actions">
@@ -350,6 +472,16 @@ function UserRow({
               {row.busy === "decline" ? "Declining…" : "Decline"}
             </button>
           ) : null}
+          <button
+            type="button"
+            id={`admin-act-${user.id}-delete`}
+            className="btn btn-ghost btn-sm admin-btn-danger"
+            aria-label={`Delete ${user.email}`}
+            disabled={Boolean(row.busy)}
+            onClick={() => onAsk("delete")}
+          >
+            Delete
+          </button>
         </div>
       );
     }
@@ -365,6 +497,7 @@ function UserRow({
       >
         <span className="admin-row-top">
           <span className="admin-row-email">{user.email}</span>
+          <OnlineBadge user={user} />
           <StatusBadge status={user.status} />
           <RoleBadges user={user} />
         </span>
@@ -458,7 +591,7 @@ function MessageTurn({ message }: { message: ConversationMessage }) {
             <time dateTime={message.created_at ?? undefined}>{when}</time>
           </p>
           {message.response?.trim() ? (
-            <p className="admin-msg-text">{message.response}</p>
+            <Markdown className="admin-msg-text admin-md" text={message.response} />
           ) : (
             <p className="admin-msg-text admin-msg-text--muted">No reply recorded.</p>
           )}
@@ -608,6 +741,7 @@ function DetailView({
         {user ? (
           <p className="admin-detail-sub">
             {user.display_name ? <span>{user.email}</span> : null}
+            <OnlineBadge user={user} />
             <StatusBadge status={user.status} />
             <RoleBadges user={user} />
           </p>
@@ -669,7 +803,21 @@ function DetailView({
                 <dd>{formatDate(user.declined_at)}</dd>
               </div>
             ) : null}
+            <div>
+              <dt>App</dt>
+              <dd>{deviceSummary(user) ?? "never connected"}</dd>
+            </div>
+            <div>
+              <dt>Right now</dt>
+              <dd>
+                {user.online
+                  ? `online — ${user.chat_connections ?? 0} app ${(user.chat_connections ?? 0) === 1 ? "window" : "windows"}, ${(user.devices ?? []).length} ${(user.devices ?? []).length === 1 ? "device" : "devices"} reachable`
+                  : "offline"}
+              </dd>
+            </div>
           </dl>
+
+          <DevicesSection user={user} />
 
           <ul className="admin-tiles" aria-label="Totals">
             <li className="admin-tile">
@@ -1219,6 +1367,28 @@ export default function AdminPage() {
     clearRowTimer(user.id);
     patchRow(user.id, { busy: kind });
 
+    if (kind === "delete") {
+      const res = await adminRequest<ActionResponse>(
+        `/admin/users/${encodeURIComponent(user.id)}`,
+        token,
+        "DELETE",
+        { confirm: user.email },
+      );
+      if (!res.ok) {
+        if (escalate(res)) return;
+        patchRow(user.id, { busy: undefined, feedback: { kind: "error", text: res.message } });
+        return;
+      }
+      setUsers((prev) => prev.filter((u) => u.id !== user.id));
+      setTotal((t) => Math.max(0, t - 1));
+      patchRow(user.id, null);
+      showFlash(`Deleted ${user.email} and everything stored for that account.`);
+      headingRef.current?.focus();
+      const { filter: f, offset: o } = viewRef.current;
+      void loadList(f, o, { silent: true });
+      return;
+    }
+
     const res = await adminRequest<ActionResponse>(
       `/admin/users/${encodeURIComponent(user.id)}/${kind}`,
       token,
@@ -1255,7 +1425,12 @@ export default function AdminPage() {
 
   const askAction = (user: AdminUser, kind: ActionKind) => {
     clearRowTimer(user.id);
-    patchRow(user.id, { confirm: kind });
+    patchRow(user.id, { confirm: kind, deleteText: "" });
+  };
+
+  const setDeleteText = (user: AdminUser, text: string) => {
+    // Merge: patchRow replaces the whole row state, which would drop `confirm`.
+    setRows((prev) => ({ ...prev, [user.id]: { ...(prev[user.id] ?? {}), deleteText: text } }));
   };
 
   const cancelAction = (user: AdminUser, kind: ActionKind) => {
@@ -1492,6 +1667,7 @@ export default function AdminPage() {
                       onAsk={(k) => askAction(u, k)}
                       onCancel={(k) => cancelAction(u, k)}
                       onConfirm={(k) => void runAction(u, k)}
+                      onDeleteText={(t) => setDeleteText(u, t)}
                     />
                   ))}
                 </ul>

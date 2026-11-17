@@ -292,7 +292,21 @@ function buildHelloFrame({
       ? capabilities.slice()
       : CAPABILITIES.slice(),
     version: String(version || '0.0.0'),
+    // Shown to admins next to the app version (never used for routing).
+    os: osLabel(platform || process.platform),
+    arch: String(process.arch || ''),
   };
+}
+
+/** "macOS 15.6" / "Windows 10.0.22631" / "Linux 6.8.0" — Electron knows the
+ *  marketing version; plain Node falls back to the kernel release. */
+function osLabel(platform) {
+  let release = '';
+  try {
+    release = typeof process.getSystemVersion === 'function' ? process.getSystemVersion() : os.release();
+  } catch { release = ''; }
+  const name = platform === 'darwin' ? 'macOS' : platform === 'win32' ? 'Windows' : platform === 'linux' ? 'Linux' : String(platform || '');
+  return [name, release].filter(Boolean).join(' ').trim();
 }
 
 /**

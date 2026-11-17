@@ -44,6 +44,12 @@ class DeviceInfo:
     # ssh devices (they fall back to Tool.bridgeable). Non-empty for ws
     # devices that advertise capabilities in their hello frame.
     capabilities: tuple[str, ...] = field(default_factory=tuple)
+    # What the app said about itself in its hello frame (ws devices only):
+    # the desktop app's version, the OS release and the CPU architecture.
+    # Shown to admins; never used for routing.
+    version: str = ""
+    os_version: str = ""
+    arch: str = ""
     registered_at: float = 0.0  # time.monotonic()
     last_seen: float = 0.0  # time.monotonic()
 
@@ -66,6 +72,9 @@ class DeviceRegistry:
         *,
         transport: str = "ssh",
         capabilities: tuple[str, ...] | list[str] = (),
+        version: str = "",
+        os_version: str = "",
+        arch: str = "",
     ) -> DeviceInfo:
         """Register (or replace) a live device for this user.
 
@@ -114,6 +123,9 @@ class DeviceRegistry:
             platform=(platform or "").strip(),
             transport=transport,
             capabilities=caps,
+            version=(version or "").strip()[:40],
+            os_version=(os_version or "").strip()[:80],
+            arch=(arch or "").strip()[:20],
             registered_at=now,
             last_seen=now,
         )
@@ -165,6 +177,14 @@ class DeviceRegistry:
         with self._lock:
             self._expire_locked()
             return [info for (uid, _), info in self._devices.items() if uid == user_id]
+
+    def list_all_live(self) -> list[DeviceInfo]:
+        """Every user's live devices. ADMIN USE ONLY (the admin panel's
+        presence view) — never hand this to a per-user code path; everything
+        a user can reach goes through ``list_live(user_id)``."""
+        with self._lock:
+            self._expire_locked()
+            return list(self._devices.values())
 
     def unregister(self, user_id: str, device_id: str) -> bool:
         """Remove this user's device. Returns True if it was present.
