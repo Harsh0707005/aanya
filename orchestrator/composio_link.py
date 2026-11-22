@@ -63,6 +63,103 @@ def client():
         return _client
 
 
+# ------------------------------------------------- our own OAuth apps
+# A few apps (Google Chat, X, ...) are in Composio's catalogue but Composio
+# has no sign-in of its own for them: the company requires each product to
+# register its OWN OAuth app. For those the operator sets
+#   AANYA_OAUTH_<APP>_CLIENT_ID / AANYA_OAUTH_<APP>_CLIENT_SECRET
+# (optionally AANYA_OAUTH_<APP>_SCOPES, comma separated) and aanya registers
+# them with Composio once as an "auth config". From then on the app connects
+# like any other: it is listed in Connectors, and its actions run through the
+# same Composio tools. AANYA_* names are platform names (credentials.py), so
+# these never reach a user's own environment.
+#
+# The redirect address to register with the company is Composio's:
+OAUTH_REDIRECT_URI = "https://backend.composio.dev/api/v1/auth-apps/add"
+
+# What aanya asks for when the operator did not choose scopes. Read access
+# first: connecting should not ask a person for more than the feature needs.
+_DEFAULT_SCOPES = {
+    "google_chat": (
+        "https://www.googleapis.com/auth/chat.spaces.readonly,"
+        "https://www.googleapis.com/auth/chat.messages.readonly,"
+        "https://www.googleapis.com/auth/chat.memberships.readonly,"
+        "https://www.googleapis.com/auth/userinfo.email"
+    ),
+}
+_AUTH_CONFIG_NAME = "aanya-{slug}"
+_auth_config_ids: dict[str, str | None] = {}
+
+
+def _env_key(slug: str) -> str:
+    return re.sub(r"[^A-Z0-9]+", "_", (slug or "").upper()).strip("_")
+
+
+def operator_oauth(slug: str) -> dict | None:
+    """The operator's own OAuth app for this toolkit, from the environment."""
+    key = _env_key(slug)
+    cid = (os.environ.get(f"AANYA_OAUTH_{key}_CLIENT_ID") or "").strip()
+    secret = (os.environ.get(f"AANYA_OAUTH_{key}_CLIENT_SECRET") or "").strip()
+    if not cid or not secret:
+        return None
+    scopes = (os.environ.get(f"AANYA_OAUTH_{key}_SCOPES") or _DEFAULT_SCOPES.get(slug) or "").strip()
+    return {"client_id": cid, "client_secret": secret, "scopes": scopes}
+
+
+def operator_oauth_slugs() -> list[str]:
+    """Toolkits the operator has registered an OAuth app for."""
+    out = []
+    for name in os.environ:
+        m = re.match(r"^AANYA_OAUTH_([A-Z0-9_]+)_CLIENT_ID$", name)
+        if m and operator_oauth(m.group(1).lower()):
+            out.append(m.group(1).lower())
+    return sorted(out)
+
+
+def _auth_config_id(slug: str) -> str | None:
+    """Composio's id for our OAuth app on this toolkit, created on first use."""
+    app_ = operator_oauth(slug)
+    if not app_:
+        return None
+    with _lock:
+        if _auth_config_ids.get(slug):
+            return _auth_config_ids[slug]
+    name = _AUTH_CONFIG_NAME.format(slug=slug)
+    found = None
+    try:
+        res = client().auth_configs.list(toolkit_slug=slug)
+        for row in getattr(res, "items", None) or []:
+            if getattr(row, "name", None) == name and not getattr(row, "is_composio_managed", False):
+                found = getattr(row, "id", None)
+                break
+    except Exception as exc:
+        print(f"[composio] auth config lookup for {slug} failed: {exc}", file=sys.stderr)
+    if not found:
+        creds = {"client_id": app_["client_id"], "client_secret": app_["client_secret"]}
+        if app_["scopes"]:
+            creds["scopes"] = app_["scopes"]
+        try:
+            made = client().auth_configs.create(slug, {
+                "type": "use_custom_auth", "auth_scheme": "OAUTH2", "name": name, "credentials": creds,
+            })
+            found = getattr(made, "id", None) or getattr(getattr(made, "auth_config", None), "id", None)
+        except Exception as exc:
+            print(f"[composio] could not register our OAuth app for {slug}: {exc}", file=sys.stderr)
+            return None
+    with _lock:
+        _auth_config_ids[slug] = found
+    return found
+
+
+def _operator_auth_configs() -> dict[str, str]:
+    out = {}
+    for slug in operator_oauth_slugs():
+        acid = _auth_config_id(slug)
+        if acid:
+            out[slug] = acid
+    return out
+
+
 def session(uid=None, *, fresh: bool = False):
     """The current user's Composio session, created once per process."""
     cuid = composio_user_id(uid)
@@ -70,7 +167,11 @@ def session(uid=None, *, fresh: bool = False):
         s = None if fresh else _sessions.get(cuid)
     if s is not None:
         return s
-    s = client().sessions.create(user_id=cuid, multi_account=MULTI_ACCOUNT)
+    kw = {}
+    ours = _operator_auth_configs()
+    if ours:
+        kw["auth_configs"] = ours          # these apps sign in through our own OAuth app
+    s = client().sessions.create(user_id=cuid, multi_account=MULTI_ACCOUNT, **kw)
     with _lock:
         _sessions[cuid] = s
     return s
@@ -114,6 +215,7 @@ def connected_accounts(uid=None) -> list[dict]:
 def reset_cache() -> None:
     with _lock:
         _sessions.clear()
+        _auth_config_ids.clear()
 
 
 # ------------------------------------------------- Connectors tab (desktop app)
@@ -184,6 +286,10 @@ def connect_kind(item) -> str | None:
     """
     schemes = [str(x).upper() for x in (getattr(item, "auth_schemes", None) or [])]
     managed = [str(x).upper() for x in (getattr(item, "composio_managed_auth_schemes", None) or [])]
+    # OAuth that Composio does not run itself (Google Chat): offered once the
+    # operator has registered aanya's own OAuth app for it (operator_oauth).
+    if operator_oauth(str(getattr(item, "slug", "") or "")):
+        return "sign_in"
     if getattr(item, "no_auth", False) or schemes in ([], ["NO_AUTH"]):
         return None
     if any(x.startswith("OAUTH") for x in managed) or "DCR_OAUTH" in schemes:

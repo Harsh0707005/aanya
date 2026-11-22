@@ -329,3 +329,82 @@ def test_actions_and_connect_requests_become_chat_lines(monkeypatch):
     registry.execute("app_accounts", {"action": "connect", "app": "gmail", "name": "Personal"})
     assert any("connect app gmail: Gmail · Personal" in l for l in lines)
     composio_link.reset_cache()
+
+
+# ---------------------------------------------------------------- our own OAuth apps
+
+def _fake_client(calls, existing=None):
+    def _list(**kw):
+        calls.append(("list", kw))
+        return types.SimpleNamespace(items=list(existing or []))
+
+    def _create(toolkit, options):
+        calls.append(("create", toolkit, options))
+        return types.SimpleNamespace(id="ac_new")
+
+    def _session(**kw):
+        calls.append(("session", kw))
+        return types.SimpleNamespace(kw=kw)
+
+    return types.SimpleNamespace(
+        auth_configs=types.SimpleNamespace(list=_list, create=_create),
+        sessions=types.SimpleNamespace(create=_session))
+
+
+def test_an_app_that_needs_our_own_oauth_app_is_hidden_until_one_is_set(monkeypatch):
+    composio_link.reset_cache()
+    item = types.SimpleNamespace(slug="google_chat", name="Google Chat", auth_schemes=None,
+                                 composio_managed_auth_schemes=[], no_auth=None)
+    monkeypatch.delenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_ID", raising=False)
+    monkeypatch.delenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_SECRET", raising=False)
+    assert composio_link.connect_kind(item) is None
+    monkeypatch.setenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_ID", "cid")
+    assert composio_link.connect_kind(item) is None            # both halves are needed
+    monkeypatch.setenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_SECRET", "sec")
+    assert composio_link.connect_kind(item) == "sign_in"
+    assert composio_link.operator_oauth_slugs() == ["google_chat"]
+    assert credentials.is_platform("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_SECRET")
+
+
+def test_our_oauth_app_is_registered_once_and_used_by_every_session(monkeypatch):
+    composio_link.reset_cache()
+    monkeypatch.setenv("COMPOSIO_API_KEY", "k")
+    monkeypatch.setenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_ID", "cid")
+    monkeypatch.setenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_SECRET", "sec")
+    calls = []
+    monkeypatch.setattr(composio_link, "client", lambda: _fake_client(calls))
+    s1 = composio_link.session("11111111-1111-1111-1111-111111111111")
+    s2 = composio_link.session("22222222-2222-2222-2222-222222222222")
+    creates = [c for c in calls if c[0] == "create"]
+    assert len(creates) == 1
+    _, toolkit, options = creates[0]
+    assert toolkit == "google_chat" and options["type"] == "use_custom_auth" and options["auth_scheme"] == "OAUTH2"
+    assert options["credentials"]["client_id"] == "cid" and options["credentials"]["client_secret"] == "sec"
+    scopes = options["credentials"]["scopes"]
+    assert "chat.messages.readonly" in scopes and "chat.messages," not in scopes    # read access by default
+    assert s1.kw["auth_configs"] == {"google_chat": "ac_new"} == s2.kw["auth_configs"]
+    composio_link.reset_cache()
+
+
+def test_an_oauth_app_already_registered_is_reused_not_created_again(monkeypatch):
+    composio_link.reset_cache()
+    monkeypatch.setenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_ID", "cid")
+    monkeypatch.setenv("AANYA_OAUTH_GOOGLE_CHAT_CLIENT_SECRET", "sec")
+    calls = []
+    have = [types.SimpleNamespace(id="ac_old", name="aanya-google_chat", is_composio_managed=False)]
+    monkeypatch.setattr(composio_link, "client", lambda: _fake_client(calls, existing=have))
+    assert composio_link._auth_config_id("google_chat") == "ac_old"
+    assert not [c for c in calls if c[0] == "create"]
+    composio_link.reset_cache()
+
+
+def test_sessions_are_unchanged_when_no_oauth_app_is_set(monkeypatch):
+    composio_link.reset_cache()
+    for k in list(__import__("os").environ):
+        if k.startswith("AANYA_OAUTH_"):
+            monkeypatch.delenv(k, raising=False)
+    calls = []
+    monkeypatch.setattr(composio_link, "client", lambda: _fake_client(calls))
+    s = composio_link.session("33333333-3333-3333-3333-333333333333")
+    assert "auth_configs" not in s.kw
+    composio_link.reset_cache()

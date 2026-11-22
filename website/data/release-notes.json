@@ -2,6 +2,14 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.56": {
+      "date": "2026-11-22",
+      "kind": "fix",
+      "notes": [
+        "connectors: the list of apps no longer shows a half-empty row with a gap partway down"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.55": {
       "date": "2026-11-22",
       "kind": "feature",

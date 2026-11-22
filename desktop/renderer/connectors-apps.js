@@ -304,10 +304,20 @@
   // height, so the page holds a few hundred cards (and their logos) at most,
   // however far the user scrolls. The data stays in memory; the DOM does not.
   var WINDOW = {
-    chunkSize: 30,          // cards per chunk
+    // Cards per chunk. Each chunk is its own grid, so a chunk that does not
+    // fill its last row leaves a hole before the next chunk starts. 60 divides
+    // by every column count from 1 to 6, so no chunk ends on a part row.
+    chunkSize: 60,
     keepMarginPx: 1600,     // render chunks within this distance of the view
     estCardPx: 128,         // first guess at a card's height before one is measured
   };
+
+  // The chunk size for a grid of `cols` columns: always a whole number of rows.
+  function chunkSizeFor(cols) {
+    var c = Math.max(1, Math.floor(cols || 1));
+    if (WINDOW.chunkSize % c === 0) return WINDOW.chunkSize;
+    return c * Math.max(1, Math.round(WINDOW.chunkSize / c));
+  }
 
   function chunkSlugs(slugs, size) {
     var n = Math.max(1, size || WINDOW.chunkSize);
@@ -472,6 +482,7 @@
     createLatest: createLatest,
     createConnectPoller: createConnectPoller,
     chunkSlugs: chunkSlugs,
+    chunkSizeFor: chunkSizeFor,
     chunkPinned: chunkPinned,
     estimateHeight: estimateHeight,
     MAX_ACCOUNTS: MAX_ACCOUNTS,

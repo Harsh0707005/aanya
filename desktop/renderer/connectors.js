@@ -1097,7 +1097,7 @@
   function addChunks(slugs, opts) {
     var rebuild = !!(opts && opts.rebuild);
     var a = state.apps;
-    var size = APPS.WINDOW.chunkSize;
+    var size = APPS.chunkSizeFor(a.cols);
     var last = a.chunks[a.chunks.length - 1];
     var rest = slugs;
     if (last && last.slugs.length < size) {
