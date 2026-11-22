@@ -251,7 +251,8 @@
   function renderReviewBanner() {
     if (!els.review) return;
     var n = tabCount('review');
-    if (!(n > 0) || state.tab === 'review') { els.review.innerHTML = ''; return; }
+    // Not on the map either: its own toolbar sits where the banner would be.
+    if (!(n > 0) || state.tab === 'review' || state.tab === 'map') { els.review.innerHTML = ''; return; }
     els.review.innerHTML =
       '<div class="mm-banner"><span>' + n + (n === 1 ? ' thing she knows may be out of date' : ' things she knows may be out of date') +
       '. She stopped using ' + (n === 1 ? 'it' : 'them') + ' until you check.</span>' +

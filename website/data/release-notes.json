@@ -7,7 +7,8 @@
       "kind": "fix",
       "notes": [
         "connectors: the list of apps no longer shows a half-empty row with a gap partway down",
-        "memory: the map now has its own button at the right of the tabs, so it is easier to spot"
+        "memory: the map now has its own button at the right of the tabs, so it is easier to spot",
+        "memory: reopening Memory on the map no longer shows the out-of-date notice on top of the map's search bar"
       ],
       "walkthrough": "none"
     },
