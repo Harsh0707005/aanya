@@ -226,8 +226,18 @@
     els.tabs.innerHTML = tabs.map(function (t) {
       var n = tabCount(t.key);
       var on = state.tab === t.key;
+      // The map is a different way of looking at all of it, not one more
+      // category, so it sits apart at the end of the row with its own mark.
+      var isMap = t.key === 'map';
+      var icon = isMap
+        ? '<svg class="mm-map-ico" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">' +
+          '<path d="M4.2 4.6 11 3.4M4.4 5.4l3.2 5.2M11.6 4.4 8.6 10.6" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>' +
+          '<circle cx="3.4" cy="4.8" r="1.9"/><circle cx="12" cy="3.2" r="1.9"/><circle cx="8.1" cy="12" r="1.9"/></svg>'
+        : '';
       return '<button type="button" role="tab" class="mm-tab' + (on ? ' is-active' : '') + (t.key === 'review' ? ' mm-tab-review' : '') +
-        '" aria-selected="' + on + '" data-act="tab" data-tab="' + t.key + '">' + esc(t.label) +
+        (isMap ? ' mm-tab-map' : '') +
+        '" aria-selected="' + on + '" data-act="tab" data-tab="' + t.key + '"' +
+        (isMap ? ' title="See how everything she knows connects"' : '') + '>' + icon + esc(t.label) +
         (n != null ? ' <span class="mm-count">' + n + '</span>' : '') + '</button>';
     }).join('');
     var badge = tabCount('review');

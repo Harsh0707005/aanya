@@ -6,7 +6,8 @@
       "date": "2026-11-22",
       "kind": "fix",
       "notes": [
-        "connectors: the list of apps no longer shows a half-empty row with a gap partway down"
+        "connectors: the list of apps no longer shows a half-empty row with a gap partway down",
+        "memory: the map now has its own button at the right of the tabs, so it is easier to spot"
       ],
       "walkthrough": "none"
     },
