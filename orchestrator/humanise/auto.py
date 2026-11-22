@@ -122,13 +122,31 @@ def _sweep_line(line: str) -> str:
     return "".join(out)
 
 
+# "**Done:** the client is live" -> "Done: the client is live". A bold label
+# opening a paragraph or list item is the most report-like habit in a reply;
+# the words stay, the emphasis goes. Bold inside a sentence is left alone.
+_BOLD_LEADIN = re.compile(r"^([ \t]*(?:[-*+]|\d+[.)])?[ \t]*)\*\*([^*\n]{1,60}?)(:?)\*\*(:?)(?=\s)", re.MULTILINE)
+
+
+def _debold(m: "re.Match") -> str:
+    if not (m.group(3) or m.group(4)):          # only labels: bold text that ends in a colon
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}:"
+
+
 def _sweep_dashes(text: str) -> str:
-    if "\u2014" not in text and "\u2013" not in text and " -- " not in text:
+    dashes = "\u2014" in text or "\u2013" in text or " -- " in text
+    if not dashes and "**" not in text:
         return text
     parts = _KEEP.split(text)
     for i in range(0, len(parts), 2):          # odd indexes are protected spans
-        parts[i] = "\n".join(_sweep_line(ln) for ln in parts[i].split("\n"))
-    return "".join(parts)
+        if parts[i] is None:
+            continue
+        if dashes:
+            parts[i] = "\n".join(_sweep_line(ln) for ln in parts[i].split("\n"))
+        if "**" in parts[i]:
+            parts[i] = _BOLD_LEADIN.sub(_debold, parts[i])
+    return "".join(p for p in parts if p is not None)
 
 
 def polish_reply(text: str) -> str:

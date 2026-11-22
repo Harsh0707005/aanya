@@ -48,6 +48,14 @@ def test_short_labels_get_a_colon_and_line_ends_a_comma():
     assert auto.polish(f"Thanks {EM}\nSam") == "Thanks,\nSam"
 
 
+def test_bold_labels_that_open_a_paragraph_lose_the_bold_only():
+    src = "**Done:** the client is live and the test user is added.\n\n- **Your part**: press Connect.\n\nThis is **important** to keep, and so is `**x:**` in code."
+    out = auto.polish(src)
+    assert out.startswith("Done: the client is live")
+    assert "- Your part: press Connect." in out
+    assert "**important**" in out and "`**x:**`" in out
+
+
 def test_off_switch_and_replies_only(monkeypatch):
     src = f"One thing {EM} and it is a testament to the work of the whole team this year."
     monkeypatch.setenv("AANYA_HUMANISE_OUTPUT", "off")

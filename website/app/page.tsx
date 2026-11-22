@@ -399,6 +399,7 @@ export default function HomePage() {
           </div>
           <ul className="footer-links">
             <li><a href="/waitlist">Waitlist</a></li>
+            <li><a href="/privacy-policy/">Privacy</a></li>
             <li>
               <a href="https://x.com/sheisaanya" rel="me noopener" target="_blank">
                 @sheisaanya on X
