@@ -38,6 +38,7 @@
     { key: 'places', label: 'Places' },
     { key: 'routines', label: 'Routines' },
     { key: 'documents', label: 'Documents' },
+    { key: 'map', label: 'Map' },
   ];
   var EMPTY = {
     about: 'Nothing yet. Tell aanya about yourself, or say "remember that…".',
@@ -54,6 +55,7 @@
     items: [], total: 0, nextOffset: null, loading: false, error: '', errorDetail: '',
     places: [], routines: [], documents: [],
     editing: null, confirmDelete: null, busy: {}, searchTimer: null, ro: null, seq: 0,
+    graph: null,
   };
   var els = {};
 
@@ -114,7 +116,7 @@
     if (document.getElementById(NAV_ID)) return;
     var nav = document.createElement('div');
     nav.className = 'mm-nav';
-    nav.id = NAV_ID;
+    nav.id = 'aanya-mem-nav'; // literal: the release check looks for walkthrough targets by id
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'mm-nav-item';
@@ -327,6 +329,8 @@
     var isFacts = FACT_TABS.indexOf(state.tab) >= 0 || state.tab === 'review';
     if (els.tools) els.tools.hidden = !isFacts;
     renderTabs();
+    if (state.tab === 'map') { showMap(); return; }
+    hideMap();
     renderReviewBanner();
     var err = state.error
       ? '<div class="mm-errrow"><p class="mm-err">' + esc(state.error) + '</p>' +
@@ -354,6 +358,31 @@
     els.list.innerHTML = err + rows;
   }
 
+  // ── the map (memory-graph.js) ────────────────────────────────────────
+  // The graph owns its own element and requests, and is torn down whenever
+  // the tab or the screen is left, so nothing keeps animating out of sight.
+  function showMap() {
+    if (els.review) els.review.innerHTML = '';
+    if (els.surface) els.surface.classList.add('mm-map-on');
+    if (state.graph || !window.AanyaMemoryGraph) {
+      if (!window.AanyaMemoryGraph && els.list) els.list.innerHTML = '<p class="mm-muted">The map isn’t available in this version.</p>';
+      return;
+    }
+    els.list.innerHTML = '';
+    state.graph = window.AanyaMemoryGraph.create({
+      host: els.list, api: api, esc: esc, day: day,
+      onOpenChat: function (id) {
+        if (window.AanyaChat && typeof window.AanyaChat.openConversation === 'function') { close(); window.AanyaChat.openConversation(id); }
+      },
+    });
+    state.graph.load();
+  }
+
+  function hideMap() {
+    if (els.surface) els.surface.classList.remove('mm-map-on');
+    if (state.graph) { try { state.graph.destroy(); } catch (e) { /* ignore */ } state.graph = null; }
+  }
+
   // ── data ─────────────────────────────────────────────────────────────
 
   function loadSummary() {
@@ -368,6 +397,7 @@
 
   function loadTab(append) {
     var seq = ++state.seq;
+    if (state.tab === 'map') { state.loading = false; state.error = ''; renderList(); return Promise.resolve(); }
     state.loading = true;
     state.error = '';
     if (!append) { state.items = []; state.nextOffset = null; }
@@ -509,6 +539,7 @@
     state.open = false;
     state.editing = null;
     state.confirmDelete = null;
+    hideMap();
     if (els.surface) els.surface.hidden = true;
     if (els.navBtn) els.navBtn.classList.remove('is-active');
     var app = document.getElementById('app');

@@ -461,3 +461,239 @@ def delete_document(doc_id: int) -> dict:
     if not knowledge.forget_doc(doc_id):
         raise HTTPException(404, "That document doesn't exist (it may already have been deleted).")
     return {"deleted": True, "id": doc_id}
+
+
+# ---------------------------------------------------------------- graph
+#
+# The Memory screen's "Map": the people, projects, places and tools aanya knows
+# (entities) as dots, and how she has them connected (relations) as lines. A dot
+# opens the facts attached to it. Read-only; everything is the caller's own.
+
+_GRAPH_DEFAULT = 220
+_GRAPH_MAX = 500
+# `merged_into` is added by the memory store on a later path than the base
+# schema, so read it through jsonb: a database without the column still works.
+_LIVE_ENTITY = "(to_jsonb(e)->>'merged_into') IS NULL"
+
+_KIND_WORDS = (
+    ("person", ("person", "people", "human", "contact", "user", "individual", "friend", "family")),
+    ("organization", ("org", "company", "business", "team", "institution", "university", "school", "client",
+                      "employer", "agency", "bank")),
+    ("project", ("project", "product", "app", "repo", "codebase", "feature", "initiative", "work")),
+    ("tool", ("tool", "service", "software", "platform", "api", "library", "framework", "technology", "system",
+              "integration", "model", "website", "site", "server", "account", "device")),
+    ("place", ("place", "location", "city", "country", "address", "venue", "region")),
+)
+
+
+def _kind(raw: str | None) -> str:
+    """The stored type is free text from the extractor; fold it into the few
+    groups a legend can show."""
+    t = (raw or "").strip().lower()
+    for kind, words in _KIND_WORDS:
+        if any(w in t for w in words):
+            return kind
+    return "other"
+
+
+def _short(text: str | None, n: int = 220) -> str:
+    s = " ".join((text or "").split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+@router.get("/memory/graph")
+def memory_graph(q: str = "", limit: int = _GRAPH_DEFAULT, offset: int = 0,
+                 around: int | None = None, have: str = "") -> dict:
+    """Nodes (entities) and edges (relations) for the map, a piece at a time.
+
+    The map never asks for everything: it starts with a small first page and
+    grows only where the person looks.
+
+    - no `q`, no `around`: the most connected and most written-about entities,
+      `limit` of them from `offset` ("Show more" asks for the next page);
+    - `q`: entities whose name or other name matches, plus the entities
+      directly connected to them;
+    - `around`: that entity and the entities directly connected to it (opening
+      up one dot).
+
+    `have` is the comma-separated ids already on the map: edges between the new
+    nodes and those are returned too, and nodes already there are not sent again.
+    """
+    limit = max(5, min(int(limit), _GRAPH_MAX))
+    offset = max(0, int(offset))
+    have_ids: list[int] = []
+    for part in (have or "").split(",")[:800]:
+        part = part.strip()
+        if part.isdigit():
+            have_ids.append(int(part))
+    scope_sql, scope_params = user_scope.scope_clause("e.user_id")
+    order = "ORDER BY (COALESCE(f.n,0) + 2 * COALESCE(d.n,0)) DESC, e.id "
+    conn = _connect()
+    if conn is None:
+        raise HTTPException(503, _DB_DOWN)
+    matched: list[int] = []
+    more = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT count(*) FROM entities e WHERE {_LIVE_ENTITY} AND {scope_sql}", scope_params)
+            total = int(cur.fetchone()[0])
+            base = f"""
+                SELECT e.id, e.name, e.type, e.summary,
+                       COALESCE(f.n, 0) AS facts,
+                       COALESCE(d.n, 0) AS links
+                FROM entities e
+                LEFT JOIN (
+                    SELECT me.entity_id, count(*) AS n
+                    FROM memory_entities me JOIN memories m ON m.id = me.memory_id
+                    WHERE m.superseded_by IS NULL AND NOT m.archived
+                    GROUP BY me.entity_id
+                ) f ON f.entity_id = e.id
+                LEFT JOIN (
+                    SELECT x.id, count(*) AS n FROM (
+                        SELECT from_entity_id AS id FROM relations
+                        UNION ALL SELECT to_entity_id FROM relations
+                    ) x GROUP BY x.id
+                ) d ON d.id = e.id
+                WHERE {_LIVE_ENTITY} AND {scope_sql}
+            """
+
+            def neighbours_of(ids: list[int], room: int) -> list:
+                if not ids or room <= 0:
+                    return []
+                cur.execute(
+                    "SELECT DISTINCT CASE WHEN from_entity_id = ANY(%s) THEN to_entity_id ELSE from_entity_id END "
+                    "FROM relations WHERE from_entity_id = ANY(%s) OR to_entity_id = ANY(%s)",
+                    (ids, ids, ids),
+                )
+                near = [r[0] for r in cur.fetchall() if r[0] not in ids]
+                if not near:
+                    return []
+                # One more than asked for, to know whether anything was left out.
+                cur.execute(base + " AND e.id = ANY(%s) " + order + "LIMIT %s", (*scope_params, near, room + 1))
+                return cur.fetchall()
+
+            needle = q.strip()[:120]
+            if around is not None:
+                cur.execute(base + " AND e.id = %s", (*scope_params, int(around)))
+                rows = cur.fetchall()
+                if not rows:
+                    raise HTTPException(404, "That isn't in aanya's memory any more.")
+                matched = [rows[0][0]]
+                near_rows = neighbours_of(matched, limit)
+                more = len(near_rows) > limit
+                rows += near_rows[:limit]
+            elif needle:
+                like = "%" + re.sub(r"([%_\\])", r"\\\1", needle) + "%"
+                cur.execute(
+                    base + " AND (e.name ILIKE %s OR EXISTS (SELECT 1 FROM entity_aliases a "
+                    "WHERE a.entity_id = e.id AND a.alias ILIKE %s)) " + order + "LIMIT %s",
+                    (*scope_params, like, like, max(5, limit // 4)),
+                )
+                rows = cur.fetchall()
+                matched = [r[0] for r in rows]
+                room = max(0, limit - len(rows))
+                near_rows = neighbours_of(matched, room)
+                more = len(near_rows) > room
+                rows += near_rows[:room]
+            else:
+                cur.execute(
+                    base + " AND (COALESCE(f.n,0) > 0 OR COALESCE(d.n,0) > 0) " + order + "LIMIT %s OFFSET %s",
+                    (*scope_params, limit + 1, offset),
+                )
+                rows = cur.fetchall()
+                more = len(rows) > limit
+                rows = rows[:limit]
+            already = set(have_ids)
+            new_rows = [r for r in rows if r[0] not in already]
+            new_ids = [r[0] for r in new_rows]
+            edges: list[dict] = []
+            if new_ids:
+                every = list(set(new_ids) | already)
+                cur.execute(
+                    "SELECT from_entity_id, to_entity_id, kind FROM relations "
+                    "WHERE from_entity_id = ANY(%s) AND to_entity_id = ANY(%s) AND from_entity_id <> to_entity_id "
+                    "AND (from_entity_id = ANY(%s) OR to_entity_id = ANY(%s))",
+                    (every, every, new_ids, new_ids),
+                )
+                seen: dict[tuple[int, int], dict] = {}
+                for a, b, kind in cur.fetchall():
+                    key = (min(a, b), max(a, b))
+                    label = (kind or "related_to").replace("_", " ").strip()
+                    if key in seen:
+                        if label not in seen[key]["labels"] and len(seen[key]["labels"]) < 3:
+                            seen[key]["labels"].append(label)
+                    else:
+                        seen[key] = {"source": a, "target": b, "labels": [label]}
+                edges = list(seen.values())
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"[memory_api] graph failed: {exc}", file=sys.stderr)
+        raise HTTPException(503, _DB_DOWN)
+    finally:
+        conn.close()
+    hit = set(matched) if (needle or around is not None) else set()
+    nodes = [
+        {"id": r[0], "name": r[1], "kind": _kind(r[2]), "type": r[2] or "", "summary": _short(r[3]),
+         "facts": int(r[4]), "links": int(r[5]), "match": bool(needle) and r[0] in hit}
+        for r in new_rows
+    ]
+    return {"nodes": nodes, "edges": edges, "total": total, "shown": len(nodes), "query": needle,
+            "more": more, "next_offset": offset + limit if (more and not needle and around is None) else None}
+
+
+@router.get("/memory/graph/node/{entity_id}")
+def memory_graph_node(entity_id: int) -> dict:
+    """One dot: what it is, its other names, the facts attached to it and what
+    it is connected to."""
+    scope_sql, scope_params = user_scope.scope_clause("e.user_id")
+    m_scope, m_params = user_scope.scope_clause("m.user_id")
+    conn = _connect()
+    if conn is None:
+        raise HTTPException(503, _DB_DOWN)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT e.id, e.name, e.type, e.summary FROM entities e "
+                f"WHERE e.id = %s AND {_LIVE_ENTITY} AND {scope_sql}",
+                (entity_id, *scope_params),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(404, "That isn't in aanya's memory any more.")
+            cur.execute("SELECT alias FROM entity_aliases WHERE entity_id = %s ORDER BY alias LIMIT 12", (entity_id,))
+            aliases = [a[0] for a in cur.fetchall() if a[0] and a[0].lower() != (row[1] or "").lower()]
+            cur.execute(
+                f"SELECT {_ITEM_COLS} {_ITEM_FROM} JOIN memory_entities me ON me.memory_id = m.id "
+                f"WHERE me.entity_id = %s AND m.superseded_by IS NULL AND NOT m.archived AND {m_scope} "
+                "ORDER BY m.created_at DESC, m.id DESC LIMIT 40",
+                (entity_id, *m_params),
+            )
+            facts = [_item(r) for r in cur.fetchall()]
+            cur.execute(
+                f"""
+                SELECT e.id, e.name, e.type, r.kind, (r.from_entity_id = %s) AS outgoing
+                FROM relations r
+                JOIN entities e ON e.id = CASE WHEN r.from_entity_id = %s THEN r.to_entity_id ELSE r.from_entity_id END
+                WHERE (r.from_entity_id = %s OR r.to_entity_id = %s) AND e.id <> %s
+                  AND {_LIVE_ENTITY} AND {scope_sql}
+                ORDER BY e.name LIMIT 60
+                """,
+                (entity_id, entity_id, entity_id, entity_id, entity_id, *scope_params),
+            )
+            links = [
+                {"id": r[0], "name": r[1], "kind": _kind(r[2]),
+                 "label": (r[3] or "related_to").replace("_", " "), "outgoing": bool(r[4])}
+                for r in cur.fetchall()
+            ]
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"[memory_api] graph node failed: {exc}", file=sys.stderr)
+        raise HTTPException(503, _DB_DOWN)
+    finally:
+        conn.close()
+    return {
+        "id": row[0], "name": row[1], "kind": _kind(row[2]), "type": row[2] or "",
+        "summary": " ".join((row[3] or "").split()), "aliases": aliases, "facts": facts, "links": links,
+    }

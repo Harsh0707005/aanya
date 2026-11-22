@@ -2,6 +2,49 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.54": {
+      "date": "2026-11-22",
+      "kind": "feature",
+      "notes": [
+        "memory has a new map tab: everything aanya knows about, drawn as dots joined by lines, so you can see how people, projects and tools connect",
+        "drag to move around, scroll or pinch to zoom, drag a dot to pull it aside, and click one to read what she knows about it and where each note came from",
+        "the map opens with the things she knows most about and brings in more only when you ask: double-click a dot to open what it connects to, press show more, or search for a name",
+        "works the same on mac, windows and linux"
+      ],
+      "walkthrough": {
+        "title": "what's new in 1.0.54",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "a map of what she knows",
+            "body": "aanya updated to 1.0.54: her memory now has a map, so you can see how the people, projects and tools she knows about connect. three short steps, skip whenever you like.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "open",
+            "title": "open memory, then map",
+            "body": "open memory here and choose the map tab. each dot is something she knows about; a bigger dot means she knows more about it, and a line means two things are connected.",
+            "target": "#aanya-mem-nav",
+            "placement": "auto"
+          },
+          {
+            "id": "move",
+            "title": "move around it",
+            "body": "drag to move, scroll or pinch to zoom, and drag a dot to pull it aside. click a dot to read what she knows about it. double-click one to bring in the things it connects to.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "more",
+            "title": "it loads a little at a time",
+            "body": "the map starts with what she knows most about so it stays quick. press show more for the next batch, or type a name in the search box to jump straight to it.",
+            "target": null,
+            "placement": "center"
+          }
+        ]
+      }
+    },
     "1.0.53": {
       "date": "2026-11-22",
       "kind": "fix",

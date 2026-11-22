@@ -2,6 +2,43 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.54": {
+      "title": "what's new in 1.0.54",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "a map of what she knows",
+          "body": "aanya updated to 1.0.54: her memory now has a map, so you can see how the people, projects and tools she knows about connect. three short steps, skip whenever you like.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "open",
+          "title": "open memory, then map",
+          "body": "open memory here and choose the map tab. each dot is something she knows about; a bigger dot means she knows more about it, and a line means two things are connected.",
+          "target": "#aanya-mem-nav",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "move",
+          "title": "move around it",
+          "body": "drag to move, scroll or pinch to zoom, and drag a dot to pull it aside. click a dot to read what she knows about it. double-click one to bring in the things it connects to.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "more",
+          "title": "it loads a little at a time",
+          "body": "the map starts with what she knows most about so it stays quick. press show more for the next batch, or type a name in the search box to jump straight to it.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        }
+      ]
+    },
     "1.0.53": {
       "title": "what's new in 1.0.53",
       "steps": [

@@ -359,3 +359,112 @@ def test_remember_during_a_real_turn_gets_that_turns_exchange(tag, monkeypatch):
     assert len(rows) == 1
     source_id, query = rows[0]
     assert source_id is not None and query == f"{tag} remember that I prefer tea"
+
+
+# ---------------------------------------------------------------- the map (graph)
+
+def _graph_fixture(tag, user=A):
+    """Three connected things and one fact, all tagged."""
+    with as_(user):
+        ada = store.get_or_create_entity(f"Ada {tag}", "person")
+        proj = store.get_or_create_entity(f"Lumen {tag}", "software project")
+        tool = store.get_or_create_entity(f"Stripe {tag}", "payment service")
+        lone = store.get_or_create_entity(f"Nobody {tag}", "thing")
+        store.add_relation(ada, proj, "works_on")
+        store.add_relation(proj, tool, "uses")
+        mid = store.insert_memory("project", f"Lumen {tag} ships on Friday", EMB, 0.9)
+        store.link_memory_entity(mid, proj)
+    return ada, proj, tool, lone, mid
+
+
+@pytest.fixture
+def graph_tag(tag):
+    yield tag
+    _sql("DELETE FROM entities WHERE name LIKE %s", (f"%{tag}%",))
+
+
+def test_graph_lists_connected_things_and_their_links(graph_tag):
+    ada, proj, tool, lone, _ = _graph_fixture(graph_tag)
+    with as_(A):
+        g = api.memory_graph()
+    by_id = {n["id"]: n for n in g["nodes"]}
+    assert {ada, proj, tool} <= set(by_id)
+    assert lone not in by_id, "something with no facts and no links is not on the map"
+    assert by_id[ada]["kind"] == "person" and by_id[proj]["kind"] == "project" and by_id[tool]["kind"] == "tool"
+    assert by_id[proj]["facts"] == 1 and by_id[proj]["links"] == 2
+    pairs = {(e["source"], e["target"]): e["labels"] for e in g["edges"]}
+    assert pairs[(ada, proj)] == ["works on"] and pairs[(proj, tool)] == ["uses"]
+    assert g["total"] >= 4 and g["shown"] == len(g["nodes"])
+
+
+def test_graph_search_shows_the_match_and_its_neighbours(graph_tag):
+    ada, proj, tool, _, _ = _graph_fixture(graph_tag)
+    with as_(A):
+        g = api.memory_graph(q=f"Ada {graph_tag}")
+    by_id = {n["id"]: n for n in g["nodes"]}
+    assert by_id[ada]["match"] is True
+    assert proj in by_id and by_id[proj]["match"] is False, "a direct neighbour comes along"
+    assert tool not in by_id, "two steps away does not"
+    with as_(A):
+        assert api.memory_graph(q="100%_nothing")["nodes"] == []
+
+
+def test_graph_node_has_its_facts_and_links(graph_tag):
+    ada, proj, tool, _, mid = _graph_fixture(graph_tag)
+    with as_(A):
+        n = api.memory_graph_node(proj)
+    assert n["name"] == f"Lumen {graph_tag}" and n["kind"] == "project"
+    assert [f["id"] for f in n["facts"]] == [mid]
+    links = {l["id"]: l for l in n["links"]}
+    assert links[ada]["label"] == "works on" and links[ada]["outgoing"] is False
+    assert links[tool]["label"] == "uses" and links[tool]["outgoing"] is True
+
+
+def test_graph_is_private_to_its_owner(graph_tag):
+    ada, proj, _, _, _ = _graph_fixture(graph_tag)
+    with as_(B):
+        assert all(graph_tag not in n["name"] for n in api.memory_graph()["nodes"])
+        assert api.memory_graph(q=graph_tag)["nodes"] == []
+        with pytest.raises(HTTPException) as e:
+            api.memory_graph_node(proj)
+    assert e.value.status_code == 404
+
+
+def test_kinds_fold_free_text_types():
+    assert api._kind("Person") == "person"
+    assert api._kind("company") == "organization"
+    assert api._kind("web app") == "project"
+    assert api._kind("AWS service") == "tool"
+    assert api._kind("city") == "place"
+    assert api._kind("") == "other" and api._kind(None) == "other"
+
+
+def test_graph_loads_a_piece_at_a_time(graph_tag):
+    ada, proj, tool, _, _ = _graph_fixture(graph_tag)
+    with as_(A):
+        first = api.memory_graph(limit=5)
+        assert len(first["nodes"]) <= 5
+        # Opening one dot brings it and its direct neighbours, nothing else.
+        opened = api.memory_graph(around=ada)
+        assert {n["id"] for n in opened["nodes"]} == {ada, proj}
+        # What is already on the map is not sent again, but its links are.
+        grown = api.memory_graph(around=proj, have=f"{ada},{proj}")
+        assert [n["id"] for n in grown["nodes"]] == [tool]
+        assert [(e["source"], e["target"]) for e in grown["edges"]] == [(proj, tool)]
+        with pytest.raises(HTTPException) as e:
+            api.memory_graph(around=999999999)
+    assert e.value.status_code == 404
+    with as_(B), pytest.raises(HTTPException):
+        api.memory_graph(around=ada)
+
+
+def test_graph_pages_do_not_repeat(graph_tag):
+    _graph_fixture(graph_tag)
+    with as_(A):
+        one = api.memory_graph(limit=5, offset=0)
+        ids = ",".join(str(n["id"]) for n in one["nodes"])
+        if one["next_offset"] is not None:
+            two = api.memory_graph(limit=5, offset=one["next_offset"], have=ids)
+            assert not ({n["id"] for n in one["nodes"]} & {n["id"] for n in two["nodes"]})
+        else:
+            assert one["more"] is False
