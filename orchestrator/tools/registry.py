@@ -271,6 +271,29 @@ def _execute_routed(name: str, arguments: dict, cancel_event, info: dict, _depth
         info["confirm"] = held[1]
         info["args"] = call_args
         return held[0]
+    # Prose on its way out to a person (an email body, a post, a document) is
+    # tidied first: orchestrator/humanise/auto.py. Only for app calls that send
+    # or publish, and for documents she makes. The person's own words (text
+    # that is in the request) are left as they are.
+    try:
+        from ..humanise import auto as _humanise_auto
+
+        if _humanise_auto.mode() == "all":
+            _go = False
+            if name == "make_file":
+                # Documents only: never a data or code file.
+                _fn = str(call_args.get("filename") or "").lower()
+                _go = _fn.endswith((".md", ".txt", ".docx", ".pdf", ".rtf", ".doc")) or "." not in _fn
+            elif name == "composio_multi_execute_tool":
+                _kind = _confirm.classify(name, call_args)
+                _go = bool(_kind and _kind[0] in ("send", "publish"))
+            if _go:
+                import copy as _copy
+
+                call_args = _humanise_auto.polish_outgoing(
+                    _copy.deepcopy(call_args), _confirm.current_request())
+    except Exception:
+        pass
     # Outcome evals (orchestrator/evals): inside a sandbox a tool may be
     # stubbed or blocked; the call is recorded either way. One ContextVar read
     # when no sandbox is active.

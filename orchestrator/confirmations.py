@@ -163,6 +163,11 @@ def set_request(text: str | None) -> contextvars.Token:
     return _request.set(text)
 
 
+def current_request() -> str | None:
+    """The request the current run is carrying out, if any."""
+    return _request.get()
+
+
 def reset_request(token: contextvars.Token) -> None:
     try:
         _request.reset(token)

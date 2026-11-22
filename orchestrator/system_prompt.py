@@ -6,6 +6,13 @@ _PROMPTS_DIR = Path(__file__).parent / "prompts"
 _BASE_PATH = _PROMPTS_DIR / "system.md"
 _VOICE_ADDENDUM_PATH = _PROMPTS_DIR / "voice_addendum.md"
 _MANAGER_ADDENDUM_PATH = _PROMPTS_DIR / "manager_addendum.md"
+_WRITING_STYLE_PATH = _PROMPTS_DIR / "writing_style.md"
+
+
+def _writing_style_on() -> bool:
+    import os
+
+    return (os.environ.get("AANYA_WRITING_STYLE") or "1").strip().lower() not in ("0", "off", "false", "no")
 
 
 def project_root() -> str:
@@ -33,6 +40,11 @@ def load_stable_system_prompt(voice: bool = False, manager: bool = False) -> str
     # email with the owner's name. Constant per process, so the cached prefix
     # is unaffected.
     prompt = prompt.replace("{{PROJECT_ROOT}}", project_root())
+    # How she writes (prompts/writing_style.md): the habits that make prose
+    # read as machine-written, and what to do instead. Stable text, so it sits
+    # in the cached prefix. AANYA_WRITING_STYLE=0 leaves it out.
+    if _writing_style_on():
+        prompt = f"{prompt}\n\n{_WRITING_STYLE_PATH.read_text(encoding='utf-8').strip()}"
     if voice:
         prompt = f"{prompt}\n\n{_VOICE_ADDENDUM_PATH.read_text().strip()}"
     # The manager addendum comes LAST so its dispatch policy sits closest to the

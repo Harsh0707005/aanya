@@ -1997,6 +1997,14 @@ def _run_loop(
             # the chat itself rather than as a bare path.
             from . import outbound_files as _outbound_files
 
+            # What she wrote is tidied before anyone reads it (straight
+            # quotes, no dashes, stock words out). No model call; fails open.
+            try:
+                from .humanise import auto as _humanise_auto
+
+                response.content = _humanise_auto.polish_reply(response.content or "")
+            except Exception:
+                pass
             _outbound_files.attach_media_paths(response.content or "")
             exchange_id = log_exchange(
                 provider=provider_name,

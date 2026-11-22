@@ -2,10 +2,11 @@
 
 `orchestrator/humanise/` rewrites a block of outgoing text so it reads less like
 default LLM output, **without changing what it says**. It is post-processing on
-text only: it never touches `core.run()`'s reasoning, prompts or tool selection,
-and nothing in the normal reply/turn pipeline calls it. The only entry points
-are the pure Python API, the `aanya-humanise` CLI, and the registered `humanise`
-tool (which only runs when the model explicitly calls it).
+text only: it never touches `core.run()`'s reasoning or tool selection. Entry
+points: the pure Python API, the `aanya-humanise` CLI, the registered `humanise`
+tool (the full pass, only when the model calls it), and since 2026-11-22 the
+**automatic cleanup pass** (`auto.py`, see the end of this file), a conservative
+subset that runs on every reply and on prose sent through a tool.
 
 Evidence citations below refer to the research dossier at
 `~/Documents/Research/ai-detection-2026-10-19/ai-detection-dossier.md` (§ numbers).
@@ -374,3 +375,54 @@ table (`real_trading_levels`, `real_entity_research`, `real_static_site`) plus
 a research-document passage (`real_research_passage`, dossier §7.7). A fourth
 DB reply was pulled and discarded because it contained a private individual's
 name. See `docs/humanise-demo.md` for the measured before/after run.
+
+
+## Automatic cleanup pass and writing rules (added 2026-11-22)
+
+Two layers act on everything aanya writes.
+
+**1. Writing rules in the prompt** (`orchestrator/prompts/writing_style.md`,
+appended to the stable system prompt; `AANYA_WRITING_STYLE=0` removes it). This
+is where most of the effect comes from, because the strongest signals are
+structural and no rule-based pass can fix them: keep to the facts given, exact
+names and numbers, no stock vocabulary, no "not X but Y", no habitual triads,
+uneven sentence and paragraph lengths, pronouns after first mention, no
+formula openers or closers, no "Moreover/Furthermore", contractions, plain
+keyboard punctuation, continuous prose in anything sent for the person, and
+the person's own voice.
+
+**2. The automatic pass** (`orchestrator/humanise/auto.py`,
+`AANYA_HUMANISE_OUTPUT=all|replies|off`, default `all`). No model call, about
+1-8 ms, fails open.
+
+| Where | Hook | What is cleaned |
+|---|---|---|
+| Every final reply | `core._run_loop`, before the exchange is logged | the reply text |
+| App calls that send or publish | `tools/registry._execute_routed`, after the confirmation gate | string arguments named body, text, message, content, html, caption, comment, description, note, reply, summary, bio; subject/title when they carry a dash or curly quote |
+| `make_file` | same hook | `content`, for .md .txt .docx .pdf .rtf .doc only |
+
+Rules used: typography, lexicon (minus words that are also technical terms:
+robust, seamless, intricate, pivotal, paramount, crucial, myriad, bolster,
+harness), punctuation, transitions, then a final sweep that removes every
+remaining em/en dash (a short label gets a colon, a number range a hyphen, a
+line end a comma). Not used: boilerplate (drops sentences), openers
+(pronoun swaps), contractions (produced "Can we've a call" on a real email)
+and all restructuring rules.
+
+Never touched: code blocks, inline code, URLs, table rows, numbers, dates,
+quoted material, names; text that appears in the run's own request (the
+person's exact words); arguments of GitHub/GitLab/Bitbucket actions; data and
+code files.
+
+**Watermarks.** A statistical watermark lives in the model's word choices, so
+neither layer affects it and nothing here tries to. As of 2026-11: OpenAI's
+API watermark (textGrain) is opt-in and off by default, and aanya does not
+opt in; Google documents SynthID text for the Gemini app, not the API. A
+report that Claude API text is watermarked could not be confirmed.
+
+Measured on DeepSeek, one email and one post (counts before -> after rules +
+pass): em/en dashes 4 -> 0, curly quotes 5 -> 0, bullets 3 -> 0, bold lead-ins
+1 -> 0, contrast constructions 1 -> 0. Two samples, so this shows direction
+only. No detector was run.
+
+Tests: `orchestrator/tests/test_humanise_auto.py`.
