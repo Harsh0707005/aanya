@@ -2,6 +2,43 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.52": {
+      "title": "what's new in 1.0.52",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "speak instead of typing",
+          "body": "aanya updated to 1.0.52: you can now talk to her from the message box and watch your words appear. three short steps, skip whenever you like.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "mic",
+          "title": "tap the microphone",
+          "body": "press this and start talking. your words show up in the box as you say them. she keeps listening through pauses, so take your time and think out loud.",
+          "target": "#btn-mic",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "stop",
+          "title": "stop, or send",
+          "body": "press the microphone again to stop and read what you said: fix a word, add more, then send. or press send while you're still talking and she stops and sends it straight away.",
+          "target": "#btn-send",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "private",
+          "title": "on your computer first",
+          "body": "your speech is turned into text on this computer. if that isn't possible here, she uses the server with the same recording, so you never have to say it twice. the first time, your system may ask to allow the microphone.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        }
+      ]
+    },
     "1.0.31": {
       "title": "what's new in 1.0.31",
       "steps": [

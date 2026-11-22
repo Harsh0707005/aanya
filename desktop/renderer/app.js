@@ -443,6 +443,7 @@
     $('#btn-stop').innerHTML = Icons.stop();
     $('#search-icon').innerHTML = Icons.search();
     $('#btn-attach').innerHTML = Icons.paperclip();
+    $('#btn-mic').innerHTML = Icons.mic(18);
     $('#drop-overlay-mark').innerHTML = Icons.paperclip(34);
   }
 
@@ -840,6 +841,7 @@
     $('#btn-office-back').addEventListener('click', () => toggleOffice(false));
     $('#btn-sidebar-toggle').addEventListener('click', () => toggleSidebar(true));
     $('#btn-send').addEventListener('click', () => sendMessage());
+    $('#btn-mic').addEventListener('click', () => toggleDictation());
     $('#btn-stop').addEventListener('click', () => abortCurrentStream());
     $('#list-banner-retry').addEventListener('click', () => loadConversations(true));
     $('#top-banner-action').addEventListener('click', onBannerAction);
@@ -880,6 +882,9 @@
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         sendMessage();
+      } else if (e.key === 'Escape' && dictation.phase === 'listening') {
+        e.preventDefault();
+        finishDictation();
       }
     });
 
@@ -2976,6 +2981,89 @@
     window.addEventListener('blur', () => hideDropOverlay());
   }
 
+  // ── Dictation: speak instead of typing ───────────────────────
+  // The mic button starts listening; the words appear in the box as they are
+  // heard. Nothing stops it on a pause. Pressing the mic again stops and
+  // leaves the text to read or edit; pressing send (or Enter) stops and sends.
+  const dictation = { ctl: null, phase: 'idle', base: '', finishing: null };
+
+  function dictationSetPhase(phase) {
+    dictation.phase = phase;
+    const btn = $('#btn-mic');
+    const input = $('#composer-input');
+    const listening = phase === 'listening';
+    btn.classList.toggle('listening', listening);
+    btn.classList.toggle('busy', phase === 'starting' || phase === 'finishing');
+    btn.disabled = phase === 'starting' || phase === 'finishing';
+    btn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+    btn.title = listening ? 'Stop listening' : 'Speak instead of typing';
+    $('#composer').classList.toggle('dictating', phase !== 'idle');
+    input.readOnly = phase !== 'idle';
+    input.placeholder = listening ? 'Listening…' : phase === 'finishing' ? 'Writing that down…' : 'Message aanya…';
+    updateSendEnabled();
+  }
+
+  function dictationShow(said) {
+    const input = $('#composer-input');
+    input.value = AanyaDictation.joinDictated(dictation.base, said);
+    autosize(input);
+    input.scrollTop = input.scrollHeight;
+    updateSendEnabled();
+  }
+
+  async function startDictation() {
+    if (dictation.phase !== 'idle' || state.monitorView) return;
+    if (!dictation.ctl) {
+      dictation.ctl = AanyaDictation.create({
+        bridge: window.aanya,
+        onPartial: (text) => { if (dictation.phase === 'listening') dictationShow(text); },
+        onLimit: () => {
+          toast('That is as long as one recording can be. Stopping here.');
+          finishDictation();
+        },
+      });
+    }
+    dictation.base = $('#composer-input').value;
+    dictationSetPhase('starting');
+    let res;
+    try { res = await dictation.ctl.start(); } catch { res = { ok: false, reason: 'failed' }; }
+    if (!res || !res.ok) {
+      dictationSetPhase('idle');
+      const why = res && res.reason;
+      toast(why === 'mic_denied' ? 'aanya can’t use the microphone. Allow it in your system’s privacy settings, then try again.'
+        : why === 'no_mic' ? 'No microphone found.'
+        : 'Couldn’t start listening. Try again.');
+      return;
+    }
+    dictationSetPhase('listening');
+  }
+
+  /** Stop listening and put the final text in the box. Resolves when it is there. */
+  function finishDictation() {
+    if (dictation.finishing) return dictation.finishing;
+    if (dictation.phase !== 'listening') return Promise.resolve();
+    dictationSetPhase('finishing');
+    dictation.finishing = (async () => {
+      let res;
+      try { res = await dictation.ctl.stop(); } catch { res = { ok: false, text: '' }; }
+      const said = String((res && res.text) || '').trim();
+      // Keep what is already showing when nothing better came back.
+      if (said) dictationShow(said);
+      dictation.finishing = null;
+      dictationSetPhase('idle');
+      if (!said && $('#composer-input').value === dictation.base) {
+        toast(res && res.error ? 'Couldn’t turn that into text. Check your connection and try again.' : 'Didn’t catch anything.');
+      }
+      $('#composer-input').focus();
+    })();
+    return dictation.finishing;
+  }
+
+  function toggleDictation() {
+    if (dictation.phase === 'idle') startDictation();
+    else if (dictation.phase === 'listening') finishDictation();
+  }
+
   // ── Send / stream ────────────────────────────────────────────
   function updateSendEnabled() {
     const text = $('#composer-input').value.trim();
@@ -2989,7 +3077,11 @@
     // Sending while she works is normal (it's added to what she's doing), so
     // the button stays "send" and never turns into a stop button: to stop
     // something, people just say so. Files wait until she has answered.
-    $('#btn-send').disabled = (!text && !hasAttachment) || (hasAttachment && !!streamingHere);
+    // While listening, send is live even before a word has appeared: pressing
+    // it stops the recording and sends what was said.
+    const listening = dictation.phase === 'listening';
+    $('#btn-send').disabled = dictation.phase === 'finishing' || dictation.phase === 'starting'
+      || (!listening && ((!text && !hasAttachment) || (hasAttachment && !!streamingHere)));
     $('#btn-attach').disabled = !!busy;
     $('#composer').classList.toggle('streaming', !!streamingHere && !!state.currentId);
   }
@@ -3026,6 +3118,12 @@
   // exactly as they are.
   async function sendMessage(opts) {
     if (state.monitorView) return; // a monitor's thread is view-only
+    // Sending while dictating: stop, wait for the final words, then send them.
+    if (!(opts && typeof opts.text === 'string') && dictation.phase !== 'idle') {
+      if (dictation.phase === 'starting') return;
+      await finishDictation();
+      if (!$('#composer-input').value.trim() && !state.staged.some((a) => !a.demo)) return;
+    }
     const override = !!(opts && typeof opts.text === 'string');
     const text = override ? opts.text.trim() : $('#composer-input').value.trim();
     const staged = override ? [] : state.staged;

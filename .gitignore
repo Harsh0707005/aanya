@@ -18,3 +18,7 @@ orchestrator/voice/wakeword_training/training_data/
 desktop/resources/win-helper/
 desktop/win-helper/bin/
 desktop/win-helper/obj/
+
+# On-device speech: fetched / built at release time
+desktop/resources/stt/
+desktop/resources/dictate/

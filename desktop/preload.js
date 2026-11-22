@@ -24,6 +24,13 @@ contextBridge.exposeInMainWorld('aanya', {
   wsReconnect: () => invoke('ws:reconnect', {}),
   onWsState: (handler) => on('ws:state', handler),
   onWsEvent: (handler) => on('ws:event', handler),
+  // Dictation: speak instead of typing (lib/dictation.js).
+  dictationStart: () => invoke('dictation:start', {}),
+  dictationChunk: (buf) => ipcRenderer.send('dictation:chunk', buf),
+  dictationStop: () => invoke('dictation:stop', {}),
+  dictationCancel: () => invoke('dictation:cancel', {}),
+  onDictationPartial: (handler) => on('dictation:partial', handler),
+  onDictationLimit: (handler) => on('dictation:limit', handler),
   settingsGet: () => invoke('settings:get', {}),
   settingsSet: (patch) => invoke('settings:set', patch),
   onSettingsChanged: (handler) => on('settings:changed', handler),

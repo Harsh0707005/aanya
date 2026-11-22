@@ -97,6 +97,18 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npm run build:mac
 
+      - name: Report whether the dictation helper shipped
+        # The helper needs the macOS 26 SDK. Without it the app still works:
+        # dictation is transcribed by the server. Say so loudly, do not fail.
+        working-directory: desktop
+        run: |
+          H="dist/mac-arm64/aanya.app/Contents/Resources/dictate/aanya_dictate"
+          if [ -x "$H" ]; then
+            echo "dictation helper shipped: $(file -b "$H")"
+          else
+            echo "::warning::dictation helper NOT in this build (no macOS 26 SDK on the runner); Mac dictation will use the server"
+          fi
+
       - name: Remove signing material
         if: always()
         run: rm -rf "$RUNNER_TEMP/aanya-signing"
@@ -350,6 +362,20 @@ jobs:
             npm run build:win
           fi
 
+      - name: Check on-device speech is in the build and runs on Windows
+        # The model and the Windows onnxruntime binding must both be packaged,
+        # and the model must actually transcribe on this OS.
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $res = 'dist/win-unpacked/resources'
+          foreach ($f in @("$res/stt/encoder.onnx", "$res/stt/decoder.onnx", "$res/stt/tokenizer.json",
+              "$res/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node")) {
+            if (-not (Test-Path $f)) { Write-Error "missing from the build: $f"; exit 1 }
+          }
+          node scripts/smoke-stt-model.js "$res/stt"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Verify the installer's signature
         # Signed build: the installer must carry a valid Authenticode signature
         # or the release is refused (never ship a half-signed build as "signed").
@@ -549,6 +575,12 @@ jobs:
           test -d squashfs-root/resources/app.asar.unpacked/node_modules/@playwright/mcp
           test -f squashfs-root/aanya.desktop
           grep -q 'x-scheme-handler/aanya' squashfs-root/aanya.desktop
+          # On-device speech: the model and the Linux onnxruntime binding are
+          # packaged, and the model transcribes a known clip on this OS.
+          test -f squashfs-root/resources/stt/encoder.onnx
+          test -f squashfs-root/resources/stt/decoder.onnx
+          test -f squashfs-root/resources/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/linux/x64/onnxruntime_binding.node
+          node scripts/smoke-stt-model.js squashfs-root/resources/stt
           if ldd squashfs-root/aanya | grep -q 'not found'; then
             echo "::error::the Electron binary has unresolved shared libraries:"
             ldd squashfs-root/aanya | grep 'not found'

@@ -55,6 +55,7 @@
     wrap: (size = 16) => svg('<path d="M4 6h16M4 12h11a3 3 0 0 1 0 6h-3M12 15.5 9.5 18l2.5 2.5M4 18h3"/>', size),
     locate: (size = 16) => svg('<path d="M5 5.5h14A1.5 1.5 0 0 1 20.5 7v8a1.5 1.5 0 0 1-1.5 1.5h-6.2L8.5 20v-3.5H5A1.5 1.5 0 0 1 3.5 15V7A1.5 1.5 0 0 1 5 5.5z"/>', size),
     expand: (size = 16) => svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>', size),
+    mic: (size = 16) => svg('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>', size),
     paperclip: (size = 16) => svg('<path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 1 1 5.66 5.66l-9.2 9.19a2 2 0 1 1-2.83-2.83l8.49-8.48"/>', size),
     // File-type chips (drag-and-drop attachment strip): one shared document
     // outline (folded-corner page) with a type-specific mark inside, in the

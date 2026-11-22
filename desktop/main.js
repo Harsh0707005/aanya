@@ -46,6 +46,9 @@ let userBrowser = null; // only used to open aanya's browser for the person
 const walkthroughState = require('./lib/walkthrough-state');
 const onboardingState = require('./lib/onboarding-state');
 const { createNotchController } = require('./lib/notch-window');
+const { createDictation, createAppleHelperLocator, createModelLoader } = require('./lib/dictation');
+const { registerDictationIpc } = require('./lib/dictation-ipc');
+const { createMoonshine, modelPresent: sttModelPresent } = require('./lib/stt-moonshine');
 const { voiceAvailability } = require('./lib/wake-onnx');
 
 // Bundled per-version walkthroughs, generated from website/data/release-notes.json
@@ -119,6 +122,7 @@ let deviceBridge = null;
 let deviceLink = null;
 let learnMode = null; // learn mode (teach by demonstration) — lib/learn-window.js
 let notchController = null;
+let dictationActive = false;
 let quitting = false;
 const streams = new Map(); // requestId -> AbortController
 const logStreams = new Map(); // streamId -> AbortController (command-log SSE)
@@ -1676,6 +1680,54 @@ function registerIpc() {
     }
   });
 
+  // Dictation in the composer: on this computer first (Apple's recogniser on
+  // macOS, the bundled ONNX model elsewhere), the server with the same
+  // recording when that is unavailable or fails.
+  const sttModelDir = () => (app.isPackaged
+    ? path.join(process.resourcesPath, 'stt')
+    : path.join(__dirname, 'resources', 'stt'));
+  const dictation = createDictation({
+    platform: process.platform,
+    locale: (() => { try { return app.getLocale(); } catch { return ''; } })(),
+    spawn: require('child_process').spawn,
+    locateAppleHelper: process.platform === 'darwin'
+      ? createAppleHelperLocator({
+        resourcesPath: app.isPackaged ? process.resourcesPath : '',
+        sourceDir: app.isPackaged ? '' : path.join(__dirname, 'native', 'dictate'),
+        spawn: require('child_process').spawn,
+        log: sharedDeviceAuth.log,
+      })
+      : null,
+    loadModel: createModelLoader({ modelDir: sttModelDir, create: createMoonshine, present: sttModelPresent }),
+    transcribeServer: async (wav) => {
+      const form = new FormData();
+      form.append('file', new Blob([wav], { type: 'audio/wav' }), 'dictation.wav');
+      const res = await fetch(`${sharedDeviceAuth.getServerUrl()}/transcribe`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sharedDeviceAuth.getToken()}` },
+        body: form,
+        signal: AbortSignal.timeout(90000),
+      });
+      if (!res.ok) throw new Error(`/transcribe ${res.status}`);
+      const j = await res.json();
+      return String((j && j.text) || '');
+    },
+    log: sharedDeviceAuth.log,
+  });
+  registerDictationIpc({
+    ipcMain,
+    dictation,
+    log: sharedDeviceAuth.log,
+    askMic: async () => {
+      if (process.platform !== 'darwin') return { granted: true };
+      try { return { granted: await systemPreferences.askForMediaAccess('microphone') }; } catch { return { granted: false }; }
+    },
+    onActiveChange: (on) => {
+      dictationActive = !!on;
+      try { if (notchController) notchController.refresh(); } catch { /* ignore */ }
+    },
+  });
+
   // macOS privacy status for what setup offers to turn on. Never prompts on
   // its own: `permissions:askMic` is the only call that shows a system dialog
   // (there is no programmatic prompt for Screen Recording — the pane opens).
@@ -1851,7 +1903,9 @@ function settingsForRenderer() {
 function getNotch() {
   if (!notchController) {
     notchController = createNotchController({
-      getEnabled: () => !!(settings && settings.voiceNotch),
+      // Voice mode steps aside while the composer's mic is in use: one
+      // microphone, and a dictated "aanya" must not start a voice turn.
+      getEnabled: () => !!(settings && settings.voiceNotch) && !dictationActive,
       isQuitting: () => quitting,
       getAuth: voiceAuth,
       onMicDenied,

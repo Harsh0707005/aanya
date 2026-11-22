@@ -1616,6 +1616,43 @@ code.md-path::after {
 .composer .attach-btn:active:not(:disabled) { transform: translateY(1px); }
 .composer .attach-btn:disabled { color: var(--text-faint); cursor: default; }
 .composer .stop-btn:hover { background: var(--line); }
+/* Speak instead of typing. Idle it sits with the attach button; while it is
+   listening it is the one coloured thing in the composer. */
+.composer .mic-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--text-dim);
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.composer .mic-btn:hover:not(:disabled) { background: var(--panel-2); color: var(--text); }
+.composer .mic-btn:active:not(:disabled) { transform: translateY(1px); }
+.composer .mic-btn:disabled { color: var(--text-faint); cursor: default; }
+.composer .mic-btn.listening,
+.composer .mic-btn.listening:hover:not(:disabled) { background: var(--danger); color: #fff; }
+.composer .mic-btn.listening::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 0 var(--danger);
+  animation: mic-pulse 1.6s ease-out infinite;
+  pointer-events: none;
+}
+.composer .mic-btn.busy { color: var(--text-faint); animation: mic-wait 1s ease-in-out infinite; }
+@keyframes mic-pulse {
+  from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 55%, transparent); }
+  to { box-shadow: 0 0 0 9px transparent; }
+}
+@keyframes mic-wait { 50% { opacity: .35; } }
+.composer.dictating textarea { caret-color: transparent; }
+@media (prefers-reduced-motion: reduce) {
+  .composer .mic-btn.listening::after, .composer .mic-btn.busy { animation: none; }
+}
 /* While she works the button stays "send": a new message is added to her
    work, and stopping is something you ask for in words. */
 .composer.streaming .stop-btn { display: none; }

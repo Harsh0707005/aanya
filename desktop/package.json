@@ -12,12 +12,12 @@
     "pack": "electron-builder --dir",
     "prebuild": "node scripts/build-walkthroughs.js",
     "build": "electron-builder",
-    "prebuild:mac": "node scripts/build-walkthroughs.js",
+    "prebuild:mac": "node scripts/build-walkthroughs.js && node scripts/build-dictate-helper.js",
     "build:mac": "electron-builder --mac --arm64",
-    "prebuild:win": "node scripts/build-walkthroughs.js && npm run build:win-helper",
+    "prebuild:win": "node scripts/build-walkthroughs.js && npm run build:win-helper && node scripts/fetch-stt-model.js",
     "build:win": "electron-builder --win --x64",
     "build:win-helper": "dotnet build win-helper/AanyaWinHelper.csproj -c Release -o resources/win-helper",
-    "prebuild:linux": "node scripts/build-walkthroughs.js",
+    "prebuild:linux": "node scripts/build-walkthroughs.js && node scripts/fetch-stt-model.js",
     "build:linux": "electron-builder --linux AppImage --x64",
     "build:linux-arm64": "electron-builder --linux AppImage --arm64",
     "test:profile": "node scripts/test-profile-paths.js",
@@ -55,7 +55,7 @@
     "test:connectors-apps": "node scripts/test-connectors-apps.js",
     "test:app-cards": "node scripts/test-app-cards.js",
     "test:notch-copy": "node scripts/test-notch-copy.js",
-    "test": "npm run test:walkthroughs && npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link && npm run test:device-tools && npm run test:device-coding && npm run test:windows-support && npm run test:win-desktop && npm run test:win-sign && npm run test:linux-support && npm run test:screen-context && npm run test:screen-probe-client && npm run test:screen-turn && npm run test:screen-snip && npm run test:panel-layout && npm run test:viewer && npm run test:attachments && npm run test:logs-scope && npm run test:ansi-clean && npm run test:notch-geometry && npm run test:notch-settings && npm run test:wake-parity && npm run test:voice-endpointer && npm run test:voice-announcements && npm run test:voice-engine && npm run test:voice-bargein && npm run test:auth && npm run test:notch-controller && npm run test:notch-copy && npm run test:connectors-apps && npm run test:app-cards && node scripts/test-api-errors.js && npm run test:media-protocol && npm run test:worklog && npm run test:ask-cards && npm run test:local-paths && npm run test:onboarding",
+    "test": "npm run test:walkthroughs && npm run test:profile && npm run test:updater && npm run test:updater-cadence && npm run test:updater-swap && npm run test:device-bridge && npm run test:device-link && npm run test:device-tools && npm run test:device-coding && npm run test:windows-support && npm run test:win-desktop && npm run test:win-sign && npm run test:linux-support && npm run test:screen-context && npm run test:screen-probe-client && npm run test:screen-turn && npm run test:screen-snip && npm run test:panel-layout && npm run test:viewer && npm run test:attachments && npm run test:logs-scope && npm run test:ansi-clean && npm run test:notch-geometry && npm run test:notch-settings && npm run test:wake-parity && npm run test:voice-endpointer && npm run test:voice-announcements && npm run test:voice-engine && npm run test:voice-bargein && npm run test:auth && npm run test:notch-controller && npm run test:notch-copy && npm run test:connectors-apps && npm run test:app-cards && node scripts/test-api-errors.js && npm run test:media-protocol && npm run test:worklog && npm run test:ask-cards && npm run test:local-paths && npm run test:onboarding && npm run test:dictation",
     "test:updater-swap": "node scripts/test-updater-swap.js",
     "build:walkthroughs": "node scripts/build-walkthroughs.js",
     "check:release": "node scripts/check-release-walkthroughs.js",
@@ -63,7 +63,9 @@
     "test:worklog": "node scripts/test-worklog.js",
     "test:ask-cards": "node scripts/test-ask-cards.js",
     "test:local-paths": "node scripts/test-local-paths.js",
-    "test:onboarding": "node scripts/test-onboarding-state.js && node scripts/test-onboarding-model.js"
+    "test:onboarding": "node scripts/test-onboarding-state.js && node scripts/test-onboarding-model.js",
+    "fetch:stt-model": "node scripts/fetch-stt-model.js",
+    "test:dictation": "node scripts/test-dictation.js"
   },
   "dependencies": {
     "@playwright/mcp": "0.0.79",
@@ -99,10 +101,7 @@
       "!scripts/**",
       "!PLAN.md",
       "!README.md",
-      "!**/*.map",
-      "!node_modules/onnxruntime-node/bin/napi-v6/linux/**",
-      "!node_modules/onnxruntime-node/bin/napi-v6/win32/**",
-      "!node_modules/onnxruntime-node/bin/napi-v6/darwin/x64/**"
+      "!**/*.map"
     ],
     "asar": true,
     "asarUnpack": [
@@ -136,7 +135,7 @@
       "hardenedRuntime": false,
       "minimumSystemVersion": "13.0",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "aanya listens for the wake word “aanya” so you can talk to it.",
+        "NSMicrophoneUsageDescription": "aanya listens when you talk to it: for the wake word “aanya”, and when you use the microphone button to speak instead of typing.",
         "NSAppleEventsUsageDescription": "aanya asks apps like your web browser which page is open, so it can understand what you're looking at when you ask about your screen.",
         "NSCameraUsageDescription": "aanya doesn't use your camera.",
         "NSBluetoothAlwaysUsageDescription": "aanya doesn't use Bluetooth.",
@@ -147,6 +146,20 @@
           "name": "aanya",
           "schemes": [
             "aanya"
+          ]
+        }
+      ],
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/linux/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/win32/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/darwin/x64/**"
+      ],
+      "extraResources": [
+        {
+          "from": "resources/dictate",
+          "to": "dictate",
+          "filter": [
+            "**/*"
           ]
         }
       ]
@@ -174,6 +187,13 @@
           "filter": [
             "**/*"
           ]
+        },
+        {
+          "from": "resources/stt",
+          "to": "stt",
+          "filter": [
+            "**/*"
+          ]
         }
       ],
       "protocols": [
@@ -183,6 +203,11 @@
             "aanya"
           ]
         }
+      ],
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/linux/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**"
       ]
     },
     "nsis": {
@@ -217,6 +242,19 @@
           "name": "aanya",
           "schemes": [
             "aanya"
+          ]
+        }
+      ],
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/win32/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**"
+      ],
+      "extraResources": [
+        {
+          "from": "resources/stt",
+          "to": "stt",
+          "filter": [
+            "**/*"
           ]
         }
       ]
