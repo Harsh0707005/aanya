@@ -5077,11 +5077,17 @@
     card.className = 'task-card';
     card.dataset.taskId = id;
     card.innerHTML =
+      `<div class="task-card-top">` +
       `<button type="button" class="task-card-head">` +
       `<span class="tc-title"></span>` +
       `<span class="status-pill"></span>` +
       `</button>` +
+      `<button type="button" class="tc-goto" title="Go to the chat this came from" aria-label="Go to the chat this came from" hidden>` +
+      `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2.5 3.5h8a1.5 1.5 0 0 1 1.5 1.5v4a1.5 1.5 0 0 1-1.5 1.5H6l-2.5 2.2V10.5h-1A1.5 1.5 0 0 1 1 9V5a1.5 1.5 0 0 1 1.5-1.5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M10.5 2.5h3v3M13.5 2.5 9.5 6.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" transform="translate(1 -1)"/></svg>` +
+      `</button>` +
+      `</div>` +
       `<div class="task-card-body"></div>`;
+    card.querySelector('.tc-goto').addEventListener('click', () => goToTaskChat(card.dataset.taskId));
     card.querySelector('.task-card-head').addEventListener('click', () => {
       card.classList.toggle('open');
     });
@@ -5089,10 +5095,38 @@
     return card;
   }
 
+  // The chat a task was started from, when we know it.
+  function taskChatId(t, id) {
+    const cid = (t && t.conversation_id) || state.taskOwners.get(id) || '';
+    return cid && state.conversations.some((c) => c.id === cid) ? cid : '';
+  }
+
+  // Open that chat and bring the task's own message into view.
+  async function goToTaskChat(id) {
+    const cid = taskChatId(state.tasks.get(id), id);
+    if (!cid) { toast('That chat is no longer in your list.'); return; }
+    closeOverlaySurfaces();
+    if (state.currentId !== cid) await openConversation(cid);
+    else leaveOfficeForChat();
+    let el = null;
+    for (const n of $$('#messages-inner [data-task-id]')) if (n.dataset.taskId === id) { el = n; break; }
+    const ex = el && (el.closest('.exchange') || el);
+    if (ex) {
+      ex.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      ex.classList.add('task-jump');
+      setTimeout(() => ex.classList.remove('task-jump'), 1600);
+    }
+  }
+
   function updateTaskCard(card, t) {
     card._task = t;
     const id = card.dataset.taskId || normalizeTaskId(t.id || t.task_id);
     let changed = false;
+    const goto = card.querySelector('.tc-goto');
+    if (goto) {
+      const hide = !taskChatId(t, id);
+      if (goto.hidden !== hide) { goto.hidden = hide; changed = true; }
+    }
     const titleEl = card.querySelector('.tc-title');
     const wantTitle = t.title || id;
     if (titleEl && titleEl.textContent !== wantTitle) { titleEl.textContent = wantTitle; changed = true; }
@@ -6840,6 +6874,7 @@
   // Lets another surface (memory.js: "where did this come from") open a chat.
   window.AanyaChat = {
     openConversation: (id) => { closeOverlaySurfaces(); return openConversation(id); },
+    goToTaskChat: (id) => goToTaskChat(normalizeTaskId(id)),
     // First-run setup's "try asking": a new chat with the words ready to send
     // (not sent — the person presses Enter, so the first thing aanya does is
     // something they chose).

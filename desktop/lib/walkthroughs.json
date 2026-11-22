@@ -2,6 +2,35 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.55": {
+      "title": "what's new in 1.0.55",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "a livelier office, and quicker ways back to a chat",
+          "body": "aanya updated to 1.0.55. three short steps, skip whenever you like.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "office",
+          "title": "the team takes breaks",
+          "body": "open the office. when nothing is running the team lounges on the couch, plays table tennis or gets a coffee. start some work and one of them runs to a desk.",
+          "target": "#btn-office",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "goto",
+          "title": "go to the chat a task came from",
+          "body": "open tasks here. each task has a small chat button: press it to jump to the chat it was started in. handy when several chats have work running at once.",
+          "target": "#btn-activity",
+          "placement": "auto",
+          "demo": null
+        }
+      ]
+    },
     "1.0.54": {
       "title": "what's new in 1.0.54",
       "steps": [

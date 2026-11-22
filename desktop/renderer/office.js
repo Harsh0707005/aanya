@@ -31,6 +31,18 @@
   const IDLE_BUBBLE_EVERY = [18, 34];
   const MANAGER_BUSY_GRACE = 4;    // seconds a task-less activity line keeps her "working"
   const MAX_PANEL_LOG = 60;
+  const CREW_SIZE = 5;             // the resident team: one per desk
+  const RUSH_SPEED = 250;          // px / s — work arrived, run to the chair
+  const LOUNGE_STAY = [14, 34];    // seconds at one spot before wandering to another
+  const CREW_NAMES = ['Mira', 'Kabir', 'Zoya', 'Arjun', 'Tara', 'Dev', 'Isha', 'Neel'];
+  const BREAK_WORDS = { couch: 'on the couch', pong: 'playing table tennis', coffee: 'getting a coffee', window: 'looking out the window' };
+  const RUSH_LINES = ['on it!', 'coming!', 'got it', 'my turn', 'back to work'];
+  const BREAK_LINES = {
+    couch: ['five more minutes…', 'comfy', 'what a day'],
+    pong: ['nice shot', 'again!', 'so close'],
+    coffee: ['needed this', 'one more cup'],
+    window: ['nice out there', 'hm…'],
+  };
 
   const HUES = [206, 340, 96, 250, 28, 152, 286, 190]; // ordered so neighbours differ clearly
   let hueCursor = Math.floor(Math.random() * HUES.length);
@@ -69,11 +81,14 @@
     home: null,           // aanya's desk
     door: { x: 0, y: 0 },
     waitSpots: [],
+    lounge: [],           // break spots: [{x, y, kind, face, taken}]
+    couch: null, pong: null,
     needsLayout: false,   // true while the host has no size yet (view hidden) — a real layout is still owed
   };
 
   const world = {
     employees: new Map(), // taskId -> character
+    crew: [],             // the resident team while they are NOT on a task (lounging)
     aanya: null,
     tasks: new Map(),     // taskId -> {id,title,status,conversation_id,current_step,log:[],qa:[]}
     serverBusy: false,
@@ -115,6 +130,10 @@
       badgeUntil: 0,
       despawnAt: 0,
       isAanya: false,
+      isCrew: false,       // lounging, no task
+      pose: null,          // couch | pong | coffee | window while lounging
+      spot: null,          // index into scene.lounge
+      speed: 0,            // overrides WALK_SPEED while set (the rush to a desk)
       status: '',
     }, opts);
   }
@@ -128,11 +147,18 @@
   function arrive(c) {
     c.tx = c.ty = null;
     const g = c.goal; c.goal = null;
+    c.speed = 0;
     if (g === 'work') c.state = 'work';
     else if (g === 'wait') c.state = 'wait';
     else if (g === 'visit') { c.state = 'visit'; c.visitUntil = now() + VISIT_SECONDS; beginVisit(c); }
     else if (g === 'home') { c.state = 'idle'; }
     else if (g === 'despawn') { c.despawnAt = now(); }
+    else if (g === 'lounge') {
+      const sp = c.spot != null ? scene.lounge[c.spot] : null;
+      c.state = 'idle'; c.pose = sp ? sp.kind : null;
+      if (sp && sp.face) c.face = sp.face;
+      c.moveAt = now() + rand(LOUNGE_STAY[0], LOUNGE_STAY[1]);
+    }
     else c.state = 'idle';
   }
 
@@ -165,6 +191,26 @@
     scene.desks = desks;
     scene.door = { x: w - 26, y: h - 64 };
     scene.waitSpots = [0, 1, 2, 3, 4].map((k) => ({ x: w - 74 - k * 36, y: h - 76 }));
+    // The break area. Spots keep their index across a relayout, so whoever
+    // holds one stays on it.
+    const wallH = Math.max(64, h * 0.13);
+    const couchX = Math.max(96, left * 0.6), couchY = wallH + 58;
+    const pongX = Math.min(w - 300, Math.max(left + 150, w * 0.47)), pongY = h - 60;
+    const coffeeX = Math.max(110, w * 0.12);
+    scene.couch = { x: couchX, y: couchY };
+    scene.pong = { x: pongX, y: pongY };
+    const spots = [
+      { x: couchX - 34, y: couchY + 4, kind: 'couch' },
+      { x: couchX, y: couchY + 4, kind: 'couch' },
+      { x: couchX + 34, y: couchY + 4, kind: 'couch' },
+      { x: pongX - 50, y: pongY - 4, kind: 'pong', face: 1 },
+      { x: pongX + 50, y: pongY - 4, kind: 'pong', face: -1 },
+      { x: coffeeX + 46, y: h - 70, kind: 'coffee', face: -1 },
+      { x: w * 0.52, y: wallH + 26, kind: 'window' },
+    ];
+    spots.forEach((sp, k) => { sp.taken = scene.lounge[k] ? scene.lounge[k].taken : null; });
+    scene.lounge = spots;
+    ensureCrew();
     reanchorCharacters();
   }
 
@@ -189,6 +235,11 @@
         if (c.tx != null && c.goal === 'wait') { c.tx = spot.x; c.ty = spot.y; }
         else if (c.state === 'wait') { c.x = spot.x; c.y = spot.y; }
       }
+    }
+    for (const c of world.crew) {
+      const sp = c.spot != null ? scene.lounge[c.spot] : null;
+      if (!sp) continue;
+      if (c.tx != null) { c.tx = sp.x; c.ty = sp.y; } else { c.x = sp.x; c.y = sp.y; }
     }
     const a = world.aanya;
     if (!a) return;
@@ -225,6 +276,87 @@
     return idx;
   }
 
+  // ── The resident crew ────────────────────────────────────────
+  // Five people who work here. With no task they hang around the break area;
+  // when a task starts one of them runs to a desk and becomes that task's
+  // worker; when it ends they wander back.
+  function freeSpot(avoidKind, lastSpot) {
+    let free = scene.lounge.map((sp, k) => k).filter((k) => !scene.lounge[k].taken);
+    if (free.length > 1 && lastSpot != null) free = free.filter((k) => k !== lastSpot);   // go somewhere else
+    if (!free.length) return -1;
+    const other = free.filter((k) => scene.lounge[k].kind !== avoidKind);
+    // Table tennis is better with two: prefer the empty side when someone is already there.
+    const pong = scene.lounge.filter((sp) => sp.kind === 'pong');
+    if (pong.filter((sp) => sp.taken).length === 1 && Math.random() < 0.6) {
+      const k = scene.lounge.findIndex((sp, i) => sp.kind === 'pong' && !sp.taken && i !== lastSpot);
+      if (k >= 0) return k;
+    }
+    return pick(other.length ? other : free);
+  }
+
+  function leaveSpot(c) {
+    if (c.spot != null && scene.lounge[c.spot] && scene.lounge[c.spot].taken === c.crewId) scene.lounge[c.spot].taken = null;
+    c.spot = null; c.pose = null;
+  }
+
+  function sendToLounge(c, instant) {
+    const prevKind = c.pose, prevSpot = c.spot;
+    leaveSpot(c);
+    const k = freeSpot(prevKind, prevSpot);
+    if (k < 0) { c.state = 'idle'; c.moveAt = now() + 5; return; }
+    const sp = scene.lounge[k];
+    sp.taken = c.crewId; c.spot = k;
+    if (instant) { c.x = sp.x; c.y = sp.y; c.goal = 'lounge'; arrive(c); c.moveAt = now() + rand(4, LOUNGE_STAY[1]); }
+    else walkTo(c, sp, 'lounge');
+  }
+
+  function ensureCrew() {
+    if (world.crewMade || !scene.lounge.length) return;
+    world.crewMade = true;
+    for (let i = 0; i < CREW_SIZE; i += 1) {
+      const name = CREW_NAMES[i % CREW_NAMES.length];
+      const c = makeCharacter({ id: 'crew-' + i, crewId: 'crew-' + i, crewName: name, label: name, isCrew: true });
+      world.crew.push(c);
+      sendToLounge(c, true);
+    }
+  }
+
+  // An idle crew member takes the job: nearest to the desks first.
+  function takeCrew() {
+    const idle = world.crew.filter((c) => c.isCrew);
+    if (!idle.length) return null;
+    const c = pick(idle);
+    world.crew.splice(world.crew.indexOf(c), 1);
+    leaveSpot(c);
+    c.isCrew = false; c.tx = c.ty = null; c.goal = null; c.state = 'idle'; c.bubble = null;
+    return c;
+  }
+
+  // A worker whose task is over goes back on a break (or out of the door when
+  // they were an extra hand beyond the resident five).
+  function retire(c) {
+    releaseDesk(c);
+    world.employees.delete(c.id);
+    if (!c.crewId || world.crew.length >= CREW_SIZE) return false;
+    c.id = c.crewId; c.label = c.crewName; c.isCrew = true;
+    c.badge = null; c.status = ''; c.waitSpot = null; c.despawnAt = 0; c.speed = 0;
+    c.nextBubbleAt = 0; c.nextIdleBubbleAt = 0; c.look = 0;
+    world.crew.push(c);
+    sendToLounge(c, false);
+    return true;
+  }
+
+  function stepCrew(t) {
+    for (const c of world.crew) {
+      if (c.tx != null || c.state !== 'idle') continue;
+      if (c.spot == null || t >= (c.moveAt || 0)) { sendToLounge(c, false); continue; }
+      if (!c.bubble && t >= (c.nextIdleBubbleAt || 0)) {
+        if (c.nextIdleBubbleAt && BREAK_LINES[c.pose] && Math.random() < 0.5) showBubble(c, pick(BREAK_LINES[c.pose]), 'thought', 2.6);
+        c.nextIdleBubbleAt = t + rand(20, 50);
+      }
+    }
+  }
+
   // ── Task → character lifecycle ───────────────────────────────
   const TERMINAL = new Set(['done', 'failed', 'cancelled', 'canceled', 'error', 'interrupted']);
   const isTerminal = (s) => TERMINAL.has(String(s || '').toLowerCase());
@@ -257,8 +389,14 @@
     let c = world.employees.get(t.id);
     const status = String(t.status || '').toLowerCase();
     if (!c) {
-      c = makeCharacter({ id: t.id, label: t.title || t.id, status });
-      c.x = scene.door.x; c.y = scene.door.y;
+      // Someone from the break area takes it; an extra hand comes in through
+      // the door only when all five are already busy.
+      c = isTerminal(status) ? null : takeCrew();
+      if (c) { c.id = t.id; c.rushed = false; }
+      else {
+        c = makeCharacter({ id: t.id, label: t.title || t.id, status });
+        c.x = scene.door.x; c.y = scene.door.y;
+      }
       world.employees.set(t.id, c);
     }
     c.label = t.title || t.id;
@@ -288,13 +426,21 @@
       scene.desks[idx].occupant = c.id;
       const seat = scene.desks[idx].seat;
       if (opts.instant) { c.x = seat.x; c.y = seat.y; c.state = 'work'; scene.desks[idx].chair.angle = Math.PI; }
-      else walkTo(c, seat, 'work');
+      else rushTo(c, seat);
     } else if (c.state === 'wait') {
       c.waitSpot = null;
-      walkTo(c, scene.desks[c.desk].seat, 'work');
+      rushTo(c, scene.desks[c.desk].seat);
     }
     world.idleSince = now();
     return c;
+  }
+
+  // Work arrived: run, don't walk.
+  function rushTo(c, seat) {
+    walkTo(c, seat, 'work');
+    if (c.state !== 'walk') return;
+    c.speed = RUSH_SPEED;
+    if (!c.rushed) { c.rushed = true; showBubble(c, pick(RUSH_LINES), 'speech', 1.4); }
   }
 
   function finishEmployee(c, status) {
@@ -336,10 +482,7 @@
       spawnEmployee(rec, { instant: !world.employees.has(rec.id) });
     }
     for (const [id, c] of world.employees) {
-      if (!seen.has(id) && !c.badge) {
-        releaseDesk(c);
-        world.employees.delete(id);
-      }
+      if (!seen.has(id) && !c.badge) retire(c);
     }
     refreshPanel();
   }
@@ -411,7 +554,7 @@
   // ── Simulation ───────────────────────────────────────────────
   function step(dt) {
     const t = now();
-    for (const c of [...world.employees.values(), world.aanya]) {
+    for (const c of [...world.employees.values(), ...world.crew, world.aanya]) {
       if (!c) continue;
       c.t += dt;
       if (c.tx != null) {
@@ -419,7 +562,7 @@
         const dist = Math.hypot(dx, dy);
         if (dist < 2) { c.x = c.tx; c.y = c.ty; arrive(c); }
         else {
-          const s = Math.min(dist, WALK_SPEED * dt);
+          const s = Math.min(dist, (c.speed || WALK_SPEED) * dt);
           c.x += dx / dist * s; c.y += dy / dist * s;
           if (Math.abs(dx) > 0.5) c.face = dx < 0 ? -1 : 1;
         }
@@ -428,8 +571,12 @@
     // employees: badge → leave → despawn
     for (const [id, c] of world.employees) {
       if (c.badge && c.state !== 'leaving' && t >= c.badgeUntil) {
+        if (retire(c)) {                        // back on a break
+          if (panel.mode === 'task' && panel.taskId === id) refreshPanel();
+          continue;
+        }
+        world.employees.set(id, c);             // an extra hand: out through the door
         c.state = 'leaving';
-        releaseDesk(c);
         walkTo(c, scene.door, 'despawn');
         c.state = 'leaving';
       }
@@ -438,6 +585,7 @@
         if (panel.mode === 'task' && panel.taskId === id) refreshPanel();
       }
     }
+    stepCrew(t);
     stepAanya(t);
     // speech lines that are due
     while (talk.queue.length && talk.queue[0].at <= t) {
@@ -559,10 +707,12 @@
     const allDesks = [scene.home, ...scene.desks];
     for (const d of allDesks) if (Math.cos(d.chair.angle) >= 0) drawChairBack(d);
     // characters sorted by y for overlap
-    const chars = [...world.employees.values(), world.aanya].filter(Boolean).sort((a, b) => a.y - b.y);
+    drawLounge();
+    const chars = [...world.employees.values(), ...world.crew, world.aanya].filter(Boolean).sort((a, b) => a.y - b.y);
     for (const c of chars) drawCharacter(c);
+    drawPongBall();
     for (const d of allDesks) if (Math.cos(d.chair.angle) < 0) drawChairBack(d);
-    for (const c of chars) drawNameplate(c);
+    for (const c of chars) if (!c.isCrew || scene.hover === c) drawNameplate(c);
     for (const c of chars) drawBubble(c);
     ctx.restore();
   }
@@ -641,6 +791,57 @@
     }
     ctx.font = '10px -apple-system, system-ui, sans-serif'; ctx.fillStyle = T.faint; ctx.textAlign = 'center';
     ctx.fillText('coffee', cx, cy + 28);
+  }
+
+  // The break area: a couch under the windows and a table-tennis table.
+  function drawLounge() {
+    const { ctx, theme: T } = scene;
+    const L = T.light;
+    if (scene.couch) {
+      const { x, y } = scene.couch;
+      rounded(ctx, x - 62, y - 22, 124, 22, 8);                       // backrest
+      ctx.fillStyle = L ? '#9aa9bd' : '#3a4352'; ctx.fill();
+      rounded(ctx, x - 58, y - 4, 116, 26, 7);                        // seat
+      ctx.fillStyle = L ? '#b3c0d0' : '#465062'; ctx.fill();
+      ctx.strokeStyle = L ? 'rgba(60,70,90,.25)' : 'rgba(0,0,0,.35)'; ctx.lineWidth = 1;
+      for (const dx of [-19, 19]) { ctx.beginPath(); ctx.moveTo(x + dx, y - 2); ctx.lineTo(x + dx, y + 20); ctx.stroke(); }
+      for (const dx of [-66, 56]) { rounded(ctx, x + dx, y - 14, 10, 38, 5); ctx.fillStyle = L ? '#8c9bb0' : '#323a48'; ctx.fill(); }
+    }
+    if (scene.pong) {
+      const { x, y } = scene.pong;
+      ctx.fillStyle = T.line; ctx.fillRect(x - 26, y + 6, 3, 14); ctx.fillRect(x + 23, y + 6, 3, 14);
+      rounded(ctx, x - 34, y - 8, 68, 16, 3);
+      ctx.fillStyle = L ? '#5f8f7a' : '#2f5c4c'; ctx.fill();
+      ctx.strokeStyle = L ? 'rgba(255,255,255,.75)' : 'rgba(255,255,255,.35)'; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = L ? '#f4f1ea' : '#cfd3d8'; ctx.fillRect(x - 0.75, y - 14, 1.5, 22);   // net
+    }
+  }
+
+  const atSpot = (c) => c && c.tx == null && c.state === 'idle';
+  function pongPlayers() {
+    return world.crew.filter((c) => c.pose === 'pong' && atSpot(c)).sort((a, b) => a.x - b.x);
+  }
+
+  function drawPongBall() {
+    if (!scene.pong) return;
+    const { ctx } = scene;
+    const pl = pongPlayers();
+    if (!pl.length) return;
+    const t = now();
+    let bx, by;
+    if (pl.length >= 2) {
+      const ph = (t * 1.25) % 2;                       // 0→1 left to right, 1→2 back
+      const u = ph < 1 ? ph : 2 - ph;
+      bx = scene.pong.x - 34 + u * 68;
+      by = scene.pong.y - 12 - Math.sin(u * Math.PI) * 14;
+    } else {                                           // alone: bouncing it on the bat
+      const u = (t * 1.6) % 1;
+      bx = pl[0].x + pl[0].face * 15;
+      by = pl[0].y - 6 - Math.sin(u * Math.PI) * 16;
+    }
+    ctx.beginPath(); ctx.arc(bx, by, 2.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#f6f3ea'; ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = 0.75; ctx.stroke();
   }
 
   function drawPlant(x, y, k) {
@@ -769,12 +970,14 @@
     const working = c.state === 'work';
     const napping = c.state === 'nap';
     const look = c.look || 0;                         // ±1 when turned to face someone
-    const facingAway = working && !look;              // at the keyboard, back to the room
+    const pose = (c.isCrew && c.state === 'idle' && c.tx == null) ? c.pose : null;
+    const sitting = pose === 'couch';
+    const facingAway = (working && !look) || pose === 'window';   // at the keyboard / looking out, back to the room
     const bob = walking ? Math.sin(c.t * 12) * 1.6 : (working ? 0 : Math.sin(c.t * 2) * 0.6);
     const x = c.x, y = c.y + bob;
     const A = c.isAanya;
     // aanya is a head taller with longer legs — an adult, not a kid
-    const torsoTop = A ? -12 : -8, torsoH = A ? 21 : 18, legTop = A ? 8 : 6, legLen = A ? 12 : 10;
+    const torsoTop = A ? -12 : -8, torsoH = A ? 21 : 18, legTop = A ? 8 : 6, legLen = A ? 12 : (sitting ? 5 : 10);
     const hr = A ? 9.5 : 10;
     const headY = y + torsoTop - hr + 1;
     const hovered = scene.hover === c;
@@ -787,7 +990,7 @@
       rounded(ctx, x - 12, headY - 3, 24, 30, 9); ctx.fill();
     }
     // legs
-    const swing = walking ? Math.sin(c.t * 12) * 5 : 0;
+    const swing = walking ? Math.sin(c.t * (c.speed ? 20 : 12)) * 5 : 0;
     ctx.fillStyle = A ? '#2c261f' : P.bodyDark;                      // aanya: dark trousers
     ctx.fillRect(x - 6, y + legTop + swing, 4, legLen - swing);
     ctx.fillRect(x + 2, y + legTop - swing, 4, legLen + swing);
@@ -811,6 +1014,26 @@
     } else if (napping) {
       ctx.fillRect(x - 13, armTop + 6, 5, 8);
       ctx.fillRect(x + 8, armTop + 6, 5, 8);
+    } else if (pose === 'pong') {
+      // bat arm swings towards the table, the other hangs
+      const f = c.face || 1;
+      const k = Math.sin(c.t * 7.85) * 3;
+      ctx.fillRect(f > 0 ? x - 13 : x + 8, armTop + 2, 5, 11);
+      ctx.fillRect(f > 0 ? x + 8 : x - 13, armTop - 2 + k, 5, 9);
+      ctx.beginPath(); ctx.arc(x + f * 15, armTop + 2 + k, 4, 0, Math.PI * 2);
+      ctx.fillStyle = '#b8535e'; ctx.fill();
+    } else if (pose === 'coffee') {
+      // lifts the cup now and then
+      const f = c.face || 1;
+      const sip = Math.max(0, Math.sin(c.t * 0.9)) > 0.75 ? 6 : 0;
+      ctx.fillRect(f > 0 ? x - 13 : x + 8, armTop + 2, 5, 11);
+      ctx.fillRect(f > 0 ? x + 8 : x - 13, armTop + 2 - sip, 5, 9);
+      rounded(ctx, x + f * 11 - 3, armTop + 7 - sip, 6, 6, 1.5);
+      ctx.fillStyle = '#e8e2d5'; ctx.fill();
+    } else if (sitting) {
+      // hands in the lap
+      ctx.fillRect(x - 12, armTop + 4, 5, 9);
+      ctx.fillRect(x + 7, armTop + 4, 5, 9);
     } else {
       const k = walking ? Math.sin(c.t * 12) * 3 : 0;
       ctx.fillRect(x - 13, armTop + 2 + k, 5, 11);
@@ -1128,6 +1351,9 @@
       const st = c.state === 'nap' ? 'napping — nothing running' : c.state === 'work' ? 'working on a reply' : c.state === 'visit' ? 'checking in on a helper' : c.state === 'walk' ? 'walking' : 'free';
       html = `<div class="oh-name">aanya</div><div class="oh-state">${esc(st)}</div>`;
       if (activeCount()) html += `<div class="oh-lines"><div>${activeCount()} helper${activeCount() === 1 ? '' : 's'} working</div></div>`;
+    } else if (c.isCrew) {
+      const what = c.tx != null ? 'taking a walk' : (BREAK_WORDS[c.pose] || 'on a break');
+      html = `<div class="oh-name">${esc(c.crewName || 'A helper')}</div><div class="oh-state">${esc('Free · ' + what)}</div>`;
     } else {
       const t = world.tasks.get(c.id) || {};
       const status = String(t.status || c.status || '').toLowerCase();
@@ -1251,7 +1477,7 @@
 
   function hitTest(px, py) {
     let best = null, bestD = 30;
-    for (const c of [world.aanya, ...world.employees.values()]) {
+    for (const c of [world.aanya, ...world.employees.values(), ...world.crew]) {
       if (!c) continue;
       const d = Math.hypot(px - c.x, (py - (c.y - 4)) * 0.8);
       if (d < bestD) { best = c; bestD = d; }
@@ -1266,7 +1492,7 @@
 
   // ── Side panel ───────────────────────────────────────────────
   function openPanelFor(c) {
-    if (!c) { closePanel(); return; }
+    if (!c || c.isCrew) { closePanel(); return; }   // someone on a break has no task to show
     if (c.isAanya) { panel.mode = 'aanya'; panel.taskId = null; }
     else { panel.mode = 'task'; panel.taskId = c.id; }
     panel.anchor = c; panel.anchorPos = { x: c.x, y: c.y };
@@ -1317,7 +1543,10 @@
     sub.innerHTML = (dev
       ? `<span class="status-pill ${esc(status)}">${esc(status)}</span> <span class="office-id">${esc(t.id)}</span>`
       : `<span class="status-pill ${esc(plainStatusClass(status))}">${esc(plainStatus(status))}</span>`) +
-      (t.elapsed_seconds ? ` <span class="office-elapsed">${fmtElapsed(t.elapsed_seconds)}</span>` : '');
+      (t.elapsed_seconds ? ` <span class="office-elapsed">${fmtElapsed(t.elapsed_seconds)}</span>` : '') +
+      (t.conversation_id && window.AanyaChat && AanyaChat.goToTaskChat ? ' <button type="button" class="office-goto" id="office-goto">Go to chat</button>' : '');
+    const gotoBtn = $('#office-goto');
+    if (gotoBtn) gotoBtn.addEventListener('click', () => { const id = t.id; closePanel(); AanyaChat.goToTaskChat(id); });
     tellBtn.hidden = isTerminal(status);
     cancelBtn.hidden = isTerminal(status);
     $('#office-input').placeholder = isTerminal(status) ? 'Ask aanya about this task…' : 'Ask what it is doing, or direct it…';
