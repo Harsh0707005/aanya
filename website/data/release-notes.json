@@ -2,6 +2,14 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.57": {
+      "date": "2026-11-22",
+      "kind": "fix",
+      "notes": [
+        "memory, connectors, monitors and teach: the side panel's resize line no longer shows through on top of these screens"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.56": {
       "date": "2026-11-22",
       "kind": "fix",

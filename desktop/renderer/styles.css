@@ -3126,6 +3126,12 @@ code.md-path::after {
 .resize-handle.dragging::after { background: var(--brand); }
 #app.sidebar-collapsed #resize-sidebar,
 #app.activity-collapsed #resize-activity { display: none; }
+/* Memory, Connectors, Monitors and Teach cover the activity panel, so its
+   resize handle must not sit on top of them. */
+#app.aanya-mm-open #resize-activity,
+#app.aanya-cx-open #resize-activity,
+#app.aanya-mon-open #resize-activity,
+#app.aanya-ln-open #resize-activity { display: none; }
 #app.layout-live #sidebar,
 #app.layout-live #activity { transition: none; }
 #app.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none; }
