@@ -1683,6 +1683,16 @@ function registerIpc() {
   // Dictation in the composer: on this computer first (Apple's recogniser on
   // macOS, the bundled ONNX model elsewhere), the server with the same
   // recording when that is unavailable or fails.
+  // registerIpc() runs before (and outside) the function that builds
+  // sharedDeviceAuth, so dictation reads the server and token itself.
+  const dictAuth = {
+    serverUrl: () => String((ensureSettings() && settings.serverUrl) || '').replace(/\/+$/, ''),
+    token: () => {
+      const sessionTok = authManager ? authManager.getSessionToken() : null;
+      return sessionTok ? String(sessionTok).trim() : getLegacyToken();
+    },
+    log: (msg) => { try { console.error(msg); } catch { /* ignore */ } },
+  };
   const sttModelDir = () => (app.isPackaged
     ? path.join(process.resourcesPath, 'stt')
     : path.join(__dirname, 'resources', 'stt'));
@@ -1695,16 +1705,16 @@ function registerIpc() {
         resourcesPath: app.isPackaged ? process.resourcesPath : '',
         sourceDir: app.isPackaged ? '' : path.join(__dirname, 'native', 'dictate'),
         spawn: require('child_process').spawn,
-        log: sharedDeviceAuth.log,
+        log: dictAuth.log,
       })
       : null,
     loadModel: createModelLoader({ modelDir: sttModelDir, create: createMoonshine, present: sttModelPresent }),
     transcribeServer: async (wav) => {
       const form = new FormData();
       form.append('file', new Blob([wav], { type: 'audio/wav' }), 'dictation.wav');
-      const res = await fetch(`${sharedDeviceAuth.getServerUrl()}/transcribe`, {
+      const res = await fetch(`${dictAuth.serverUrl()}/transcribe`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${sharedDeviceAuth.getToken()}` },
+        headers: { Authorization: `Bearer ${dictAuth.token()}` },
         body: form,
         signal: AbortSignal.timeout(90000),
       });
@@ -1712,12 +1722,12 @@ function registerIpc() {
       const j = await res.json();
       return String((j && j.text) || '');
     },
-    log: sharedDeviceAuth.log,
+    log: dictAuth.log,
   });
   registerDictationIpc({
     ipcMain,
     dictation,
-    log: sharedDeviceAuth.log,
+    log: dictAuth.log,
     askMic: async () => {
       if (process.platform !== 'darwin') return { granted: true };
       try { return { granted: await systemPreferences.askForMediaAccess('microphone') }; } catch { return { granted: false }; }

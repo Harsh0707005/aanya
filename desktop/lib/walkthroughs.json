@@ -2,13 +2,13 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
-    "1.0.52": {
-      "title": "what's new in 1.0.52",
+    "1.0.53": {
+      "title": "what's new in 1.0.53",
       "steps": [
         {
           "id": "welcome",
           "title": "speak instead of typing",
-          "body": "aanya updated to 1.0.52: you can now talk to her from the message box and watch your words appear. three short steps, skip whenever you like.",
+          "body": "aanya updated to 1.0.53: you can now talk to her from the message box and watch your words appear. three short steps, skip whenever you like.",
           "target": null,
           "placement": "center",
           "demo": null

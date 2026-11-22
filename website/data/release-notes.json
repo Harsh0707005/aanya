@@ -2,22 +2,20 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
-    "1.0.52": {
+    "1.0.53": {
       "date": "2026-11-22",
-      "kind": "feature",
+      "kind": "fix",
       "notes": [
-        "speak instead of typing: a microphone button in the message box, on mac, windows and linux",
-        "your words appear as you say them, and she never cuts you off on a pause: press the mic again to stop and read it over, or press send to stop and send in one go",
-        "what you say is turned into text on your own computer first (apple's speech recognition on a mac, a built-in model on windows and linux); if that isn't available she uses the server with the same recording, so you never have to repeat yourself",
-        "the windows download is larger because the speech model now comes with it"
+        "fixes 1.0.52: the new microphone button didn't work and some settings stopped responding, because part of the app failed to start",
+        "speak instead of typing now works as described: press the microphone, watch your words appear, press it again to stop or press send to stop and send"
       ],
       "walkthrough": {
-        "title": "what's new in 1.0.52",
+        "title": "what's new in 1.0.53",
         "steps": [
           {
             "id": "welcome",
             "title": "speak instead of typing",
-            "body": "aanya updated to 1.0.52: you can now talk to her from the message box and watch your words appear. three short steps, skip whenever you like.",
+            "body": "aanya updated to 1.0.53: you can now talk to her from the message box and watch your words appear. three short steps, skip whenever you like.",
             "target": null,
             "placement": "center"
           },
@@ -44,6 +42,17 @@
           }
         ]
       }
+    },
+    "1.0.52": {
+      "date": "2026-11-22",
+      "kind": "feature",
+      "notes": [
+        "speak instead of typing: a microphone button in the message box, on mac, windows and linux",
+        "your words appear as you say them, and she never cuts you off on a pause: press the mic again to stop and read it over, or press send to stop and send in one go",
+        "what you say is turned into text on your own computer first (apple's speech recognition on a mac, a built-in model on windows and linux); if that isn't available she uses the server with the same recording, so you never have to repeat yourself",
+        "the windows download is larger because the speech model now comes with it"
+      ],
+      "walkthrough": "none"
     },
     "1.0.51": {
       "date": "2026-11-17",
