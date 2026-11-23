@@ -108,6 +108,7 @@ from .logs import router as logs_router
 from .chat_api import router as chat_router
 from .memory_api import router as memory_router
 from .learn.api import router as learn_router
+from .memory_import.api import router as memory_import_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
 from .tasks.registry import TaskStatus
@@ -725,6 +726,8 @@ async def _user_scope_middleware(request: Request, call_next):
 
 
 app.include_router(chat_router, dependencies=[Depends(_require_auth)])
+# Bring memory over from another assistant (/memory/imports). Same auth.
+app.include_router(memory_import_router, dependencies=[Depends(_require_auth)])
 app.include_router(memory_router, dependencies=[Depends(_require_auth)])
 # Learn mode (teach by demonstration): upload / list / delete recordings. Same auth.
 app.include_router(learn_router, dependencies=[Depends(_require_auth)])

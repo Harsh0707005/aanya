@@ -43,6 +43,8 @@ contextBridge.exposeInMainWorld('aanya', {
   filesOpen: (payload) => invoke('files:open', payload),
   filesUpload: (payload) => invoke('files:upload', payload),
   pickAttachments: () => invoke('dialog:pickFiles', {}),
+  memoryImportPick: () => invoke('memimport:pick', {}),
+  memoryImportUpload: (payload) => invoke('memimport:upload', payload),
   // Electron 32+ removed File.path; webUtils.getPathForFile is the
   // preload-only replacement (must be called here, not in the renderer).
   // Called synchronously by the renderer with a real DOM File from a drop.

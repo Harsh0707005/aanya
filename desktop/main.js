@@ -1419,6 +1419,60 @@ function registerIpc() {
     return { opened: true, path: filePath };
   });
 
+  // Memory import: pick an export file, and send it to the server. An export
+  // zip can be hundreds of megabytes, so it is streamed from disk
+  // (fs.openAsBlob), never read into memory like a chat attachment.
+  ipcMain.handle('memimport:pick', async () => {
+    if (!mainWindow) return { canceled: true };
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose your export',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Export (zip, json, txt, md)', extensions: ['zip', 'json', 'txt', 'md'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (canceled || !filePaths || !filePaths.length) return { canceled: true };
+    let size = 0;
+    try { size = fs.statSync(filePaths[0]).size; } catch { /* reported on upload */ }
+    return { canceled: false, path: filePaths[0], name: path.basename(filePaths[0]), size };
+  });
+
+  ipcMain.handle('memimport:upload', async (_e, payload) => {
+    const fail = (message, raw) => { throw serializeErr(new ApiError({ kind: 'http', message, raw: raw || '' })); };
+    if (!payload || typeof payload.path !== 'string' || !payload.path) fail('Choose a file first.');
+    const filename = path.basename(payload.path);
+    if (!/\.(zip|json|txt|md)$/i.test(filename)) fail('Choose the export as a .zip, or a .json, .txt or .md file.');
+    let blob;
+    try {
+      blob = await fs.openAsBlob(payload.path);
+    } catch (err) {
+      fail("Couldn't read that file.", err && err.message);
+    }
+    if (!blob.size) fail('That file is empty.');
+    const form = new FormData();
+    form.append('source', String(payload.source || 'other'));
+    form.append('label', String(payload.label || ''));
+    form.append('file', blob, filename);
+    let res;
+    try {
+      res = await fetch(api.baseUrl() + '/memory/imports', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${api.token()}` },
+        body: form,
+      });
+    } catch (err) {
+      throw serializeErr(new ApiError({ kind: 'unreachable', message: api.humanizeError(err.message), raw: err.message }));
+    }
+    const text = await res.text().catch(() => '');
+    if (!res.ok) {
+      let detail = '';
+      try { detail = JSON.parse(text).detail || ''; } catch { /* not json */ }
+      fail(typeof detail === 'string' && detail ? detail : "Couldn't send that file. Please try again.", `${res.status} ${text.slice(0, 300)}`);
+    }
+    try { return JSON.parse(text); } catch { return {}; }
+  });
+
   ipcMain.handle('dialog:pickFiles', async () => {
     if (!mainWindow) return { canceled: true, files: [] };
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {

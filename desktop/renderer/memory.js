@@ -157,8 +157,12 @@
         '</button>' +
         '<div class="mm-head-titles"><div class="mm-title">Memory</div>' +
         '<div class="mm-sub">What aanya remembers about you and your work, and where she learned it. Correct anything that is wrong or delete it: she uses these the next time you ask.</div></div>' +
+        '<button type="button" class="mm-import-btn" id="mm-import-btn" title="Bring what another assistant knows about you into aanya">' +
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>' +
+          '<span>Bring memory over</span></button>' +
         '<button type="button" class="mm-iconbtn" id="mm-close" title="Close (Esc)" aria-label="Close">×</button>' +
       '</header>' +
+      '<div id="mm-import-strip" hidden></div>' +
       '<div class="mm-tabs" id="mm-tabs" role="tablist" aria-label="What she knows"></div>' +
       '<div class="mm-body">' +
         '<div id="mm-review"></div>' +
@@ -177,6 +181,19 @@
     els.search = s.querySelector('#mm-search');
     els.list = s.querySelector('#mm-list');
     s.querySelector('#mm-close').addEventListener('click', close);
+    var importBtn = s.querySelector('#mm-import-btn');
+    importBtn.id = 'mm-import-btn';
+    importBtn.addEventListener('click', function () { if (window.AanyaMemoryImport) window.AanyaMemoryImport.open('home'); });
+    // Bringing memory over from another assistant (memory-import.js): it shows
+    // its progress in the strip, and tells us when there is something new to list.
+    if (window.AanyaMemoryImport) {
+      window.AanyaMemoryImport.mount({
+        strip: s.querySelector('#mm-import-strip'),
+        onDone: function () { if (state.open) refresh(); },
+        onOpen: open,
+        onSee: function () { open(); state.tab = 'about'; state.q = ''; if (els.search) els.search.value = ''; refresh(); },
+      });
+    }
     s.querySelector('#mm-sidebar').addEventListener('click', function () {
       var t = document.getElementById('btn-sidebar-toggle');
       if (t) t.click();
@@ -586,6 +603,8 @@
     }, true);
     document.addEventListener('keydown', function (e) {
       if (!state.open || e.key !== 'Escape') return;
+      var imp = document.getElementById('aanya-mem-import');
+      if (imp && !imp.hidden) return;   // its own Escape closes the dialog, not Memory
       if (document.querySelector('.modal-backdrop.open, .ctx-menu.show, .theme-menu.show')) return;
       e.preventDefault();
       if (state.editing !== null) { state.editing = null; renderList(); return; }

@@ -3,14 +3,42 @@
   "walkthroughsFrom": "1.0.23",
   "versions": {
     "1.0.57": {
-      "date": "2026-11-22",
-      "kind": "fix",
+      "date": "2026-11-24",
+      "kind": "feature",
       "notes": [
+        "bring your memory over: aanya can read what ChatGPT, Claude or any other assistant knows about you and start from there. Open Memory and choose Bring memory over",
+        "upload the export file, let aanya fetch it in her own browser, or paste the answer to a ready-made prompt from any other assistant",
+        "it keeps learning in the background while you work, shows progress in Memory, and tells you when it is done. Everything it adds is marked with where it came from and can be undone",
         "memory, connectors, monitors and teach: the side panel's resize line no longer shows through on top of these screens",
         "office: the team on a break no longer has names",
         "teach aanya and voice are hidden for now while they are being improved: the sidebar entry, the settings switch, their parts of setup and the teach shortcut"
       ],
-      "walkthrough": "none"
+      "walkthrough": {
+        "title": "what's new in 1.0.57",
+        "steps": [
+          {
+            "id": "welcome",
+            "title": "bring your memory over",
+            "body": "aanya updated to 1.0.57. if you used another assistant before, she can now read what it knows about you and start from there. two short steps, skip whenever you like.",
+            "target": null,
+            "placement": "center"
+          },
+          {
+            "id": "open",
+            "title": "open memory, then bring memory over",
+            "body": "open memory here and press bring memory over at the top right. pick chatgpt or claude to upload your export, or another assistant to use a ready-made prompt.",
+            "target": "#aanya-mem-nav",
+            "placement": "auto"
+          },
+          {
+            "id": "work",
+            "title": "keep working while she learns",
+            "body": "it runs in the background. memory shows how far she is, and she tells you when it is done. everything she adds says where it came from, and you can edit it, delete it, or undo the whole import.",
+            "target": null,
+            "placement": "center"
+          }
+        ]
+      }
     },
     "1.0.56": {
       "date": "2026-11-22",

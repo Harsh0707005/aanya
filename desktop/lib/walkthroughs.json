@@ -2,6 +2,35 @@
   "schema": 1,
   "generatedFrom": "website/data/release-notes.json",
   "versions": {
+    "1.0.57": {
+      "title": "what's new in 1.0.57",
+      "steps": [
+        {
+          "id": "welcome",
+          "title": "bring your memory over",
+          "body": "aanya updated to 1.0.57. if you used another assistant before, she can now read what it knows about you and start from there. two short steps, skip whenever you like.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        },
+        {
+          "id": "open",
+          "title": "open memory, then bring memory over",
+          "body": "open memory here and press bring memory over at the top right. pick chatgpt or claude to upload your export, or another assistant to use a ready-made prompt.",
+          "target": "#aanya-mem-nav",
+          "placement": "auto",
+          "demo": null
+        },
+        {
+          "id": "work",
+          "title": "keep working while she learns",
+          "body": "it runs in the background. memory shows how far she is, and she tells you when it is done. everything she adds says where it came from, and you can edit it, delete it, or undo the whole import.",
+          "target": null,
+          "placement": "center",
+          "demo": null
+        }
+      ]
+    },
     "1.0.55": {
       "title": "what's new in 1.0.55",
       "steps": [

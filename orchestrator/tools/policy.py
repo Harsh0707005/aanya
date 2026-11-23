@@ -67,6 +67,8 @@ _PLATFORM = {
     "global_knowledge",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped
     "learn_mode",
+    # bring memory over from another assistant: files confined to the caller's workspace, rows user-scoped
+    "import_memory",
     # tasks, schedules, workflows (steps are re-checked individually)
     "start_task", "list_tasks", "task_status", "cancel_task", "resume_task", "send_thought",
     "task_note", "task_progress",

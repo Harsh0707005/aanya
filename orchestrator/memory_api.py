@@ -134,6 +134,24 @@ _ITEM_FROM = (
 )
 
 
+def _mark_imported(items: list[dict]) -> list[dict]:
+    """Memories that came from another assistant say so ("Imported from
+    ChatGPT") instead of the generic source. One extra lookup per page."""
+    if not items:
+        return items
+    try:
+        from .memory_import import store as import_store
+
+        origins = import_store.origins_for([i["id"] for i in items])
+    except Exception:
+        return items
+    for i in items:
+        origin = origins.get(i["id"])
+        if origin:
+            i["source"] = {"kind": "import", "label": f"Imported from {origin}"}
+    return items
+
+
 def _fetch_item(cur, memory_id: int) -> dict | None:
     scope_sql, scope_params = user_scope.scope_clause("m.user_id")
     cur.execute(
@@ -141,7 +159,7 @@ def _fetch_item(cur, memory_id: int) -> dict | None:
         (memory_id, *scope_params),
     )
     row = cur.fetchone()
-    return _item(row) if row else None
+    return _mark_imported([_item(row)])[0] if row else None
 
 
 # ---------------------------------------------------------------- facts
@@ -235,7 +253,7 @@ def list_items(section: str = "about", q: str = "", limit: int = 50, offset: int
                 f"SELECT {_ITEM_COLS} {_ITEM_FROM}{where} ORDER BY m.created_at DESC, m.id DESC LIMIT %s OFFSET %s",
                 (*params, limit, offset),
             )
-            items = [_item(r) for r in cur.fetchall()]
+            items = _mark_imported([_item(r) for r in cur.fetchall()])
     except Exception as exc:  # noqa: BLE001
         print(f"[memory_api] list failed: {exc}", file=sys.stderr)
         raise HTTPException(503, _DB_DOWN)
@@ -669,7 +687,7 @@ def memory_graph_node(entity_id: int) -> dict:
                 "ORDER BY m.created_at DESC, m.id DESC LIMIT 40",
                 (entity_id, *m_params),
             )
-            facts = [_item(r) for r in cur.fetchall()]
+            facts = _mark_imported([_item(r) for r in cur.fetchall()])
             cur.execute(
                 f"""
                 SELECT e.id, e.name, e.type, r.kind, (r.from_entity_id = %s) AS outgoing
