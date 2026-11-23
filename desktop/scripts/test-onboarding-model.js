@@ -103,7 +103,7 @@ function testTextHelpers() {
   assert.strictEqual(M.firstName({ email: 'hello@useorderly.com' }), '');
   assert.strictEqual(M.firstName({ email: '12345@x.com' }), '');
   assert.strictEqual(M.firstName(null), '');
-  assert.strictEqual(M.summary({ connectedCount: 0, voiceOn: false }), 'No apps connected yet · voice off');
+  assert.strictEqual(M.summary({ connectedCount: 0, voiceOn: false }), 'No apps connected yet');
   assert.strictEqual(M.summary({ connectedCount: 1, voiceOn: true }), '1 app connected · voice on');
   assert.strictEqual(M.summary({ connectedCount: 3, voiceOn: true, screenAllowed: true }), '3 apps connected · voice on · screen allowed');
   pass('interestsSentence, permissionLabel, firstName, summary');

@@ -15,7 +15,7 @@
     { id: 'welcome', label: 'Welcome' },
     { id: 'interests', label: 'What you need' },
     { id: 'apps', label: 'Your apps' },
-    { id: 'access', label: 'Voice & screen' },
+    { id: 'access', label: 'Screen & browser' },
     { id: 'how', label: 'How she works' },
     { id: 'done', label: 'Ready' },
   ];
@@ -235,7 +235,7 @@
     var n = (ctx && ctx.connectedCount) || 0;
     var parts = [];
     parts.push(n === 0 ? 'No apps connected yet' : n === 1 ? '1 app connected' : n + ' apps connected');
-    parts.push(ctx && ctx.voiceOn ? 'voice on' : 'voice off');
+    if (ctx && ctx.voiceOn) parts.push('voice on');
     if (ctx && ctx.screenAllowed) parts.push('screen allowed');
     return parts.join(' · ');
   }

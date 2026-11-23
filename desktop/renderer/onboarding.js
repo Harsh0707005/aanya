@@ -296,18 +296,18 @@
       '<button type="button" class="ob-app-btn" data-act="open-settings" data-pane="screen">Open System Settings</button>';
     return '<div class="ob-head">' +
       '<p class="ob-kicker">Step 4</p>' +
-      '<h1 class="ob-title" id="ob-title">Let me hear and see you</h1>' +
-      '<p class="ob-lead">Both optional. Turn them on now or later in Settings — I work fine by text either way.</p>' +
+      '<h1 class="ob-title" id="ob-title">' + (showHidden() ? 'Let me hear and see you' : 'Let me see what you see') + '</h1>' +
+      '<p class="ob-lead">Optional. Allow it now or later — I work fine without it.</p>' +
     '</div>' +
     '<ul class="ob-rows">' +
-      '<li class="ob-row">' +
+      (!showHidden() ? '' : '<li class="ob-row">' +
         '<span class="ob-row-ic">' + icon('activity', 18) + '</span>' +
         '<span class="ob-row-text"><span class="ob-row-title">Voice</span>' +
           '<span class="ob-row-sub">Say “aanya” from anywhere and just talk. A small bar at the top of your screen shows when I’m listening.</span>' +
           (mac ? '<span class="ob-row-status">Microphone: ' + permPill(p.microphone) + micAction + '</span>' : '') +
         '</span>' +
         '<label class="ob-switch" for="ob-voice"><input type="checkbox" id="ob-voice" ' + (state.voiceOn ? 'checked' : '') + '><span class="ob-switch-track" aria-hidden="true"></span></label>' +
-      '</li>' +
+      '</li>') +
       '<li class="ob-row">' +
         '<span class="ob-row-ic">' + icon('eye', 18) + '</span>' +
         '<span class="ob-row-text"><span class="ob-row-title">Screen</span>' +
@@ -325,17 +325,20 @@
     '</ul>';
   }
 
+  // Voice and Teach aanya are hidden for now; Developer mode still shows them.
+  function showHidden() { return document.body.classList.contains('dev-mode'); }
+
   function paneHow() {
     var cards = [
       { ic: 'office', t: 'I work in the background', b: 'Hand me something long and keep chatting. Each step shows in plain words, and I report back the moment it’s done.' },
       { ic: 'shield', t: 'I ask before anything you can’t undo', b: 'Sending, paying, deleting, publishing. I show you exactly what will happen and wait for your yes.' },
       { ic: 'user', t: 'You can see what I remember', b: 'Everything I keep about you lives in Memory, in the sidebar. Edit it, delete it, or tell me I’ve got it wrong.' },
-      { ic: 'resume', t: 'Teach me by showing', b: 'Record yourself doing something once in Teach aanya, and I’ll do it your way next time.' },
     ];
+    if (showHidden()) cards.push({ ic: 'resume', t: 'Teach me by showing', b: 'Record yourself doing something once in Teach aanya, and I’ll do it your way next time.' });
     return '<div class="ob-head">' +
       '<p class="ob-kicker">Step 5</p>' +
       '<h1 class="ob-title" id="ob-title">A few things worth knowing</h1>' +
-      '<p class="ob-lead">How I work, in four lines.</p>' +
+      '<p class="ob-lead">How I work, in ' + (cards.length === 4 ? 'four' : 'three') + ' lines.</p>' +
     '</div>' +
     '<div class="ob-cards">' + cards.map(function (c, i) {
       return '<div class="ob-card" style="--i:' + i + '"><span class="ob-card-ic">' + icon(c.ic, 18) + '</span><span class="ob-card-t">' + c.t + '</span><span class="ob-card-b">' + c.b + '</span></div>';

@@ -38,6 +38,9 @@ function installLearnMode({
   ipcMain, BrowserWindow, globalShortcut, screen,
   getAuth, sendToRenderer, desktopDir, appVersion, deviceName,
   electronApp, shell, desktopCapturer, session, platform = process.platform,
+  // Teach aanya is hidden for now: the shortcut works only when this says so
+  // (Developer mode). Left out, it is always on.
+  isEnabled = () => true,
 }) {
   let pill = null;
   let tick = null;
@@ -73,7 +76,8 @@ function installLearnMode({
   function wantShortcut() {
     let st = null;
     try { st = controller && controller.status(); } catch { /* not created yet */ }
-    if (isLive(st)) return true;
+    if (isLive(st)) return true;   // a running recording can always be stopped
+    try { if (!isEnabled()) return false; } catch { return false; }
     try {
       const w = BrowserWindow.getFocusedWindow();
       return !!(w && !w.isDestroyed() && w !== pill);

@@ -2113,6 +2113,7 @@ app.whenReady().then(async () => {
       sendToRenderer,
       desktopDir: __dirname,
       appVersion: app.getVersion(),
+      isEnabled: () => !!(settings && settings.devMode),
     });
   } catch (err) {
     console.error('[learn] failed to install:', err && err.message ? err.message : err);
