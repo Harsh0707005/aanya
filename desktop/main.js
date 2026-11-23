@@ -2167,7 +2167,7 @@ app.whenReady().then(async () => {
       sendToRenderer,
       desktopDir: __dirname,
       appVersion: app.getVersion(),
-      isEnabled: () => !!(settings && settings.devMode),
+      isEnabled: () => false,   // Teach aanya is hidden for now, for everyone
     });
   } catch (err) {
     console.error('[learn] failed to install:', err && err.message ? err.message : err);

@@ -95,8 +95,9 @@
   function buildNav() {
     if (document.getElementById(NAV_ID)) return;
     var nav = document.createElement('div');
-    // Teach aanya is hidden for now: shown only in Developer mode (dev-only).
-    nav.className = 'ln-nav dev-only';
+    // Teach aanya is hidden for now, for everyone (remove this line to bring it back).
+    nav.className = 'ln-nav';
+    nav.hidden = true;
     nav.id = NAV_ID;
     var btn = document.createElement('button');
     btn.type = 'button';

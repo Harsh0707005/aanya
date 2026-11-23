@@ -326,9 +326,9 @@
     '</ul>';
   }
 
+  // Voice and Teach aanya are hidden for now, for everyone. Flip these to bring them back.
   var VOICE_HIDDEN = true;
-  // Teach aanya is hidden for now; Developer mode still shows it.
-  function showHidden() { return document.body.classList.contains('dev-mode'); }
+  var TEACH_HIDDEN = true;
 
   function paneHow() {
     var cards = [
@@ -336,7 +336,7 @@
       { ic: 'shield', t: 'I ask before anything you can’t undo', b: 'Sending, paying, deleting, publishing. I show you exactly what will happen and wait for your yes.' },
       { ic: 'user', t: 'You can see what I remember', b: 'Everything I keep about you lives in Memory, in the sidebar. Edit it, delete it, or tell me I’ve got it wrong.' },
     ];
-    if (showHidden()) cards.push({ ic: 'resume', t: 'Teach me by showing', b: 'Record yourself doing something once in Teach aanya, and I’ll do it your way next time.' });
+    if (!TEACH_HIDDEN) cards.push({ ic: 'resume', t: 'Teach me by showing', b: 'Record yourself doing something once in Teach aanya, and I’ll do it your way next time.' });
     return '<div class="ob-head">' +
       '<p class="ob-kicker">Step 5</p>' +
       '<h1 class="ob-title" id="ob-title">A few things worth knowing</h1>' +

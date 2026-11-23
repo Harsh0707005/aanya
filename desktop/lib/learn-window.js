@@ -38,8 +38,8 @@ function installLearnMode({
   ipcMain, BrowserWindow, globalShortcut, screen,
   getAuth, sendToRenderer, desktopDir, appVersion, deviceName,
   electronApp, shell, desktopCapturer, session, platform = process.platform,
-  // Teach aanya is hidden for now: the shortcut works only when this says so
-  // (Developer mode). Left out, it is always on.
+  // Teach aanya is hidden for now: the shortcut works only when this says so.
+  // Left out, it is always on.
   isEnabled = () => true,
 }) {
   let pill = null;
