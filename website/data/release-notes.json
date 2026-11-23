@@ -6,7 +6,8 @@
       "date": "2026-11-22",
       "kind": "fix",
       "notes": [
-        "memory, connectors, monitors and teach: the side panel's resize line no longer shows through on top of these screens"
+        "memory, connectors, monitors and teach: the side panel's resize line no longer shows through on top of these screens",
+        "office: the team on a break no longer has names"
       ],
       "walkthrough": "none"
     },

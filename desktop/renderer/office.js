@@ -34,7 +34,6 @@
   const CREW_SIZE = 5;             // the resident team: one per desk
   const RUSH_SPEED = 250;          // px / s — work arrived, run to the chair
   const LOUNGE_STAY = [14, 34];    // seconds at one spot before wandering to another
-  const CREW_NAMES = ['Mira', 'Kabir', 'Zoya', 'Arjun', 'Tara', 'Dev', 'Isha', 'Neel'];
   const BREAK_WORDS = { couch: 'on the couch', pong: 'playing table tennis', coffee: 'getting a coffee', window: 'looking out the window' };
   const RUSH_LINES = ['on it!', 'coming!', 'got it', 'my turn', 'back to work'];
   const BREAK_LINES = {
@@ -314,8 +313,7 @@
     if (world.crewMade || !scene.lounge.length) return;
     world.crewMade = true;
     for (let i = 0; i < CREW_SIZE; i += 1) {
-      const name = CREW_NAMES[i % CREW_NAMES.length];
-      const c = makeCharacter({ id: 'crew-' + i, crewId: 'crew-' + i, crewName: name, label: name, isCrew: true });
+      const c = makeCharacter({ id: 'crew-' + i, crewId: 'crew-' + i, label: '', isCrew: true });
       world.crew.push(c);
       sendToLounge(c, true);
     }
@@ -338,7 +336,7 @@
     releaseDesk(c);
     world.employees.delete(c.id);
     if (!c.crewId || world.crew.length >= CREW_SIZE) return false;
-    c.id = c.crewId; c.label = c.crewName; c.isCrew = true;
+    c.id = c.crewId; c.label = ''; c.isCrew = true;
     c.badge = null; c.status = ''; c.waitSpot = null; c.despawnAt = 0; c.speed = 0;
     c.nextBubbleAt = 0; c.nextIdleBubbleAt = 0; c.look = 0;
     world.crew.push(c);
@@ -712,7 +710,7 @@
     for (const c of chars) drawCharacter(c);
     drawPongBall();
     for (const d of allDesks) if (Math.cos(d.chair.angle) < 0) drawChairBack(d);
-    for (const c of chars) if (!c.isCrew || scene.hover === c) drawNameplate(c);
+    for (const c of chars) if (!c.isCrew) drawNameplate(c);   // people on a break carry no name
     for (const c of chars) drawBubble(c);
     ctx.restore();
   }
@@ -1353,7 +1351,7 @@
       if (activeCount()) html += `<div class="oh-lines"><div>${activeCount()} helper${activeCount() === 1 ? '' : 's'} working</div></div>`;
     } else if (c.isCrew) {
       const what = c.tx != null ? 'taking a walk' : (BREAK_WORDS[c.pose] || 'on a break');
-      html = `<div class="oh-name">${esc(c.crewName || 'A helper')}</div><div class="oh-state">${esc('Free · ' + what)}</div>`;
+      html = `<div class="oh-state">${esc('Free · ' + what)}</div>`;
     } else {
       const t = world.tasks.get(c.id) || {};
       const status = String(t.status || c.status || '').toLowerCase();
