@@ -11,7 +11,7 @@
         "it keeps learning in the background while you work, shows progress in Memory, and tells you when it is done. Everything it adds is marked with where it came from and can be undone",
         "memory, connectors, monitors and teach: the side panel's resize line no longer shows through on top of these screens",
         "office: the team on a break no longer has names",
-        "teach aanya and voice are hidden for now while they are being improved: the sidebar entry, the settings switch, their parts of setup and the teach shortcut"
+        "voice and teach aanya are hidden for now while they are being improved: the voice setting, the teach entry in the sidebar, their parts of setup and the teach shortcut"
       ],
       "walkthrough": {
         "title": "what's new in 1.0.57",

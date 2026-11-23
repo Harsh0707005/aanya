@@ -296,11 +296,12 @@
       '<button type="button" class="ob-app-btn" data-act="open-settings" data-pane="screen">Open System Settings</button>';
     return '<div class="ob-head">' +
       '<p class="ob-kicker">Step 4</p>' +
-      '<h1 class="ob-title" id="ob-title">' + (showHidden() ? 'Let me hear and see you' : 'Let me see what you see') + '</h1>' +
+      '<h1 class="ob-title" id="ob-title">' + 'Let me see what you see' + '</h1>' +
       '<p class="ob-lead">Optional. Allow it now or later — I work fine without it.</p>' +
     '</div>' +
     '<ul class="ob-rows">' +
-      (!showHidden() ? '' : '<li class="ob-row">' +
+      // Voice is hidden for now, for everyone: flip VOICE_HIDDEN to bring the row back.
+      (VOICE_HIDDEN ? '' : '<li class="ob-row">' +
         '<span class="ob-row-ic">' + icon('activity', 18) + '</span>' +
         '<span class="ob-row-text"><span class="ob-row-title">Voice</span>' +
           '<span class="ob-row-sub">Say “aanya” from anywhere and just talk. A small bar at the top of your screen shows when I’m listening.</span>' +
@@ -325,7 +326,8 @@
     '</ul>';
   }
 
-  // Voice and Teach aanya are hidden for now; Developer mode still shows them.
+  var VOICE_HIDDEN = true;
+  // Teach aanya is hidden for now; Developer mode still shows it.
   function showHidden() { return document.body.classList.contains('dev-mode'); }
 
   function paneHow() {
