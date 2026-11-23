@@ -203,23 +203,23 @@
   function viewSource(k) {
     var s = SOURCES[k];
     var waiting = state.imports.some(function (i) { return i.source === k && i.status === 'waiting'; });
+    var steps = s.steps.map(function (t, n) {
+      return '<li>' + t + (n === 0 ? ' <button type="button" class="mm-linkbtn" data-mi="ext" data-url="' + esc(s.open) + '">Open the export page</button>' : '') + '</li>';
+    }).join('');
     return head('<span class="mi-logo mi-logo-s">' + LOGO[k] + '</span>From ' + esc(s.name), '', true) +
-      '<div class="mi-cols"><section class="mi-col">' +
-        '<h3 class="mi-h3">Do it yourself</h3>' +
-        '<ol class="mi-steps">' + s.steps.map(function (t) { return '<li>' + t + '</li>'; }).join('') + '</ol>' +
-        '<button type="button" class="mm-btn mm-btn-small" data-mi="ext" data-url="' + esc(s.open) + '">Open ' + esc(s.name) + '’s export page</button>' +
-        '<div class="mi-drop' + (state.sending ? ' is-sending' : '') + '">' +
-          (state.sending ? '<b>Sending ' + esc(state.sending) + '…</b><span>Large exports take a minute. You can close this.</span>'
-            : '<b>Drop the zip here</b><span>or</span><button type="button" class="mm-btn mm-btn-go" data-mi="pick">Choose file</button>') +
-        '</div>' +
-        (state.error ? '<p class="mm-err">' + esc(state.error) + '</p>' : '') +
-      '</section><section class="mi-col mi-col-alt">' +
-        '<h3 class="mi-h3">Or let aanya get it</h3>' +
-        '<p class="mi-p">She opens ' + esc(s.name) + ' in her own browser, asks for the export, and brings it in when the link arrives. You need to be signed in to ' + esc(s.name) + ' in her browser first.</p>' +
-        '<div class="mi-btnrow"><button type="button" class="mm-btn mm-btn-small" data-mi="her-browser" data-url="' + esc(s.home) + '">Open aanya’s browser</button>' +
-        '<button type="button" class="mm-btn mm-btn-small mm-btn-go" data-mi="fetch"' + (waiting ? ' disabled' : '') + '>' + (waiting ? 'She’s on it' : 'Ask aanya to get it') + '</button></div>' +
-        '<p class="mi-fine">If she can’t reach the email with the link, she will tell you, and you can drop the zip here yourself.</p>' +
-      '</section></div>' +
+      '<ol class="mi-steps">' + steps + '</ol>' +
+      '<div class="mi-drop' + (state.sending ? ' is-sending' : '') + '">' +
+        (state.sending ? '<b>Sending ' + esc(state.sending) + '…</b><span>Large exports take a minute. You can close this.</span>'
+          : '<b>Drop the zip here</b><span>or</span><button type="button" class="mm-btn mm-btn-go" data-mi="pick">Choose file</button>') +
+      '</div>' +
+      (state.error ? '<p class="mm-err">' + esc(state.error) + '</p>' : '') +
+      '<div class="mi-or"><span>or</span></div>' +
+      '<section class="mi-alt">' +
+        '<div class="mi-alt-text"><h3 class="mi-alt-title">Let aanya get it</h3>' +
+        '<p class="mi-p">She opens ' + esc(s.name) + ' in her own browser, asks for the export, and brings it in when the link arrives. Sign in to ' + esc(s.name) + ' in her browser first. If she can’t reach the email with the link, she will tell you.</p></div>' +
+        '<div class="mi-alt-actions"><button type="button" class="mm-btn mm-btn-go" data-mi="fetch"' + (waiting ? ' disabled' : '') + '>' + (waiting ? 'She’s on it' : 'Ask aanya to get it') + '</button>' +
+        '<button type="button" class="mm-btn" data-mi="her-browser" data-url="' + esc(s.home) + '">Open aanya’s browser</button></div>' +
+      '</section>' +
       '<p class="mi-note">aanya reads what you wrote, your saved instructions and memories, and keeps what will still matter later. The export file is deleted from aanya once she has finished.</p>';
   }
 
