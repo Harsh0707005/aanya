@@ -7,7 +7,8 @@
       "kind": "fix",
       "notes": [
         "memory, connectors, monitors and teach: the side panel's resize line no longer shows through on top of these screens",
-        "office: the team on a break no longer has names"
+        "office: the team on a break no longer has names",
+        "teach aanya and the voice bar setting are hidden for now while they are being improved"
       ],
       "walkthrough": "none"
     },
