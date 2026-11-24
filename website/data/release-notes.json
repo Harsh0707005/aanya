@@ -2,6 +2,19 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.60": {
+      "date": "2026-11-25",
+      "kind": "feature",
+      "notes": [
+        "listen: aanya can now hear your meetings, calls and conversations. Open Listen in the sidebar and press Start listening, or press ⌘⇧Y. It works in any app or website, such as Google Meet, Zoom, Teams or a WhatsApp call",
+        "she writes down what is said while it is happening, marked as you and others, so you can ask her about it during the meeting",
+        "when you stop she writes the notes: a summary, what was decided, who has to do what and by when. The recording is kept so you can play it back",
+        "ask her about any past conversation in a normal chat, or find it in Listen by day, date range or by what was said. If the meeting is on your Google Calendar she also knows who it was with",
+        "a red pill stays at the top of your screen while she listens, with a Stop button. It is left out of screen shares, and she stops by herself after 15 minutes of silence",
+        "on a Mac, hearing the other side of a call needs Screen & System Audio Recording turned on for aanya. Without it she hears your microphone only and tells you"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.59": {
       "date": "2026-11-25",
       "kind": "feature",
