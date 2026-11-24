@@ -218,7 +218,7 @@
         '<div class="ln-start-row"><input id="ls-title" class="ln-input" type="text" maxlength="200" ' +
           'placeholder="e.g. weekly sync with the design team" autocomplete="off">' +
           '<button type="button" class="ln-btn ln-btn-go" data-act="start">Start listening</button></div>' +
-        '<p class="ln-hint">Or say "aanya, listen to this meeting", or press ⌘⇧Y. A red pill at the top of the screen stays for as long as she listens, and its Stop button ends it. ' +
+        '<p class="ln-hint">You can also press ⌘⇧Y. A red pill at the top of the screen stays for as long as she listens, and its Stop button ends it. ' +
         'She hears your microphone and whatever this computer plays. Let the people you are talking to know that notes are being taken.</p>' +
         status + (st.phase === 'failed' ? notesHtml(st.notes) : '') + stopped +
       '</div>';
