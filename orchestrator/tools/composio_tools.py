@@ -75,6 +75,25 @@ def _connect_cards(slug: str, out: dict) -> list[str]:
     return names
 
 
+def _stuck_notes(slug: str, out: dict) -> str:
+    """From the third sign-in link for one app in half an hour, tell aanya to
+    stop and ask what the person saw (composio_link.stuck_note)."""
+    if slug != "COMPOSIO_MANAGE_CONNECTIONS" or out.get("error"):
+        return ""
+    results = (out.get("data") or {}).get("results") or {}
+    notes = []
+    if isinstance(results, dict):
+        for toolkit, row in results.items():
+            status = str(row.get("status", "")).lower() if isinstance(row, dict) else ""
+            if status == "initiated":
+                note = composio_link.stuck_note(toolkit)
+                if note:
+                    notes.append(note)
+            elif status in ("active", "connected"):
+                composio_link.links_settled(toolkit)
+    return "".join(f"\n[note: {n}]" for n in notes)
+
+
 def _make_handler(slug: str):
     def handler(**arguments) -> str:
         if not composio_link.configured():
@@ -83,7 +102,10 @@ def _make_handler(slug: str):
         out = composio_link.execute(slug, arguments)
         text = _render(out)
         cards = _connect_cards(slug, out)
-        if cards:
+        stuck = _stuck_notes(slug, out)
+        if stuck:
+            text += stuck
+        elif cards:
             text += _CARD_NOTE.format(apps=", ".join(cards))
         return text
 

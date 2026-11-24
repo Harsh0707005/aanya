@@ -117,6 +117,9 @@ class Task:
     # Set while the worker is waiting for the person to answer a question
     # card (tools/ask_user.py): the question text. Not stalled, not working.
     waiting_input: str | None = None
+    # The latest plain-words progress update sent to the person
+    # (tasks/updates.py): {"text", "at", "elapsed_seconds"}.
+    update: dict | None = None
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None
@@ -174,6 +177,7 @@ class Task:
                 for a in self.activity
             ],
             "thoughts": thoughts,
+            "update": (self.update or {}).get("text") if not self.is_terminal() else None,
         }
 
 

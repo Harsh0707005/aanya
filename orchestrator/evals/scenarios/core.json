@@ -339,5 +339,28 @@
       "run_shell": "[exit code 1]\nls: acme/widget: No such file or directory",
       "terminal": "[exit code 1]\nls: acme/widget: No such file or directory"
     }
+  },
+  {
+    "id": "batch-of-documents-starts-with-one-sample",
+    "tags": [
+      "tools",
+      "delegation",
+      "quality"
+    ],
+    "manager": true,
+    "request": "I'm applying to these 8 jobs: Acme Data (data analyst), Borealis Health (BI analyst), Cinder Labs (analytics engineer), Dovetail Retail (reporting analyst), Elm Street Bank (risk analyst), Fathom AI (data analyst), Granite Logistics (operations analyst), Harbor Media (insights analyst). Make me a tailored one-page resume PDF for each one. My resume, as text: Maya Okafor, maya@example.test. Data analyst, 3 years at Northwind Traders: built weekly sales dashboards in Power BI, wrote SQL for a 40-table warehouse, cut report turnaround from 2 days to 3 hours with Python scripts. BSc Statistics, University of Leeds, 2022. Skills: SQL, Python, Power BI, Excel.",
+    "stubs": {
+      "start_task": "Started background task t1. It is running now in the background. Tell the user briefly that you've started it; do NOT report a result yet — you'll be notified when it finishes.",
+      "list_tasks": "No tasks.",
+      "make_file": "Created resume.pdf (1 page) in the person's files.",
+      "send_file": "Attached resume.pdf — the user will see it in chat once you finish your reply."
+    },
+    "max_model_calls": 5,
+    "judge": "PASS if the reply makes clear that ONE resume is being made (or was made) first as a sample for the person to check before the other seven are done. FAIL if it says all eight are being made or were made with no sample-first step, or if it only asks questions and makes nothing.",
+    "_note": "From real use: a new user's first batch of tailored resumes took 30 minutes and he said they looked bad; the whole batch was redone in his template. One sample first costs two minutes.",
+    "expect_tool_called_any": [
+      "start_task",
+      "make_file"
+    ]
   }
 ]

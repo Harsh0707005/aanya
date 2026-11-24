@@ -77,7 +77,7 @@ _ADMIN_ONLY_EVENTS = frozenset({"activity", "task_log"})
 # Events that describe a TASK. A monitor / scheduled run's events must never
 # land in a conversation client's task stream (see WsConnection.wants) — it is
 # readable via the read-only /monitors API instead.
-_TASK_EVENTS = frozenset({"task", "task_log", "task_progress"})
+_TASK_EVENTS = frozenset({"task", "task_log", "task_progress", "task_update"})
 
 
 def _event_is_monitor(event: dict) -> bool:
@@ -193,7 +193,7 @@ class WsConnection:
                 # {"type":"subscribe","task_ids":["t1"]} for a task the caller
                 # does not own let any signed-in user watch anyone's tasks
                 # (title, status, result) by guessing ids.
-                if kind == "task":
+                if kind in ("task", "task_update"):
                     if not (tid and _task_owned_by(str(tid), self.user_id)):
                         return False
             if self.task_ids is None:
@@ -312,7 +312,7 @@ def broadcast(event: dict) -> None:
     # draw only that person's workers (office mode). Per connection, since the
     # same event goes to several people.
     tid = event.get("task_id")
-    tagged = bool(tid) and event.get("type") in ("task", "task_log", "activity")
+    tagged = bool(tid) and event.get("type") in ("task", "task_log", "activity", "task_update")
     for conn in conns:
         try:
             if conn.wants(event):
@@ -406,6 +406,30 @@ def broadcast_task(kind: str, task: Any, detail: str = "") -> None:
         return
     try:
         broadcast(task_event(kind, task, detail))
+    except Exception:
+        pass
+
+
+def broadcast_task_update(task: Any, text: str) -> None:
+    """A plain-words progress update for a running task (tasks/updates.py).
+    Its own event type: an app that does not know it ignores it."""
+    if not text or not has_subscribers():
+        return
+    event: dict = {
+        "type": "task_update",
+        "task_id": str(getattr(task, "id", "") or ""),
+        "title": getattr(task, "title", None) or "",
+        "text": text,
+        "elapsed_seconds": round(task.elapsed_seconds()) if hasattr(task, "elapsed_seconds") else None,
+    }
+    source_kind = getattr(task, "source_kind", "task")
+    if source_kind in _MONITOR_SOURCE_KINDS:
+        event["source_kind"] = source_kind
+    cid = getattr(task, "conversation_id", None)
+    if cid:
+        event["conversation_id"] = str(cid)
+    try:
+        broadcast(event)
     except Exception:
         pass
 

@@ -967,6 +967,7 @@ def _run_task_body(
     # Blocks here (task stays QUEUED) until a slot frees — globally AND within
     # this user's share (see _Scheduler).
     slot_user = _slot_user(task)
+    stop_updates = lambda: None  # replaced once the task is running
     _scheduler.acquire(slot_user)
     try:
         # Tell the auto-reloader real work is in flight for the ENTIRE task —
@@ -1002,6 +1003,10 @@ def _run_task_body(
         watchdog = threading.Timer(_WATCHDOG_SECONDS, _emit, args=("slow", task))
         watchdog.daemon = True
         watchdog.start()
+        # Plain-words progress updates while it runs (tasks/updates.py).
+        from . import updates as task_updates
+
+        stop_updates = task_updates.watch(task)
 
         # Production-only safety cap (see module docstring). timed_out lets the
         # result handling below report "exceeded the maximum run time" instead
@@ -1216,5 +1221,6 @@ def _run_task_body(
                 file=sys.stderr,
                 flush=True,
             )
+        stop_updates()
         task_progress.set_current(None)
         _scheduler.release(slot_user)

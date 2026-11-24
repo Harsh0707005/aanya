@@ -5350,6 +5350,8 @@
       error: event.error !== undefined ? event.error : prev.error,
       current_step: event.current_step || prev.current_step,
       elapsed_seconds: event.elapsed_seconds !== undefined ? event.elapsed_seconds : prev.elapsed_seconds,
+      // The latest progress update (a task summary carries it too).
+      update: typeof event.update === 'string' && event.update ? event.update : prev.update,
     };
     asst._tasks.set(id, next);
     if (next.status && isTerminal(next.status) && !(prev.status && isTerminal(prev.status))) {
@@ -5439,7 +5441,24 @@
     if (!visible.length) return combineReplyAndResults(reply, digest);
     const allDone = visible.every((t) => isTerminal(t.status));
     if (allDone) return digest || String(reply || '').trim();
-    return combineReplyAndResults(reply, digest);
+    return combineReplyAndResults(combineReplyAndResults(reply, digest), progressUpdatesText(visible));
+  }
+
+  /** The latest progress update of each helper still working, as markdown.
+   *  One helper: "_7 min in:_ I've found 14 postings…". Several: one line each
+   *  under its title. Empty when no update has arrived yet. */
+  function progressUpdatesText(tasks) {
+    const live = (tasks || []).filter((t) => t && t.update && !isTerminal(t.status));
+    if (!live.length) return '';
+    const when = (t) => {
+      const m = Math.round((Number(t.elapsed_seconds) || 0) / 60);
+      return m >= 1 ? `${m} min in` : 'So far';
+    };
+    const clean = (t) => String(t.update).replace(/\s+/g, ' ').trim();
+    if (live.length === 1 && tasks.filter((t) => !isTerminal(t.status)).length === 1) {
+      return `*${when(live[0])}:* ${clean(live[0])}`;
+    }
+    return live.map((t) => `**${String(t.title || 'Helper').trim()}** · *${when(t)}:* ${clean(t)}`).join('\n\n');
   }
 
   // True when THIS conversation still has real work in flight — an unanswered
@@ -5646,6 +5665,27 @@
       if (shown && owner && owner === state.currentId) {
         const asst = findAssistantForTask(id);
         if (asst) appendThoughtStep(asst, shown, ev.task_id);
+      }
+      return;
+    }
+    if (ev.type === 'task_update') {
+      // A plain-words progress update, sent without being asked while a
+      // helper works. It sits under the message that started the work.
+      if (isMonitorSourced(ev) || ev.mine === false) return;
+      const id = normalizeTaskId(ev.task_id);
+      if (!id || !ev.text) return;
+      if (ev.conversation_id) state.taskOwners.set(id, ev.conversation_id);
+      const known = state.tasks.get(id);
+      if (known) { known.update = ev.text; known.elapsed_seconds = ev.elapsed_seconds; }
+      const upOwner = ev.conversation_id || state.taskOwners.get(id);
+      if (upOwner && upOwner === state.currentId) {
+        const host = findAssistantForTask(id);
+        const t = host && host._tasks && host._tasks.get(id);
+        if (t && !isTerminal(t.status)) {
+          t.update = ev.text;
+          t.elapsed_seconds = ev.elapsed_seconds;
+          refreshDispatchAnswer(host);
+        }
       }
       return;
     }

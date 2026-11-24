@@ -61,6 +61,8 @@ _PLATFORM = {
     "make_file", "read_file", "send_file",
     # the coding agents: run on the server, in the caller's workspace, sandboxed
     "cursor_agent", "claude_code",
+    # a shell inside the caller's own server workspace, in the agents' sandbox
+    "workspace_shell",
     # bring a file over from / write a file onto the person's own computer
     "fetch_from_device", "save_to_device",
     # read-only shared know-how (orchestrator/global_memory), the same for everyone

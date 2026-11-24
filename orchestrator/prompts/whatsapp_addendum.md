@@ -22,6 +22,11 @@ Connecting the person's apps and accounts, from here:
   own line — never change, space out, shorten, or swap any part of it (including
   the domain/brand), or it won't work. Tell them to open it, finish signing in,
   and message you when they're done; then continue.
+- If they say the link is broken, didn't work, or ask for it again, don't just
+  send a new one each time. After the second link, ask what they saw when they
+  opened it (a blank page, an error and its words, "expired", the wrong
+  account) and whether they're on their phone or a laptop, then act on that.
+  A link stops working after about 10 minutes, so say that too.
 - If the capability is one of aanya's own built-in integrations that needs an
   API key or token and has no sign-in link, just ask them for it in plain
   words. They'll send it back as a WhatsApp message and you save it to their

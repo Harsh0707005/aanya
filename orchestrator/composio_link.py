@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import threading
+import time
 
 from . import user_scope
 
@@ -565,6 +566,52 @@ def announce_action(tool_slug: str, account: str | None = None) -> None:
     slug, name, action = describe_action(tool_slug)
     tail = f" · {account}" if account else ""
     _announce(f"using app {slug}: {name} · {action}{tail}")
+
+
+# ── sign-in links that keep not completing ──────────────────────────────
+# A person on WhatsApp asked to link their email and was sent five fresh links
+# in a row, none of which worked, without once being asked what they saw. The
+# tools that hand out a link count the links given per person and app; from
+# the third one in half an hour the result tells aanya to stop and ask.
+_LINK_WINDOW_S = 30 * 60
+_LINKS_BEFORE_ASKING = 2
+_link_times: dict[tuple[str, str], list[float]] = {}
+_link_lock = threading.Lock()
+
+STUCK_NOTE = (
+    "This is sign-in link number {n} for {app} in the last half hour and none of them was completed. "
+    "Do NOT just send it. First tell the person plainly that the earlier links did not go through and "
+    "ask what they saw when they opened one: a blank page, an error message (which words), a page saying "
+    "the link expired, the wrong Google account, or nothing at all. Give this link only alongside that "
+    "question, on its own line, and say it stops working after about 10 minutes. If they have already "
+    "told you what went wrong and a fresh link did not fix it, stop sending links and offer another way: "
+    "opening it in a laptop browser instead of the phone, or connecting from the Connectors screen of "
+    "the aanya desktop app."
+)
+
+
+def note_link_given(slug: str, uid=None) -> int:
+    """Record that a sign-in link for `slug` was just handed out; returns how
+    many were handed out for this person and app within the window."""
+    key = (composio_user_id(uid), (slug or "").strip().lower())
+    now = time.time()
+    with _link_lock:
+        times = [t for t in _link_times.get(key, []) if now - t < _LINK_WINDOW_S]
+        times.append(now)
+        _link_times[key] = times
+        return len(times)
+
+
+def links_settled(slug: str, uid=None) -> None:
+    """The app got connected: forget the failed attempts."""
+    with _link_lock:
+        _link_times.pop((composio_user_id(uid), (slug or "").strip().lower()), None)
+
+
+def stuck_note(slug: str, uid=None) -> str:
+    """Call when a link is handed out. Empty until the links keep failing."""
+    n = note_link_given(slug, uid)
+    return STUCK_NOTE.format(n=n, app=app_name(slug)) if n > _LINKS_BEFORE_ASKING else ""
 
 
 def announce_connect(slug: str, name: str | None = None) -> None:

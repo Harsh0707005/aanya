@@ -145,7 +145,7 @@ def _disclosure_mode() -> str:
 _CORE_TOOLS = frozenset({
     "web_search", "read_file", "make_file", "send_file", "view_image", "screen_capture",
     "remember", "search_memory", "update_memory", "forget",
-    "run_shell", "wait_for", "web_api_call",
+    "run_shell", "workspace_shell", "wait_for", "web_api_call",
     "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_fill_form",
     "browser_wait_for", "browser_find",
     "composio_search_tools", "composio_get_tool_schemas", "composio_multi_execute_tool",
@@ -1107,6 +1107,16 @@ def run(
         from .tools.registry import _REGISTRY as _all_tools
 
         excluded |= _tool_policy.hidden_tools(list(_all_tools.values()))
+    except Exception:
+        pass
+    # workspace_shell is the shell for a person's folder on the shared server.
+    # Where there is no such folder (dev, the owner) run_shell already runs
+    # where the files are, so the model is not offered a second shell.
+    try:
+        from . import user_workspace as _uw
+
+        if not _uw.confined():
+            excluded.add("workspace_shell")
     except Exception:
         pass
     # Everything the prompt needs is gathered CONCURRENTLY. These lookups

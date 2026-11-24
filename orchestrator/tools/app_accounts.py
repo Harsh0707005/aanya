@@ -40,6 +40,9 @@ def _app_accounts(action: str, app: str | None = None, name: str | None = None,
             if slug:
                 accounts = {slug: accounts.get(slug, [])}
             rows = {k: [{"name": r["name"], "status": r["status"]} for r in v] for k, v in accounts.items() if v}
+            for k, v in rows.items():
+                if any(str(r["status"]).lower() in ("active", "connected") for r in v):
+                    composio_link.links_settled(k)
             return json.dumps(rows or {"note": "No apps connected yet."})
         if not slug:
             return "error: app is required (the app's id from composio_search_tools, e.g. gmail)."
@@ -47,8 +50,10 @@ def _app_accounts(action: str, app: str | None = None, name: str | None = None,
             row = _find(slug, account) if account else None
             out = composio_link.connect(slug, name=None if row else name, account_id=row["id"] if row else None)
             composio_link.announce_connect(slug, out["name"])
+            stuck = composio_link.stuck_note(slug)
             return json.dumps({"app": slug, "name": out["name"], "link": out["redirect_url"],
-                               "next": "The user's app shows a Connect button for this account under your "
+                               "next": stuck or
+                                       "The user's app shows a Connect button for this account under your "
                                        "reply: ask them to click it and tell you when they are done (only give "
                                        "the link if they cannot see the button). Then check with action='list'."})
         row = _find(slug, account or "")

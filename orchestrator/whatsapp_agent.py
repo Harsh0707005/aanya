@@ -150,6 +150,9 @@ def register() -> None:
             from .tasks import runner
 
             runner.add_event_listener(_on_task_event)
+            from .tasks import updates as task_updates
+
+            task_updates.add_listener(_on_task_update)
         except Exception as exc:  # noqa: BLE001
             print(f"[whatsapp_agent] could not add task listener: {exc}",
                   file=sys.stderr, flush=True)
@@ -451,8 +454,9 @@ def _on_task_event(kind: str, task, detail: str = "") -> None:
         link = whatsapp_links.get_link(uid)
         if not link or link.get("conversation_id") != convo:
             return
-        # Drop a stale "still working" that raced a task already finishing.
-        if kind == "slow" and getattr(task, "status", None) in _TERMINAL:
+        # Drop a stale "still working" that raced a task already finishing,
+        # and the generic one once a real progress update has gone out.
+        if kind == "slow" and (getattr(task, "status", None) in _TERMINAL or getattr(task, "update", None)):
             return
         text = _whatsapp_task_message(kind, task)
         if not text:
@@ -460,6 +464,22 @@ def _on_task_event(kind: str, task, detail: str = "") -> None:
         _send(link["phone"], text)
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp_agent] task-event forward failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+
+
+def _on_task_update(task, text: str) -> None:
+    """A progress update for a task started from WhatsApp goes to that chat."""
+    try:
+        uid = getattr(task, "user_id", None)
+        convo = getattr(task, "conversation_id", None)
+        if uid is None or not convo or not text:
+            return
+        link = whatsapp_links.get_link(uid)
+        if not link or link.get("conversation_id") != convo:
+            return
+        _send(link["phone"], text)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whatsapp_agent] task-update forward failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
 
 

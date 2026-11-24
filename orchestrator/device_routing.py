@@ -287,7 +287,8 @@ def plan_route(
                 mode="refuse",
                 message=(
                     f"error: `{tool.name}` cannot run on the shared aanya server. It runs on the "
-                    "user's own computer through the desktop app; nothing was run on the server."
+                    "user's own computer through the desktop app; nothing was run on the server. "
+                    "For a command on files in this person's server workspace, use workspace_shell."
                 ),
             )
 

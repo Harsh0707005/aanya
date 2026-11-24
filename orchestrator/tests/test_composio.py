@@ -408,3 +408,58 @@ def test_sessions_are_unchanged_when_no_oauth_app_is_set(monkeypatch):
     s = composio_link.session("33333333-3333-3333-3333-333333333333")
     assert "auth_configs" not in s.kw
     composio_link.reset_cache()
+
+
+# ── sign-in links that keep not completing ───────────────────────────────
+
+def test_the_third_connect_link_in_a_row_tells_aanya_to_stop_and_ask(monkeypatch):
+    from orchestrator import composio_link
+
+    composio_link._link_times.clear()
+    monkeypatch.setattr(composio_link, "composio_user_id", lambda uid=None: "aanya-test-links")
+    monkeypatch.setattr(composio_link, "app_name", lambda slug: "Gmail")
+    assert composio_link.stuck_note("gmail") == ""
+    assert composio_link.stuck_note("gmail") == ""
+    third = composio_link.stuck_note("gmail")
+    assert "number 3" in third and "Gmail" in third and "what they saw" in third
+    assert composio_link.stuck_note("slack") == ""            # counted per app
+    composio_link.links_settled("gmail")                       # it connected: start over
+    assert composio_link.stuck_note("gmail") == ""
+    composio_link._link_times.clear()
+
+
+def test_old_links_stop_counting_after_the_window(monkeypatch):
+    from orchestrator import composio_link
+
+    composio_link._link_times.clear()
+    monkeypatch.setattr(composio_link, "composio_user_id", lambda uid=None: "aanya-test-links")
+    now = [1000.0]
+    monkeypatch.setattr(composio_link.time, "time", lambda: now[0])
+    composio_link.note_link_given("gmail")
+    composio_link.note_link_given("gmail")
+    now[0] += composio_link._LINK_WINDOW_S + 1
+    assert composio_link.note_link_given("gmail") == 1
+    composio_link._link_times.clear()
+
+
+def test_the_connections_tool_adds_the_note_instead_of_the_button_hint(monkeypatch):
+    from orchestrator import composio_link
+    from orchestrator.tools import composio_tools
+
+    composio_link._link_times.clear()
+    monkeypatch.setattr(composio_link, "composio_user_id", lambda uid=None: "aanya-test-links")
+    monkeypatch.setattr(composio_link, "configured", lambda: True)
+    monkeypatch.setattr(composio_link, "announce_connect", lambda *a, **k: None)
+    monkeypatch.setattr(composio_link, "app_name", lambda slug: "Gmail")
+    out = {"data": {"results": {"gmail": {"status": "initiated", "redirect_url": "https://connect.example.test/link/lk_1"}}}}
+    monkeypatch.setattr(composio_link, "execute", lambda slug, args: out)
+    handler = composio_tools._make_handler("COMPOSIO_MANAGE_CONNECTIONS")
+    first, second, third = handler(), handler(), handler()
+    assert "Connect button" in first and "Connect button" in second
+    assert "number 3" in third and "Connect button" not in third
+    done = {"data": {"results": {"gmail": {"status": "active"}}}}
+    monkeypatch.setattr(composio_link, "execute", lambda slug, args: done)
+    handler()
+    monkeypatch.setattr(composio_link, "execute", lambda slug, args: out)
+    assert "Connect button" in handler()
+    composio_link._link_times.clear()
