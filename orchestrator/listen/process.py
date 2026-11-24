@@ -603,11 +603,17 @@ def _condense(transcript: str) -> str:
     return "\n\n".join(out)
 
 
-def write_notes(transcript: str, title_hint: str = "") -> dict:
+def write_notes(transcript: str, title_hint: str = "", event: dict | None = None) -> dict:
     from ..providers.base import Message
 
     body = transcript if len(transcript) <= _MAX_NOTE_CHARS else _condense(transcript)
-    ask = (f"The person called this conversation: {title_hint}\n\n" if title_hint else "") + body
+    ask = f"The person called this conversation: {title_hint}\n\n" if title_hint else ""
+    if event:
+        who = ", ".join(event.get("attendees") or [])
+        ask += (f"Their calendar shows this meeting at that time: \"{event.get('title') or 'untitled'}\""
+                + (f", with {who}" if who else "") + ". The people on the invitation are probably the "
+                "\"Others\"; do not guess which of them said what.\n\n")
+    ask += body
     try:
         r = _provider().complete([Message(role="user", content=ask)], system=_NOTES_SYSTEM)
         notes = _parse_json(r.content or "")
@@ -641,6 +647,10 @@ def document(row: dict, notes: dict, transcript: str) -> str:
     when = (row.get("started_at") or "")[:16].replace("T", " ")
     out = [f"# {notes.get('title') or row.get('title') or 'Conversation'}", "",
            f"A conversation aanya listened to on {when} ({clock(row.get('duration_ms') or 0)} long).", ""]
+    event = notes.get("calendar") or {}
+    if event:
+        out[2] += (f" On the calendar it was \"{event.get('title')}\""
+                   + (f", with {', '.join(event['attendees'])}" if event.get("attendees") else "") + ".")
     if notes.get("summary"):
         out += ["## Summary", notes["summary"], ""]
     for key, head in (("decisions", "Decisions"), ("open_questions", "Open questions"),
@@ -680,6 +690,7 @@ def _save_knowledge(session_id: int, row: dict, notes: dict, transcript: str) ->
                                                     "entities": notes.get("people") or []})
             if mid:
                 saved["memory_ids"].append(mid)
+                store.link_memory(mid, session_id)
     except Exception as exc:  # noqa: BLE001
         print(f"[listen] warning: fact save failed: {exc}", file=sys.stderr)
     return saved
@@ -817,9 +828,19 @@ def finalize(session_id: int) -> None:
         transcript = apply_corrections(transcript, fixes)
         store.update(session_id, transcript=transcript)
     forget_saved(row.get("saved"))  # a second run replaces what the first one saved
-    notes = write_notes(transcript, row.get("title") or "")
+    row = store.get(session_id) or row
+    event = None
+    try:
+        from . import calendar as _calendar
+
+        event = _calendar.match(row.get("started_at"), row.get("ended_at"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[listen] warning: calendar match failed: {exc}", file=sys.stderr)
+    notes = write_notes(transcript, row.get("title") or "", event)
     notes["corrections"] = fixes
-    title = row.get("title") or notes.get("title") or \
+    if event:
+        notes["calendar"] = event
+    title = row.get("title") or (event or {}).get("title") or notes.get("title") or \
         ("Conversation on " + _dt.datetime.now().strftime("%d %b, %H:%M"))
     notes["title"] = title
     row = store.get(session_id) or row

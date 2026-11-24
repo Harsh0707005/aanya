@@ -24,7 +24,7 @@
   var LIVE = ['starting', 'listening', 'stopping'];
   var state = { open: false, ready: false, live: null, sessions: [], details: {}, loading: false, error: '',
     expanded: {}, showAll: {}, confirmDelete: null, renaming: null, pollTimer: null, liveTimer: null,
-    liveLines: [], liveFor: null };
+    liveLines: [], liveFor: null, filter: { preset: 'all', from: '', to: '', q: '' }, qTimer: null };
   var els = {};
 
   var STATUS_LABEL = { listening: 'Listening', processing: 'Writing notes…', failed: 'Didn’t work' };
@@ -57,10 +57,11 @@
     } catch (e) { return ''; }
   }
 
-  function api(method, path, body) {
+  function api(method, path, body, query) {
     if (!window.aanya || typeof window.aanya.apiRequest !== 'function') return Promise.reject(new Error('not available'));
     var req = { method: method, path: path };
     if (body) req.body = body;
+    if (query && Object.keys(query).length) req.query = query;
     return window.aanya.apiRequest(req).then(function (r) { return r && r.data; });
   }
 
@@ -116,6 +117,18 @@
       '<div class="ln-body">' +
         '<div class="ls-live" id="ls-live"></div>' +
         '<h2 class="ln-h2">Conversations</h2>' +
+        '<div class="ls-filter" id="ls-filter">' +
+          '<div class="ls-chips" role="group" aria-label="When">' +
+            ['all:All', 'today:Today', 'yesterday:Yesterday', 'week:This week', 'month:This month'].map(function (c) {
+              var kv = c.split(':');
+              return '<button type="button" class="ls-chip" data-act="preset" data-preset="' + kv[0] + '">' + kv[1] + '</button>';
+            }).join('') +
+          '</div>' +
+          '<label class="ls-date">From <input type="date" id="ls-from" class="ln-input"></label>' +
+          '<label class="ls-date">To <input type="date" id="ls-to" class="ln-input"></label>' +
+          '<input type="search" id="ls-q" class="ln-input ls-q" placeholder="Search what was said" autocomplete="off">' +
+        '</div>' +
+        '<div class="ln-muted ls-count" id="ls-count"></div>' +
         '<div class="ln-list" id="ls-list"></div>' +
       '</div>';
     var app = document.getElementById('app');
@@ -124,6 +137,24 @@
     els.surface = s;
     els.live = s.querySelector('#ls-live');
     els.list = s.querySelector('#ls-list');
+    els.count = s.querySelector('#ls-count');
+    els.from = s.querySelector('#ls-from');
+    els.to = s.querySelector('#ls-to');
+    els.q = s.querySelector('#ls-q');
+    els.chips = Array.prototype.slice.call(s.querySelectorAll('.ls-chip'));
+    var onDate = function () {
+      state.filter.from = els.from.value; state.filter.to = els.to.value;
+      state.filter.preset = (els.from.value || els.to.value) ? 'custom' : 'all';
+      syncFilter(); loadList();
+    };
+    els.from.addEventListener('change', onDate);
+    els.to.addEventListener('change', onDate);
+    els.q.addEventListener('input', function () {
+      state.filter.q = els.q.value.trim();
+      if (state.qTimer) clearTimeout(state.qTimer);
+      state.qTimer = setTimeout(loadList, 300);
+    });
+    syncFilter();
     s.querySelector('#ls-close').addEventListener('click', close);
     s.querySelector('#ls-sidebar').addEventListener('click', function () {
       var t = document.getElementById('btn-sidebar-toggle');
@@ -148,6 +179,70 @@
       left = Math.max(0, Math.round(sb.getBoundingClientRect().right - app.getBoundingClientRect().left));
     }
     els.surface.style.setProperty('--ln-left', left + 'px');
+  }
+
+  // ── the date filter ──────────────────────────────────────────────────
+
+  function ymd(d) {
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+
+  // A preset as a pair of days (inclusive), in this computer's own time zone.
+  function presetRange(preset, now) {
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var day = function (offset) { var d = new Date(today); d.setDate(d.getDate() + offset); return d; };
+    if (preset === 'today') return [ymd(today), ymd(today)];
+    if (preset === 'yesterday') return [ymd(day(-1)), ymd(day(-1))];
+    if (preset === 'week') return [ymd(day(-((today.getDay() + 6) % 7))), ymd(today)];   // Monday to today
+    if (preset === 'month') return [ymd(new Date(today.getFullYear(), today.getMonth(), 1)), ymd(today)];
+    return ['', ''];
+  }
+
+  // The days as the instants the server filters on: [start of From, end of To).
+  function rangeQuery(f) {
+    var q = {};
+    var at = function (v, plus) {
+      var p = v.split('-');
+      return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + plus).toISOString();
+    };
+    if (f.from) q.since = at(f.from, 0);
+    if (f.to) q.until = at(f.to, 1);
+    if (f.q) q.q = f.q;
+    return q;
+  }
+
+  function syncFilter() {
+    if (!els.chips) return;
+    els.chips.forEach(function (c) { c.classList.toggle('is-on', c.getAttribute('data-preset') === state.filter.preset); });
+    if (els.from.value !== state.filter.from) els.from.value = state.filter.from;
+    if (els.to.value !== state.filter.to) els.to.value = state.filter.to;
+  }
+
+  function filtered() { return !!(state.filter.from || state.filter.to || state.filter.q); }
+
+  function dayLabel(iso) {
+    var d = new Date(iso);
+    var today = new Date();
+    var that = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    var diff = Math.round((new Date(today.getFullYear(), today.getMonth(), today.getDate()) - that) / 86400000);
+    if (diff === 0) return 'Today';
+    if (diff === 1) return 'Yesterday';
+    var opts = { weekday: 'long', month: 'long', day: 'numeric' };
+    if (d.getFullYear() !== today.getFullYear()) opts.year = 'numeric';
+    return d.toLocaleDateString(undefined, opts);
+  }
+
+  function clockTime(iso) {
+    try { return new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
+  }
+
+  // "10:30 – 11:01 · 31 min": when it happened, from the start and how long it ran.
+  function span(x) {
+    if (!x.started_at) return '';
+    var start = clockTime(x.started_at);
+    var end = '';
+    if (x.status !== 'listening' && x.duration_ms) end = clockTime(new Date(new Date(x.started_at).getTime() + x.duration_ms).toISOString());
+    return start + (end && end !== start ? ' – ' + end : '') + (x.duration_ms ? ' · ' + long(x.duration_ms) : '');
   }
 
   // ── rendering ────────────────────────────────────────────────────────
@@ -236,7 +331,12 @@
     var n = s.notes || {};
     var label = STATUS_LABEL[s.status];
     var pill = label ? '<span class="ln-pill ln-' + (s.status === 'listening' ? 'processing' : esc(s.status)) + '">' + esc(label) + '</span>' : '';
-    var sub = [when(s.started_at), s.duration_ms ? long(s.duration_ms) : ''].filter(Boolean).join(' · ');
+    var sub = span(s);
+    var people = (s.people || []).slice(0, 6);
+    var extra = (s.people || []).length - people.length;
+    var withLine = people.length
+      ? '<div class="ls-with"><span class="ls-with-label">With</span> ' + esc(people.join(', ')) + (extra > 0 ? ' and ' + extra + ' more' : '') + '</div>' : '';
+    var kind = s.kind && s.kind !== 'other' ? '<span class="ls-kind">' + esc(s.kind) + '</span>' : '';
     var title = state.renaming === s.id
       ? '<input class="ln-input ls-rename-input" data-id="' + s.id + '" type="text" maxlength="200" value="' + esc(s.title || '') + '">' +
         '<button type="button" class="ln-btn ln-btn-small" data-act="rename-save" data-id="' + s.id + '">Save</button>' +
@@ -287,7 +387,7 @@
     }
     return '<article class="ln-card ln-session">' +
       '<div class="ln-session-head">' + title + '</div>' +
-      (sub ? '<div class="ln-muted">' + esc(sub) + '</div>' : '') + body +
+      (sub ? '<div class="ln-muted ls-when"><span>' + esc(sub) + '</span>' + kind + '</div>' : '') + withLine + body +
       '<div class="ln-actions">' + acts.join('') + '</div></article>';
   }
 
@@ -301,12 +401,26 @@
     renderList.force = false;
     var err = state.error ? '<div class="ln-errrow"><p class="ln-err">' + esc(state.error) + '</p>' +
       '<button type="button" class="ln-linkbtn" data-act="retry">Try again</button></div>' : '';
+    if (els.count) {
+      var n = state.sessions.length;
+      var total = state.sessions.reduce(function (a, x) { return a + (x.duration_ms || 0); }, 0);
+      els.count.textContent = !n ? '' : n + (n === 1 ? ' conversation' : ' conversations') + (total >= 60000 ? ' · ' + long(total) + ' in all' : '');
+    }
     if (!state.sessions.length) {
       els.list.innerHTML = err || (state.loading ? '<p class="ln-muted">Loading…</p>'
-        : '<p class="ln-muted">Nothing yet. Start listening the next time you are in a meeting or on a call.</p>');
+        : (filtered() ? '<p class="ln-muted">No conversation matches. <button type="button" class="ln-linkbtn" data-act="preset" data-preset="all">Show all</button></p>'
+          : '<p class="ln-muted">Nothing yet. Start listening the next time you are in a meeting or on a call.</p>'));
       return;
     }
-    els.list.innerHTML = err + state.sessions.map(sessionCard).join('');
+    // Grouped under the day each one happened.
+    var html = '';
+    var lastDay = null;
+    state.sessions.forEach(function (x) {
+      var label = x.started_at ? dayLabel(x.started_at) : '';
+      if (label !== lastDay) { html += '<div class="ls-day">' + esc(label) + '</div>'; lastDay = label; }
+      html += sessionCard(x);
+    });
+    els.list.innerHTML = err + html;
     var input = els.list.querySelector('.ls-rename-input');
     if (input && document.activeElement !== input) { input.focus(); input.select(); }
   }
@@ -315,7 +429,9 @@
 
   function loadList() {
     state.loading = true;
-    return api('GET', '/listen/sessions').then(function (data) {
+    var want = JSON.stringify(state.filter);
+    return api('GET', '/listen/sessions', null, rangeQuery(state.filter)).then(function (data) {
+      if (want !== JSON.stringify(state.filter)) return;   // the filter changed while this was loading
       state.sessions = (data && data.sessions) || [];
       state.error = '';
     }).catch(function () {
@@ -391,7 +507,13 @@
     if (!t) return;
     var act = t.getAttribute('data-act');
     var id = Number(t.getAttribute('data-id'));
-    if (act === 'start') startListening();
+    if (act === 'preset') {
+      var r = presetRange(t.getAttribute('data-preset'), new Date());
+      state.filter.preset = t.getAttribute('data-preset');
+      state.filter.from = r[0]; state.filter.to = r[1];
+      if (state.filter.preset === 'all') { state.filter.q = ''; if (els.q) els.q.value = ''; }
+      syncFilter(); loadList();
+    } else if (act === 'start') startListening();
     else if (act === 'stop') { if (window.aanya && window.aanya.listenStop) window.aanya.listenStop().catch(function () {}); }
     else if (act === 'retry') loadList();
     else if (act === 'perm') {
@@ -545,7 +667,8 @@
     return true;
   }
 
-  window.AanyaListen = { __installed: true, init: init, open: open, close: close, refresh: loadList };
+  window.AanyaListen = { __installed: true, init: init, open: open, close: close, refresh: loadList,
+    _presetRange: presetRange, _rangeQuery: rangeQuery };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
 })();

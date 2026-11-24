@@ -41,7 +41,10 @@ def client(monkeypatch, tmp_path):
         return [dict(x) for x in said["mic" if path.name.startswith("mic") else "system"]]
 
     monkeypatch.setattr(process, "transcribe_file", fake_transcribe)
-    monkeypatch.setattr(process, "write_notes", lambda transcript, title_hint="": dict(NOTES))
+    monkeypatch.setattr(process, "write_notes", lambda transcript, title_hint="", event=None: dict(NOTES))
+    from orchestrator.listen import calendar as cal
+
+    monkeypatch.setattr(cal, "match", lambda a, b: None)
     monkeypatch.setattr(process, "join_audio", lambda sid: False)
     monkeypatch.setattr(process, "find_corrections", lambda transcript: [])
     c = TestClient(srv.app)
@@ -349,3 +352,65 @@ def test_a_time_in_the_gap_belongs_to_the_right_side():
     assert process.real_time(0.9, table, "start") == 17.4       # a line starting in the gap starts the next stretch
     assert abs(process.real_time(0.9, table, "end") - 0.7) < 1e-6
     assert abs(process.real_time(3.15, table, "start") - 19.4) < 1e-6
+
+
+def test_the_calendar_event_at_that_time_is_picked():
+    import datetime as dt
+
+    from orchestrator.listen import calendar as cal
+
+    def at(h, m):
+        return dt.datetime(2026, 11, 24, h, m, tzinfo=dt.timezone.utc)
+
+    def ev(title, h0, m0, h1, m1, people=(), **extra):
+        return {"summary": title, "start": {"dateTime": at(h0, m0).isoformat()}, "end": {"dateTime": at(h1, m1).isoformat()},
+                "attendees": [{"displayName": p} for p in people] + [{"email": "me@example.test", "self": True}], **extra}
+
+    events = [
+        ev("Lunch", 9, 0, 9, 55),
+        ev("Vendor renewal", 10, 0, 10, 30, ["Priya Shah", "Sam Okoro"]),
+        ev("Focus block", 10, 0, 12, 0, status="cancelled"),
+        {"summary": "Holiday", "start": {"date": "2026-11-24"}, "end": {"date": "2026-11-25"}},
+    ]
+    got = cal.pick(events, at(10, 2), at(10, 31))
+    assert got["title"] == "Vendor renewal" and got["attendees"] == ["Priya Shah", "Sam Okoro"]
+    assert cal.pick(events, at(14, 0), at(14, 30)) is None
+    # two minutes of overlap with the tail of lunch is not "that meeting"
+    assert cal.pick([events[0]], at(9, 54), at(10, 40)) is None
+    declined = ev("Sync", 10, 0, 10, 30, ["Priya Shah"])
+    declined["attendees"][-1]["responseStatus"] = "declined"
+    assert cal.pick([declined], at(10, 0), at(10, 30)) is None
+
+
+def test_list_by_date_and_who_it_was_with(client):
+    from orchestrator.tools.listen import _listen
+
+    sid = client.post("/listen/sessions", headers=GOOD, json={}).json()["id"]
+    client.made.append(sid)
+    store.update(sid, status=store.READY, title="Vendor renewal", summary="Agreed the price.",
+                 notes={"people": ["someone"], "calendar": {"title": "Vendor renewal", "attendees": ["Priya Shah"]}})
+    day = store.get(sid)["started_at"][:10]
+    import datetime as dt
+
+    hour_before = (dt.datetime.fromisoformat(store.get(sid)["started_at"]) - dt.timedelta(hours=1)).isoformat()
+    rows = client.get("/listen/sessions", headers=GOOD, params={"since": hour_before}).json()["sessions"]
+    mine = [r for r in rows if r["id"] == sid][0]
+    assert mine["people"] == ["Priya Shah"] and mine["started_at"].startswith(day)
+    assert all(r["id"] != sid for r in client.get(
+        "/listen/sessions", headers=GOOD, params={"until": "2020-01-01T00:00:00+00:00"}).json()["sessions"])
+    assert client.get("/listen/sessions", headers=GOOD, params={"since": "yesterday"}).status_code == 400
+    assert [r["id"] for r in client.get("/listen/sessions", headers=GOOD, params={"q": "agreed the price"}).json()["sessions"]] == [sid]
+    text = _listen("list", date_from=day, date_to=day)
+    assert f"#{sid}" in text and "with Priya Shah" in text
+    assert "No conversation in that range" in _listen("list", date_from="2020-01-01", date_to="2020-01-02")
+
+
+def test_a_memory_says_which_conversation_it_came_from(client):
+    from orchestrator import memory_api
+
+    sid = client.post("/listen/sessions", headers=GOOD, json={"title": "Vendor renewal"}).json()["id"]
+    client.made.append(sid)
+    store.link_memory(987654321, sid)
+    items = memory_api._mark_imported([{"id": 987654321, "source": {"kind": "none"}}, {"id": 5, "source": {"kind": "x"}}])
+    assert items[0]["source"]["kind"] == "listen" and "Vendor renewal" in items[0]["source"]["label"]
+    assert items[1]["source"] == {"kind": "x"}

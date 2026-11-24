@@ -36,6 +36,9 @@ def public(row: dict, *, full: bool) -> dict:
     out = {k: row.get(k) for k in ("id", "title", "status", "stage", "error", "device", "started_at",
                                    "ended_at", "duration_ms", "summary", "notes", "updated_at")}
     out["has_audio"] = has_audio(row["id"])
+    notes = row.get("notes") or {}
+    out["people"] = list((notes.get("calendar") or {}).get("attendees") or notes.get("people") or [])[:12]
+    out["kind"] = notes.get("kind") or ""
     if full:
         out["lines"] = process.lines(row["id"])
         out["progress"] = process.progress(row["id"])
@@ -163,9 +166,25 @@ def _finish_if_abandoned(row: dict) -> dict:
     return store.get(row["id"]) or row
 
 
+def _when(value: str | None, name: str):
+    if not value:
+        return None
+    import datetime as dt
+
+    try:
+        d = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{name} must be a date or date and time (ISO 8601)")
+    return d if d.tzinfo else d.astimezone()
+
+
 @router.get("/listen/sessions")
-def list_sessions(limit: int = 50) -> dict:
-    return {"sessions": [public(_finish_if_abandoned(r), full=False) for r in store.list_sessions(limit)]}
+def list_sessions(limit: int = 100, since: str | None = None, until: str | None = None,
+                  q: str | None = None) -> dict:
+    """Newest first. ``since`` / ``until`` are ISO times bounding when the
+    conversation started ([since, until)); ``q`` searches what was said."""
+    rows = store.list_sessions(limit, since=_when(since, "since"), until=_when(until, "until"), query=q)
+    return {"sessions": [public(_finish_if_abandoned(r), full=False) for r in rows]}
 
 
 @router.get("/listen/sessions/{session_id}")

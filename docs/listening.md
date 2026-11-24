@@ -141,6 +141,28 @@ Tried and rejected, with the same two recordings: `gpt-4o-transcribe` and
 question), and a vocabulary prompt to whisper-1 fixed "Claude" but dropped a
 20 second passage elsewhere.
 
+## Who it was with, and finding it again
+
+- **Calendar** (`listen/calendar.py`): when listening stops, the person's
+  connected Google Calendar accounts (Composio, read-only) are asked what was
+  on at that time. The timed event that overlaps the conversation most gives
+  it its name (unless the person named it) and its people
+  (`notes.calendar = {title, attendees, start, end, account}`). No connected
+  calendar or no event means no match. `AANYA_LISTEN_CALENDAR=0` turns it off.
+- **Memory**: a fact saved from a conversation is linked to it
+  (`listen_memories`), and the Memory screen shows "Heard in “<title>” on
+  <date>" as its source.
+- **List**: `GET /listen/sessions?since=&until=&q=` (ISO times bounding the
+  start, and a search of what was said). The Listen screen has All / Today /
+  Yesterday / This week / This month, From and To dates and a search box;
+  items are grouped by day and show start and end time, length, kind and who
+  it was with. The tool's `list` takes `date_from` / `date_to`.
+- **Screen sharing**: the pill is marked as protected content
+  (`setContentProtection`), so it is left out of screen shares and recordings.
+  Measured on macOS 26.5: absent from both the system screenshot tool and
+  Chromium's capture. Windows 10 2004+ excludes it too; some macOS 15 builds
+  are reported to ignore the flag; Linux has no such switch.
+
 ## Not done
 
 - Telling apart several people on the "Others" side, or in a room.

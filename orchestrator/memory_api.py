@@ -149,6 +149,20 @@ def _mark_imported(items: list[dict]) -> list[dict]:
         origin = origins.get(i["id"])
         if origin:
             i["source"] = {"kind": "import", "label": f"Imported from {origin}"}
+    # ...and the ones noted from a conversation aanya listened to name it.
+    try:
+        from .listen import store as listen_store
+
+        heard = listen_store.sources_for_memories([i["id"] for i in items])
+    except Exception:
+        heard = {}
+    for i in items:
+        src = heard.get(i["id"])
+        if src:
+            day = (src.get("started_at") or "")[:10]
+            name = src.get("title") or "a conversation"
+            i["source"] = {"kind": "listen", "listen_id": src["id"],
+                           "label": f"Heard in “{name}”" + (f" on {day}" if day else "")}
     return items
 
 

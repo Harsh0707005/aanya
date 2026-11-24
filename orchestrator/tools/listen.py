@@ -59,9 +59,30 @@ def _one_line(row: dict) -> str:
     when = (row.get("started_at") or "")[:16].replace("T", " ")
     state = {"listening": "listening now", "processing": "writing notes", "failed": "failed"}.get(row["status"], "")
     bits = [f"#{row['id']}", row.get("title") or "(untitled)", when, process.clock(row.get("duration_ms") or 0)]
+    who = with_whom(row)
+    if who:
+        bits.append("with " + ", ".join(who[:8]))
     if state:
         bits.append(f"[{state}]")
     return " · ".join(b for b in bits if b)
+
+
+def with_whom(row: dict) -> list[str]:
+    """Who the conversation was with: the calendar invitation's people when
+    there was a matching event, else the names heard in it."""
+    notes = row.get("notes") or {}
+    cal = (notes.get("calendar") or {}).get("attendees") or []
+    return list(cal) or list(notes.get("people") or [])
+
+
+def _day(value: str, name: str):
+    import datetime as dt
+
+    try:
+        d = dt.datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"{name} must be a date like 2026-11-24")
+    return d if d.tzinfo else d.astimezone()
 
 
 def _resolve(session_id):
@@ -91,12 +112,22 @@ def _status() -> str:
             + ". Read it with action='get'.")
 
 
-def _list() -> str:
+def _list(date_from: str = "", date_to: str = "", query: str = "") -> str:
+    import datetime as dt
+
     from ..listen import store
 
-    rows = store.list_sessions(25)
+    try:
+        since = _day(date_from, "date_from") if date_from else None
+        until = _day(date_to, "date_to") if date_to else None
+    except ValueError as exc:
+        return f"error: {exc}"
+    if until is not None and len(str(date_to).strip()) <= 10:
+        until += dt.timedelta(days=1)          # a bare date means the whole of that day
+    rows = store.list_sessions(50, since=since, until=until, query=query or None)
     if not rows:
-        return "aanya has not listened to any conversation yet."
+        return ("No conversation in that range." if (since or until or query)
+                else "aanya has not listened to any conversation yet.")
     return "\n".join(_one_line(r) + (f"\n   {r['summary'][:200]}" if r.get("summary") else "") for r in rows)
 
 
@@ -194,7 +225,8 @@ def _forget(session_id) -> str:
     return f"Deleted conversation #{row['id']}: its transcript, notes and audio."
 
 
-def _listen(action: str, title: str = "", session_id=None, query: str = "", last_minutes=None, page=1) -> str:
+def _listen(action: str, title: str = "", session_id=None, query: str = "", last_minutes=None, page=1,
+            date_from: str = "", date_to: str = "") -> str:
     action = (action or "").strip().lower()
     if action == "start":
         return _call_device({"action": "start", "title": (title or "").strip()[:200]})
@@ -203,7 +235,7 @@ def _listen(action: str, title: str = "", session_id=None, query: str = "", last
     if action == "status":
         return _status()
     if action == "list":
-        return _list()
+        return _list(date_from, date_to, query)
     if action == "get":
         return _get(session_id, query, last_minutes, page)
     if action == "search":
@@ -224,7 +256,9 @@ register(Tool(
         "'status' says whether she is listening. 'get' reads a conversation: its summary, decisions, action "
         "items and transcript (\"You\" is the person, \"Others\" is everyone else). It works WHILE listening "
         "too, for 'what did they just say' (last_minutes) or 'what was the deadline they mentioned' (query). "
-        "With no session_id it reads the newest conversation. 'list' shows all of them, 'search' finds the "
+        "With no session_id it reads the newest conversation. 'list' shows them with when each happened, how "
+        "long it ran and who it was with; narrow it with date_from / date_to ('which meetings did I have "
+        "this week', 'who did I talk to on Monday'). 'search' finds the "
         "ones that mention something, 'forget' deletes one with its audio. Use this for any question about "
         "what was said in a meeting or conversation she listened to."
     ),
@@ -237,6 +271,8 @@ register(Tool(
             "query": {"type": "string", "description": "Words to find (search; on get, returns only the matching lines with their surroundings)."},
             "last_minutes": {"type": "number", "description": "On get: only the last N minutes of the conversation."},
             "page": {"type": "integer", "description": "On get: which part of a long transcript (default 1)."},
+            "date_from": {"type": "string", "description": "On list: first day to include, YYYY-MM-DD."},
+            "date_to": {"type": "string", "description": "On list: last day to include, YYYY-MM-DD."},
         },
         "required": ["action"],
     },

@@ -102,6 +102,14 @@ function installListenMode({
     // background-only process for this window (no Dock icon, not in Cmd+Tab),
     // and it stays that way after the pill closes.
     try { pill.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
+    // Kept out of screen shares and recordings: the pill is for the person
+    // at this computer, not for everyone they share their screen with.
+    // (NSWindowSharingNone on macOS, WDA_EXCLUDEFROMCAPTURE on Windows 10
+    // 2004+; older Windows shows a black box instead; Linux has no such
+    // switch.) Measured on macOS 26.5: gone from both the system screenshot
+    // tool and Chromium's ScreenCaptureKit capture. Some macOS 15 builds are
+    // reported to ignore it.
+    try { pill.setContentProtection(true); } catch { /* ignore */ }
     pill.loadFile(path.join(desktopDir, 'renderer', 'listen-pill.html')).catch(() => {});
     pill.once('ready-to-show', () => {
       pill.showInactive();

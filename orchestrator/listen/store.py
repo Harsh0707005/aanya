@@ -63,6 +63,11 @@ CREATE TABLE IF NOT EXISTS listen_segments (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (session_id, source, seq)
 );
+CREATE TABLE IF NOT EXISTS listen_memories (
+    memory_id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES listen_sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS listen_sessions_started ON listen_sessions (started_at);
 """
 
 _schema_ready = False
@@ -222,13 +227,26 @@ def get(session_id: int) -> dict | None:
         conn.close()
 
 
-def list_sessions(limit: int = 50, status: str | None = None) -> list[dict]:
+def list_sessions(limit: int = 50, status: str | None = None, *, since=None, until=None,
+                  query: str | None = None) -> list[dict]:
+    """Newest first. ``since`` / ``until`` (datetimes or ISO strings) keep the
+    conversations that started in [since, until); ``query`` the ones whose
+    title, summary, notes or transcript contain the words."""
     conn = _connect()
     if conn is None:
         return []
     try:
         clause, params = user_scope.scope_clause()
         extra, extra_params = ("AND status = %s", (status,)) if status else ("", ())
+        if since:
+            extra, extra_params = extra + " AND started_at >= %s", (*extra_params, since)
+        if until:
+            extra, extra_params = extra + " AND started_at < %s", (*extra_params, until)
+        q = (query or "").strip()
+        if q:
+            like = "%" + q.replace("%", r"\%").replace("_", r"\_") + "%"
+            extra += " AND (title ILIKE %s OR summary ILIKE %s OR transcript ILIKE %s OR notes ILIKE %s)"
+            extra_params = (*extra_params, like, like, like, like)
         with conn.cursor() as cur:
             cur.execute(
                 f"SELECT {', '.join(_COLS)} FROM listen_sessions WHERE {clause} {extra} "
@@ -289,6 +307,49 @@ def delete(session_id: int) -> bool:
     if ok:
         shutil.rmtree(session_dir(session_id), ignore_errors=True)
     return ok
+
+
+def link_memory(memory_id: int, session_id: int) -> None:
+    """Remember that a memory came from this conversation."""
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO listen_memories (memory_id, session_id) VALUES (%s, %s) "
+                        "ON CONFLICT (memory_id) DO UPDATE SET session_id = EXCLUDED.session_id",
+                        (int(memory_id), int(session_id)))
+        conn.commit()
+    except Exception as exc:
+        print(f"[listen] warning: link_memory failed: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def sources_for_memories(memory_ids: list[int]) -> dict[int, dict]:
+    """{memory_id: {id, title, started_at}} for the caller's memories that
+    came from a conversation aanya listened to."""
+    ids = [int(i) for i in memory_ids or []]
+    if not ids:
+        return {}
+    conn = _connect()
+    if conn is None:
+        return {}
+    try:
+        clause, params = user_scope.scope_clause("s.user_id")
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT m.memory_id, s.id, s.title, s.started_at FROM listen_memories m "
+                f"JOIN listen_sessions s ON s.id = m.session_id WHERE m.memory_id = ANY(%s) AND {clause}",
+                (ids, *params),
+            )
+            return {int(r[0]): {"id": r[1], "title": r[2], "started_at": r[3].isoformat() if r[3] else None}
+                    for r in cur.fetchall()}
+    except Exception as exc:
+        print(f"[listen] warning: sources_for_memories failed: {exc}", file=sys.stderr)
+        return {}
+    finally:
+        conn.close()
 
 
 # ── pieces ────────────────────────────────────────────────────────────────
