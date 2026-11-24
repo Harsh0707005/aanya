@@ -719,9 +719,14 @@ async def _user_scope_middleware(request: Request, call_next):
                 resolved = None
     setattr(request.state, _SCOPE_STATE_ATTR, resolved.user_id if resolved else None)
     token = user_scope.set_current_user_id(resolved.user_id if resolved else None)
+    # Which of the person's devices is asking (origin_device.py).
+    from . import origin_device
+
+    origin_token = origin_device.set_current(request.headers.get(origin_device.HEADER))
     try:
         return await call_next(request)
     finally:
+        origin_device.reset(origin_token)
         user_scope.reset_current_user_id(token)
 
 
@@ -759,6 +764,11 @@ ask_limits.install(app)
 # 401 (anonymous) vs 403 (signed-in non-admin, scope=server) distinction is
 # preserved and ?token= streams work. logs.py enforces the scope authz.
 app.include_router(logs_router)
+# Machines running aanya's agent: install files and the join-code exchange.
+# Public by design (a new server has no account); the join code is the gate.
+from .device_agent_api import router as device_agent_router  # noqa: E402
+
+app.include_router(device_agent_router)
 
 # CORS for the marketing site (doitaanya.com) calling /auth/* cross-origin.
 # Registered LAST via add_middleware so it sits OUTERMOST: Starlette's
@@ -1302,6 +1312,9 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
     # thread, mirroring the existing `activity.bind_current(session)` pattern
     # a few lines below for the identical reason.
     caller_user_id = user_scope.current_user_id()
+    from . import origin_device as _origin_device
+
+    caller_origin_device = _origin_device.current()
     scrub_for_caller = public_surface.should_scrub(caller_user_id)
     _check_conversation_not_foreign(payload.conversation_id)
     # Production admission (rate / in-flight / quota) — raised here so it
@@ -1394,6 +1407,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                     # threads and cannot reset a ContextVar token.
                     _token = activity.bind_current(session)
                     _user_token = user_scope.set_current_user_id(caller_user_id)
+                    _origin_device.set_current(caller_origin_device)
                     try:
                         query, screen_outcome_holder["outcome"] = _augmented_query_and_screen_outcome(payload)
                         snip_answer = getattr(screen_outcome_holder["outcome"], "answer", None)
@@ -2647,24 +2661,45 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
     ``device_link.hub``. See ``docs/device_link.md`` for the frame protocol.
     """
     ip = _client_ip(websocket)
-    try:
-        resolved = _resolve_token(ip, _ws_token(websocket))
-    except HTTPException as exc:
-        await websocket.accept()
+    supplied = _ws_token(websocket)
+    # A machine running aanya's agent connects with its own device key
+    # (device_enroll.py), which opens this link and nothing else. Everything
+    # else is a signed-in app, exactly as before.
+    from . import device_enroll
+
+    enrollment: dict | None = None
+    if device_enroll.is_device_token(supplied):
+        from starlette.concurrency import run_in_threadpool
+
+        enrollment = await run_in_threadpool(device_enroll.resolve, supplied)
+        if enrollment is None:
+            await websocket.accept()
+            try:
+                await websocket.send_json({"type": "error", "error": "this machine's key was revoked or is not recognised"})
+            except Exception:
+                pass
+            await websocket.close(code=4401)
+            return
+        uid = str(enrollment["owner"])
+    else:
         try:
-            await websocket.send_json({"type": "error", "error": str(exc.detail)})
-        except Exception:
-            pass
-        close_code = 4401
-        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-            close_code = 4408
-        elif exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
-            close_code = 4503
-        await websocket.close(code=close_code)
-        return
+            resolved = _resolve_token(ip, supplied)
+        except HTTPException as exc:
+            await websocket.accept()
+            try:
+                await websocket.send_json({"type": "error", "error": str(exc.detail)})
+            except Exception:
+                pass
+            close_code = 4401
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                close_code = 4408
+            elif exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+                close_code = 4503
+            await websocket.close(code=close_code)
+            return
+        uid = str(resolved.user_id)
 
     await websocket.accept()
-    uid = str(resolved.user_id)
     link: device_link.DeviceLink | None = None
     device_id = ""
     try:
@@ -2705,6 +2740,20 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
             return
 
         name = str(raw.get("name") or "").strip() or device_id
+        kind = "computer"
+        if enrollment is not None:
+            # The server decides an agent's identity; the hello cannot claim
+            # another device's id or name. A copy restored from a snapshot
+            # (same key, different machine) connects as its own device.
+            device_id = str(enrollment["device_id"])
+            name = str(enrollment["name"])
+            kind = "server"
+            host_id = str(raw.get("host_id") or "").strip()
+            saved = await run_in_threadpool(device_enroll.resolve, supplied, host_id=host_id)
+            if saved and saved.get("restored"):
+                suffix = "".join(c for c in host_id if c.isalnum())[-8:] or "copy"
+                device_id = f"{device_id}-{suffix}"
+                name = f"{name}-restored"
         platform = str(raw.get("platform") or "").strip()
         caps_raw = raw.get("capabilities") or []
         if not isinstance(caps_raw, list):
@@ -2725,6 +2774,7 @@ async def device_link_endpoint(websocket: WebSocket) -> None:
                 platform=platform,
                 transport="ws",
                 capabilities=capabilities,
+                kind=kind,
                 version=app_version,
                 os_version=os_version,
                 arch=arch,
@@ -3088,6 +3138,16 @@ def main() -> None:
     from . import core as _core
 
     threading.Thread(target=_core.warm_up, name="aanya-warm-up", daemon=True).start()
+    # Machines whose agent has been silent for a month lose their key.
+    def _purge_agents() -> None:
+        try:
+            from . import device_enroll
+
+            device_enroll.purge_stale()
+        except Exception:
+            pass
+
+    threading.Thread(target=_purge_agents, name="aanya-agent-purge", daemon=True).start()
 
     if not _expected_token():
         print(

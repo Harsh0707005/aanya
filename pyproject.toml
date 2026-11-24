@@ -31,6 +31,7 @@ dependencies = [
     "playwright>=1.40",  # headless-browser render fallback for image_harvest (orchestrator/image_harvest/render.py)
     "argon2-cffi>=21.3",  # argon2id password hashing for the multi-user identity layer (orchestrator/auth_store.py)
     "curl_cffi>=0.7",  # Chrome TLS impersonation for browserless sitemap recon (orchestrator/tools/sitemap_recon.py)
+    "paramiko>=3.4",  # SSH from the server to a person's machines (orchestrator/remote_exec.py)
 ]
 
 [project.optional-dependencies]

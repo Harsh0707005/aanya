@@ -145,7 +145,7 @@ def _disclosure_mode() -> str:
 _CORE_TOOLS = frozenset({
     "web_search", "read_file", "make_file", "send_file", "view_image", "screen_capture",
     "remember", "search_memory", "update_memory", "forget",
-    "run_shell", "workspace_shell", "wait_for", "web_api_call",
+    "run_shell", "workspace_shell", "wait_for", "web_api_call", "remote_shell", "machines",
     "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_fill_form",
     "browser_wait_for", "browser_find",
     "composio_search_tools", "composio_get_tool_schemas", "composio_multi_execute_tool",
@@ -1217,6 +1217,15 @@ def run(
     _device_block = device_prompt_block()
     if _device_block:
         system += "\n\n" + _device_block
+    # The person's saved servers and what was learned on each (machines.py).
+    try:
+        from . import machines as _machines
+
+        _machines_block = _machines.prompt_block()
+    except Exception:
+        _machines_block = ""
+    if _machines_block:
+        system += "\n\n" + _machines_block
     if workflows:
         system += (
             "\n\nTool-workflows you've repeated often before (use as a hint to "
@@ -1805,13 +1814,11 @@ class _RemoteSessionNudge:
                 f"Note: you have now run {self.calls[target]} separate ssm_run_command calls "
                 f"against {where} in this run. Each one is a fresh AWS round trip, and nothing "
                 "(working directory, env, running processes) carries over between them. For "
-                "continued work on this box, open ONE persistent shell instead: call "
-                "aws_integration(action='ssm_session_command', instance_id=..., same account/"
-                "region) to get the start-session command, run it in a `terminal` session, then "
-                "send each further command into that session and read its output there (for "
-                "watching a log, `tail -f` it and read the session). SSH in a terminal works "
-                "the same way if the box allows it. Fall back to ssm_run_command only if the "
-                "session cannot be opened."
+                "continued work on this box, keep ONE shell open instead: save the machine with "
+                "`machines` (action='add' for SSH; action='agent_script' when there is no SSH "
+                "access or it is a Windows desktop, installing it with one more ssm_run_command) "
+                "and then use remote_shell(machine=..., command=...) for everything else. Fall "
+                "back to ssm_run_command only if neither can be set up."
             )
 
     def take(self) -> str | None:

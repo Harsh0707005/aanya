@@ -96,25 +96,20 @@ def test_ssm_run_command_actually_accepts_up_to_3600s():
 
 # --------------------------------------------------------- fix 3: persistent session (SSH or SSM) once proven
 
-def test_system_prompt_prefers_a_persistent_session_once_proven_reachable():
-    """Generalized 2026-08-16: the original guidance only mentioned SSH, but
-    plenty of real instances (this project's own aanya-server included) have
-    no port 22 open at all and rely entirely on SSM — that's a different
-    persistent-session mechanism (ssm_session_command + terminal), not a dead
-    end, so the guidance must not be SSH-only."""
+def test_system_prompt_prefers_one_open_shell_for_remote_work():
+    """Rewritten 2026-11-25: remote work goes through remote_shell (one shell
+    kept open on a saved machine: SSH, or aanya's agent where SSH is not
+    possible), not a terminal session the model has to assemble itself."""
     prompt = load_system_prompt()
-    anchor = "persistent access to a box is confirmed reachable"
+    anchor = "Working on a REMOTE machine"
     assert anchor in prompt
-    assert "ONE persistent" in prompt
-    assert "SSM" in prompt
-    assert "ssm_session_command" in prompt
-    assert "terminal" in prompt.split(anchor)[1][:400]
+    section = prompt[prompt.index(anchor):][:3500]
+    assert "ONE shell open" in section and "remote_shell" in section
+    assert "agent_script" in section and "secure card" in section
 
 
-def test_the_persistent_session_guidance_names_the_actual_cost_difference():
+def test_the_remote_guidance_names_the_actual_cost_difference():
     prompt = load_system_prompt()
-    anchor = "persistent access to a box is confirmed reachable"
-    section = prompt[prompt.index(anchor):]
-    section = section[:1000]
-    assert "round trip" in section
-    assert "poll" in section.lower()
+    section = prompt[prompt.index("Working on a REMOTE machine"):][:1000]
+    assert "round trip per command" in section
+    assert "never for continued work" in section

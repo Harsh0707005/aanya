@@ -140,7 +140,7 @@ def test_registered_in_browser_family():
     assert parallel_safe("browser_vision") is False
     assert families().get("browser_vision") == "browser"
     props = schemas["browser_vision"]["parameters"]["properties"]
-    assert set(props) == {"question", "full_page"}
+    assert set(props) == {"question", "full_page", "device"}  # device: any connected machine by name
     assert schemas["browser_vision"]["parameters"]["required"] == []
 
 

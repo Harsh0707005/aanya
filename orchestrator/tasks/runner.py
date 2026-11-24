@@ -890,6 +890,12 @@ def dispatch(
         kind=kind,
     )
     task.user_id = caller_user_id
+    try:
+        from .. import origin_device
+
+        task.origin_device = origin_device.current()
+    except Exception:
+        pass
     source = f"{source_kind}:{task.id}:{task.title}"
     _persist(task, source, resumed_from=resumed_from)
     # Production: a user past today's allowance gets a FAILED task with the
@@ -945,6 +951,12 @@ def _run_task(
     # Re-bind on THIS thread — mirroring server.py ask_stream._run. Passing
     # None leaves the ContextVar unbound (owner default), same as before.
     _user_token = user_scope.set_current_user_id(caller_user_id)
+    try:
+        from .. import origin_device
+
+        origin_device.set_current(getattr(task, "origin_device", None))
+    except Exception:
+        pass
     try:
         _run_task_body(task, voice, source_kind, source, conversation_id)
     finally:

@@ -30,6 +30,14 @@ const { createElectronEyes } = require('./lib/linux/electron-eyes');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
+
+/** This computer's id on the device link, or '' before the link exists. */
+function thisDeviceId() {
+  try {
+    const st = deviceLink && deviceLink.status ? deviceLink.status() : null;
+    return (st && (st.deviceId || st.device_id)) || '';
+  } catch { return ''; }
+}
 const mediaProtocol = require('./lib/media-protocol');
 
 // Inline images/videos in the chat stream through aanya-media:// (see the
@@ -1015,6 +1023,7 @@ function registerIpc() {
         token: api.token(),
         body,
         signal: ac.signal,
+        deviceId: thisDeviceId(),
         onEvent: (event) => {
           sendToRenderer('stream:event', { requestId, conversationId, event });
           if (event && (event.type === 'done' || event.type === 'closed')) {

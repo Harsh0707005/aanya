@@ -36,6 +36,7 @@
   /** What a resolved card says, from its status. Pure. */
   function resolvedLine(input) {
     if (!input) return '';
+    if (input.status === 'answered' && input.secret) return 'Saved securely.';
     if (input.status === 'answered') return input.answer ? `You answered: ${input.answer}` : 'Answered.';
     return CLOSED_TEXT[input.status] || '';
   }
@@ -44,7 +45,8 @@
   function answerBody(input, selected, text) {
     const labels = new Set((input.options || []).map((o) => o.label));
     const picked = (selected || []).filter((s) => labels.has(s));
-    const typed = String(text || '').trim();
+    // A key keeps its line breaks; everything else is trimmed.
+    const typed = input.secret ? String(text || '').replace(/^\s+|\s+$/g, '') : String(text || '').trim();
     if (!picked.length && !typed) return null;
     if (!input.multi_select && picked.length > 1) return null;
     return { selected: picked, text: typed };
@@ -91,7 +93,14 @@
           + '</span></button>'
         ).join('') + '</div>';
       }
-      if (inp.allow_other !== false || !opts.length) {
+      if (inp.secret) {
+        // A password or key: hidden while typed, sent once, never shown again.
+        const field = inp.secret.multiline
+          ? '<textarea class="ask-input ask-secret" rows="4" maxlength="20000" spellcheck="false" autocomplete="off" placeholder="Paste the private key…" aria-label="Private key"></textarea>'
+          : '<input class="ask-input ask-secret" type="password" maxlength="1000" autocomplete="off" placeholder="Type it here…" aria-label="Password">';
+        html += `<form class="ask-own${inp.secret.multiline ? ' ask-own-tall' : ''}">${field}<button type="submit" class="ask-send">Save</button></form>`
+          + '<div class="ask-secret-note">Saved encrypted. aanya uses it to connect and never sees or repeats it.</div>';
+      } else if (inp.allow_other !== false || !opts.length) {
         const ph = opts.length ? 'Or type your own answer…' : 'Type your answer…';
         html += `<form class="ask-own"><input class="ask-input" type="text" maxlength="1000" placeholder="${ph}" aria-label="${ph}">`
           + `<button type="submit" class="ask-send">${inp.multi_select && opts.length ? 'Send' : 'Reply'}</button></form>`;

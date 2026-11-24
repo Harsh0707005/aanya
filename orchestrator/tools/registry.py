@@ -313,6 +313,15 @@ def _execute_routed(name: str, arguments: dict, cancel_event, info: dict, _depth
         raw_where = call_args.pop("where", None)
         if raw_where is not None and str(raw_where).strip():
             where = str(raw_where).strip().lower()
+    # `device` names one of the person's connected machines. It is a routing
+    # choice like `where`, added to every device-purposed tool's schema
+    # (Tool.schema), so it is taken out here unless the tool declares its own.
+    route_args = call_args
+    own_props = (tool.parameters or {}).get("properties") if isinstance(tool.parameters, dict) else None
+    if runs_on != "server" and "device" not in (own_props or {}):
+        target = call_args.pop("device", None)
+        if target is not None and str(target).strip():
+            route_args = {**call_args, "device": str(target).strip()}
     info["runs_on"] = runs_on
     info["where"] = where
     info["args"] = call_args
@@ -320,7 +329,7 @@ def _execute_routed(name: str, arguments: dict, cancel_event, info: dict, _depth
         from .. import device_routing
 
         route = device_routing.plan_route(
-            tool, where=where, arguments=call_args
+            tool, where=where, arguments=route_args
         )
         info["route"] = route
         if route.mode == "refuse":

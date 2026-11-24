@@ -65,6 +65,10 @@ _PLATFORM = {
     "workspace_shell",
     # bring a file over from / write a file onto the person's own computer
     "fetch_from_device", "save_to_device",
+    # the person's own servers: rows, notes and secrets are per user; SSH goes
+    # out from this server and may not target it or its private network
+    # (machines.host_refusal)
+    "machines", "remote_shell",
     # read-only shared know-how (orchestrator/global_memory), the same for everyone
     "global_knowledge",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped

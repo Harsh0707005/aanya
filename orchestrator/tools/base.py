@@ -2,6 +2,15 @@ from dataclasses import dataclass
 from typing import Callable
 
 
+DEVICE_PARAM = {
+    "type": "string",
+    "description": (
+        "Which connected machine to run this on, by name (see the connected devices list). "
+        "Leave out for the computer the person is using."
+    ),
+}
+
+
 @dataclass
 class Tool:
     name: str
@@ -83,8 +92,16 @@ class Tool:
     def schema(self) -> dict:
         """Canonical, provider-agnostic shape. Each adapter converts this to
         its own API's tool format."""
+        params = self.parameters
+        if self.runs_on in ("device", "either") and isinstance(params, dict):
+            props = params.get("properties")
+            if isinstance(props, dict) and "device" not in props:
+                # Every tool that can run on a person's machine can be pointed
+                # at one of them by name. The registry takes `device` out
+                # before the handler runs (tools/registry.py).
+                params = {**params, "properties": {**props, "device": DEVICE_PARAM}}
         return {
             "name": self.name,
             "description": self.description,
-            "parameters": self.parameters,
+            "parameters": params,
         }

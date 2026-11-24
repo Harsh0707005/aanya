@@ -84,7 +84,7 @@ async function* parseSse(body) {
  * @param {typeof fetch} [opts.fetchImpl]
  * @param {(frame: object) => void} opts.onEvent
  */
-async function streamAsk({ url, token, body, signal, fetchImpl, onEvent }) {
+async function streamAsk({ url, token, body, signal, fetchImpl, onEvent, deviceId }) {
   const doFetch = fetchImpl || globalThis.fetch;
   let res;
   try {
@@ -94,6 +94,9 @@ async function streamAsk({ url, token, body, signal, fetchImpl, onEvent }) {
         Accept: 'text/event-stream',
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        // Which of the person's computers is asking, so "on my computer"
+        // means this one when several are connected.
+        ...(deviceId ? { 'X-Aanya-Device': String(deviceId) } : {}),
       },
       body: JSON.stringify(body),
       signal,

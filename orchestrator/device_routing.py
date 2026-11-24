@@ -171,24 +171,61 @@ def _uid(user_id: Any = None) -> str:
     return str(user_scope.effective_user_id())
 
 
+def _match_device(live: list[DeviceInfo], needle: str) -> DeviceInfo | None:
+    """A live device by id or name: exact first, then a unique partial match
+    (people say "the windows laptop", not the hostname)."""
+    lowered = (needle or "").strip().lower()
+    if not lowered:
+        return None
+    for info in live:
+        if info.device_id.lower() == lowered or info.name.lower() == lowered:
+            return info
+    loose = [
+        d for d in live
+        if lowered in d.name.lower() or d.name.lower() in lowered
+        or lowered in (d.platform or "").lower()
+        or (lowered in {"windows", "pc"} and (d.platform or "").lower().startswith("win"))
+        or (lowered in {"mac", "macbook"} and (d.platform or "").lower() == "darwin")
+    ]
+    return loose[0] if len(loose) == 1 else None
+
+
+def _is_server_kind(device: object) -> bool:
+    return (getattr(device, "kind", "") or "").strip().lower() == "server"
+
+
 def _pick_device(live: list[DeviceInfo], arguments: dict | None) -> DeviceInfo:
-    """Default to the first live device; honour an explicit `device` name/id
-    in the tool arguments when present."""
+    """Which device a call goes to when several are connected.
+
+    A named device (`device` in the arguments) wins. Otherwise: the computer
+    the request came from (origin_device), else the person's first computer.
+    A machine running aanya's agent (kind "server") is never the default: it
+    is used only when named."""
     if not live:
         raise ValueError("no live devices")
     needle = ""
     if arguments:
         needle = str(arguments.get("device") or "").strip()
-    if not needle:
-        return live[0]
-    lowered = needle.lower()
-    for info in live:
-        if info.device_id.lower() == lowered or info.name.lower() == lowered:
-            return info
-    # Unknown name — still route to the first live device rather than
-    # refusing; the bridge call will either work or surface a clear error.
-    # (device_remote itself does stricter matching for its own action='run'.)
-    return live[0]
+    if needle:
+        named = _match_device(live, needle)
+        if named is not None:
+            return named
+    try:
+        from . import origin_device
+
+        origin = (origin_device.current() or "").lower()
+    except Exception:
+        origin = ""
+    if origin:
+        for info in live:
+            if info.device_id.lower() == origin:
+                return info
+    personal = [d for d in live if not _is_server_kind(d)]
+    return (personal or live)[0]
+
+
+def _device_names(live: list[DeviceInfo]) -> str:
+    return ", ".join(f"'{d.name}'" for d in live) or "(none)"
 
 
 def device_can_carry(device: DeviceInfo | object, tool: Tool | object) -> bool:
@@ -292,6 +329,28 @@ def plan_route(
                 ),
             )
 
+    # 2c. A machine was NAMED (`device=`). That is honoured wherever the brain
+    #     runs: the named machine if it is connected and can carry the tool,
+    #     otherwise a refusal that lists what is connected. Never a silent
+    #     fall back to some other machine.
+    needle = str((arguments or {}).get("device") or "").strip()
+    if needle and runs_on != SERVER:
+        live_named = registry.list_live(_uid(user_id))
+        named_dev = _match_device(live_named, needle)
+        if named_dev is None:
+            return Route(
+                mode="refuse",
+                message=(
+                    f"error: no connected machine is called '{needle}'. Connected right now: "
+                    f"{_device_names(live_named)}. Nothing was run. Use one of those names, or leave "
+                    "`device` out for the computer the person is using. A server that is not listed "
+                    "is reached with remote_shell instead (see machines(action='list'))."
+                ),
+            )
+        if not device_can_carry(named_dev, tool):
+            return Route(mode="refuse", message=_capability_refusal(tool, named_dev))
+        return Route(mode="device", device=named_dev)
+
     # 3. Brain IS the Mac — nothing to route. Keeps local-mode aanya
     #    byte-identical: no bridge, no refusal, handlers run as today.
     if not brain_is_remote():
@@ -304,15 +363,24 @@ def plan_route(
         or where == "device"
     )
     if wants_device:
-        live = registry.list_live(_uid(user_id))
+        # Unnamed calls only ever go to the person's own computers. A machine
+        # running aanya's agent is used when it is named (2c above).
+        everything = registry.list_live(_uid(user_id))
+        live = [d for d in everything if not _is_server_kind(d)]
         if not live:
+            servers_note = ""
+            if everything:
+                servers_note = (
+                    f" Connected servers: {_device_names(everything)}; to run this on one of them, "
+                    "pass device='<name>'."
+                )
             # Forced-to-device OR Mac-only tool → loud refuse. An EITHER tool
             # with where=auto and no Mac connected falls back to local so
             # server-only operation keeps working exactly as today.
             if where == "device" or runs_on == DEVICE:
                 return Route(
                     mode="refuse",
-                    message=_NO_DEVICE_REFUSAL.format(tool=tool.name),
+                    message=_NO_DEVICE_REFUSAL.format(tool=tool.name) + servers_note,
                 )
             # EITHER with no Mac connected falls back to the server — right on
             # the owner's own box, WRONG on a shared production server, where
@@ -322,45 +390,26 @@ def plan_route(
             if _policy.must_not_fall_back_to_server(tool):
                 return Route(
                     mode="refuse",
-                    message=_NO_DEVICE_REFUSAL.format(tool=tool.name),
+                    message=_NO_DEVICE_REFUSAL.format(tool=tool.name) + servers_note,
                 )
             return Route(mode="local")
         # Prefer a device that can actually CARRY this tool. A user can have
-        # more than one link live at once — e.g. an older build of the app
-        # (three shell capabilities) alongside a newer one — and picking by
-        # connection order alone would refuse a tool the newer device could
-        # have run. Only when NO live device can carry it do we refuse, and
-        # then the refusal names the device we would have used.
-        # An explicitly named device is honoured: if the caller asked for THAT
-        # Mac and it cannot carry the tool, refuse naming it rather than
-        # silently running on a different one.
-        needle = str((arguments or {}).get("device") or "").strip().lower()
-        named = next(
-            (
-                d
-                for d in live
-                if needle
-                and (d.device_id.lower() == needle or d.name.lower() == needle)
-            ),
-            None,
-        )
-        if named is not None and not device_can_carry(named, tool):
-            return Route(
-                mode="refuse",
-                message=_capability_refusal(tool, named),
-            )
+        # more than one link live at once — two computers, or an older build
+        # of the app alongside a newer one — and picking by connection order
+        # alone would refuse a tool another device could have run. Only when
+        # NO live computer can carry it do we refuse, naming the device we
+        # would have used.
         capable = [d for d in live if device_can_carry(d, tool)]
-        candidates = [named] if named is not None else capable
-        if not candidates:
-            # Mac capability none of the connected devices carry yet (screen,
+        if not capable:
+            # Capability none of the connected computers carry yet (screen,
             # desktop AX, local Contacts/WhatsApp/Teams DBs, … — or an older
             # client that simply didn't advertise this tool). Refuse loudly —
             # NEVER silently run it on the server.
             return Route(
                 mode="refuse",
-                message=_capability_refusal(tool, _pick_device(live, arguments)),
+                message=_capability_refusal(tool, _pick_device(live, None)),
             )
-        return Route(mode="device", device=_pick_device(candidates, arguments))
+        return Route(mode="device", device=_pick_device(capable, None))
 
     # 5. Otherwise local.
     return Route(mode="local")
@@ -437,6 +486,8 @@ def _post_bridge_run(
 
 def _device_header(device: DeviceInfo) -> str:
     plat = (device.platform or "").strip() or "unknown"
+    if _is_server_kind(device):
+        return f"[ran on {device.name} (server, {plat})]"
     return (
         f"[ran on {device.name} (your Mac, {plat}) — not on the server]"
     )
@@ -696,15 +747,51 @@ def device_prompt_block(user_id=None) -> str:
     actually USES the connected Mac. Returns "" (byte-identical to today)
     when the brain is local — no DB, no network, just a registry read.
     """
-    if not brain_is_remote():
-        return ""
     uid = _uid(user_id)
-    live = registry.list_live(uid)
+    if not brain_is_remote():
+        # The brain is the person's own computer. Only worth a line when a
+        # machine running aanya's agent is connected to it.
+        servers = [d for d in registry.list_live(uid) if _is_server_kind(d)]
+        if not servers:
+            return ""
+        names = "\n".join(f"- {d.name} (server, {d.platform or 'unknown'})" for d in servers)
+        return (
+            "Machines connected through aanya's agent (pass device='<name>' on run_shell, terminal, "
+            "fetch_from_device, save_to_device or the screen tools to use one; remote_shell(machine=<name>) "
+            "keeps one shell open there):\n" + names
+        )
+    everything = registry.list_live(uid)
+    live = [d for d in everything if not _is_server_kind(d)]
+    servers = [d for d in everything if _is_server_kind(d)]
+    try:
+        from . import origin_device as _origin
+
+        origin_id = (_origin.current() or "").lower()
+    except Exception:
+        origin_id = ""
+    servers_block = ""
+    if servers:
+        servers_block = (
+            "\nServers connected through aanya's agent (used ONLY when you name one: pass "
+            "device='<name>' on run_shell, terminal, fetch_from_device, save_to_device or, where "
+            "listed, the screen tools; remote_shell(machine=<name>) keeps one shell open there):\n"
+            + "\n".join(
+                f"- {d.name} ({d.platform or 'unknown'}; reachable: {', '.join(d.capabilities or ())})"
+                for d in servers
+            )
+        )
+    if not live and servers:
+        return (
+            "The user's own computer is NOT connected this turn, so nothing can run on it."
+            + servers_block
+        )
     if live:
         lines = []
         reachable: set[str] = set()
         for d in live:
             plat = f", {d.platform}" if d.platform else ""
+            if origin_id and d.device_id.lower() == origin_id and len(live) > 1:
+                plat += "; THIS request came from here"
             caps = tuple(d.capabilities or ())
             if caps:
                 cap_s = ", ".join(caps)
@@ -761,6 +848,15 @@ def device_prompt_block(user_id=None) -> str:
                 "started on the first browser call — use them for any website work "
                 "rather than driving the person's own browser with desktop_control."
             )
+        several_note = ""
+        if len(live) > 1:
+            several_note = (
+                " SEVERAL COMPUTERS are connected. A call with no `device` goes to the one the "
+                "request came from. To use another, pass device='<its name>' (any routed tool takes "
+                "it). Moving a file between two of them is two steps: fetch_from_device(path, "
+                "device=<source>) brings it into your working folder, then save_to_device(path, "
+                "device=<destination>) writes it there."
+            )
         return (
             "Connected device(s) — you are running on the SERVER. The user's "
             "own computer is a SEPARATE machine and is currently CONNECTED:\n"
@@ -775,7 +871,7 @@ def device_prompt_block(user_id=None) -> str:
             "device_remote(action='run', command=...)); never assume it "
             "happened locally on the server. Device-purposed tools still NOT "
             f"reachable from here: {out_s} — say so instead of pretending."
-            f"{win_note}"
+            f"{win_note}{several_note}{servers_block}"
         )
     return (
         "The user's Mac is NOT connected this turn (no aanya desktop app "

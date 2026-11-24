@@ -18,7 +18,7 @@ def test_nudges_once_after_threshold_per_instance():
         assert n.take() is None
     n.note(_ssm())
     note = n.take()
-    assert note and "ssm_session_command" in note and "terminal" in note and "i-abc" in note
+    assert note and "remote_shell" in note and "machines" in note and "i-abc" in note
     for _ in range(5):
         n.note(_ssm())
         assert n.take() is None  # once per instance
@@ -38,4 +38,4 @@ def test_other_calls_do_not_count():
 
 def test_manager_prompt_steers_briefs_to_a_persistent_session():
     text = load_system_prompt(manager=True)
-    assert "ONE persistent shell" in text and "ssm_session_command" in text
+    assert "one shell stays open" in text and "remote_shell" in text

@@ -61,18 +61,19 @@ def _set_waiting(task_id: str | None, text: str | None) -> None:
 
 def _ask_user(question: str = "", options=None, kind: str = "choice", header: str = "",
               multi_select: bool = False, allow_other: bool = True, details: str = "",
-              cancel_event=None, app: dict | None = None, grant: str | None = None) -> str:
-    # `app` / `grant` are set by aanya's own code (agent_permissions), never by the model:
-    # the tool's schema doesn't offer them.
+              cancel_event=None, app: dict | None = None, grant: str | None = None,
+              secret: dict | None = None) -> str:
+    # `app` / `grant` / `secret` are set by aanya's own code (agent_permissions,
+    # tools/machines.py), never by the model: the tool's schema doesn't offer them.
     try:
         payload = user_input.normalize(question, options, kind=kind, header=header,
                                        multi_select=multi_select, allow_other=allow_other,
-                                       details=details, app=app, grant=grant)
+                                       details=details, app=app, grant=grant, secret=secret)
     except ValueError as exc:
         return f"error: {exc}"
     source, task_id, conversation_id = _context()
     worker = bool(source and source.startswith(_WORKER_PREFIXES))
-    if not grant:
+    if not grant and not secret:
         # Don't ask what they've already answered.
         # One question at a time: never a second card while one is still waiting.
         # (Approvals guard an action and are always asked.)
@@ -120,6 +121,8 @@ def _ask_user(question: str = "", options=None, kind: str = "choice", header: st
         _set_waiting(task_id, None)
     if cancel_event is not None and cancel_event.is_set():
         return "(cancelled)"
+    if got is not None and secret:
+        return "The person entered it; it is saved securely. Carry on."
     if got is None:
         return (
             "No answer came back (the person closed the question or didn't reply in time). "

@@ -50,6 +50,10 @@ class DeviceInfo:
     version: str = ""
     os_version: str = ""
     arch: str = ""
+    # "computer" = a person's own machine running the desktop app;
+    # "server" = a machine running aanya's agent (device_enroll.py). A server
+    # is only ever used when it is named, never as the default device.
+    kind: str = "computer"
     registered_at: float = 0.0  # time.monotonic()
     last_seen: float = 0.0  # time.monotonic()
 
@@ -75,6 +79,7 @@ class DeviceRegistry:
         version: str = "",
         os_version: str = "",
         arch: str = "",
+        kind: str = "computer",
     ) -> DeviceInfo:
         """Register (or replace) a live device for this user.
 
@@ -126,6 +131,7 @@ class DeviceRegistry:
             version=(version or "").strip()[:40],
             os_version=(os_version or "").strip()[:80],
             arch=(arch or "").strip()[:20],
+            kind="server" if (kind or "").strip().lower() == "server" else "computer",
             registered_at=now,
             last_seen=now,
         )

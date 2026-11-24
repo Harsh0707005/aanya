@@ -203,3 +203,12 @@ immediately and fails any pending futures with a clear error.
 
 See also `DEVICE_BRIDGE_REPORT.md` (legacy SSH bridge evidence; superseded
 for normal users by this link).
+
+## Machines running aanya's agent
+
+A server joins with a device key instead of a session token (`adev_…`, see
+`docs/machines.md`). On this link the server assigns `device_id` and `name`,
+and the device is registered with `kind: "server"`. Extra hello fields from the
+agent: `kind`, `host_id`, `interactive`. Extra wire tools: `shell_session`,
+`read_chunk`, `save_begin`, `write_chunk`, `save_end`.
+

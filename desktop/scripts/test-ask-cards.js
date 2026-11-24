@@ -14,4 +14,8 @@ assert.strictEqual(resolvedLine({ status: 'answered', answer: 'Work' }), 'You an
 assert.match(resolvedLine({ status: 'superseded' }), /moved on/);
 assert.match(resolvedLine({ status: 'expired' }), /timed out/);
 assert.strictEqual(resolvedLine({ status: 'pending' }), '');
+// a password / key card: the answer is never echoed back, a key keeps its line breaks
+assert.strictEqual(resolvedLine({ status: 'answered', answer: '(saved securely)', secret: { multiline: false } }), 'Saved securely.');
+assert.deepStrictEqual(answerBody({ options: [], secret: { multiline: true } }, [], '\n-----BEGIN KEY-----\nabc\n-----END KEY-----\n'),
+  { selected: [], text: '-----BEGIN KEY-----\nabc\n-----END KEY-----' });
 console.log('test-ask-cards: all passed');

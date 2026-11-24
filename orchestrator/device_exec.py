@@ -661,6 +661,54 @@ def _human_size(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
+_CHUNK_BYTES = 3 * 1024 * 1024
+
+
+def _pull_chunks(device, remote_path: str, dest: Path, size: int) -> str | None:
+    """Copy a file off an agent machine piece by piece. Returns an error or None."""
+    offset = 0
+    with open(dest, "wb") as fh:
+        while True:
+            payload, err = _call(device, "read_chunk",
+                                 {"path": remote_path, "offset": offset, "length": _CHUNK_BYTES}, 120.0)
+            if err:
+                break
+            data = base64.b64decode(str(payload.get("b64") or ""), validate=False)
+            fh.write(data)
+            offset += len(data)
+            if payload.get("eof") or not data:
+                return None
+            if size and offset > size + _CHUNK_BYTES:
+                err = "error: the file kept growing while it was being copied."
+                break
+    try:
+        dest.unlink()
+    except OSError:
+        pass
+    return err
+
+
+def _push_chunks(device, src: Path, filename: str, destination: str) -> tuple[str, str | None]:
+    """Write a workspace file onto an agent machine piece by piece."""
+    payload, err = _call(device, "save_begin", {"filename": filename, "destination": destination}, 60.0)
+    if err:
+        return "", err
+    target = str(payload.get("path") or "")
+    with open(src, "rb") as fh:
+        while True:
+            data = fh.read(_CHUNK_BYTES)
+            if not data:
+                break
+            _, err = _call(device, "write_chunk",
+                           {"path": target, "b64": base64.b64encode(data).decode()}, 120.0)
+            if err:
+                return "", err
+    payload, err = _call(device, "save_end", {"path": target}, 60.0)
+    if err:
+        return "", err
+    return str(payload.get("saved_path") or target), None
+
+
 @_never_raise
 def execute_fetch_from_device(device, args: dict) -> str:
     from . import attachments, user_workspace
@@ -693,13 +741,19 @@ def execute_fetch_from_device(device, args: dict) -> str:
                 import shutil
 
                 shutil.copyfile(src, dest)
+        elif payload.get("chunked"):
+            # A machine running aanya's agent has no upload route: a large
+            # file comes over the link in pieces.
+            err = _pull_chunks(device, str(payload.get("path") or path), dest, int(payload.get("size") or 0))
+            if err:
+                return err
         else:
             return f"error: the device returned no file data for {path!r}: {_clip(json.dumps(payload))}"
     except (binascii.Error, OSError) as exc:
         return f"error: could not store the fetched file: {exc}"
     size = dest.stat().st_size
     return (
-        f"Fetched {name} ({_human_size(size)}) from the person's computer into your working folder: "
+        f"Fetched {name} ({_human_size(size)}) from {getattr(device, 'name', None) or 'the device'} into your working folder: "
         f"{dest}. Work on that copy (coding agents and file tools see it there); the original on "
         "their computer is untouched. When you are done, send_file attaches the result to the chat "
         "and save_to_device writes it back onto their computer."
@@ -723,6 +777,14 @@ def execute_save_to_device(device, args: dict) -> str:
     except outbound_files.OutboundFileError as exc:
         return f"error: {exc}"
     destination = str((args or {}).get("destination") or "").strip()
+    if "write_chunk" in tuple(getattr(device, "capabilities", ()) or ()):
+        saved, err = _push_chunks(device, src, meta["filename"], destination)
+        if err:
+            return err + " (The file is still attached to this chat message.)"
+        return (
+            f"Saved {meta['filename']} ({_human_size(meta['size'])}) on {getattr(device, 'name', 'the machine')} "
+            f"at {saved}, and attached it to this message as well."
+        )
     payload, err = _call(
         device, "save_file",
         {"file_id": meta["id"], "filename": meta["filename"], "size": meta["size"], "destination": destination},

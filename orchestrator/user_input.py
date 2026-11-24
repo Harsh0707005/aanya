@@ -104,7 +104,8 @@ def _connect():
 
 def normalize(question: str, options=None, *, kind: str = "choice", header: str = "",
               multi_select: bool = False, allow_other: bool = True,
-              details: str = "", app: dict | None = None, grant: str | None = None) -> dict:
+              details: str = "", app: dict | None = None, grant: str | None = None,
+              secret: dict | None = None) -> dict:
     """The card's payload, validated. Raises ValueError with a message the
     model can act on."""
     question = (question or "").strip()
@@ -140,6 +141,12 @@ def normalize(question: str, options=None, *, kind: str = "choice", header: str 
     if grant:
         # Answering with the first option records this permission (agent_permissions).
         extra["grant"] = str(grant)[:40]
+    if isinstance(secret, dict) and secret.get("store"):
+        # A password or key. What the person types goes straight to the store
+        # named here (see answer()); it is never saved with the question, never
+        # shown again and never reaches the model. Set by aanya's own code only.
+        kind, opts, multi_select, allow_other = "text", [], False, True
+        extra["secret"] = {"store": str(secret["store"])[:120], "multiline": bool(secret.get("multiline"))}
     return {
         **extra,
         "question": question[:600],
@@ -219,6 +226,8 @@ def public_row(row: dict) -> dict:
         "created_at": _iso(row.get("created_at")),
         **payload,
     }
+    if out.get("secret"):
+        out["secret"] = {"multiline": bool((payload.get("secret") or {}).get("multiline"))}
     return out
 
 
@@ -416,6 +425,14 @@ def answer(request_id: str, selected: list[str] | None = None, text: str = "") -
     if not chosen and not text:
         raise ValueError("choose an option or type an answer")
     words = format_answer(payload, chosen, text)
+    if payload.get("secret"):
+        if not text:
+            raise ValueError("type it in the box")
+        try:
+            _store_secret(str(payload["secret"].get("store") or ""), text)
+        except Exception as exc:
+            raise ValueError(f"that could not be saved ({type(exc).__name__}); try again") from None
+        words, text = "(saved securely)", ""
     if payload.get("grant") and chosen and payload.get("options") and chosen[0] == payload["options"][0]["label"]:
         try:
             from . import agent_permissions
@@ -432,6 +449,18 @@ def answer(request_id: str, selected: list[str] | None = None, text: str = "") -
         return {"ok": True, "mode": "resumed", "message": words}
     q = payload.get("question", "")
     return {"ok": True, "mode": "message", "message": f"{words}" if not q else f"{words}\n\n(Answer to: {q})"}
+
+
+def _store_secret(store: str, value: str) -> None:
+    """Where a secret answer goes. `store` is "<kind>:<id>", written by the
+    code that asked. Only machine SSH secrets exist today."""
+    kind, _, ident = store.partition(":")
+    if kind == "machine" and ident.isdigit():
+        from . import machines
+
+        machines.put_secret(int(ident), value)
+        return
+    raise LookupError(f"unknown secret store {kind!r}")
 
 
 def dismiss(request_id: str) -> bool:
