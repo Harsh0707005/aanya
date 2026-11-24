@@ -7,6 +7,7 @@
       "kind": "improvement",
       "notes": [
         "while aanya works on something in the background she now tells you how it is going every few minutes, under the message that started it: what is done, what she is on now, and what is left",
+        "bringing memory over: when aanya is getting your export herself and needs you (to sign in, enter a code, or fetch the emailed link), she now stops and says so in Memory, with buttons to try again, open her browser or upload the file yourself",
         "for a batch of similar things (several resumes, a set of slides, a long report) she makes one first and checks it is what you want before doing the rest"
       ],
       "walkthrough": "none"

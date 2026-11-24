@@ -45,7 +45,7 @@
     other: { name: 'Another assistant', line: 'Gemini, Copilot, Perplexity, or anything else. One prompt gets it all.' },
   };
 
-  var state = { opts: {}, view: 'home', open: false, imports: [], loaded: false, timer: null, seen: {},
+  var state = { opts: {}, view: 'home', open: false, imports: [], loaded: false, timer: null, seen: {}, replaceId: null,
     sending: false, error: '', prompt: '', draft: '', label: '', tick: 0, confirm: null };
   var els = {};
 
@@ -65,6 +65,16 @@
     return fallback;
   }
   function isActive(i) { return i.status === 'processing' || i.status === 'waiting'; }
+  function needsYou(i) { return i.status === 'needs_you'; }
+  // What the person can do when she is stuck: let her try again, open her
+  // browser to sign in, or just upload the file themselves.
+  function needsYouActions(i, small) {
+    var cls = 'mm-btn' + (small ? ' mm-btn-small' : ' mm-btn-small');
+    var home = (SOURCES[i.source] || {}).home;
+    return (i.can_fetch_again ? '<button type="button" class="' + cls + ' mm-btn-go" data-mi="fetch-again" data-id="' + i.id + '">Try again</button>' : '') +
+      (home ? '<button type="button" class="' + cls + '" data-mi="her-browser" data-url="' + esc(home) + '">Open aanya’s browser</button>' : '') +
+      '<button type="button" class="' + cls + '" data-mi="upload-instead" data-id="' + i.id + '" data-source="' + esc(i.source) + '">Upload it myself</button>';
+  }
   function size(n) {
     if (!(n > 0)) return '';
     return n > 1048576 ? (n / 1048576).toFixed(n > 104857600 ? 0 : 1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
@@ -72,7 +82,8 @@
 
   // ── what one import looks like in words ──────────────────────────────
   function statusLine(i) {
-    if (i.status === 'waiting') return 'aanya is asking ' + i.name + ' for your export. The link comes by email, so this can take a while.';
+    if (i.status === 'waiting') return 'aanya is asking ' + i.name + ' for your export in her browser. If she needs you, she will say so here.';
+    if (i.status === 'needs_you') return i.message || 'aanya needs you to finish this.';
     if (i.status === 'processing') {
       if (i.stage === 'queued' || i.stage === 'reading' || !i.parts_total) return 'Reading your ' + (i.kind === 'text' ? 'notes' : 'export') + '…';
       return i.saved + (i.saved === 1 ? ' thing' : ' things') + ' learned so far' +
@@ -105,10 +116,17 @@
   function renderStrip() {
     var host = state.opts.strip;
     if (!host) return;
-    var live = state.imports.filter(isActive);
+    var live = state.imports.filter(function (i) { return isActive(i) || needsYou(i); });
     if (!live.length) { host.innerHTML = ''; host.hidden = true; return; }
     host.hidden = false;
     host.innerHTML = live.map(function (i) {
+      if (needsYou(i)) {
+        return '<div class="mi-strip mi-strip-ask">' +
+          '<span class="mi-logo mi-logo-s">' + (LOGO[i.source] || LOGO.other) + '</span>' +
+          '<div class="mi-strip-main"><div class="mi-strip-top"><b>aanya needs you to bring your ' + esc(i.name) + ' memory over</b></div>' +
+          '<div class="mi-ask-text">' + esc(statusLine(i)) + '</div>' +
+          '<div class="mi-btnrow">' + needsYouActions(i, true) + '</div></div></div>';
+      }
       return '<div class="mi-strip" data-mi="open">' +
         '<span class="mi-logo mi-logo-s">' + (LOGO[i.source] || LOGO.other) + '</span>' +
         '<div class="mi-strip-main"><div class="mi-strip-top"><b>' + (i.status === 'waiting' ? 'Getting your ' + esc(i.name) + ' export' : 'Learning from ' + esc(i.name)) +
@@ -175,6 +193,14 @@
       actions += '<button type="button" class="mm-linkbtn" data-mi="' + (i.status === 'done' && i.saved > 0 ? 'ask-remove' : 'remove') + '" data-id="' + i.id + '">' +
         (isActive(i) ? 'Stop' : 'Remove') + '</button>';
     }
+    if (needsYou(i)) {
+      return '<li class="mi-row is-needs_you">' +
+        '<span class="mi-logo mi-logo-s">' + (LOGO[i.source] || LOGO.other) + '</span>' +
+        '<div class="mi-row-main"><div class="mi-row-name">' + esc(i.name) + '<span class="mi-pill">Needs you</span></div>' +
+        '<div class="mi-row-status">' + esc(statusLine(i)) + '</div>' +
+        '<div class="mi-btnrow">' + needsYouActions(i) + '</div></div>' +
+        '<div class="mi-row-actions"><button type="button" class="mm-linkbtn" data-mi="remove" data-id="' + i.id + '">Remove</button></div></li>';
+    }
     return '<li class="mi-row is-' + esc(i.status) + '">' +
       '<span class="mi-logo mi-logo-s">' + (LOGO[i.source] || LOGO.other) + '</span>' +
       '<div class="mi-row-main"><div class="mi-row-name">' + esc(i.name) +
@@ -192,7 +218,7 @@
         '<span class="mi-card-line">' + esc(s.line) + '</span></button>';
     }).join('');
     var list = state.imports.length
-      ? '<h3 class="mi-h3">' + (state.imports.some(isActive) ? 'In progress and earlier' : 'Earlier') + '</h3><ul class="mi-rows">' + state.imports.map(importRow).join('') + '</ul>'
+      ? '<h3 class="mi-h3">' + (state.imports.some(needsYou) ? 'Waiting on you' : state.imports.some(isActive) ? 'In progress and earlier' : 'Earlier') + '</h3><ul class="mi-rows">' + state.imports.map(importRow).join('') + '</ul>'
       : '';
     return head('Bring your memory over', 'Used another assistant before? aanya can read what it knows about you and start from there, instead of from zero.') +
       '<div class="mi-cards">' + cards + '</div>' +
@@ -251,6 +277,7 @@
   function show(view) {
     state.view = SOURCES[view] ? view : 'home';
     state.error = ''; state.confirm = null;
+    if (state.view === 'home') state.replaceId = null;
     if (state.view === 'other' && !state.prompt) {
       api('GET', '/memory/imports/prompt').then(function (d) { state.prompt = (d && d.prompt) || ''; if (state.view === 'other') render(); }).catch(function () {});
     }
@@ -263,7 +290,12 @@
     var source = state.view === 'home' ? 'other' : state.view;
     state.sending = name || 'your file'; state.error = ''; render();
     window.aanya.memoryImportUpload({ path: path, source: source, label: source === 'other' ? state.label.trim() : '' })
-      .then(function () { state.sending = false; state.draft = ''; state.view = 'home'; return refresh(); })
+      .then(function () {
+        state.sending = false; state.draft = ''; state.view = 'home';
+        var old = state.replaceId; state.replaceId = null;
+        if (old) { delete state.seen[old]; return api('DELETE', '/memory/imports/' + old).catch(function () {}).then(refresh); }
+        return refresh();
+      })
       .catch(function (err) { state.sending = false; state.error = plain(err, 'Couldn’t send that file. Please try again.'); render(); });
   }
 
@@ -292,6 +324,14 @@
         .then(function () { state.sending = false; state.draft = ''; state.view = 'home'; return refresh(); })
         .catch(function (err) { state.sending = false; state.error = plain(err, 'Couldn’t send that. Please try again.'); render(); });
     } else if (act === 'retry') api('POST', '/memory/imports/' + id + '/retry').then(refresh).catch(fail('Couldn’t start that again.'));
+    else if (act === 'fetch-again') {
+      t.disabled = true;
+      api('POST', '/memory/imports/' + id + '/fetch').then(refresh).catch(function (err) { fail('Couldn’t start that again.')(err); refresh(); });
+    } else if (act === 'upload-instead') {
+      // Their own upload replaces the stuck fetch once it has gone through.
+      state.replaceId = id;
+      if (!state.open) open(t.getAttribute('data-source')); else show(t.getAttribute('data-source'));
+    }
     else if (act === 'ask-remove') { state.confirm = id; render(); }
     else if (act === 'cancel-confirm') { state.confirm = null; render(); }
     else if (act === 'remove' || act === 'forget') {
@@ -325,6 +365,10 @@
       var was = state.seen[i.id];
       state.seen[i.id] = i.status;
       if (!state.loaded || !was || was === i.status || isActive(i)) return;
+      if (needsYou(i)) {
+        toast('aanya needs you to finish bringing your ' + i.name + ' memory over.', { label: 'See what', run: function () { if (state.opts.onOpen) state.opts.onOpen(); open('home'); } });
+        return;
+      }
       if (i.status === 'done') {
         toast(i.saved > 0 ? 'aanya finished learning from ' + i.name + ': ' + i.saved + (i.saved === 1 ? ' thing' : ' things') + ' added to Memory.'
           : 'aanya finished reading your ' + i.name + ' history. Nothing new to add.',

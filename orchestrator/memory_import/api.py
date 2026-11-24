@@ -44,6 +44,12 @@ def public(row: dict) -> dict:
     if store.is_orphaned(row):
         out["status"], out["stage"], out["error"] = "failed", "", store.INTERRUPTED
     out["can_retry"] = out["status"] == "failed" and process.upload_path(row["id"]) is not None
+    # needs_you: the fetch in her browser hit something only the person can do.
+    # `message` is the one sentence to show them; they can let her try again.
+    out["message"] = row.get("error") if out["status"] == process.NEEDS_YOU else None
+    if out["status"] == process.NEEDS_YOU:
+        out["error"] = None
+    out["can_fetch_again"] = out["status"] == process.NEEDS_YOU and row.get("source") in ("chatgpt", "claude")
     return out
 
 
@@ -59,7 +65,7 @@ class BrowserBody(BaseModel):
 
 @router.get("/memory/imports")
 def list_imports(limit: int = 30) -> dict:
-    rows = [public(r) for r in store.list_imports(limit)]
+    rows = [public(process.reap_waiting(r)) for r in store.list_imports(limit)]
     return {"imports": rows, "active": sum(1 for r in rows if r["status"] in store.ACTIVE)}
 
 
@@ -73,7 +79,7 @@ def get_import(import_id: int) -> dict:
     row = store.get(import_id)
     if row is None:
         raise HTTPException(status_code=404, detail="no such import")
-    return public(row)
+    return public(process.reap_waiting(row))
 
 
 @router.post("/memory/imports")
@@ -131,15 +137,27 @@ def browser_import(body: BrowserBody) -> dict:
     for r in store.list_imports(30):
         if r["source"] == src and r["status"] == "waiting":
             return public(r)
+        if r["source"] == src and r["status"] == process.NEEDS_YOU:
+            process.start_fetch(r["id"], src)          # same import, another go
+            return public(store.get(r["id"]))
     import_id = store.create(src, kind="browser", status="waiting", stage="asking")
     if import_id is None:
         raise HTTPException(status_code=503, detail="memory imports are unavailable right now (database not reachable)")
-    from ..tasks import runner
-    from .browser_brief import brief
+    process.start_fetch(import_id, src)
+    return public(store.get(import_id))
 
-    name = store.SOURCES[src]
-    task = runner.dispatch(title=f"Get your {name} export", request=brief(src, import_id), voice=False)
-    store.update(import_id, task_id=str(getattr(task, "id", "") or ""))
+
+@router.post("/memory/imports/{import_id}/fetch")
+def fetch_again(import_id: int) -> dict:
+    """The person did their part (signed in, got the code): let aanya try again."""
+    row = store.get(import_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="no such import")
+    if row["status"] == "waiting":
+        return public(row)
+    if row["status"] != process.NEEDS_YOU or row.get("source") not in ("chatgpt", "claude"):
+        raise HTTPException(status_code=409, detail="this import is not waiting on you")
+    process.start_fetch(import_id, row["source"])
     return public(store.get(import_id))
 
 
@@ -164,6 +182,7 @@ def delete_import(import_id: int, forget: bool = False) -> dict:
     row = store.get(import_id)
     if row is None:
         raise HTTPException(status_code=404, detail="no such import")
+    process._stop_task(row.get("task_id") if row.get("status") == "waiting" else None)
     removed = 0
     if forget:
         from ..memory import store as memory_store

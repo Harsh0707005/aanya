@@ -299,3 +299,103 @@ def test_the_tool_starts_an_import_from_pasted_text(env, monkeypatch):
         assert "Started import" in out and len(started) == 1
         assert (store.import_dir(started[0]) / "upload.txt").exists()
         assert "Gemini" in tool._import_memory(source="other", action="status")
+
+
+# ------------------------------------------- "let aanya get it" must stop and ask
+
+class _FakeTask:
+    def __init__(self, tid):
+        import threading
+
+        self.id, self.cancel_event, self._done = tid, threading.Event(), False
+
+    def is_terminal(self):
+        return self._done
+
+
+@pytest.fixture
+def fetch(env, monkeypatch):
+    """start_fetch with the task runner stood in: no real task, no browser."""
+    from orchestrator.tasks import runner
+
+    made = []
+
+    def fake_dispatch(title, request, voice=True, **k):
+        t = _FakeTask(f"t{len(made) + 1}")
+        made.append((t, request))
+        return t
+
+    monkeypatch.setattr(runner, "dispatch", fake_dispatch)
+    monkeypatch.setattr(runner, "add_event_listener", lambda fn: 1)
+    monkeypatch.setattr(runner, "registry", lambda: SimpleNamespace(get=lambda tid: next((t for t, _ in made if t.id == tid), None)))
+    process._fetches.clear()
+    yield made
+    process._fetches.clear()
+
+
+@needs_db
+def test_the_fetch_task_can_say_what_it_needs_and_is_stopped(fetch, monkeypatch):
+    from orchestrator.memory_import import api
+    from orchestrator.tasks import progress
+    from orchestrator.tools import import_memory as tool
+
+    with user_scope.acting_as(A):
+        row = api.browser_import(api.BrowserBody(source="chatgpt"))
+        assert row["status"] == "waiting" and row["task_id"] == "t1"
+        task, brief = fetch[0]
+        assert "need_user" in brief and "stop" in brief.lower() and f"import_id={row['id']}" in brief
+        monkeypatch.setattr(progress, "current_task_id", lambda: "t1")
+        assert tool._import_memory(source="chatgpt", import_id=row["id"], action="need_user", message="x").startswith("error")
+        out = tool._import_memory(source="chatgpt", import_id=row["id"], action="need_user",
+                                  message="Sign in to ChatGPT in my browser, then press Try again.")
+        assert "STOP" in out and task.cancel_event.is_set()          # it cannot go on wandering
+        got = api.get_import(row["id"])
+        assert got["status"] == "needs_you" and got["message"].startswith("Sign in to ChatGPT")
+        assert got["can_fetch_again"] is True and got["error"] is None
+        assert api.list_imports()["active"] == 0
+        # the person did their part: the SAME import goes again
+        again = api.fetch_again(row["id"])
+        assert again["status"] == "waiting" and again["task_id"] == "t2" and again["message"] is None
+        assert api.browser_import(api.BrowserBody(source="chatgpt"))["id"] == row["id"]
+
+
+@needs_db
+def test_a_fetch_that_ends_or_runs_out_of_time_hands_over_instead_of_spinning(fetch):
+    from orchestrator.memory_import import api
+
+    with user_scope.acting_as(A):
+        row = api.browser_import(api.BrowserBody(source="claude"))
+        task = fetch[0][0]
+        task._done = True
+        process._on_task_event("done", task)                          # ended without handing in a file
+        got = api.get_import(row["id"])
+        assert got["status"] == "needs_you" and "Claude" in got["message"] and "drop it here" in got["message"]
+
+        api.fetch_again(row["id"])
+        task2 = fetch[1][0]
+        process._settle(task2.id, timed_out=True)                     # still waiting when time ran out
+        assert task2.cancel_event.is_set()
+        assert api.get_import(row["id"])["status"] == "needs_you"
+
+        # a fetch that DID hand in a file is left alone when its task ends
+        api.fetch_again(row["id"])
+        store.update(row["id"], status="processing", stage="reading")
+        process._on_task_event("done", fetch[2][0])
+        assert api.get_import(row["id"])["status"] == "processing"
+
+
+@needs_db
+def test_removing_a_waiting_import_stops_its_task_and_other_people_cannot_restart_it(fetch):
+    from fastapi import HTTPException
+
+    from orchestrator.memory_import import api
+
+    with user_scope.acting_as(A):
+        row = api.browser_import(api.BrowserBody(source="chatgpt"))
+    with user_scope.acting_as(B):
+        with pytest.raises(HTTPException) as e:
+            api.fetch_again(row["id"])
+        assert e.value.status_code == 404
+    with user_scope.acting_as(A):
+        api.delete_import(row["id"])
+        assert fetch[0][0].cancel_event.is_set() and store.get(row["id"]) is None

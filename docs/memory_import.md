@@ -32,6 +32,26 @@ matter later, as ordinary memories.
 6. The file is deleted once the job succeeds (`AANYA_IMPORT_KEEP_RAW=1` keeps
    it). After a failure it is kept so "Try again" works.
 
+## When "let aanya get it" needs the person
+
+The fetch is a background task driving her browser, and several steps can need
+the person (signing in, a verification code, an inbox she cannot read). It no
+longer keeps trying other routes. The import goes to `needs_you` with one
+plain sentence, and the app shows it in the dialog, in the Memory strip and as
+a toast, with three buttons: Try again, Open aanya's browser, Upload it myself.
+
+It gets there three ways (`process.start_fetch`):
+
+1. The task says so: `import_memory(action='need_user', message=…)`. That call
+   also stops the task.
+2. The task ends for any reason while the import is still waiting.
+3. It is still waiting after `AANYA_IMPORT_FETCH_MAX` seconds (default 1200):
+   the task is stopped.
+
+A waiting import whose task no longer exists (a restart) is handed over the
+next time the list is read. `POST /memory/imports/{id}/fetch` lets her try
+again on the same import.
+
 ## Routes (bearer auth, user-scoped, under `/memory*` in Caddy)
 
 - `GET /memory/imports`: the caller's imports, newest first, with progress.

@@ -287,6 +287,125 @@ def begin_file(source: str, src: Path, *, filename: str = "", label: str = "", i
     return import_id
 
 
+# ── "let aanya get it": the fetch in her browser, and how it stops ──────
+# The fetch is a background task that drives her browser. It can run into
+# things only the person can do (sign in, a verification code, an email it
+# cannot read). It used to keep trying other routes while the import just said
+# "waiting". Now there are three ways it ends in the person's hands, each
+# setting the import to `needs_you` with one plain sentence the app shows:
+#   1. the task says so itself (import_memory action='need_user'), and is
+#      stopped on the spot
+#   2. the task ends for any reason while the import is still waiting
+#   3. it is still waiting after AANYA_IMPORT_FETCH_MAX seconds (default 20
+#      min), and the task is stopped
+NEEDS_YOU = "needs_you"
+_fetches: dict[str, tuple[int, object]] = {}       # task id -> (import id, user id)
+_fetch_lock = threading.Lock()
+_listening = False
+
+
+def _fetch_max_seconds() -> float:
+    try:
+        return max(60.0, float(os.environ.get("AANYA_IMPORT_FETCH_MAX") or 1200))
+    except ValueError:
+        return 1200.0
+
+
+def _default_ask(source: str) -> str:
+    name = store.SOURCES.get(source, "the other assistant")
+    return (f"I couldn't finish getting your {name} export on my own. {name} emails a download link "
+            f"when an export is asked for: if you have it, download the zip and drop it here. "
+            f"Otherwise check you're signed in to {name} in my browser and try again.")
+
+
+def block(import_id: int, message: str) -> bool:
+    """Hand the import to the person: it needs something only they can do."""
+    msg = " ".join((message or "").split())[:400]
+    return store.update(import_id, status=NEEDS_YOU, stage="", error=msg)
+
+
+def _stop_task(task_id: str | None) -> None:
+    if not task_id:
+        return
+    try:
+        from ..tasks import runner
+
+        task = runner.registry().get(str(task_id))
+        if task is not None and not task.is_terminal():
+            task.cancel_event.set()
+    except Exception:
+        pass
+
+
+def _settle(task_id: str, *, timed_out: bool = False) -> None:
+    """The fetch task ended (or ran out of time). If the import is still
+    waiting, nothing came of it: say so instead of leaving it spinning."""
+    with _fetch_lock:
+        entry = _fetches.pop(str(task_id), None)
+    if entry is None:
+        return
+    import_id, uid = entry
+    try:
+        with user_scope.acting_as(uid):
+            row = store.get(import_id)
+            if row is None or row.get("status") != "waiting":
+                return
+            if timed_out:
+                _stop_task(task_id)
+            block(import_id, _default_ask(row.get("source") or "other"))
+            _log(f"import {import_id}: the fetch {'ran out of time' if timed_out else 'ended'} without an export")
+    except Exception as exc:
+        _log(f"import {import_id}: settle failed: {type(exc).__name__}: {exc}")
+
+
+def reap_waiting(row: dict) -> dict:
+    """A waiting import whose fetch task no longer exists (the server
+    restarted, or the task ended unseen) is handed to the person too."""
+    if row.get("status") != "waiting":
+        return row
+    try:
+        from ..tasks import runner
+
+        task = runner.registry().get(str(row.get("task_id") or ""))
+    except Exception:
+        return row
+    if task is not None and not task.is_terminal():
+        return row
+    with _fetch_lock:
+        _fetches.pop(str(row.get("task_id") or ""), None)
+    block(row["id"], _default_ask(row.get("source") or "other"))
+    return store.get(row["id"]) or row
+
+
+def _on_task_event(kind: str, task, detail: str = "") -> None:
+    if kind in ("done", "failed", "cancelled"):
+        tid = str(getattr(task, "id", "") or "")
+        if tid in _fetches:
+            _settle(tid)
+
+
+def start_fetch(import_id: int, source: str) -> str:
+    """Start (or restart) the browser fetch for an import. Returns the task id."""
+    global _listening
+    from ..tasks import runner
+    from .browser_brief import brief
+
+    if not _listening:
+        runner.add_event_listener(_on_task_event)
+        _listening = True
+    name = store.SOURCES[source]
+    store.update(import_id, status="waiting", stage="asking", error=None)
+    task = runner.dispatch(title=f"Get your {name} export", request=brief(source, import_id), voice=False)
+    tid = str(getattr(task, "id", "") or "")
+    store.update(import_id, task_id=tid)
+    with _fetch_lock:
+        _fetches[tid] = (import_id, user_scope.current_user_id())
+    timer = threading.Timer(_fetch_max_seconds(), _settle, args=(tid,), kwargs={"timed_out": True})
+    timer.daemon = True
+    timer.start()
+    return tid
+
+
 def begin_text(source: str, text: str, *, label: str = "") -> int | None:
     import_id = store.create(source, kind="text", filename="", label=label)
     if import_id is None:
