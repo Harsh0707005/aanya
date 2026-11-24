@@ -130,8 +130,13 @@ def reprocess_session(session_id: int) -> dict:
     row = _own(session_id)
     if row["status"] == store.LISTENING:
         raise HTTPException(status_code=409, detail="still listening")
-    for seg_id in store.retry_failed(session_id):
-        process.submit_segment(seg_id)
+    d = store.session_dir(session_id)
+    have_pieces = any((d / s["file"]).is_file() for s in store.segments(session_id) if s["file"])
+    if have_pieces:
+        for seg_id in store.retry_failed(session_id):
+            process.submit_segment(seg_id)
+    elif not process.redo_from_recording(session_id):
+        raise HTTPException(status_code=410, detail="the audio for this conversation is gone")
     store.update(session_id, status=store.PROCESSING, stage="finishing the transcript", error=None)
     process.start_finalize(session_id)
     return {"id": session_id, "status": store.PROCESSING}

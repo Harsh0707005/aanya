@@ -76,10 +76,12 @@ def transcribe_file(path: Path, *, prompt: str = "") -> list[dict]:
         text = str(get("text") or "").strip()
         nsp = float(get("no_speech_prob") or 0.0)
         logprob = float(get("avg_logprob") or 0.0)
-        # Measured on real pieces: speech scored no_speech 0.00-0.02 with
-        # avg_logprob about -0.4; a near-empty piece came back as " you" at
-        # 0.45 / -2.44 and " Thank you." at 0.80 / -0.87.
-        if not text or nsp > _NO_SPEECH or logprob < -1.0 or (nsp > 0.3 and logprob < -0.7):
+        # A line is noise only when the model is ALSO unsure of the words.
+        # no_speech alone is not evidence: real speech after eight seconds of
+        # silence came back at no_speech 0.61 with avg_logprob -0.25, and
+        # dropping it lost fifteen seconds of a real conversation. Measured
+        # noise: " you" at 0.45 / -2.44, " Thank you." at 0.80 / -0.87.
+        if not text or logprob < -1.0 or (nsp > _NO_SPEECH and logprob < -0.5):
             continue
         if _HALLUCINATIONS.match(text):
             continue
@@ -93,19 +95,36 @@ def transcribe_file(path: Path, *, prompt: str = "") -> list[dict]:
 
 
 def _hint(session_id: int, source: str) -> str:
-    """Names and terms the person uses, plus the last words of this track, so a
-    sentence cut at a piece boundary continues instead of restarting."""
-    bits = []
-    try:
-        from ..voice import vocabulary
+    """No prompt at all, on purpose. Given the previous lines, the model wrote
+    the last sentence out again three times over a quiet start of the next
+    piece. Given the list of names and terms voice mode uses, it copied the
+    list's style and stopped writing capitals and full stops half way through
+    a real conversation. AANYA_LISTEN_PROMPT sets a fixed one if wanted."""
+    return os.environ.get("AANYA_LISTEN_PROMPT", "").strip()
 
-        bits.append(vocabulary.hint() or "")
-    except Exception:
-        pass
-    tail = [ln["text"] for seg in store.segments(session_id) if seg["source"] == source
-            for ln in seg.get("lines") or []][-3:]
-    bits.append(" ".join(tail))
-    return " ".join(b for b in bits if b).strip()
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", (text or "").lower()))
+
+
+def clean_lines(rows: list[dict], prompt: str = "") -> list[dict]:
+    """Drop what the model made up rather than heard: a line that is the
+    prompt read back, and the same sentence repeated straight after itself."""
+    out: list[dict] = []
+    hint = _norm(prompt)
+    for ln in rows:
+        t = _norm(ln["text"])
+        if not t:
+            continue
+        if hint and len(t.split()) >= 4 and t in hint:
+            continue
+        if out:
+            prev = _norm(out[-1]["text"])
+            if len(t.split()) >= 4 and (t == prev or difflib.SequenceMatcher(None, t, prev).ratio() >= 0.85):
+                out[-1]["end_ms"] = max(out[-1]["end_ms"], ln["end_ms"])
+                continue
+        out.append(ln)
+    return out
 
 
 def _transcribe_segment(segment_id: int) -> None:
@@ -114,7 +133,8 @@ def _transcribe_segment(segment_id: int) -> None:
         return
     path = store.session_dir(seg["session_id"]) / seg["file"]
     try:
-        raw = transcribe_file(path, prompt=_hint(seg["session_id"], seg["source"]))
+        prompt = _hint(seg["session_id"], seg["source"])
+        raw = clean_lines(transcribe_file(path, prompt=prompt), prompt)
     except Exception as exc:  # noqa: BLE001
         print(f"[listen] warning: piece {segment_id} not transcribed: {exc}", file=sys.stderr)
         store.finish_segment(segment_id, status="failed", error=str(exc))
@@ -125,8 +145,18 @@ def _transcribe_segment(segment_id: int) -> None:
     store.finish_segment(segment_id, status="done", lines=lines)
 
 
+_queued: set[int] = set()
+_queued_lock = threading.Lock()
+
+
 def submit_segment(segment_id: int, user_id=None) -> None:
+    """Queue one piece for transcription; a piece already queued or running in
+    this process is left alone, so it is never transcribed (and paid for) twice."""
     uid = user_id if user_id is not None else user_scope.current_user_id()
+    with _queued_lock:
+        if segment_id in _queued:
+            return
+        _queued.add(segment_id)
 
     def run() -> None:
         from .. import busy_marker
@@ -136,6 +166,8 @@ def submit_segment(segment_id: int, user_id=None) -> None:
             with user_scope.acting_as(uid):
                 _transcribe_segment(segment_id)
         finally:
+            with _queued_lock:
+                _queued.discard(segment_id)
             busy_marker.leave()
 
     _pool.submit(run)
@@ -396,6 +428,10 @@ def join_audio(session_id: int) -> bool:
     d = store.session_dir(session_id)
     if not ff or not d.is_dir():
         return False
+    if (d / store.RECORDING).is_file():
+        # Already joined: these pieces were cut FROM the recording (a redo).
+        shutil.rmtree(d / _REDO_DIR, ignore_errors=True)
+        return True
     tracks = []
     for source in store.SOURCES:
         files = [d / s["file"] for s in sorted(store.segments(session_id), key=lambda s: s["seq"])
@@ -428,6 +464,39 @@ def join_audio(session_id: int) -> bool:
     if not ok:
         out.unlink(missing_ok=True)
     return ok
+
+
+_REDO_DIR = "redo"
+
+
+def redo_from_recording(session_id: int) -> bool:
+    """Transcribe a finished conversation again from its kept recording. The
+    two tracks are one by then, so the result has no You / Others labels."""
+    ff = shutil.which("ffmpeg")
+    d = store.session_dir(session_id)
+    rec = d / store.RECORDING
+    if not ff or not rec.is_file():
+        return False
+    parts = d / _REDO_DIR
+    shutil.rmtree(parts, ignore_errors=True)
+    parts.mkdir(parents=True)
+    cmd = [ff, "-y", "-loglevel", "error", "-i", str(rec), "-f", "segment", "-segment_time", "60",
+           "-c:a", "libopus", "-b:a", "32k", str(parts / "part-%05d.webm")]
+    try:
+        if subprocess.run(cmd, capture_output=True, timeout=1800).returncode != 0:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    files = sorted(parts.glob("part-*.webm"))
+    if not files:
+        return False
+    store.clear_segments(session_id)
+    for i, f in enumerate(files):
+        seg_id = store.add_segment(session_id, "mic", i, start_ms=i * 60_000, duration_ms=60_000,
+                                   silent=False, file=f"{_REDO_DIR}/{f.name}")
+        if seg_id and seg_id > 0:
+            submit_segment(seg_id)
+    return True
 
 
 # ── when listening stops ──────────────────────────────────────────────────

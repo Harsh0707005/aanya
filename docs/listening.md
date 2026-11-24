@@ -97,6 +97,24 @@ matchers.
 - `npx electron scripts/verify-listen-e2e.js [s]` with `AANYA_E2E_URL` and
   `AANYA_E2E_TOKEN`: recorder, uploads, transcription, notes, recording
 
+## Found on the first real recording (2026-11-25)
+
+A 97 second recording came back with 15 seconds missing and one sentence
+repeated three times. Causes, each with a test:
+
+- The noise filter dropped real speech that followed a silence (Whisper gave
+  it no_speech 0.61 with a confident avg_logprob of -0.25). A line is now
+  dropped only when the model is also unsure of the words.
+- The previous lines were passed as the prompt for the next piece, and the
+  model wrote them out again. Nothing said is used as a prompt now, and no
+  prompt is sent at all (the voice-mode word list made it stop punctuating).
+  `clean_lines` also drops a sentence repeated straight after itself.
+- A piece could be transcribed twice (finalize re-queued one already running).
+
+`POST …/reprocess` on a finished conversation transcribes it again from the
+kept recording; the tracks are one by then, so that result has no You / Others
+labels.
+
 ## Not done
 
 - Telling apart several people on the "Others" side, or in a room.

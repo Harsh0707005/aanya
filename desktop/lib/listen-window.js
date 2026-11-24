@@ -98,7 +98,10 @@ function installListenMode({
       },
     });
     try { pill.setAlwaysOnTop(true, 'screen-saver'); } catch { /* ignore */ }
-    try { pill.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* ignore */ }
+    // skipTransformProcessType: without it Electron turns the whole app into a
+    // background-only process for this window (no Dock icon, not in Cmd+Tab),
+    // and it stays that way after the pill closes.
+    try { pill.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
     pill.loadFile(path.join(desktopDir, 'renderer', 'listen-pill.html')).catch(() => {});
     pill.once('ready-to-show', () => {
       pill.showInactive();

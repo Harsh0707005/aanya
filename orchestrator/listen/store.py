@@ -348,6 +348,26 @@ def finish_segment(segment_id: int, *, status: str, lines: list | None = None, e
         conn.close()
 
 
+def clear_segments(session_id: int) -> None:
+    """Forget a conversation's pieces (their rows, not any audio)."""
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        clause, params = user_scope.scope_clause("s.user_id")
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM listen_segments g USING listen_sessions s "
+                f"WHERE s.id = g.session_id AND g.session_id = %s AND {clause}",
+                (int(session_id), *params),
+            )
+        conn.commit()
+    except Exception as exc:
+        print(f"[listen] warning: clear_segments failed: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
 def retry_failed(session_id: int) -> list[int]:
     """Put a conversation's failed pieces back in line; returns their ids."""
     conn = _connect()
