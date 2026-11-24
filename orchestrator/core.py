@@ -151,7 +151,7 @@ _CORE_TOOLS = frozenset({
     "composio_search_tools", "composio_get_tool_schemas", "composio_multi_execute_tool",
     "composio_manage_connections", "app_accounts",
     "start_task", "list_tasks", "task_status", "cancel_task", "send_thought", "task_note", "task_progress",
-    "schedule_task", "list_schedules", "ask_user", "mac_notification", "site_note", "app_note",
+    "schedule_task", "list_schedules", "ask_user", "mac_notification", "site_note", "app_note", "listen",
 })
 _CORE_USAGE_TOP_N = 12
 _STUB_DESCRIPTION_CHARS = 160
@@ -951,6 +951,40 @@ def _person_block() -> str:
     return text
 
 
+_LISTEN_CACHE: dict = {}
+_LISTEN_CACHE_TTL_S = 15.0
+
+
+def _listen_block() -> str:
+    """While aanya is listening to a conversation for this person, say so in
+    the request context, so "what did they just say" is read from the live
+    transcript instead of answered from nothing. One small query, cached
+    briefly per user; a store outage leaves the line out."""
+    try:
+        from . import user_scope
+        from .listen import store as _listen_store
+
+        uid = user_scope.current_user_id()
+        now = time.monotonic()
+        hit = _LISTEN_CACHE.get(uid)
+        if hit and now - hit[0] < _LISTEN_CACHE_TTL_S:
+            return hit[1]
+        row = _listen_store.active()
+        text = ""
+        if row:
+            mins = max(0, int((row.get("duration_ms") or 0) // 60000))
+            text = (
+                f"You are LISTENING to a conversation on the person's computer right now (conversation "
+                f"#{row['id']}, about {mins} minute(s) heard). If they ask about what is being or was just said, "
+                f"read it with listen(action='get', session_id={row['id']}, last_minutes=... or query=...). "
+                "Stop only when they ask."
+            )
+        _LISTEN_CACHE[uid] = (now, text)
+        return text
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 _GITHUB_CACHE: dict = {}
 _GITHUB_CACHE_TTL_S = 60.0
 
@@ -1317,6 +1351,10 @@ def run(
     if not _is_worker_source(source):
         try:
             context_parts.append(_github_block())
+        except Exception:
+            pass
+        try:
+            context_parts.append(_listen_block())
         except Exception:
             pass
         try:

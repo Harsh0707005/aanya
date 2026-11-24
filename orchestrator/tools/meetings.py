@@ -2085,6 +2085,8 @@ register(
     Tool(
         name="meetings",
         description=(
+            "OLDER recorder that runs only when aanya's brain is on this same Mac; prefer the `listen` tool "
+            "for hearing meetings and conversations and for questions about them. "
             "Record, transcribe, analyze, store, and search the user's meetings on this Mac. "
             "Records the mic (ffmpeg) AND system audio (macOS Process Tap — does NOT switch "
             "the default output to an Aanya capture device; speakers keep working normally); "

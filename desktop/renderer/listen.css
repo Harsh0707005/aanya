@@ -1,0 +1,42 @@
+/* "Listen" surface (renderer/listen.js). Cards, buttons and the header come
+   from learn.css; this file adds the surface itself, the transcript and the
+   level meter. App tokens only, so it follows light and dark. */
+
+#aanya-listen {
+  position: absolute; top: 0; right: 0; bottom: 0; left: var(--ln-left, 268px); z-index: 30;
+  display: flex; flex-direction: column; background: var(--panel); overflow: hidden;
+}
+#aanya-listen[hidden] { display: none; }
+
+#app.aanya-ls-open #convo-list .convo-item.active { background: transparent; }
+#app.aanya-ls-open #convo-list .convo-item.active::before { transform: scaleY(0); }
+#app.aanya-ls-open #convo-list .convo-item.active .ci-title { color: var(--text-dim); font-weight: 400; }
+
+.ls-meter {
+  width: 64px; height: 6px; border-radius: 3px; overflow: hidden; flex-shrink: 0;
+  background: color-mix(in srgb, var(--text-dim) 22%, transparent);
+}
+.ls-meter i { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--brand); transition: width 0.25s ease-out; }
+
+.ls-note { display: flex; align-items: center; gap: 10px; justify-content: space-between; flex-wrap: wrap; }
+.ls-note span { flex: 1; min-width: 220px; }
+
+.ls-transcript {
+  display: grid; gap: 6px; margin-top: 6px; font-size: 13px; line-height: 1.5; color: var(--text);
+  -webkit-user-select: text; user-select: text;
+}
+.ls-transcript-live {
+  max-height: 260px; overflow-y: auto; padding: 10px 12px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--panel);
+}
+.ls-line { display: grid; grid-template-columns: 52px auto; column-gap: 8px; align-items: baseline; }
+.ls-line .ls-text { grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.ls-time { grid-column: 1; grid-row: 1 / span 2; font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-dim); }
+.ls-who { grid-column: 2; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-dim); }
+.ls-who-you { color: var(--brand-ink, var(--brand)); }
+.ls-inline { display: inline; }
+
+.ls-audio { width: 100%; max-width: 520px; height: 36px; margin-top: 6px; }
+.ls-rename-input { flex: 1; min-width: 160px; height: 30px; }
+
+@media (prefers-reduced-motion: reduce) { .ls-meter i { transition: none; } }

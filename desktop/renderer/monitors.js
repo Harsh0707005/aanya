@@ -2347,7 +2347,7 @@
     init();
     if (!els.surface) return;
     // One surface at a time: Connectors and Teach aanya sit on the same layer.
-    ['AanyaConnectors', 'AanyaLearn', 'AanyaMemory'].forEach(function (n) {
+    ['AanyaConnectors', 'AanyaLearn', 'AanyaMemory', 'AanyaListen'].forEach(function (n) {
       if (window[n] && typeof window[n].close === 'function') { try { window[n].close(); } catch (e) { /* ignore */ } }
     });
     watchDevMode(rerenderForDevMode);

@@ -1764,7 +1764,7 @@
     if (!els.surface) return;
     // Overlays must never stack — opening Connectors takes Monitors and
     // Teach aanya away (they sit on the same layer).
-    ['AanyaMonitors', 'AanyaLearn', 'AanyaMemory'].forEach(function (n) {
+    ['AanyaMonitors', 'AanyaLearn', 'AanyaMemory', 'AanyaListen'].forEach(function (n) {
       if (window[n] && typeof window[n].close === 'function') { try { window[n].close(); } catch (e) { /* ignore */ } }
     });
     watchDevMode(rerenderForDevMode);

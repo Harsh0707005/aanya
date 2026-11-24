@@ -73,6 +73,8 @@ _PLATFORM = {
     "global_knowledge",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped
     "learn_mode",
+    # listening: records on the caller's OWN computer over their device link; conversations are user-scoped
+    "listen",
     # bring memory over from another assistant: files confined to the caller's workspace, rows user-scoped
     "import_memory",
     # tasks, schedules, workflows (steps are re-checked individually)

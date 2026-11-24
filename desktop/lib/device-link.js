@@ -131,6 +131,9 @@ const IMPLEMENTED_TOOLS = Object.freeze([
   // Learn mode (teach by demonstration). Advertised only when the app passes
   // a learnImpl — see createDeviceLink.
   'learn_mode',
+  // Listening to meetings and conversations. Advertised only when the app
+  // passes a listenImpl.
+  'listen',
   'fetch_file',
   'save_file',
 ]);
@@ -425,6 +428,7 @@ async function executeCall(frame, {
   localImpl,
   codingImpl,
   learnImpl,
+  listenImpl,
   filesImpl,
 } = {}) {
   const id = String((frame && frame.id) || '');
@@ -556,6 +560,13 @@ async function executeCall(frame, {
         return { type: 'result', id, ok: false, error: 'learn mode is not available in this app' };
       }
       return toResultFrame(id, await learnImpl.handleWireCall(args));
+    }
+
+    if (tool === 'listen') {
+      if (!listenImpl || typeof listenImpl.handleWireCall !== 'function') {
+        return { type: 'result', id, ok: false, error: 'listening is not available in this app' };
+      }
+      return toResultFrame(id, await listenImpl.handleWireCall(args));
     }
 
     if (tool === 'local_tool') {
@@ -734,6 +745,8 @@ function createDeviceLink(opts = {}) {
     : () => learnRecorderAvailable({ env, platform });
   const learnImpl = opts.learnImpl && learnAvailable() ? opts.learnImpl : null;
   if (learnImpl && !caps.includes('learn_mode')) caps.push('learn_mode');
+  const listenImpl = opts.listenImpl || null;
+  if (listenImpl && !caps.includes('listen')) caps.push('listen');
   const spawnImpl = opts.spawnImpl || defaultSpawn;
   const runShellImpl = opts.runShellImpl || runShellCommand;
   // Windows routes the media wire tools and local_tool(desktop_control) to the
@@ -970,6 +983,7 @@ function createDeviceLink(opts = {}) {
       localImpl,
       codingImpl,
       learnImpl,
+      listenImpl,
       filesImpl,
     });
     send(result);
@@ -1308,6 +1322,7 @@ function createDeviceLink(opts = {}) {
         localImpl,
         codingImpl,
         learnImpl,
+        listenImpl,
         filesImpl,
       }),
       getSocket: () => socket,

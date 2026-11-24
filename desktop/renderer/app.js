@@ -1095,7 +1095,7 @@
   // menu command that means "show me the chat" (or Office) has to take them
   // away, or the command runs behind a surface the user can still see.
   function closeOverlaySurfaces() {
-    for (const name of ['AanyaMonitors', 'AanyaConnectors', 'AanyaLearn', 'AanyaMemory']) {
+    for (const name of ['AanyaMonitors', 'AanyaConnectors', 'AanyaLearn', 'AanyaMemory', 'AanyaListen']) {
       const mod = window[name];
       if (mod && typeof mod.close === 'function') {
         try { mod.close(); } catch { /* optional surface */ }

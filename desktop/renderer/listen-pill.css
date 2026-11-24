@@ -1,0 +1,9 @@
+/* Listening pill: learn-pill.css plus a small level meter, so it is plain at a
+   glance that sound is reaching aanya (or is not). */
+.bars { display: flex; align-items: center; gap: 2px; height: 16px; }
+.bars i {
+  display: block; width: 3px; height: 3px; border-radius: 2px;
+  background: rgba(237, 237, 239, 0.75); transition: height 0.18s ease-out;
+}
+.pill[data-phase="stopping"] .bars, .pill[data-phase="starting"] .bars { opacity: 0.3; }
+@media (prefers-reduced-motion: reduce) { .bars i { transition: none; } }

@@ -47,14 +47,18 @@ function createMediaHandler({ baseUrl, token, onAuthFailed, fetchImpl }) {
       return new Response('bad url', { status: 400 });
     }
     const id = url.pathname.replace(/^\/+/, '');
-    if (url.host !== 'file' || !ID_RE.test(id)) return new Response('not found', { status: 404 });
+    let route = '';
+    if (url.host === 'file' && ID_RE.test(id)) route = `/files/${id}`;
+    // A conversation aanya listened to: its kept recording.
+    else if (url.host === 'listen' && /^\d{1,12}$/.test(id)) route = `/listen/sessions/${id}/audio`;
+    else return new Response('not found', { status: 404 });
 
     const headers = { Authorization: `Bearer ${token() || ''}` };
     const range = request.headers.get('range');
     if (range) headers.Range = range;
     let res;
     try {
-      res = await doFetch(`${baseUrl()}/files/${id}`, { headers });
+      res = await doFetch(`${baseUrl()}${route}`, { headers });
     } catch {
       return new Response('unreachable', { status: 502 });
     }

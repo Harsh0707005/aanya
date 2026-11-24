@@ -1,0 +1,106 @@
+# Listening
+
+aanya hears a meeting, a call or any conversation on the person's computer
+while they have it switched on, and keeps what was said: a live transcript,
+notes, and the recording. It is not tied to any app: she records the
+microphone and whatever the computer plays, so Google Meet in a browser, a
+WhatsApp call, Zoom, Teams, a video or people in the room are all the same.
+
+## Starting and stopping
+
+Only the person starts it:
+
+- the **Listen** screen in the desktop app (sidebar), Start listening
+- `⌘⇧Y` / `Ctrl+Shift+Y` (works from inside the meeting while listening)
+- asking aanya ("listen to this meeting") — the `listen` tool, `start`
+
+A red pill stays at the top of the screen for as long as she listens, with the
+time, a level meter and Stop. It stops by itself after 15 minutes with no
+sound at all, and after 6 hours.
+
+## What is recorded
+
+Two tracks, kept apart:
+
+| track | what | how |
+|---|---|---|
+| `mic` | the person | `getUserMedia` |
+| `system` | everyone else: the computer's own sound | macOS and Windows: `getDisplayMedia` answered by Electron with loopback audio. Linux: the sound server's "Monitor of ..." input |
+
+On macOS the system track needs **Screen & System Audio Recording**. Without
+it she records the microphone only and says so, with a button to the setting.
+
+A headset or AirPods connected or removed mid-conversation: the track is
+opened again on the new device, into the same recording
+(`renderer/listen-recorder.js` `reopen`).
+
+Each track is recorded as complete webm/opus files of 45 to 75 seconds, cut at
+a pause where there is one. Recording goes through a Web Audio node, so a
+silent system track still advances in time.
+
+## From audio to memory
+
+Desktop (`desktop/lib/listen-mode.js`):
+
+1. `POST /listen/sessions` → an id.
+2. Each piece is written to a spool folder, uploaded
+   (`POST /listen/sessions/{id}/segments`), then deleted. Uploads retry for as
+   long as listening runs. What cannot be sent stays on disk and goes out later
+   (`resumeSpool`, also at the next launch).
+3. Stop → `POST /listen/sessions/{id}/finish`.
+
+Server (`orchestrator/listen/`):
+
+1. Each non-silent piece is transcribed on arrival (`whisper-1`, language
+   detected; `AANYA_LISTEN_LANGUAGE` pins one). Lines are filtered for the
+   things Whisper writes over silence.
+2. `process.lines()` merges both tracks: microphone lines are "You", system
+   lines "Others". A microphone line that repeats what the computer just
+   played (loudspeakers) is dropped. With nothing on the system track there
+   are no speaker labels.
+3. On finish: notes from the utility model (title, summary, topics, decisions,
+   action items, open questions, people, up to 5 lasting facts), the whole
+   conversation saved to the knowledge corpus (origin `listen`) so later chats
+   recall it, facts saved as memories, and the pieces joined with ffmpeg into
+   `recording.webm`.
+
+The audio is kept, in the person's own folder on the server:
+`~/.aanya/users/<id>/listen/<session>/` (the owner / dev: `~/.aanya/listen/`).
+Deleting a conversation removes the transcript, notes, corpus document, facts
+and audio.
+
+A conversation still marked listening with no audio for 20 minutes (the app
+quit) is finished from what arrived, when the list is next read and at server
+start.
+
+## Asking about it
+
+- While listening, the request context tells aanya she is listening and to
+  read the live transcript (`core._listen_block`).
+- `listen(action='get' | 'search' | 'list')` reads any conversation; `get`
+  takes `last_minutes` and `query`.
+- The corpus document means a plain question in any chat finds it.
+- "Ask aanya about this" on a conversation opens a chat with it named.
+
+## Routes
+
+`POST /listen/sessions`, `POST …/{id}/segments`, `POST …/{id}/finish`,
+`POST …/{id}/reprocess`, `GET /listen/sessions`, `GET …/{id}`,
+`PATCH …/{id}` (rename), `GET …/{id}/audio`, `DELETE …/{id}`. Same sign-in as
+the chat API; everything is scoped to the caller. `/listen/*` is in both Caddy
+matchers.
+
+## Checking it
+
+- `orchestrator/tests/test_listen.py`, `desktop/scripts/test-listen-mode.js`
+- `npx electron scripts/verify-listen-electron.js <dir> [s]`: the real recorder
+- `npx electron scripts/verify-listen-e2e.js [s]` with `AANYA_E2E_URL` and
+  `AANYA_E2E_TOKEN`: recorder, uploads, transcription, notes, recording
+
+## Not done
+
+- Telling apart several people on the "Others" side, or in a room.
+- A piece being recorded when the app quits is lost (at most about a minute).
+- aanya's own spoken replies during a conversation land on the system track.
+- No usage limit on listening time.
+- The older Mac-only `meetings` tool is still there for the owner's local use.

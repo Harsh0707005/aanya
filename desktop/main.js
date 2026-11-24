@@ -26,6 +26,7 @@ const updaterLib = require('./lib/updater');
 const { createDeviceBridge } = require('./lib/device-bridge');
 const { createDeviceLink } = require('./lib/device-link');
 const { installLearnMode } = require('./lib/learn-window');
+const { installListenMode } = require('./lib/listen-window');
 const { createElectronEyes } = require('./lib/linux/electron-eyes');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
@@ -129,6 +130,7 @@ let updater = null;
 let deviceBridge = null;
 let deviceLink = null;
 let learnMode = null; // learn mode (teach by demonstration) — lib/learn-window.js
+let listenMode = null; // listening to meetings and conversations — lib/listen-window.js
 let notchController = null;
 let dictationActive = false;
 let quitting = false;
@@ -837,6 +839,12 @@ function buildMenu() {
         {
           label: 'Open aanya’s Browser',
           click: () => sendToRenderer('menu:action', 'open-browser'),
+        },
+        {
+          label: 'Start or Stop Listening',
+          accelerator: 'Shift+CmdOrCtrl+Y',
+          registerAccelerator: false,   // lib/listen-window.js owns the key itself
+          click: () => { if (listenMode) listenMode.toggle().catch(() => {}); },
         },
         { type: 'separator' },
         isMac ? { role: 'close' } : { role: 'quit' },
@@ -2184,6 +2192,22 @@ app.whenReady().then(async () => {
   }
 
   try {
+    // Listening: the recorder, its on-screen pill, ⌘⇧Y and listen:* IPC.
+    // Created before the device link so the link can advertise the tool.
+    listenMode = installListenMode({
+      ipcMain, BrowserWindow, globalShortcut, screen, desktopCapturer, session, systemPreferences,
+      getAuth: () => ({ baseUrl: sharedDeviceAuth.getServerUrl(), token: sharedDeviceAuth.getToken() }),
+      sendToRenderer,
+      desktopDir: __dirname,
+      userDataDir: userDataPath(),
+      electronApp: app,
+    });
+  } catch (err) {
+    console.error('[listen] failed to install:', err && err.message ? err.message : err);
+    listenMode = null;
+  }
+
+  try {
     // Default path: outbound WS /device/ws — starts on sign-in (incl. cold
     // start with a restored session). No SSH / key / Remote Login required.
     // Linux: screenshots and image ops come from Electron (desktopCapturer /
@@ -2199,6 +2223,7 @@ app.whenReady().then(async () => {
       userDataDir: userDataPath(),
       appVersion: app.getVersion(),
       learnImpl: learnMode ? learnMode.controller : null,
+      listenImpl: listenMode ? listenMode.controller : null,
       ...(linuxEyes ? { linuxCapture: linuxEyes.capture, imageOps: linuxEyes.imageOps } : {}),
     });
   } catch (err) {
@@ -2342,6 +2367,7 @@ app.on('before-quit', () => {
   } catch { /* ignore */ }
   stopDeviceBridgeOnQuit();
   try { if (learnMode) learnMode.dispose(); } catch { /* ignore */ }
+  try { if (listenMode) listenMode.dispose(); } catch { /* ignore */ }
   abortAllStreams();
   abortAllLogStreams();
   if (wsClient) wsClient.disconnect();

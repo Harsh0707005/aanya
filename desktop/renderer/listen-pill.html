@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'none'; connect-src 'none'" />
+  <title>aanya is listening</title>
+  <link rel="stylesheet" href="learn-pill.css" />
+  <link rel="stylesheet" href="listen-pill.css" />
+</head>
+<body>
+  <div class="pill" id="pill" role="status" aria-live="polite">
+    <span class="dot" id="dot" aria-hidden="true"></span>
+    <span class="label" id="label">aanya is listening</span>
+    <span class="bars" id="bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <span class="time" id="time">0:00</span>
+    <button type="button" class="stop" id="stop" title="Stop listening">Stop</button>
+  </div>
+  <script src="listen-pill.js"></script>
+</body>
+</html>

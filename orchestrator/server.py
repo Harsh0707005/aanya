@@ -108,6 +108,7 @@ from .logs import router as logs_router
 from .chat_api import router as chat_router
 from .memory_api import router as memory_router
 from .learn.api import router as learn_router
+from .listen.api import router as listen_router
 from .memory_import.api import router as memory_import_router
 from .schedules import store as schedule_store
 from .tasks import runner as task_runner
@@ -736,6 +737,7 @@ app.include_router(memory_import_router, dependencies=[Depends(_require_auth)])
 app.include_router(memory_router, dependencies=[Depends(_require_auth)])
 # Learn mode (teach by demonstration): upload / list / delete recordings. Same auth.
 app.include_router(learn_router, dependencies=[Depends(_require_auth)])
+app.include_router(listen_router, dependencies=[Depends(_require_auth)])
 # WhatsApp number linking (desktop app): link/unlink this account's number.
 # Same bearer auth as the chat API router — the caller is linked to whoever is
 # signed in. (The inbound WhatsApp webhook itself is separate and unauthed.)
@@ -869,6 +871,16 @@ async def _startup() -> None:
             print(f"[server] marked {n} interrupted learn session(s) as failed", file=sys.stderr, flush=True)
     except Exception as exc:
         print(f"[server] learn-session sweep failed: {exc}", file=sys.stderr, flush=True)
+    try:
+        # A conversation aanya was listening to when the app or this process
+        # went away still gets its transcript, notes and recording.
+        from .listen import process as _listen_process
+
+        n = await anyio.to_thread.run_sync(_listen_process.resume_unfinished)
+        if n:
+            print(f"[server] finishing {n} conversation(s) left half done", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"[server] listen sweep failed: {exc}", file=sys.stderr, flush=True)
     try:
         # Shared global know-how (production): load the reviewed seed into
         # its table and embed new items. Background, so a slow embedding call

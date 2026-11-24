@@ -93,4 +93,9 @@ contextBridge.exposeInMainWorld('aanya', {
   learnStop: () => invoke('learn:stop', {}),
   learnStatus: () => invoke('learn:status', {}),
   onLearnState: (handler) => on('learn:state', handler),
+  // Listening to a meeting or conversation: start/stop, live state.
+  listenStart: (payload) => invoke('listen:start', payload || {}),
+  listenStop: () => invoke('listen:stop', {}),
+  listenStatus: () => invoke('listen:status', {}),
+  onListenState: (handler) => on('listen:state', handler),
 });
