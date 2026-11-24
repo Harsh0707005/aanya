@@ -115,6 +115,32 @@ repeated three times. Causes, each with a test:
 kept recording; the tracks are one by then, so that result has no You / Others
 labels.
 
+## Found on the second real recording (2026-11-25)
+
+The lines of the two tracks were interleaved wrongly: a question asked at
+0:44 was saved at 0:30, in the middle of what the other side said. Measured
+causes and what changed (`process.transcribe_file`):
+
+- **The model's timestamps are wrong across silence.** A piece that opens
+  with 14 quiet seconds came back with its first sentence at 0.0. Timing now
+  comes from the audio: ffmpeg `silencedetect` finds the stretches with sound,
+  only those are sent (joined, with a short gap), and each line is mapped back
+  to where its sound really was. A silent piece is not sent at all.
+- **The end of a piece cut mid-sentence was sometimes left out** (five seconds
+  on one piece). Any stretch with sound that got no words is transcribed once
+  more on its own (`unheard`).
+- **Some runs came back with no capitals or full stops.** Such a piece is asked
+  for once more with a short neutral style example, and that answer is used
+  only if it is written properly and has not lost words.
+- **Misheard names** ("clod code" for "Claude Code"): after the transcript is
+  complete, the utility model lists terms it is sure were misheard and only
+  those are replaced (`find_corrections`). Nothing else is reworded.
+
+Tried and rejected, with the same two recordings: `gpt-4o-transcribe` and
+`gpt-4o-mini-transcribe` cut sentences short (one returned 10 of 33 words of a
+question), and a vocabulary prompt to whisper-1 fixed "Claude" but dropped a
+20 second passage elsewhere.
+
 ## Not done
 
 - Telling apart several people on the "Others" side, or in a room.

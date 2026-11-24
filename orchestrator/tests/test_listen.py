@@ -43,6 +43,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(process, "transcribe_file", fake_transcribe)
     monkeypatch.setattr(process, "write_notes", lambda transcript, title_hint="": dict(NOTES))
     monkeypatch.setattr(process, "join_audio", lambda sid: False)
+    monkeypatch.setattr(process, "find_corrections", lambda transcript: [])
     c = TestClient(srv.app)
     made = []
     c.made = made
@@ -243,3 +244,108 @@ def test_a_piece_is_not_transcribed_twice(monkeypatch):
     gate.set()
     _wait(lambda: 991 not in process._queued)
     assert runs == [991]
+
+
+def _tone_wav(path, seconds, spans):
+    """A WAV that is silent except for a tone in each (start, end) span."""
+    import wave
+
+    import numpy as np
+
+    sr = 16000
+    x = np.zeros(int(seconds * sr), dtype=np.int16)
+    for a, b in spans:
+        t = np.arange(int(a * sr), int(b * sr)) / sr
+        x[int(a * sr):int(b * sr)] = (8000 * np.sin(2 * np.pi * 220 * t)).astype(np.int16)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(x.tobytes())
+
+
+needs_ffmpeg = pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="ffmpeg not installed")
+
+
+@needs_ffmpeg
+def test_line_times_come_from_where_the_sound_is(monkeypatch, tmp_path):
+    # The real failure: a piece that opens with 14 quiet seconds, and a model
+    # that says its first sentence starts at 0.0.
+    f = tmp_path / "system-00001.wav"
+    _tone_wav(f, 40, [(14.0, 18.0), (30.0, 33.0)])
+    duration, spans = process.speech_spans(f)
+    assert round(duration) == 40 and len(spans) == 2
+    assert abs(spans[0][0] - 13.8) < 0.3 and abs(spans[1][0] - 29.8) < 0.3
+
+    sent = []
+    _fake_openai(monkeypatch, [
+        _Seg(0.0, 4.2, "And everyone uses them.", 0.02, -0.3),            # in the first stretch
+        _Seg(4.9, 7.9, "It is the default thing to use now.", 0.02, -0.3),  # in the second
+    ], sent)
+    rows = process.transcribe_file(f)
+    assert abs(rows[0]["start_ms"] - 13800) < 400, rows
+    assert abs(rows[1]["start_ms"] - 29800) < 500, rows
+    # the model was given only the sound: about 7 s plus the gap, not 40 s
+    name, wav, mime = sent[0]["file"]
+    assert mime == "audio/wav" and 7 * 32000 < len(wav) < 10 * 32000
+
+    quiet = tmp_path / "mic-00000.wav"
+    _tone_wav(quiet, 20, [])
+    sent.clear()
+    assert process.transcribe_file(quiet) == [] and sent == [], "a silent piece is not sent at all"
+
+
+def test_misheard_names_are_corrected_and_nothing_else(monkeypatch):
+    class Fake:
+        def complete(self, messages, system=None, **kw):
+            class R:
+                content = json.dumps({"fixes": [
+                    {"heard": "clod code", "meant": "Claude Code"},
+                    {"heard": "not in the text", "meant": "Something"},
+                    {"heard": "ok", "meant": "okay"},
+                    {"heard": "Friday", "meant": "friday"}]})
+            return R()
+
+    monkeypatch.setattr(process, "_provider", lambda: Fake())
+    text = "You: you write clod code skills. We host it on the cloud by Friday."
+    fixes = process.find_corrections(text)
+    assert fixes == [{"heard": "clod code", "meant": "Claude Code"}]
+    assert process.apply_corrections(text, fixes) == "You: you write Claude Code skills. We host it on the cloud by Friday."
+    assert process.apply_corrections("a clod codec", fixes) == "a clod codec"
+
+
+def test_a_flat_answer_is_asked_for_again(monkeypatch):
+    flat = "like you just launched your new ai crash course and your new skills like what was it you released"
+    good = "Like, you just launched your new AI crash course and your new skills. What was it you released?"
+    assert process.looks_flat(flat.split()) and not process.looks_flat(good.split())
+    assert not process.looks_flat("yeah okay sure".split())
+
+    class R:
+        def __init__(self, text):
+            self.segments = [_Seg(0, 5, text, 0.01, -0.3)]
+
+    calls = []
+
+    def ask(file_tuple, prompt):
+        calls.append(prompt)
+        return R(flat if not prompt else good)
+
+    monkeypatch.setattr(process, "_ask_model", ask)
+    assert process._plain_words(process._ask_well(("a", b"", "audio/wav"), "")) == good.split()
+    assert calls == ["", process._STYLE_PROMPT]
+    # a retry that lost half the words is not used
+    monkeypatch.setattr(process, "_ask_model", lambda f, p: R(flat if not p else "Like, you just launched."))
+    assert process._plain_words(process._ask_well(("a", b"", "audio/wav"), "")) == flat.split()
+
+
+def test_sound_with_no_words_is_found():
+    spans = [(0.0, 0.7), (17.4, 23.7), (24.2, 53.8), (54.6, 60.0)]
+    rows = [{"start_ms": 17500, "end_ms": 23500, "text": "a"}, {"start_ms": 24300, "end_ms": 53600, "text": "b"},
+            {"start_ms": 54756, "end_ms": 55676, "text": "Is that what you mean?"}]
+    missed = process.unheard(spans, rows)
+    assert len(missed) == 1 and abs(missed[0][0] - 55.98) < 0.05 and missed[0][1] == 60.0
+    assert process.unheard(spans, rows + [{"start_ms": 56000, "end_ms": 59800, "text": "c"}]) == []
+
+
+def test_a_time_in_the_gap_belongs_to_the_right_side():
+    table = [(0.0, 0.7, 0.0), (1.15, 7.45, 17.4)]
+    assert process.real_time(0.9, table, "start") == 17.4       # a line starting in the gap starts the next stretch
+    assert abs(process.real_time(0.9, table, "end") - 0.7) < 1e-6
+    assert abs(process.real_time(3.15, table, "start") - 19.4) < 1e-6

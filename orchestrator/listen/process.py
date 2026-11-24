@@ -54,8 +54,152 @@ def _language() -> str:
     return os.environ.get("AANYA_LISTEN_LANGUAGE", "").strip()
 
 
-def transcribe_file(path: Path, *, prompt: str = "") -> list[dict]:
-    """[{start_ms, end_ms, text}] for one audio file, times relative to its start."""
+# ── when exactly something was said ───────────────────────────────────────
+#
+# The model's own timestamps cannot be trusted across silence: a piece that
+# opens with 14 quiet seconds came back with its first sentence at 0.0, which
+# put a person's question in the middle of what the other side had said a
+# quarter of a minute earlier. So the timing comes from the audio. The quiet
+# stretches are found first, only the stretches with sound are sent for
+# transcription (joined, with a short gap between them), and each line's time
+# is mapped back to where that sound really was.
+
+_SR = 16000
+_SILENCE_DB = -42        # quieter than this is silence
+_SILENCE_MIN_S = 0.6     # for at least this long
+_PAD_S = 0.2             # kept either side of speech so no word is clipped
+_JOIN_GAP_S = 0.45       # quiet put between two stretches in what the model hears
+_MIN_SPAN_S = 0.3
+
+
+def _ffmpeg() -> str | None:
+    return shutil.which("ffmpeg")
+
+
+def speech_spans(path: Path) -> tuple[float, list[tuple[float, float]]] | None:
+    """(duration, [(start, end)]) in seconds: where there is sound in the
+    file. None when ffmpeg is missing or cannot read it."""
+    ff = _ffmpeg()
+    if not ff:
+        return None
+    try:
+        res = subprocess.run(
+            [ff, "-hide_banner", "-nostats", "-i", str(path), "-af",
+             f"silencedetect=noise={_SILENCE_DB}dB:d={_SILENCE_MIN_S}", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=300)
+    except Exception:  # noqa: BLE001
+        return None
+    err = res.stderr or ""
+    times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    if res.returncode != 0 or not times:
+        return None
+    h, m, sec = times[-1]
+    duration = int(h) * 3600 + int(m) * 60 + float(sec)
+    quiet: list[list[float]] = []
+    for kind, value in re.findall(r"silence_(start|end): (-?\d+(?:\.\d+)?)", err):
+        if kind == "start":
+            quiet.append([max(0.0, float(value)), duration])
+        elif quiet:
+            quiet[-1][1] = float(value)
+    spans, at = [], 0.0
+    for q0, q1 in quiet:
+        if q0 > at:
+            spans.append([at, q0])
+        at = max(at, q1)
+    if at < duration:
+        spans.append([at, duration])
+    out: list[list[float]] = []
+    for s0, s1 in spans:
+        if s1 - s0 < _MIN_SPAN_S:
+            continue
+        s0, s1 = max(0.0, s0 - _PAD_S), min(duration, s1 + _PAD_S)
+        if out and s0 - out[-1][1] < 0.3:
+            out[-1][1] = s1
+        else:
+            out.append([s0, s1])
+    return duration, [(a, b) for a, b in out]
+
+
+def _decode(path: Path):
+    """The file as 16 kHz mono samples (numpy int16), or None."""
+    import numpy as np
+
+    ff = _ffmpeg()
+    if not ff:
+        return None
+    try:
+        res = subprocess.run([ff, "-loglevel", "error", "-i", str(path), "-f", "s16le", "-ac", "1",
+                              "-ar", str(_SR), "-"], capture_output=True, timeout=300)
+    except Exception:  # noqa: BLE001
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+    return np.frombuffer(res.stdout, dtype=np.int16)
+
+
+def _compact(samples, spans):
+    """Only the stretches with sound, joined with a short quiet gap.
+    Returns (wav bytes, table) where table rows are
+    (start in the joined audio, end in the joined audio, real start)."""
+    import io
+    import wave
+
+    import numpy as np
+
+    gap = np.zeros(int(_JOIN_GAP_S * _SR), dtype=np.int16)
+    parts, table, at = [], [], 0.0
+    for s0, s1 in spans:
+        chunk = samples[int(s0 * _SR):int(s1 * _SR)]
+        if not len(chunk):
+            continue
+        if parts:
+            parts.append(gap)
+            at += _JOIN_GAP_S
+        length = len(chunk) / _SR
+        table.append((at, at + length, s0))
+        parts.append(chunk)
+        at += length
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(_SR)
+        w.writeframes(np.concatenate(parts).tobytes() if parts else b"")
+    return buf.getvalue(), table
+
+
+def real_time(t: float, table, edge: str = "start") -> float:
+    """A time in the joined audio → the time it really happened. A time that
+    falls in the quiet put between two stretches belongs to the NEXT stretch
+    when it is where a line starts, and to the previous one when it ends."""
+    rows = sorted(table)
+    pick = rows[0] if edge == "start" else rows[-1]
+    if edge == "start":
+        for row in rows:
+            pick = row
+            if t < row[1]:
+                break
+    else:
+        for row in reversed(rows):
+            pick = row
+            if t > row[0]:
+                break
+    c0, c1, r0 = pick
+    return r0 + min(max(t - c0, 0.0), c1 - c0)
+
+
+def _keep(text: str, nsp: float, logprob: float) -> bool:
+    # A line is noise only when the model is ALSO unsure of the words.
+    # no_speech alone is not evidence: real speech after eight seconds of
+    # silence came back at no_speech 0.61 with avg_logprob -0.25, and
+    # dropping it lost fifteen seconds of a real conversation. Measured
+    # noise: " you" at 0.45 / -2.44, " Thank you." at 0.80 / -0.87.
+    if not text or logprob < -1.0 or (nsp > _NO_SPEECH and logprob < -0.5):
+        return False
+    return not _HALLUCINATIONS.match(text)
+
+
+def _ask_model(file_tuple, prompt: str):
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("transcription is not set up on this server")
@@ -66,32 +210,126 @@ def transcribe_file(path: Path, *, prompt: str = "") -> list[dict]:
         options["prompt"] = prompt[-800:]
     if _language():
         options["language"] = _language()
-    with open(path, "rb") as fh:
-        result = OpenAI(api_key=api_key).audio.transcriptions.create(
-            model=_MODEL, file=(path.name, fh, "audio/webm"), response_format="verbose_json", **options)
-    segs = getattr(result, "segments", None) or []
+    return OpenAI(api_key=api_key).audio.transcriptions.create(
+        model=_MODEL, file=file_tuple, response_format="verbose_json",
+        timestamp_granularities=["word", "segment"], **options)
+
+
+# Sometimes the model answers in a flat style: no capitals, no full stops,
+# every "uh" kept. Seen on two real recordings, on some runs and not others.
+# A piece that comes back like that is asked for once more with a short
+# neutral example of the style wanted; the retry is used only when it is
+# written properly and has not lost words.
+_STYLE_PROMPT = "Okay. Yes, I think so. Let's begin, then."
+
+
+def _plain_words(result) -> list[str]:
+    text = " ".join(str(_field(seg, "text") or "") for seg in (getattr(result, "segments", None) or []))
+    return text.split()
+
+
+def looks_flat(words: list[str]) -> bool:
+    if len(words) < 12:
+        return False
+    marks = sum(1 for w in words if w[-1:] in ".?!,")
+    caps = sum(1 for w in words if w[:1].isupper())
+    return marks / len(words) < 0.04 and caps / len(words) < 0.06
+
+
+def _ask_well(file_tuple, prompt: str):
+    result = _ask_model(file_tuple, prompt)
+    words = _plain_words(result)
+    if prompt or not looks_flat(words):
+        return result
+    try:
+        again = _ask_model(file_tuple, _STYLE_PROMPT)
+    except Exception:  # noqa: BLE001
+        return result
+    w2 = _plain_words(again)
+    echoed = "let's begin, then" in " ".join(w2).lower()
+    if not looks_flat(w2) and len(w2) >= 0.85 * len(words) and not echoed:
+        return again
+    return result
+
+
+def _field(obj, key, default=None):
+    return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def _read_result(result, table) -> list[dict]:
+    words = [(float(_field(w, "start") or 0), float(_field(w, "end") or 0))
+             for w in (getattr(result, "words", None) or [])]
     out: list[dict] = []
-    for s in segs:
-        get = (lambda k, d=None: s.get(k, d)) if isinstance(s, dict) else (lambda k, d=None: getattr(s, k, d))
-        text = str(get("text") or "").strip()
-        nsp = float(get("no_speech_prob") or 0.0)
-        logprob = float(get("avg_logprob") or 0.0)
-        # A line is noise only when the model is ALSO unsure of the words.
-        # no_speech alone is not evidence: real speech after eight seconds of
-        # silence came back at no_speech 0.61 with avg_logprob -0.25, and
-        # dropping it lost fifteen seconds of a real conversation. Measured
-        # noise: " you" at 0.45 / -2.44, " Thank you." at 0.80 / -0.87.
-        if not text or logprob < -1.0 or (nsp > _NO_SPEECH and logprob < -0.5):
+    segs = getattr(result, "segments", None) or []
+    for seg in segs:
+        text = str(_field(seg, "text") or "").strip()
+        if not _keep(text, float(_field(seg, "no_speech_prob") or 0.0), float(_field(seg, "avg_logprob") or 0.0)):
             continue
-        if _HALLUCINATIONS.match(text):
-            continue
-        out.append({"start_ms": int(float(get("start") or 0) * 1000),
-                    "end_ms": int(float(get("end") or 0) * 1000), "text": text})
-    if not segs:
+        s0, s1 = float(_field(seg, "start") or 0), float(_field(seg, "end") or 0)
+        # The first and last word inside the segment are tighter than its own edges.
+        inside = [w for w in words if w[0] >= s0 - 0.15 and w[1] <= s1 + 0.15]
+        if inside:
+            s0, s1 = inside[0][0], inside[-1][1]
+        if table:
+            s0, s1 = real_time(s0, table, "start"), real_time(s1, table, "end")
+        out.append({"start_ms": int(s0 * 1000), "end_ms": int(max(s0, s1) * 1000), "text": text})
+    if not out and not segs:
         text = str(getattr(result, "text", "") or "").strip()
         if text and not _HALLUCINATIONS.match(text):
-            out.append({"start_ms": 0, "end_ms": 0, "text": text})
+            start = table[0][2] if table else 0.0
+            out.append({"start_ms": int(start * 1000), "end_ms": int(start * 1000), "text": text})
     return out
+
+
+_UNHEARD_MIN_S = 2.0
+
+
+def unheard(spans, rows: list[dict]) -> list[tuple[float, float]]:
+    """Stretches with sound that no line covers. The model sometimes leaves
+    out the last seconds of a piece that ends while someone is still talking
+    (measured: five seconds of a sentence, gone, on a piece cut at 60.0)."""
+    out = []
+    for s0, s1 in spans:
+        at = s0
+        for ln in sorted(rows, key=lambda r: r["start_ms"]):
+            a, b = ln["start_ms"] / 1000 - 0.3, ln["end_ms"] / 1000 + 0.3
+            if b <= at or a >= s1:
+                continue
+            if a - at >= _UNHEARD_MIN_S:
+                out.append((at, a))
+            at = max(at, b)
+        if s1 - at >= _UNHEARD_MIN_S:
+            out.append((at, s1))
+    return out
+
+
+def transcribe_file(path: Path, *, prompt: str = "") -> list[dict]:
+    """[{start_ms, end_ms, text}] for one audio file, times relative to its
+    start and taken from where the sound really is in it."""
+    found = speech_spans(path)
+    samples = _decode(path) if found else None
+    if found is None or samples is None:
+        # No ffmpeg: the model hears the file as it is and its own times are used.
+        with open(path, "rb") as fh:
+            return _read_result(_ask_well((path.name, fh.read(), "audio/webm"), prompt), None)
+    _, spans = found
+    if not spans:
+        return []              # nothing but silence: the model is not asked at all
+    wav, table = _compact(samples, spans)
+    if not table:
+        return []
+    rows = _read_result(_ask_well(("piece.wav", wav, "audio/wav"), prompt), table)
+    # One more go at whatever has sound but came back with no words.
+    missed = unheard(spans, rows)
+    if missed:
+        try:
+            wav2, table2 = _compact(samples, missed)
+            if table2:
+                rows += _read_result(_ask_well(("piece.wav", wav2, "audio/wav"), prompt), table2)
+                rows.sort(key=lambda r: r["start_ms"])
+        except Exception as exc:  # noqa: BLE001
+            print(f"[listen] warning: second pass failed: {exc}", file=sys.stderr)
+    return rows
 
 
 def _hint(session_id: int, source: str) -> str:
@@ -195,7 +433,49 @@ def _is_echo(mic_line: dict, system_lines: list[dict]) -> bool:
     return difflib.SequenceMatcher(None, " ".join(mw), " ".join(near)).ratio() >= 0.6
 
 
-def lines(session_id: int) -> list[dict]:
+_FIX_SYSTEM = """You are checking a speech-to-text transcript for names and terms the machine misheard.
+
+Return ONLY a JSON object: {"fixes": [{"heard": "...", "meant": "..."}]}
+
+A fix is for a product, company, person, place or technical term where the context makes the intended word certain, for example "clod code" meant "Claude Code", or "wipe coding" meant "vibe coding". "heard" must be copied exactly from the transcript and be specific enough that replacing it everywhere is safe: give a short phrase rather than one ordinary word that could also be meant literally somewhere else.
+
+Do not rephrase, fix grammar, add punctuation or change anything that is merely informal. If you are not sure, leave it out. At most 15 fixes; an empty list is the usual answer."""
+
+
+def find_corrections(transcript: str) -> list[dict]:
+    """Names and terms the transcription clearly misheard, as replacements.
+    The words people said are otherwise left exactly as transcribed."""
+    from ..providers.base import Message
+
+    try:
+        r = _provider().complete([Message(role="user", content=transcript[:_MAX_NOTE_CHARS])], system=_FIX_SYSTEM)
+        raw = _parse_json(r.content or "").get("fixes") or []
+    except Exception as exc:  # noqa: BLE001
+        print(f"[listen] warning: term check failed: {exc}", file=sys.stderr)
+        return []
+    low = transcript.lower()
+    out = []
+    for f in raw:
+        if not isinstance(f, dict):
+            continue
+        heard, meant = str(f.get("heard") or "").strip(), str(f.get("meant") or "").strip()
+        if not (3 <= len(heard) <= 40 and 2 <= len(meant) <= 40) or heard.lower() == meant.lower():
+            continue
+        if heard.lower() not in low:
+            continue
+        out.append({"heard": heard, "meant": meant})
+    return out[:15]
+
+
+def apply_corrections(text: str, fixes: list[dict]) -> str:
+    for f in sorted(fixes or [], key=lambda f: -len(f.get("heard") or "")):
+        heard, meant = f.get("heard") or "", f.get("meant") or ""
+        if heard and meant:
+            text = re.sub(r"(?<![^\W_])" + re.escape(heard) + r"(?![^\W_])", lambda m: meant, text, flags=re.I)
+    return text
+
+
+def lines(session_id: int, fix: bool = True) -> list[dict]:
     """What has been said so far, in order: [{start_ms, end_ms, who, text}].
     ``who`` is "You", "Others" or "" (no way to tell)."""
     segs = store.segments(session_id)
@@ -212,11 +492,16 @@ def lines(session_id: int) -> list[dict]:
         ln["who"] = "You" if two_sided else ""
         out.append(ln)
     out.sort(key=lambda ln: (ln["start_ms"], ln["who"]))
+    row = store.get(session_id) if fix else None
+    fixes = ((row or {}).get("notes") or {}).get("corrections") or []
+    if fixes:
+        for ln in out:
+            ln["text"] = apply_corrections(ln["text"], fixes)
     merged: list[dict] = []
     for ln in out:
         prev = merged[-1] if merged else None
-        if prev and prev["who"] == ln["who"] and ln["start_ms"] - prev["end_ms"] < 2500 \
-                and len(prev["text"]) < 600:
+        if prev and prev["who"] == ln["who"] and ln["start_ms"] - prev["end_ms"] < 1500 \
+                and len(prev["text"]) < 400:
             prev["text"] = (prev["text"] + " " + ln["text"]).strip()
             prev["end_ms"] = max(prev["end_ms"], ln["end_ms"])
         else:
@@ -513,7 +798,7 @@ def finalize(session_id: int) -> None:
     deadline = time.monotonic() + _WAIT_FOR_PIECES_S
     while time.monotonic() < deadline and progress(session_id)["waiting"]:
         time.sleep(1.0)
-    rows = lines(session_id)
+    rows = lines(session_id, fix=False)
     transcript = render(rows)
     if not transcript.strip():
         prog = progress(session_id)
@@ -527,8 +812,13 @@ def finalize(session_id: int) -> None:
                          summary="aanya listened, but nobody spoke.", notes={})
         return
     store.update(session_id, stage="writing notes", transcript=transcript)
+    fixes = find_corrections(transcript)
+    if fixes:
+        transcript = apply_corrections(transcript, fixes)
+        store.update(session_id, transcript=transcript)
     forget_saved(row.get("saved"))  # a second run replaces what the first one saved
     notes = write_notes(transcript, row.get("title") or "")
+    notes["corrections"] = fixes
     title = row.get("title") or notes.get("title") or \
         ("Conversation on " + _dt.datetime.now().strftime("%d %b, %H:%M"))
     notes["title"] = title
