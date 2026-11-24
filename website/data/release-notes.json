@@ -2,6 +2,17 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.59": {
+      "date": "2026-11-25",
+      "kind": "feature",
+      "notes": [
+        "servers: tell aanya a server's address and she keeps one connection open to it, so each step is quick and she remembers where she was. She also keeps notes on each machine for next time",
+        "when she needs a password or key for a server she asks in a box with hidden text. What you type is stored encrypted and is never shown in the chat",
+        "more than one computer: with aanya on two machines you can ask for something on the other one by name, such as \"get the report from my work laptop\". With no name she uses the computer you are typing on",
+        "work still running for an earlier message now also shows under your newest message, so it stays in view"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.58": {
       "date": "2026-11-24",
       "kind": "improvement",
