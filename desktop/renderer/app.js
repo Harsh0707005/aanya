@@ -137,6 +137,11 @@
 
   // ── Bootstrap ────────────────────────────────────────────────
   async function init() {
+    // The mirror of still-running work follows whatever message is newest.
+    try {
+      const mi = document.getElementById('messages-inner');
+      if (mi) new MutationObserver(scheduleLiveTail).observe(mi, { childList: true });
+    } catch { /* the chat works without it */ }
     wireIcons();
     wireDom();
     wireIpc();
@@ -3504,6 +3509,7 @@
   function appendThoughtStep(asst, text, taskId) {
     const step = parseActivityStep(text, taskId);
     if (asst._wl) asst._wl.step(step, text, taskId || null);
+    if (taskId) scheduleLiveTail();
     if (!asst._thoughtsEl) return;
     asst._thoughtsEl._body.appendChild(renderThoughtStep(step));
     asst._thoughts.steps = (asst._thoughts.steps || 0) + 1;
@@ -3878,6 +3884,89 @@
     ex.appendChild(msg);
     $('#messages-inner').appendChild(ex);
     maybeScroll();
+  }
+
+  // ── Work still going, shown under the newest message ──────────────────
+  // A helper belongs to the message that started it. When you've said
+  // something newer since, the same live rows are mirrored at the bottom of
+  // the chat so you don't scroll up to see how it's going. The rows are the
+  // owning message's own helper records, so the two can never disagree.
+
+  let _liveTail = null;
+  let _liveTailQueued = false;
+
+  function liveTailEl() {
+    if (_liveTail && _liveTail.el.isConnected) return _liveTail;
+    const box = $('#messages');
+    const inner = $('#messages-inner');
+    if (!box || !inner || !window.AanyaWorkLog) return null;
+    const el = document.createElement('div');
+    el.className = 'live-tail';
+    el.hidden = true;
+    const ref = document.createElement('button');
+    ref.type = 'button';
+    ref.className = 'reply-ref';
+    ref.title = 'Show the message that started this';
+    const wl = new AanyaWorkLog.WorkLog({ live: true });
+    wl.streaming = false;
+    wl.items = [{ type: 'helpers' }];
+    const note = document.createElement('div');
+    note.className = 'answer live-tail-note';
+    el.append(ref, wl.el, note);
+    inner.after(el);
+    _liveTail = { el, ref, wl, note, owner: null };
+    ref.addEventListener('click', () => {
+      const o = _liveTail && _liveTail.owner;
+      if (o && o.isConnected) o.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return _liveTail;
+  }
+
+  function scheduleLiveTail() {
+    if (_liveTailQueued) return;
+    _liveTailQueued = true;
+    requestAnimationFrame(() => { _liveTailQueued = false; syncLiveTail(); });
+  }
+
+  function syncLiveTail() {
+    const tail = liveTailEl();
+    if (!tail) return;
+    const helpers = new Map();
+    const tasks = [];
+    let owner = null;
+    for (const asst of $$('#messages-inner .msg-assistant')) {
+      if (!asst._tasks || !asst._wl || isLastExchange(asst)) continue;
+      for (const [id, t] of asst._tasks) {
+        if (!t.status || isTerminal(t.status) || isMonitorSourced(t)) continue;
+        const known = state.tasks.get(id);
+        if (known && known.fromHistory) continue;
+        const h = asst._wl.helpers.get(id);
+        if (!h) continue;
+        helpers.set(id, h);
+        tasks.push(t);
+        owner = owner || asst.closest('.exchange');
+      }
+    }
+    if (!helpers.size) {
+      if (!tail.el.hidden) { tail.el.hidden = true; tail.owner = null; }
+      return;
+    }
+    const wasHidden = tail.el.hidden;
+    tail.owner = owner;
+    const q = owner && owner.querySelector('.msg-user .bubble');
+    const text = q && q.textContent ? q.textContent.trim() : '';
+    tail.ref.textContent = text ? `Still working · Re: ${text.length > 80 ? text.slice(0, 79) + '…' : text}` : 'Still working on an earlier message';
+    tail.wl.helpers = helpers;
+    tail.wl.live = true;
+    tail.wl.render();
+    const upd = progressUpdatesText(tasks);
+    if (upd !== tail._upd) {
+      tail._upd = upd;
+      tail.note.innerHTML = upd ? AanyaMarkdown.renderMarkdownLite(upd) : '';
+      tail.note.hidden = !upd;
+    }
+    tail.el.hidden = false;
+    if (wasHidden) maybeScroll();
   }
 
   /** Text typed while aanya is still on this conversation's reply: add it to
@@ -5386,6 +5475,7 @@
       chip.innerHTML = `<span class="dot"></span><span class="chip-text">${escapeHtml(label)}</span>`;
     }
     refreshDispatchAnswer(asst);
+    scheduleLiveTail();
   }
 
   // Rewrite the assistant bubble's answer as workers progress / finish.
@@ -5685,6 +5775,7 @@
           t.update = ev.text;
           t.elapsed_seconds = ev.elapsed_seconds;
           refreshDispatchAnswer(host);
+          scheduleLiveTail();
         }
       }
       return;
@@ -5704,6 +5795,7 @@
       if (logOwner && logOwner === state.currentId) {
         const host = findAssistantForTask(id);
         if (host && host._wl && logLine) host._wl.helperLog(id, logLine);
+        scheduleLiveTail();
       }
       if (state.activityTab === 'tasks') scheduleRenderTasks();
       return;

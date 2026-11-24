@@ -4109,3 +4109,8 @@ body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { 
 /* Permission cards for an app/agent (Cursor, Claude Code): its logo on the card. */
 .ask-logo { width: 18px; height: 18px; border-radius: 4px; flex: none; }
 .ask-card.is-app .ask-tag { color: var(--text); font-size: 12.5px; }
+
+/* Work still going for an earlier message, mirrored under the newest one. */
+.live-tail { max-width: 780px; margin: 14px auto 0; padding: 0 28px; }
+.live-tail .reply-ref { margin-bottom: 4px; }
+.live-tail-note { margin-top: 8px; color: var(--text-dim); }
