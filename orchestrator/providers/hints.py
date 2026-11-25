@@ -45,6 +45,18 @@ def effort_for_run(level: str, worker: bool) -> str | None:
     return "low"
 
 
+# ── Thinking, and a cap on the reply ────────────────────────────────────────
+# ``thinking``: "off" asks a model that reasons silently before it writes to
+# skip that and start writing; "on"/None leaves the API default. Decided per
+# run by orchestrator/thinking.py. ``max_output_tokens`` caps one call's reply
+# (the one-word decision call uses it). An adapter that has no such switch
+# ignores them.
+thinking: contextvars.ContextVar[str | None] = contextvars.ContextVar("aanya_thinking", default=None)
+max_output_tokens: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "aanya_max_output_tokens", default=None
+)
+
+
 # ── Reply text as it is written ─────────────────────────────────────────────
 # When a caller wants to show the reply while the model is still writing it,
 # core.run puts a sink here for the length of the run. An adapter that can

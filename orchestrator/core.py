@@ -1199,6 +1199,11 @@ def run(
         _hints.effort_for_run(effort_level, _is_worker_source(source))
     )
     _sink_token = _hints.run_sink.set(_hints.TextSink(on_text) if on_text is not None else None)
+    # Whether the model should think before it writes (thinking.py). Asked
+    # now, so the small model answers while the context below is fetched.
+    from . import thinking as _thinking
+
+    _think = _thinking.Decision(query, effort_level, _is_worker_source(source))
     _stage_rt = stage_log.begin_run()
     _pf0 = time.monotonic()
     (
@@ -1219,6 +1224,8 @@ def run(
     )
     _stage_rt.context_ms = (time.monotonic() - _pf0) * 1000
     stage_log.emit("chat: context ready", "memory, history, projects", _stage_rt.context_ms)
+    _think_token = _hints.thinking.set(_think.result())
+    stage_log.emit(f"chat: thinking {_think.value}", _think.why, _think.ms or None)
 
     # ---- Prompt layout, built for prompt caching -------------------------
     # Providers cache the longest request prefix that is byte-identical to a
@@ -1511,6 +1518,10 @@ def run(
         outbound_files.set_current(None)
         conv_store.reset_current_id(conv_token)
         _hints.reset_reasoning_effort(_effort_hint_token)
+        try:
+            _hints.thinking.reset(_think_token)
+        except (ValueError, NameError):
+            _hints.thinking.set(None)
         try:
             _hints.run_sink.reset(_sink_token)
         except ValueError:
@@ -1962,6 +1973,11 @@ def _run_loop(
     stuck_strikes = 0
     protect_from = len(messages)  # replayed history + the request itself
     turn = 0
+    from . import thinking as _thinking
+    from .providers import hints as _run_hints
+
+    _escalation = _thinking.Escalation(_run_hints.thinking.get() or _thinking.ON)
+    _step_failed = False
     breaker = _LoopBreaker()
     info = _InfoGainTracker()
     looping = False
@@ -2250,6 +2266,7 @@ def _run_loop(
             # status line honestly reflects success vs. failure.
             if result.startswith("error:") or result.startswith("refused:"):
                 _status_failed(call.name, result)
+                _step_failed = True
             else:
                 _status(f"tool {call.name} done · {stage_log.fmt_ms(_duration_ms)}" if stage_log.enabled()
                         else f"tool {call.name} done")
@@ -2282,6 +2299,11 @@ def _run_loop(
             _status(f"note: {effort_watch.calls} tool calls on a {effort_watch.level} request — nudging toward an answer")
             messages.append(Message(role="user", content=_effort_note))
         _session_note = remote_nudge.take()
+        # Started without thinking and it is proving harder than it looked:
+        # think for the rest of the run (thinking.Escalation).
+        if _escalation.note(turn, _step_failed):
+            stage_log.emit("chat: thinking on", _escalation.reason)
+        _step_failed = False
         if _session_note:
             _status("note: repeated ssm_run_command — nudging toward a persistent session")
             messages.append(Message(role="user", content=_session_note))

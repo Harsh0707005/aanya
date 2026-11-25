@@ -68,12 +68,27 @@ class DeepSeekProvider(ModelProvider):
             kwargs["stop"] = self._stop
         if self._seed is not None:
             kwargs["seed"] = self._seed
-        # DEEPSEEK_THINKING=off: the model starts writing at once instead of
-        # reasoning silently first (measured: first words at 0.6 s instead of
-        # 2.4 s on a small prompt, and about 10 s on aanya's real prompt). Read
-        # on every call. Unset or "on" leaves the API default (thinking on).
-        if (os.environ.get("DEEPSEEK_THINKING") or "").strip().lower() in ("off", "0", "false", "no", "disabled"):
+        # Thinking off: the model starts writing at once instead of reasoning
+        # silently first (measured: first words at 0.6 s instead of 2.4 s on a
+        # small prompt). DEEPSEEK_THINKING=on|off pins it for every call;
+        # otherwise the run's own hint decides (orchestrator/thinking.py), and
+        # with neither the API default (thinking on) applies.
+        from . import hints as _hints
+
+        pinned = (os.environ.get("DEEPSEEK_THINKING") or "").strip().lower()
+        if _hints.thinking.get() == "never":
+            off = True          # an internal one-word call: no pin makes it think
+        elif pinned in ("off", "0", "false", "no", "disabled"):
+            off = True
+        elif pinned in ("on", "1", "true", "yes", "enabled"):
+            off = False
+        else:
+            off = _hints.thinking.get() == "off"
+        if off:
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        cap = _hints.max_output_tokens.get()
+        if cap and "max_tokens" not in kwargs:
+            kwargs["max_tokens"] = int(cap)
         return kwargs
 
     def complete(
@@ -92,6 +107,17 @@ class DeepSeekProvider(ModelProvider):
             deepseek_messages.insert(0, {"role": "system", "content": system})
 
         from . import hints as _hints
+
+        if "extra_body" not in kwargs:
+            # A call that thinks is refused ("reasoning_content ... must be
+            # passed back") when an earlier step of the same run made a tool
+            # call WITHOUT thinking, which is exactly what happens when a run
+            # starts fast and thinking is switched on part-way. An empty
+            # reasoning field on those steps satisfies it (checked against the
+            # API; it changes nothing for steps that did think).
+            for m in deepseek_messages:
+                if m.get("role") == "assistant" and m.get("tool_calls") and "reasoning_content" not in m:
+                    m["reasoning_content"] = ""
 
         sink = _hints.current_sink()
         if sink is not None:
