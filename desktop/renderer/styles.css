@@ -1203,13 +1203,13 @@ html.platform-mac .sidebar-header .wordmark { position: relative; top: -2px; }
 .msg-assistant:has(.answer-skeleton) .msg-copy { display: none; }
 /* The reply while it is still being written. */
 .msg-assistant:has(.answer.is-streaming) .msg-copy { display: none; }
+/* A steady caret after the last word. It does not blink: the text moves under
+   it every frame, and a blink that restarts with each update reads as flicker. */
 .answer.is-streaming > :last-child::after {
-  content: ""; display: inline-block; width: 7px; height: 1.05em; margin-left: 3px;
-  vertical-align: text-bottom; background: var(--text-dim); border-radius: 1px;
-  animation: reply-caret 1s steps(2, start) infinite;
+  content: ""; display: inline-block; width: 2px; height: 1.05em; margin-left: 2px;
+  vertical-align: text-bottom; background: var(--text-dim); border-radius: 1px; opacity: .7;
 }
-@keyframes reply-caret { to { visibility: hidden; } }
-@media (prefers-reduced-motion: reduce) { .answer.is-streaming > :last-child::after { animation: none; } }
+.answer.is-streaming > .settle { animation: none; }
 .msg-assistant .answer {
   font-size: var(--font-chat, 15px);
   line-height: 1.6;

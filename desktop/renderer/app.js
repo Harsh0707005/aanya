@@ -3405,23 +3405,16 @@
       if (event.type === 'reply_start') {
         // A new model step: what was written before it was a step, not the reply.
         stream.preview = '';
+        if (stream._writer) stream._writer.shown = 0;
         return;
       }
       stream.preview = (stream.preview || '') + (event.text || '');
-      if (!stream._previewTimer) {
-        stream._previewTimer = setTimeout(() => {
-          stream._previewTimer = null;
-          if (stream.answered) return;
-          showPreviewText(asst, stream.preview);
-          if (conversationId === state.currentId) maybeScroll();
-        }, 70);
-      }
+      writePreview(stream, asst, conversationId);
       return;
     }
 
     if (event.type === 'answer') {
       stream.answered = true;
-      endPreview(stream, asst);
       // You typed something the run finished before reading: it goes out as
       // your next message instead (its bubble is redrawn by that send).
       const leftovers = Array.isArray(event.unconsumed) ? event.unconsumed.filter((t) => t && String(t).trim()) : [];
@@ -3442,9 +3435,12 @@
       // keeps updating as those workers finish.
       if (asst) asst._managerAnswer = answer;
       if (asst && asst._tasks && asst._tasks.size > 0) {
+        endPreview(stream, asst);
         refreshDispatchAnswer(asst);
       } else if (asst && asst._answerEl) {
-        showAnswerText(asst, answer);
+        // Mid-sentence when the answer lands: the writer runs on to the end
+        // of the finished text, then the real answer is painted over it.
+        finishPreview(stream, asst, answer, () => showAnswerText(asst, answer));
       }
       const stillRunning = [...(asst && asst._tasks ? asst._tasks.values() : [])]
         .some((t) => t.status && !isTerminal(t.status));
@@ -4151,19 +4147,103 @@
     return lib && asst && asst._appCards && asst._appCards.size ? lib.stripConnectLinks(text) : text;
   }
 
-  // Text still being written: drawn like an answer, marked so it reads as
-  // unfinished (a caret, no copy button) until the real answer replaces it.
-  function showPreviewText(asst, text) {
-    if (!asst || !asst._answerEl || !String(text || '').trim()) return;
+  // ── The reply while it is being written ─────────────────────────────
+  // Text arrives from the server in uneven bursts. Painting each burst as it
+  // lands looks jumpy, so a small writer sits in between: it holds what has
+  // arrived and reveals it a few characters per frame, faster when it is
+  // behind, so the words flow at an even pace. Each frame the revealed text is
+  // drawn through the same in-place updater as a finished answer (nodes that
+  // did not change are left alone), with none of the entrance animations a
+  // finished answer gets, which is what made it flicker.
+
+  // Half-written markdown would flash its raw marks ("**bol") before turning
+  // into formatting: leave an unclosed mark at the end of the last line out
+  // until its partner arrives.
+  function tidyPartial(text) {
+    const cut = text.lastIndexOf('\n') + 1;
+    let last = text.slice(cut);
+    const fences = (text.match(/^```/gm) || []).length;
+    if (/^`{1,2}$/.test(last)) return text.slice(0, cut);   // a code fence still arriving (opening or closing)
+    if (fences % 2 === 1) return text;                  // inside a code block: show as is
+    if (((last.match(/\*/g) || []).length) % 2 === 1 && last.endsWith('*')) last = last.slice(0, -1);   // half of a "**"
+    if (((last.match(/\*\*/g) || []).length) % 2 === 1) last = last.slice(0, last.lastIndexOf('**')) + last.slice(last.lastIndexOf('**') + 2);
+    if (((last.match(/`/g) || []).length) % 2 === 1) last = last.slice(0, last.lastIndexOf('`')) + last.slice(last.lastIndexOf('`') + 1);
+    // A link whose address is still arriving: show its words only.
+    last = last.replace(/\[([^\]]*)\]\([^)]*$/, '$1').replace(/\[([^\]]*)$/, '$1');
+    return text.slice(0, cut) + last;
+  }
+
+  function paintPartial(asst, text) {
+    const el = asst && asst._answerEl;
+    if (!el || !String(text || '').trim()) return;
+    const html = AanyaMarkdown.renderMarkdownLite(tidyPartial(text));
+    if (el._html === html) return;
+    el._html = html;
+    el.classList.remove('reveal');
+    if (window.AanyaMorph) window.AanyaMorph.morph(el, html);
+    else el.innerHTML = html;
+    el.hidden = false;
+    el.classList.add('is-streaming');
+  }
+
+  // How many characters to reveal this frame: a steady reading pace, rising
+  // with the backlog so the writer is never more than about a second behind.
+  function revealStep(backlog, dtMs, hurry) {
+    const perSecond = hurry ? Math.max(900, backlog * 5) : Math.max(140, backlog * 2.2);
+    return Math.max(1, Math.round((perSecond * Math.min(dtMs, 80)) / 1000));
+  }
+
+  function writePreview(stream, asst, conversationId) {
+    if (!asst || !asst._answerEl) return;
     // Helpers are running for this message: its bubble shows them instead.
     if (asst._tasks && asst._tasks.size > 0) return;
-    setAnswer(asst._answerEl, text);
-    asst._answerEl.hidden = false;
-    asst._answerEl.classList.add('is-streaming');
+    let w = stream._writer;
+    if (!w) w = stream._writer = { shown: 0, raf: 0, last: 0, done: null, target: null };
+    if (w.raf) return;
+    const tick = (now) => {
+      w.raf = 0;
+      const target = w.target != null ? w.target : (stream.preview || '');
+      if (w.shown > target.length) w.shown = target.length;
+      const backlog = target.length - w.shown;
+      if (backlog > 0) {
+        const dt = w.last ? now - w.last : 16;
+        let next = Math.min(target.length, w.shown + revealStep(backlog, dt, w.target != null));
+        // Land on a word boundary when one is close, so words appear whole.
+        const sp = target.indexOf(' ', next);
+        if (sp !== -1 && sp - next <= 6) next = sp + 1;
+        w.shown = next;
+        paintPartial(asst, target.slice(0, w.shown));
+        if (conversationId === state.currentId) maybeScroll();
+      }
+      w.last = now;
+      if (w.shown < target.length) { w.raf = requestAnimationFrame(tick); return; }
+      w.last = 0;
+      if (w.done) { const done = w.done; w.done = null; done(); }
+    };
+    w.raf = requestAnimationFrame(tick);
+  }
+
+  // The finished answer arrived. If the writer is still catching up, it runs
+  // on (quickly) through the finished text and `paint` is called at the end;
+  // otherwise `paint` runs now.
+  function finishPreview(stream, asst, finalText, paint) {
+    const w = stream && stream._writer;
+    const finish = () => { endPreview(stream, asst); paint(); };
+    const previewing = w && asst && asst._answerEl && asst._answerEl.classList.contains('is-streaming');
+    if (!previewing || document.hidden || w.shown >= String(finalText || '').length) { finish(); return; }
+    w.target = String(finalText || '');
+    w.done = finish;
+    if (!w.raf) writePreview(stream, asst, stream.conversationId);
+    // Never leave the real answer waiting on an animation frame that may not come.
+    setTimeout(() => { if (w.done) { w.done = null; finish(); } }, 1500);
   }
 
   function endPreview(stream, asst) {
-    if (stream && stream._previewTimer) { clearTimeout(stream._previewTimer); stream._previewTimer = null; }
+    const w = stream && stream._writer;
+    if (w) {
+      if (w.raf) cancelAnimationFrame(w.raf);
+      w.raf = 0; w.done = null; w.target = null;
+    }
     if (asst && asst._answerEl) asst._answerEl.classList.remove('is-streaming');
   }
 
