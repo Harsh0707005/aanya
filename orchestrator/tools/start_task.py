@@ -91,6 +91,12 @@ def _start_task(title: str, request: str, replace_running: bool = False, kind: s
         return "error: 'request' (the instruction to carry out) is required"
     if not title:
         title = request[:60]
+    try:  # the title is shown on the task's card and read out when it finishes
+        from ..humanise import auto as _humanise_auto
+
+        title = _humanise_auto.polish_short(title)
+    except Exception:
+        pass
     kind = infer_kind(request, kind)
 
     # Production: a user past today's allowance cannot start new background

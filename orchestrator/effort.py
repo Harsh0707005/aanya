@@ -82,6 +82,20 @@ def assess(query: str) -> str:
     return STANDARD
 
 
+# The shape of a chat reply, repeated next to the request itself. The full
+# rules are in prompts/writing_style.md, but deep in a long prompt they were
+# followed loosely: measured over 16 everyday messages, replies averaged 191
+# words with bold lead-ins and bullet lists. Stated here, beside the question,
+# they hold.
+_REPLY_SHAPE = (
+    "Your reply: talk, don't write a document. Answer in the first sentence. Under about 100 words "
+    "(150 if they asked for a plan or a comparison) unless they asked for depth or for a piece of "
+    "writing. Plain sentences: no headings, no tables, no bold labels, and a list only for real steps "
+    "or at most four options. One example at most. Keep the one catch they would regret not knowing, "
+    "drop background, alternatives and caveats that don't change what they should do. If there is "
+    "more worth having, name it in a few words at the end instead of including it."
+)
+
 _GUIDANCE = {
     QUICK: (
         "Effort for this request: QUICK — the user asked for a fast, short answer. Answer "
@@ -101,7 +115,8 @@ _GUIDANCE = {
         "look at Y?\") instead of doing it. Go further only if (a) a memory above shows the "
         "user wants thoroughness for this kind of request, or (b) getting it wrong would be "
         "costly or hard to undo (sending, deleting, paying, changing servers or someone "
-        "else's data) — then check what that risk needs, no more."
+        "else's data) — then check what that risk needs, no more. "
+        + _REPLY_SHAPE
     ),
     DEEP: (
         "Effort for this request: DEEP — the user asked for depth this time. Be thorough: "

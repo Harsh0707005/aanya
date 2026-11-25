@@ -205,6 +205,12 @@ def _share_progress_note(content: str | None) -> None:
     note = _progress_note_text(content)
     if not note:
         return
+    try:
+        from .humanise import auto as _humanise_auto
+
+        note = _humanise_auto.polish_short(note)
+    except Exception:
+        pass
     _status(f"note: {note}")
     try:
         from .tasks import progress as task_progress

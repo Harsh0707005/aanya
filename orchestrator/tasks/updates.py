@@ -107,6 +107,12 @@ def compose(task, *, provider=None, since: float = 0.0) -> str | None:
     if not text or text.upper().startswith("NOTHING") or len(text) < 12:
         return None
     text = text[:400]
+    try:
+        from ..humanise import auto as _humanise_auto
+
+        text = _humanise_auto.polish_short(text)
+    except Exception:
+        pass
     try:  # a non-owner never sees partner or tool names, same as in replies
         from .. import public_surface
 

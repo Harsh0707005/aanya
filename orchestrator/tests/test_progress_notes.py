@@ -26,4 +26,4 @@ def test_a_note_is_published_as_a_note_line(monkeypatch):
     monkeypatch.setattr(core, "_status", lines.append)
     core._share_progress_note("Found her LinkedIn; reading her posts now.")
     core._share_progress_note("")
-    assert lines == ["note: Found her LinkedIn; reading her posts now."]
+    assert lines == ["note: Found her LinkedIn. Reading her posts now."]   # tidied like a reply

@@ -111,3 +111,25 @@ def test_writing_rules_are_in_the_prompt_and_can_be_turned_off(monkeypatch):
     assert load_stable_system_prompt() == load_stable_system_prompt()      # stable: cache-safe
     monkeypatch.setenv("AANYA_WRITING_STYLE", "0")
     assert "How you write." not in load_stable_system_prompt()
+
+
+def test_short_visible_text_gets_the_same_cleanup():
+    from orchestrator.humanise import auto
+
+    assert auto.polish_short("On it — checking the logs now; back in a minute…") == \
+        "On it: checking the logs now. Back in a minute..."
+    assert auto.polish_short("Which “models” did you mean?") == 'Which "models" did you mean?'
+    kept = auto.polish_short("Run `a; b` then open https://x.y/a;b")
+    assert "`a; b`" in kept and "https://x.y/a;b" in kept       # code and links untouched
+    assert auto.polish_short("") == "" and auto.polish_short(None) is None
+    assert auto.polish_short("Reading the file you sent.") == "Reading the file you sent."
+
+
+def test_question_cards_notes_and_titles_are_cleaned(monkeypatch):
+    from orchestrator.tools import ask_user
+
+    q, h, d, opts = ask_user._polished("Send it — or wait?", "", "It’s ready; say when",
+                                       [{"label": "Send — now", "description": "Goes out…"}, "Wait"])
+    assert q == "Send it: or wait?" or "—" not in q
+    assert "’" not in d and ";" not in d
+    assert "—" not in opts[0]["label"] and "…" not in opts[0]["description"] and opts[1] == "Wait"

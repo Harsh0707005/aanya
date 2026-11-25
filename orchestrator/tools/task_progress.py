@@ -21,6 +21,12 @@ def _task_progress_tool(update: str = "") -> str:
     update = (update or "").strip()
     if not update:
         return "error: update is empty."
+    try:
+        from ..humanise import auto as _humanise_auto
+
+        update = _humanise_auto.polish_short(update)
+    except Exception:
+        pass
     task_id = _task_progress.current_task_id()
     if task_id is None:
         return "error: no active background task — task_progress only has an effect inside a background task."

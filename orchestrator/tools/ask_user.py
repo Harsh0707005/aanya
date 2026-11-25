@@ -59,12 +59,30 @@ def _set_waiting(task_id: str | None, text: str | None) -> None:
         pass
 
 
+def _polished(question, header, details, options):
+    """The card's words get the same cleanup as a reply."""
+    try:
+        from ..humanise import auto as _humanise_auto
+
+        p = _humanise_auto.polish_short
+        if isinstance(options, list):
+            options = [
+                {**o, **{k: p(o[k]) for k in ("label", "description") if isinstance(o.get(k), str)}}
+                if isinstance(o, dict) else p(o)
+                for o in options
+            ]
+        return p(question), p(header), p(details), options
+    except Exception:
+        return question, header, details, options
+
+
 def _ask_user(question: str = "", options=None, kind: str = "choice", header: str = "",
               multi_select: bool = False, allow_other: bool = True, details: str = "",
               cancel_event=None, app: dict | None = None, grant: str | None = None,
               secret: dict | None = None) -> str:
     # `app` / `grant` / `secret` are set by aanya's own code (agent_permissions,
     # tools/machines.py), never by the model: the tool's schema doesn't offer them.
+    question, header, details, options = _polished(question, header, details, options)
     try:
         payload = user_input.normalize(question, options, kind=kind, header=header,
                                        multi_select=multi_select, allow_other=allow_other,
@@ -134,6 +152,12 @@ def _ask_user(question: str = "", options=None, kind: str = "choice", header: st
 
 def _share_with_user(message: str = "", files=None) -> str:
     message = (message or "").strip()
+    try:
+        from ..humanise import auto as _humanise_auto
+
+        message = _humanise_auto.polish_short(message)
+    except Exception:
+        pass
     paths = [str(f).strip() for f in (files or []) if str(f).strip()]
     dropped_for_policy = False
     if paths:

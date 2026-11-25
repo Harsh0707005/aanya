@@ -103,14 +103,18 @@ _NUM_RANGE = re.compile(r"(?<=\d)\s?[\u2013\u2014]\s?(?=\d)")
 _DASH = re.compile(r"\s*[\u2014\u2013]\s*|\s+--\s+")
 
 
-def _sweep_line(line: str) -> str:
+def _sweep_line(line: str, after_kept: bool = False) -> str:
+    """`after_kept`: this text continues a line right after a link or code
+    span, so a dash at its very start joins two parts of one sentence."""
     line = _NUM_RANGE.sub("-", line)
     out, pos = [], 0
     for m in _DASH.finditer(line):
         before, after = line[pos:m.start()], line[m.end():]
         out.append(before)
         head = (line[:m.start()]).lstrip(" \t-*+>#0123456789.)")
-        if not before.strip() or not after.strip():
+        if after_kept and pos == 0 and not before.strip() and after.strip():
+            sep = ", "            # "see https://x.y — it is live"
+        elif not before.strip() or not after.strip():
             sep = "," if before.strip() else ""   # "Thanks -" at a line end
         elif len(head.split()) <= 4 and not re.search(r"[,.;:!?]", head):
             sep = ": "            # a short label: "Step two: restart"
@@ -143,7 +147,8 @@ def _sweep_dashes(text: str) -> str:
         if parts[i] is None:
             continue
         if dashes:
-            parts[i] = "\n".join(_sweep_line(ln) for ln in parts[i].split("\n"))
+            lines = parts[i].split("\n")
+            parts[i] = "\n".join(_sweep_line(ln, after_kept=(i > 0 and n == 0)) for n, ln in enumerate(lines))
         if "**" in parts[i]:
             parts[i] = _BOLD_LEADIN.sub(_debold, parts[i])
     return "".join(p for p in parts if p is not None)
@@ -154,6 +159,45 @@ def polish_reply(text: str) -> str:
     if mode() == "off":
         return text
     return polish(text)
+
+
+def polish_short(text):
+    """Any other words of hers the person reads: a progress note beside a
+    step, a helper's update, a question card and its options, a task's title.
+    The same cleanup as a reply (straight quotes, no dashes, stock words
+    out). These are a line or two, so without it they were the last place her
+    text still read as machine-written. Anything that is not a non-empty
+    string comes back unchanged."""
+    if not isinstance(text, str) or not text.strip() or mode() == "off":
+        return text
+    lead = text[: len(text) - len(text.lstrip())]
+    tail = text[len(text.rstrip()):]
+    out = polish(text.strip())
+    if not isinstance(out, str) or not out.strip():
+        return text
+    try:
+        out = _sweep_short(out)
+    except Exception:
+        pass
+    return lead + out.strip() + tail
+
+
+_CURLY = {"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'", "\u2026": "..."}
+_SEMI = re.compile(r";\s+([a-zA-Z])")
+
+
+def _sweep_short(text: str) -> str:
+    """What the density-based rules leave behind in a line or two: curly
+    quotes, the ellipsis character, and a semicolon joining two clauses
+    (made two sentences). Code and links are left alone."""
+    parts = _KEEP.split(text)
+    for i in range(0, len(parts), 2):          # even slots are prose, odd are kept spans
+        chunk = parts[i]
+        for bad, good in _CURLY.items():
+            chunk = chunk.replace(bad, good)
+        chunk = _SEMI.sub(lambda m: ". " + m.group(1).upper(), chunk)
+        parts[i] = chunk
+    return "".join(parts)
 
 
 def _squash(s: str) -> str:

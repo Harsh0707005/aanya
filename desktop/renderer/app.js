@@ -4160,6 +4160,11 @@
   // into formatting: leave an unclosed mark at the end of the last line out
   // until its partner arrives.
   function tidyPartial(text) {
+    // The finished answer has its dashes and curly quotes straightened on the
+    // server; do the same to the text in flight so it doesn't change look
+    // when the final version lands.
+    text = text.replace(/\s*[\u2014\u2013]\s*/g, ', ').replace(/[\u201c\u201d]/g, '"')
+      .replace(/[\u2018\u2019]/g, "'").replace(/\u2026/g, '...');
     const cut = text.lastIndexOf('\n') + 1;
     let last = text.slice(cut);
     const fences = (text.match(/^```/gm) || []).length;
