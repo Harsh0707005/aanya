@@ -83,6 +83,13 @@ _STARTUP_DELAY_SECONDS = 20
 # the claim is already recorded — silently lose those users' mail.
 _SEND_GAP_SECONDS = 0.6
 _USER_PAGE_SIZE = 100
+# The mail has a download button per system, and the Windows and Linux builds
+# finish a few minutes after the Mac one. A version is announced once all three
+# are published. If one never arrives (its build failed) the mail still goes
+# out after this long, counted from when this process first saw the version.
+_OTHER_FEEDS = ("latest-win.json", "latest-linux.json")
+_HOLD_SECONDS = 45 * 60
+_MIN_NUDGE_GAP_SECONDS = 20
 _MAX_USER_PAGES = 1000  # runaway guard, ~100k accounts
 
 _VERSION_RE = re.compile(r"[0-9]+(\.[0-9]+)+")
@@ -682,7 +689,55 @@ def _check_once(dry_run: bool) -> dict:
         _log(f"version {version} already handled (status=unknown) — nothing to send")
         return {"status": "already_handled", "version": version, "sent": 0}
 
+    waiting = _waiting_for(version)
+    if waiting:
+        first = _first_seen.setdefault(version, time.monotonic())
+        held = time.monotonic() - first
+        if held < _HOLD_SECONDS:
+            _log(f"version {version}: waiting for {', '.join(waiting)} before announcing")
+            return {"status": "waiting", "version": version, "sent": 0, "waiting_for": waiting}
+        _log(f"version {version}: {', '.join(waiting)} still not published after "
+             f"{int(held // 60)} min, announcing anyway")
+    _first_seen.pop(version, None)
     return notify_version(version, dry_run=dry_run)
+
+
+_first_seen: dict[str, float] = {}
+
+
+def _waiting_for(version: str) -> list[str]:
+    """The other systems' feeds that are not at ``version`` yet. Only for the
+    standard feed: an overridden feed URL has no sibling feeds to wait on."""
+    base = feed_url()
+    if not base.endswith("/latest.json"):
+        return []
+    root = base[: -len("latest.json")]
+    waiting = []
+    for name in _OTHER_FEEDS:
+        m = fetch_manifest(root + name)
+        if not isinstance(m, dict) or str(m.get("version") or "").strip() != version:
+            waiting.append(name)
+    return waiting
+
+
+_nudge_lock = threading.Lock()
+_last_nudge = 0.0
+
+
+def nudge() -> bool:
+    """Check the feed now, in the background, instead of at the next poll.
+    Called when the release workflow reports that it finished. It carries no
+    data: what is announced is only ever what the published feed says, once,
+    so anyone calling it can at most cause one early check. False when a check
+    was already asked for moments ago."""
+    global _last_nudge
+    with _nudge_lock:
+        now = time.monotonic()
+        if _last_nudge and now - _last_nudge < _MIN_NUDGE_GAP_SECONDS:
+            return False
+        _last_nudge = now
+    threading.Thread(target=check_once, name="release-notice-nudge", daemon=True).start()
+    return True
 
 
 # ---------------------------------------------------------------------------

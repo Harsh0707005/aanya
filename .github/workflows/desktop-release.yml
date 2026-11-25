@@ -690,3 +690,15 @@ jobs:
             echo "- **runs on:** any x86_64 Linux with glibc ≥ 2.31 (Ubuntu 20.04+, Debian 11+, Fedora 32+…); needs libfuse2 or run with --appimage-extract-and-run"
             echo "- **signing:** none (Linux has no code-signing gate; verify the sha256)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Every system's build is published: tell the server, so the "new version"
+  # mail goes out now and not at its next 15-minute poll. Skipped when any
+  # build failed (the server then announces on its own after a wait).
+  announce:
+    needs: [build-and-upload, build-and-upload-windows, build-and-upload-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tell the server the release is published
+        run: |
+          curl -fsS -X POST --retry 5 --retry-delay 10 --retry-all-errors --max-time 20 \
+            https://api.doitaanya.com/webhook/release || echo "could not reach the server, it will pick the release up on its next poll"

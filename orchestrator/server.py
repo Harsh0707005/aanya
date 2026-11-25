@@ -43,6 +43,7 @@ Endpoints:
     POST /device/heartbeat — keep the device marked live (~every 20s)
     GET  /device/list     — currently connected devices
     POST /webhook/github  — GitHub push webhook (HMAC auth, no bearer token)
+    POST /webhook/release — desktop release finished: check the release feed now
     GET  /webhook/whatsapp — Meta WhatsApp Cloud API verify handshake
     POST /webhook/whatsapp — Meta WhatsApp Cloud API inbound messages
 
@@ -1703,6 +1704,17 @@ async def github_webhook(request: Request) -> dict:
         )
     result = deploy_queue.on_push(payload)
     return {"ok": True, "result": result}
+
+
+@app.post("/webhook/release")
+async def release_webhook() -> dict:
+    """The desktop release workflow calls this when every system's build is
+    published, so the "new version" mail goes out now instead of at the next
+    15-minute poll. No token and no body: it only asks for a feed check, and
+    the check announces nothing but what the published feed says, once."""
+    from . import release_notices
+
+    return {"ok": True, "checking": release_notices.nudge()}
 
 
 @app.get("/webhook/whatsapp")

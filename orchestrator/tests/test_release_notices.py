@@ -523,3 +523,56 @@ def test_recipients_carry_the_systems_their_devices_reported(env, monkeypatch):
 
     monkeypatch.setattr(device_history, "for_users", lambda ids: 1 / 0)
     assert len(rn.resolve_recipients()) == 2               # a device lookup problem never drops anyone
+
+
+def _per_system_feed(env, monkeypatch, others):
+    """Mac feed from ``env``; the Windows / Linux feeds at ``others[name]``."""
+    def fetcher(url, timeout):
+        for name, version in others.items():
+            if url.endswith("/" + name):
+                if version is None:
+                    raise OSError("not published")
+                return {"version": version}
+        return env.feed["manifest"]
+
+    rn.set_fetcher(fetcher)
+    monkeypatch.setattr(rn, "_first_seen", {})
+
+
+def test_a_version_is_announced_only_when_every_system_has_it(env, monkeypatch):
+    env.store.claim("0.9.0", "seed", "baseline")
+    v = env.feed["manifest"]["version"]
+    others = {"latest-win.json": "0.9.0", "latest-linux.json": v}
+    _per_system_feed(env, monkeypatch, others)
+
+    res = rn.check_once()
+    assert res["status"] == "waiting" and res["waiting_for"] == ["latest-win.json"]
+    assert env.sent == [] and env.store.get_row(v) is None      # nothing claimed: it can still go out
+
+    others["latest-win.json"] = v
+    assert rn.check_once()["sent"] == 2
+    assert rn.check_once()["status"] == "already_handled"
+
+
+def test_a_system_that_never_arrives_does_not_block_the_mail_forever(env, monkeypatch):
+    env.store.claim("0.9.0", "seed", "baseline")
+    v = env.feed["manifest"]["version"]
+    _per_system_feed(env, monkeypatch, {"latest-win.json": None, "latest-linux.json": v})
+    assert rn.check_once()["status"] == "waiting"
+    rn._first_seen[v] -= rn._HOLD_SECONDS + 1
+    assert rn.check_once()["sent"] == 2
+
+
+def test_the_release_webhook_asks_for_a_check_and_cannot_be_hammered(monkeypatch):
+    from fastapi.testclient import TestClient
+    from orchestrator import server
+
+    ran = []
+    done = threading.Event()
+    monkeypatch.setattr(rn, "check_once", lambda **k: (ran.append(1), done.set()))
+    monkeypatch.setattr(rn, "_last_nudge", 0.0)
+    client = TestClient(server.app)
+    assert client.post("/webhook/release").json() == {"ok": True, "checking": True}
+    assert done.wait(2)
+    assert client.post("/webhook/release").json() == {"ok": True, "checking": False}
+    assert ran == [1]
