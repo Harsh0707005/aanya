@@ -486,41 +486,123 @@ def _clean_version(version: str) -> str:
     return re.sub(r"[\r\n]+", " ", str(version or "")).strip()
 
 
+_RELEASES_BASE = "https://aanya-releases-014490262341.s3.ap-south-1.amazonaws.com/desktop"
+# One installer per system. These addresses always serve the newest release
+# (the release workflow re-uploads each one), so a link in an old mail still
+# gives the current app. Order is the order the buttons appear in.
+_INSTALLERS = (
+    ("mac", "download for macOS", f"{_RELEASES_BASE}/aanya-desktop-latest-arm64.dmg"),
+    ("windows", "download for Windows", f"{_RELEASES_BASE}/aanya-desktop-latest-x64-setup.exe"),
+    ("linux", "download for Linux", f"{_RELEASES_BASE}/aanya-desktop-latest-x86_64.AppImage"),
+)
+_PLATFORM_KEYS = {
+    "darwin": "mac", "mac": "mac", "macos": "mac",
+    "win32": "windows", "windows": "windows", "win": "windows",
+    "linux": "linux",
+}
+_MAX_NOTES = 6
+_RELEASE_NOTES_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "website", "data", "release-notes.json",
+)
+
+
+def _platform_keys(platforms) -> list[str]:
+    """What a device reported (darwin, win32, linux) as mac / windows / linux,
+    in button order, without repeats. Unknown values are dropped."""
+    seen = {_PLATFORM_KEYS.get(str(x or "").strip().lower()) for x in (platforms or [])}
+    return [key for key, _label, _url in _INSTALLERS if key in seen]
+
+
+def _installers_for(platforms) -> list[tuple[str, str]]:
+    """(label, url) for each system this person uses, or all three when we
+    do not know which one they are on."""
+    keys = _platform_keys(platforms)
+    return [(label, url) for key, label, url in _INSTALLERS if not keys or key in keys]
+
+
+def _tidy_note(note: str) -> str:
+    """One release note as a line of mail copy: one line, no semicolon or
+    long dash (the mail's own copy rules), no trailing full stop."""
+    t = re.sub(r"\s+", " ", str(note or "")).strip()
+    t = t.replace(" — ", ", ").replace("—", ", ").replace(";", ",")
+    return t.rstrip(".").strip()
+
+
+def release_notes_for(version: str, path: str | None = None) -> list[str]:
+    """What is new in ``version``, from website/data/release-notes.json (the
+    same list the download page and the in-app walkthrough use). Empty when
+    the version has no entry or the file cannot be read."""
+    try:
+        with open(path or _RELEASE_NOTES_PATH, encoding="utf-8") as fh:
+            entry = (json.load(fh).get("versions") or {}).get(_clean_version(version)) or {}
+        notes = [_tidy_note(n) for n in (entry.get("notes") or [])]
+    except Exception:  # noqa: BLE001 - the mail still goes out without the list
+        return []
+    return [n for n in notes if n]
+
+
 def _render_new_version(
-    version: str, url: str, user: dict | None = None
+    version: str,
+    url: str,
+    user: dict | None = None,
+    notes: list[str] | None = None,
+    platforms=None,
 ) -> tuple[str, str, str]:
-    """Subject/html/text for a new desktop release. ``user`` only feeds the
-    greeting ("hi there," when omitted)."""
+    """Subject/html/text for a new desktop release.
+
+    ``notes`` is what changed (read from the release notes when omitted),
+    ``platforms`` is which systems this person uses aanya on (taken from
+    ``user["platforms"]`` when omitted). With no known system the mail offers
+    all three installers. ``url`` is kept for callers that pass it and is no
+    longer shown: each button goes straight to that system's installer."""
     name = _greeting_name(user)
     name_html = html_lib.escape(name, quote=False)
     v = _clean_version(version)
     v_html = html_lib.escape(v, quote=False)
     subject = f"aanya {v} is out"
-    body = (
-        _p(f"hi {name_html},")
-        + _p(
-            f"there's a new version of the aanya desktop app: {v_html}. "
-            "it's the same app, just newer, and you can install it right "
-            "over the one you have."
-        )
-        + _cta_button(url, _APPROVED_CTA_LABEL)
-        + _p(
-            f'<a href="{html_lib.escape(url, quote=True)}" '
-            f'style="color:#a8641f;text-decoration:underline;word-break:break-all;">'
-            f"{html_lib.escape(url, quote=False)}</a>"
-        )
-        + _p("that page always points at the current release.")
-        + _signoff()
+    if notes is None:
+        notes = release_notes_for(v)
+    notes = [_tidy_note(n) for n in (notes or []) if _tidy_note(n)]
+    shown, more = notes[:_MAX_NOTES], max(0, len(notes) - _MAX_NOTES)
+    if platforms is None and isinstance(user, dict):
+        platforms = user.get("platforms")
+    installers = _installers_for(platforms)
+
+    intro = f"there's a new version of the aanya desktop app: {v_html}."
+    update = (
+        "already have the app? you don't need to download anything. open aanya "
+        "and it will offer the update, or choose Check for Updates in the menu, "
+        "then restart to install."
     )
-    text = (
-        f"hi {name},\n\n"
-        f"there's a new version of the aanya desktop app: {v}. "
-        "it's the same app, just newer, and you can install it right "
-        "over the one you have.\n\n"
-        "that page always points at the current release.\n\n"
-        f"{_APPROVED_CTA_LABEL}: {url}\n\n"
-        "aanya\n\nhttps://doitaanya.com/"
+    fresh = (
+        "setting it up on a new computer? get the installer here."
+        if len(installers) == 1
+        else "setting it up on a new computer? pick the installer for it."
     )
+
+    body = _p(f"hi {name_html},") + _p(intro)
+    if shown:
+        items = "".join(
+            f'<li style="margin:0 0 8px 0;">{html_lib.escape(n, quote=False)}</li>' for n in shown
+        )
+        body += _p("what's new:") + (
+            f'<ul style="margin:0 0 16px 0;padding:0 0 0 20px;font-family:{_FONT_BODY};'
+            f'font-size:15px;line-height:1.6;color:#55503f;">{items}</ul>'
+        )
+        if more:
+            body += _p(f"and {more} more.")
+    body += _p(update) + _p(fresh)
+    for label, link in installers:
+        body += _cta_button(link, label)
+
+    text = f"hi {name},\n\nthere's a new version of the aanya desktop app: {v}.\n\n"
+    if shown:
+        text += "what's new:\n" + "".join(f"- {n}\n" for n in shown)
+        text += (f"and {more} more.\n" if more else "") + "\n"
+    text += update + "\n\n" + fresh + "\n\n"
+    text += "".join(f"{label}: {link}\n" for label, link in installers)
+    text += "\naanya\n\nhttps://doitaanya.com/"
     return subject, _wrap_html(subject, body), text
 
 

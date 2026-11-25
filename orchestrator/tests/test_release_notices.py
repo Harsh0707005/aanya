@@ -506,3 +506,20 @@ def test_cli_default_is_check_and_dry_run_is_inert(env):
     assert env.store.rows["1.2.0"]["status"] == "seed"
     env.feed["manifest"] = OSError("down")
     assert rn.main([]) == 1
+
+
+def test_recipients_carry_the_systems_their_devices_reported(env, monkeypatch):
+    from orchestrator import device_history
+
+    env.users["active"] = [
+        {"id": "u-1", "email": "ada@real-domain.io", "display_name": "Ada"},
+        {"id": "u-2", "email": "bo@real-domain.io", "display_name": ""},
+    ]
+    monkeypatch.setattr(device_history, "for_users", lambda ids: {
+        "u-1": [{"platform": "win32"}, {"platform": "darwin"}, {"platform": ""}]})
+    got = {r["email"]: r for r in rn.resolve_recipients()}
+    assert got["ada@real-domain.io"]["platforms"] == ["darwin", "win32"]
+    assert "platforms" not in got["bo@real-domain.io"]     # unknown: the mail offers all three
+
+    monkeypatch.setattr(device_history, "for_users", lambda ids: 1 / 0)
+    assert len(rn.resolve_recipients()) == 2               # a device lookup problem never drops anyone

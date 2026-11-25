@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import json
 import re
 import uuid
 
@@ -525,22 +526,54 @@ def test_send_download_link_accepts_email_string(clear_resend_env, monkeypatch):
 
 def test_new_version_template_content():
     user = {"email": "ada@real-domain.io", "display_name": "Ada"}
-    subject, html, text = notify._render_new_version("1.2.3", notify._DOWNLOAD_URL, user)
+    notes = ["listen: she can hear your meetings", "quote part of a reply; ask about it."]
+    subject, html, text = notify._render_new_version(
+        "1.2.3", notify._DOWNLOAD_URL, user, notes=notes, platforms=["win32"])
     assert subject == "aanya 1.2.3 is out"
     for blob in (html, text):
         assert "hi Ada," in blob
         assert "there's a new version of the aanya desktop app: 1.2.3." in blob
-        assert "it's the same app, just newer, and you can install it right over the one you have." in blob
-        assert "that page always points at the current release." in blob
-    # CTA button + the plain URL as its own link, same pattern as the approved mail.
-    assert notify._APPROVED_CTA_LABEL in html
-    assert html.count('href="https://doitaanya.com/download"') == 2
-    assert text.endswith(
-        f"{notify._APPROVED_CTA_LABEL}: https://doitaanya.com/download\n\n"
-        "aanya\n\nhttps://doitaanya.com/"
-    )
+        # what is new, from the release notes (tidied to the mail's copy rules)
+        assert "what's new:" in blob
+        assert "listen: she can hear your meetings" in blob
+        assert "quote part of a reply, ask about it" in blob
+        # people who have the app update from inside it
+        assert "already have the app? you don't need to download anything." in blob
+        assert "Check for Updates" in blob
+        # only this person's system is offered
+        assert "download for Windows" in blob
+        assert "download for macOS" not in blob and "download for Linux" not in blob
+        assert "aanya-desktop-latest-x64-setup.exe" in blob
+    assert text.endswith("aanya\n\nhttps://doitaanya.com/")
     # Same light-cream + amber brand shell as _render_approved.
     assert "#f5f2ea" in html and "#a8641f" in html
+
+
+def test_new_version_offers_every_installer_when_the_system_is_unknown():
+    _s, html, text = notify._render_new_version("1.2.3", notify._DOWNLOAD_URL, notes=[])
+    for blob in (html, text):
+        for label in ("download for macOS", "download for Windows", "download for Linux"):
+            assert label in blob
+        assert "what's new:" not in blob          # no notes: no empty heading
+    assert html.count("<a href=") == 4            # three installers and the footer
+
+
+def test_new_version_buttons_follow_the_systems_on_the_user():
+    user = {"email": "a@real-domain.io", "platforms": ["linux", "darwin", "darwin", "plan9"]}
+    _s, html, text = notify._render_new_version("1.2.3", notify._DOWNLOAD_URL, user, notes=[])
+    assert text.index("download for macOS") < text.index("download for Linux")
+    assert "download for Windows" not in text and "download for Windows" not in html
+
+
+def test_new_version_reads_the_release_notes_file(tmp_path):
+    f = tmp_path / "release-notes.json"
+    f.write_text(json.dumps({"versions": {"9.9.9": {"notes": [f"note {i}." for i in range(9)]}}}))
+    assert notify.release_notes_for("9.9.9", str(f))[0] == "note 0"
+    assert notify.release_notes_for("1.0.0", str(f)) == []
+    assert notify.release_notes_for("9.9.9", str(tmp_path / "missing.json")) == []
+    _s, _h, text = notify._render_new_version(
+        "9.9.9", notify._DOWNLOAD_URL, notes=notify.release_notes_for("9.9.9", str(f)))
+    assert "- note 5\n" in text and "- note 6" not in text and "and 3 more." in text
 
 
 def test_new_version_greeting_falls_back_without_a_user():
@@ -567,7 +600,7 @@ def test_send_new_version_sends_one_mail(clear_resend_env, monkeypatch):
     assert result["ok"] is True
     assert calls[0]["to"] == ["ada@real-domain.io"]
     assert calls[0]["subject"] == "aanya 2.0.0 is out"
-    assert "https://doitaanya.com/download" in calls[0]["html"]
+    assert "aanya-desktop-latest-arm64.dmg" in calls[0]["html"]
 
 
 def test_send_new_version_missing_email_is_skipped(clear_resend_env, monkeypatch):

@@ -462,13 +462,40 @@ def _active_users() -> list[dict]:
     return users
 
 
+def _platforms_by_user(user_ids) -> dict[str, list[str]]:
+    """Which systems each person has used the desktop app on (darwin, win32,
+    linux), from what their devices reported. Best effort: empty on any
+    problem, and the mail then offers every installer."""
+    ids = [str(i) for i in user_ids if i]
+    if not ids:
+        return {}
+    try:
+        from . import device_history
+
+        seen = device_history.for_users(ids)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"could not read devices for the download buttons: {exc}")
+        return {}
+    out: dict[str, list[str]] = {}
+    for uid, devices in (seen or {}).items():
+        used = sorted({str(d.get("platform") or "").strip().lower() for d in devices} - {""})
+        if used:
+            out[str(uid)] = used
+    return out
+
+
 def resolve_recipients(extra_to: Iterable[str] = ()) -> list[dict]:
     """Deliverable, case-insensitively de-duplicated recipients: every active
     account plus ``extra_to``. Skipped addresses are logged."""
-    candidates: list[dict] = [
-        {"email": (u.get("email") or "").strip(), "display_name": u.get("display_name") or ""}
-        for u in _active_users()
-    ]
+    users = _active_users()
+    systems = _platforms_by_user([u.get("id") for u in users])
+    candidates: list[dict] = []
+    for u in users:
+        c = {"email": (u.get("email") or "").strip(), "display_name": u.get("display_name") or ""}
+        used = systems.get(str(u.get("id") or ""))
+        if used:
+            c["platforms"] = used        # the mail then offers only these installers
+        candidates.append(c)
     candidates += [{"email": (e or "").strip(), "display_name": ""} for e in extra_to]
 
     seen: set[str] = set()
