@@ -2,6 +2,17 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.61": {
+      "date": "2026-11-26",
+      "kind": "improvement",
+      "notes": [
+        "quote part of a reply: select any words in one of aanya's answers and press Quote. They sit above the message box, and what you type next is about that part",
+        "selected text now has a clear highlight in both light and dark",
+        "on Windows, the empty space at the left of the top bar is gone",
+        "on a Mac, the window buttons, the aanya name and the top bar icons now sit on one line"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.60": {
       "date": "2026-11-25",
       "kind": "feature",
