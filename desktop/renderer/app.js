@@ -3398,8 +3398,30 @@
       return;
     }
 
+    // The reply as she writes it. A preview only: the "answer" event that
+    // follows carries the finished text and replaces whatever is shown here.
+    if (event.type === 'reply_start' || event.type === 'reply_delta') {
+      if (stream.answered) return;
+      if (event.type === 'reply_start') {
+        // A new model step: what was written before it was a step, not the reply.
+        stream.preview = '';
+        return;
+      }
+      stream.preview = (stream.preview || '') + (event.text || '');
+      if (!stream._previewTimer) {
+        stream._previewTimer = setTimeout(() => {
+          stream._previewTimer = null;
+          if (stream.answered) return;
+          showPreviewText(asst, stream.preview);
+          if (conversationId === state.currentId) maybeScroll();
+        }, 70);
+      }
+      return;
+    }
+
     if (event.type === 'answer') {
       stream.answered = true;
+      endPreview(stream, asst);
       // You typed something the run finished before reading: it goes out as
       // your next message instead (its bubble is redrawn by that send).
       const leftovers = Array.isArray(event.unconsumed) ? event.unconsumed.filter((t) => t && String(t).trim()) : [];
@@ -3442,6 +3464,7 @@
       // in "streaming" until a trailing done/closed event (which may not come).
       const failedBeforeAnswer = !stream.answered;
       stream.answered = true;
+      endPreview(stream, asst);
       if (onScreen) syncProcessingLabel();
       if (failedBeforeAnswer && asst && asst._thoughts && !asst._thoughts.steps && asst._thoughtsEl) {
         asst._thoughtsEl.remove(); // "Worked for 1s · 0 steps" above an error is noise
@@ -4126,6 +4149,22 @@
   function answerForDisplay(asst, text) {
     const lib = appCardsLib();
     return lib && asst && asst._appCards && asst._appCards.size ? lib.stripConnectLinks(text) : text;
+  }
+
+  // Text still being written: drawn like an answer, marked so it reads as
+  // unfinished (a caret, no copy button) until the real answer replaces it.
+  function showPreviewText(asst, text) {
+    if (!asst || !asst._answerEl || !String(text || '').trim()) return;
+    // Helpers are running for this message: its bubble shows them instead.
+    if (asst._tasks && asst._tasks.size > 0) return;
+    setAnswer(asst._answerEl, text);
+    asst._answerEl.hidden = false;
+    asst._answerEl.classList.add('is-streaming');
+  }
+
+  function endPreview(stream, asst) {
+    if (stream && stream._previewTimer) { clearTimeout(stream._previewTimer); stream._previewTimer = null; }
+    if (asst && asst._answerEl) asst._answerEl.classList.remove('is-streaming');
   }
 
   function showAnswerText(asst, text) {

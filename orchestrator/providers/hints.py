@@ -43,3 +43,52 @@ def effort_for_run(level: str, worker: bool) -> str | None:
     if worker or level == "deep":
         return None
     return "low"
+
+
+# ── Reply text as it is written ─────────────────────────────────────────────
+# When a caller wants to show the reply while the model is still writing it,
+# core.run puts a sink here for the length of the run. An adapter that can
+# stream then asks the API for a stream, hands each piece of text to
+# ``sink.write`` as it arrives, and still returns the same whole Response it
+# always did. No sink (every background run, every test) means the plain
+# non-streaming call, unchanged.
+
+class TextSink:
+    """What an adapter writes reply text into. ``begin`` marks the start of a
+    model call (earlier text from this run was a step, not the answer)."""
+
+    def __init__(self, on_event) -> None:
+        self._on_event = on_event
+
+    def begin(self) -> None:
+        self._emit({"type": "reply_start"})
+
+    def write(self, text: str) -> None:
+        if text:
+            self._emit({"type": "reply_delta", "text": text})
+
+    def _emit(self, event: dict) -> None:
+        try:
+            self._on_event(event)
+        except Exception:  # noqa: BLE001 - showing text early must never break a call
+            pass
+
+
+# Two variables on purpose. ``run_sink`` is the run's sink, set by core.run for
+# the whole run. ``text_sink`` is what an adapter reads, and core sets it only
+# around the run's OWN model call: a tool that calls a model itself during the
+# run (looking at a picture, a second opinion, a review) must not have its
+# output shown as the reply.
+run_sink: contextvars.ContextVar["TextSink | None"] = contextvars.ContextVar(
+    "aanya_run_sink", default=None
+)
+text_sink: contextvars.ContextVar["TextSink | None"] = contextvars.ContextVar(
+    "aanya_text_sink", default=None
+)
+
+
+def current_sink() -> "TextSink | None":
+    try:
+        return text_sink.get()
+    except Exception:  # noqa: BLE001
+        return None

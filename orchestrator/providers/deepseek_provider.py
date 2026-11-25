@@ -4,7 +4,9 @@ import os
 from openai import OpenAI
 
 from .base import Message, ModelProvider, Response, ToolCall
-from .openai_provider import _to_openai_messages, _to_openai_tools, parse_tool_arguments, usage_from_openai
+from .openai_provider import (
+    _to_openai_messages, _to_openai_tools, parse_tool_arguments, stream_chat, usage_from_openai,
+)
 
 _DEFAULT_BASE_URL = "https://api.deepseek.com"
 _DEFAULT_MODEL = "deepseek-chat"
@@ -82,6 +84,12 @@ class DeepSeekProvider(ModelProvider):
         deepseek_messages = _to_openai_messages(messages)
         if system:
             deepseek_messages.insert(0, {"role": "system", "content": system})
+
+        from . import hints as _hints
+
+        sink = _hints.current_sink()
+        if sink is not None:
+            return stream_chat(self._client, self._model, deepseek_messages, kwargs, sink, _tool_call)
 
         result = self._client.chat.completions.create(
             model=self._model,

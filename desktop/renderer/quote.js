@@ -178,7 +178,7 @@
     if (!el || !el.closest) return null;
     var a = el.closest('.msg-assistant .answer');
     if (!a || !a.closest('#messages-inner')) return null;
-    if (a.querySelector('.answer-skeleton')) return null;   // still being written
+    if (a.querySelector('.answer-skeleton') || a.classList.contains('is-streaming')) return null;   // still being written
     return a;
   }
 

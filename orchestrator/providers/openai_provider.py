@@ -82,6 +82,57 @@ def _tool_call_wire(tc: ToolCall) -> dict:
     }
 
 
+def stream_chat(client, model: str, messages: list, kwargs: dict, sink, make_tool_call) -> Response:
+    """One chat completion, streamed: text goes to ``sink.write`` as it
+    arrives, and the same Response a plain call builds is returned at the end
+    (content, tool calls with their arguments joined, usage, finish reason).
+    Shared by the adapters that speak this wire format."""
+    params = dict(kwargs)
+    params["stream"] = True
+    params["stream_options"] = {"include_usage": True}
+    content: list[str] = []
+    calls: dict[int, dict] = {}
+    model_name, finish, last_usage = model, None, None
+    with client.chat.completions.create(model=model, messages=messages, **params) as stream:
+        for chunk in stream:
+            model_name = getattr(chunk, "model", None) or model_name
+            if getattr(chunk, "usage", None) is not None:
+                last_usage = chunk
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            if choice.finish_reason:
+                finish = choice.finish_reason
+            delta = choice.delta
+            if delta is None:
+                continue
+            if delta.content:
+                content.append(delta.content)
+                sink.write(delta.content)
+            for tc in delta.tool_calls or []:
+                slot = calls.setdefault(tc.index, {"id": None, "name": "", "arguments": "", "extra": {}})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function:
+                    if tc.function.name:
+                        slot["name"] += tc.function.name
+                    if tc.function.arguments:
+                        slot["arguments"] += tc.function.arguments
+    tool_calls = []
+    for i in sorted(calls):
+        c = calls[i]
+        wire = {"id": c["id"], "type": "function",
+                "function": {"name": c["name"], "arguments": c["arguments"]}}
+        tool_calls.append(make_tool_call(c["id"], c["name"], c["arguments"], wire))
+    return Response(
+        content="".join(content),
+        model=model_name,
+        tool_calls=tool_calls,
+        raw={"choices": [{"finish_reason": finish}], "streamed": True},
+        usage=usage_from_openai(last_usage) if last_usage is not None else {},
+    )
+
+
 def usage_from_openai(result) -> dict:
     """Normalize an OpenAI-shaped `usage` object. Shared by every adapter
     that speaks this wire format (OpenAI, DeepSeek, Gemini-compat).
@@ -179,6 +230,10 @@ class OpenAIProvider(ModelProvider):
             effort = (_hints.reasoning_effort.get() or "").strip().lower()
         if effort in {"minimal", "low", "medium", "high"} and _takes_reasoning_effort(self._model):
             kwargs["reasoning_effort"] = effort
+
+        sink = _hints.current_sink()
+        if sink is not None:
+            return stream_chat(self._client, self._model, openai_messages, kwargs, sink, _tool_call)
 
         result = self._client.chat.completions.create(
             model=self._model,

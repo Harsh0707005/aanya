@@ -1201,6 +1201,15 @@ html.platform-mac .sidebar-header .wordmark { position: relative; top: -2px; }
 .msg-copy:hover, .msg-copy:focus-visible { color: var(--text); background: var(--hover); outline: none; }
 .msg-copy.copied { color: var(--accent, var(--text)); }
 .msg-assistant:has(.answer-skeleton) .msg-copy { display: none; }
+/* The reply while it is still being written. */
+.msg-assistant:has(.answer.is-streaming) .msg-copy { display: none; }
+.answer.is-streaming > :last-child::after {
+  content: ""; display: inline-block; width: 7px; height: 1.05em; margin-left: 3px;
+  vertical-align: text-bottom; background: var(--text-dim); border-radius: 1px;
+  animation: reply-caret 1s steps(2, start) infinite;
+}
+@keyframes reply-caret { to { visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) { .answer.is-streaming > :last-child::after { animation: none; } }
 .msg-assistant .answer {
   font-size: var(--font-chat, 15px);
   line-height: 1.6;

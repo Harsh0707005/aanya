@@ -1406,7 +1406,17 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         if scrub_for_caller:
                             event = public_surface.scrub_input_event(event)
                         return _sse(event)
+                    if kind in ("reply_start", "reply_delta"):
+                        # The reply as it is being written (a preview; the
+                        # "answer" event that follows is the reply itself).
+                        return _sse(event)
                     return None
+
+                reply_preview = public_surface.ReplyPreview(scrub_for_caller)
+
+                def _on_text(event: dict) -> None:
+                    for out in reply_preview.feed(event):
+                        session.put(out)
 
                 def _run() -> None:
                     # Status lines from core.run are attributed via this
@@ -1439,6 +1449,8 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                                     exclude_tools=headless_excluded_tools() | (getattr(screen_outcome_holder["outcome"], "exclude_tools", None) or set()),
                                     conversation_id=payload.conversation_id,
                                     thought_source=(lambda: _take_interjections(inbox_token, result)) if inbox_token else None,
+                                    # Spoken turns are heard, not read: nothing to show early.
+                                    on_text=None if payload.voice else _on_text,
                                 )
                             finally:
                                 result["unconsumed"] = turn_inbox.close(inbox_token)

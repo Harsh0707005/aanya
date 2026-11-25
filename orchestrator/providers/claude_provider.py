@@ -133,6 +133,12 @@ class ClaudeProvider(ModelProvider):
             messages=anthropic_messages,
             **kwargs,
         ) as stream:
+            from . import hints as _hints
+
+            sink = _hints.current_sink()
+            if sink is not None:
+                for piece in stream.text_stream:
+                    sink.write(piece)
             result = stream.get_final_message()
 
         text_parts = []

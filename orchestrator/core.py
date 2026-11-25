@@ -657,14 +657,27 @@ def _is_transient_api_error(exc: BaseException) -> bool:
     return any(c.__name__ in _TRANSIENT_NAMES for c in type(exc).__mro__)
 
 
-def _complete_with_retry(provider, messages, tools, system, cancel_event=None, *, patient: bool):
+def _complete_with_retry(provider, messages, tools, system, cancel_event=None, *, patient: bool,
+                         show_text: bool = False):
     """provider.complete, retried through transient API failures. Returns None
-    if the run was cancelled while waiting."""
+    if the run was cancelled while waiting. ``show_text`` (the run's own model
+    call only) lets the adapter show the reply as it is written, when the run
+    has somewhere to show it."""
     delays = _RETRY_DELAYS_PATIENT if patient else _RETRY_DELAYS_FOREGROUND
     attempt = 0
     while True:
         try:
-            return provider.complete(messages, tools=tools, system=system)
+            from .providers import hints as _hints
+
+            sink = _hints.run_sink.get() if show_text else None
+            if sink is None:
+                return provider.complete(messages, tools=tools, system=system)
+            sink.begin()              # each attempt and each step starts the shown text afresh
+            token = _hints.text_sink.set(sink)
+            try:
+                return provider.complete(messages, tools=tools, system=system)
+            finally:
+                _hints.text_sink.reset(token)
         except Exception as exc:
             if attempt >= len(delays) or not _is_transient_api_error(exc):
                 raise
@@ -1073,8 +1086,15 @@ def run(
     conversation_id: str | None = None,
     profile: str | None = None,
     extra_context: str | None = None,
+    on_text: Callable[[dict], None] | None = None,
 ) -> str:
-    """`profile` shapes how the run may work: None (default) or "code" — a
+    """`on_text`, when given, receives the reply as the model writes it:
+    {"type": "reply_start"} at the start of each model call and
+    {"type": "reply_delta", "text": ...} for each piece. It is a preview: the
+    returned string is still the answer (it may differ, since the final text
+    is cleaned up after the model finishes).
+
+    `profile` shapes how the run may work: None (default) or "code" — a
     task whose work is implementing/changing code in a repository, which must
     be delegated to a coding agent rather than done by hand (see
     _HandWorkGuard)."""
@@ -1178,6 +1198,7 @@ def run(
     _effort_hint_token = _hints.set_reasoning_effort(
         _hints.effort_for_run(effort_level, _is_worker_source(source))
     )
+    _sink_token = _hints.run_sink.set(_hints.TextSink(on_text) if on_text is not None else None)
     _stage_rt = stage_log.begin_run()
     _pf0 = time.monotonic()
     (
@@ -1490,6 +1511,10 @@ def run(
         outbound_files.set_current(None)
         conv_store.reset_current_id(conv_token)
         _hints.reset_reasoning_effort(_effort_hint_token)
+        try:
+            _hints.run_sink.reset(_sink_token)
+        except ValueError:
+            _hints.run_sink.set(None)
 
 
 # Consecutive IDENTICAL tool calls (same tool, same arguments, same result)
@@ -2001,7 +2026,7 @@ def _run_loop(
             try:
                 response = _complete_with_retry(
                     provider, messages, tools, system, cancel_event,
-                    patient=_is_worker_source(source),
+                    patient=_is_worker_source(source), show_text=True,
                 )
                 break
             except Exception as exc:

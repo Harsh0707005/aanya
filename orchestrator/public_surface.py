@@ -554,3 +554,63 @@ def scrub_input_event(event: dict) -> dict:
         return {**event, "input": card}
     except Exception:
         return event
+
+
+# ── The reply while it is being written ─────────────────────────────────────
+
+_PREVIEW_BREAK = re.compile(r"\n|(?<=[.!?:])\s")
+
+
+class ReplyPreview:
+    """Turns the model's raw text pieces into what may be shown early.
+
+    For the owner every piece passes straight through. For anyone else the
+    text is released a sentence (or line) at a time, and only while nothing in
+    it could be about how aanya is built: the first sentence that might be is
+    held back together with everything after it in that model call, and the
+    person simply sees the rest when the finished, checked answer arrives.
+    Holding back costs smoothness, never correctness, so the check here is
+    deliberately broad and never asks a model."""
+
+    def __init__(self, scrub: bool) -> None:
+        self._scrub = scrub
+        self._buf = ""
+        self._seen = ""
+        self._held = False
+        self._products = None
+
+    def feed(self, event: dict) -> list[dict]:
+        kind = event.get("type")
+        if kind == "reply_start":
+            self._buf, self._seen, self._held = "", "", False
+            return [event]
+        if kind != "reply_delta":
+            return []
+        text = str(event.get("text") or "")
+        if not self._scrub:
+            return [event] if text else []
+        if self._held:
+            return []
+        self._buf += text
+        cut = None
+        for m in _PREVIEW_BREAK.finditer(self._buf):
+            cut = m.end()
+        if cut is None:
+            return []
+        ready, self._buf = self._buf[:cut], self._buf[cut:]
+        if not self._ok(ready):
+            self._held = True
+            return []
+        self._seen += ready
+        return [{"type": "reply_delta", "text": ready}]
+
+    def _ok(self, piece: str) -> bool:
+        if self._products is None:
+            self._products = _products()
+        if _SECRET.search(piece) or _INTERNAL.search(piece) or _SELF_DISCLOSURE.search(piece):
+            return False
+        if re.search(r"\bcomposio\b", piece, re.I) or any(p.search(piece) for p, _ in self._products):
+            return False
+        recent = " ".join((self._seen + piece).split()[-120:])
+        sig = leak_signals(recent)
+        return not (sig["prompt"] or sig["tools"])
