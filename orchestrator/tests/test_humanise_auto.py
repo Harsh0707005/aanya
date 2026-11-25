@@ -133,3 +133,12 @@ def test_question_cards_notes_and_titles_are_cleaned(monkeypatch):
     assert q == "Send it: or wait?" or "—" not in q
     assert "’" not in d and ";" not in d
     assert "—" not in opts[0]["label"] and "…" not in opts[0]["description"] and opts[1] == "Wait"
+
+
+def test_ranges_of_numbers_amounts_and_times_stay_ranges():
+    from orchestrator.humanise import auto
+
+    out = auto.polish_reply("The month lands near **$270–280**. Nov 22–23 dipped to $5.45–6.60.")
+    assert "$270-280" in out and "Nov 22-23" in out and "$5.45-6.60" in out and ". 280" not in out
+    out = auto.polish_reply("Open 9am – 5pm, costs ₹500–₹700 or 10%–15%.")
+    assert "9am-5pm" in out and "₹500-₹700" in out and "10%-15%" in out

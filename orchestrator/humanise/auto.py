@@ -77,6 +77,11 @@ def _rules() -> dict:
     return rules
 
 
+_RANGE = re.compile(
+    r"([\d%](?:\s?(?:am|pm|AM|PM))?)\s?[\u2013\u2014]\s?(?=[$\u20b9\u20ac\u00a3]?\d)"
+)
+
+
 def polish(text: str) -> str:
     """The cleaned text, or `text` itself when there is nothing to do or
     anything goes wrong."""
@@ -85,6 +90,10 @@ def polish(text: str) -> str:
     try:
         from .pipeline import _run_stage1
 
+        # A range of numbers, amounts or times keeps its meaning only as a
+        # range. Done first: the dash rules below treated "$270-280" written
+        # with a long dash as a sentence break and produced "$270. 280".
+        text = _RANGE.sub(r"\1-", text)
         out, _ctx, _masked = _run_stage1(text, "standard", 0, _RULES_ON, _rules(), True)
     except Exception:
         return text
