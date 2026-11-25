@@ -2,6 +2,18 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.63": {
+      "date": "2026-11-26",
+      "kind": "improvement",
+      "notes": [
+        "aanya answers much faster. Most replies now start within a couple of seconds",
+        "you see her reply as she writes it, word by word, instead of waiting for the whole answer",
+        "her answers are shorter and easier to read: the point first, with a short list or table when it helps. Ask for more detail whenever you want it",
+        "a helper working in the background now shows once, under the message that started it",
+        "her short progress notes and questions read more naturally"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.62": {
       "date": "2026-11-26",
       "kind": "fix",
