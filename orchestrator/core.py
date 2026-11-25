@@ -201,6 +201,9 @@ def _progress_note_text(content: str | None) -> str:
     return text
 
 
+_DISPATCH_TOOLS = {"start_task", "resume_task"}
+
+
 def _share_progress_note(content: str | None) -> None:
     note = _progress_note_text(content)
     if not note:
@@ -2184,7 +2187,11 @@ def _run_loop(
         # Words she writes alongside tool calls ("Nothing on Google Flights
         # under £80, checking Skyscanner next.") are her progress updates:
         # the app shows them in the chat while the work goes on.
-        _share_progress_note(response.content)
+        # ...except beside the call that hands the work to a helper: the reply
+        # that follows is the acknowledgement, and both together read as her
+        # saying "started" twice.
+        if not all(c.name in _DISPATCH_TOOLS for c in (response.tool_calls or [])):
+            _share_progress_note(response.content)
 
         # Several tool calls in ONE response are independent by construction —
         # the model picked them without seeing each other's results — so run

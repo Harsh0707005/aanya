@@ -1389,6 +1389,10 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                 def _forward(event: dict) -> str | None:
                     kind = event.get("type")
                     if kind == "activity":
+                        # A helper an EARLIER message started reports to that
+                        # message, not to this turn (same rule as its task events).
+                        if event.get("task_id") and event["task_id"] in (session.preexisting_task_ids or set()):
+                            return None
                         session.record_activity(event)
                         if scrub_for_caller:
                             # Someone other than the owner: no model names,

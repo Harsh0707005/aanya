@@ -3358,6 +3358,12 @@
       // Never show internals (model names, tool/partner names, paths, raw output).
       const text = AanyaPlain.publicLine(event.text || '');
       if (!text) return;
+      // A helper's step belongs to the message that started that helper. A
+      // later message's stream can carry the same helper's lines (it asked
+      // about it, or nudged it); shown there they made a second, nameless
+      // "A helper" row under the newest reply, next to the real one.
+      const stepTask = event.task_id ? normalizeTaskId(event.task_id) : null;
+      if (stepTask && !(asst && asst._tasks && asst._tasks.has(stepTask))) return;
       // Thoughts panel always (even off-screen we keep DOM if messageEl exists)
       if (asst && asst._thoughtsEl) {
         appendThoughtStep(asst, text, event.task_id);

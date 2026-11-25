@@ -27,3 +27,29 @@ def test_a_note_is_published_as_a_note_line(monkeypatch):
     core._share_progress_note("Found her LinkedIn; reading her posts now.")
     core._share_progress_note("")
     assert lines == ["note: Found her LinkedIn. Reading her posts now."]   # tidied like a reply
+
+
+def test_no_note_beside_the_call_that_starts_a_helper(monkeypatch):
+    """The reply after start_task is the acknowledgement; a note saying the
+    same thing first made her say "started" twice."""
+    from orchestrator.providers.base import Response, ToolCall
+
+    monkeypatch.setenv("AANYA_NO_LEARN", "1")
+    notes = []
+    monkeypatch.setattr(core, "_share_progress_note", notes.append)
+    replies = iter([
+        Response(content="Dispatching that now.", model="m", raw={},
+                 tool_calls=[ToolCall(id="1", name="start_task", arguments={"title": "t", "request": "r"})]),
+        Response(content="Checking the folder first.", model="m", raw={},
+                 tool_calls=[ToolCall(id="2", name="task_note", arguments={"note": "x"})]),
+        Response(content="Started.", model="m", raw={}, tool_calls=[]),
+    ])
+
+    class P:
+        def complete(self, messages, tools=None, system=None):
+            return next(replies)
+
+    monkeypatch.setattr(core, "load_provider", lambda *a, **k: P())
+    monkeypatch.setattr(core, "execute", lambda name, args, **k: "ok")
+    assert core.run("do the thing", manager=True) == "Started."
+    assert notes == ["Checking the folder first."]
