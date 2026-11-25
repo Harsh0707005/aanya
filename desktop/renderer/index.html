@@ -11,6 +11,9 @@
   <link rel="stylesheet" href="memory.css" />
   <link rel="stylesheet" href="memory-import.css" />
   <link rel="stylesheet" href="listen.css" />
+  <link rel="stylesheet" href="quote.css" />
+  <!-- Windows-only layout corrections; applies only under html.platform-win. -->
+  <link rel="stylesheet" href="platform-win.css" />
   <link rel="stylesheet" href="onboarding.css" />
 </head>
 <body>
@@ -377,6 +380,8 @@
     </div>
   </div>
 
+  <script src="platform.js"></script>
+
   <script src="../lib/panel-layout.js"></script>
   <script src="../lib/viewer.js"></script>
   <script src="icons.js"></script>
@@ -396,6 +401,8 @@
   <script src="worklog.js"></script>
   <script src="ask-cards.js"></script>
   <script src="dictation.js"></script>
+  <!-- quote.js: select part of a reply and quote it in the next message. -->
+  <script src="quote.js"></script>
   <script src="app.js"></script>
   <!-- monitors.js is a mount hook for another worker's widget. A missing or
        failing external script cannot abort app.js (already run) and carries

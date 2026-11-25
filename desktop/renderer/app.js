@@ -1999,6 +1999,7 @@
     leaveOfficeForChat();
     state.viewToken += 1;
     state.currentId = null;
+    if (window.AanyaQuote) AanyaQuote.clear();   // a quote belongs to the chat it came from
     state.messages = [];
     state.processing = false;
     window.aanya.settingsSet({ lastConversationId: null });
@@ -2104,6 +2105,7 @@
     if (!opts.keepMode) leaveOfficeForChat();
     state.viewToken += 1;
     state.currentId = id;
+    if (window.AanyaQuote) AanyaQuote.clear();   // a quote belongs to the chat it came from
     window.aanya.settingsSet({ lastConversationId: id });
     if (unreadDone.delete(id)) saveUnread();
     renderConvoList();
@@ -2395,7 +2397,7 @@
       user.className = 'msg msg-user';
       const bubble = document.createElement('div');
       bubble.className = 'bubble';
-      bubble.textContent = AanyaMarkdown.stripAttachedFileBlocks(m.query);
+      setUserText(bubble, AanyaMarkdown.stripAttachedFileBlocks(m.query));
       user.appendChild(bubble);
       if (m.user_attachments && m.user_attachments.length) {
         user.appendChild(attachChips(m.user_attachments, 'user'));
@@ -2412,7 +2414,7 @@
       u.className = 'msg msg-user interjected';
       const b = document.createElement('div');
       b.className = 'bubble';
-      b.textContent = extra;
+      setUserText(b, extra);
       u.appendChild(b);
       wrap.appendChild(u);
     }
@@ -3121,6 +3123,12 @@
   // `opts.text` sends that text instead of the composer's (used by a Connect
   // card's Continue): the composer, its draft and any staged files are left
   // exactly as they are.
+  /** A user bubble's text; quoted parts of her reply show as a quote block. */
+  function setUserText(bubble, text) {
+    if (window.AanyaQuote) AanyaQuote.renderUser(bubble, text);
+    else bubble.textContent = text;
+  }
+
   async function sendMessage(opts) {
     if (state.monitorView) return; // a monitor's thread is view-only
     // Sending while dictating: stop, wait for the final words, then send them.
@@ -3130,7 +3138,11 @@
       if (!$('#composer-input').value.trim() && !state.staged.some((a) => !a.demo)) return;
     }
     const override = !!(opts && typeof opts.text === 'string');
-    const text = override ? opts.text.trim() : $('#composer-input').value.trim();
+    const typed = override ? opts.text.trim() : $('#composer-input').value.trim();
+    // Parts of her reply the person selected and quoted go first (quote.js).
+    const hasQuote = !override && window.AanyaQuote && AanyaQuote.has();
+    if (hasQuote && !typed) { toast('Add your question about the quoted part.'); $('#composer-input').focus(); return; }
+    const text = hasQuote ? AanyaQuote.wrap(typed) : typed;
     const staged = override ? [] : state.staged;
     const guard = evaluateSend(text, staged);
     if (!guard.ok) {
@@ -3227,7 +3239,7 @@
       const user = document.createElement('div');
       user.className = 'msg msg-user';
       user.innerHTML = `<div class="bubble"></div><div class="msg-meta"></div>`;
-      user.querySelector('.bubble').textContent = displayText;
+      setUserText(user.querySelector('.bubble'), displayText);
       if (attachmentMeta.length) {
         user.insertBefore(attachChips(attachmentMeta, 'user'), user.querySelector('.msg-meta'));
       }
@@ -3984,7 +3996,7 @@
     const user = document.createElement('div');
     user.className = 'msg msg-user';
     user.innerHTML = '<div class="bubble"></div><div class="msg-meta"></div>';
-    user.querySelector('.bubble').textContent = text;
+    setUserText(user.querySelector('.bubble'), text);
     user.querySelector('.msg-meta').textContent = fmtClock();
     user.dataset.injected = text;
     exchange.appendChild(user);
@@ -6617,7 +6629,11 @@
   function messageCopyPayload(msg) {
     if (msg.classList.contains('msg-user')) {
       const b = msg.querySelector('.bubble');
-      return { text: (b ? b.textContent : '').trim() };
+      if (!b) return { text: '' };
+      const quotes = [...b.querySelectorAll('.user-quote')].map((q) => q.textContent);
+      if (!quotes.length) return { text: b.textContent.trim() };
+      const body = b.querySelector('.user-quote-body');
+      return { text: AanyaQuote.format(quotes, body ? body.textContent : '') };
     }
     const ans = msg.querySelector('.answer');
     if (!ans || ans.querySelector('.answer-skeleton')) return null;

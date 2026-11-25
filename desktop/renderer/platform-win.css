@@ -1,0 +1,19 @@
+/* Windows only (html.platform-win, set by platform.js).
+ *
+ * The base layout leaves room at the top left for the Mac's window buttons
+ * (the red, yellow and green dots drawn over the page). Windows draws its
+ * title bar and menu above the page instead, so that room was just an empty
+ * gap: about 72px to the left of the sidebar button and the chat title when
+ * the sidebar is closed, and to the left of the sidebar's own header when it
+ * is open. These rules take the gap out. Nothing here applies on Mac or Linux.
+ */
+html.platform-win .sidebar-header { padding-left: 12px; }
+html.platform-win #app > .sidebar-toggle { left: 12px; }
+html.platform-win #app.sidebar-collapsed #chat .chat-header,
+html.platform-win #app.sidebar-collapsed .office-header { padding-left: 52px; }
+/* Monitors, Connectors, Teach, Listen and Memory carry their own sidebar
+   button at the start of their header. */
+html.platform-win #app.sidebar-collapsed .mon-head,
+html.platform-win #app.sidebar-collapsed .cx-head,
+html.platform-win #app.sidebar-collapsed .ln-head,
+html.platform-win #app.sidebar-collapsed .mm-head { padding-left: 12px; }

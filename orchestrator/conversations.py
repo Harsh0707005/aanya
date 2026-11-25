@@ -574,7 +574,10 @@ def upgrade_day_to_conversation(
 
 def title_from_query(query: str, limit: int = 40) -> str:
     """Compact creation-time seed title derived from the user's first message."""
-    text = " ".join((query or "").strip().split())
+    # A message may open with quoted parts of an earlier reply ("> ..."); the
+    # title comes from what the person wrote, not from what they quoted.
+    own = [ln for ln in (query or "").splitlines() if not ln.lstrip().startswith(">")]
+    text = " ".join(" ".join(own).split()) or " ".join((query or "").replace(">", " ").split())
     if not text:
         return _PLACEHOLDER_TITLE
     if len(text) <= limit:
