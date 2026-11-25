@@ -26,6 +26,9 @@ def _get_client() -> OpenAI | None:
     return _client
 
 
+_in_flight: dict = {}
+
+
 def embed(text: str) -> list[float] | None:
     """Embedding for `text`, or None if unavailable (no OPENAI_API_KEY, or
     the API call failed). Anthropic has no embeddings endpoint of its own,
@@ -40,16 +43,33 @@ def embed(text: str) -> list[float] | None:
     client = _get_client()
     if client is None:
         return None
-    try:
-        result = client.embeddings.create(model=_MODEL, input=text)
-        vec = result.data[0].embedding
-    except Exception:
-        return None
+    # Several lookups embed the same message at the same moment (memories,
+    # shared know-how, saved routines, documents). The first one asks; the
+    # others wait for its answer instead of each making the same request.
     with _cache_lock:
-        _cache[text] = vec
-        while len(_cache) > _CACHE_MAX:
-            _cache.popitem(last=False)
-    return vec
+        waiting = _in_flight.get(text)
+        mine = waiting is None
+        if mine:
+            waiting = _in_flight[text] = threading.Event()
+    if not mine:
+        waiting.wait(20)
+        with _cache_lock:
+            return _cache.get(text)
+    try:
+        try:
+            result = client.embeddings.create(model=_MODEL, input=text)
+            vec = result.data[0].embedding
+        except Exception:
+            return None
+        with _cache_lock:
+            _cache[text] = vec
+            while len(_cache) > _CACHE_MAX:
+                _cache.popitem(last=False)
+        return vec
+    finally:
+        with _cache_lock:
+            _in_flight.pop(text, None)
+        waiting.set()
 
 
 def embed_many(texts: list[str]) -> list[list[float]] | None:

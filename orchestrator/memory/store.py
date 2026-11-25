@@ -1443,11 +1443,11 @@ def _load_entity_terms(key, scope_sql, scope_params) -> list[tuple]:
         info = {r[0]: (r[1], r[2], r[3] or "", int(r[4])) for r in rows}
         terms = []
         for eid, (name, type_, summary, n) in info.items():
-            terms.append(((name or "").strip().lower(), eid, name, type_, summary, n, False, name))
+            terms.append((_match_text(name), eid, name, type_, summary, n, False, name))
         for eid, alias in alias_rows:
             if eid in info:
                 name, type_, summary, n = info[eid]
-                terms.append(((alias or "").strip().lower(), eid, name, type_, summary, n, True, alias))
+                terms.append((_match_text(alias), eid, name, type_, summary, n, True, alias))
         with _entity_terms_lock:
             if gen == _entity_terms_gen:  # no write happened while loading
                 if len(_entity_terms_cache) > 256:  # bounded: one entry per recently-active user
@@ -1481,6 +1481,8 @@ def _term_matches(term: str, raw_term: str, text: str, tokens: set[str]) -> bool
         return term in tokens and raw_term.isupper() and any(c.isalpha() for c in raw_term)
     if " " not in term:
         return term in tokens
+    if term not in text:            # cheap test first; the regex only confirms word edges
+        return False
     return re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text) is not None
 
 
@@ -1494,8 +1496,10 @@ def resolve_entities(text: str) -> list[dict]:
         return []
     tokens = set(text_l.split())
     best: dict[int, dict] = {}
+    # Terms are normalised once, when the list is cached: doing it here ran
+    # three regex passes per entity name on every message (0.3 s of a 1.2 s
+    # memory lookup, measured over ~3,600 names).
     for term, eid, name, type_, summary, n, is_alias, raw in _entity_terms():
-        term = _match_text(term)
         if not _term_matches(term, raw, text_l, tokens):
             continue
         spec = len(term)

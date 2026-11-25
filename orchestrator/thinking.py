@@ -13,8 +13,8 @@ Three layers, cheapest first:
 2. Everything else is one question to the small model: does this message need
    careful multi-step reasoning? The call carries a five-line prompt, the
    message, a reply limit of a few tokens and no thinking of its own, and it
-   runs WHILE the run fetches memory and history. When that fetch is done the
-   run waits at most a quarter of a second more for it. If it is slow or
+   runs WHILE the run fetches memory and history. The run waits for it until
+   one second after asking (it usually answers in 0.6 s). If it is slow or
    fails, the answer is "no": a wrong "no" costs a little care, and
    layer 3 covers that; a hung decision would cost every message.
 3. `Escalation`, in the run loop: a run that started without thinking turns
@@ -33,7 +33,8 @@ import time
 
 ON, OFF = "on", "off"
 _DECIDE_TIMEOUT_S = 2.0
-_GRACE_S = 0.25          # the most the run will wait for the decision once its context is ready
+_DECIDE_BY_S = 1.0        # the decision is waited for until this long after it was asked
+_GRACE_S = 0.25           # ...and at least this long once the run's context is ready
 _MAX_MESSAGE_CHARS = 1200
 _STEPS_BEFORE_THINKING = 4
 
@@ -128,10 +129,13 @@ class Decision:
             self._done.set()
 
     def result(self) -> str:
-        """Called when the run's context is ready. The decision has had that
-        whole time to arrive; it gets at most `_GRACE_S` more, so asking can
-        never add a noticeable wait to a message."""
-        left = min(_GRACE_S, _DECIDE_TIMEOUT_S - (time.monotonic() - self._t0))
+        """Called when the run's context is ready. The decision is given until
+        `_DECIDE_BY_S` after it was asked (it usually answers in 0.6 s), and
+        always at least `_GRACE_S` from now. With the context fetch now often
+        faster than the decision, a pure "no extra wait" rule made most
+        decisions arrive late and default to not thinking, hard requests
+        included; a few tenths of a second buys the right answer."""
+        left = max(_GRACE_S, _DECIDE_BY_S - (time.monotonic() - self._t0))
         if not self._done.wait(max(0.0, left)):
             self.value, self.why = OFF, "small model too slow"
             self.ms = (time.monotonic() - self._t0) * 1000

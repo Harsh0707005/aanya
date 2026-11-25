@@ -40,6 +40,7 @@ def test_an_ordinary_message_is_decided_by_the_small_model(monkeypatch):
 
 def test_a_slow_or_broken_decision_never_holds_the_run(monkeypatch):
     monkeypatch.setattr(thinking, "_GRACE_S", 0.2)
+    monkeypatch.setattr(thinking, "_DECIDE_BY_S", 0.2)
     monkeypatch.setattr(thinking, "ask_small_model", lambda q: time.sleep(2) or "on")
     t = time.monotonic()
     d = thinking.Decision("hello", "standard", worker=False)

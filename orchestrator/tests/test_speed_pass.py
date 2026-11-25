@@ -234,3 +234,42 @@ def test_core_sets_the_effort_hint_for_the_run_and_resets_it(monkeypatch):
     core.run("what is 2 plus 2", source="task:t9:worker brief")
     assert seen == ["low", None]
     assert hints.reasoning_effort.get() is None
+
+
+def test_entity_matching_does_not_normalise_every_name_per_message(monkeypatch):
+    from orchestrator.memory import store
+
+    calls = []
+    real = store._match_text
+    monkeypatch.setattr(store, "_match_text", lambda t: (calls.append(1), real(t))[1])
+    terms = [(real(f"Project {i}"), i, f"Project {i}", "thing", "", 1, False, f"Project {i}") for i in range(500)]
+    monkeypatch.setattr(store, "_entity_terms", lambda: terms)
+    hits = store.resolve_entities("what is the state of project 42's deploy")
+    assert [h["name"] for h in hits] == ["Project 42"]
+    assert len(calls) == 1                      # the message itself, not 500 names
+
+
+def test_lookups_embedding_the_same_message_share_one_request(monkeypatch):
+    import threading
+    import time as _t
+
+    from orchestrator.memory import embeddings
+
+    n = []
+
+    class Client:
+        class embeddings:  # noqa: N801
+            @staticmethod
+            def create(model, input):  # noqa: A002
+                n.append(input)
+                _t.sleep(0.2)
+                from types import SimpleNamespace as NS
+                return NS(data=[NS(embedding=[0.1, 0.2])])
+
+    monkeypatch.setattr(embeddings, "_get_client", lambda: Client)
+    text = "a brand new message nobody embedded before 12345"
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(embeddings.embed(text))) for _ in range(5)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert out == [[0.1, 0.2]] * 5 and len(n) == 1
+    assert embeddings.embed(text) == [0.1, 0.2] and len(n) == 1     # and cached afterwards

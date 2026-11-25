@@ -249,6 +249,25 @@ def retrieve(
         seed_entities = store.resolve_entities(query)
     focus, hubs = split_seeds(seed_entities)
 
+    # The nearest-by-meaning query does not depend on the entity queries
+    # below, so it is fetched while they run and merged where it always was.
+    near_box: dict = {}
+    near_thread = None
+    if q_emb is not None and store.vector_available():
+        import threading as _threading
+
+        def _near():
+            try:
+                near_box["v"] = store.nearest_memories(
+                    q_emb, limit=_CANDIDATE_POOL,
+                    include_superseded=include_superseded, include_archived=include_archived,
+                )
+            except Exception:
+                near_box["v"] = []
+
+        near_thread = _threading.Thread(target=contextvars.copy_context().run, args=(_near,), daemon=True)
+        near_thread.start()
+
     by_id: dict[int, dict] = {}
     cosine: dict[int, float] = {}
     evidence: dict[int, float] = {}   # memory id -> entity evidence weight
@@ -279,12 +298,10 @@ def retrieve(
             evidence[m["id"]] = max(evidence.get(m["id"], 0.0), _W_ENTITY_HUB)
 
     # --- semantic -----------------------------------------------------------
-    use_vectors = q_emb is not None and store.vector_available()
+    use_vectors = near_thread is not None
     if use_vectors:
-        near = store.nearest_memories(
-            q_emb, limit=_CANDIDATE_POOL,
-            include_superseded=include_superseded, include_archived=include_archived,
-        )
+        near_thread.join(timeout=15)
+        near = near_box.get("v") or []
         if not near:
             use_vectors = False
         for m in near:
@@ -562,8 +579,16 @@ def relevant_memories(query: str, max_tokens: int | None = None, rerank: bool = 
     # Embed and resolve entities ONCE, then hand both to the two consumers.
     # These used to embed the same string independently — two identical network
     # round trips per query, measured at 310-350ms of pure waste.
+    # The embedding is a network call and entity matching is local work:
+    # they run side by side, not one after the other.
+    import threading as _threading
+
+    emb_box: dict = {}
+    emb_thread = _threading.Thread(target=lambda: emb_box.update(v=embed(query)), daemon=True)
+    emb_thread.start()
     seed = store.resolve_entities(query)
-    q_emb = embed(query)
+    emb_thread.join(timeout=20)
+    q_emb = emb_box.get("v")
     hits = retrieve(query, q_emb=q_emb, seed_entities=seed)
     # The episode lookup and the relevance filter are independent — run them
     # together so the filter's model call hides behind the episode query.

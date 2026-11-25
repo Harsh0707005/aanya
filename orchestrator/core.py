@@ -694,6 +694,9 @@ def _complete_with_retry(provider, messages, tools, system, cancel_event=None, *
 
 
 
+_ACCOUNT_PROBLEM_TTL = 6 * 3600
+
+
 def _switch_provider_after_failure(exc, provider, tried: list[str]):
     """When the model provider itself refuses the call (out of credits, key
     rejected, model gone, still down after retries), hand the run to the next
@@ -719,7 +722,13 @@ def _switch_provider_after_failure(exc, provider, tried: list[str]):
         return None
     # Remember this provider refused (out of credits / bad key) so role
     # selection stops picking it until it recovers.
-    mark_provider_unhealthy(key)
+    # An empty balance or a rejected key does not fix itself in ten minutes:
+    # retrying that often made a turn stall on a failed call several times an
+    # hour. Those are skipped for hours; anything else for the usual window.
+    if reason in (provider_errors.OUT_OF_CREDITS, provider_errors.AUTH):
+        mark_provider_unhealthy(key, ttl=_ACCOUNT_PROBLEM_TTL)
+    else:
+        mark_provider_unhealthy(key)
     if key not in tried:
         tried.append(key)
     detail = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:300]
