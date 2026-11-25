@@ -430,6 +430,10 @@ kbd {
   font-weight: 500;
   letter-spacing: -0.01em;
 }
+/* Mac: "aanya" is all low letters plus a tail, so centring its line box leaves
+   the letters 2px below the window buttons and the header icons. Measured in
+   the app: letters centred at 25.75px, icons at 23.75px. */
+html.platform-mac .sidebar-header .wordmark { position: relative; top: -2px; }
 .sidebar-header button {
   -webkit-app-region: no-drag;
   width: 30px;

@@ -691,7 +691,9 @@ function createWindow() {
     minWidth: 720,
     minHeight: 480,
     titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 14, y: 14 },
+    // y 16 puts the buttons' centre on the 48px header's centre line (24px),
+    // level with the header's own icons. Measured at y 14: buttons 21.75, icons 23.75.
+    trafficLightPosition: { x: 14, y: 16 },
     backgroundColor: bgForTheme(settings.theme),
     show: false,
     webPreferences: {
