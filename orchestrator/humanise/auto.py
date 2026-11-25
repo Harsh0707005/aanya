@@ -93,7 +93,11 @@ def polish(text: str) -> str:
         # A range of numbers, amounts or times keeps its meaning only as a
         # range. Done first: the dash rules below treated "$270-280" written
         # with a long dash as a sentence break and produced "$270. 280".
-        text = _RANGE.sub(r"\1-", text)
+        parts = _KEEP.split(text)            # code, links and table rows are left as written
+        for i in range(0, len(parts), 2):
+            if parts[i]:
+                parts[i] = _RANGE.sub(r"\1-", parts[i])
+        text = "".join(p for p in parts if p is not None)
         out, _ctx, _masked = _run_stage1(text, "standard", 0, _RULES_ON, _rules(), True)
     except Exception:
         return text
