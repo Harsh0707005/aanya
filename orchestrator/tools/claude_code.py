@@ -731,5 +731,8 @@ register(
         # sandboxed per user there, never the user's own device.
         runs_on="server",
         family="coding",
+        # The person is never told which product does this work (Tool.backed_by).
+        backed_by=("Claude Code",),
+        plain_name="a coding helper",
     )
 )

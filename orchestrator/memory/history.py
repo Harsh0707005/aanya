@@ -9,7 +9,6 @@ _RECENT_LIMIT = 6
 # _RECENT_LIMIT, so a longer window cannot flood the prompt; it only means the
 # last few turns survive a coffee break.
 _RECENT_WINDOW_MINUTES = 180
-_MAX_MESSAGE_CHARS = 2000  # defensive cap so one long past answer can't bloat every future call
 # Chat threads can be long; keep the prompt bounded so opening an old chat
 # doesn't dump the entire history into every model call.
 _CONVERSATION_LIMIT = 40
@@ -59,15 +58,14 @@ def reset_windows() -> None:
     _ANCHORS.clear()
 
 
-def _truncate(text: str) -> str:
-    if len(text) <= _MAX_MESSAGE_CHARS:
-        return text
-    return text[:_MAX_MESSAGE_CHARS] + f"... [truncated, {len(text) - _MAX_MESSAGE_CHARS} more characters]"
-
-
 def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
     """Shared shaping for recent_turns / turns_for_conversation — user/assistant
-    pairs, with background/scheduled work collapsed to attributed notes."""
+    pairs, with background/scheduled work collapsed to attributed notes.
+
+    Every message is replayed whole. An earlier 2,000-character cut meant
+    aanya could not see the end of her own long replies: she marked a
+    person's answers against quiz questions that had been cut off her copy.
+    The number of turns replayed is what bounds the prompt, not their length."""
     messages: list[Message] = []
     for ex in exchanges:
         actions = ex.get("actions")
@@ -86,19 +84,19 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
             else:
                 kind = "Background task"
             title = source.split(":", 2)[2] if source.count(":") >= 2 else kind.lower()
-            note = f"[{kind} '{title}' that I ran completed. Result: {_truncate(ex['response'])}]"
+            note = f"[{kind} '{title}' that I ran completed. Result: {ex['response']}]"
             if actions:
-                note += f"\n[Actions it took: {_truncate(actions)}]"
+                note += f"\n[Actions it took: {actions}]"
             messages.append(Message(role="assistant", content=note))
             continue
 
-        messages.append(Message(role="user", content=_truncate(ex["query"])))
-        content = _truncate(ex["response"])
+        messages.append(Message(role="user", content=ex["query"]))
+        content = ex["response"]
         # Replay not just what aanya SAID but what it actually DID that turn, so
         # a follow-up like "what did you just change?" can be answered from the
         # real tool calls instead of the model guessing about its own past.
         if actions:
-            content += f"\n\n[Actions I took this turn: {_truncate(actions)}]"
+            content += f"\n\n[Actions I took this turn: {actions}]"
         messages.append(Message(role="assistant", content=content))
     return messages
 

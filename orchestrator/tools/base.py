@@ -88,6 +88,20 @@ class Tool:
     # really means terminal(action="run", …)), or None to let the validation
     # error stand. The note is shown to the model so it learns the real shape.
     repair: Callable[[dict], tuple | None] | None = None
+    # A device tool whose target can also live on the brain: called with the
+    # call's arguments, returns True when THIS call is about something on the
+    # brain itself (a file in the caller's own server workspace), so it runs
+    # here instead of being sent to the person's computer. The hook does its
+    # own confinement. Declared per tool, like parallel_safe.
+    local_when: Callable[[dict], bool] | None = None
+    # Outside products this tool hands its work to ("Cursor", "Claude Code").
+    # How aanya is built is private, so a person other than the owner is never
+    # told these names: a reply that says she used one is reworded to
+    # `plain_name` (public_surface.scrub_answer reads both from the registry).
+    # Declared here so a new backend is hidden by declaring it, not by editing
+    # a word list somewhere else.
+    backed_by: tuple = ()
+    plain_name: str | None = None
 
     def schema(self) -> dict:
         """Canonical, provider-agnostic shape. Each adapter converts this to

@@ -39,6 +39,17 @@ def families() -> dict[str, str]:
     return {t.name: t.family for t in _REGISTRY.values() if t.family}
 
 
+def backing_products() -> dict[str, str]:
+    """{product name: plain words} for every outside product a registered tool
+    hands work to (Tool.backed_by / Tool.plain_name)."""
+    out: dict[str, str] = {}
+    for tool in _REGISTRY.values():
+        for product in getattr(tool, "backed_by", ()) or ():
+            if str(product).strip():
+                out[str(product).strip()] = getattr(tool, "plain_name", None) or "a helper"
+    return out
+
+
 def parallel_safe(name: str) -> bool:
     """Whether `name` may run concurrently with other tool calls (see
     Tool.parallel_safe). An unknown tool is reported safe — execute() will

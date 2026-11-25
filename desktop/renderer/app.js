@@ -5633,6 +5633,43 @@
     _processingReconcileTimer = null;
   }
 
+  // Bring what is ON SCREEN in line with the task list the server just gave
+  // us. A helper's "done" can be missed (the socket dropped, the app slept, the
+  // server restarted), and until now only the header label was re-derived:
+  // the message itself kept its spinner and "Still working" for hours after
+  // the work had finished. Called whenever state.tasks was just replaced by
+  // an authoritative list (a socket snapshot, or GET /tasks).
+  function settleOnScreenTasks(listedIds) {
+    let changed = false;
+    for (const asst of $$('.msg-assistant')) {
+      if (!asst._tasks) continue;
+      for (const [id, shown] of asst._tasks) {
+        if (!shown || !shown.status || isTerminal(shown.status) || isMonitorSourced(shown)) continue;
+        const known = state.tasks.get(id);
+        if (known && known.fromHistory) continue;
+        if (known && taskBelongsElsewhere(asst, id, known.title)) continue;
+        let next = null;
+        if (known && known.status && isTerminal(known.status)) {
+          // It finished while we were not listening: show how it ended.
+          next = { ...known, task_id: id };
+        } else if (!known && listedIds) {
+          // The server no longer has it at all: it did not survive a restart.
+          next = { task_id: id, title: shown.title, status: 'interrupted', conversation_id: shown.conversation_id };
+        }
+        if (!next) continue;
+        try { updateTaskChip(asst, next); } catch (err) { console.error('settle task', err); }
+        const after = asst._tasks.get(id);
+        if (after && (!after.status || !isTerminal(after.status))) after.status = next.status;
+        changed = true;
+      }
+    }
+    if (changed) {
+      scheduleLiveTail();
+      scheduleConvoIndicators();
+    }
+    return changed;
+  }
+
   async function reconcileProcessing() {
     try {
       const data = await api('GET', '/tasks');
@@ -5651,24 +5688,10 @@
       for (const [id, t] of state.tasks) {
         if (t.fromHistory) continue;
         if (!t.status || isTerminal(t.status)) continue;
-        if (!liveIds.has(id)) {
-          t.status = 'interrupted';
-          // Mirror onto any on-screen chip that still shows this id as live.
-          for (const asst of $$('.msg-assistant')) {
-            if (asst._tasks && asst._tasks.has(id)) {
-              const chipTask = asst._tasks.get(id);
-              chipTask.status = 'interrupted';
-              refreshDispatchAnswer(asst);
-              const chip = asst._chipsEl && asst._chipsEl.querySelector(`[data-task-id="${id}"]`);
-              if (chip) {
-                chip.className = 'task-chip interrupted';
-                chip.innerHTML =
-                  `<span class="dot"></span>${escapeHtml(id)} · ${escapeHtml(chipTask.title || '')} · interrupted`;
-              }
-            }
-          }
-        }
+        if (!liveIds.has(id)) t.status = 'interrupted';
       }
+      // …and the messages on screen follow the same list.
+      settleOnScreenTasks(liveIds);
       renderTasks();
     } catch {
       /* ignore — syncProcessingLabel re-arms the safety net if still busy */
@@ -5740,6 +5763,9 @@
         }
       }
       renderTasks();
+      // A helper that finished (or was lost) while the socket was down still
+      // shows as working on its message: settle those against this list.
+      settleOnScreenTasks(new Set(state.tasks.keys()));
       // Snapshot is what arrives after a WS reconnect (incl. brain reload) —
       // re-derive the header label from the live task list, not from whatever
       // state.processing was stuck at when the connection dropped.

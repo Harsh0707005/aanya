@@ -191,6 +191,10 @@ def execute_view_image(device, args: dict) -> str:
             wire_args[key] = args[key]
     payload, err = _call_tool(device, "view_image", wire_args, 180.0)
     if err:
+        if "no such file" in err.lower() or "not found" in err.lower():
+            name = getattr(device, "name", "") or "the person's computer"
+            err += (f" (looked on {name}. A file made in the server workspace is given by its "
+                    "path there, such as out/page.png; workspace_shell `ls` shows what exists)")
         return err
     images = _images(payload)
     if not images:

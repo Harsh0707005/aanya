@@ -1099,7 +1099,7 @@ def ask(payload: AskRequest) -> AskResponse:
             _persist_user_attachments(exchange_id, payload)
             files = get_exchange_trace(exchange_id).get("attachments") or []
         if public_surface.should_scrub():
-            answer = public_surface.scrub_answer(answer)
+            answer = public_surface.scrub_answer(answer, asked=payload.text)
         spoken, display = _spoken_and_display_for_voice(payload, answer)
         return AskResponse(
             answer=answer,
@@ -1518,7 +1518,7 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
                         answer_files = get_exchange_trace(exchange_id).get("attachments") or []
                         answer_text = result.get("answer", "")
                         if scrub_for_caller:
-                            answer_text = public_surface.scrub_answer(answer_text)
+                            answer_text = public_surface.scrub_answer(answer_text, asked=payload.text)
                         # Computed once, before the event is emitted, so a
                         # voice turn has exactly one speech decision. `spoken`
                         # and `display` are None (and then dropped by _sse)

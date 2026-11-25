@@ -356,6 +356,16 @@ def plan_route(
     if not brain_is_remote():
         return Route(mode="local")
 
+    # 3b. The tool says this particular call is about something on the brain
+    #     (a file in the caller's own server workspace): run it here.
+    hook = getattr(tool, "local_when", None)
+    if hook is not None and where != "device":
+        try:
+            if hook(dict(arguments or {})):
+                return Route(mode="local")
+        except Exception:  # noqa: BLE001 - a broken hook means "route as usual"
+            pass
+
     # 4. Device-bound (or either-preferred / forced-to-device).
     wants_device = (
         runs_on == DEVICE

@@ -253,7 +253,7 @@ def _run_turn(uid, msg: "whatsapp_cloud.InboundMessage") -> None:
             from . import public_surface
 
             if public_surface.should_scrub():
-                answer = public_surface.scrub_answer(answer)
+                answer = public_surface.scrub_answer(answer, asked=final_query)
         except Exception:  # noqa: BLE001
             pass
         if not answer:

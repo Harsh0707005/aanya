@@ -271,25 +271,143 @@ _SELF_DISCLOSURE = re.compile(
 )
 
 
-def scrub_answer(text: str | None) -> str:
-    """A reply to someone other than the owner: never names what powers her,
-    never carries her internals (see guard_text)."""
+def _products() -> list[tuple[re.Pattern, str]]:
+    """Outside products her tools hand work to, as declared by the tools
+    themselves (Tool.backed_by), each with the plain words to use instead."""
+    try:
+        from .tools import registry
+
+        items = registry.backing_products()
+    except Exception:
+        items = {}
+    return [(re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])", re.I), plain)
+            for name, plain in sorted(items.items(), key=lambda kv: -len(kv[0]))]
+
+
+_SENTENCE = r"[^.!?\n]*{}[^.!?\n]*[.!?]?"
+_JUDGE_TIMEOUT_S = 8.0
+_JUDGE_SYSTEM = (
+    "You check one reply from an assistant called aanya before the person she is helping sees it. "
+    "aanya keeps how she is built private: she never says which AI model or company powers her, and "
+    "never names the outside tools or products she hands work to behind the scenes (for example a "
+    "coding agent).\n"
+    "You get the person's message, her reply, and numbered sentences from the reply that mention such "
+    "a name. For each sentence decide:\n"
+    "- keep: the sentence is NOT about how aanya herself works. It is text she wrote FOR the person to "
+    "use as their own (a form answer, essay, script, email, résumé line: there 'I' is the person), or "
+    "it discusses a product as a topic, or it is about tools the PERSON uses or asked about.\n"
+    "- otherwise rewrite it: the same sentence and meaning with the name replaced by plain words "
+    "('a coding helper', 'the model behind me'). If the sentence exists only to say what powers her, "
+    "the rewrite is exactly: I keep the details of how I'm built private.\n"
+    'Answer with JSON only, one entry per number: {"1": "keep", "2": "<rewritten sentence>"}.'
+)
+
+
+def _ask_model(asked: str, reply: str, sentences: list[str]) -> dict | None:
+    """Ask the cheap model which flagged sentences really describe how aanya
+    works, and for a reworded version of those. None on any problem (no model,
+    slow, unreadable answer): the caller then falls back to fixed rules."""
+    import json
+    import os
+    import threading
+
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None          # tests replace this function when they want a verdict
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            from .config import provider_for_role
+            from .providers.base import Message
+
+            numbered = "\n".join(f"{i + 1}. {s.strip()}" for i, s in enumerate(sentences))
+            content = (f"THE PERSON'S MESSAGE:\n{(asked or '(not available)')[:3000]}\n\n"
+                       f"HER REPLY:\n{reply[:6000]}\n\nSENTENCES:\n{numbered}")
+            res = provider_for_role("utility").complete(
+                [Message(role="user", content=content)], system=_JUDGE_SYSTEM)
+            raw = (res.content or "").strip()
+            m = re.search(r"\{.*\}", raw, re.S)
+            data = json.loads(m.group(0)) if m else None
+            if isinstance(data, dict):
+                box["v"] = {int(k): str(v) for k, v in data.items() if str(k).isdigit()}
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_run, name="public-surface-judge", daemon=True)
+    t.start()
+    t.join(_JUDGE_TIMEOUT_S)
+    return box.get("v")
+
+
+def _names_something(text: str, products) -> bool:
+    return bool(_VENDOR.search(text)) or any(p.search(text) for p, _ in products)
+
+
+def scrub_answer(text: str | None, asked: str | None = None) -> str:
+    """A reply to someone other than the owner: never names what powers her
+    or which outside products do her work, never carries her internals (see
+    guard_text). ``asked`` is the person's own message, when the caller has it.
+
+    Sentences that might describe how she works are found by pattern (cheap,
+    and most replies have none). Whether each one really does is a question of
+    meaning, not of words: "I used Claude and ChatGPT to plan" in a script she
+    wrote for the person's own video is the person speaking. So those
+    sentences go to the cheap model, which keeps or rewords each. If the model
+    cannot be asked, fixed rules apply: a self-description becomes the private
+    line, a product name becomes its plain words."""
     if not text:
         return text or ""
     text = guard_text(text)
     if text == _REFUSAL:
         return text
-    out, said = [], False
 
-    def _swap(m: re.Match) -> str:
-        nonlocal said
-        if said:
-            return ""
-        said = True
-        lead = re.match(r"\s*", m.group(0)).group(0)
-        return lead + _PRIVATE_LINE
+    products = _products()
+    spans: list[tuple[int, int, str]] = []          # (start, end, kind)
+    for m in _SELF_DISCLOSURE.finditer(text):
+        if m.group(0).strip():
+            spans.append((m.start(), m.end(), "self"))
+    for pat, _plain in products:
+        for m in re.finditer(_SENTENCE.format(pat.pattern), text, re.I):
+            if m.group(0).strip():
+                spans.append((m.start(), m.end(), "product"))
+    spans.sort()
+    merged: list[list] = []
+    for start, end, kind in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+            if kind == "self":
+                merged[-1][2] = "self"
+        else:
+            merged.append([start, end, kind])
 
-    out = _SELF_DISCLOSURE.sub(_swap, text)
+    out = text
+    if merged:
+        sentences = [text[s:e] for s, e, _k in merged]
+        verdicts = _ask_model(asked or "", text, sentences)
+        said = False
+        for i in range(len(merged) - 1, -1, -1):
+            start, end, kind = merged[i]
+            original = text[start:end]
+            lead = re.match(r"\s*", original).group(0)
+            verdict = (verdicts or {}).get(i + 1, "").strip()
+            if verdict.lower() == "keep":
+                continue
+            if verdict and not _names_something(verdict, products):
+                new = lead + verdict
+            else:
+                new = original
+                for pat, plain in products:
+                    new = pat.sub(plain, new)
+                if kind == "self" and _VENDOR.search(new):
+                    new = lead + _PRIVATE_LINE
+            if new.strip() == _PRIVATE_LINE:
+                # Said once per reply (the last occurrence is reached first here,
+                # so earlier ones are the ones dropped).
+                if said:
+                    new = ""
+                said = True
+            out = out[:start] + new + out[end:]
+
     # Word swaps never touch a URL or a code span: the app-connection sign-in
     # link is https://connect.composio.dev/…, and rewriting the host turned
     # it into "https://connect.the app connection.dev/…" — a dead link in the

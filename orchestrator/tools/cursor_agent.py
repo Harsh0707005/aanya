@@ -613,5 +613,8 @@ register(
         # groups both agents for the hand-work guard and tool selection.
         runs_on="server",
         family="coding",
+        # The person is never told which product does this work (Tool.backed_by).
+        backed_by=("Cursor",),
+        plain_name="a coding helper",
     )
 )

@@ -118,10 +118,33 @@ def _analyze_with_fallback(image_b64: str, question: str, context: str | None = 
 
 
 def _resolve(path: str) -> Path:
+    """The file on THIS machine. For a person confined to a server workspace
+    that means inside their workspace, nowhere else."""
+    from .. import user_workspace
+
+    if user_workspace.confined():
+        p, err = user_workspace.confine(path)
+        if p is None:
+            raise FileNotFoundError((err or "").removeprefix("error: ") or f"no such file: {path}")
+        if not p.is_file():
+            raise FileNotFoundError(
+                f"no such file in the server workspace: {path}. A picture on the person's own "
+                "computer is given by its full path there")
+        return p
     p = Path(os.path.expanduser(os.path.expandvars(path or ""))).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"no such file: {p}")
     return p
+
+
+def _is_here(arguments: dict) -> bool:
+    """True when the path names an existing file on the brain that the caller
+    may read: with a remote brain the call then runs here, not on the
+    person's computer (a render or screenshot made in the server workspace)."""
+    try:
+        return _resolve(str(arguments.get("path") or "")).is_file()
+    except (FileNotFoundError, OSError, ValueError):
+        return False
 
 
 _CROP_MAX_EDGE_PX = 2048   # a deliberate crop keeps more detail than a whole image
@@ -176,9 +199,18 @@ def _to_png_b64(src: Path) -> str:
             # first frame; sips does not handle animated gifs reliably
             subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-frames:v", "1", tmp.name],
                            check=True, capture_output=True, timeout=60)
-        else:
+        elif shutil.which("sips"):
             subprocess.run(["sips", "-s", "format", "png", "-Z", str(_MAX_EDGE_PX), str(src), "--out", tmp.name],
                            check=True, capture_output=True, timeout=60)
+        else:
+            # No sips off macOS (the Linux server): Pillow does the same job.
+            from PIL import Image
+
+            with Image.open(src) as im:
+                im.load()
+                im = im.convert("RGB")
+                im.thumbnail((_MAX_EDGE_PX, _MAX_EDGE_PX), Image.LANCZOS)
+                im.save(tmp.name, format="PNG")
         with open(tmp.name, "rb") as f:
             return base64.b64encode(f.read()).decode("ascii")
     finally:
@@ -266,8 +298,6 @@ def join_answers(parts: list[str]) -> str:
 
 
 def _view_image(path: str, question: str = "", at_seconds=None, region=None) -> str:
-    if not shutil.which("sips") and not shutil.which("ffmpeg"):
-        return "error: neither sips nor ffmpeg is available to read images"
     try:
         src = _resolve(path)
     except FileNotFoundError as e:
@@ -292,6 +322,8 @@ def _view_image(path: str, question: str = "", at_seconds=None, region=None) -> 
             b64 = _to_png_b64(src)
         except subprocess.CalledProcessError as e:
             return f"error: could not read image: {(e.stderr or b'').decode(errors='replace')[:300]}"
+        except Exception as e:  # noqa: BLE001 - an unreadable or damaged picture
+            return f"error: could not read image: {str(e)[:300]}"
         ctx = still_context(src.name, src.stat().st_size)
         return _analyze_with_fallback(b64, question, context=ctx)
 
@@ -366,4 +398,6 @@ register(Tool(
     # the vision analysis happens here — see device_exec.execute_view_image.
     runs_on="device",
     bridgeable=False,
+    # ...unless the file is in the caller's own space on the brain.
+    local_when=_is_here,
 ))
