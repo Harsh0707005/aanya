@@ -294,3 +294,17 @@ def test_complete_stream_assembles_tool_call_deltas(mock_openai_cls):
 
     final = events[-1]
     assert final.tool_calls == [ToolCall(id="call_1", name="read_file", arguments={"path": "x.txt"})]
+
+
+def test_thinking_can_be_switched_off_from_the_environment(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    with patch("orchestrator.providers.deepseek_provider.OpenAI"):
+        from orchestrator.providers.deepseek_provider import DeepSeekProvider
+
+        p = DeepSeekProvider()
+        monkeypatch.delenv("DEEPSEEK_THINKING", raising=False)
+        assert "extra_body" not in p._sampling_kwargs()
+        monkeypatch.setenv("DEEPSEEK_THINKING", "on")
+        assert "extra_body" not in p._sampling_kwargs()
+        monkeypatch.setenv("DEEPSEEK_THINKING", "off")
+        assert p._sampling_kwargs()["extra_body"] == {"thinking": {"type": "disabled"}}

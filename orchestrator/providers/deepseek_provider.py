@@ -68,6 +68,12 @@ class DeepSeekProvider(ModelProvider):
             kwargs["stop"] = self._stop
         if self._seed is not None:
             kwargs["seed"] = self._seed
+        # DEEPSEEK_THINKING=off: the model starts writing at once instead of
+        # reasoning silently first (measured: first words at 0.6 s instead of
+        # 2.4 s on a small prompt, and about 10 s on aanya's real prompt). Read
+        # on every call. Unset or "on" leaves the API default (thinking on).
+        if (os.environ.get("DEEPSEEK_THINKING") or "").strip().lower() in ("off", "0", "false", "no", "disabled"):
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         return kwargs
 
     def complete(
