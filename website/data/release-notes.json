@@ -2,6 +2,17 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.62": {
+      "date": "2026-11-26",
+      "kind": "fix",
+      "notes": [
+        "a task that finished while the app was asleep or offline no longer keeps showing as working. The app now checks with the server each time it reconnects",
+        "aanya can now see her own long replies in full, so a long quiz or list no longer gets cut off on her side",
+        "text she writes for you to use as your own, such as a script or a form answer, is no longer changed when it names AI tools you use",
+        "pictures she makes while working, such as a page preview, can now be checked by her wherever they were made"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.61": {
       "date": "2026-11-26",
       "kind": "improvement",
