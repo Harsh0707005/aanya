@@ -26,6 +26,7 @@
   --accent-soft: rgba(255, 255, 255, .06);
   --on-accent: #0b0c0e;
   --focus-ring: #6e9bff;
+  --selection: rgba(110, 155, 255, .40);   /* selected text: the focus blue, clearly visible on dark */
   --success: #4cc38a;
   --danger: #eb6f63;
   --danger-soft: rgba(235, 111, 99, .14);
@@ -68,6 +69,7 @@
   --accent-soft: rgba(12, 14, 18, .05);
   --on-accent: #ffffff;
   --focus-ring: #2f6fea;
+  --selection: rgba(47, 111, 234, .26);
   --success: #1f8a55;
   --danger: #c8453a;
   --danger-soft: rgba(200, 69, 58, .09);
@@ -138,7 +140,9 @@ html, body {
   transition: background-color .2s, color .2s;
 }
 
-::selection { background: var(--brand-soft); }
+/* Selected text keeps its own colour over a blue tint. The old tint was the
+   6% grey used for hover fills, which could barely be seen in either theme. */
+::selection { background: var(--selection); color: inherit; }
 
 :focus-visible {
   outline: 2px solid var(--focus-ring);
