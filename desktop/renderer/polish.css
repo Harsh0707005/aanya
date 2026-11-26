@@ -1,0 +1,51 @@
+/* Loaded last: the look every screen shares (accent, sidebar entries,
+   screen headers). Kept here so it wins over each screen's own stylesheet. */
+
+/* ── One accent, used sparingly (2026-11-26) ───────────────────────── */
+/* Where you are: the open screen or chat in the sidebar. */
+#sidebar .mon-nav-item::before, #sidebar .cx-nav-item::before,
+#sidebar .mm-nav-item::before, #sidebar .ln-nav-item::before,
+#convo-list .convo-item.active::before { background: var(--iris); }
+#sidebar .mon-nav-item.is-active .mon-nav-icon, #sidebar .cx-nav-item.is-active .cx-nav-icon,
+#sidebar .mm-nav-item.is-active .mm-nav-icon, #sidebar .ln-nav-item.is-active .ln-nav-icon { color: var(--iris); }
+/* Ready to send. */
+.composer .send-btn:not(:disabled) { background: var(--iris); color: var(--on-iris); }
+.composer .send-btn:not(:disabled):hover { background: var(--iris-hi); }
+/* The chosen tab. */
+.mm-tab.is-active { border-bottom-color: var(--iris); }
+.um-bar i { background: var(--iris); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--iris); }
+
+/* ── Sidebar entries: icons in one 16px slot ───────────────────────── */
+.mm-nav-icon, .ln-nav-icon { display: grid; place-items: center; flex-shrink: 0; width: 16px; height: 16px; color: var(--text-faint); }
+.mm-nav-item:hover .mm-nav-icon, .ln-nav-item:hover .ln-nav-icon { color: var(--text); }
+
+/* ── Screen headers: every screen opens with the same compact bar ──── */
+.mm-head, .ln-head {
+  height: 48px; flex-shrink: 0; align-items: center; gap: 6px; padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+}
+.mm-head-mark, .ln-head-mark {
+  width: 28px; height: 28px; flex-shrink: 0; border-radius: 9px; display: grid; place-items: center;
+  background: var(--panel); border: 1px solid var(--line); color: var(--text); margin-right: 4px;
+}
+.mm-head-titles, .ln-head-titles { display: flex; flex-direction: column; justify-content: center; gap: 1px; }
+.mm-title, .ln-title { font-size: 13.5px; font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mm-sub, .ln-sub {
+  margin-top: 0; max-width: none; font-size: 11px; line-height: 1.3; color: var(--text-faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mm-sidebar-toggle { margin-top: 0; }
+.mm-tabs { border-bottom-color: var(--line-soft); }
+.mm-map-btn {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; flex-shrink: 0;
+  border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text);
+  font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.mm-map-btn .mm-map-ico { color: var(--text-dim); fill: currentColor; }
+.mm-map-btn:hover { background: var(--hover); }
+.mm-map-btn.is-active { background: var(--iris-soft); border-color: transparent; color: var(--iris); }
+.mm-map-btn.is-active .mm-map-ico { color: var(--iris); }
+.mm-map-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.mm-import-btn { height: 30px; margin-top: 0; }

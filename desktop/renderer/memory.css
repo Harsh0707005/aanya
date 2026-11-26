@@ -67,9 +67,7 @@
   overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
 }
 .mm-tabs::-webkit-scrollbar { display: none; }
-/* When the tabs scroll, the Map button stays put: the tab before it keeps
-   clear of it instead of sliding half under. */
-.mm-tabs > .mm-tab:nth-last-child(2) { margin-right: 14px; }
+
 .mm-tab {
   flex-shrink: 0; height: 36px; padding: 0 10px; border: 0; border-bottom: 2px solid transparent;
   background: transparent; color: var(--text-dim); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;

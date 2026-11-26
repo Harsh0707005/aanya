@@ -103,7 +103,7 @@
     btn.type = 'button';
     btn.className = 'ln-nav-item';
     btn.title = 'Teach aanya by showing her (⌘⇧L)';
-    btn.innerHTML = '<span class="ln-nav-dot" aria-hidden="true"></span><span class="ln-nav-label">Teach aanya</span>' +
+    btn.innerHTML = '<span class="ln-nav-icon" aria-hidden="true">' + (window.Icons && Icons.teach ? Icons.teach(16) : '') + '</span><span class="ln-nav-label">Teach aanya</span>' +
       '<span class="ln-nav-rec" hidden>REC</span>';
     btn.addEventListener('click', function () { if (state.open) close(); else open(); });
     nav.appendChild(btn);
@@ -131,8 +131,9 @@
           '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" ' +
           'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>' +
         '</button>' +
+        '<span class="ln-head-mark" aria-hidden="true">' + (window.Icons && Icons.teach ? Icons.teach(17) : '') + '</span>' +
         '<div class="ln-head-titles"><div class="ln-title">Teach aanya</div>' +
-        '<div class="ln-sub">Show her how you use a site or an app, and talk her through it. She learns where things are and the steps, and uses them next time you ask.</div></div>' +
+        '<div class="ln-sub">Show her how you do something once. She does it next time.</div></div>' +
         '<button type="button" class="ln-iconbtn" id="ln-close" title="Close (Esc)" aria-label="Close">×</button>' +
       '</header>' +
       '<div class="ln-body">' +

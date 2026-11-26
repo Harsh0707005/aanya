@@ -1372,9 +1372,10 @@
     el.innerHTML = html;
     el.hidden = false;
     const pw = el.offsetWidth || 240, ph = el.offsetHeight || 60;
-    let left = c.x + 22, top = c.y - ph / 2;
-    if (left + pw > scene.w - 6) left = c.x - 22 - pw;
-    top = Math.max(6, Math.min(scene.h - ph - 6, top));
+    const z = scene.scale || 1;
+    let left = c.x * z + 22, top = c.y * z - ph / 2;
+    if (left + pw > scene.w * z - 6) left = c.x * z - 22 - pw;
+    top = Math.max(6, Math.min(scene.h * z - ph - 6, top));
     el.style.left = left + 'px'; el.style.top = top + 'px';
   }
 
@@ -1383,16 +1384,19 @@
     const el = panel.el;
     if (!el || el.hidden) return;
     const c = panel.anchor && (panel.anchor.isAanya || world.employees.get(panel.anchor.id)) ? panel.anchor : null;
-    const pos = c ? { x: c.x, y: c.y } : panel.anchorPos;
-    if (!pos) return;
+    const z = scene.scale || 1;
+    const raw = c ? { x: c.x, y: c.y } : panel.anchorRaw;
+    if (!raw) return;
+    panel.anchorRaw = raw;
+    const pos = { x: raw.x * z, y: raw.y * z };   // on screen
     panel.anchorPos = pos;
     const pw = el.offsetWidth || 330, ph = el.offsetHeight || 300;
     let left = pos.x + 28;
     let flip = false;
-    if (left + pw > scene.w - 8) { left = pos.x - 28 - pw; flip = true; }
+    if (left + pw > scene.w * z - 8) { left = pos.x - 28 - pw; flip = true; }
     if (left < 8) { left = 8; }
     let top = pos.y - 70;
-    top = Math.max(8, Math.min(scene.h - ph - 8, top));
+    top = Math.max(8, Math.min(scene.h * z - ph - 8, top));
     el.classList.toggle('pop-left', flip);
     el.style.left = Math.round(left) + 'px';
     el.style.top = Math.round(top) + 'px';
@@ -1415,13 +1419,17 @@
   // scene.home / desks / door are non-null. The real size lands on the first
   // resize with a measurable host (setVisible(true) or the ResizeObserver).
   const PROVISIONAL_SIZE = { w: 960, h: 720 };
+  const ROOM_MIN = { w: 860, h: 620 };
 
   function applyCanvasSize() {
-    scene.dpr = window.devicePixelRatio || 1;
+    // The room is drawn at scene.w x scene.h and shown at `scale` of that, so a
+    // small window shows the whole room smaller instead of a cramped one.
+    const z = scene.scale || 1;
+    scene.dpr = (window.devicePixelRatio || 1) * z;
     scene.canvas.width = Math.floor(scene.w * scene.dpr);
     scene.canvas.height = Math.floor(scene.h * scene.dpr);
-    scene.canvas.style.width = scene.w + 'px';
-    scene.canvas.style.height = scene.h + 'px';
+    scene.canvas.style.width = Math.round(scene.w * z) + 'px';
+    scene.canvas.style.height = Math.round(scene.h * z) + 'px';
   }
 
   function resize() {
@@ -1439,8 +1447,12 @@
       layout();
       return;
     }
-    scene.w = Math.max(320, Math.floor(r.width));
-    scene.h = Math.max(240, Math.floor(r.height));
+    // Below this size the desks, the break area and the people no longer fit
+    // without overlapping, so the room keeps this size and is scaled down.
+    const z = Math.min(1, r.width / ROOM_MIN.w, r.height / ROOM_MIN.h);
+    scene.scale = z;
+    scene.w = Math.max(320, Math.floor(r.width / z));
+    scene.h = Math.max(240, Math.floor(r.height / z));
     applyCanvasSize();
     scene.needsLayout = false;
     layout();
@@ -1485,7 +1497,8 @@
 
   function canvasPoint(e) {
     const r = scene.canvas.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
+    const z = scene.scale || 1;
+    return { x: (e.clientX - r.left) / z, y: (e.clientY - r.top) / z };
   }
 
   // ── Side panel ───────────────────────────────────────────────
@@ -1493,7 +1506,7 @@
     if (!c || c.isCrew) { closePanel(); return; }   // someone on a break has no task to show
     if (c.isAanya) { panel.mode = 'aanya'; panel.taskId = null; }
     else { panel.mode = 'task'; panel.taskId = c.id; }
-    panel.anchor = c; panel.anchorPos = { x: c.x, y: c.y };
+    panel.anchor = c; panel.anchorRaw = { x: c.x, y: c.y };
     $('#office-hover').hidden = true;
     panel.el.hidden = false;
     refreshPanel();

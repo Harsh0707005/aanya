@@ -25,8 +25,14 @@
   --accent: #ececee;
   --accent-soft: rgba(255, 255, 255, .06);
   --on-accent: #0b0c0e;
-  --focus-ring: #6e9bff;
-  --selection: rgba(110, 155, 255, .40);   /* selected text: the focus blue, clearly visible on dark */
+  /* Iris: aanya's one accent. A quiet blue-violet, used for where you are
+     (the open screen, the focused field), what she is doing, and links. */
+  --iris: #9aa5ff;
+  --iris-hi: #b3bcff;
+  --iris-soft: rgba(154, 165, 255, .14);
+  --on-iris: #0b0c0e;
+  --focus-ring: #8f9bff;
+  --selection: rgba(154, 165, 255, .36);
   --success: #4cc38a;
   --danger: #eb6f63;
   --danger-soft: rgba(235, 111, 99, .14);
@@ -36,8 +42,8 @@
   --active-row: #1d1e22;
   --scroll-thumb: #2a2c31;
   --scroll-thumb-hover: #3a3d43;
-  --link: #8fb1ff;
-  --working: #8fb1ff;
+  --link: #a3adff;
+  --working: #9aa5ff;
 
   --brand: #ececee;
   --brand-hi: #ffffff;
@@ -68,8 +74,12 @@
   --accent: #0e0f12;
   --accent-soft: rgba(12, 14, 18, .05);
   --on-accent: #ffffff;
-  --focus-ring: #2f6fea;
-  --selection: rgba(47, 111, 234, .26);
+  --iris: #4451c4;
+  --iris-hi: #3643ad;
+  --iris-soft: rgba(68, 81, 196, .09);
+  --on-iris: #ffffff;
+  --focus-ring: #4451c4;
+  --selection: rgba(68, 81, 196, .22);
   --success: #1f8a55;
   --danger: #c8453a;
   --danger-soft: rgba(200, 69, 58, .09);
@@ -79,8 +89,8 @@
   --active-row: #ebebee;
   --scroll-thumb: #d6d7db;
   --scroll-thumb-hover: #bcbec4;
-  --link: #2a62d4;
-  --working: #2f6fea;
+  --link: #3d49b8;
+  --working: #4451c4;
 
   --brand: #0e0f12;
   --brand-hi: #2a2c31;

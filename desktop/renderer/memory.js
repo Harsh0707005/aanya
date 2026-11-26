@@ -121,7 +121,7 @@
     btn.type = 'button';
     btn.className = 'mm-nav-item';
     btn.title = 'See and correct what aanya remembers';
-    btn.innerHTML = '<span class="mm-nav-dot" aria-hidden="true"></span><span class="mm-nav-label">Memory</span>' +
+    btn.innerHTML = '<span class="mm-nav-icon" aria-hidden="true">' + (window.Icons && Icons.memory ? Icons.memory(16) : '') + '</span><span class="mm-nav-label">Memory</span>' +
       '<span class="mm-nav-badge" hidden></span>';
     btn.addEventListener('click', function () { if (state.open) close(); else open(); });
     nav.appendChild(btn);
@@ -155,8 +155,13 @@
           '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" ' +
           'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>' +
         '</button>' +
+        '<span class="mm-head-mark" aria-hidden="true">' + (window.Icons && Icons.memory ? Icons.memory(17) : '') + '</span>' +
         '<div class="mm-head-titles"><div class="mm-title">Memory</div>' +
-        '<div class="mm-sub">What aanya remembers about you and your work, and where she learned it. Correct anything that is wrong or delete it: she uses these the next time you ask.</div></div>' +
+        '<div class="mm-sub" title="What aanya remembers about you and your work, and where she learned it. Correct anything that is wrong or delete it: she uses these the next time you ask.">What she remembers about you. Correct or delete anything.</div></div>' +
+        '<button type="button" class="mm-map-btn" id="mm-map-btn" data-act="tab" data-tab="map" aria-pressed="false" title="See how everything she knows connects">' +
+          '<svg class="mm-map-ico" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">' +
+          '<path d="M4.2 4.6 11 3.4M4.4 5.4l3.2 5.2M11.6 4.4 8.6 10.6" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>' +
+          '<circle cx="3.4" cy="4.8" r="1.9"/><circle cx="12" cy="3.2" r="1.9"/><circle cx="8.1" cy="12" r="1.9"/></svg><span>Map</span></button>' +
         '<button type="button" class="mm-import-btn" id="mm-import-btn" title="Bring what another assistant knows about you into aanya">' +
           '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>' +
           '<span>Bring memory over</span></button>' +
@@ -240,6 +245,14 @@
     if (!els.tabs) return;
     var tabs = TABS.slice();
     if (tabCount('review') > 0) tabs.splice(3, 0, { key: 'review', label: 'Needs a look' });
+    // The map is another way to look at all of it, so its button lives in the
+    // header; the strip holds only the kinds of memory.
+    var mapBtn = els.surface && els.surface.querySelector('#mm-map-btn');
+    if (mapBtn) {
+      mapBtn.classList.toggle('is-active', state.tab === 'map');
+      mapBtn.setAttribute('aria-pressed', state.tab === 'map' ? 'true' : 'false');
+    }
+    tabs = tabs.filter(function (t) { return t.key !== 'map' || !mapBtn; });
     els.tabs.innerHTML = tabs.map(function (t) {
       var n = tabCount(t.key);
       var on = state.tab === t.key;

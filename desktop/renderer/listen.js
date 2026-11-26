@@ -76,7 +76,7 @@
     btn.type = 'button';
     btn.className = 'ln-nav-item';
     btn.title = 'Let aanya listen to a meeting or conversation (⌘⇧Y)';
-    btn.innerHTML = '<span class="ln-nav-dot" aria-hidden="true"></span><span class="ln-nav-label">Listen</span>' +
+    btn.innerHTML = '<span class="ln-nav-icon" aria-hidden="true">' + (window.Icons && Icons.listen ? Icons.listen(16) : '') + '</span><span class="ln-nav-label">Listen</span>' +
       '<span class="ln-nav-rec" hidden>ON</span>';
     btn.addEventListener('click', function () { if (state.open) close(); else open(); });
     nav.appendChild(btn);
@@ -109,9 +109,9 @@
           '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" ' +
           'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>' +
         '</button>' +
+        '<span class="ln-head-mark" aria-hidden="true">' + (window.Icons && Icons.listen ? Icons.listen(17) : '') + '</span>' +
         '<div class="ln-head-titles"><div class="ln-title">Listen</div>' +
-        '<div class="ln-sub">Switch it on and aanya hears your meeting, call or conversation, in any app or website. ' +
-        'Afterwards she has the notes, and you can ask her anything about what was said.</div></div>' +
+        '<div class="ln-sub">She hears a meeting or call, keeps the notes, and answers questions about it.</div></div>' +
         '<button type="button" class="ln-iconbtn" id="ls-close" title="Close (Esc)" aria-label="Close">×</button>' +
       '</header>' +
       '<div class="ln-body">' +
