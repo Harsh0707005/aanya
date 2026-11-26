@@ -18,6 +18,7 @@ const {
   nativeImage,
 } = require('electron');
 const path = require('path');
+const os = require('os');
 const fs = require('fs');
 
 const settingsLib = require('./lib/settings');
@@ -1540,6 +1541,22 @@ function registerIpc() {
       }
     }
     return { canceled: false, files };
+  });
+
+  // Pasted from the clipboard: a screenshot (or a copied file) has no path on
+  // disk, so write its bytes to a temp file that the normal upload can read.
+  ipcMain.handle('files:stagePasted', async (_e, payload) => {
+    const bytes = payload && payload.bytes;
+    if (!(bytes instanceof Uint8Array) && !(bytes instanceof ArrayBuffer)) throw new Error('bytes required');
+    const buf = Buffer.from(bytes);
+    if (!buf.length) throw new Error('Empty file — nothing to attach.');
+    if (buf.length > UPLOAD_MAX_BYTES) throw new Error(`File too large — max ${UPLOAD_MAX_BYTES / (1024 * 1024)} MB.`);
+    const safe = (String((payload && payload.name) || 'pasted').replace(/[^\w.\- ]+/g, '_').slice(-80)) || 'pasted';
+    const dir = path.join(os.tmpdir(), 'aanya-paste');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${Date.now().toString(36)}-${safe}`);
+    fs.writeFileSync(file, buf, { mode: 0o600 });
+    return { path: file };
   });
 
   ipcMain.handle('files:upload', async (_e, payload) => {

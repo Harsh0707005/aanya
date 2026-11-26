@@ -3009,6 +3009,40 @@
     return { entries, folderCount, unresolvedCount };
   }
 
+  // Paste: files or an image on the clipboard become attachments; plain text
+  // pastes as text as before.
+  async function handlePaste(e) {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const t = e.target;
+    const inComposer = t && t.id === 'composer-input';
+    const inOtherField = t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]') && !inComposer;
+    if (inOtherField || state.monitorView || $('#settings-modal.open')) return;
+    const files = [];
+    for (const item of Array.from(cd.items || [])) {
+      if (item.kind === 'file') { const f = item.getAsFile(); if (f && f.size > 0) files.push(f); }
+    }
+    if (!files.length) return;           // text only: let it paste
+    e.preventDefault();
+    if (!isSignedIn()) { toast('Sign in to attach files.'); return; }
+    const entries = [];
+    for (const f of files) {
+      let filePath = safeGetPathForFile(f);   // a file copied in Finder has one
+      const name = f.name || (looksLikeImageName(`x.${(f.type || '').split('/')[1] || 'png'}`) ? `pasted-image.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}` : 'pasted-file');
+      if (!filePath) {                        // a screenshot does not
+        try {
+          const res = await window.aanya.filesStagePasted({ name, bytes: new Uint8Array(await f.arrayBuffer()) });
+          filePath = res && res.path;
+        } catch (err) { toast((err && err.message) || 'Couldn\u2019t attach that.'); continue; }
+      }
+      if (!filePath) continue;
+      let previewUrl = null;
+      if (looksLikeImageName(name)) { try { previewUrl = URL.createObjectURL(f); } catch { previewUrl = null; } }
+      entries.push({ localId: newAttachId(), name, size: f.size, path: filePath, previewUrl });
+    }
+    if (entries.length) await stageEntries(entries);
+  }
+
   function renderAttachStrip() {
     const strip = $('#composer-attach-strip');
     strip.innerHTML = '';
@@ -3144,6 +3178,7 @@
   // dragenter/dragleave-on-a-child-element thrash.
   function wireAttachments() {
     $('#btn-attach').addEventListener('click', openAttachmentPicker);
+    document.addEventListener('paste', handlePaste);
 
     window.addEventListener('dragenter', (e) => {
       e.preventDefault();

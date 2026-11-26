@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld('aanya', {
   filesSave: (payload) => invoke('files:save', payload),
   filesOpen: (payload) => invoke('files:open', payload),
   filesUpload: (payload) => invoke('files:upload', payload),
+  // A pasted screenshot or file with no path on disk: keep its bytes in a temp file.
+  filesStagePasted: (payload) => invoke('files:stagePasted', payload),
   pickAttachments: () => invoke('dialog:pickFiles', {}),
   memoryImportPick: () => invoke('memimport:pick', {}),
   memoryImportUpload: (payload) => invoke('memimport:upload', payload),
