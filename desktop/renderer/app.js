@@ -917,6 +917,7 @@
       const b = e.target.closest('[data-set-tab]');
       if (b) setSettingsTab(b.dataset.setTab);
     });
+    $('#set-profile').addEventListener('submit', saveProfile);
     // Data: each row opens the screen that already does the job.
     $('#set-open-memory').addEventListener('click', () => { closeSettings(); if (window.AanyaMemory) AanyaMemory.open(); });
     $('#set-import-memory').addEventListener('click', () => { closeSettings(); if (window.AanyaMemoryImport) AanyaMemoryImport.open('home'); });
@@ -6310,6 +6311,103 @@
     }
   }
 
+  // ── Settings > Account: the optional details a person gives about themselves ──
+  const PROFILE_KEYS = ['gender', 'country', 'city', 'timezone', 'language'];
+  let _profileLoaded = null;   // what the server last gave, to send only what changed
+
+  function fillProfileChoices() {
+    const tz = $('#pf-timezone');
+    if (tz && tz.options.length <= 1) {
+      let zones = [];
+      try { zones = Intl.supportedValuesOf('timeZone'); } catch { zones = []; }
+      for (const z of zones) { const o = document.createElement('option'); o.value = z; o.textContent = z.replace(/_/g, ' '); tz.appendChild(o); }
+    }
+    const list = $('#pf-countries');
+    if (list && !list.children.length) {
+      try {
+        const names = new Intl.DisplayNames(['en'], { type: 'region' });
+        const seen = new Set();
+        for (let a = 65; a <= 90; a++) for (let b = 65; b <= 90; b++) {
+          const code = String.fromCharCode(a, b);
+          let n = '';
+          try { n = names.of(code); } catch { n = ''; }
+          if (n && n !== code && !/^Unknown/i.test(n) && !seen.has(n)) seen.add(n);
+        }
+        for (const n of [...seen].sort()) { const o = document.createElement('option'); o.value = n; list.appendChild(o); }
+      } catch { /* a plain text box is fine */ }
+    }
+  }
+
+  function profileStatus(text, isError) {
+    const el = $('#pf-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('is-error', !!isError);
+  }
+
+  async function loadProfile() {
+    const form = $('#set-profile');
+    if (!form) return;
+    const auth = state.auth;
+    if (!(auth && auth.mode === 'session' && auth.user)) { form.hidden = true; return; }
+    fillProfileChoices();
+    profileStatus('');
+    let p;
+    try { p = await api('GET', '/auth/profile'); } catch { form.hidden = true; return; }   // an older server: no such page
+    if (!p || p.editable === false) { form.hidden = true; return; }
+    _profileLoaded = p;
+    $('#pf-name').value = p.display_name || '';
+    for (const k of PROFILE_KEYS) {
+      const el = $(`#pf-${k}`);
+      if (!el) continue;
+      let v = p[k] || '';
+      // A value the list doesn't have (typed elsewhere) is still shown.
+      if (el.tagName === 'SELECT' && v && ![...el.options].some((o) => o.value === v || o.textContent === v)) {
+        const o = document.createElement('option'); o.value = v; o.textContent = v; el.appendChild(o);
+      }
+      el.value = v;
+    }
+    // Nothing chosen yet: offer this computer's time zone, unsaved until they press Save.
+    if (!p.timezone) {
+      try { const here = Intl.DateTimeFormat().resolvedOptions().timeZone; if (here) $('#pf-timezone').value = here; } catch { /* ignore */ }
+    }
+    form.hidden = false;
+  }
+
+  async function saveProfile(e) {
+    if (e) e.preventDefault();
+    const btn = $('#pf-save');
+    const name = $('#pf-name').value.trim();
+    if (!name) { profileStatus('Your name can\u2019t be empty.', true); $('#pf-name').focus(); return; }
+    const body = {};
+    const before = _profileLoaded || {};
+    if (name !== (before.display_name || '')) body.display_name = name;
+    for (const k of PROFILE_KEYS) {
+      const v = ($(`#pf-${k}`).value || '').trim();
+      if (v !== (before[k] || '')) body[k] = v;
+    }
+    if (!Object.keys(body).length) { profileStatus('Nothing to save.'); return; }
+    btn.disabled = true;
+    profileStatus('Saving\u2026');
+    try {
+      _profileLoaded = await api('PATCH', '/auth/profile', { body });
+      profileStatus('Saved.');
+      if (body.display_name) {
+        // The name shows in the sidebar and here: pick it up from the server.
+        try { await window.aanya.authRetry(); state.auth = await window.aanya.authStatus(); } catch { /* shown next launch */ }
+        if (state.auth && state.auth.user) {
+          const u = state.auth.user;
+          $('#set-account-line').textContent = `Signed in as ${u.display_name || u.email}${u.display_name && u.email ? ` (${u.email})` : ''}`;
+        }
+        renderProfile();
+      }
+    } catch (err) {
+      profileStatus(humanizeClient(err && err.message, 'Couldn\u2019t save your details. Try again.'), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   function setSettingsTab(name) {
     const tabs = $$('#set-nav [data-set-tab]');
     const want = tabs.some((b) => b.dataset.setTab === name) ? name : 'general';
@@ -6350,6 +6448,7 @@
       acct.hidden = true;
     }
     { const none = $('#set-account-none'); if (none) none.hidden = !acct.hidden; }
+    loadProfile();
 
     refreshDeviceStatusLine();
     refreshWhatsAppLink();

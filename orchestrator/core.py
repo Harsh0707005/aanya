@@ -938,6 +938,32 @@ _PERSON_CACHE: dict = {}
 _PERSON_CACHE_TTL_S = 300.0
 
 
+def forget_person(user_id) -> None:
+    """Drop the cached line about one person (their account details changed)."""
+    for key in list(_PERSON_CACHE):
+        if str(key) == str(user_id):
+            _PERSON_CACHE.pop(key, None)
+
+
+def _profile_line(profile: dict | None) -> str:
+    """The optional details a person entered about themselves, as one sentence."""
+    if not profile:
+        return ""
+    parts = []
+    place = ", ".join(p for p in (profile.get("city"), profile.get("country")) if p)
+    if place:
+        parts.append(f"lives in {place}")
+    if profile.get("timezone"):
+        parts.append(f"time zone {profile['timezone']}")
+    if profile.get("gender"):
+        parts.append(f"gender: {profile['gender']}")
+    if profile.get("language"):
+        parts.append(f"preferred language: {profile['language']}")
+    if not parts:
+        return ""
+    return " They told us in their account settings: " + "; ".join(parts) + "."
+
+
 def _person_block() -> str:
     """Who the signed-in person is — name and email from their account — so
     the model addresses them, and signs anything written on their behalf,
@@ -976,6 +1002,7 @@ def _person_block() -> str:
                     "behalf with their name, never anyone else's; and never assume "
                     "facts about them that they or your memory have not given you."
                 )
+                text += _profile_line(auth_store.get_profile(uid))
     except Exception:
         text = ""
     _PERSON_CACHE[uid] = (now, text)

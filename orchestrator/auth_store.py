@@ -84,6 +84,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT fal
 ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_by UUID;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
+-- Optional details a person chooses to give about themselves (Settings > Account).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS sessions (
     id UUID PRIMARY KEY,
@@ -427,6 +429,82 @@ def find_user_for_login(email: str) -> dict | None:
         return None
     finally:
         conn.close()
+
+
+# Optional details a person may give about themselves. All free text, all
+# optional, each capped; nothing here is required to use aanya.
+PROFILE_FIELDS = ("gender", "country", "city", "timezone", "language")
+_PROFILE_MAX = 80
+
+
+def clean_profile(values: dict | None) -> dict:
+    """Keep only known fields, as short trimmed text; an empty value clears it."""
+    out: dict = {}
+    for key in PROFILE_FIELDS:
+        if values is None or key not in values:
+            continue
+        v = values.get(key)
+        out[key] = "" if v is None else " ".join(str(v).split())[:_PROFILE_MAX]
+    return out
+
+
+def get_profile(user_id) -> dict | None:
+    """Name, email and the optional details for one account; None if there is
+    no such account (or the store is down)."""
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT email, display_name, profile FROM users WHERE id = %s", (str(user_id),))
+            row = cur.fetchone()
+        if not row:
+            return None
+        stored = row[2] if isinstance(row[2], dict) else {}
+        out = {"email": row[0], "display_name": row[1] or ""}
+        for key in PROFILE_FIELDS:
+            out[key] = str(stored.get(key) or "")
+        return out
+    except Exception as exc:  # noqa: BLE001
+        print(f"[auth_store] warning: failed to read profile {user_id}: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def update_profile(user_id, *, display_name: str | None = None, values: dict | None = None) -> dict | None:
+    """Change the name and/or the optional details. Only the fields given are
+    touched. Returns the profile as it now stands, or None when nothing could
+    be saved (no such account, or the store is down)."""
+    import json as _json
+
+    cleaned = clean_profile(values)
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            if display_name is not None:
+                cur.execute(
+                    "UPDATE users SET display_name = %s, updated_at = now() WHERE id = %s",
+                    (" ".join(str(display_name).split())[:_PROFILE_MAX], str(user_id)),
+                )
+            if cleaned:
+                cur.execute(
+                    "UPDATE users SET profile = COALESCE(profile, '{}'::jsonb) || %s::jsonb, updated_at = now() WHERE id = %s",
+                    (_json.dumps(cleaned), str(user_id)),
+                )
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[auth_store] update_profile failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+    return get_profile(user_id)
 
 
 def get_user(user_id: uuid.UUID) -> dict | None:

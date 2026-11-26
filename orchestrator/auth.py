@@ -384,3 +384,60 @@ def whoami(resolved: "auth_store.ResolvedUser" = Depends(_resolved_user)) -> Who
         session=_session_out(resolved.session),
         is_owner=bool(resolved.is_owner),
     )
+
+
+# ----------------------------------------------------------------- profile
+class ProfileOut(BaseModel):
+    email: str
+    display_name: str = ""
+    gender: str = ""
+    country: str = ""
+    city: str = ""
+    timezone: str = ""
+    language: str = ""
+    editable: bool = True
+
+
+class ProfileUpdate(BaseModel):
+    """Every field is optional; one that is left out is not changed, and an
+    empty string clears it."""
+
+    display_name: str | None = Field(default=None, max_length=80)
+    gender: str | None = Field(default=None, max_length=80)
+    country: str | None = Field(default=None, max_length=80)
+    city: str | None = Field(default=None, max_length=80)
+    timezone: str | None = Field(default=None, max_length=80)
+    language: str | None = Field(default=None, max_length=80)
+
+
+@router.get("/auth/profile", response_model=ProfileOut)
+def get_profile(resolved: "auth_store.ResolvedUser" = Depends(_resolved_user)) -> ProfileOut:
+    """The caller's own name and the optional details they have given."""
+    if resolved.auth_method != "session":
+        # The master token is not a person's account: nothing to edit.
+        return ProfileOut(email=resolved.email or "", display_name=resolved.display_name or "", editable=False)
+    got = auth_store.get_profile(resolved.user_id)
+    if got is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Your details are unavailable right now.")
+    return ProfileOut(**got)
+
+
+@router.patch("/auth/profile", response_model=ProfileOut)
+def update_profile(payload: ProfileUpdate, resolved: "auth_store.ResolvedUser" = Depends(_resolved_user)) -> ProfileOut:
+    """Change the caller's own name or optional details."""
+    if resolved.auth_method != "session":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Sign in with your account to edit these details.")
+    data = payload.model_dump(exclude_unset=True)
+    name = data.pop("display_name", None)
+    if name is not None and not " ".join(str(name).split()):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Your name can't be empty.")
+    got = auth_store.update_profile(resolved.user_id, display_name=name, values=data)
+    if got is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Couldn't save your details right now.")
+    try:  # aanya is told who she is talking to from this row: show the change on the next message
+        from . import core as _core
+
+        _core.forget_person(resolved.user_id)
+    except Exception:
+        pass
+    return ProfileOut(**got)

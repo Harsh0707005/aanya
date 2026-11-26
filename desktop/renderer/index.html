@@ -312,6 +312,32 @@
         <button type="button" id="set-signout" class="ghost-btn">Sign out</button>
       </div>
             <p class="hint set-pane-note" id="set-account-none">Sign in to see your account.</p>
+            <form class="set-profile" id="set-profile" hidden novalidate>
+              <div class="set-profile-head">
+                <span class="set-row-title">Your details</span>
+                <span class="hint">All optional. They help aanya address you and get times and places right.</span>
+              </div>
+              <div class="set-fields">
+                <label class="set-field set-field-wide"><span>Name</span><input type="text" id="pf-name" maxlength="80" autocomplete="name" /></label>
+                <label class="set-field"><span>Gender</span>
+                  <select id="pf-gender">
+                    <option value="">Not set</option>
+                    <option>Female</option>
+                    <option>Male</option>
+                    <option>Non-binary</option>
+                    <option>Prefer not to say</option>
+                  </select>
+                </label>
+                <label class="set-field"><span>Language</span><input type="text" id="pf-language" maxlength="80" placeholder="e.g. English" /></label>
+                <label class="set-field"><span>Country</span><input type="text" id="pf-country" maxlength="80" autocomplete="country-name" list="pf-countries" /><datalist id="pf-countries"></datalist></label>
+                <label class="set-field"><span>City</span><input type="text" id="pf-city" maxlength="80" autocomplete="address-level2" /></label>
+                <label class="set-field set-field-wide"><span>Time zone</span><select id="pf-timezone"><option value="">Not set</option></select></label>
+              </div>
+              <div class="set-profile-actions">
+                <button type="submit" class="ghost-btn" id="pf-save">Save details</button>
+                <span class="hint" id="pf-status" role="status"></span>
+              </div>
+            </form>
       <div id="set-whatsapp" class="set-whatsapp" hidden>
         <span class="set-row-title">WhatsApp</span>
         <p class="hint" id="set-wa-hint">Link your number to chat with aanya from WhatsApp, with the same memory, apps and tasks.</p>
