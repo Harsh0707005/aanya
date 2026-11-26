@@ -25,7 +25,7 @@ aanya.example.com {
 		# got an empty 200 for them (monitor creation silently did nothing).
 		# orchestrator/tests/test_caddy_routes.py checks this list against
 		# every route FastAPI registers.
-		@api path /health /ask /ask/stream /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /webhook/release /webhook/whatsapp /whatsapp/link /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/* /admin/* /logs/* /learn/* /listen/* /memory* /monitors* /connectors* /usage /github/* /waitlist /inputs* /suggestions
+		@api path /health /ask /ask/stream /ask/start /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /webhook/release /webhook/whatsapp /whatsapp/link /tasks* /schedules* /sync* /device/* /settings/* /ws /auth/* /admin/* /logs/* /learn/* /listen/* /memory* /monitors* /connectors* /usage /github/* /waitlist /inputs* /suggestions
 		handle @api {
 			reverse_proxy 127.0.0.1:8080 {
 				header_up X-Forwarded-For {remote_host}
@@ -64,7 +64,7 @@ api.doitaanya.com {
 	# API-only — no static site, no /pwa. Same path matcher as the primary
 	# host's @api block so routes behave identically (auth + admin included
 	# on both).
-	@api path /health /auth/* /admin/* /ask /ask/stream /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /webhook/release /webhook/whatsapp /whatsapp/link /tasks* /schedules* /sync* /device/* /settings/* /ws /logs/* /learn/* /listen/* /memory* /monitors* /connectors* /usage /github/* /waitlist /inputs* /suggestions
+	@api path /health /auth/* /admin/* /ask /ask/stream /ask/start /ask/inject /conversations* /upload* /transcribe* /speak* /summarize /files/* /webhook/github /webhook/release /webhook/whatsapp /whatsapp/link /tasks* /schedules* /sync* /device/* /settings/* /ws /logs/* /learn/* /listen/* /memory* /monitors* /connectors* /usage /github/* /waitlist /inputs* /suggestions
 	handle @api {
 		reverse_proxy 127.0.0.1:8080 {
 			header_up X-Forwarded-For {remote_host}

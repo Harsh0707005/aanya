@@ -43,7 +43,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 from .tasks.registry import MONITOR_SOURCE_KINDS as _MONITOR_SOURCE_KINDS
 from .textutil import strip_ansi_fields
 
-_QUEUE_MAX = 256
+_QUEUE_MAX = 1024
 _HEARTBEAT_SECONDS = 25.0
 
 _lock = threading.Lock()
@@ -331,6 +331,25 @@ def broadcast(event: dict) -> None:
             pass
 
 
+def send_to_user(user_id: Any, event: dict) -> int:
+    """Send one event to every connection of one person, as it is. Used for a
+    person's own chat turn (turn_stream), whose events were already prepared
+    for them. Returns how many connections took it. Safe from any thread."""
+    if not event:
+        return 0
+    with _lock:
+        conns = list(_connections)
+    n = 0
+    for conn in conns:
+        try:
+            if _same_user(user_id, conn.user_id):
+                conn.put(event)
+                n += 1
+        except Exception:
+            pass
+    return n
+
+
 def _scrub_for(conn) -> bool:
     try:
         from . import public_surface
@@ -548,6 +567,26 @@ def _handle_client_message(conn: WsConnection, msg: dict) -> None:
         return
     if kind == "unsubscribe":
         conn.task_ids = None
+        return
+    if kind == "turn_resume":
+        # The socket dropped during a chat turn: send what was missed.
+        from . import turn_stream
+
+        tid = str(msg.get("turn_id") or "")
+        try:
+            after = int(msg.get("after") or 0)
+        except (TypeError, ValueError):
+            after = 0
+        got = turn_stream.replay(tid, conn.user_id, after)
+        if not got["known"]:
+            conn.put({"type": "turn", "turn_id": tid, "gone": True})
+            return
+        for ev in got["events"]:
+            conn.put(ev)
+        upto = got["events"][-1]["seq"] if got["events"] else after
+        # Tells the client where this batch ended and whether there is more.
+        conn.put({"type": "turn", "turn_id": tid, "resumed": True, "upto": upto,
+                  "latest": got["latest"], "done": got["done"]})
         return
 
 

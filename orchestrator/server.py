@@ -1287,9 +1287,12 @@ def _persist_stream_trace(exchange_id: int | None, session: activity.ActivitySes
         pass
 
 
-@app.post("/ask/stream", dependencies=[Depends(_require_auth)])
-def ask_stream(payload: AskRequest) -> StreamingResponse:
-    """Same brain as ``/ask``, but streams live activity as SSE.
+def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
+    """The streamed turn itself: admission checks now, then a generator of SSE
+    text. Shared by ``/ask/stream`` (sent as the HTTP response) and
+    ``/ask/start`` (sent over the socket), so both carry the same events.
+
+    Same brain as ``/ask``, but streams live activity as SSE.
 
     Event shapes (one JSON object per ``data:`` line):
         {"type":"activity","text":"→ thinking ...", "task_id":"t1"?}
@@ -1604,14 +1607,51 @@ def ask_stream(payload: AskRequest) -> StreamingResponse:
             _ask_leave()
             ask_ticket.release()
 
+    return generate()
+
+
+@app.post("/ask/stream", dependencies=[Depends(_require_auth)])
+def ask_stream(payload: AskRequest) -> StreamingResponse:
+    """The streamed turn as one HTTP response (see ``_ask_stream_chunks``)."""
     return StreamingResponse(
-        generate(),
+        _ask_stream_chunks(payload),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",  # disable nginx/caddy response buffering
         },
     )
+
+
+class AskStartRequest(AskRequest):
+    # Chosen by the client BEFORE it sends, so events that reach its socket
+    # ahead of this request's own response are already recognised.
+    turn_id: str
+
+
+@app.post("/ask/start", dependencies=[Depends(_require_auth)])
+def ask_start(payload: AskStartRequest) -> dict:
+    """Start a turn whose events arrive on the caller's ``/ws`` socket as
+    ``{"type":"turn","turn_id",...,"seq":n,"event":{...}}`` (the same events
+    ``/ask/stream`` sends). A dropped socket can ask for what it missed with
+    ``{"type":"turn_resume","turn_id":...,"after":n}``. Refusals (rate limit,
+    quota, a conversation that is not the caller's) are ordinary HTTP errors
+    here, before anything starts."""
+    from . import turn_stream
+
+    if not turn_stream.valid_id(payload.turn_id):
+        raise HTTPException(status_code=400, detail="turn_id must be 8-64 letters, digits, - or _")
+    # Claim the id first: only then are the limits counted and the turn built,
+    # so a repeated request can never hold a place it will not use.
+    if not turn_stream.reserve(payload.turn_id, user_scope.current_user_id(), payload.conversation_id):
+        raise HTTPException(status_code=409, detail="that turn has already started")
+    try:
+        chunks = _ask_stream_chunks(payload)
+    except BaseException:
+        turn_stream.release(payload.turn_id)
+        raise
+    turn_stream.run(payload.turn_id, chunks)
+    return {"started": True, "turn_id": payload.turn_id, "conversation_id": payload.conversation_id}
 
 
 def _task_belongs_to(task, user_id) -> bool:

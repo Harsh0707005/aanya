@@ -251,12 +251,30 @@ function createWsClient({ getSettings, authState, onState, onEvent, WebSocketImp
     else reconnectNow();
   }
 
+  /** True while the socket is connected and usable. */
+  function isOpen() {
+    return !!socket && socket.readyState === 1;
+  }
+
+  /** Send one JSON message. False when the socket is not open. */
+  function send(obj) {
+    if (!isOpen()) return false;
+    try {
+      socket.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     connect,
     disconnect,
     reconnectNow,
     nudge,
     setEnabled,
+    isOpen,
+    send,
   };
 }
 

@@ -31,6 +31,7 @@ const { createElectronEyes } = require('./lib/linux/electron-eyes');
 const { bootstrapFromRepoEnv } = require('./lib/dotenv-read');
 const { createApiClient, createAuthState, ApiError } = require('./lib/api');
 const { streamAsk } = require('./lib/sse');
+const { createTurnStreams } = require('./lib/turn-stream');
 
 /** This computer's id on the device link, or '' before the link exists. */
 function thisDeviceId() {
@@ -1022,18 +1023,18 @@ function registerIpc() {
     const ac = new AbortController();
     streams.set(requestId, ac);
 
-    const url = api.baseUrl() + '/ask/stream';
     const body = { text, conversation_id: conversationId };
     if (attachments) body.attachments = attachments;
 
-    // Fire and forget — events pushed via stream:event
+    // Fire and forget — events pushed via stream:event. The turn travels
+    // over the app's one socket when it is open (lib/turn-stream.js), and
+    // over its own HTTP stream otherwise; the events are the same either way.
     (async () => {
-      await streamAsk({
-        url,
-        token: api.token(),
+      await chatTurns().start({
+        requestId,
+        conversationId,
         body,
         signal: ac.signal,
-        deviceId: thisDeviceId(),
         onEvent: (event) => {
           sendToRenderer('stream:event', { requestId, conversationId, event });
           if (event && (event.type === 'done' || event.type === 'closed')) {
@@ -1917,17 +1918,62 @@ function serializeErr(err) {
   return err;
 }
 
+// Chat turns over the socket, with the HTTP stream as the fallback.
+// AANYA_TURN_TRANSPORT=http keeps every turn on the HTTP stream.
+let _chatTurns = null;
+function chatTurns() {
+  if (_chatTurns) return _chatTurns;
+  const httpOnly = String(process.env.AANYA_TURN_TRANSPORT || '').trim().toLowerCase() === 'http';
+  _chatTurns = createTurnStreams({
+    startTurn: async (body) => {
+      try {
+        const token = api.token();
+        const deviceId = thisDeviceId();
+        const res = await fetch(`${api.baseUrl()}/ask/start`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(deviceId ? { 'X-Aanya-Device': String(deviceId) } : {}),
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(20000),
+        });
+        const text = await res.text().catch(() => '');
+        return { ok: res.ok, status: res.status, text };
+      } catch (err) {
+        return { ok: false, status: 0, text: err && err.message ? err.message : String(err) };
+      }
+    },
+    sendWs: (msg) => !!(wsClient && wsClient.send(msg)),
+    wsOpen: () => !httpOnly && !!(wsClient && wsClient.isOpen()),
+    fallback: ({ body, signal, onEvent }) => streamAsk({
+      url: `${api.baseUrl()}/ask/stream`,
+      token: api.token(),
+      body,
+      signal,
+      deviceId: thisDeviceId(),
+      onEvent,
+    }),
+  });
+  return _chatTurns;
+}
+
 function startWs() {
   wsClient = createWsClient({
     getSettings,
     authState,
     onState: (s) => {
+      try { chatTurns().onWsState(s && s.state); } catch { /* ignore */ }
       sendToRenderer('ws:state', s);
       if (s.state === 'auth-failed' && authManager && authManager.status().mode === 'session') {
         handleSessionExpired();
       }
     },
     onEvent: (ev) => {
+      // A chat turn's own events: handled here and handed to the chat as
+      // stream events, never shown as a general socket event.
+      try { if (chatTurns().onWsEvent(ev)) return; } catch { /* fall through */ }
       sendToRenderer('ws:event', ev);
       // The notch is a separate renderer. /ws task lifecycle has to reach
       // the voice engine (which owns /speak), not only the chat window.
