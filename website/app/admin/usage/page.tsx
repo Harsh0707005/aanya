@@ -6,13 +6,21 @@ import SiteHeader from "@/components/SiteHeader";
 import { TOKEN_KEY, USER_KEY } from "@/lib/auth";
 import { adminRequest } from "@/lib/admin";
 import {
+  LIMIT_FIELDS,
   WINDOWS,
   compact,
+  limitsLine,
+  parseAmount,
   dayLabel,
   exact,
   percent,
   personLabel,
   type DailyUsage,
+  type DefaultLimits,
+  type EffectiveLimits,
+  type LimitKey,
+  type LimitSetting,
+  type LimitValues,
   type UsageResponse,
   type UsageUser,
   type UserUsageResponse,
@@ -183,6 +191,133 @@ function PersonHistory({ data, today, loading, error }: { data: UserUsageRespons
 }
 
 /* -------------------------------------------------------------------------
+   Limits: one editor for the default and for one person
+   ------------------------------------------------------------------------- */
+
+type Mode = "default" | "custom" | "off";
+type Draft = Record<LimitKey, string>;
+
+function toDraft(v: Partial<Record<LimitKey, number | null>> | null | undefined): Draft {
+  const one = (n: number | null | undefined) => (n && n > 0 ? String(n) : "");
+  // Units read better short ("5M"), when that is exactly the number.
+  const units = (n: number | null | undefined) => {
+    if (!n || n <= 0) return "";
+    const short = compact(n).toUpperCase().replace("K", "k");
+    return parseAmount(short) === n ? short : String(n);
+  };
+  return {
+    daily_units: units(v?.daily_units),
+    monthly_units: units(v?.monthly_units),
+    ask_per_min: one(v?.ask_per_min),
+    max_tasks: one(v?.max_tasks),
+  };
+}
+
+function LimitsEditor({
+  who,
+  mode,
+  values,
+  fallback,
+  suggested,
+  busy,
+  error,
+  onSave,
+}: {
+  /** "default" edits the limits for everyone; "user" edits one person. */
+  who: "default" | "user";
+  mode: Mode;
+  values: Partial<Record<LimitKey, number | null>> | null;
+  /** What an empty box means for a person: the default's values. */
+  fallback: LimitValues | null;
+  suggested: LimitValues;
+  busy: boolean;
+  error: string | null;
+  onSave: (mode: Mode, values: Record<LimitKey, number | null>) => void;
+}) {
+  const [m, setM] = useState<Mode>(mode);
+  const [draft, setDraft] = useState<Draft>(() => toDraft(values));
+  const [bad, setBad] = useState<LimitKey | null>(null);
+  useEffect(() => {
+    setM(mode);
+    setDraft(toDraft(values));
+    setBad(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, JSON.stringify(values)]);
+
+  const pick = (next: Mode) => {
+    setM(next);
+    // Turning limits on with every box empty: start from sensible numbers.
+    if (next === "custom" && who === "default" && LIMIT_FIELDS.every((f) => !draft[f.key])) setDraft(toDraft(suggested));
+  };
+  const save = () => {
+    const out = {} as Record<LimitKey, number | null>;
+    for (const f of LIMIT_FIELDS) {
+      const n = parseAmount(draft[f.key]);
+      if (n !== null && Number.isNaN(n)) {
+        setBad(f.key);
+        return;
+      }
+      out[f.key] = n;
+    }
+    setBad(null);
+    onSave(m, out);
+  };
+  const on = m === "custom";
+  const choices: [Mode, string][] =
+    who === "default" ? [["custom", "On"], ["off", "Off"]] : [["default", "Same as everyone"], ["custom", "Own limits"], ["off", "No limits"]];
+
+  return (
+    <div className="lim-editor">
+      <div className="lim-modes" role="group" aria-label={who === "default" ? "Limits for everyone" : "Limits for this person"}>
+        {choices.map(([k, label]) => (
+          <button key={k} type="button" className="admin-filter" aria-pressed={m === k} onClick={() => pick(k)} disabled={busy}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {on ? (
+        <div className="lim-fields">
+          {LIMIT_FIELDS.map((f) => {
+            const fb = fallback ? fallback[f.key] : 0;
+            const empty = who === "user" ? (fb > 0 ? `same as everyone (${f.units ? compact(fb) : fb})` : "same as everyone (none)") : "no limit";
+            return (
+              <label key={f.key} className={`lim-field${bad === f.key ? " is-bad" : ""}`}>
+                <span className="lim-label">{f.label}</span>
+                <input
+                  inputMode={f.units ? "text" : "numeric"}
+                  value={draft[f.key]}
+                  placeholder={empty}
+                  onChange={(e) => setDraft((d) => ({ ...d, [f.key]: e.target.value }))}
+                  disabled={busy}
+                />
+                <span className="lim-hint">{bad === f.key ? "Use a number, like 5M or 500k" : f.hint}</span>
+              </label>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="us-detail-note">
+          {m === "off"
+            ? who === "default"
+              ? "Nobody is limited unless they have their own limits."
+              : "This person is not limited."
+            : fallback
+              ? `Follows the limits for everyone: ${limitsLine(fallback)}.`
+              : "Follows the limits for everyone."}
+        </p>
+      )}
+      <div className="lim-actions">
+        <button type="button" className="btn btn-primary btn-sm" onClick={save} disabled={busy}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+        {on ? <span className="lim-hint">Units accept 5M or 500k. Leave a box empty for {who === "user" ? "the same as everyone" : "no limit"}.</span> : null}
+        {error ? <span className="lim-error" role="alert">{error}</span> : null}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------
    Page
    ------------------------------------------------------------------------- */
 
@@ -239,6 +374,28 @@ export default function AdminUsagePage() {
     }
     void load(7);
   }, [load]);
+
+  const [saving, setSaving] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<{ scope: string; text: string } | null>(null);
+  const [showDefault, setShowDefault] = useState(false);
+
+  const saveLimits = useCallback(async (scope: string, mode: Mode, values: Record<LimitKey, number | null>) => {
+    const t = token.current;
+    if (!t) return;
+    setSaving(scope);
+    setSaveError(null);
+    const path = scope === "default" ? "/admin/limits/default" : `/admin/limits/users/${scope}`;
+    const res =
+      mode === "default"
+        ? await adminRequest<unknown>(path, t, "DELETE")
+        : await adminRequest<unknown>(path, t, "PUT", mode === "off" ? { enabled: false } : { enabled: true, ...values });
+    setSaving(null);
+    if (!res.ok) {
+      setSaveError({ scope, text: res.message });
+      return;
+    }
+    await load(days);
+  }, [load, days]);
 
   const openPerson = useCallback(async (id: string) => {
     if (open === id) {
@@ -298,6 +455,9 @@ export default function AdminUsagePage() {
     return <>{header}{card}</>;
   }
 
+  const suggested: LimitValues = data.suggested_limits ?? { daily_units: 5_000_000, monthly_units: 60_000_000, ask_per_min: 20, max_tasks: 3 };
+  const defaults: DefaultLimits = data.default_limits ?? { enabled: data.default_limit_units > 0, source: "environment", daily_units: data.default_limit_units, monthly_units: 0, ask_per_min: 0, max_tasks: 0 };
+  const defaultValues: LimitValues = defaults.enabled ? defaults : { daily_units: 0, monthly_units: 0, ask_per_min: 0, max_tasks: 0 };
   const o = data.overall;
   const w = o.window;
   const windowLabel = days === 7 ? "last 7 days" : days === 30 ? "last 30 days" : "last 90 days";
@@ -342,12 +502,40 @@ export default function AdminUsagePage() {
               ))}
             </div>
             <p className="us-note">
-              {data.enforced
-                ? `Daily limits are on · default ${data.default_limit_units > 0 ? compact(data.default_limit_units) + " units a day" : "unlimited"}.`
-                : "Usage is metered; daily limits are off."}{" "}
               1 unit = one input token the model read fresh; a cached input token costs 0.1, an output token 5.
             </p>
           </div>
+
+          <section className="us-section lim-default" aria-labelledby="lim-title">
+            <div className="lim-head">
+              <div>
+                <h2 id="lim-title" className="us-h2">Limits for everyone</h2>
+                <p className="us-note">
+                  {!data.enforced
+                    ? "This server is in dev mode, so limits are saved but not applied."
+                    : defaults.enabled
+                      ? `On: ${limitsLine(defaults)}.`
+                      : "Off. Nobody is limited unless they have their own limits."}{" "}
+                  Admins and the owner are never limited.
+                </p>
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowDefault((v) => !v)} aria-expanded={showDefault}>
+                {showDefault ? "Close" : "Change"}
+              </button>
+            </div>
+            {showDefault ? (
+              <LimitsEditor
+                who="default"
+                mode={defaults.enabled ? "custom" : "off"}
+                values={defaults}
+                fallback={null}
+                suggested={suggested}
+                busy={saving === "default"}
+                error={saveError && saveError.scope === "default" ? saveError.text : null}
+                onSave={(m, v) => void saveLimits("default", m, v)}
+              />
+            ) : null}
+          </section>
 
           <div className={`admin-tiles us-tiles${loading ? " is-loading" : ""}`}>
             <div className="admin-tile">
@@ -418,8 +606,12 @@ export default function AdminUsagePage() {
               <ul className={`admin-list us-list${loading ? " is-loading" : ""}`}>
                 {rows.map((u) => {
                   const share = u.window.units / totalUnits;
-                  const limit = u.unlimited || u.is_admin || u.is_owner ? 0 : u.limit_units;
+                  const exempt = u.is_admin || u.is_owner;
+                  const eff: EffectiveLimits = u.limits ?? { mode: "default", enabled: !u.unlimited, daily_units: u.limit_units, monthly_units: 0, ask_per_min: 0, max_tasks: 0 };
+                  const limit = exempt ? 0 : eff.daily_units;
                   const used = limit ? Math.min(1, u.today.units / limit) : 0;
+                  const monthLimit = exempt ? 0 : eff.monthly_units;
+                  const monthUsed = u.month ? u.month.units : 0;
                   const isOpen = open === u.user_id;
                   return (
                     <li key={u.user_id} className={`admin-row us-row${isOpen ? " is-open" : ""}`}>
@@ -429,6 +621,8 @@ export default function AdminUsagePage() {
                             <span className="admin-row-email">{personLabel(u)}</span>
                             {u.is_owner ? <span className="admin-badge admin-badge--role">Owner</span> : null}
                             {u.is_admin ? <span className="admin-badge admin-badge--role">Admin</span> : null}
+                            {!exempt && eff.mode === "custom" ? <span className="admin-badge">Own limits</span> : null}
+                            {!exempt && eff.mode === "off" ? <span className="admin-badge">No limits</span> : null}
                             {u.tasks.running + u.tasks.queued > 0 ? (
                               <span className="admin-badge admin-badge--active">{u.tasks.running} running{u.tasks.queued ? `, ${u.tasks.queued} queued` : ""}</span>
                             ) : null}
@@ -455,14 +649,33 @@ export default function AdminUsagePage() {
                               {limit ? (
                                 <small className={used >= 0.9 ? "is-hot" : ""}>{percent(u.today.units, limit)} of {compact(limit)}</small>
                               ) : (
-                                <small>no limit</small>
+                                <small>no daily limit</small>
                               )}
+                              {monthLimit ? (
+                                <small className={monthUsed / monthLimit >= 0.9 ? "is-hot" : ""}>month {percent(monthUsed, monthLimit)} of {compact(monthLimit)}</small>
+                              ) : null}
                             </dd>
                           </div>
                         </dl>
                       </button>
                       {isOpen ? (
                         <div className="us-detail">
+                          <h3 className="lim-h3">Limits</h3>
+                          {exempt ? (
+                            <p className="us-detail-note">{u.is_owner ? "The owner" : "An admin"} is never limited.</p>
+                          ) : (
+                            <LimitsEditor
+                              who="user"
+                              mode={u.own_setting ? (u.own_setting.enabled ? "custom" : "off") : "default"}
+                              values={u.own_setting as LimitSetting | null}
+                              fallback={defaultValues}
+                              suggested={suggested}
+                              busy={saving === u.user_id}
+                              error={saveError && saveError.scope === u.user_id ? saveError.text : null}
+                              onSave={(m, v) => void saveLimits(u.user_id, m, v)}
+                            />
+                          )}
+                          <h3 className="lim-h3">Day by day</h3>
                           <PersonHistory
                             data={detail && detail.id === u.user_id ? detail.data : null}
                             today={data.day}

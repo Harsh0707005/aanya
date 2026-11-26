@@ -103,10 +103,11 @@ class _Scheduler:
 
     _POLL_SECONDS = 0.5
 
-    def __init__(self, global_cap: int | None = None, per_user_cap: int | None = None, admit=None):
+    def __init__(self, global_cap: int | None = None, per_user_cap: int | None = None, admit=None, cap_for=None):
         self.global_cap = max(1, int(global_cap)) if global_cap else None
         self.per_user_cap = max(1, int(per_user_cap)) if per_user_cap else None
         self._admit = admit
+        self._cap_for = cap_for  # optional: user -> their own cap (None = no cap)
         self._lock = threading.Lock()
         self._running: dict[str, int] = {}
         self._waiting: list[_Waiter] = []  # arrival order
@@ -133,7 +134,24 @@ class _Scheduler:
         # Production: a per-user ceiling by default so one person can't take the
         # whole box; dev (the owner alone) keeps no ceiling. 0 = none.
         per_user = deployment.env_int("AANYA_MAX_WORKERS_PER_USER", 0, 3)
-        return cls(_opt("AANYA_MAX_WORKERS"), per_user if per_user > 0 else None, admit=_admit)
+        def _cap_for(user: str):
+            # Production: the admin page's setting for this person (or the
+            # default). Dev keeps the fixed value above.
+            if not deployment.is_production():
+                return per_user if per_user > 0 else None
+            from .. import quota
+
+            return quota.task_cap(user)
+
+        return cls(_opt("AANYA_MAX_WORKERS"), per_user if per_user > 0 else None, admit=_admit, cap_for=_cap_for)
+
+    def _user_cap(self, user: str) -> int | None:
+        if self._cap_for is None:
+            return self.per_user_cap
+        try:
+            return self._cap_for(user)
+        except Exception:
+            return self.per_user_cap
 
     def acquire(self, user: str) -> None:
         with self._lock:
@@ -170,8 +188,12 @@ class _Scheduler:
                     self.last_wait_reason = reason
                     return
             oldest: dict[str, _Waiter] = {}
+            caps: dict[str, int | None] = {}
             for w in self._waiting:  # arrival order -> first seen is the user's oldest
-                if self.per_user_cap is None or self._running.get(w.user, 0) < self.per_user_cap:
+                if w.user not in caps:
+                    caps[w.user] = self._user_cap(w.user)
+                cap = caps[w.user]
+                if cap is None or self._running.get(w.user, 0) < cap:
                     oldest.setdefault(w.user, w)
             if not oldest:
                 self.last_wait_reason = "every waiting user is at their own limit"

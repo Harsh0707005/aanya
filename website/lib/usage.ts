@@ -21,6 +21,9 @@ export type UsageUser = {
   window: UsageBlock;
   limit_units: number;
   unlimited: boolean;
+  month?: UsageBlock;
+  limits?: EffectiveLimits;
+  own_setting?: LimitSetting | null;
   days_active: number;
   last_active: string | null;
   tasks: { running: number; queued: number };
@@ -32,6 +35,8 @@ export type UsageResponse = {
   day: string;
   window_days: number;
   default_limit_units: number;
+  default_limits?: DefaultLimits;
+  suggested_limits?: LimitValues;
   overall: {
     today: UsageBlock;
     window: UsageBlock;
@@ -44,6 +49,9 @@ export type UsageResponse = {
 };
 
 export type UserUsageResponse = {
+  limits?: EffectiveLimits;
+  own_setting?: LimitSetting | null;
+  month?: UsageBlock;
   user_id: string;
   window_days: number;
   limit_units: number;
@@ -52,6 +60,46 @@ export type UserUsageResponse = {
   history: (UsageBlock & { day: string })[];
   tasks: { running: number; queued: number };
 };
+
+/** The four limits an admin can set. 0 = no limit of that kind. */
+export type LimitValues = {
+  daily_units: number;
+  monthly_units: number;
+  ask_per_min: number;
+  max_tasks: number;
+};
+export type LimitKey = keyof LimitValues;
+export type EffectiveLimits = LimitValues & { mode: "default" | "custom" | "off"; enabled: boolean };
+export type DefaultLimits = LimitValues & { enabled: boolean; source: "saved" | "environment" };
+/** A saved setting: null means "not set" (for a person: same as the default). */
+export type LimitSetting = { enabled: boolean } & { [K in LimitKey]: number | null };
+
+export const LIMIT_FIELDS: { key: LimitKey; label: string; hint: string; units: boolean }[] = [
+  { key: "daily_units", label: "Per day", hint: "cost units", units: true },
+  { key: "monthly_units", label: "Per month", hint: "cost units", units: true },
+  { key: "ask_per_min", label: "Messages a minute", hint: "requests", units: false },
+  { key: "max_tasks", label: "Tasks at once", hint: "background tasks", units: false },
+];
+
+/** "5M" → 5000000, "500k" → 500000, "1,200" → 1200. Empty → null. NaN when it can't be read. */
+export function parseAmount(text: string): number | null {
+  const t = text.trim().toLowerCase().replace(/[,_\s]/g, "");
+  if (!t) return null;
+  const m = /^(\d+(?:\.\d+)?)([kmb])?$/.exec(t);
+  if (!m) return NaN;
+  const mult = m[2] === "k" ? 1e3 : m[2] === "m" ? 1e6 : m[2] === "b" ? 1e9 : 1;
+  return Math.round(parseFloat(m[1]) * mult);
+}
+
+/** One line for a person's limits: "5M a day · 60M a month · 20 msgs/min · 3 tasks". */
+export function limitsLine(l: LimitValues): string {
+  const parts: string[] = [];
+  if (l.daily_units > 0) parts.push(`${compact(l.daily_units)} a day`);
+  if (l.monthly_units > 0) parts.push(`${compact(l.monthly_units)} a month`);
+  if (l.ask_per_min > 0) parts.push(`${l.ask_per_min} messages a minute`);
+  if (l.max_tasks > 0) parts.push(`${l.max_tasks} ${l.max_tasks === 1 ? "task" : "tasks"} at once`);
+  return parts.length ? parts.join(" · ") : "no limits";
+}
 
 export const WINDOWS = [7, 30, 90] as const;
 export type Window = (typeof WINDOWS)[number];

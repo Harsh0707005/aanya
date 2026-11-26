@@ -68,6 +68,8 @@ def probe_users():
             for uid in made["ids"]:
                 c.execute("DELETE FROM usage_ledger WHERE user_id = %s", (uid,))
                 c.execute("DELETE FROM usage_limits WHERE user_id = %s", (uid,))
+                c.execute("DELETE FROM limit_settings WHERE scope = %s", (str(uid),))
+            c.execute("DELETE FROM limit_settings WHERE scope = 'default'")
             for email in made["emails"]:
                 c.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email = %s)", (email,))
                 c.execute("DELETE FROM users WHERE email = %s", (email,))
@@ -765,3 +767,94 @@ def test_task_runs_through_the_scheduler_in_dev_unchanged(dev, probe_users, monk
     _wait_status(task, {TaskStatus.DONE, TaskStatus.FAILED})
     assert task.status == TaskStatus.DONE and task.result == "all done"
     _settle(runner._scheduler, running=0)  # the slot is released in the worker's finally
+
+
+# ------------------------------------------------- limits set from the admin page
+def test_saved_default_and_per_user_settings_decide_the_limits(prod, probe_users, monkeypatch):
+    monkeypatch.setenv("AANYA_QUOTA_DAILY_UNITS", "0")
+    a, b, c = _fresh_uid(probe_users), _fresh_uid(probe_users), _fresh_uid(probe_users)
+    # nothing saved: the environment decides
+    assert quota.effective(a)["mode"] == "default" and quota.effective(a)["daily_units"] == 0
+
+    quota.save_setting("default", True, {"daily_units": 1000, "monthly_units": 5000, "ask_per_min": 7, "max_tasks": 2})
+    assert quota.default_settings()["source"] == "saved"
+    assert quota.effective(a) == {"mode": "default", "enabled": True, "daily_units": 1000,
+                                  "monthly_units": 5000, "ask_per_min": 7, "max_tasks": 2}
+
+    quota.save_setting(str(b), False)  # limits off for this person
+    assert quota.effective(b)["mode"] == "off" and quota.effective(b)["daily_units"] == 0
+    assert quota.task_cap(b) is None
+
+    quota.save_setting(str(c), True, {"daily_units": 50})  # the rest follow the default
+    eff = quota.effective(c)
+    assert eff["mode"] == "custom" and eff["daily_units"] == 50 and eff["monthly_units"] == 5000
+    assert quota.task_cap(c) == 2
+
+    quota.clear_setting(str(c))
+    assert quota.effective(c)["mode"] == "default"
+    quota.save_setting("default", False)  # the default switched off
+    assert quota.effective(a)["daily_units"] == 0 and quota.effective(a)["enabled"] is False
+    quota.clear_setting("default")
+    assert quota.default_settings()["source"] == "environment"
+
+
+def test_monthly_allowance_refuses_and_summary_reports_remaining(prod, probe_users, monkeypatch):
+    monkeypatch.setenv("AANYA_QUOTA_DAILY_UNITS", "0")
+    uid = _fresh_uid(probe_users)
+    quota.save_setting(str(uid), True, {"daily_units": 0, "monthly_units": 1000})
+    _ledger(uid, input_tokens=250)
+    with user_scope.acting_as(uid):
+        quota.check()  # 25% used
+        s = quota.summary(uid)
+    assert s["daily"] is None
+    assert s["monthly"]["used_percent"] == 25.0 and s["monthly"]["remaining_percent"] == 75.0
+    assert s["monthly"]["remaining_units"] == 750
+    _ledger(uid, input_tokens=1200)
+    with user_scope.acting_as(uid):
+        with pytest.raises(quota.QuotaExceeded) as e:
+            quota.check()
+    assert "month" in e.value.message
+
+
+def test_scheduler_uses_each_users_own_task_cap():
+    from orchestrator.tasks.runner import _Scheduler
+
+    caps = {"a": 1, "b": None}
+    s = _Scheduler(None, 5, cap_for=lambda u: caps[u])
+    s.acquire("a")
+    s.acquire("b"); s.acquire("b")
+    import threading
+    got = threading.Event()
+    t = threading.Thread(target=lambda: (s.acquire("a"), got.set()), daemon=True)
+    t.start()
+    assert not got.wait(0.8)  # a is at their cap of 1
+    caps["a"] = 2             # the admin raised it
+    assert got.wait(2.0)
+
+
+def test_admin_limits_api(client, prod, probe_users):
+    client = client[0]
+    _admin_id, admin = _make_user(probe_users, admin=True)
+    uid, user = _make_user(probe_users)
+    assert client.get("/admin/limits", headers=user).status_code == 403
+    assert client.put("/admin/limits/default", headers=user, json={"enabled": True}).status_code == 403
+
+    r = client.put("/admin/limits/default", headers=admin, json={"enabled": True, "daily_units": 900, "monthly_units": 9000})
+    assert r.status_code == 200 and r.json()["default"]["daily_units"] == 900
+    assert client.get("/admin/limits", headers=admin).json()["default"]["source"] == "saved"
+
+    r = client.put(f"/admin/limits/users/{uid}", headers=admin, json={"enabled": False})
+    assert r.json()["limits"]["mode"] == "off"
+    row = next(u for u in client.get("/admin/usage", headers=admin).json()["users"] if u["user_id"] == str(uid))
+    assert row["limits"]["mode"] == "off" and row["own_setting"]["enabled"] is False and "month" in row
+
+    r = client.put(f"/admin/limits/users/{uid}", headers=admin, json={"enabled": True, "daily_units": 40})
+    assert r.json()["limits"] == {"mode": "custom", "enabled": True, "daily_units": 40, "monthly_units": 9000,
+                                  "ask_per_min": 0, "max_tasks": 0}
+    mine = client.get("/usage", headers=user).json()
+    assert mine["daily"]["limit_units"] == 40 and mine["monthly"]["limit_units"] == 9000
+
+    assert client.delete(f"/admin/limits/users/{uid}", headers=admin).json()["limits"]["mode"] == "default"
+    assert client.put("/admin/limits/default", headers=admin, json={"enabled": True, "daily_units": -1}).status_code == 400
+    assert client.put("/admin/limits/users/not-a-user", headers=admin, json={"enabled": True}).status_code == 404
+    assert client.delete("/admin/limits/default", headers=admin).status_code == 200

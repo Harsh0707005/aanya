@@ -222,6 +222,7 @@
 
   async function applyAuthStatus(auth) {
     state.auth = auth || { mode: 'none' };
+    setTimeout(() => refreshUsage(true), 0);
     renderProfile();
 
     if (!auth || auth.mode === 'none') {
@@ -837,6 +838,7 @@
   function wireDom() {
     $('#btn-new-chat').addEventListener('click', () => newChat());
     $('#btn-settings').addEventListener('click', () => openSettings());
+    $('#usage-meter').addEventListener('click', () => openSettings());
     $('#btn-theme').addEventListener('click', (e) => {
       e.stopPropagation();
       toggleTheme();
@@ -2005,6 +2007,7 @@
     window.aanya.settingsSet({ lastConversationId: null });
     renderConvoList();
     showEmptyChat(true);
+    syncLiveTail();
     $('#composer-input').focus();
   }
 
@@ -2111,7 +2114,10 @@
     renderConvoList();
     const c = state.conversations.find((x) => x.id === id);
     $('#chat-title').textContent = (c && c.title) || 'Conversation';
-    await loadMessages(id);
+    const loading = loadMessages(id);   // clears the old chat's messages at once
+    syncLiveTail();                     // so the "still working" strip of the chat we left goes too
+    await loading;
+    if (state.currentId === id) scheduleLiveTail();
   }
 
   async function loadMessages(id) {
@@ -2765,6 +2771,60 @@
     return Icons.fileGeneric();
   }
 
+  // ── Usage: how much of the allowance is used and left ────────────────
+  // Shown only when the account has a limit. Asked for at sign-in, when
+  // Settings opens, and after a reply (at most once a minute).
+  let _usageAt = 0;
+  let _usageBusy = false;
+  function drawUsage(summary) {
+    const view = window.AanyaUsage ? AanyaUsage.usageView(summary) : null;
+    const chip = $('#usage-meter');
+    const box = $('#set-usage');
+    if (!chip || !box) return;
+    if (!view) { chip.hidden = true; box.hidden = true; return; }
+    chip.hidden = false;
+    chip.classList.toggle('is-low', view.tight.level === 'low');
+    chip.classList.toggle('is-out', view.tight.level === 'out');
+    $('#usage-meter-fill').style.width = `${view.tight.used}%`;
+    $('#usage-meter-text').textContent = view.short;
+    chip.title = view.meters.map((m) => `${m.label}: ${m.usedText}, ${m.leftText}, ${m.resets}`).join('\n');
+    const rows = $('#set-usage-rows');
+    rows.textContent = '';
+    for (const m of view.meters) {
+      const row = document.createElement('div');
+      row.className = `su-row${m.level === 'ok' ? '' : ` is-${m.level}`}`;
+      const head = document.createElement('div');
+      head.className = 'su-head';
+      const a = document.createElement('span');
+      a.textContent = m.label;
+      const b = document.createElement('span');
+      b.textContent = `${m.usedText} · ${m.leftText}`;
+      head.append(a, b);
+      const bar = document.createElement('span');
+      bar.className = 'um-bar';
+      const fill = document.createElement('i');
+      fill.style.width = `${m.used}%`;
+      bar.appendChild(fill);
+      const sub = document.createElement('div');
+      sub.className = 'su-sub';
+      sub.textContent = m.resets.charAt(0).toUpperCase() + m.resets.slice(1);
+      row.append(head, bar, sub);
+      rows.appendChild(row);
+    }
+    box.hidden = false;
+  }
+  async function refreshUsage(force) {
+    if (!isSignedIn()) { drawUsage(null); return; }
+    const now = Date.now();
+    if (_usageBusy || (!force && now - _usageAt < 60000)) return;
+    _usageBusy = true;
+    _usageAt = now;
+    try {
+      drawUsage(await api('GET', '/usage'));
+    } catch { /* keep what is shown */ }
+    _usageBusy = false;
+  }
+
   function isSignedIn() {
     return !!(state.auth && state.auth.mode && state.auth.mode !== 'none');
   }
@@ -3089,7 +3149,11 @@
     const listening = dictation.phase === 'listening';
     $('#btn-send').disabled = dictation.phase === 'finishing' || dictation.phase === 'starting'
       || (!listening && ((!text && !hasAttachment) || (hasAttachment && !!streamingHere)));
-    $('#btn-attach').disabled = !!busy;
+    // Files can be added at any time; sending them waits for her reply (the
+    // send button and its notice handle that). The button is only off in a
+    // view-only thread.
+    void busy;
+    $('#btn-attach').disabled = !!state.monitorView;
     $('#composer').classList.toggle('streaming', !!streamingHere && !!state.currentId);
   }
 
@@ -3156,10 +3220,13 @@
     // Mirrors web/src/components/App.tsx's `displayText` — a typed message
     // wins; an attachment-only send shows/sends this instead of blank text.
     const displayText = text || '(attached files)';
+    // A send can name its chat (text left over from a turn in another chat);
+    // otherwise it goes to the chat on screen.
+    const targetId = (opts && opts.conversationId) || state.currentId;
     const running = [...state.streams.values()].find(
-      (s) => s.conversationId === state.currentId && !s.answered
+      (s) => s.conversationId === targetId && !s.answered
     );
-    if (running) {
+    if (running && targetId === state.currentId) {
       // Files can't ride along into a running turn; plain text can.
       if (attachmentMeta.length) {
         toast('aanya is still on your last message. Send files once she has answered.');
@@ -3176,7 +3243,7 @@
       // Nothing took it (the reply just finished): send it as a normal turn.
     }
 
-    let conversationId = state.currentId;
+    let conversationId = targetId;
     const viewTokenAtSend = state.viewToken;
     try {
       if (!conversationId) {
@@ -3429,7 +3496,7 @@
           const u = ex.querySelector('.msg-user[data-injected]');
           if (u && leftovers.includes(u.dataset.injected)) u.remove();
         }
-        setTimeout(() => sendMessage({ text: leftovers.join('\n\n') }), 0);
+        setTimeout(() => sendMessage({ text: leftovers.join('\n\n'), conversationId }), 0);
       }
       if (asst && asst._wl) asst._wl.answered();
       const answer = event.answer || '';
@@ -3456,6 +3523,7 @@
         maybeScroll();
       }
       updateSendEnabled();
+      refreshUsage(false);
       if (!stillRunning) markConversationFinished(conversationId);
       else scheduleConvoIndicators();
       return;
@@ -3667,6 +3735,7 @@
     const inner = $('#messages-inner');
     inner.innerHTML = '';
     inner.dataset.conv = '';
+    syncLiveTail();
     const exchange = document.createElement('div');
     exchange.className = 'exchange monitor-thread';
     const user = document.createElement('div');
@@ -3883,7 +3952,7 @@
 
   function postFollowUp(asst, event) {
     const id = normalizeTaskId(event.task_id || event.id);
-    if (!id || !state.currentId) return;
+    if (!id || !state.currentId || !asst || !asst.isConnected) return;
     asst._followedUp = asst._followedUp || new Set();
     if (asst._followedUp.has(id)) return;
     // One reply per helper per conversation, whichever message saw it finish.
@@ -5597,7 +5666,9 @@
       asst.insertBefore(asst._wl.el, before);
     }
     asst._wl.task(next);
-    if (next.status && isTerminal(next.status) && !isLastExchange(asst)) postFollowUp(asst, { ...event, ...next });
+    // Only for a message that is on screen. A reply kept from another chat
+    // (its turn is still streaming there) must never post into this one.
+    if (next.status && isTerminal(next.status) && asst.isConnected && !isLastExchange(asst)) postFollowUp(asst, { ...event, ...next });
     let chips = asst._chipsEl;
     if (!chips) {
       chips = document.createElement('div');
@@ -6151,6 +6222,7 @@
 
     refreshDeviceStatusLine();
     refreshWhatsAppLink();
+    refreshUsage(true);
     $('#settings-modal').classList.add('open');
   }
 

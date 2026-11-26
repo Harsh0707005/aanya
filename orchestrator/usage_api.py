@@ -8,7 +8,10 @@ and an authenticated non-admin is a 403 on the admin route.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import limits, quota, user_scope
@@ -69,7 +72,9 @@ def all_usage(days: int = 7, _admin=Depends(require_admin)) -> dict:
         "enforced": quota.enabled(),
         "day": quota._utc_today().isoformat(),
         "window_days": days,
-        "default_limit_units": quota.default_limit(),
+        "default_limit_units": quota.default_settings()["daily_units"] if quota.default_settings()["enabled"] else 0,
+        "default_limits": quota.default_settings(),
+        "suggested_limits": dict(quota.SUGGESTED),
         "scheduler": stats,
         "rate_limiter": limits.limiter().stats(),
         "overall": overall,
@@ -85,6 +90,9 @@ def one_users_usage(user_id: str, days: int = 30, _admin=Depends(require_admin))
     limit = quota.limit_for(user_id)
     stats = task_runner.scheduler_stats()
     return {
+        "limits": quota.effective(user_id),
+        "own_setting": quota.user_setting(user_id),
+        "month": quota.this_month(user_id),
         "user_id": str(user_id),
         "window_days": days,
         "limit_units": limit,
@@ -94,3 +102,85 @@ def one_users_usage(user_id: str, days: int = 30, _admin=Depends(require_admin))
         "tasks": _task_counts(str(user_id)),
         "worker_slots": {"running": stats["running"].get(str(user_id), 0), "queued": stats["queued"].get(str(user_id), 0)},
     }
+
+
+# ------------------------------------------------------------ limit settings
+class LimitSetting(BaseModel):
+    """What the admin page saves. ``enabled=false`` means no limits. A number
+    left out (or null) means: for the default, no limit of that kind; for one
+    person, the same as the default."""
+
+    enabled: bool
+    daily_units: int | None = None
+    monthly_units: int | None = None
+    ask_per_min: int | None = None
+    max_tasks: int | None = None
+
+
+_MAX = {"daily_units": 10**12, "monthly_units": 10**13, "ask_per_min": 10_000, "max_tasks": 1_000}
+
+
+def _values(body: LimitSetting) -> dict:
+    out = {}
+    for f in quota.LIMIT_FIELDS:
+        v = getattr(body, f)
+        if v is None:
+            out[f] = None
+            continue
+        if v < 0 or v > _MAX[f]:
+            raise HTTPException(status_code=400, detail=f"{f} is out of range")
+        out[f] = int(v)
+    return out
+
+
+def _save(scope: str, body: LimitSetting) -> None:
+    try:
+        quota.save_setting(scope, body.enabled, _values(body))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=503, detail="Couldn't save the limits right now. Try again in a moment.")
+
+
+def _user_scope_id(user_id: str) -> str:
+    try:
+        return str(uuid.UUID(str(user_id)))
+    except ValueError:
+        raise HTTPException(status_code=404, detail="No such user")
+
+
+@router.get("/admin/limits")
+def get_limits(_admin=Depends(require_admin)) -> dict:
+    return {"enforced": quota.enabled(), "default": quota.default_settings(), "suggested": dict(quota.SUGGESTED)}
+
+
+@router.put("/admin/limits/default")
+def put_default_limits(body: LimitSetting, _admin=Depends(require_admin)) -> dict:
+    _save("default", body)
+    return {"default": quota.default_settings()}
+
+
+@router.delete("/admin/limits/default")
+def reset_default_limits(_admin=Depends(require_admin)) -> dict:
+    try:
+        quota.clear_setting("default")
+    except Exception:
+        raise HTTPException(status_code=503, detail="Couldn't reset the limits right now. Try again in a moment.")
+    return {"default": quota.default_settings()}
+
+
+@router.put("/admin/limits/users/{user_id}")
+def put_user_limits(user_id: str, body: LimitSetting, _admin=Depends(require_admin)) -> dict:
+    uid = _user_scope_id(user_id)
+    _save(uid, body)
+    return {"user_id": uid, "limits": quota.effective(uid), "own_setting": quota.user_setting(uid)}
+
+
+@router.delete("/admin/limits/users/{user_id}")
+def reset_user_limits(user_id: str, _admin=Depends(require_admin)) -> dict:
+    uid = _user_scope_id(user_id)
+    try:
+        quota.clear_setting(uid)
+    except Exception:
+        raise HTTPException(status_code=503, detail="Couldn't reset the limits right now. Try again in a moment.")
+    return {"user_id": uid, "limits": quota.effective(uid), "own_setting": None}

@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS usage_limits (
     user_id UUID PRIMARY KEY,
     daily_units BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS limit_settings (
+    scope TEXT PRIMARY KEY,
+    enabled BOOLEAN NOT NULL,
+    daily_units BIGINT,
+    monthly_units BIGINT,
+    ask_per_min INTEGER,
+    max_tasks INTEGER,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 _schema_ready = False
@@ -207,48 +216,195 @@ def is_exempt(user_id=None) -> bool:
 def clear_caches() -> None:
     _admin_cache.clear()
     _today_cache.clear()
+    _month_cache.clear()
+    clear_settings_cache()
 
 
 # ----------------------------------------------------------------- limits
+# Limits an admin can set from the admin page, stored in ``limit_settings``:
+# one row with scope 'default' for everyone, and one row per user who has
+# their own setting (scope = the user id). Four limits, each optional
+# (0 or empty = no limit of that kind):
+#   daily_units    cost units per UTC day
+#   monthly_units  cost units per UTC calendar month
+#   ask_per_min    requests a minute
+#   max_tasks      background tasks running at once
+# How a user's limits are worked out:
+#   own row, enabled=false -> no limits for this person
+#   own row, enabled=true  -> their values; an empty one falls back to the default's
+#   no own row             -> the default
+# The default is the 'default' row when an admin saved one, else the
+# environment (AANYA_QUOTA_DAILY_UNITS and friends), as before.
+LIMIT_FIELDS = ("daily_units", "monthly_units", "ask_per_min", "max_tasks")
+SUGGESTED = {"daily_units": 5_000_000, "monthly_units": 60_000_000, "ask_per_min": 20, "max_tasks": 3}
+_settings_cache: dict = {"at": 0.0, "rows": None}
+_SETTINGS_TTL_S = 30.0
+_settings_lock = threading.Lock()
+
+
 def default_limit() -> int:
     return deployment.env_int("AANYA_QUOTA_DAILY_UNITS", 0, _DEFAULT_DAILY_UNITS)
 
 
+def _env_defaults() -> dict:
+    return {
+        "daily_units": max(0, default_limit()),
+        "monthly_units": max(0, deployment.env_int("AANYA_QUOTA_MONTHLY_UNITS", 0, 0)),
+        "ask_per_min": max(0, deployment.env_int("AANYA_RATE_ASK_PER_MIN", 0, 20)),
+        "max_tasks": max(0, deployment.env_int("AANYA_MAX_WORKERS_PER_USER", 0, 3)),
+    }
+
+
+def _settings_rows() -> dict:
+    """Every saved setting, keyed by scope. Cached for a short time; one
+    process serves all users, and a write clears the cache."""
+    now = time.monotonic()
+    rows = _settings_cache["rows"]
+    if rows is not None and now - _settings_cache["at"] < _SETTINGS_TTL_S:
+        return rows
+    with _settings_lock:
+        rows = _settings_cache["rows"]
+        if rows is not None and time.monotonic() - _settings_cache["at"] < _SETTINGS_TTL_S:
+            return rows
+        fresh: dict = {}
+        conn = _connect()
+        if conn is not None:
+            try:
+                with conn.cursor() as cur:
+                    # Older per-user daily overrides (usage_limits) still count
+                    # for anyone without a newer setting.
+                    cur.execute("SELECT user_id, daily_units FROM usage_limits")
+                    for uid, daily in cur.fetchall():
+                        d = int(daily)
+                        fresh[str(uid)] = {"enabled": d > 0, "daily_units": d if d > 0 else None,
+                                           "monthly_units": None, "ask_per_min": None, "max_tasks": None}
+                    cur.execute("SELECT scope, enabled, daily_units, monthly_units, ask_per_min, max_tasks FROM limit_settings")
+                    for r in cur.fetchall():
+                        fresh[str(r[0])] = {"enabled": bool(r[1]), "daily_units": r[2], "monthly_units": r[3],
+                                            "ask_per_min": r[4], "max_tasks": r[5]}
+            except Exception as exc:
+                print(f"[quota] warning: could not read limit settings: {exc}", file=sys.stderr)
+                fresh = rows or {}
+            finally:
+                conn.close()
+        _settings_cache["rows"] = fresh
+        _settings_cache["at"] = time.monotonic()
+        return fresh
+
+
+def _clean(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def default_settings() -> dict:
+    """The limits for everyone without their own setting."""
+    row = _settings_rows().get("default")
+    if row is None:
+        env = _env_defaults()
+        return {"enabled": any(env.values()), "source": "environment", **env}
+    out = {"enabled": bool(row["enabled"]), "source": "saved"}
+    for f in LIMIT_FIELDS:
+        out[f] = _clean(row.get(f))
+    return out
+
+
+def user_setting(user_id) -> dict | None:
+    """This person's own saved setting, or None when they follow the default."""
+    row = _settings_rows().get(str(user_id))
+    return dict(row) if row is not None else None
+
+
+def effective(user_id) -> dict:
+    """The limits that apply to this person: ``mode`` is 'default', 'custom'
+    or 'off'; each limit is a number, 0 meaning none."""
+    base = default_settings()
+    base_values = {f: (base[f] if base["enabled"] else 0) for f in LIMIT_FIELDS}
+    own = user_setting(user_id)
+    if own is None:
+        return {"mode": "default", "enabled": base["enabled"], **base_values}
+    if not own["enabled"]:
+        return {"mode": "off", "enabled": False, **{f: 0 for f in LIMIT_FIELDS}}
+    out = {"mode": "custom", "enabled": True}
+    for f in LIMIT_FIELDS:
+        out[f] = base_values[f] if own.get(f) is None else _clean(own[f])
+    return out
+
+
 def limit_for(user_id) -> int:
-    """Daily units for a user: an override row wins over the env default.
-    0 / negative = unlimited."""
-    conn = _connect()
-    if conn is not None:
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT daily_units FROM usage_limits WHERE user_id = %s", (str(user_id),))
-                row = cur.fetchone()
-            if row is not None:
-                return int(row[0])
-        except Exception:
-            pass
-        finally:
-            conn.close()
-    return default_limit()
+    """Daily units for a user. 0 = unlimited."""
+    return effective(user_id)["daily_units"]
 
 
-def set_limit(user_id, daily_units: int) -> None:
-    """Set (or replace) a per-user override. Admin tooling / tests."""
+def save_setting(scope: str, enabled: bool, values: dict | None = None) -> None:
+    """Save the default ('default') or one person's setting (their user id).
+    A missing or empty value is stored as empty: for a person that means
+    "same as the default", for the default it means no limit of that kind."""
+    values = values or {}
+    cols = []
+    for f in LIMIT_FIELDS:
+        v = values.get(f)
+        cols.append(None if v is None or v == "" else _clean(v))
     conn = _connect()
     if conn is None:
-        return
+        raise RuntimeError("the limits store is unavailable")
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO usage_limits (user_id, daily_units) VALUES (%s, %s) "
-                "ON CONFLICT (user_id) DO UPDATE SET daily_units = EXCLUDED.daily_units",
-                (str(user_id), int(daily_units)),
+                "INSERT INTO limit_settings (scope, enabled, daily_units, monthly_units, ask_per_min, max_tasks, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, now()) "
+                "ON CONFLICT (scope) DO UPDATE SET enabled = EXCLUDED.enabled, daily_units = EXCLUDED.daily_units, "
+                "monthly_units = EXCLUDED.monthly_units, ask_per_min = EXCLUDED.ask_per_min, "
+                "max_tasks = EXCLUDED.max_tasks, updated_at = now()",
+                (str(scope), bool(enabled), *cols),
             )
+            if str(scope) != "default":
+                cur.execute("DELETE FROM usage_limits WHERE user_id::text = %s", (str(scope),))
         conn.commit()
-    except Exception as exc:
-        print(f"[quota] warning: set_limit failed: {exc}", file=sys.stderr)
     finally:
         conn.close()
+    clear_settings_cache()
+
+
+def clear_setting(scope: str) -> None:
+    """Remove a saved setting: a person goes back to the default; the default
+    goes back to what the environment says."""
+    conn = _connect()
+    if conn is None:
+        raise RuntimeError("the limits store is unavailable")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM limit_settings WHERE scope = %s", (str(scope),))
+            if str(scope) != "default":
+                cur.execute("DELETE FROM usage_limits WHERE user_id::text = %s", (str(scope),))
+        conn.commit()
+    finally:
+        conn.close()
+    clear_settings_cache()
+
+
+def clear_settings_cache() -> None:
+    _settings_cache["rows"] = None
+    _settings_cache["at"] = 0.0
+
+
+def set_limit(user_id, daily_units: int) -> None:
+    """Set one person's daily allowance (0 or less = no limits for them)."""
+    try:
+        save_setting(str(user_id), int(daily_units) > 0, {"daily_units": int(daily_units)} if int(daily_units) > 0 else {})
+    except Exception as exc:
+        print(f"[quota] warning: set_limit failed: {exc}", file=sys.stderr)
+
+
+def task_cap(user_id) -> int | None:
+    """How many background tasks this person may run at once (None = no cap)."""
+    try:
+        n = effective(user_id)["max_tasks"]
+    except Exception:
+        return None
+    return n if n > 0 else None
 
 
 # ----------------------------------------------------------------- ledger
@@ -332,6 +488,50 @@ def today(user_id=None, *, use_cache: bool = False) -> dict:
     return result
 
 
+_month_cache: dict = {}
+
+
+def _month_start():
+    return _utc_today().replace(day=1)
+
+
+def seconds_until_month_reset(now: datetime | None = None) -> int:
+    now = now or datetime.now(timezone.utc)
+    first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    nxt = (first + timedelta(days=32)).replace(day=1)
+    return max(1, int((nxt - now).total_seconds()))
+
+
+def this_month(user_id=None, *, use_cache: bool = False) -> dict:
+    """Usage so far in the current UTC calendar month."""
+    uid = str(user_id if user_id is not None else user_scope.effective_user_id())
+    now = time.monotonic()
+    if use_cache:
+        hit = _month_cache.get(uid)
+        if hit and now - hit[0] < _TODAY_TTL_S:
+            return hit[1]
+    result = dict(_EMPTY)
+    conn = _connect()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(cached_tokens),0), COALESCE(SUM(output_tokens),0), "
+                    "COALESCE(SUM(model_calls),0), COALESCE(SUM(runs),0) "
+                    "FROM usage_ledger WHERE user_id = %s AND day >= %s",
+                    (uid, _month_start()),
+                )
+                row = cur.fetchone()
+            if row:
+                result = _row_to_usage(row)
+        except Exception:
+            pass
+        finally:
+            conn.close()
+    _month_cache[uid] = (now, result)
+    return result
+
+
 def history(user_id=None, days: int = 7) -> list[dict]:
     """Newest-first per-day usage for the last ``days`` days (days with no
     activity are omitted)."""
@@ -385,8 +585,10 @@ def all_users_usage(days: int = 7) -> list[dict]:
                 "  COALESCE(t.input_tokens,0), COALESCE(t.cached_tokens,0), COALESCE(t.output_tokens,0), "
                 "  COALESCE(t.model_calls,0), COALESCE(t.runs,0), "
                 "  COALESCE(w.input_tokens,0), COALESCE(w.cached_tokens,0), COALESCE(w.output_tokens,0), "
-                "  COALESCE(w.model_calls,0), COALESCE(w.runs,0), l.daily_units, "
-                "  COALESCE(w.days_active,0), a.last_day "
+                "  COALESCE(w.model_calls,0), COALESCE(w.runs,0), NULL::bigint, "
+                "  COALESCE(w.days_active,0), a.last_day, "
+                "  COALESCE(m.input_tokens,0), COALESCE(m.cached_tokens,0), COALESCE(m.output_tokens,0), "
+                "  COALESCE(m.model_calls,0), COALESCE(m.runs,0) "
                 "FROM people u "
                 "LEFT JOIN usage_ledger t ON t.user_id = u.id AND t.day = %s "
                 "LEFT JOIN (SELECT user_id, SUM(input_tokens) AS input_tokens, SUM(cached_tokens) AS cached_tokens, "
@@ -394,19 +596,24 @@ def all_users_usage(days: int = 7) -> list[dict]:
                 "           COUNT(*) AS days_active "
                 "           FROM usage_ledger WHERE day >= %s GROUP BY user_id) w ON w.user_id = u.id "
                 "LEFT JOIN (SELECT user_id, MAX(day) AS last_day FROM usage_ledger GROUP BY user_id) a ON a.user_id = u.id "
-                "LEFT JOIN usage_limits l ON l.user_id = u.id "
+                "LEFT JOIN (SELECT user_id, SUM(input_tokens) AS input_tokens, SUM(cached_tokens) AS cached_tokens, "
+                "           SUM(output_tokens) AS output_tokens, SUM(model_calls) AS model_calls, SUM(runs) AS runs "
+                "           FROM usage_ledger WHERE day >= %s GROUP BY user_id) m ON m.user_id = u.id "
                 "ORDER BY COALESCE(w.input_tokens,0) - COALESCE(w.cached_tokens,0) * 0.9 + COALESCE(w.output_tokens,0) * 5 DESC, u.email",
-                (today_d, since),
+                (today_d, since, _month_start()),
             )
-            default = default_limit()
             for r in cur.fetchall():
-                limit = default if r[14] is None else int(r[14])
                 uid = str(r[0])
+                eff = effective(uid)
+                limit = eff["daily_units"]
                 rows.append({
                     "user_id": uid, "email": r[1], "display_name": r[2], "is_admin": bool(r[3]),
                     "is_owner": uid == str(user_scope.OWNER_USER_ID),
                     "today": _row_to_usage(r[4:9]), "window": _row_to_usage(r[9:14]),
                     "limit_units": limit, "unlimited": limit <= 0,
+                    "month": _row_to_usage(r[17:22]),
+                    "limits": eff,
+                    "own_setting": user_setting(uid),
                     "days_active": int(r[15] or 0),
                     "last_active": r[16].isoformat() if r[16] else None,
                 })
@@ -477,14 +684,25 @@ def check() -> None:
         uid = user_scope.effective_user_id()
         if is_exempt(uid):
             return
-        limit = limit_for(uid)
-        if limit <= 0:
+        eff = effective(uid)
+        limit = eff["daily_units"]
+        month_limit = eff["monthly_units"]
+        if limit <= 0 and month_limit <= 0:
             return
-        used = today(uid, use_cache=True)["units"]
+        used = today(uid, use_cache=True)["units"] if limit > 0 else 0.0
+        month_used = this_month(uid, use_cache=True)["units"] if month_limit > 0 else 0.0
     except Exception as exc:
         print(f"[quota] warning: quota check failed open: {exc}", file=sys.stderr)
         return
-    if used >= limit:
+    if month_limit > 0 and month_used >= month_limit:
+        wait = seconds_until_month_reset()
+        days_left = max(1, round(wait / 86400))
+        raise QuotaExceeded(
+            f"You've used this month's aanya allowance ({month_used:,.0f} of {month_limit:,.0f} units). "
+            f"It resets in about {days_left} day{'s' if days_left != 1 else ''} (the 1st, UTC).",
+            retry_after_s=wait, used=month_used, limit=month_limit,
+        )
+    if limit > 0 and used >= limit:
         wait = seconds_until_reset()
         hours = max(1, round(wait / 3600))
         raise QuotaExceeded(
@@ -494,25 +712,44 @@ def check() -> None:
         )
 
 
+def _meter(used: float, limit: int, resets_in_s: int) -> dict | None:
+    if limit <= 0:
+        return None
+    used = float(used)
+    return {
+        "used_units": round(used), "limit_units": int(limit),
+        "remaining_units": max(0, round(limit - used)),
+        "used_percent": round(min(100.0, used / limit * 100.0), 1),
+        "remaining_percent": round(max(0.0, 100.0 - used / limit * 100.0), 1),
+        "resets_in_s": int(resets_in_s),
+    }
+
+
 def summary(user_id=None) -> dict:
     """Everything the caller's ``GET /usage`` shows about their own quota."""
     uid = user_id if user_id is not None else user_scope.effective_user_id()
-    limit = limit_for(uid) if enabled() else 0
     exempt = False
     try:
         exempt = is_exempt(uid)
     except Exception:
         pass
+    limited = enabled() and not exempt
+    eff = effective(uid) if limited else {"mode": "off", "enabled": False, **{f: 0 for f in LIMIT_FIELDS}}
+    limit = eff["daily_units"]
     t = today(uid)
-    unlimited = (not enabled()) or exempt or limit <= 0
+    m = this_month(uid)
+    unlimited = limit <= 0
     return {
         "user_id": str(uid),
-        "enforced": enabled() and not exempt,
+        "enforced": limited,
         "day": _utc_today().isoformat(),
         "today": t,
+        "this_month": m,
         "last_7_days": history(uid, 7),
         "limit_units": None if unlimited else limit,
         "remaining_units": None if unlimited else max(0.0, limit - t["units"]),
         "resets_in_s": seconds_until_reset(),
+        "daily": _meter(t["units"], limit, seconds_until_reset()),
+        "monthly": _meter(m["units"], eff["monthly_units"], seconds_until_month_reset()),
+        "limits": eff,
     }
-

@@ -175,7 +175,7 @@ function serverMessage(payload: unknown): string {
 export async function adminRequest<T>(
   path: string,
   token: string,
-  method: "GET" | "POST" | "DELETE" = "GET",
+  method: "GET" | "POST" | "PUT" | "DELETE" = "GET",
   body?: unknown,
 ): Promise<AdminResult<T>> {
   let res: Response;

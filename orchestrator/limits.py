@@ -112,13 +112,21 @@ class AskLimiter:
         Order: token bucket (cheapest) -> daily quota (one cached DB read) ->
         in-flight cap (the only step that holds state)."""
         rate, burst, cap = self._cfg()
+        if self._rate is None:
+            # The admin page can set a rate for everyone or for one person.
+            try:
+                rate = quota.effective(uid)["ask_per_min"]
+            except Exception:
+                pass
         now = self._clock()
         with self._lock:
             self._prune(now)
             if rate > 0:
                 bucket = self._buckets.get(uid)
+                if bucket is not None and abs(bucket.rate_per_s - float(rate) / 60.0) > 1e-9:
+                    bucket = None  # the limit was changed
                 if bucket is None:
-                    bucket = self._buckets[uid] = TokenBucket(rate, burst, self._clock)
+                    bucket = self._buckets[uid] = TokenBucket(rate, min(max(1, burst), max(1, int(rate))) if burst > 0 else max(1, int(rate)), self._clock)
                 ok, wait = bucket.take()
                 self._seen[uid] = now
                 if not ok:

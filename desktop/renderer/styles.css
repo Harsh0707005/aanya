@@ -4136,3 +4136,29 @@ body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { 
 .ask-own-tall { align-items: flex-end; }
 .ask-own-tall .ask-input { min-height: 84px; resize: vertical; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; }
 .ask-secret-note { margin-top: 6px; font-size: 12px; color: var(--text-dim); }
+
+/* ── Usage meter (sidebar footer + Settings) ───────────────────────── */
+.usage-meter {
+  display: grid; gap: 5px; width: 100%; padding: 6px 8px 7px; margin: 2px 0;
+  background: none; border: 0; border-radius: 8px; text-align: left; cursor: pointer; color: var(--text-dim);
+  -webkit-app-region: no-drag;
+}
+.usage-meter[hidden] { display: none !important; }
+.usage-meter:hover { background: var(--panel-2); color: var(--text); }
+.um-bar { display: block; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.um-bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--accent); transition: width .3s ease; }
+.um-text { font-size: 11.5px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.usage-meter.is-low .um-bar i, .usage-meter.is-out .um-bar i,
+.su-row.is-low .um-bar i, .su-row.is-out .um-bar i { background: var(--danger, #d9534f); }
+.usage-meter.is-out .um-text { color: var(--danger, #d9534f); }
+.set-usage {
+  padding: 12px 14px; margin-bottom: 4px; border-radius: 12px;
+  background: var(--panel); border: 1px solid var(--line-soft);
+}
+.set-usage[hidden] { display: none !important; }
+.set-usage-title { margin: 0 0 8px; font-size: 12.5px; font-weight: 600; color: var(--text); }
+.su-row { display: grid; gap: 5px; }
+.su-row + .su-row { margin-top: 10px; }
+.su-head { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; color: var(--text); font-variant-numeric: tabular-nums; }
+.su-head span:last-child { color: var(--text-dim); }
+.su-sub { font-size: 11.5px; color: var(--text-faint); }

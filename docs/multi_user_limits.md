@@ -71,3 +71,12 @@ watchdog only notifies and never cancels (an explicit owner requirement).
 - `GET /usage` — caller's today/7-day usage, limit, remaining, running/queued tasks.
 - `GET /admin/usage?days=7` — every user (today + window, limit, tasks), the
   scheduler's running/queued per user, and the rate limiter's in-flight counts.
+
+
+## Limits from the admin page (2026-11-26)
+
+An admin can set limits on the Usage page instead of in the environment: a
+default for everyone and a setting per person (same as everyone, own limits,
+or no limits). The four limits are units per day, units per month, messages a
+minute and background tasks at once. A saved default takes priority over the
+environment variables above. Admins and the owner are never limited.

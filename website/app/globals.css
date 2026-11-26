@@ -1743,6 +1743,26 @@ html.splash-on .site-header .brand-mark { opacity: 0; }
 .us-stats small.is-hot { color: var(--accent); }
 .us-detail { padding: .5rem 1.1rem 1rem; background: var(--surface-2); border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
 .us-detail-note { margin: .5rem 0; font-size: var(--step--1); color: var(--text-2); }
+.lim-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .75rem 1.5rem; }
+.lim-head .us-h2 { margin-bottom: .35rem; }
+.lim-default { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem 1.1rem; }
+.lim-default .lim-editor { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.lim-editor { display: grid; gap: .85rem; }
+.lim-modes { display: flex; flex-wrap: wrap; gap: .4rem; }
+.lim-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem 1rem; }
+.lim-field { display: grid; gap: .3rem; min-width: 0; }
+.lim-label { font-size: var(--step--1); font-weight: 500; }
+.lim-field input {
+  width: 100%; padding: .55rem .7rem; border-radius: var(--radius-sm); font: inherit; font-variant-numeric: tabular-nums;
+  border: 1px solid var(--line-strong); background: var(--bg); color: var(--text);
+}
+.lim-field input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+.lim-field.is-bad input { border-color: var(--accent); }
+.lim-hint { font-size: var(--step--1); color: var(--text-3); }
+.lim-field.is-bad .lim-hint, .lim-error { color: var(--accent); font-size: var(--step--1); }
+.lim-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
+.lim-h3 { font-size: var(--step-0); margin: 1rem 0 .6rem; }
+.us-detail .lim-h3:first-child { margin-top: .5rem; }
 .us-history { list-style: none; margin: 0; padding: 0; display: grid; gap: .3rem; }
 .us-history li {
   display: grid; grid-template-columns: 6rem minmax(4rem, 1fr) 7rem minmax(0, 2fr);
