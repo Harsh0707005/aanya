@@ -27,8 +27,8 @@
           <span class="signin-mark" id="signin-mark" aria-hidden="true"></span>
           <span class="signin-wordmark">aanya</span>
         </div>
-        <h1 class="signin-title">Welcome back</h1>
-        <p class="signin-sub">Sign in to pick up where you left off.</p>
+        <h1 class="signin-title" id="signin-title">Welcome back</h1>
+        <p class="signin-sub" id="signin-sub">Sign in to pick up where you left off.</p>
 
         <div class="signin-notice" id="signin-offline" role="status" hidden>
           <span class="notice-icon" id="signin-offline-icon"></span>
@@ -36,7 +36,19 @@
           <button type="button" class="notice-btn" id="signin-retry">Retry</button>
         </div>
 
+        <div class="signup-done" id="signup-done" role="status" hidden>
+          <p class="signup-done-title">Your account is waiting for approval</p>
+          <p class="signup-done-text" id="signup-done-text">We'll email you as soon as it's approved. Then sign in here with the same email and password.</p>
+          <button type="button" class="primary signin-submit" id="signup-done-back"><span class="btn-label">Back to sign in</span></button>
+        </div>
+
         <form id="signin-form" autocomplete="on" novalidate>
+          <div class="field" id="signin-name-field" hidden>
+            <label for="signin-name">Your name</label>
+            <div class="input-wrap">
+              <input type="text" id="signin-name" name="name" autocomplete="name" spellcheck="false" placeholder="What should aanya call you?" />
+            </div>
+          </div>
           <div class="field">
             <label for="signin-email">Email</label>
             <div class="input-wrap">
@@ -62,9 +74,9 @@
           </button>
         </form>
 
-        <div class="signin-divider"><span>New to aanya?</span></div>
+        <div class="signin-divider" id="signin-divider"><span id="signin-divider-text">New to aanya?</span></div>
         <button type="button" class="signin-create" id="signin-signup">
-          Create an account on the website
+          <span id="signin-signup-label">Create an account</span>
           <span class="create-arrow" id="signin-create-arrow" aria-hidden="true"></span>
         </button>
       </div>
@@ -234,9 +246,63 @@
   </div>
 
   <div class="modal-backdrop" id="settings-modal">
-    <div class="modal" role="dialog" aria-labelledby="settings-title">
+    <div class="modal modal-settings" role="dialog" aria-labelledby="settings-title">
       <h2 id="settings-title">Settings</h2>
-      <p class="modal-sub">Appearance and account</p>
+      
+      <div class="set-layout">
+        <nav class="set-nav" id="set-nav" role="tablist" aria-label="Settings sections">
+          <button type="button" role="tab" data-set-tab="general" aria-selected="true">General</button>
+          <button type="button" role="tab" data-set-tab="account" aria-selected="false">Account</button>
+          <button type="button" role="tab" data-set-tab="usage" aria-selected="false">Usage</button>
+          <button type="button" role="tab" data-set-tab="data" aria-selected="false">Data</button>
+          <button type="button" role="tab" data-set-tab="advanced" aria-selected="false">Advanced</button>
+        </nav>
+        <div class="set-scroll">
+          <section class="set-pane" data-set-pane="general">
+      <div class="set-rows">
+        <div class="set-row">
+          <div class="set-row-text"><span class="set-row-title">Theme</span></div>
+          <div class="seg" id="set-theme" role="group" aria-label="Theme">
+            <button type="button" data-theme="dark" aria-pressed="false">Dark</button>
+            <button type="button" data-theme="light" aria-pressed="true">Light</button>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-row-text"><span class="set-row-title" id="set-font-label">Chat font size</span></div>
+          <div class="row" role="group" aria-labelledby="set-font-label">
+            <button type="button" id="font-dec" class="stepper-btn" aria-label="Smaller">−</button>
+            <span id="set-font-val" class="stepper-val">15</span>
+            <button type="button" id="font-inc" class="stepper-btn" aria-label="Larger">+</button>
+          </div>
+        </div>
+        <!-- Voice mode is hidden for now, for everyone (remove the `hidden`s to bring it back). -->
+        <div class="set-row" hidden>
+          <div class="set-row-text">
+            <span class="set-row-title">Show voice bar at the top of the screen</span>
+            <p class="hint" id="set-voice-notch-hint" hidden></p>
+          </div>
+          <label class="switch" for="set-voice-notch">
+            <input type="checkbox" id="set-voice-notch">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="set-row">
+          <div class="set-row-text">
+            <span class="set-row-title">aanya’s browser</span>
+            <p class="hint">Her own Chrome window. Sign in to sites there and she stays signed in.</p>
+          </div>
+          <button type="button" id="set-open-browser" class="ghost-btn">Open</button>
+        </div>
+        <div class="set-row">
+          <div class="set-row-text">
+            <span class="set-row-title">Setup</span>
+            <p class="hint">What you need help with, your apps and screen access.</p>
+          </div>
+          <button type="button" id="set-run-setup" class="ghost-btn">Run again</button>
+        </div>
+      </div>
+          </section>
+          <section class="set-pane" data-set-pane="account" hidden>
       <div id="set-account" class="set-account" hidden>
         <span class="avatar avatar-md" id="set-avatar"></span>
         <div class="set-account-text">
@@ -245,61 +311,68 @@
         </div>
         <button type="button" id="set-signout" class="ghost-btn">Sign out</button>
       </div>
-      <div id="set-usage" class="set-usage" hidden>
-        <p class="set-usage-title">Usage</p>
-        <div id="set-usage-rows"></div>
-      </div>
-      <label>Theme</label>
-      <div class="seg" id="set-theme" role="group" aria-label="Theme">
-        <button type="button" data-theme="dark" aria-pressed="false">Dark</button>
-        <button type="button" data-theme="light" aria-pressed="true">Light</button>
-      </div>
-      <label for="set-font">Chat font size</label>
-      <div class="row">
-        <button type="button" id="font-dec" class="stepper-btn" aria-label="Smaller">−</button>
-        <span id="set-font-val" class="stepper-val">15</span>
-        <button type="button" id="font-inc" class="stepper-btn" aria-label="Larger">+</button>
-      </div>
-      <!-- Voice mode is hidden for now, for everyone (remove the three `hidden`s to bring it back). -->
-      <label for="set-voice-notch" hidden>Show voice bar at the top of the screen</label>
-      <div class="row" hidden>
-        <label class="switch" for="set-voice-notch">
-          <input type="checkbox" id="set-voice-notch">
-          <span class="switch-track" aria-hidden="true"></span>
-        </label>
-      </div>
-      <p class="hint" id="set-voice-notch-hint" hidden></p>
-      <label>aanya’s browser</label>
-      <div class="row set-browser-row">
-        <button type="button" id="set-open-browser" class="ghost-btn">Open aanya’s browser</button>
-      </div>
-      <p class="hint">aanya browses in her own Chrome window. Open it to sign in to sites ahead of time — she uses those logins, and they stay signed in.</p>
-      <label>Setup</label>
-      <div class="row set-browser-row">
-        <button type="button" id="set-run-setup" class="ghost-btn">Set up aanya again</button>
-      </div>
-      <p class="hint">The first-run setup: what you need help with, connecting apps and screen access.</p>
+            <p class="hint set-pane-note" id="set-account-none">Sign in to see your account.</p>
       <div id="set-whatsapp" class="set-whatsapp" hidden>
-        <label for="set-wa-phone">WhatsApp</label>
-        <p class="hint" id="set-wa-hint">Link your WhatsApp number to chat with aanya right from WhatsApp — same memory, apps and tasks.</p>
+        <span class="set-row-title">WhatsApp</span>
+        <p class="hint" id="set-wa-hint">Link your number to chat with aanya from WhatsApp, with the same memory, apps and tasks.</p>
         <div class="row set-wa-row">
-          <input type="tel" id="set-wa-phone" placeholder="+1 555 123 4567" autocomplete="tel" />
+          <input type="tel" id="set-wa-phone" placeholder="+1 555 123 4567" autocomplete="tel" aria-label="WhatsApp number" />
           <button type="button" id="set-wa-link" class="ghost-btn">Link</button>
           <button type="button" id="set-wa-unlink" class="ghost-btn" hidden>Unlink</button>
         </div>
         <p class="hint" id="set-wa-status" hidden></p>
       </div>
-      <details class="set-advanced" id="set-advanced">
-        <summary>Advanced</summary>
-        <label for="set-dev-mode">Developer mode</label>
-        <div class="row">
+          </section>
+          <section class="set-pane" data-set-pane="usage" hidden>
+      <div id="set-usage" class="set-usage" hidden>
+        <p class="set-usage-title">Usage</p>
+        <div id="set-usage-rows"></div>
+      </div>
+            <div class="set-rows" id="set-usage-facts"></div>
+            <p class="hint set-pane-note" id="set-usage-none">There is no usage limit on this account.</p>
+          </section>
+          <section class="set-pane" data-set-pane="data" hidden>
+            <div class="set-rows">
+              <div class="set-row">
+                <div class="set-row-text">
+                  <span class="set-row-title">Memory</span>
+                  <p class="hint">See what aanya remembers about you, and correct or delete any of it.</p>
+                </div>
+                <button type="button" id="set-open-memory" class="ghost-btn">Open</button>
+              </div>
+              <div class="set-row">
+                <div class="set-row-text">
+                  <span class="set-row-title">Bring memory over</span>
+                  <p class="hint">Import what ChatGPT, Claude or another assistant knows about you.</p>
+                </div>
+                <button type="button" id="set-import-memory" class="ghost-btn">Start</button>
+              </div>
+              <div class="set-row">
+                <div class="set-row-text">
+                  <span class="set-row-title">Connected apps</span>
+                  <p class="hint">The accounts aanya can work in. Connect, rename or disconnect them.</p>
+                </div>
+                <button type="button" id="set-open-connectors" class="ghost-btn">Open</button>
+              </div>
+            </div>
+            <p class="hint set-pane-note">Your chats and memory are kept on aanya's server under your account. To have everything removed, tell aanya in a chat or write to support.</p>
+          </section>
+          <section class="set-pane" data-set-pane="advanced" hidden>
+            <div class="set-rows">
+        <div class="set-row">
+          <div class="set-row-text">
+            <span class="set-row-title">Developer mode</span>
+            <p class="hint" id="set-dev-mode-hint">Shows technical details: each step aanya takes, raw logs and errors, task ids, the Live tab and the version.</p>
+          </div>
           <label class="switch" for="set-dev-mode">
             <input type="checkbox" id="set-dev-mode">
             <span class="switch-track" aria-hidden="true"></span>
           </label>
         </div>
-        <p class="hint" id="set-dev-mode-hint">Shows technical details: each step aanya takes, raw logs and errors, task ids, the Live tab and the version.</p>
-      </details>
+            </div>
+          </section>
+        </div>
+      </div>
       <div class="actions">
         <button type="button" id="set-cancel">Cancel</button>
         <button type="button" class="primary" id="set-save">Save</button>

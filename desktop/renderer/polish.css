@@ -49,3 +49,61 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
 .mm-map-btn.is-active .mm-map-ico { color: var(--ember); }
 .mm-map-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .mm-import-btn { height: 30px; margin-top: 0; }
+
+/* ── Settings: sections on the left, one line per setting, scrolls inside ── */
+.modal-settings {
+  display: flex; flex-direction: column;
+  width: min(680px, calc(100vw - 40px));
+  height: min(520px, calc(100vh - 56px));
+  padding: 18px 0 14px;
+}
+.modal-settings > h2 { padding: 0 22px; margin-bottom: 12px; flex-shrink: 0; }
+.modal-settings > .actions { flex-shrink: 0; margin-top: 0; padding: 12px 22px 0; border-top: 1px solid var(--line-soft); }
+.set-layout { flex: 1 1 auto; min-height: 0; display: flex; border-top: 1px solid var(--line-soft); }
+.set-nav { flex: 0 0 152px; display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; border-right: 1px solid var(--line-soft); overflow-y: auto; }
+.set-nav button {
+  position: relative; height: 32px; padding: 0 10px 0 12px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--text-dim); font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.set-nav button:hover { background: var(--hover); color: var(--text); }
+.set-nav button[aria-selected="true"] { background: var(--active-row); color: var(--text); font-weight: 550; }
+.set-nav button[aria-selected="true"]::before {
+  content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 0 3px 3px 0; background: var(--ember);
+}
+.set-nav button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.set-scroll { flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; padding: 14px 20px 16px; }
+.set-pane { display: grid; gap: 10px; align-content: start; }
+.set-pane[hidden] { display: none; }
+.set-pane-note { margin: 2px 2px 0; line-height: 1.45; }
+.set-pane-note[hidden] { display: none; }
+.set-scroll .set-account, .set-scroll .set-usage { margin-bottom: 0; padding: 10px 12px; }
+.set-rows { border: 1px solid var(--line-soft); border-radius: 12px; background: var(--panel); }
+.set-rows:empty { display: none; }
+.set-row { display: flex; align-items: center; gap: 14px; min-height: 46px; padding: 8px 12px; }
+.set-row[hidden] { display: none; }
+.set-row + .set-row { border-top: 1px solid var(--line-soft); }
+.set-row-text { flex: 1 1 auto; min-width: 0; }
+.set-row-title { display: block; font-size: 13px; font-weight: 550; color: var(--text); }
+.set-row .hint { margin: 2px 0 0; line-height: 1.35; }
+.set-row-value { flex-shrink: 0; font-size: 13px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.set-row > .ghost-btn, .set-row > .row, .set-row > .seg, .set-row > .switch { flex-shrink: 0; }
+.modal-settings .set-row .seg { width: 168px; }
+.modal-settings .set-row .seg button { height: 28px; padding: 0 10px; font-size: 12.5px; }
+.modal-settings .stepper-btn { width: 28px; height: 28px; }
+.modal-settings .set-whatsapp { margin-top: 0; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 12px; background: var(--panel); }
+.modal-settings .set-whatsapp .hint { margin: 2px 0 8px; }
+/* A narrow window: the sections become a row of tabs above the content. */
+@media (max-width: 620px) {
+  .set-layout { flex-direction: column; }
+  .set-nav { flex: 0 0 auto; flex-direction: row; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--line-soft); overflow-x: auto; }
+  .set-nav button { flex-shrink: 0; padding: 0 12px; }
+  .set-nav button[aria-selected="true"]::before { display: none; }
+}
+
+/* ── Create an account, on the sign-in card ─────────────────────────── */
+#signin-name-field[hidden], #signin-form[hidden], #signup-done[hidden],
+#signin-divider[hidden], #signin-signup[hidden], #signin-sub[hidden] { display: none !important; }
+.signup-done { display: grid; gap: 10px; margin-top: 6px; }
+.signup-done-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+.signup-done-text { margin: 0 0 6px; font-size: 13.5px; line-height: 1.5; color: var(--text-dim); }
+#signin-name { padding-left: 14px; }   /* this field has no leading icon */

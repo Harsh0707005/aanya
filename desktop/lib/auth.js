@@ -308,6 +308,39 @@ function createAuthManager({
     return status();
   }
 
+  /**
+   * Create an account. Resolves { status: 'active' | 'pending', message }.
+   * A new account usually waits for approval ('pending'); when the server
+   * approves it at once ('active') the caller can sign in straight away.
+   */
+  async function signup(email, password, displayName) {
+    const em = String(email || '').trim();
+    const pw = String(password || '');
+    const name = String(displayName || '').trim();
+    const bad = (message, status = 422) => {
+      const err = new ApiError({ kind: 'http', status, message, raw: 'signup' });
+      err.attemptFailed = false;
+      return err;
+    };
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) throw bad('Enter a valid email address.');
+    if (pw.length < 8) throw bad('Choose a password of at least 8 characters.');
+
+    const { status: st, data, text } = await authFetch('/auth/signup', {
+      method: 'POST',
+      body: { email: em, password: pw, display_name: name },
+    });
+    if (st === 200 || st === 201) {
+      const status = data && data.status === 'active' ? 'active' : 'pending';
+      return { status, message: (data && data.message) || '' };
+    }
+    if (st === 409) throw bad('That email already has an account. Sign in instead.', 409);
+    if (st === 422) throw bad('Check the email address, and use a password of at least 8 characters.');
+    if (st === 429) throw bad('Too many tries. Please wait a few minutes and try again.', 429);
+    if (st === 404 || st === 503) throw bad('Sign-up is unavailable right now. Please try again shortly.', st);
+    const detail = (data && (data.detail || data.error)) || text || '';
+    throw bad(typeof detail === 'string' && detail && detail.length < 160 ? detail : 'Could not create the account. Please try again.', st || 500);
+  }
+
   async function login(email, password) {
     const em = String(email || '').trim();
     const pw = String(password || '');
@@ -496,6 +529,7 @@ function createAuthManager({
     status,
     resolve,
     login,
+    signup,
     logout,
     applyToken,
     inspectToken,

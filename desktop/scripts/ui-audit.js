@@ -195,8 +195,10 @@ async function main() {
         await click('#btn-activity');
         await click('#btn-settings');
         await record('06-settings');
-        await cdp.evaluate(() => { const m = document.querySelector('#settings-modal .modal'); if (m) m.scrollTop = m.scrollHeight; });
-        await record('07-settings-bottom');
+        for (const tab of ['account', 'usage', 'data', 'advanced']) {
+          await click(`#set-nav [data-set-tab="${tab}"]`);
+          await record(`07-settings-${tab}`);
+        }
         await cdp.key('Escape');
         await cdp.evaluate(() => { const m = document.getElementById('settings-modal'); if (m) m.classList.remove('open'); });
         await click('#profile-chip');

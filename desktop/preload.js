@@ -63,6 +63,7 @@ contextBridge.exposeInMainWorld('aanya', {
   onMenuAction: (handler) => on('menu:action', handler),
   authStatus: () => invoke('auth:status', {}),
   authLogin: (payload) => invoke('auth:login', payload),
+  authSignup: (payload) => invoke('auth:signup', payload),
   authLogout: () => invoke('auth:logout', {}),
   authOpenSignup: () => invoke('auth:openSignup', {}),
   authRetry: () => invoke('auth:retry', {}),

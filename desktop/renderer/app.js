@@ -353,9 +353,10 @@
         if (!$('#signin-error').hidden) clearSignInError();
       });
     }
-    $('#signin-signup').addEventListener('click', () => {
-      window.aanya.authOpenSignup();
-    });
+    // The same card signs in or creates an account.
+    $('#signin-signup').addEventListener('click', () => setSignInMode(signInMode === 'signup' ? 'signin' : 'signup'));
+    $('#signup-done-back').addEventListener('click', () => setSignInMode('signin'));
+    $('#signin-name').addEventListener('input', () => { if (!$('#signin-error').hidden) clearSignInError(); });
     $('#signin-retry').addEventListener('click', async () => {
       const auth = await window.aanya.authRetry();
       await applyAuthStatus(auth);
@@ -368,7 +369,78 @@
     });
   }
 
+  // 'signin' | 'signup' | 'done' (account created, waiting for approval)
+  let signInMode = 'signin';
+  function setSignInMode(mode) {
+    signInMode = mode;
+    const up = mode === 'signup';
+    const done = mode === 'done';
+    clearSignInError();
+    $('#signin-title').textContent = done ? 'Almost there' : up ? 'Create your account' : 'Welcome back';
+    $('#signin-sub').textContent = done ? '' : up ? 'It takes a minute. New accounts are approved by hand.' : 'Sign in to pick up where you left off.';
+    $('#signin-sub').hidden = done;
+    $('#signin-form').hidden = done;
+    $('#signup-done').hidden = !done;
+    $('#signin-divider').hidden = done;
+    $('#signin-signup').hidden = done;
+    $('#signin-name-field').hidden = !up;
+    $('#signin-password').setAttribute('autocomplete', up ? 'new-password' : 'current-password');
+    $('#signin-password').placeholder = up ? 'At least 8 characters' : 'Your password';
+    $('#signin-submit-label').textContent = up ? 'Create account' : 'Sign in';
+    $('#signin-divider-text').textContent = up ? 'Already have an account?' : 'New to aanya?';
+    $('#signin-signup-label').textContent = up ? 'Sign in instead' : 'Create an account';
+    if (!done) setTimeout(() => { const f = up ? $('#signin-name') : $('#signin-email'); if (f) f.focus(); }, 30);
+  }
+
+  async function submitSignUp() {
+    const name = $('#signin-name').value.trim();
+    const email = $('#signin-email').value.trim();
+    const password = $('#signin-password').value;
+    const btn = $('#signin-submit');
+    clearSignInError();
+    const problem = !name ? ['#signin-name', 'Enter your name.']
+      : !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? ['#signin-email', 'Enter a valid email address.']
+      : password.length < 8 ? ['#signin-password', 'Choose a password of at least 8 characters.'] : null;
+    if (problem) {
+      $(problem[0]).closest('.input-wrap').classList.add('invalid');
+      showSignInError(problem[1]);
+      $(problem[0]).focus();
+      return;
+    }
+    btn.disabled = true;
+    btn.classList.add('busy');
+    $('#signin-submit-label').textContent = 'Creating your account…';
+    try {
+      const res = await window.aanya.authSignup({ name, email, password });
+      if (res && res.signedIn) {
+        $('#signin-password').value = '';
+        setSignInMode('signin');
+        state.settings = await window.aanya.settingsGet();
+        applySettings(state.settings);
+        await applyAuthStatus(await window.aanya.authStatus());
+        return;
+      }
+      $('#signin-password').value = '';
+      if (res && res.status === 'active') {
+        // Approved at once but the automatic sign-in did not go through.
+        setSignInMode('signin');
+        showSignInError('Your account is ready. Sign in with the password you just chose.');
+      } else {
+        setSignInMode('done');
+      }
+    } catch (err) {
+      const e = normalizeIpcError(err);
+      showSignInError(e.message || 'Could not create the account.');
+      if (e.status === 409) $('#signin-email').closest('.input-wrap').classList.add('invalid');
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('busy');
+      if (signInMode !== 'done') $('#signin-submit-label').textContent = signInMode === 'signup' ? 'Create account' : 'Sign in';
+    }
+  }
+
   async function submitSignIn() {
+    if (signInMode === 'signup') return submitSignUp();
     const email = $('#signin-email').value.trim();
     const password = $('#signin-password').value;
     const btn = $('#signin-submit');
@@ -840,7 +912,15 @@
   function wireDom() {
     $('#btn-new-chat').addEventListener('click', () => newChat());
     $('#btn-settings').addEventListener('click', () => openSettings());
-    $('#usage-meter').addEventListener('click', () => openSettings());
+    $('#usage-meter').addEventListener('click', () => openSettings('usage'));
+    $('#set-nav').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-set-tab]');
+      if (b) setSettingsTab(b.dataset.setTab);
+    });
+    // Data: each row opens the screen that already does the job.
+    $('#set-open-memory').addEventListener('click', () => { closeSettings(); if (window.AanyaMemory) AanyaMemory.open(); });
+    $('#set-import-memory').addEventListener('click', () => { closeSettings(); if (window.AanyaMemoryImport) AanyaMemoryImport.open('home'); });
+    $('#set-open-connectors').addEventListener('click', () => { closeSettings(); if (window.AanyaConnectors) AanyaConnectors.open(); });
     $('#btn-theme').addEventListener('click', (e) => {
       e.stopPropagation();
       toggleTheme();
@@ -2783,6 +2863,8 @@
     const chip = $('#usage-meter');
     const box = $('#set-usage');
     if (!chip || !box) return;
+    drawUsageFacts(summary);
+    { const none = $('#set-usage-none'); if (none) none.hidden = !!view || !summary; }
     if (!view) { chip.hidden = true; box.hidden = true; return; }
     chip.hidden = false;
     chip.classList.toggle('is-low', view.tight.level === 'low');
@@ -2815,6 +2897,42 @@
     }
     box.hidden = false;
   }
+  /** What was used, in plain counts, whether or not there is a limit. */
+  function drawUsageFacts(summary) {
+    const host = $('#set-usage-facts');
+    if (!host) return;
+    host.textContent = '';
+    if (!summary || typeof summary !== 'object') return;
+    const fmt = (n) => {
+      const v = Math.round(Number(n) || 0);
+      if (v >= 1e6) return `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1).replace(/\.0$/, '')}M`;
+      if (v >= 1e3) return `${(v / 1e3).toFixed(v >= 1e4 ? 0 : 1).replace(/\.0$/, '')}k`;
+      return String(v);
+    };
+    const row = (title, block) => {
+      if (!block) return;
+      const r = document.createElement('div');
+      r.className = 'set-row';
+      const t = document.createElement('div');
+      t.className = 'set-row-text';
+      const a = document.createElement('span');
+      a.className = 'set-row-title';
+      a.textContent = title;
+      const h = document.createElement('p');
+      h.className = 'hint';
+      const runs = Number(block.runs) || 0;
+      h.textContent = `${runs} ${runs === 1 ? 'request' : 'requests'}`;
+      t.append(a, h);
+      const v = document.createElement('span');
+      v.className = 'set-row-value';
+      v.textContent = `${fmt(block.units)} units`;
+      r.append(t, v);
+      host.appendChild(r);
+    };
+    row('This month', summary.this_month);
+    row('Today', summary.today);
+  }
+
   async function refreshUsage(force) {
     if (!isSignedIn()) { drawUsage(null); return; }
     const now = Date.now();
@@ -6192,7 +6310,17 @@
     }
   }
 
-  function openSettings() {
+  function setSettingsTab(name) {
+    const tabs = $$('#set-nav [data-set-tab]');
+    const want = tabs.some((b) => b.dataset.setTab === name) ? name : 'general';
+    for (const b of tabs) b.setAttribute('aria-selected', b.dataset.setTab === want ? 'true' : 'false');
+    for (const p of $$('.set-pane')) p.hidden = p.dataset.setPane !== want;
+    const scroll = $('#settings-modal .set-scroll');
+    if (scroll) scroll.scrollTop = 0;
+  }
+
+  function openSettings(tab) {
+    setSettingsTab(typeof tab === 'string' ? tab : 'general');
     const s = state.settings || {};
     applyTheme(s.theme);
     $('#set-font-val').textContent = String(s.fontSize || 15);
@@ -6221,6 +6349,7 @@
     } else {
       acct.hidden = true;
     }
+    { const none = $('#set-account-none'); if (none) none.hidden = !acct.hidden; }
 
     refreshDeviceStatusLine();
     refreshWhatsAppLink();

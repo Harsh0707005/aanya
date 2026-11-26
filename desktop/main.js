@@ -1258,6 +1258,31 @@ function registerIpc() {
     }
   });
 
+  // Create an account from the app. A new account usually waits for approval;
+  // when the server approves it at once, the person is signed in straight away.
+  ipcMain.handle('auth:signup', async (_e, payload) => {
+    if (!authManager) throw new Error('auth not ready');
+    const email = payload && payload.email;
+    const password = payload && payload.password;
+    const name = payload && payload.name;
+    try {
+      const made = await authManager.signup(email, password, name);
+      if (made.status === 'active') {
+        try {
+          await authManager.login(email, password);
+          sessionEndedReason = null;
+          syncWsForAuth(authManager.status());
+          return { status: 'active', signedIn: true, message: made.message };
+        } catch {
+          return { status: 'active', signedIn: false, message: made.message };
+        }
+      }
+      return { status: 'pending', signedIn: false, message: made.message };
+    } catch (err) {
+      throw serializeErr(err);
+    }
+  });
+
   ipcMain.handle('auth:logout', async () => {
     if (!authManager) return { ok: true, mode: 'none' };
     abortAllStreams();
