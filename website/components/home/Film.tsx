@@ -36,7 +36,7 @@ export default function Film() {
           {started ? null : (
             <button type="button" className="film-play" onClick={play} aria-label="Play the film, 2 minutes 10 seconds">
               <span className="film-play-disc" aria-hidden="true">
-                <svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5Z" /></svg>
+                <svg viewBox="0 0 24 24"><path d="M8.3 5.5v13l11-6.5Z" /></svg>
               </span>
               <span className="film-play-text">
                 Watch the film <span>2:10</span>

@@ -1656,7 +1656,7 @@ html.splash-on .site-header .brand-mark { opacity: 0; }
   transition: scale .25s var(--ease);
 }
 .film-play:hover .film-play-disc { scale: 1.06; }
-.film-play-disc svg { width: 42%; height: 42%; fill: currentColor; margin-left: 6%; }
+.film-play-disc svg { width: 42%; height: 42%; fill: currentColor; }
 .film-play-text { display: inline-flex; align-items: center; gap: .6rem; padding: .45rem .55rem .45rem .9rem; border-radius: 999px; background: rgba(20,17,12,.82); font-size: var(--step--1); letter-spacing: .01em; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
 .film-play-text span { padding: .1rem .5rem; border-radius: 999px; background: rgba(255,255,255,.14); font-variant-numeric: tabular-nums; }
 .film-play:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
