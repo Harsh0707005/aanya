@@ -1,12 +1,11 @@
 /* First-run setup (renderer/onboarding.js). Uses the app's own tokens so it
-   follows the light/dark theme; the one colour of its own is the orange from
-   the brand mark (--ob-accent), spent on exactly three things: the current
+   follows the light/dark theme; the accent (--ob-accent, the app's iris) is, spent on exactly three things: the current
    step, a chosen tile, and a connected tick. Everything else is ink. */
 
 #aanya-onboarding {
-  --ob-accent: #ed9156;
-  --ob-accent-soft: rgba(237, 145, 86, .14);
-  --ob-accent-line: rgba(237, 145, 86, .45);
+  --ob-accent: var(--iris, #4451c4);
+  --ob-accent-soft: var(--iris-soft, rgba(68, 81, 196, .1));
+  --ob-accent-line: color-mix(in srgb, var(--iris, #4451c4) 45%, transparent);
   --ob-rail: 272px;
   position: fixed;
   inset: 0;
@@ -60,7 +59,7 @@
   transition: border-color var(--dur) var(--ease), background-color var(--dur) var(--ease), color var(--dur) var(--ease);
 }
 .ob-step-num .ob-step-check { display: none; }
-.ob-step.is-current .ob-step-num { border-color: var(--ob-accent); background: var(--ob-accent); color: #1a1208; }
+.ob-step.is-current .ob-step-num { border-color: var(--ob-accent); background: var(--ob-accent); color: var(--on-iris, #fff); }
 .ob-step.is-done .ob-step-num { border-color: var(--line-strong); background: var(--panel-2); color: var(--text-dim); }
 .ob-step.is-done .ob-step-n { display: none; }
 .ob-step.is-done .ob-step-check { display: grid; }
@@ -90,11 +89,11 @@
 .ob-aura {
   position: absolute; width: 520px; height: 520px; right: -120px; top: -160px;
   border-radius: 50%; pointer-events: none; opacity: 0;
-  background: radial-gradient(circle at 50% 50%, rgba(237, 145, 86, .22), rgba(237, 145, 86, 0) 62%);
+  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--iris) 18%, transparent), transparent 62%);
   filter: blur(6px);
   transition: opacity .6s var(--ease);
 }
-[data-theme="dark"] .ob-aura { background: radial-gradient(circle at 50% 50%, rgba(237, 145, 86, .16), rgba(237, 145, 86, 0) 62%); }
+[data-theme="dark"] .ob-aura { background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--iris) 16%, transparent), transparent 62%); }
 #aanya-onboarding[data-step="welcome"] .ob-aura, #aanya-onboarding[data-step="done"] .ob-aura {
   opacity: 1; animation: ob-drift 16s ease-in-out infinite alternate;
 }
@@ -163,7 +162,7 @@
   background: var(--brand-soft); color: var(--brand-ink);
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.ob-tile.is-on .ob-tile-ic { background: var(--ob-accent); color: #1a1208; }
+.ob-tile.is-on .ob-tile-ic { background: var(--ob-accent); color: var(--on-iris, #fff); }
 .ob-tile-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .ob-tile-label { font-size: 13.5px; font-weight: 600; }
 .ob-tile-sub { font-size: 12px; color: var(--text-faint); line-height: 1.35; }
@@ -172,7 +171,7 @@
   border-radius: 50%; border: 1.5px solid var(--line-strong); color: transparent;
   transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.ob-tile.is-on .ob-tile-check { border-color: var(--ob-accent); background: var(--ob-accent); color: #1a1208; }
+.ob-tile.is-on .ob-tile-check { border-color: var(--ob-accent); background: var(--ob-accent); color: var(--on-iris, #fff); }
 
 /* apps: one column, two once the window has room for eight cards above the fold */
 .ob-pane:focus { outline: none; }
@@ -209,7 +208,7 @@
 .ob-app-cancel:hover { background: var(--hover); border-color: transparent; }
 .ob-app-wait { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-dim); }
 .ob-app-done { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--ob-accent); padding-right: 4px; }
-[data-theme="light"] .ob-app-done { color: #b8622a; }
+[data-theme="light"] .ob-app-done { color: var(--iris); }
 .ob-spin {
   width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: var(--text);
   animation: ob-spin .8s linear infinite;

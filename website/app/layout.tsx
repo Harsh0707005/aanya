@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import Script from "next/script";
+import "@fontsource-variable/bricolage-grotesque/opsz.css";
 import "./globals.css";
 import SiteEnhancements from "@/components/SiteEnhancements";
 
@@ -60,7 +61,7 @@ export const metadata: Metadata = {
  */
 export const viewport: Viewport = {
   colorScheme: "light dark",
-  themeColor: "#f5f2ea",
+  themeColor: "#f5f6f8",
 };
 
 /* Pre-paint theme script — same behaviour as the old js/theme.js */

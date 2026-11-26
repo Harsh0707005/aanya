@@ -18,7 +18,7 @@ export default function SiteEnhancements() {
       if (themeMeta)
         themeMeta.setAttribute(
           "content",
-          mode === "dark" ? "#0e0d0b" : "#f5f2ea",
+          mode === "dark" ? "#0b0c0e" : "#f5f6f8",
         );
     };
     /* keep the browser-chrome colour honest for a saved dark preference too */
