@@ -353,7 +353,7 @@
     '.cx-sub{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;',
     'color:var(--text-faint);margin:22px 0 10px 2px;}',
     '.cx-lede + .cx-sub{margin-top:0;}',
-    '.cx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));gap:12px;min-width:0;align-items:start;}',
+    '.cx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));gap:12px;min-width:0;}',
     '.cx-sub[hidden],.cx-grid[hidden],.cx-empty[hidden],.cx-more[hidden]{display:none !important;}',
     '.cx-empty{font-size:12.5px;color:var(--text-faint);margin:2px 0 0 2px;}',
     '.cx-more{display:flex;justify-content:center;margin-top:16px;}',
@@ -399,6 +399,22 @@
 
     /* ── accounts on a card ── */
     '.cx-accts{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;min-width:0;container-type:inline-size;}',
+    '.cx-app{position:relative;}',
+    '.cx-app.is-open{z-index:5;border-color:var(--line-strong);}',
+    '.cx-accts-toggle{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;margin-top:auto;padding:5px 8px 5px 10px;',
+    'border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--text);font:inherit;font-size:12.5px;',
+    'cursor:pointer;text-align:left;transition:background-color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease);}',
+    '.cx-accts-toggle:hover{background:var(--hover);border-color:var(--line-strong);}',
+    '.cx-accts-toggle:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px;}',
+    '.cx-accts-count{font-weight:550;white-space:nowrap;}',
+    '.cx-accts-view{margin-left:auto;color:var(--text-dim);font-size:12px;}',
+    '.cx-accts-chev{display:grid;place-items:center;color:var(--text-faint);transition:transform var(--dur-fast) var(--ease);}',
+    '.cx-accts-chev.is-open{transform:rotate(180deg);}',
+    '.cx-accts-pop{position:absolute;left:-1px;right:-1px;top:calc(100% - 10px);z-index:6;display:flex;flex-direction:column;gap:10px;',
+    'padding:6px 14px 14px;border:1px solid var(--line-strong);border-top:0;border-radius:0 0 var(--r-lg) var(--r-lg);',
+    'background:var(--bg-elevated);box-shadow:var(--shadow-md);}',
+    '.cx-accts-pop .cx-accts.is-single{border:1px solid var(--line);}',
+    '.cx-accts-pop .cx-accts.is-single .cx-acct{padding:5px 6px 5px 10px;}',
     '@container (max-width: 330px){.cx-acct-actions{flex-basis:100%;justify-content:flex-end;}}',
     '.cx-accts.is-single{border:0;}',
     '.cx-acct{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:5px 6px 5px 10px;min-height:34px;min-width:0;}',
@@ -894,7 +910,7 @@
     // would only repeat it.
     var pill = hasAccounts ? '' : '<span class="cx-pill ' + st.cls + '"><span class="cx-dot"></span>' + escapeHtml(st.label) + '</span>';
     var tag = APPS.needsKey(app) ? '<span class="cx-tag" title="' + escapeHtml(APPS.keyHint(app)) + '">Needs an API key</span>' : '';
-    return '<div class="cx-app" data-cx-app-card="' + escapeHtml(app.slug) + '">' +
+    return '<div class="cx-app' + (hasAccounts && accountsOpen(app, f) ? ' is-open' : '') + '" data-cx-app-card="' + escapeHtml(app.slug) + '">' +
       '<div class="cx-app-top">' +
         '<span class="cx-app-icon">' + logoHtml(app) + '</span>' +
         '<span class="cx-app-titles">' +
@@ -904,11 +920,49 @@
           (pill || tag ? '<span class="cx-app-tags">' + pill + tag + '</span>' : '') +
         '</span>' +
       '</div>' +
-      accountsHtml(app) +
-      (f.phase === 'naming' ? nameFieldHtml(app, f) : '') +
-      messageHtml(app, f) +
-      actionsHtml(app, f) +
+      (hasAccounts ? accountsSummaryHtml(app, f) : '') +
+      (hasAccounts
+        // The list floats under the card, so opening it never changes the
+        // height of this card or the ones beside it.
+        ? (accountsOpen(app, f)
+            ? '<div class="cx-accts-pop" role="group" aria-label="' + escapeHtml(app.name) + ' accounts">' +
+                accountsHtml(app) +
+                (f.phase === 'naming' ? nameFieldHtml(app, f) : '') +
+                messageHtml(app, f) +
+                actionsHtml(app, f) +
+              '</div>'
+            : '')
+        : (f.phase === 'naming' ? nameFieldHtml(app, f) : '') + messageHtml(app, f) + actionsHtml(app, f)) +
       '</div>';
+  }
+
+  // A card with accounts shows one line: how many, whether any needs
+  // attention, and a control that opens the list.
+  function accountsOpen(app, f) {
+    if (state.apps.openAccts === app.slug) return true;
+    // Something in progress on this card must stay in view.
+    var r = state.apps.rename, cf = state.apps.confirm;
+    if (f.phase && f.phase !== 'idle' && f.phase !== 'connected') return true;
+    return !!((r && r.slug === app.slug) || (cf && cf.slug === app.slug));
+  }
+
+  function accountsSummaryHtml(app, f) {
+    var accounts = app.accounts || [];
+    var bad = 0;
+    for (var i = 0; i < accounts.length; i++) {
+      if (APPS.accountActions(accounts[i]).indexOf('reconnect') !== -1) bad += 1;
+    }
+    var open = accountsOpen(app, f);
+    var n = accounts.length;
+    var pill = bad
+      ? '<span class="cx-pill is-sm is-partial"><span class="cx-dot"></span>' + (bad === n && n === 1 ? 'Needs reconnecting' : bad + ' need' + (bad === 1 ? 's' : '') + ' reconnecting') + '</span>'
+      : '<span class="cx-pill is-sm is-connected"><span class="cx-dot"></span>Connected</span>';
+    return '<button type="button" class="cx-accts-toggle" data-cx-app="' + escapeHtml(app.slug) + '" data-cx-app-act="toggle-accts" ' +
+      'aria-expanded="' + (open ? 'true' : 'false') + '">' +
+      '<span class="cx-accts-count">' + n + (n === 1 ? ' account' : ' accounts') + '</span>' + pill +
+      '<span class="cx-accts-view">' + (open ? 'Hide' : 'View') + '</span>' +
+      '<span class="cx-accts-chev' + (open ? ' is-open' : '') + '">' + icon('chevronDown', 14) + '</span>' +
+      '</button>';
   }
 
   function stateBlock(opts) {
@@ -1238,6 +1292,13 @@
     var acct = acctId ? APPS.pickAccount(app, acctId, null) : null;
 
     switch (act) {
+      case 'toggle-accts': {
+        var was = state.apps.openAccts;
+        state.apps.openAccts = was === slug ? null : slug;
+        if (was && was !== slug) repaintCard(was);
+        repaintCard(slug);
+        return;
+      }
       case 'connect':                       // no accounts yet
         beginConnect(slug, { mode: 'first' });
         return;
@@ -1639,6 +1700,16 @@
   // One delegated listener for every card button, retry and "Show more" —
   // nothing to re-wire when a page is appended or a card repainted.
   function wireList() {
+    // A click anywhere outside the open account list closes it.
+    document.addEventListener('click', function (e) {
+      var open = state.apps.openAccts;
+      if (!open) return;
+      var card = e.target && e.target.closest ? e.target.closest('[data-cx-app-card]') : null;
+      if (card && card.getAttribute('data-cx-app-card') === open) return;
+      if (e.target && e.target.closest && e.target.closest('.cx-accts-toggle')) return;   // its own handler runs
+      state.apps.openAccts = null;
+      repaintCard(open);
+    });
     els.list.addEventListener('click', function (e) {
       var b = e.target && e.target.closest ? e.target.closest('button') : null;
       if (!b || !els.list.contains(b) || b.disabled) return;

@@ -209,6 +209,11 @@ async function main() {
           await L.sleep(2200);
           const slug = navs[i].toLowerCase().replace(/[^a-z]+/g, '-').replace(/^-|-$/g, '') || `nav${i}`;
           await record(`1${i}-${slug}`);
+          if (/connectors/i.test(navs[i])) {
+            await click('.cx-accts-toggle');
+            await record(`1${i}-connectors-accounts-open`);
+            await click('.cx-accts-toggle');
+          }
           if (/memory/i.test(navs[i])) {
             const tabs = await cdp.evaluate(() => [...document.querySelectorAll('[class*="mm-"] button, .mm-tabs button')].filter((b) => /Map|Places|Routines|Documents/.test(b.textContent)).map((b, k) => { b.dataset.auditTab = String(k); return b.textContent.trim(); }));
             for (let k = 0; k < tabs.length; k++) {
