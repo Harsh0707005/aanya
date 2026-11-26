@@ -2,6 +2,17 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.66": {
+      "date": "2026-11-26",
+      "kind": "improvement",
+      "notes": [
+        "Settings is easier to find your way around, with sections for General, Account, Usage, Data and Advanced",
+        "you can add a few details about yourself in Settings, under Account: your name, country, city, time zone and more. All optional, and aanya uses them to get times and places right",
+        "you can create an account right from the sign-in screen",
+        "Settings now fits the window at any size"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.65": {
       "date": "2026-11-26",
       "kind": "improvement",
