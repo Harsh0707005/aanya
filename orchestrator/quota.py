@@ -236,7 +236,12 @@ def clear_caches() -> None:
 # The default is the 'default' row when an admin saved one, else the
 # environment (AANYA_QUOTA_DAILY_UNITS and friends), as before.
 LIMIT_FIELDS = ("monthly_units",)
-SUGGESTED = {"monthly_units": 60_000_000}
+# What everyone gets in production until an admin saves a different default
+# on the Usage page: about $12-14 of model use a month at DeepSeek's prices
+# (measured on real use: roughly $0.06-0.07 per million units), which leaves
+# room for the costs this meter does not count. Dev stays unlimited.
+_DEFAULT_MONTHLY_UNITS = 200_000_000
+SUGGESTED = {"monthly_units": _DEFAULT_MONTHLY_UNITS}
 _settings_cache: dict = {"at": 0.0, "rows": None}
 _SETTINGS_TTL_S = 30.0
 _settings_lock = threading.Lock()
@@ -247,7 +252,7 @@ def default_limit() -> int:
 
 
 def _env_defaults() -> dict:
-    return {"monthly_units": max(0, deployment.env_int("AANYA_QUOTA_MONTHLY_UNITS", 0, 0))}
+    return {"monthly_units": max(0, deployment.env_int("AANYA_QUOTA_MONTHLY_UNITS", 0, _DEFAULT_MONTHLY_UNITS))}
 
 
 def _daily_backstop() -> int:

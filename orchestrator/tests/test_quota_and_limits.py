@@ -167,12 +167,15 @@ def test_default_limit_comes_from_env(prod, probe_users, monkeypatch):
         quota.check()
 
 
-def test_nothing_is_limited_by_default_in_production(monkeypatch):
+def test_production_default_is_a_monthly_allowance_and_nothing_else(monkeypatch):
     monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
-    for k in ("AANYA_QUOTA_DAILY_UNITS", "AANYA_RATE_ASK_PER_MIN", "AANYA_MAX_INFLIGHT_PER_USER"):
+    for k in ("AANYA_QUOTA_DAILY_UNITS", "AANYA_QUOTA_MONTHLY_UNITS", "AANYA_RATE_ASK_PER_MIN", "AANYA_MAX_INFLIGHT_PER_USER"):
         monkeypatch.delenv(k, raising=False)
     from orchestrator import limits
-    assert quota.default_limit() == 0 and quota.default_settings()["enabled"] is False
+    quota.clear_caches()
+    d = quota.default_settings()
+    assert quota.default_limit() == 0                      # no daily limit
+    assert d["monthly_units"] == 200_000_000 and d["enabled"] is True
     # No limit on how many messages, or how many at once, unless an operator sets one.
     rate, _burst, cap = limits.AskLimiter()._cfg()
     assert rate == 0 and cap == 0
@@ -773,8 +776,8 @@ def test_task_runs_through_the_scheduler_in_dev_unchanged(dev, probe_users, monk
 def test_saved_default_and_per_user_settings_decide_the_limits(prod, probe_users, monkeypatch):
     monkeypatch.setenv("AANYA_QUOTA_DAILY_UNITS", "0")
     a, b, c = _fresh_uid(probe_users), _fresh_uid(probe_users), _fresh_uid(probe_users)
-    # nothing saved: the environment decides
-    assert quota.effective(a)["mode"] == "default" and quota.effective(a)["monthly_units"] == 0
+    # nothing saved: the built-in production default applies to everyone
+    assert quota.effective(a)["mode"] == "default" and quota.effective(a)["monthly_units"] == 200_000_000
 
     quota.save_setting("default", True, {"daily_units": 1000, "monthly_units": 5000, "ask_per_min": 7, "max_tasks": 2})
     assert quota.default_settings()["source"] == "saved"
