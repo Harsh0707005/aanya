@@ -64,7 +64,7 @@ _W_OUTPUT = 5.0
 
 # Production default daily allowance per user (about 2M uncached-input-token
 # equivalents a day); dev is unlimited. AANYA_QUOTA_DAILY_UNITS=0 turns it off.
-_DEFAULT_DAILY_UNITS = 2_000_000
+_DEFAULT_DAILY_UNITS = 0
 _SCHEMA_LOCK_KEY = 727001  # shared with every other self-migrating store
 
 _SCHEMA = """
@@ -223,20 +223,20 @@ def clear_caches() -> None:
 # ----------------------------------------------------------------- limits
 # Limits an admin can set from the admin page, stored in ``limit_settings``:
 # one row with scope 'default' for everyone, and one row per user who has
-# their own setting (scope = the user id). Four limits, each optional
-# (0 or empty = no limit of that kind):
-#   daily_units    cost units per UTC day
-#   monthly_units  cost units per UTC calendar month
-#   ask_per_min    requests a minute
-#   max_tasks      background tasks running at once
+# their own setting (scope = the user id). There is ONE limit:
+#   monthly_units  usage units per UTC calendar month (0 or empty = none)
+# There is deliberately no limit on how many messages someone sends, how many
+# tasks they run at once, or how much they use in a single day. (An operator
+# can still set a daily backstop with AANYA_QUOTA_DAILY_UNITS; it is off by
+# default and is not something the admin page sets.)
 # How a user's limits are worked out:
 #   own row, enabled=false -> no limits for this person
 #   own row, enabled=true  -> their values; an empty one falls back to the default's
 #   no own row             -> the default
 # The default is the 'default' row when an admin saved one, else the
 # environment (AANYA_QUOTA_DAILY_UNITS and friends), as before.
-LIMIT_FIELDS = ("daily_units", "monthly_units", "ask_per_min", "max_tasks")
-SUGGESTED = {"daily_units": 5_000_000, "monthly_units": 60_000_000, "ask_per_min": 20, "max_tasks": 3}
+LIMIT_FIELDS = ("monthly_units",)
+SUGGESTED = {"monthly_units": 60_000_000}
 _settings_cache: dict = {"at": 0.0, "rows": None}
 _SETTINGS_TTL_S = 30.0
 _settings_lock = threading.Lock()
@@ -247,12 +247,12 @@ def default_limit() -> int:
 
 
 def _env_defaults() -> dict:
-    return {
-        "daily_units": max(0, default_limit()),
-        "monthly_units": max(0, deployment.env_int("AANYA_QUOTA_MONTHLY_UNITS", 0, 0)),
-        "ask_per_min": max(0, deployment.env_int("AANYA_RATE_ASK_PER_MIN", 0, 20)),
-        "max_tasks": max(0, deployment.env_int("AANYA_MAX_WORKERS_PER_USER", 0, 3)),
-    }
+    return {"monthly_units": max(0, deployment.env_int("AANYA_QUOTA_MONTHLY_UNITS", 0, 0))}
+
+
+def _daily_backstop() -> int:
+    """The operator's optional daily ceiling (environment only; 0 = none)."""
+    return max(0, default_limit())
 
 
 def _settings_rows() -> dict:
@@ -276,12 +276,12 @@ def _settings_rows() -> dict:
                     cur.execute("SELECT user_id, daily_units FROM usage_limits")
                     for uid, daily in cur.fetchall():
                         d = int(daily)
-                        fresh[str(uid)] = {"enabled": d > 0, "daily_units": d if d > 0 else None,
-                                           "monthly_units": None, "ask_per_min": None, "max_tasks": None}
-                    cur.execute("SELECT scope, enabled, daily_units, monthly_units, ask_per_min, max_tasks FROM limit_settings")
+                        # An older row held a daily figure; it now reads as that
+                        # person's monthly allowance (0 or less = no limits).
+                        fresh[str(uid)] = {"enabled": d > 0, "monthly_units": d if d > 0 else None}
+                    cur.execute("SELECT scope, enabled, monthly_units FROM limit_settings")
                     for r in cur.fetchall():
-                        fresh[str(r[0])] = {"enabled": bool(r[1]), "daily_units": r[2], "monthly_units": r[3],
-                                            "ask_per_min": r[4], "max_tasks": r[5]}
+                        fresh[str(r[0])] = {"enabled": bool(r[1]), "monthly_units": r[2]}
             except Exception as exc:
                 print(f"[quota] warning: could not read limit settings: {exc}", file=sys.stderr)
                 fresh = rows or {}
@@ -323,19 +323,20 @@ def effective(user_id) -> dict:
     base = default_settings()
     base_values = {f: (base[f] if base["enabled"] else 0) for f in LIMIT_FIELDS}
     own = user_setting(user_id)
+    daily = _daily_backstop()
     if own is None:
-        return {"mode": "default", "enabled": base["enabled"], **base_values}
+        return {"mode": "default", "enabled": base["enabled"], **base_values, "daily_units": daily}
     if not own["enabled"]:
-        return {"mode": "off", "enabled": False, **{f: 0 for f in LIMIT_FIELDS}}
-    out = {"mode": "custom", "enabled": True}
+        return {"mode": "off", "enabled": False, **{f: 0 for f in LIMIT_FIELDS}, "daily_units": 0}
+    out = {"mode": "custom", "enabled": True, "daily_units": daily}
     for f in LIMIT_FIELDS:
         out[f] = base_values[f] if own.get(f) is None else _clean(own[f])
     return out
 
 
 def limit_for(user_id) -> int:
-    """Daily units for a user. 0 = unlimited."""
-    return effective(user_id)["daily_units"]
+    """Monthly units for a user. 0 = unlimited."""
+    return effective(user_id)["monthly_units"]
 
 
 def save_setting(scope: str, enabled: bool, values: dict | None = None) -> None:
@@ -354,10 +355,9 @@ def save_setting(scope: str, enabled: bool, values: dict | None = None) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO limit_settings (scope, enabled, daily_units, monthly_units, ask_per_min, max_tasks, updated_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, now()) "
-                "ON CONFLICT (scope) DO UPDATE SET enabled = EXCLUDED.enabled, daily_units = EXCLUDED.daily_units, "
-                "monthly_units = EXCLUDED.monthly_units, ask_per_min = EXCLUDED.ask_per_min, "
-                "max_tasks = EXCLUDED.max_tasks, updated_at = now()",
+                "VALUES (%s, %s, NULL, %s, NULL, NULL, now()) "
+                "ON CONFLICT (scope) DO UPDATE SET enabled = EXCLUDED.enabled, daily_units = NULL, "
+                "monthly_units = EXCLUDED.monthly_units, ask_per_min = NULL, max_tasks = NULL, updated_at = now()",
                 (str(scope), bool(enabled), *cols),
             )
             if str(scope) != "default":
@@ -390,21 +390,12 @@ def clear_settings_cache() -> None:
     _settings_cache["at"] = 0.0
 
 
-def set_limit(user_id, daily_units: int) -> None:
-    """Set one person's daily allowance (0 or less = no limits for them)."""
+def set_limit(user_id, monthly_units: int) -> None:
+    """Set one person's monthly allowance (0 or less = no limits for them)."""
     try:
-        save_setting(str(user_id), int(daily_units) > 0, {"daily_units": int(daily_units)} if int(daily_units) > 0 else {})
+        save_setting(str(user_id), int(monthly_units) > 0, {"monthly_units": int(monthly_units)} if int(monthly_units) > 0 else {})
     except Exception as exc:
         print(f"[quota] warning: set_limit failed: {exc}", file=sys.stderr)
-
-
-def task_cap(user_id) -> int | None:
-    """How many background tasks this person may run at once (None = no cap)."""
-    try:
-        n = effective(user_id)["max_tasks"]
-    except Exception:
-        return None
-    return n if n > 0 else None
 
 
 # ----------------------------------------------------------------- ledger
@@ -605,7 +596,7 @@ def all_users_usage(days: int = 7) -> list[dict]:
             for r in cur.fetchall():
                 uid = str(r[0])
                 eff = effective(uid)
-                limit = eff["daily_units"]
+                limit = eff["monthly_units"]
                 rows.append({
                     "user_id": uid, "email": r[1], "display_name": r[2], "is_admin": bool(r[3]),
                     "is_owner": uid == str(user_scope.OWNER_USER_ID),
@@ -734,8 +725,8 @@ def summary(user_id=None) -> dict:
     except Exception:
         pass
     limited = enabled() and not exempt
-    eff = effective(uid) if limited else {"mode": "off", "enabled": False, **{f: 0 for f in LIMIT_FIELDS}}
-    limit = eff["daily_units"]
+    eff = effective(uid) if limited else {"mode": "off", "enabled": False, "daily_units": 0, **{f: 0 for f in LIMIT_FIELDS}}
+    limit = eff["monthly_units"]     # the one allowance: per month
     t = today(uid)
     m = this_month(uid)
     unlimited = limit <= 0
@@ -747,9 +738,10 @@ def summary(user_id=None) -> dict:
         "this_month": m,
         "last_7_days": history(uid, 7),
         "limit_units": None if unlimited else limit,
-        "remaining_units": None if unlimited else max(0.0, limit - t["units"]),
-        "resets_in_s": seconds_until_reset(),
-        "daily": _meter(t["units"], limit, seconds_until_reset()),
+        "remaining_units": None if unlimited else max(0.0, limit - m["units"]),
+        "resets_in_s": seconds_until_month_reset(),
+        # Only present when an operator set a daily backstop in the environment.
+        "daily": _meter(t["units"], eff.get("daily_units", 0), seconds_until_reset()),
         "monthly": _meter(m["units"], eff["monthly_units"], seconds_until_month_reset()),
         "limits": eff,
     }

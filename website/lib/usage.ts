@@ -61,12 +61,10 @@ export type UserUsageResponse = {
   tasks: { running: number; queued: number };
 };
 
-/** The four limits an admin can set. 0 = no limit of that kind. */
+/** The one limit an admin can set: how much someone may use in a month.
+ * 0 = no limit. There is no limit on messages, tasks, or use per day. */
 export type LimitValues = {
-  daily_units: number;
   monthly_units: number;
-  ask_per_min: number;
-  max_tasks: number;
 };
 export type LimitKey = keyof LimitValues;
 export type EffectiveLimits = LimitValues & { mode: "default" | "custom" | "off"; enabled: boolean };
@@ -75,10 +73,7 @@ export type DefaultLimits = LimitValues & { enabled: boolean; source: "saved" | 
 export type LimitSetting = { enabled: boolean } & { [K in LimitKey]: number | null };
 
 export const LIMIT_FIELDS: { key: LimitKey; label: string; hint: string; units: boolean }[] = [
-  { key: "daily_units", label: "Per day", hint: "cost units", units: true },
-  { key: "monthly_units", label: "Per month", hint: "cost units", units: true },
-  { key: "ask_per_min", label: "Messages a minute", hint: "requests", units: false },
-  { key: "max_tasks", label: "Tasks at once", hint: "background tasks", units: false },
+  { key: "monthly_units", label: "Monthly allowance", hint: "usage units a month (about one per token read)", units: true },
 ];
 
 /** "5M" → 5000000, "500k" → 500000, "1,200" → 1200. Empty → null. NaN when it can't be read. */
@@ -91,13 +86,10 @@ export function parseAmount(text: string): number | null {
   return Math.round(parseFloat(m[1]) * mult);
 }
 
-/** One line for a person's limits: "5M a day · 60M a month · 20 msgs/min · 3 tasks". */
+/** One line for a person's limit: "60M a month". */
 export function limitsLine(l: LimitValues): string {
   const parts: string[] = [];
-  if (l.daily_units > 0) parts.push(`${compact(l.daily_units)} a day`);
   if (l.monthly_units > 0) parts.push(`${compact(l.monthly_units)} a month`);
-  if (l.ask_per_min > 0) parts.push(`${l.ask_per_min} messages a minute`);
-  if (l.max_tasks > 0) parts.push(`${l.max_tasks} ${l.max_tasks === 1 ? "task" : "tasks"} at once`);
   return parts.length ? parts.join(" · ") : "no limits";
 }
 

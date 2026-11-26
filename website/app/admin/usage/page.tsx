@@ -198,7 +198,6 @@ type Mode = "default" | "custom" | "off";
 type Draft = Record<LimitKey, string>;
 
 function toDraft(v: Partial<Record<LimitKey, number | null>> | null | undefined): Draft {
-  const one = (n: number | null | undefined) => (n && n > 0 ? String(n) : "");
   // Units read better short ("5M"), when that is exactly the number.
   const units = (n: number | null | undefined) => {
     if (!n || n <= 0) return "";
@@ -206,10 +205,7 @@ function toDraft(v: Partial<Record<LimitKey, number | null>> | null | undefined)
     return parseAmount(short) === n ? short : String(n);
   };
   return {
-    daily_units: units(v?.daily_units),
     monthly_units: units(v?.monthly_units),
-    ask_per_min: one(v?.ask_per_min),
-    max_tasks: one(v?.max_tasks),
   };
 }
 
@@ -310,7 +306,7 @@ function LimitsEditor({
         <button type="button" className="btn btn-primary btn-sm" onClick={save} disabled={busy}>
           {busy ? "Saving…" : "Save"}
         </button>
-        {on ? <span className="lim-hint">Units accept 5M or 500k. Leave a box empty for {who === "user" ? "the same as everyone" : "no limit"}.</span> : null}
+        {on ? <span className="lim-hint">Accepts 60M or 500k. Leave it empty for {who === "user" ? "the same as everyone" : "no limit"}.</span> : null}
         {error ? <span className="lim-error" role="alert">{error}</span> : null}
       </div>
     </div>
@@ -455,9 +451,9 @@ export default function AdminUsagePage() {
     return <>{header}{card}</>;
   }
 
-  const suggested: LimitValues = data.suggested_limits ?? { daily_units: 5_000_000, monthly_units: 60_000_000, ask_per_min: 20, max_tasks: 3 };
-  const defaults: DefaultLimits = data.default_limits ?? { enabled: data.default_limit_units > 0, source: "environment", daily_units: data.default_limit_units, monthly_units: 0, ask_per_min: 0, max_tasks: 0 };
-  const defaultValues: LimitValues = defaults.enabled ? defaults : { daily_units: 0, monthly_units: 0, ask_per_min: 0, max_tasks: 0 };
+  const suggested: LimitValues = data.suggested_limits ?? { monthly_units: 60_000_000 };
+  const defaults: DefaultLimits = data.default_limits ?? { enabled: data.default_limit_units > 0, source: "environment", monthly_units: data.default_limit_units };
+  const defaultValues: LimitValues = defaults.enabled ? defaults : { monthly_units: 0 };
   const o = data.overall;
   const w = o.window;
   const windowLabel = days === 7 ? "last 7 days" : days === 30 ? "last 30 days" : "last 90 days";
@@ -607,9 +603,7 @@ export default function AdminUsagePage() {
                 {rows.map((u) => {
                   const share = u.window.units / totalUnits;
                   const exempt = u.is_admin || u.is_owner;
-                  const eff: EffectiveLimits = u.limits ?? { mode: "default", enabled: !u.unlimited, daily_units: u.limit_units, monthly_units: 0, ask_per_min: 0, max_tasks: 0 };
-                  const limit = exempt ? 0 : eff.daily_units;
-                  const used = limit ? Math.min(1, u.today.units / limit) : 0;
+                  const eff: EffectiveLimits = u.limits ?? { mode: "default", enabled: !u.unlimited, monthly_units: u.limit_units };
                   const monthLimit = exempt ? 0 : eff.monthly_units;
                   const monthUsed = u.month ? u.month.units : 0;
                   const isOpen = open === u.user_id;
@@ -646,14 +640,11 @@ export default function AdminUsagePage() {
                             <dt>Today</dt>
                             <dd>
                               {compact(u.today.units)}
-                              {limit ? (
-                                <small className={used >= 0.9 ? "is-hot" : ""}>{percent(u.today.units, limit)} of {compact(limit)}</small>
-                              ) : (
-                                <small>no daily limit</small>
-                              )}
                               {monthLimit ? (
                                 <small className={monthUsed / monthLimit >= 0.9 ? "is-hot" : ""}>month {percent(monthUsed, monthLimit)} of {compact(monthLimit)}</small>
-                              ) : null}
+                              ) : (
+                                <small>no limit</small>
+                              )}
                             </dd>
                           </div>
                         </dl>

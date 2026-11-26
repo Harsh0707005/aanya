@@ -16,10 +16,12 @@ N times the rate across N processes) — fix the proxy, don't share this
 state. The daily quota, by contrast, lives in Postgres and is exact across
 processes.
 
-Settings (production defaults shown; 0 turns a limit off; dev is always off):
-    AANYA_RATE_ASK_PER_MIN        20   sustained /ask starts per user per minute
+There is no limit on how many messages someone sends, or how many at once,
+unless an operator sets one here (all off by default; dev is always off):
+    AANYA_RATE_ASK_PER_MIN         0   sustained /ask starts per user per minute
     AANYA_RATE_ASK_BURST           8   bucket size (back-to-back starts allowed)
-    AANYA_MAX_INFLIGHT_PER_USER    3   concurrent /ask + /ask/stream per user
+    AANYA_MAX_INFLIGHT_PER_USER    0   concurrent /ask + /ask/stream per user
+The daily and monthly usage allowance (quota.py) is what limits people.
 """
 
 from __future__ import annotations
@@ -102,9 +104,9 @@ class AskLimiter:
 
     # configuration is read at use time so env/monkeypatch changes apply
     def _cfg(self) -> tuple[float, int, int]:
-        rate = self._rate if self._rate is not None else deployment.env_int("AANYA_RATE_ASK_PER_MIN", 0, 20)
+        rate = self._rate if self._rate is not None else deployment.env_int("AANYA_RATE_ASK_PER_MIN", 0, 0)
         burst = self._burst if self._burst is not None else deployment.env_int("AANYA_RATE_ASK_BURST", 0, 8)
-        cap = self._max_inflight if self._max_inflight is not None else deployment.env_int("AANYA_MAX_INFLIGHT_PER_USER", 0, 3)
+        cap = self._max_inflight if self._max_inflight is not None else deployment.env_int("AANYA_MAX_INFLIGHT_PER_USER", 0, 0)
         return rate, burst, cap
 
     def admit(self, uid: str, *, check_quota: bool = True) -> Ticket:
@@ -112,12 +114,6 @@ class AskLimiter:
         Order: token bucket (cheapest) -> daily quota (one cached DB read) ->
         in-flight cap (the only step that holds state)."""
         rate, burst, cap = self._cfg()
-        if self._rate is None:
-            # The admin page can set a rate for everyone or for one person.
-            try:
-                rate = quota.effective(uid)["ask_per_min"]
-            except Exception:
-                pass
         now = self._clock()
         with self._lock:
             self._prune(now)

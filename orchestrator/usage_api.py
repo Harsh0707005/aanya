@@ -72,7 +72,7 @@ def all_usage(days: int = 7, _admin=Depends(require_admin)) -> dict:
         "enforced": quota.enabled(),
         "day": quota._utc_today().isoformat(),
         "window_days": days,
-        "default_limit_units": quota.default_settings()["daily_units"] if quota.default_settings()["enabled"] else 0,
+        "default_limit_units": quota.default_settings()["monthly_units"] if quota.default_settings()["enabled"] else 0,
         "default_limits": quota.default_settings(),
         "suggested_limits": dict(quota.SUGGESTED),
         "scheduler": stats,
@@ -111,13 +111,10 @@ class LimitSetting(BaseModel):
     person, the same as the default."""
 
     enabled: bool
-    daily_units: int | None = None
     monthly_units: int | None = None
-    ask_per_min: int | None = None
-    max_tasks: int | None = None
 
 
-_MAX = {"daily_units": 10**12, "monthly_units": 10**13, "ask_per_min": 10_000, "max_tasks": 1_000}
+_MAX = {"monthly_units": 10**13}
 
 
 def _values(body: LimitSetting) -> dict:

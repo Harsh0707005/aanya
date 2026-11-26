@@ -131,19 +131,11 @@ class _Scheduler:
 
         from .. import deployment
 
-        # Production: a per-user ceiling by default so one person can't take the
-        # whole box; dev (the owner alone) keeps no ceiling. 0 = none.
-        per_user = deployment.env_int("AANYA_MAX_WORKERS_PER_USER", 0, 3)
-        def _cap_for(user: str):
-            # Production: the admin page's setting for this person (or the
-            # default). Dev keeps the fixed value above.
-            if not deployment.is_production():
-                return per_user if per_user > 0 else None
-            from .. import quota
-
-            return quota.task_cap(user)
-
-        return cls(_opt("AANYA_MAX_WORKERS"), per_user if per_user > 0 else None, admit=_admit, cap_for=_cap_for)
+        # No limit on how many tasks one person runs at once, unless an operator
+        # sets AANYA_MAX_WORKERS_PER_USER. What the machine can carry (capacity)
+        # and the fair ordering below are what share it out.
+        per_user = deployment.env_int("AANYA_MAX_WORKERS_PER_USER", 0, 0)
+        return cls(_opt("AANYA_MAX_WORKERS"), per_user if per_user > 0 else None, admit=_admit)
 
     def _user_cap(self, user: str) -> int | None:
         if self._cap_for is None:

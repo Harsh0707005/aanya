@@ -167,19 +167,19 @@ def test_default_limit_comes_from_env(prod, probe_users, monkeypatch):
         quota.check()
 
 
-def test_limits_on_by_default_in_production(monkeypatch):
+def test_nothing_is_limited_by_default_in_production(monkeypatch):
     monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
     for k in ("AANYA_QUOTA_DAILY_UNITS", "AANYA_RATE_ASK_PER_MIN", "AANYA_MAX_INFLIGHT_PER_USER"):
         monkeypatch.delenv(k, raising=False)
     from orchestrator import limits
-    assert quota.default_limit() == 2_000_000
-    rate, _burst, cap = limits.AskLimiter()._cfg()
-    assert rate == 20 and cap == 3
-    # Each one still turns off explicitly.
-    monkeypatch.setenv("AANYA_RATE_ASK_PER_MIN", "0")
-    monkeypatch.setenv("AANYA_MAX_INFLIGHT_PER_USER", "0")
+    assert quota.default_limit() == 0 and quota.default_settings()["enabled"] is False
+    # No limit on how many messages, or how many at once, unless an operator sets one.
     rate, _burst, cap = limits.AskLimiter()._cfg()
     assert rate == 0 and cap == 0
+    monkeypatch.setenv("AANYA_RATE_ASK_PER_MIN", "20")
+    monkeypatch.setenv("AANYA_MAX_INFLIGHT_PER_USER", "3")
+    rate, _burst, cap = limits.AskLimiter()._cfg()
+    assert rate == 20 and cap == 3
 
 
 def test_limits_stay_off_in_dev(monkeypatch):
@@ -647,7 +647,7 @@ def test_scheduler_from_env_has_no_fixed_cap(monkeypatch):
     # No fixed global count in either mode (live capacity decides). Production
     # adds a per-user ceiling of 3 by default so one person can't take the box;
     # dev (the owner alone) has none. An explicit 0 turns the production one off.
-    for mode, per_user in (("dev", None), ("production", 3)):
+    for mode, per_user in (("dev", None), ("production", None)):
         monkeypatch.setenv("AANYA_DEPLOYMENT", mode)
         monkeypatch.delenv("AANYA_MAX_WORKERS", raising=False)
         monkeypatch.delenv("AANYA_MAX_WORKERS_PER_USER", raising=False)
@@ -774,26 +774,26 @@ def test_saved_default_and_per_user_settings_decide_the_limits(prod, probe_users
     monkeypatch.setenv("AANYA_QUOTA_DAILY_UNITS", "0")
     a, b, c = _fresh_uid(probe_users), _fresh_uid(probe_users), _fresh_uid(probe_users)
     # nothing saved: the environment decides
-    assert quota.effective(a)["mode"] == "default" and quota.effective(a)["daily_units"] == 0
+    assert quota.effective(a)["mode"] == "default" and quota.effective(a)["monthly_units"] == 0
 
     quota.save_setting("default", True, {"daily_units": 1000, "monthly_units": 5000, "ask_per_min": 7, "max_tasks": 2})
     assert quota.default_settings()["source"] == "saved"
-    assert quota.effective(a) == {"mode": "default", "enabled": True, "daily_units": 1000,
-                                  "monthly_units": 5000, "ask_per_min": 7, "max_tasks": 2}
+    # one limit, per month: daily figures and message or task counts are not part of a setting
+    assert quota.effective(a) == {"mode": "default", "enabled": True, "monthly_units": 5000, "daily_units": 0}
 
     quota.save_setting(str(b), False)  # limits off for this person
-    assert quota.effective(b)["mode"] == "off" and quota.effective(b)["daily_units"] == 0
-    assert quota.task_cap(b) is None
+    assert quota.effective(b)["mode"] == "off" and quota.effective(b)["monthly_units"] == 0
 
-    quota.save_setting(str(c), True, {"daily_units": 50})  # the rest follow the default
+    quota.save_setting(str(c), True, {"monthly_units": 50})
+    assert quota.effective(c)["mode"] == "custom" and quota.effective(c)["monthly_units"] == 50
+    quota.save_setting(str(c), True, {})  # nothing set: follows the default
     eff = quota.effective(c)
-    assert eff["mode"] == "custom" and eff["daily_units"] == 50 and eff["monthly_units"] == 5000
-    assert quota.task_cap(c) == 2
+    assert eff["mode"] == "custom" and eff["monthly_units"] == 5000
 
     quota.clear_setting(str(c))
     assert quota.effective(c)["mode"] == "default"
     quota.save_setting("default", False)  # the default switched off
-    assert quota.effective(a)["daily_units"] == 0 and quota.effective(a)["enabled"] is False
+    assert quota.effective(a)["monthly_units"] == 0 and quota.effective(a)["enabled"] is False
     quota.clear_setting("default")
     assert quota.default_settings()["source"] == "environment"
 
@@ -801,7 +801,7 @@ def test_saved_default_and_per_user_settings_decide_the_limits(prod, probe_users
 def test_monthly_allowance_refuses_and_summary_reports_remaining(prod, probe_users, monkeypatch):
     monkeypatch.setenv("AANYA_QUOTA_DAILY_UNITS", "0")
     uid = _fresh_uid(probe_users)
-    quota.save_setting(str(uid), True, {"daily_units": 0, "monthly_units": 1000})
+    quota.save_setting(str(uid), True, {"monthly_units": 1000})
     _ledger(uid, input_tokens=250)
     with user_scope.acting_as(uid):
         quota.check()  # 25% used
@@ -816,20 +816,15 @@ def test_monthly_allowance_refuses_and_summary_reports_remaining(prod, probe_use
     assert "month" in e.value.message
 
 
-def test_scheduler_uses_each_users_own_task_cap():
+def test_no_task_or_message_count_limit_by_default_in_production(monkeypatch):
+    monkeypatch.setenv("AANYA_DEPLOYMENT", "production")
+    for k in ("AANYA_MAX_WORKERS_PER_USER", "AANYA_RATE_ASK_PER_MIN", "AANYA_MAX_INFLIGHT_PER_USER"):
+        monkeypatch.delenv(k, raising=False)
     from orchestrator.tasks.runner import _Scheduler
 
-    caps = {"a": 1, "b": None}
-    s = _Scheduler(None, 5, cap_for=lambda u: caps[u])
-    s.acquire("a")
-    s.acquire("b"); s.acquire("b")
-    import threading
-    got = threading.Event()
-    t = threading.Thread(target=lambda: (s.acquire("a"), got.set()), daemon=True)
-    t.start()
-    assert not got.wait(0.8)  # a is at their cap of 1
-    caps["a"] = 2             # the admin raised it
-    assert got.wait(2.0)
+    assert _Scheduler.from_env().per_user_cap is None
+    monkeypatch.setenv("AANYA_MAX_WORKERS_PER_USER", "4")   # an operator can still set one
+    assert _Scheduler.from_env().per_user_cap == 4
 
 
 def test_admin_limits_api(client, prod, probe_users):
@@ -839,8 +834,8 @@ def test_admin_limits_api(client, prod, probe_users):
     assert client.get("/admin/limits", headers=user).status_code == 403
     assert client.put("/admin/limits/default", headers=user, json={"enabled": True}).status_code == 403
 
-    r = client.put("/admin/limits/default", headers=admin, json={"enabled": True, "daily_units": 900, "monthly_units": 9000})
-    assert r.status_code == 200 and r.json()["default"]["daily_units"] == 900
+    r = client.put("/admin/limits/default", headers=admin, json={"enabled": True, "monthly_units": 9000})
+    assert r.status_code == 200 and r.json()["default"]["monthly_units"] == 9000
     assert client.get("/admin/limits", headers=admin).json()["default"]["source"] == "saved"
 
     r = client.put(f"/admin/limits/users/{uid}", headers=admin, json={"enabled": False})
@@ -848,13 +843,12 @@ def test_admin_limits_api(client, prod, probe_users):
     row = next(u for u in client.get("/admin/usage", headers=admin).json()["users"] if u["user_id"] == str(uid))
     assert row["limits"]["mode"] == "off" and row["own_setting"]["enabled"] is False and "month" in row
 
-    r = client.put(f"/admin/limits/users/{uid}", headers=admin, json={"enabled": True, "daily_units": 40})
-    assert r.json()["limits"] == {"mode": "custom", "enabled": True, "daily_units": 40, "monthly_units": 9000,
-                                  "ask_per_min": 0, "max_tasks": 0}
+    r = client.put(f"/admin/limits/users/{uid}", headers=admin, json={"enabled": True, "monthly_units": 40})
+    assert r.json()["limits"] == {"mode": "custom", "enabled": True, "monthly_units": 40, "daily_units": 0}
     mine = client.get("/usage", headers=user).json()
-    assert mine["daily"]["limit_units"] == 40 and mine["monthly"]["limit_units"] == 9000
+    assert mine["daily"] is None and mine["monthly"]["limit_units"] == 40
 
     assert client.delete(f"/admin/limits/users/{uid}", headers=admin).json()["limits"]["mode"] == "default"
-    assert client.put("/admin/limits/default", headers=admin, json={"enabled": True, "daily_units": -1}).status_code == 400
+    assert client.put("/admin/limits/default", headers=admin, json={"enabled": True, "monthly_units": -1}).status_code == 400
     assert client.put("/admin/limits/users/not-a-user", headers=admin, json={"enabled": True}).status_code == 404
     assert client.delete("/admin/limits/default", headers=admin).status_code == 200

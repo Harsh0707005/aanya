@@ -31,7 +31,7 @@ A run already in flight is never killed; one run can overshoot the limit once.
 Cost units: `uncached_input*1 + cached_input*0.1 + output*5` (weights track
 DeepSeek's ~$0.14 / $0.0028 / $0.28 per M). Settings:
 
-- `AANYA_QUOTA_DAILY_UNITS` (production default 2,000,000; 0 = unlimited)
+- `AANYA_QUOTA_DAILY_UNITS` (off by default; an operator's optional daily backstop)
 - per-user override: `usage_limits(user_id, daily_units)` (`quota.set_limit`)
 
 The check fails OPEN if Postgres is unreachable.
@@ -39,7 +39,7 @@ The check fails OPEN if Postgres is unreachable.
 ## Rate limits (`orchestrator/limits.py`)
 
 Per authenticated user, on `/ask` and `/ask/stream`: a token bucket
-(`AANYA_RATE_ASK_PER_MIN`, production default 20, 0 = off; `AANYA_RATE_ASK_BURST` 8) and a concurrent in-flight
+(`AANYA_RATE_ASK_PER_MIN`, off by default; `AANYA_RATE_ASK_BURST` 8) and a concurrent in-flight
 cap (`AANYA_MAX_INFLIGHT_PER_USER`, production default 3, 0 = off). HTTP 429 + `Retry-After`, body
 `{detail, error:"rate_limited", reason:"rate"|"inflight", retry_after_s}`.
 
@@ -75,8 +75,18 @@ watchdog only notifies and never cancels (an explicit owner requirement).
 
 ## Limits from the admin page (2026-11-26)
 
-An admin can set limits on the Usage page instead of in the environment: a
-default for everyone and a setting per person (same as everyone, own limits,
-or no limits). The four limits are units per day, units per month, messages a
-minute and background tasks at once. A saved default takes priority over the
-environment variables above. Admins and the owner are never limited.
+There is one limit: a monthly usage allowance, counted in usage units (about
+one per input token the model reads fresh; a cached token counts 0.1 and an
+output token 5). It resets on the 1st of the month, UTC.
+
+An admin sets it on the Usage page: a default for everyone, and per person
+either the same as everyone, their own allowance, or no limit. A saved
+default takes priority over `AANYA_QUOTA_MONTHLY_UNITS`. Admins and the owner
+are never limited.
+
+There is no limit on how many messages someone sends, how many run at once,
+how many background tasks they have, or how much they use in one day. The
+environment variables for those (`AANYA_RATE_ASK_PER_MIN`,
+`AANYA_MAX_INFLIGHT_PER_USER`, `AANYA_MAX_WORKERS_PER_USER`,
+`AANYA_QUOTA_DAILY_UNITS`) are all off by default and exist only as an
+operator's backstop.
