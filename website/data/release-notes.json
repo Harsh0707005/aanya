@@ -2,6 +2,19 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.64": {
+      "date": "2026-11-26",
+      "kind": "improvement",
+      "notes": [
+        "a cleaner look across the app: every screen opens the same way, the sidebar is tidier, and one warm accent colour shows where you are",
+        "Connectors is easier to scan. Each app shows how many accounts it has, and View opens the list",
+        "status from one chat no longer shows up in another chat you switch to",
+        "the attach button works while aanya is busy with a long task",
+        "the chat stays readable in a small window with the side panel open",
+        "if your account has a usage limit, the sidebar and Settings show how much is left"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.63": {
       "date": "2026-11-26",
       "kind": "improvement",
