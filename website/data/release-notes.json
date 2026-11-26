@@ -2,6 +2,16 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.65": {
+      "date": "2026-11-26",
+      "kind": "improvement",
+      "notes": [
+        "replies hold up better on a shaky connection: if it drops while aanya is answering, the reply carries on from where it stopped once you are back",
+        "the app's colour is now a warm ember that matches the logo, in place of the blue",
+        "in Connectors, the account line fits its card at every window size"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.64": {
       "date": "2026-11-26",
       "kind": "improvement",
