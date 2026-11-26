@@ -25,25 +25,26 @@
   --accent: #ececee;
   --accent-soft: rgba(255, 255, 255, .06);
   --on-accent: #0b0c0e;
-  /* Iris: aanya's one accent. A quiet blue-violet, used for where you are
-     (the open screen, the focused field), what she is doing, and links. */
-  --iris: #9aa5ff;
-  --iris-hi: #b3bcff;
-  --iris-soft: rgba(154, 165, 255, .14);
-  --on-iris: #0b0c0e;
-  --focus-ring: #8f9bff;
-  --selection: rgba(154, 165, 255, .36);
+  /* Ember: aanya's one accent, the orange spark of the logo deepened to a
+     burnt red-orange. Used for where you are (the open screen), what she is
+     doing, and links. The focus ring stays ink so it never reads as an error. */
+  --ember: #f0895e;
+  --ember-hi: #f59f7a;
+  --ember-soft: rgba(240, 137, 94, .14);
+  --on-ember: #1a0f0a;
+  --focus-ring: #d7d8dc;
+  --selection: rgba(240, 137, 94, .34);
   --success: #4cc38a;
-  --danger: #eb6f63;
-  --danger-soft: rgba(235, 111, 99, .14);
+  --danger: #f0647a;
+  --danger-soft: rgba(240, 100, 122, .14);
   --user-bubble: #1a1b1f;
-  --warn: #e08a5e;
+  --warn: #f0895e;
   --hover: #16171a;
   --active-row: #1d1e22;
   --scroll-thumb: #2a2c31;
   --scroll-thumb-hover: #3a3d43;
-  --link: #a3adff;
-  --working: #9aa5ff;
+  --link: #f0895e;
+  --working: #f0895e;
 
   --brand: #ececee;
   --brand-hi: #ffffff;
@@ -74,23 +75,23 @@
   --accent: #0e0f12;
   --accent-soft: rgba(12, 14, 18, .05);
   --on-accent: #ffffff;
-  --iris: #4451c4;
-  --iris-hi: #3643ad;
-  --iris-soft: rgba(68, 81, 196, .09);
-  --on-iris: #ffffff;
-  --focus-ring: #4451c4;
-  --selection: rgba(68, 81, 196, .22);
+  --ember: #c2542d;
+  --ember-hi: #a94524;
+  --ember-soft: rgba(194, 84, 45, .09);
+  --on-ember: #ffffff;
+  --focus-ring: #2a2c31;
+  --selection: rgba(194, 84, 45, .20);
   --success: #1f8a55;
-  --danger: #c8453a;
-  --danger-soft: rgba(200, 69, 58, .09);
+  --danger: #bd2a40;
+  --danger-soft: rgba(189, 42, 64, .09);
   --user-bubble: #f1f1f3;
-  --warn: #b5602d;
+  --warn: #c2542d;
   --hover: #f3f3f5;
   --active-row: #ebebee;
   --scroll-thumb: #d6d7db;
   --scroll-thumb-hover: #bcbec4;
-  --link: #3d49b8;
-  --working: #4451c4;
+  --link: #b34a25;
+  --working: #c2542d;
 
   --brand: #0e0f12;
   --brand-hi: #2a2c31;

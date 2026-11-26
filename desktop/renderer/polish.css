@@ -1,20 +1,20 @@
 /* Loaded last: the look every screen shares (accent, sidebar entries,
    screen headers). Kept here so it wins over each screen's own stylesheet. */
 
-/* ── One accent, used sparingly (2026-11-26) ───────────────────────── */
+/* ── One accent (ember), used sparingly (2026-11-26) ───────────────────────── */
 /* Where you are: the open screen or chat in the sidebar. */
 #sidebar .mon-nav-item::before, #sidebar .cx-nav-item::before,
 #sidebar .mm-nav-item::before, #sidebar .ln-nav-item::before,
-#convo-list .convo-item.active::before { background: var(--iris); }
+#convo-list .convo-item.active::before { background: var(--ember); }
 #sidebar .mon-nav-item.is-active .mon-nav-icon, #sidebar .cx-nav-item.is-active .cx-nav-icon,
-#sidebar .mm-nav-item.is-active .mm-nav-icon, #sidebar .ln-nav-item.is-active .ln-nav-icon { color: var(--iris); }
+#sidebar .mm-nav-item.is-active .mm-nav-icon, #sidebar .ln-nav-item.is-active .ln-nav-icon { color: var(--ember); }
 /* Ready to send. */
-.composer .send-btn:not(:disabled) { background: var(--iris); color: var(--on-iris); }
-.composer .send-btn:not(:disabled):hover { background: var(--iris-hi); }
+.composer .send-btn:not(:disabled) { background: var(--ember); color: var(--on-ember); }
+.composer .send-btn:not(:disabled):hover { background: var(--ember-hi); }
 /* The chosen tab. */
-.mm-tab.is-active { border-bottom-color: var(--iris); }
-.um-bar i { background: var(--iris); }
-input[type="checkbox"], input[type="radio"] { accent-color: var(--iris); }
+.mm-tab.is-active { border-bottom-color: var(--ember); }
+.um-bar i { background: var(--ember); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
 
 /* ── Sidebar entries: icons in one 16px slot ───────────────────────── */
 .mm-nav-icon, .ln-nav-icon { display: grid; place-items: center; flex-shrink: 0; width: 16px; height: 16px; color: var(--text-faint); }
@@ -45,7 +45,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--iris); }
 }
 .mm-map-btn .mm-map-ico { color: var(--text-dim); fill: currentColor; }
 .mm-map-btn:hover { background: var(--hover); }
-.mm-map-btn.is-active { background: var(--iris-soft); border-color: transparent; color: var(--iris); }
-.mm-map-btn.is-active .mm-map-ico { color: var(--iris); }
+.mm-map-btn.is-active { background: var(--ember-soft); border-color: transparent; color: var(--ember); }
+.mm-map-btn.is-active .mm-map-ico { color: var(--ember); }
 .mm-map-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .mm-import-btn { height: 30px; margin-top: 0; }

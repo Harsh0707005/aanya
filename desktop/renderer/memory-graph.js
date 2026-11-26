@@ -211,7 +211,7 @@
       var v = function (name, fallback) { return (cs.getPropertyValue(name) || '').trim() || fallback; };
       st.colors = {
         text: v('--text', '#ececee'), dim: v('--text-dim', '#a3a6ad'), line: v('--line', '#2a2b30'),
-        panel: v('--panel', '#121316'), accent: v('--mg-accent', '#9aa5ff'), node: v('--mg-node', '#8f949e'),
+        panel: v('--panel', '#121316'), accent: v('--mg-accent', '#f0895e'), node: v('--mg-node', '#8f949e'),
         person: v('--mg-person', '#56b4e9'), organization: v('--mg-organization', '#e69f00'),
         project: v('--mg-project', '#009e73'), tool: v('--mg-tool', '#cc79a7'), place: v('--mg-place', '#d55e00'),
         other: v('--mg-node', '#8f949e'),

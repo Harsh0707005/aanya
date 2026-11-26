@@ -188,12 +188,12 @@
 #aanya-memory.mm-map-on .mm-list { min-height: 0; height: 100%; }
 #aanya-memory.mm-map-on #mm-review:empty { display: none; }
 .mg {
-  --mg-accent: var(--iris, #9aa5ff); --mg-node: #8b909a;
+  --mg-accent: var(--ember, #f0895e); --mg-node: #8b909a;
   --mg-person: #56b4e9; --mg-organization: #e69f00; --mg-project: #2bb38a; --mg-tool: #cc79a7; --mg-place: #e0703a;
   display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 10px; height: 100%; min-height: 320px;
 }
 html[data-theme="light"] .mg, body[data-theme="light"] .mg, .theme-light .mg {
-  --mg-accent: var(--iris, #4451c4); --mg-node: #7b808a;
+  --mg-accent: var(--ember, #c2542d); --mg-node: #7b808a;
   --mg-person: #1f78b4; --mg-organization: #b97300; --mg-project: #0b8a66; --mg-tool: #a8437f; --mg-place: #c2491a;
 }
 .mg-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
