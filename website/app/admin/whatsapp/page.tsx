@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import SiteHeader from "@/components/SiteHeader";
 import { AUTH_API, TOKEN_KEY, USER_KEY } from "@/lib/auth";
 import { adminRequest } from "@/lib/admin";
 
@@ -146,13 +145,6 @@ export default function AdminWhatsAppPage() {
   const mediaUrl = (fileId: string) =>
     `${AUTH_API}/admin/whatsapp/media/${encodeURIComponent(fileId)}?token=${encodeURIComponent(token.current || "")}`;
 
-  const header = (
-    <>
-      <a className="skip" href="#main">Skip to content</a>
-      <SiteHeader />
-    </>
-  );
-
   if (phase !== "ready" || !data) {
     let card: ReactNode;
     if (phase === "checking") card = <StateCard title="Checking your access…"><p>One moment.</p></StateCard>;
@@ -174,14 +166,13 @@ export default function AdminWhatsAppPage() {
           <p>{message || "Something went wrong. Try again in a moment."}</p>
         </StateCard>
       );
-    return <>{header}{card}</>;
+    return <>{card}</>;
   }
 
   const end = Math.min(offset + data.items.length, data.total);
 
   return (
     <>
-      {header}
       <main id="main" className="admin-page">
         <div className="wrap">
           <header className="admin-head">
@@ -191,10 +182,6 @@ export default function AdminWhatsAppPage() {
               <p className="admin-summary"><span>{data.total} {data.total === 1 ? "conversation" : "conversations"}</span></p>
             </div>
             <div className="admin-head-actions">
-              <a className="btn btn-ghost btn-sm" href="/admin">Users</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/waitlist">Waitlist</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/logs">Logs</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/usage">Usage</a>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load(offset, query)} disabled={loading}>Refresh</button>
             </div>
           </header>

@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import SiteHeader from "@/components/SiteHeader";
 import { TOKEN_KEY, USER_KEY } from "@/lib/auth";
 import { adminRequest } from "@/lib/admin";
 import {
@@ -373,7 +372,17 @@ export default function AdminUsagePage() {
 
   const [saving, setSaving] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<{ scope: string; text: string } | null>(null);
-  const [showDefault, setShowDefault] = useState(false);
+  type UsageTab = "overview" | "people" | "limits";
+  const [tab, setTabState] = useState<UsageTab>("overview");
+  // Remembered in the address, so a tab can be linked to or reloaded.
+  useEffect(() => {
+    const h = window.location.hash.replace("#", "");
+    if (h === "people" || h === "limits") setTabState(h);
+  }, []);
+  const setTab = (t: UsageTab) => {
+    setTabState(t);
+    try { window.history.replaceState(null, "", t === "overview" ? window.location.pathname : `#${t}`); } catch { /* ignore */ }
+  };
 
   const saveLimits = useCallback(async (scope: string, mode: Mode, values: Record<LimitKey, number | null>) => {
     const t = token.current;
@@ -420,13 +429,6 @@ export default function AdminUsagePage() {
       .sort((a, b) => key(b) - key(a) || (a.email || "").localeCompare(b.email || ""));
   }, [data, search, sort, showIdle]);
 
-  const header = (
-    <>
-      <a className="skip" href="#main">Skip to content</a>
-      <SiteHeader />
-    </>
-  );
-
   if (phase !== "ready" || !data) {
     let card: ReactNode;
     if (phase === "checking") card = <StateCard title="Checking your access…"><p>One moment.</p></StateCard>;
@@ -448,7 +450,7 @@ export default function AdminUsagePage() {
           <p>{message || "Something went wrong. Try again in a moment."}</p>
         </StateCard>
       );
-    return <>{header}{card}</>;
+    return <>{card}</>;
   }
 
   const suggested: LimitValues = data.suggested_limits ?? { monthly_units: 60_000_000 };
@@ -466,7 +468,6 @@ export default function AdminUsagePage() {
 
   return (
     <>
-      {header}
       <main id="main" className="admin-page">
         <div className="wrap">
           <header className="admin-head">
@@ -481,14 +482,19 @@ export default function AdminUsagePage() {
               </p>
             </div>
             <div className="admin-head-actions">
-              <a className="btn btn-ghost btn-sm" href="/admin">Users</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/whatsapp">WhatsApp</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/waitlist">Waitlist</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/logs">Logs</a>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load(days)} disabled={loading}>Refresh</button>
             </div>
           </header>
 
+          <div className="us-tabs" role="tablist" aria-label="Usage sections">
+            {([["overview", "Overview"], ["people", "By person"], ["limits", "Limits"]] as const).map(([k, label]) => (
+              <button key={k} type="button" role="tab" aria-selected={tab === k} className={`us-tab${tab === k ? " is-active" : ""}`} onClick={() => setTab(k)}>
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {tab !== "limits" ? (
           <div className="admin-toolbar us-toolbar">
             <div className="us-windows" role="group" aria-label="Time window">
               {WINDOWS.map((d) => (
@@ -501,7 +507,9 @@ export default function AdminUsagePage() {
               1 unit = one input token the model read fresh; a cached input token costs 0.1, an output token 5.
             </p>
           </div>
+          ) : null}
 
+          {tab === "limits" ? (
           <section className="us-section lim-default" aria-labelledby="lim-title">
             <div className="lim-head">
               <div>
@@ -515,11 +523,8 @@ export default function AdminUsagePage() {
                   Admins and the owner are never limited.
                 </p>
               </div>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowDefault((v) => !v)} aria-expanded={showDefault}>
-                {showDefault ? "Close" : "Change"}
-              </button>
             </div>
-            {showDefault ? (
+            {true ? (
               <LimitsEditor
                 who="default"
                 mode={defaults.enabled ? "custom" : "off"}
@@ -531,8 +536,11 @@ export default function AdminUsagePage() {
                 onSave={(m, v) => void saveLimits("default", m, v)}
               />
             ) : null}
+            <p className="us-note lim-people-hint">To change one person's limit, open their row under <button type="button" className="us-linkbtn" onClick={() => setTab("people")}>By person</button>.</p>
           </section>
+          ) : null}
 
+          {tab === "overview" ? (<>
           <div className={`admin-tiles us-tiles${loading ? " is-loading" : ""}`}>
             <div className="admin-tile">
               <span className="admin-tile-value">{compact(w.units)}</span>
@@ -570,7 +578,9 @@ export default function AdminUsagePage() {
             <h2 id="us-chart-title" className="us-h2">Cost units per day</h2>
             <DailyChart daily={o.daily} today={data.day} />
           </section>
+          </>) : null}
 
+          {tab === "people" ? (
           <section className="us-section" aria-labelledby="us-people-title">
             <div className="us-people-head">
               <h2 id="us-people-title" className="us-h2">By person</h2>
@@ -681,6 +691,7 @@ export default function AdminUsagePage() {
               </ul>
             )}
           </section>
+          ) : null}
         </div>
       </main>
     </>

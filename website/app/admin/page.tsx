@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
-import SiteHeader from "@/components/SiteHeader";
 import { TOKEN_KEY, USER_KEY } from "@/lib/auth";
 import {
   DETAIL_PAGE_SIZE,
@@ -1531,10 +1530,6 @@ export default function AdminPage() {
     }
     return (
       <>
-        <a className="skip" href="#main">
-          Skip to content
-        </a>
-        <SiteHeader />
         {card}
       </>
     );
@@ -1545,10 +1540,6 @@ export default function AdminPage() {
 
   return (
     <>
-      <a className="skip" href="#main">
-        Skip to content
-      </a>
-      <SiteHeader />
 
       <main id="main" className="admin-page">
         <div className="wrap">
@@ -1594,18 +1585,6 @@ export default function AdminPage() {
                   </p>
                 </div>
                 <div className="admin-head-actions">
-                  <a className="btn btn-ghost btn-sm" href="/admin/whatsapp">
-                    WhatsApp
-                  </a>
-                  <a className="btn btn-ghost btn-sm" href="/admin/waitlist">
-                    Waitlist
-                  </a>
-                  <a className="btn btn-ghost btn-sm" href="/admin/logs">
-                    Logs
-                  </a>
-                  <a className="btn btn-ghost btn-sm" href="/admin/usage">
-                    Usage
-                  </a>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"

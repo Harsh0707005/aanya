@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import SiteHeader from "@/components/SiteHeader";
 import { TOKEN_KEY, USER_KEY } from "@/lib/auth";
 import { adminRequest } from "@/lib/admin";
 import { OS_OPTIONS, type WaitlistEntry, type WaitlistResponse } from "@/lib/waitlist";
@@ -123,13 +122,6 @@ export default function AdminWaitlistPage() {
     URL.revokeObjectURL(a.href);
   };
 
-  const header = (
-    <>
-      <a className="skip" href="#main">Skip to content</a>
-      <SiteHeader />
-    </>
-  );
-
   if (phase !== "ready" || !data) {
     let card: ReactNode;
     if (phase === "checking") card = <StateCard title="Checking your access…"><p>One moment.</p></StateCard>;
@@ -151,14 +143,13 @@ export default function AdminWaitlistPage() {
           <p>{message || "Something went wrong. Try again in a moment."}</p>
         </StateCard>
       );
-    return <>{header}{card}</>;
+    return <>{card}</>;
   }
 
   const end = Math.min(offset + data.entries.length, data.total);
 
   return (
     <>
-      {header}
       <main id="main" className="admin-page">
         <div className="wrap">
           <header className="admin-head">
@@ -170,10 +161,6 @@ export default function AdminWaitlistPage() {
               </p>
             </div>
             <div className="admin-head-actions">
-              <a className="btn btn-ghost btn-sm" href="/admin">Users</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/whatsapp">WhatsApp</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/logs">Logs</a>
-              <a className="btn btn-ghost btn-sm" href="/admin/usage">Usage</a>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => void exportCsv()} disabled={exporting || data.all === 0}>
                 {exporting ? "Exporting…" : "Download CSV"}
               </button>

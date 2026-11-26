@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import SiteHeader from "@/components/SiteHeader";
 import { TOKEN_KEY, USER_KEY } from "@/lib/auth";
 import { adminRequest } from "@/lib/admin";
 import {
@@ -472,10 +471,6 @@ export default function AdminLogsPage() {
     }
     return (
       <>
-        <a className="skip" href="#main">
-          Skip to content
-        </a>
-        <SiteHeader />
         {card}
       </>
     );
@@ -491,16 +486,9 @@ export default function AdminLogsPage() {
 
   return (
     <>
-      <a className="skip" href="#main">
-        Skip to content
-      </a>
-      <SiteHeader />
 
       <main id="main" className="admin-page logs-page">
         <div className="wrap">
-          <a className="btn btn-ghost btn-sm admin-back" href="/admin">
-            <span aria-hidden="true">←</span> Users
-          </a>
 
           <header className="admin-head">
             <div>
