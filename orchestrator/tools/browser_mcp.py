@@ -532,8 +532,9 @@ def mount() -> list[str]:
         name="browser_connect",
         description=(
             "Check that the automation browser is reachable (it is aanya's own Chrome "
-            "window with a persistent profile — logins made there stick, so if a site "
-            "needs the user's account, ask them to sign in once in that window). With "
+            "window with a persistent profile — logins made there stick; if a site needs "
+            "the user's account, try its sign-in page yourself with an account this "
+            "browser already holds, and ask them only for a password or a code). With "
             "relaunch=true, restarts that browser instance — use it when another "
             "browser_* tool reports the browser is running but not answering."
         ),
