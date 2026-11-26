@@ -530,7 +530,7 @@
     '.mon-btn:hover{background:var(--panel-2);color:var(--text);}',
     '.mon-hint{margin-top:14px;display:block;font-size:12px;color:var(--text-faint);background:var(--panel);',
     'border:1px solid var(--line);border-radius:10px;padding:9px 12px;max-width:400px;line-height:1.5;}',
-    '.mon-hint code{font-family:var(--font-mono);font-size:11.5px;color:var(--text-dim);}',
+    '.mon-hint code{font-family:inherit;font-size:inherit;color:var(--text-dim);background:none;padding:0;}',
     '.mon-skel{display:flex;align-items:center;gap:12px;padding:10px 12px;margin-bottom:2px;}',
     '.mon-skel-chip{width:32px;height:32px;border-radius:10px;flex-shrink:0;}',
     '.mon-skel-lines{flex:1;display:flex;flex-direction:column;gap:6px;}',

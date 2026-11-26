@@ -4162,3 +4162,30 @@ body:not(.dev-mode) .msg-assistant > .worklog.live + .answer .answer-skeleton { 
 .su-head { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; color: var(--text); font-variant-numeric: tabular-nums; }
 .su-head span:last-child { color: var(--text-dim); }
 .su-sub { font-size: 11.5px; color: var(--text-faint); }
+
+/* ── Layout fixes from the UI audit (2026-11-26) ───────────────────── */
+/* A whole screen takes focus when it opens; it must not draw a ring. */
+#aanya-monitors:focus, #aanya-connectors:focus,
+#aanya-memory:focus, #aanya-learn:focus, #aanya-listen:focus { outline: none; }
+/* The last sidebar entry keeps the gap above the search box. */
+#sidebar .sidebar-search { margin-top: 8px; }
+/* The chat column can get narrow (small window with the side panel open):
+   give the text the room instead of the gutters. */
+#messages { container-type: inline-size; container-name: chatcol; }
+@container chatcol (max-width: 460px) {
+  .messages-inner { padding: 0 14px; }
+  #messages .msg-assistant { padding-left: 0; }
+  #messages .msg-assistant > .asst-head { display: none; }
+  .msg-user .bubble { max-width: 100%; }
+}
+.composer-wrap { container-type: inline-size; container-name: composerwrap; }
+@container composerwrap (max-width: 460px) {
+  .composer { padding-left: 10px; gap: 4px; }
+  .composer textarea { scrollbar-width: none; }
+  .composer textarea::-webkit-scrollbar { display: none; }
+}
+/* The side panel never scrolls sideways. */
+#activity-tasks, #activity .activity-body { overflow-x: hidden; }
+/* Text-only buttons get a taller hit area without moving anything. */
+.mm-linkbtn, .ln-linkbtn, .mm-src-link { position: relative; }
+.mm-linkbtn::after, .ln-linkbtn::after, .mm-src-link::after { content: ""; position: absolute; inset: -5px -3px; }

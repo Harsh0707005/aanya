@@ -3,12 +3,19 @@
    light/dark theme with the rest of the window, and the same layout as
    Teach aanya (learn.css). */
 
-.mm-nav { padding: 0 8px 8px; flex-shrink: 0; }
+.mm-nav { padding: 0 8px; flex-shrink: 0; }
 .mm-nav-item {
-  display: flex; align-items: center; gap: 8px; width: 100%; height: 36px;
+  position: relative; overflow: hidden;
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; margin-bottom: 1px;
   text-align: left; padding: 0 8px 0 12px; border-radius: 10px; color: var(--text-dim);
   background: transparent; border: 0; font: inherit; cursor: pointer;
 }
+/* The same marker Monitors and Connectors show when open. */
+.mm-nav-item::before {
+  content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0;
+  background: var(--brand); transform: scaleY(0); transition: transform .2s var(--ease);
+}
+.mm-nav-item.is-active::before { transform: scaleY(1); }
 .mm-nav-item:hover { background: var(--hover); color: var(--text); }
 .mm-nav-item.is-active { background: var(--active-row, var(--hover)); color: var(--text); }
 .mm-nav-item:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
@@ -16,7 +23,8 @@
   width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0;
   border: 1.5px solid var(--text-faint, var(--text-dim));
 }
-.mm-nav-label { flex: 1; min-width: 0; }
+.mm-nav-dot { margin: 0 4px; box-sizing: border-box; }
+.mm-nav-label { flex: 1; min-width: 0; font-size: 13px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mm-nav-badge {
   font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; border-radius: 999px; padding: 1px 6px;
   color: var(--text); background: color-mix(in srgb, var(--warn, #e08a5e) 28%, transparent);
@@ -59,6 +67,9 @@
   overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
 }
 .mm-tabs::-webkit-scrollbar { display: none; }
+/* When the tabs scroll, the Map button stays put: the tab before it keeps
+   clear of it instead of sliding half under. */
+.mm-tabs > .mm-tab:nth-last-child(2) { margin-right: 14px; }
 .mm-tab {
   flex-shrink: 0; height: 36px; padding: 0 10px; border: 0; border-bottom: 2px solid transparent;
   background: transparent; color: var(--text-dim); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;

@@ -2,12 +2,19 @@
    (--panel, --text, --text-dim, --line, --hover, --brand…) so it follows the
    light/dark theme with the rest of the window. */
 
-.ln-nav { padding: 0 8px 8px; flex-shrink: 0; }
+.ln-nav { padding: 0 8px; flex-shrink: 0; }
 .ln-nav-item {
-  display: flex; align-items: center; gap: 8px; width: 100%; height: 36px;
+  position: relative; overflow: hidden;
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; margin-bottom: 1px;
   text-align: left; padding: 0 8px 0 12px; border-radius: 10px; color: var(--text-dim);
   background: transparent; border: 0; font: inherit; cursor: pointer;
 }
+/* The same marker Monitors and Connectors show when open. */
+.ln-nav-item::before {
+  content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0;
+  background: var(--brand); transform: scaleY(0); transition: transform .2s var(--ease);
+}
+.ln-nav-item.is-active::before { transform: scaleY(1); }
 .ln-nav-item:hover { background: var(--hover); color: var(--text); }
 .ln-nav-item.is-active { background: var(--active-row, var(--hover)); color: var(--text); }
 .ln-nav-item:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
@@ -15,7 +22,8 @@
   width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
   border: 1.5px solid var(--text-faint, var(--text-dim));
 }
-.ln-nav-label { flex: 1; min-width: 0; }
+.ln-nav-dot { margin: 0 4px; box-sizing: border-box; }
+.ln-nav-label { flex: 1; min-width: 0; font-size: 13px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ln-nav-rec {
   font-size: 10px; font-weight: 700; letter-spacing: 0.06em; color: #fff;
   background: #c93a3f; border-radius: 6px; padding: 1px 6px;

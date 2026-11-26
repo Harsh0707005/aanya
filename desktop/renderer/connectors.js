@@ -253,8 +253,8 @@
 
   var CSS = [
     /* ── sidebar entry ── */
-    '.cx-nav{padding:0 8px 8px;flex-shrink:0;}',
-    '.cx-nav-item{position:relative;display:flex;align-items:center;gap:8px;width:100%;height:36px;',
+    '.cx-nav{padding:0 8px;flex-shrink:0;}',
+    '.cx-nav-item{position:relative;display:flex;align-items:center;gap:8px;width:100%;height:36px;margin-bottom:1px;',
     'text-align:left;padding:0 8px 0 12px;border-radius:10px;overflow:hidden;color:var(--text-dim);}',
     '.cx-nav-item::before{content:"";position:absolute;left:0;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;',
     'background:var(--brand);transform:scaleY(0);transition:transform .2s var(--ease);}',
@@ -398,7 +398,8 @@
     '.cx-app-msg.is-key svg{color:var(--text-faint);}',
 
     /* ── accounts on a card ── */
-    '.cx-accts{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;min-width:0;}',
+    '.cx-accts{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;min-width:0;container-type:inline-size;}',
+    '@container (max-width: 330px){.cx-acct-actions{flex-basis:100%;justify-content:flex-end;}}',
     '.cx-accts.is-single{border:0;}',
     '.cx-acct{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:5px 6px 5px 10px;min-height:34px;min-width:0;}',
     '.cx-accts.is-single .cx-acct{padding:0;}',

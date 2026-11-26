@@ -525,6 +525,8 @@
       if (!el) continue;
       el.title = label;
       el.setAttribute('aria-label', label);
+      // The button shows what a click gives you: a sun while dark, a moon while light.
+      el.innerHTML = theme === 'dark' && Icons.sun ? Icons.sun() : Icons.theme();
       el.removeAttribute('aria-haspopup');
       el.removeAttribute('aria-expanded');
     }
