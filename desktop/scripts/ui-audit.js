@@ -144,7 +144,9 @@ async function main() {
   const health = await L.getJson(`${SERVER}/health`).catch(() => null);
   if (!health) throw new Error(`no aanya server at ${SERVER}`);
   const report = { server: SERVER, runs: [] };
-  const sizes = [{ name: 'wide', width: 1360, height: 860 }, { name: 'small', width: 760, height: 560 }];
+  const sizes = [{ name: 'wide', width: 1360, height: 860 }, { name: 'small', width: 760, height: 560 }]
+    .concat(arg('width', '') ? [{ name: 'custom', width: Number(arg('width')), height: 760 }] : [])
+    .filter((z) => !arg('size', '') || z.name === arg('size'));
   const themes = ['light', 'dark'].filter((t) => !ONLY || t === ONLY);
 
   for (const theme of themes) {

@@ -406,9 +406,14 @@
     'cursor:pointer;text-align:left;transition:background-color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease);}',
     '.cx-accts-toggle:hover{background:var(--hover);border-color:var(--line-strong);}',
     '.cx-accts-toggle:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px;}',
-    '.cx-accts-count{font-weight:550;white-space:nowrap;}',
-    '.cx-accts-view{margin-left:auto;color:var(--text-dim);font-size:12px;}',
-    '.cx-accts-chev{display:grid;place-items:center;color:var(--text-faint);transition:transform var(--dur-fast) var(--ease);}',
+    '.cx-accts-toggle{min-width:0;overflow:hidden;}',
+    '.cx-accts-count{font-weight:550;white-space:nowrap;flex-shrink:0;}',
+    // The status gives way first: it shortens with an ellipsis before anything is pushed out.
+    '.cx-accts-toggle .cx-pill{flex:0 1 auto;align-self:center;min-width:0;white-space:nowrap;overflow:hidden;}',
+    '.cx-accts-toggle .cx-pill .cx-dot{flex-shrink:0;}',
+    '.cx-accts-status{min-width:0;overflow:hidden;text-overflow:ellipsis;}',
+    '.cx-accts-view{margin-left:auto;padding-left:4px;flex:0 1000 auto;min-width:0;overflow:hidden;white-space:nowrap;color:var(--text-dim);font-size:12px;}',
+    '.cx-accts-chev{display:grid;place-items:center;flex-shrink:0;color:var(--text-faint);transition:transform var(--dur-fast) var(--ease);}',
     '.cx-accts-chev.is-open{transform:rotate(180deg);}',
     '.cx-accts-pop{position:absolute;left:-1px;right:-1px;top:calc(100% - 10px);z-index:6;display:flex;flex-direction:column;gap:10px;',
     'padding:6px 14px 14px;border:1px solid var(--line-strong);border-top:0;border-radius:0 0 var(--r-lg) var(--r-lg);',
@@ -955,8 +960,8 @@
     var open = accountsOpen(app, f);
     var n = accounts.length;
     var pill = bad
-      ? '<span class="cx-pill is-sm is-partial"><span class="cx-dot"></span>' + (bad === n && n === 1 ? 'Needs reconnecting' : bad + ' need' + (bad === 1 ? 's' : '') + ' reconnecting') + '</span>'
-      : '<span class="cx-pill is-sm is-connected"><span class="cx-dot"></span>Connected</span>';
+      ? '<span class="cx-pill is-sm is-partial" title="' + (bad === n && n === 1 ? 'Needs reconnecting' : bad + ' of ' + n + ' need reconnecting') + '"><span class="cx-dot"></span><span class="cx-accts-status">' + (bad === n && n === 1 ? 'Reconnect' : bad + ' to reconnect') + '</span></span>'
+      : '<span class="cx-pill is-sm is-connected"><span class="cx-dot"></span><span class="cx-accts-status">Connected</span></span>';
     return '<button type="button" class="cx-accts-toggle" data-cx-app="' + escapeHtml(app.slug) + '" data-cx-app-act="toggle-accts" ' +
       'aria-expanded="' + (open ? 'true' : 'false') + '">' +
       '<span class="cx-accts-count">' + n + (n === 1 ? ' account' : ' accounts') + '</span>' + pill +
