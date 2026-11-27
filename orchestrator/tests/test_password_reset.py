@@ -381,32 +381,37 @@ def test_the_early_access_email_for_someone_on_more_than_one_system():
 
 
 @requires_db
-def test_the_operator_is_told_when_an_invited_person_sets_a_password(env, monkeypatch):
+def test_the_operator_is_told_whenever_anyone_sets_or_resets_a_password(env, monkeypatch):
     c, sent, made = env
     monkeypatch.setenv("AANYA_ONBOARDING_NOTIFY_TO", "operator@example.com")
     email, uid = _active_user(c, made)
-    token = auth_store.create_password_token(uid, "welcome")
-    assert c.post("/auth/password/reset", json={"token": token, "password": "brand-new-pass-9"}).status_code == 200
-    events = [x for x in sent if x[0] == "admin.invitee_password_set"]
-    assert len(events) == 1
-    assert events[0][1]["to"] == "operator@example.com" and events[0][1]["user"]["email"] == email
+    for purpose, welcome in (("welcome", True), ("reset", False)):
+        token = auth_store.create_password_token(uid, purpose)
+        pw = f"brand-new-pass-{purpose}-9"
+        assert c.post("/auth/password/reset", json={"token": token, "password": pw}).status_code == 200
+        event, kw = [x for x in sent if x[0] == "admin.password_set"][-1]
+        assert kw["to"] == "operator@example.com" and kw["user"]["email"] == email
+        assert kw["welcome"] is welcome
+    assert len([x for x in sent if x[0] == "admin.password_set"]) == 2
+    # The person still gets their own notice each time.
+    assert len([x for x in sent if x[0] == "user.password_set"]) == 2
 
 
 @requires_db
-def test_an_ordinary_forgotten_password_does_not_alert_the_operator(env):
+def test_the_operator_is_not_told_about_a_failed_attempt(env):
     c, sent, made = env
-    email, uid = _active_user(c, made)
-    token = auth_store.create_password_token(uid, "reset")
-    assert c.post("/auth/password/reset", json={"token": token, "password": "brand-new-pass-9"}).status_code == 200
-    assert not [x for x in sent if x[0] == "admin.invitee_password_set"]
-    assert [x for x in sent if x[0] == "user.password_set"], "the person still gets their own notice"
+    r = c.post("/auth/password/reset", json={"token": "z" * 40, "password": "brand-new-pass-9"})
+    assert r.status_code == 400
+    assert not [x for x in sent if x[0] == "admin.password_set"]
 
 
 def test_the_operator_alert_follows_the_house_copy_rules():
-    subject, html, text = notify._render_invitee_set({"email": "r@example.com", "display_name": "Ricardo"})
+    user = {"email": "r@example.com", "display_name": "Ricardo"}
     style = re.compile(r'\sstyle="[^"]*"', re.I)
-    assert subject == "Ricardo set their password"
-    for part in (subject, style.sub("", html), text):
-        assert "—" not in part and ";" not in part
-    assert "r@example.com" in text
-    assert notify._render_invitee_set({"email": "a@b.test", "display_name": ""})[0] == "a@b.test set their password"
+    for welcome, subject_expected in ((True, "Ricardo set their password"), (False, "Ricardo reset their password")):
+        subject, html, text = notify._render_password_set_admin(user, welcome)
+        assert subject == subject_expected
+        for part in (subject, style.sub("", html), text):
+            assert "—" not in part and ";" not in part
+        assert "r@example.com" in text
+    assert notify._render_password_set_admin({"email": "a@b.test", "display_name": ""})[0] == "a@b.test reset their password"

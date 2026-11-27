@@ -59,7 +59,7 @@ def site_url() -> str:
 
 
 def operator_address() -> str:
-    """Who is told when an invited person sets their password."""
+    """Who is told whenever anybody sets or resets a password."""
     return (os.environ.get("AANYA_ONBOARDING_NOTIFY_TO")
             or os.environ.get("AANYA_WAITLIST_NOTIFY_TO")
             or "owner@example.com").strip()
@@ -273,12 +273,12 @@ def reset(payload: ResetRequest, request: Request, response: Response):
         user={"email": done["email"], "display_name": done["display_name"]},
         welcome=(done["purpose"] == "welcome"),
     )
-    if done["purpose"] == "welcome":
-        # Somebody we invited opened the email and set a password: they are
-        # getting started. A normal "forgot password" is not worth a message.
-        notify.emit(
-            "admin.invitee_password_set",
-            user={"email": done["email"], "display_name": done["display_name"]},
-            to=operator_address(),
-        )
+    # Every set or reset is reported to the operator, so they can see who has
+    # opened an invitation and who has had to recover an account.
+    notify.emit(
+        "admin.password_set",
+        user={"email": done["email"], "display_name": done["display_name"]},
+        welcome=(done["purpose"] == "welcome"),
+        to=operator_address(),
+    )
     return {"ok": True, "message": "Your password is set. You can sign in now."}
