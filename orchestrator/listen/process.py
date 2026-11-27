@@ -365,6 +365,91 @@ def clean_lines(rows: list[dict], prompt: str = "") -> list[dict]:
     return out
 
 
+_REF_WAIT_S = 25.0          # how long a microphone piece waits for the computer's sound to arrive
+_REF_LEAD_S = 0.7           # the reference is read this much before and after the piece
+_NO_SYSTEM: dict[int, float] = {}  # session -> when it was found to have no computer-sound track
+_NO_SYSTEM_FOR_S = 300.0
+_CLEAN_SUFFIX = ".clean.wav"
+
+
+def _system_reference(session_id: int, start_ms: int, duration_ms: int, wait: bool):
+    """The computer's own sound for the stretch a microphone piece covers
+    (plus a little either side) as 16 kHz samples, and the number of samples
+    before the piece's start. None when there is no such track. With ``wait``
+    the call holds, up to _REF_WAIT_S, for pieces still on their way."""
+    import numpy as np
+
+    if time.monotonic() - _NO_SYSTEM.get(session_id, -1e9) < _NO_SYSTEM_FOR_S:
+        return None
+    lead = int(_REF_LEAD_S * 1000)
+    want_from, want_to = start_ms - lead, start_ms + duration_ms + lead
+    deadline = time.monotonic() + (_REF_WAIT_S if wait else 0.0)
+    while True:
+        segs = [g for g in store.segments(session_id) if g["source"] == "system"]
+        covered = max((g["start_ms"] + g["duration_ms"] for g in segs), default=0)
+        if segs and covered >= want_to - 1000:
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    if not segs:
+        if wait:
+            _NO_SYSTEM[session_id] = time.monotonic()
+        return None
+    d = store.session_dir(session_id)
+    n = int((want_to - want_from) / 1000 * _SR)
+    buf = np.zeros(n, dtype=np.float32)
+    found = False
+    for g in segs:
+        if g["silent"] or not g["file"] or g["start_ms"] + g["duration_ms"] < want_from or g["start_ms"] > want_to:
+            continue
+        f = d / g["file"]
+        if not f.is_file():
+            continue
+        x = _decode(f)
+        if x is None:
+            continue
+        at = int((g["start_ms"] - want_from) / 1000 * _SR)
+        a, b = max(0, at), min(n, at + len(x))
+        if b > a:
+            buf[a:b] = x[a - at:b - at]
+            found = True
+    if not found:
+        return None
+    return buf, int(lead / 1000 * _SR)
+
+
+def _echo_free(seg: dict, path: Path, wait: bool = True) -> Path | None:
+    """For a microphone piece: a copy with the computer's sound taken out, or
+    None when the microphone did not hear any (a headset) or it cannot be done."""
+    if seg["source"] != "mic" or not _ffmpeg():
+        return None
+    out = path.with_name(path.name + _CLEAN_SUFFIX)
+    if out.is_file():
+        return out
+    try:
+        from . import echo
+
+        ref = _system_reference(seg["session_id"], int(seg["start_ms"]), int(seg["duration_ms"]), wait)
+        mic = _decode(path)
+        if ref is None or mic is None:
+            return None
+        cleaned, gain = echo.cancel(mic, ref[0], lead=ref[1])
+        if gain <= 0:
+            return None
+        import wave
+
+        with wave.open(str(out), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(_SR)
+            w.writeframes(cleaned.tobytes())
+        return out
+    except Exception as exc:  # noqa: BLE001
+        print(f"[listen] warning: echo removal skipped: {exc}", file=sys.stderr)
+        return None
+
+
 def _transcribe_segment(segment_id: int) -> None:
     seg = store.segment(segment_id)
     if seg is None or seg["status"] != "pending":
@@ -372,7 +457,8 @@ def _transcribe_segment(segment_id: int) -> None:
     path = store.session_dir(seg["session_id"]) / seg["file"]
     try:
         prompt = _hint(seg["session_id"], seg["source"])
-        raw = clean_lines(transcribe_file(path, prompt=prompt), prompt)
+        heard = _echo_free(seg, path) or path
+        raw = clean_lines(transcribe_file(heard, prompt=prompt), prompt)
     except Exception as exc:  # noqa: BLE001
         print(f"[listen] warning: piece {segment_id} not transcribed: {exc}", file=sys.stderr)
         store.finish_segment(segment_id, status="failed", error=str(exc))
@@ -728,35 +814,48 @@ def join_audio(session_id: int) -> bool:
         # Already joined: these pieces were cut FROM the recording (a redo).
         shutil.rmtree(d / _REDO_DIR, ignore_errors=True)
         return True
-    tracks = []
-    for source in store.SOURCES:
-        files = [d / s["file"] for s in sorted(store.segments(session_id), key=lambda s: s["seq"])
-                 if s["source"] == source and s["file"] and (d / s["file"]).is_file()]
-        if not files:
+    # Every piece goes in at the moment it was recorded, not straight after the
+    # one before it: the two tracks are cut at different pauses, so laying
+    # each track end to end made them drift apart (and with speakers the
+    # room's echo then sounded doubled and out of step).
+    inputs: list[tuple[Path, int]] = []
+    pieces: list[Path] = []
+    for g in sorted(store.segments(session_id), key=lambda s: (s["start_ms"], s["source"])):
+        f = d / g["file"] if g["file"] else None
+        if not f or not f.is_file():
             continue
-        lst = d / f"{source}.txt"
-        lst.write_text("".join(f"file '{f.name}'\n" for f in files))
-        tracks.append((lst, files))
-    if not tracks:
+        pieces.append(f)
+        heard = f
+        if g["source"] == "mic":
+            clean = f.with_name(f.name + _CLEAN_SUFFIX)
+            if clean.is_file():
+                heard = clean
+        inputs.append((heard, max(0, int(g["start_ms"]))))
+    if not inputs:
         return False
     out = d / store.RECORDING
     cmd = [ff, "-y", "-loglevel", "error"]
-    for lst, _ in tracks:
-        cmd += ["-f", "concat", "-safe", "0", "-i", str(lst)]
-    if len(tracks) > 1:
-        cmd += ["-filter_complex", f"amix=inputs={len(tracks)}:duration=longest:normalize=0"]
-    cmd += ["-ac", "1", "-c:a", "libopus", "-b:a", "32k", str(out)]
+    chains = []
+    for i, (f, at) in enumerate(inputs):
+        cmd += ["-i", str(f)]
+        chains.append(f"[{i}:a]aformat=channel_layouts=mono,aresample=48000,adelay={at}:all=1[a{i}]")
+    chains.append("".join(f"[a{i}]" for i in range(len(inputs)))
+                  + f"amix=inputs={len(inputs)}:duration=longest:normalize=0[mixed]")
+    script = d / "join.filter"
+    script.write_text(";\n".join(chains))
+    cmd += ["-filter_complex_script", str(script), "-map", "[mixed]", "-ac", "1",
+            "-c:a", "libopus", "-b:a", "32k", str(out)]
     try:
         ok = subprocess.run(cmd, cwd=str(d), capture_output=True, timeout=1800).returncode == 0
     except Exception as exc:  # noqa: BLE001
         print(f"[listen] warning: joining audio failed: {exc}", file=sys.stderr)
         ok = False
+    script.unlink(missing_ok=True)
     ok = ok and out.is_file() and out.stat().st_size > 0
-    for lst, files in tracks:
-        lst.unlink(missing_ok=True)
+    for f in pieces:
+        f.with_name(f.name + _CLEAN_SUFFIX).unlink(missing_ok=True)
         if ok:
-            for f in files:
-                f.unlink(missing_ok=True)
+            f.unlink(missing_ok=True)
     if not ok:
         out.unlink(missing_ok=True)
     return ok
