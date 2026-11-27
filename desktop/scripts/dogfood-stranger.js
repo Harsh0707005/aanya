@@ -495,7 +495,6 @@ async function surfaces(cdp) {
     device: (document.querySelector('#set-device-line') || {}).innerText,
     deviceHidden: document.querySelector('#set-device-line').hidden,
     voiceHint: (document.querySelector('#set-voice-notch-hint') || {}).innerText,
-    whatsapp: !document.querySelector('#set-whatsapp').hidden,
   }));
   report.steps.push({ step: 'surface:settings', ...set });
   await screenshot(cdp, 'surface-settings');

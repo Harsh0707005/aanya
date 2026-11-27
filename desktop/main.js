@@ -18,6 +18,7 @@ const {
   nativeImage,
 } = require('electron');
 const path = require('path');
+const { deviceWord } = require('./lib/device-word');
 const os = require('os');
 const fs = require('fs');
 
@@ -479,7 +480,7 @@ function onMicDenied(info) {
     type: 'warning',
     message: 'aanya needs your microphone to hear you',
     detail: restricted
-      ? 'Voice is on, but this Mac does not allow aanya to use the microphone (it may be managed by your organization or Screen Time).'
+      ? `Voice is on, but this ${deviceWord()} does not allow aanya to use the microphone (it may be managed by your organization or Screen Time).`
       : 'Voice is on, but the microphone is turned off for aanya. Click Open Settings, turn on aanya in the list, then come back. aanya will start listening by itself.',
     buttons: restricted ? ['OK'] : ['Open Settings', 'Not Now'],
     defaultId: 0,
@@ -1878,7 +1879,11 @@ function registerIpc() {
 
   ipcMain.handle('permissions:openSettings', async (_e, payload) => {
     const pane = payload && payload.pane === 'screen' ? 'screen' : 'microphone';
-    const url = pane === 'screen' ? SCREEN_SETTINGS_URL : MIC_SETTINGS_URL;
+    // Each system has its own settings page; Linux has no common one.
+    const url = process.platform === 'win32'
+      ? (pane === 'screen' ? 'ms-settings:privacy-broadfilesystemaccess' : 'ms-settings:privacy-microphone')
+      : process.platform === 'darwin' ? (pane === 'screen' ? SCREEN_SETTINGS_URL : MIC_SETTINGS_URL) : null;
+    if (!url) return { ok: false, reason: 'not available on this system' };
     try { await shell.openExternal(url); return { ok: true }; } catch (err) {
       return { ok: false, reason: (err && err.message) || 'failed' };
     }
@@ -2121,7 +2126,7 @@ async function confirmDeepLinkSignIn(current, newUser) {
     detail: (switching ? `You're signed in as ${now}. ` : '')
       + 'A link asked to sign this app in to that account. Only continue if you '
       + 'just signed in on the aanya website yourself. That account would be '
-      + 'able to use aanya on this Mac.',
+      + `able to use aanya on this ${deviceWord()}.`,
     buttons: ['Cancel', switching ? 'Switch Account' : 'Sign In'],
     defaultId: 0,
     cancelId: 0,

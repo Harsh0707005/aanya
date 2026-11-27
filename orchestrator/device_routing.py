@@ -824,6 +824,18 @@ def device_prompt_block(user_id=None) -> str:
             still_out = ["mac_notification", *[t for t in still_out if t != "mac_notification"]]
         out_s = ", ".join(still_out) if still_out else "(none)"
         win_note = ""
+        # Tool messages and these notes say "Mac" as shorthand for the person's own
+        # computer; to someone on Windows or Linux that reads as a mistake.
+        _plats = [(d.platform or "").strip().lower() for d in live if (d.platform or "").strip()]
+        if _plats and not any(p.startswith(("mac", "darwin")) for p in _plats):
+            _on_win = any(p.startswith("win") for p in _plats)
+            win_note += (
+                " NAMING: this person is not on a Mac. Wherever a tool message or these "
+                "notes say \"Mac\", they mean their own computer: say \"your "
+                + ("PC" if _on_win else "computer")
+                + "\" to them, never \"your Mac\", and give Windows/Linux shortcuts "
+                "(Ctrl, not Cmd), folders and apps."
+            )
         if any((d.platform or "").strip().lower().startswith("linux") for d in live):
             win_note += (
                 " LINUX DEVICE NOTES: run_shell/terminal there run /bin/sh (bash is "

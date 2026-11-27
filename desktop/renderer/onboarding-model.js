@@ -10,6 +10,9 @@
 (function (root) {
   'use strict';
 
+  // "Mac", "PC" or "computer" for the person's own machine.
+  var DEVICE = (root.AanyaDevice && root.AanyaDevice.word) || 'Mac';
+
   // The steps, in order. `id` is what the rail, the state and the tests use.
   var STEPS = [
     { id: 'welcome', label: 'Welcome' },
@@ -49,7 +52,7 @@
       prompts: [
         { text: 'What’s open and assigned to me on GitHub?', needs: 'github' },
         { text: 'List my active Linear issues by priority', needs: 'linear' },
-        { text: 'Set up a new project folder on my Mac with a git repo and a README' },
+        { text: 'Set up a new project folder on my ' + DEVICE + ' with a git repo and a README' },
       ],
     },
     {
@@ -80,7 +83,7 @@
       ],
     },
     {
-      id: 'mac', label: 'Running my Mac', sub: 'Files, apps, settings, cleanup',
+      id: 'mac', label: 'Running my ' + DEVICE, sub: 'Files, apps, settings, cleanup',
       icon: 'folder', apps: [],
       prompts: [
         { text: 'What’s taking up the most space in my Downloads folder?' },
@@ -208,7 +211,7 @@
   var PERMISSION_LABELS = {
     granted: 'Allowed',
     denied: 'Turned off for aanya',
-    restricted: 'Not allowed on this Mac',
+    restricted: 'Not allowed on this ' + DEVICE,
     'not-determined': 'Not asked yet',
     unknown: 'Unknown',
   };

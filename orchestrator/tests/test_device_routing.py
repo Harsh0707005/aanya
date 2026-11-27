@@ -544,3 +544,22 @@ def test_device_prompt_block_adds_linux_notes(monkeypatch):
     global_registry.unregister(USER, "linux-1")
     global_registry.register(USER, "mac-9", 0, "A Mac", transport="ws", capabilities=["run_shell"], platform="darwin")
     assert "LINUX DEVICE NOTES" not in device_routing.device_prompt_block(USER)
+
+
+def test_device_prompt_block_says_not_to_call_a_pc_a_mac(monkeypatch):
+    """Tool messages say "Mac" for the person's own computer; someone on Windows
+    or Linux is told to be called "your PC" / "your computer" instead."""
+    monkeypatch.setenv("AANYA_BRAIN_REMOTE", "1")
+    global_registry.register(USER, "win-7", 0, "Work laptop", transport="ws",
+                             capabilities=["run_shell", "terminal"], platform="Windows 11")
+    block = device_routing.device_prompt_block(USER)
+    assert 'say "your PC"' in block and 'never "your Mac"' in block
+    global_registry.unregister(USER, "win-7")
+    global_registry.register(USER, "lin-7", 0, "Box", transport="ws",
+                             capabilities=["run_shell"], platform="linux")
+    assert 'say "your computer"' in device_routing.device_prompt_block(USER)
+    global_registry.unregister(USER, "lin-7")
+    global_registry.register(USER, "mac-7", 0, "A Mac", transport="ws",
+                             capabilities=["run_shell"], platform="darwin")
+    assert "NAMING" not in device_routing.device_prompt_block(USER)
+    global_registry.unregister(USER, "mac-7")

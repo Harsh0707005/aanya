@@ -21,6 +21,7 @@
  * drive this with stand-ins.
  */
 
+const { deviceWord } = require('./device-word');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -46,7 +47,7 @@ function trackNotes({ mic, system, micError, systemError }, platform) {
   const out = [];
   if (!system) {
     if (systemError === 'permission') {
-      out.push({ key: 'screen_recording', text: 'aanya can hear only your microphone. To hear the other side of calls and anything playing on this Mac, turn on aanya under Screen & System Audio Recording in System Settings, then start again.' });
+      out.push({ key: 'screen_recording', text: `aanya can hear only your microphone. To hear the other side of calls and anything playing on this ${deviceWord()}, turn on aanya under Screen & System Audio Recording in System Settings, then start again.` });
     } else if (platform === 'linux') {
       out.push({ key: 'system', text: 'aanya can hear only your microphone: this computer does not offer its own sound as an input.' });
     } else {

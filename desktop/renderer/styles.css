@@ -2272,10 +2272,6 @@ code.md-path::after {
 .modal .row { display: flex; gap: 8px; align-items: center; }
 /* A hidden setting stays hidden: the rules here would otherwise show it again. */
 .modal [hidden] { display: none !important; }
-.set-whatsapp { margin-top: 4px; }
-.set-wa-row { margin-top: 2px; }
-.set-wa-row input[type="tel"] { flex: 1 1 auto; min-width: 0; }
-.set-wa-row .ghost-btn { flex: 0 0 auto; }
 .stepper-btn {
   width: 32px;
   height: 32px;

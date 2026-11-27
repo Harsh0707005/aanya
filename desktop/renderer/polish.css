@@ -90,8 +90,6 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
 .modal-settings .set-row .seg { width: 168px; }
 .modal-settings .set-row .seg button { height: 28px; padding: 0 10px; font-size: 12.5px; }
 .modal-settings .stepper-btn { width: 28px; height: 28px; }
-.modal-settings .set-whatsapp { margin-top: 0; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 12px; background: var(--panel); }
-.modal-settings .set-whatsapp .hint { margin: 2px 0 8px; }
 /* A narrow window: the sections become a row of tabs above the content. */
 @media (max-width: 620px) {
   .set-layout { flex-direction: column; }

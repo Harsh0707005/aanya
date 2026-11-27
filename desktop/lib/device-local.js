@@ -17,6 +17,7 @@
  * never logged here.
  */
 
+const { deviceWord } = require('./device-word');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -30,7 +31,7 @@ const STDERR_CAP = 64 * 1024;
 const MODULE_FILE = path.join('orchestrator', 'local_tool_exec.py');
 
 const REPO_ERROR =
-  'error: cannot locate the aanya repo on this Mac (set AANYA_LOCAL_REPO)';
+  `error: cannot locate the aanya repo on this ${deviceWord()} (set AANYA_LOCAL_REPO)`;
 
 /**
  * Repo root, in order: env AANYA_LOCAL_REPO; else two levels up from
@@ -154,7 +155,7 @@ function createLocalTools(opts = {}) {
       }
       child.on('error', (err) => {
         done(failed(err && err.code === 'ENOENT'
-          ? `${python} was not found on this Mac`
+          ? `${python} was not found on this ${deviceWord()}`
           : `could not start ${python}: ${(err && err.message) || err}`));
       });
       child.on('close', (code) => {

@@ -25,6 +25,7 @@
  * throw. Nothing here is logged (a coding run can touch private source).
  */
 
+const { deviceWord } = require('./device-word');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -122,7 +123,7 @@ function resolveWorkspace(ws, { homedir = os.homedir(), existsSync = fs.existsSy
   if (w.startsWith('~/')) w = path.join(homedir, w.slice(2));
   if (/[`$]/.test(w)) return { dir: homedir }; // leftover $(...) / $VAR / backtick → "this machine"
   if (!existsSync(w)) {
-    return { error: `error: workspace '${w}' does not exist on this Mac — nothing was run.` };
+    return { error: `error: workspace '${w}' does not exist on this ${deviceWord()} — nothing was run.` };
   }
   return { dir: w };
 }
