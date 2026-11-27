@@ -638,6 +638,24 @@ def _render_early_access(user: dict, set_url: str, platform: str) -> tuple[str, 
     return subject, _wrap_html(subject, body), text
 
 
+def _render_invitee_set(user: dict) -> tuple[str, str, str]:
+    """Tell the operator that someone they invited has set their password."""
+    email = _user_email(user)
+    name = _safe_display_name(user) or email or "someone"
+    name_clean = re.sub(r"[\r\n]+", " ", name).strip()
+    subject = f"{name_clean} set their password"
+    detail = (
+        f"{name_clean} ({email}) just set their password from the invitation, "
+        "so they opened the email and are getting started."
+    )
+    body = (
+        _p(html_lib.escape(detail, quote=False))
+        + _cta_button("https://doitaanya.com/admin/", "see the accounts")
+    )
+    text = f"{detail}\n\nhttps://doitaanya.com/admin/"
+    return subject, _wrap_html(subject, body), text
+
+
 def _render_download_link(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
     name_html = html_lib.escape(name, quote=False)
@@ -869,6 +887,12 @@ def send_early_access(user: dict, set_url: str, platform: str = "mac",
     return send_email(target, subject, html, text=text, account_name=account_name, bcc=bcc)
 
 
+def send_invitee_set(user: dict, to: str, account_name: str | None = None) -> dict:
+    """Tell the operator an invitee set their password. Never raises."""
+    subject, html, text = _render_invitee_set(user if isinstance(user, dict) else {})
+    return send_email(to, subject, html, text=text, account_name=account_name)
+
+
 def send_download_link(
     user_or_email: dict | str,
     account_name: str | None = None,
@@ -1022,6 +1046,10 @@ def _handler_password_set(*, user: dict, welcome: bool = False,
     return send_password_set(user, welcome=welcome, account_name=account_name)
 
 
+def _handler_invitee_set(*, user: dict, to: str, account_name: str | None = None, **_kw) -> dict:
+    return send_invitee_set(user, to, account_name=account_name)
+
+
 def _handler_declined(*, user: dict, account_name: str | None = None, **_kw) -> dict:
     return send_declined(user, account_name=account_name)
 
@@ -1048,6 +1076,7 @@ EVENTS: dict[str, Callable[..., dict]] = {
     "user.declined": _handler_declined,
     "user.password_reset_requested": _handler_password_reset_requested,
     "user.password_set": _handler_password_set,
+    "admin.invitee_password_set": _handler_invitee_set,
     "desktop.download_requested": _handler_download,
     "desktop.version_released": _handler_version_released,
 }

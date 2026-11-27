@@ -378,3 +378,35 @@ def test_the_early_access_email_for_someone_on_more_than_one_system():
     assert "macOS shows a warning" in text and "More info, then Run anyway" in text
     assert ";" not in text and "—" not in text
     assert ">Download aanya</a>" in html
+
+
+@requires_db
+def test_the_operator_is_told_when_an_invited_person_sets_a_password(env, monkeypatch):
+    c, sent, made = env
+    monkeypatch.setenv("AANYA_ONBOARDING_NOTIFY_TO", "operator@example.com")
+    email, uid = _active_user(c, made)
+    token = auth_store.create_password_token(uid, "welcome")
+    assert c.post("/auth/password/reset", json={"token": token, "password": "brand-new-pass-9"}).status_code == 200
+    events = [x for x in sent if x[0] == "admin.invitee_password_set"]
+    assert len(events) == 1
+    assert events[0][1]["to"] == "operator@example.com" and events[0][1]["user"]["email"] == email
+
+
+@requires_db
+def test_an_ordinary_forgotten_password_does_not_alert_the_operator(env):
+    c, sent, made = env
+    email, uid = _active_user(c, made)
+    token = auth_store.create_password_token(uid, "reset")
+    assert c.post("/auth/password/reset", json={"token": token, "password": "brand-new-pass-9"}).status_code == 200
+    assert not [x for x in sent if x[0] == "admin.invitee_password_set"]
+    assert [x for x in sent if x[0] == "user.password_set"], "the person still gets their own notice"
+
+
+def test_the_operator_alert_follows_the_house_copy_rules():
+    subject, html, text = notify._render_invitee_set({"email": "r@example.com", "display_name": "Ricardo"})
+    style = re.compile(r'\sstyle="[^"]*"', re.I)
+    assert subject == "Ricardo set their password"
+    for part in (subject, style.sub("", html), text):
+        assert "—" not in part and ";" not in part
+    assert "r@example.com" in text
+    assert notify._render_invitee_set({"email": "a@b.test", "display_name": ""})[0] == "a@b.test set their password"

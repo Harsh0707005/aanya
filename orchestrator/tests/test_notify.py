@@ -506,6 +506,7 @@ def test_event_names_exact():
         "user.declined",
         "user.password_reset_requested",
         "user.password_set",
+        "admin.invitee_password_set",
         "desktop.download_requested",
         "desktop.version_released",
     }

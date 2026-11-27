@@ -58,6 +58,13 @@ def site_url() -> str:
     return (os.environ.get("AANYA_SITE_URL") or "https://doitaanya.com").rstrip("/")
 
 
+def operator_address() -> str:
+    """Who is told when an invited person sets their password."""
+    return (os.environ.get("AANYA_ONBOARDING_NOTIFY_TO")
+            or os.environ.get("AANYA_WAITLIST_NOTIFY_TO")
+            or "owner@example.com").strip()
+
+
 def link_for(raw_token: str) -> str:
     """The link that goes in the email. The token is in the fragment on purpose."""
     return f"{site_url()}/reset-password#t={raw_token}"
@@ -266,4 +273,12 @@ def reset(payload: ResetRequest, request: Request, response: Response):
         user={"email": done["email"], "display_name": done["display_name"]},
         welcome=(done["purpose"] == "welcome"),
     )
+    if done["purpose"] == "welcome":
+        # Somebody we invited opened the email and set a password: they are
+        # getting started. A normal "forgot password" is not worth a message.
+        notify.emit(
+            "admin.invitee_password_set",
+            user={"email": done["email"], "display_name": done["display_name"]},
+            to=operator_address(),
+        )
     return {"ok": True, "message": "Your password is set. You can sign in now."}
