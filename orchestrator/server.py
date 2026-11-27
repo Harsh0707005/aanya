@@ -1802,6 +1802,12 @@ async def whatsapp_webhook_verify(request: Request) -> PlainTextResponse:
     return PlainTextResponse(content=echoed)
 
 
+def _wa_production() -> bool:
+    from . import deployment
+
+    return deployment.is_production()
+
+
 @app.post("/webhook/whatsapp")
 async def whatsapp_webhook(request: Request) -> dict:
     """Meta WhatsApp Cloud API inbound webhook. No bearer token.
@@ -1818,6 +1824,12 @@ async def whatsapp_webhook(request: Request) -> dict:
         )
     body = await request.body()
     app_secret = os.environ.get("WHATSAPP_APP_SECRET", "").strip()
+    if not app_secret and _wa_production():
+        # Without the secret anyone could post fake messages. Refuse.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="server misconfigured: WHATSAPP_APP_SECRET is not set",
+        )
     if app_secret:
         sig = request.headers.get("x-hub-signature-256", "")
         if not verify_signature(body, sig, app_secret):

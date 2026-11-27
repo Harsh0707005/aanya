@@ -96,12 +96,13 @@ def _resolve(raw: str, root: Path) -> Path | None:
 
 
 def _gather_url(url: str) -> dict:
-    import urllib.request
+    from .. import net_guard
 
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "aanya-learn/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 (user-named URL)
-            raw = resp.read(_MAX_FILE_CHARS * 4).decode("utf-8", "replace")
+        # A user-named address: ordinary people on the shared server can't point
+        # this at the server's own network.
+        raw = net_guard.fetch_text(url, timeout=15, max_bytes=_MAX_FILE_CHARS * 4,
+                                   headers={"User-Agent": "aanya-learn/1.0"})
         text = re.sub(r"<[^>]+>", " ", raw)  # crude de-HTML
         text = re.sub(r"\s+", " ", text).strip()[:_MAX_FILE_CHARS]
         return {"raw": url, "kind": "url", "ok": True, "content": text}

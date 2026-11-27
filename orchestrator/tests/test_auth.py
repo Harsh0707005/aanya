@@ -446,17 +446,22 @@ def test_signup_lockout_is_per_ip_and_distinct_from_login_lockout(client, create
 
 @requires_db
 def test_default_off_login_never_locks_out(client, monkeypatch):
-    """Lockout is opt-in (AANYA_AUTH_LOCKOUT): with it unset, wrong-password
-    logins are a plain 401 forever — no 429, no Retry-After, nothing recorded."""
+    """The opt-in lockout (AANYA_AUTH_LOCKOUT) stays off by default, so it
+    records nothing. A separate always-on floor limits guessing: after 10 wrong
+    passwords for one email in 15 minutes the answer is 429."""
+    from orchestrator import password_reset
+
+    password_reset.reset_limits()
     monkeypatch.delenv("AANYA_AUTH_LOCKOUT", raising=False)
     c, srv = client
     email = _fresh_email("nolock")
-    for _ in range(srv._MAX_AUTH_FAILURES * 3):
+    for _ in range(10):
         r = c.post("/auth/login", json={"email": email, "password": "wrongwrong"}, headers=_ip(30))
         assert r.status_code == 401
-        assert "Retry-After" not in r.headers
+    r = c.post("/auth/login", json={"email": email, "password": "wrongwrong"}, headers=_ip(30))
+    assert r.status_code == 429 and "Retry-After" in r.headers
     assert not srv._locked_until
-    assert not srv._auth_failures
+    password_reset.reset_limits()
 
 
 # ---------------------------------------------------------------------

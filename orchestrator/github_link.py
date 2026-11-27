@@ -49,6 +49,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import secrets
@@ -359,22 +360,37 @@ main{{max-width:28rem;padding:2rem;text-align:center}}h1{{font-size:1.25rem;marg
 <body><main><h1>{title}</h1><p>{text}</p></main></body></html>"""
 
 
+def _page(title: str, text: str, status_code: int = 200) -> HTMLResponse:
+    """The little result page. Everything put into it is escaped, because some
+    of it comes straight from the address the browser was sent to, and it
+    carries a policy that forbids scripts outright."""
+    return HTMLResponse(
+        _PAGE.format(title=html.escape(str(title), quote=True), text=html.escape(str(text), quote=True)),
+        status_code=status_code,
+        headers={
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
 @router.get("/github/callback", response_class=HTMLResponse)
 def github_callback(request: Request, code: str | None = Query(default=None), state: str | None = Query(default=None),
                     error: str | None = Query(default=None), error_description: str | None = Query(default=None)):
     if not configured():
-        return HTMLResponse(_PAGE.format(title="Not set up", text="GitHub access is not configured on this aanya."), status_code=503)
+        return _page("Not set up", "GitHub access is not configured on this aanya.", 503)
     uid = read_state(state or "")
     if uid is None:
-        return HTMLResponse(_PAGE.format(title="That link has expired", text="Ask aanya to connect GitHub again."), status_code=400)
+        return _page("That link has expired", "Ask aanya to connect GitHub again.", 400)
     if error or not code:
-        return HTMLResponse(_PAGE.format(title="GitHub was not connected",
-                                         text=error_description or error or "No authorization code came back."), status_code=400)
+        return _page("GitHub was not connected",
+                     (error_description or error or "No authorization code came back.")[:300], 400)
     try:
         tok = _exchange_code(code, request)
         user_login, mail = _whoami(tok)
         store(uid, tok, user_login, mail)
     except Exception as exc:  # noqa: BLE001 — shown to the person, never a 500 page
-        return HTMLResponse(_PAGE.format(title="GitHub was not connected", text=str(exc)[:300]), status_code=502)
-    return HTMLResponse(_PAGE.format(title=f"Connected as {user_login}",
-                                     text="aanya can now read and push to your repositories. You can close this tab and go back to aanya."))
+        return _page("GitHub was not connected", str(exc)[:300], 502)
+    return _page(f"Connected as {user_login}",
+                 "aanya can now read and push to your repositories. You can close this tab and go back to aanya.")

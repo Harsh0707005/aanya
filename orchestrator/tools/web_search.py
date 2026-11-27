@@ -500,7 +500,14 @@ def _attempt_deepseek(q: str, num: int, domain: str, lang: str) -> tuple[str | N
 def _plain_http_fetch(url: str, why: str) -> str:
     """Degrade DeepSeek fetch to a plain HTTP GET + tag strip. Never raises."""
     try:
-        html = _fetch(url, timeout=_DEEPSEEK_TIMEOUT)
+        # The address is the person's choice, so it goes through the guard that
+        # keeps ordinary people on the shared server away from internal addresses.
+        from .. import net_guard
+
+        html = net_guard.fetch_text(
+            url, timeout=_DEEPSEEK_TIMEOUT,
+            headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.8"},
+        )
         title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
         title = _strip_tags(title_m.group(1)) if title_m else ""
         content = _strip_tags(html)
@@ -512,6 +519,10 @@ def _plain_http_fetch(url: str, why: str) -> str:
             "note": f"deepseek fetch unavailable ({why}); served plain HTTP",
         }, indent=2)
     except Exception as exc:  # noqa: BLE001
+        from .. import net_guard
+
+        if isinstance(exc, net_guard.Refused):
+            return f"error: {exc}"
         return (
             f"error: fetch failed — deepseek unavailable ({why}); "
             f"plain HTTP also failed: {exc}"

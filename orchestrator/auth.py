@@ -197,6 +197,10 @@ def signup(payload: SignupRequest, request: Request) -> SignupResponse:
     ip = _client_ip(request)
     ip_key = f"signup-ip:{ip}"
     srv._check_lockout(ip_key)
+    # Always on, whatever AANYA_AUTH_LOCKOUT says: sign-up spam and probing.
+    from . import password_reset as _pr
+
+    _pr._throttle(f"signup-always:{ip}", limit=10, window=3600)
 
     try:
         user = auth_store.create_user(payload.email, payload.password, payload.display_name)
@@ -272,10 +276,22 @@ def login(payload: LoginRequest, request: Request):
     email_key = f"login-email:{email_norm}"
     srv._check_lockout(ip_key)
     srv._check_lockout(email_key)
+    # Always on, whatever AANYA_AUTH_LOCKOUT says. Only failures count, so
+    # normal use is never limited but guessing is.
+    from . import password_reset as _pr
+
+    fail_ip = f"login-fail-ip:{ip}"
+    fail_email = f"login-fail-email:{email_norm}"
+    _pr._throttle(fail_ip, limit=30, window=900, count=False)
+    if email_norm:
+        _pr._throttle(fail_email, limit=10, window=900, count=False)
 
     row = auth_store.find_user_for_login(email_norm)
     ok = bool(row) and auth_store.verify_password(row.get("password_hash") or "", payload.password)
     if not ok:
+        _pr._record_failure(fail_ip)
+        if email_norm:
+            _pr._record_failure(fail_email)
         srv._record_auth_failure(ip_key)
         if email_norm:
             srv._record_auth_failure(email_key)
