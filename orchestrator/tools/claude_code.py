@@ -3,8 +3,8 @@
 This mirrors cursor_agent.py exactly in shape and blast radius — full
 read/write/shell access to the workspace, no human-in-the-loop confirmation —
 but uses Claude Code (`claude -p`, https://code.claude.com/docs/en/headless)
-as the underlying agent instead of Cursor. cursor_agent stays the DEFAULT;
-this is only for when the user explicitly asks for Claude Code.
+as the underlying agent instead of Cursor. Which of the two is used is decided
+by the difficulty of the job (see the prompts); the user's own choice wins.
 """
 
 import json
@@ -684,8 +684,10 @@ register(
             "to use an agent at all: only work big enough that an agent in the files beats doing "
             "it yourself (multi-file features or fixes, something to build from scratch, a "
             "refactor, an edit-run-test loop) — never a document, one command or a small script. "
-            "cursor_agent is the DEFAULT; use claude_code when the user names Claude Code or when "
-            "Cursor is unavailable. Short brief, paths named not pasted, `workspace` set for a "
+            "Choose by difficulty: claude_code for COMPLEX work (unclear-cause bugs, changes across many "
+            "files or layers, architecture, large builds, deep multi-step reasoning, or a job Cursor "
+            "could not finish) or when the user names it; cursor_agent for routine, well-specified "
+            "changes. Short brief, paths named not pasted, `workspace` set for a "
             "project folder. Pick the model and effort to fit the job, like a lead choosing who to "
             "hand it to: haiku for small mechanical edits; sonnet (the default) for normal feature "
             "work, fixes and tests; opus for hard reasoning — a tricky bug, a refactor across many "
