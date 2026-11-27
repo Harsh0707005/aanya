@@ -597,6 +597,7 @@ def _render_early_access(user: dict, set_url: str, platform: str) -> tuple[str, 
             f"address, {email_html}."
         )
         + _p(f"<strong>Step 2. Download aanya for {label}.</strong>")
+        + _cta_button(download_url, "Download aanya")
         + link(download_url, safe_dl)
         + _p(
             "Please follow the steps on that page for opening the app the first "
@@ -847,7 +848,8 @@ def send_password_set(user: dict, welcome: bool = False, account_name: str | Non
 
 
 def send_early_access(user: dict, set_url: str, platform: str = "mac",
-                      to: str | None = None, account_name: str | None = None) -> dict:
+                      to: str | None = None, bcc: list[str] | None = None,
+                      account_name: str | None = None) -> dict:
     """Send the personal early-access invitation. ``to`` overrides the
     recipient (used to send a preview to the operator first)."""
     target = (to or _user_email(user) or "").strip()
@@ -856,7 +858,7 @@ def send_early_access(user: dict, set_url: str, platform: str = "mac",
         _log(reason)
         return {"ok": False, "skipped": True, "reason": reason}
     subject, html, text = _render_early_access(user if isinstance(user, dict) else {}, set_url, platform)
-    return send_email(target, subject, html, text=text, account_name=account_name)
+    return send_email(target, subject, html, text=text, account_name=account_name, bcc=bcc)
 
 
 def send_download_link(

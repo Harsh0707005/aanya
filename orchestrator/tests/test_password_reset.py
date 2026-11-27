@@ -354,5 +354,17 @@ def test_the_early_access_email_for_each_system():
         assert f"Download aanya for {label}" in text
         assert "ricardo@example.com" in text and "48 hours" in text
         assert "Hi Ricardo," in text, "first name only"
+        assert ">Download aanya</a>" in html, "the download is a button"
+        assert html.count(f"https://doitaanya.com/download{dl}") >= 2, "button plus a plain fallback link"
     assert "macOS shows a warning" in notify._render_early_access(user, link, "mac")[2]
     assert "More info, then Run anyway" in notify._render_early_access(user, link, "windows")[2]
+
+
+def test_the_early_access_email_can_bcc_the_operator(monkeypatch):
+    sent = []
+    monkeypatch.setattr(notify, "send_email", lambda to, subject, html, text=None, account_name=None,
+                        bcc=None, cc=None: sent.append((to, bcc)) or {"ok": True})
+    notify.send_early_access({"email": "r@example.com", "display_name": "Ricardo"},
+                             "https://doitaanya.com/reset-password#t=x", "mac",
+                             bcc=["owner@example.com"])
+    assert sent == [("r@example.com", ["owner@example.com"])]
