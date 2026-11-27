@@ -71,3 +71,18 @@ def _never_email_for_real(monkeypatch):
     monkeypatch.setattr(notify, "_SENDER", lambda api_key, payload: {"id": "test-sink", "sunk": True})
     monkeypatch.delenv("RESEND_API_KEY", raising=False)
     monkeypatch.delenv("RESEND_DOITAANYA_API_KEY", raising=False)
+
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _fresh_auth_throttles():
+    """Sign-in and sign-up limits are per address and tests share one."""
+    try:
+        from orchestrator import password_reset
+
+        password_reset.reset_limits()
+    except Exception:
+        pass
+    yield

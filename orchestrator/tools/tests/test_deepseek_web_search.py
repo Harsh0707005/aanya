@@ -22,7 +22,7 @@ class _Resp:
         self._body = body
         self.status = status
 
-    def read(self) -> bytes:
+    def read(self, n: int = -1) -> bytes:
         return self._body
 
     def __enter__(self):
