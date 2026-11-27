@@ -339,3 +339,20 @@ def test_the_welcome_email_carries_the_download_page_and_the_reset_notice_does_n
 def test_events_are_registered():
     assert "user.password_reset_requested" in notify.EVENTS
     assert "user.password_set" in notify.EVENTS
+
+
+def test_the_early_access_email_for_each_system():
+    user = {"email": "ricardo@example.com", "display_name": "Ricardo Carapeto"}
+    link = "https://doitaanya.com/reset-password#t=abc"
+    style = re.compile(r'\sstyle="[^"]*"', re.I)
+    for platform, label, dl in (("mac", "Mac", "#mac"), ("windows", "Windows", "#windows")):
+        subject, html, text = notify._render_early_access(user, link, platform)
+        for part in (subject, style.sub("", html), text):
+            assert "—" not in part and ";" not in part
+        assert link in text and link in html
+        assert f"https://doitaanya.com/download{dl}" in text
+        assert f"Download aanya for {label}" in text
+        assert "ricardo@example.com" in text and "48 hours" in text
+        assert "Hi Ricardo," in text, "first name only"
+    assert "macOS shows a warning" in notify._render_early_access(user, link, "mac")[2]
+    assert "More info, then Run anyway" in notify._render_early_access(user, link, "windows")[2]

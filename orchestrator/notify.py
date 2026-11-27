@@ -548,6 +548,87 @@ def _render_password_set(user: dict, welcome: bool) -> tuple[str, str, str]:
     return subject, _wrap_html(subject, body), text
 
 
+_EARLY_ACCESS_OS = {
+    "mac": (
+        "Mac",
+        "https://doitaanya.com/download#mac",
+        "macOS shows a warning at first because the app isn't signed with Apple yet. "
+        "It's expected and only happens once.",
+    ),
+    "windows": (
+        "Windows",
+        "https://doitaanya.com/download#windows",
+        "Windows may say \"Windows protected your PC\", because the installer isn't "
+        "signed yet. It's expected. Choose More info, then Run anyway.",
+    ),
+}
+
+
+def _render_early_access(user: dict, set_url: str, platform: str) -> tuple[str, str, str]:
+    """A personal invitation: early access, a link to choose a password (the
+    account already exists), and the download page for their system."""
+    label, download_url, warning = _EARLY_ACCESS_OS.get(platform, _EARLY_ACCESS_OS["mac"])
+    # First name only: "Hi Ricardo", not "Hi Ricardo Carapeto".
+    name = (_greeting_name(user).split() or ["there"])[0]
+    name_html = html_lib.escape(name, quote=False)
+    email = _user_email(user)
+    email_html = html_lib.escape(email, quote=False)
+    safe_set = html_lib.escape(set_url, quote=True)
+    safe_dl = html_lib.escape(download_url, quote=True)
+    subject = "You're in: set your password and download aanya"
+
+    def link(url: str, safe: str) -> str:
+        return _p(
+            f'<a href="{safe}" style="color:#a8641f;text-decoration:underline;'
+            f'word-break:break-all;">{html_lib.escape(url, quote=False)}</a>'
+        )
+
+    body = (
+        _p(f"Hi {name_html},")
+        + _p(
+            "You joined the aanya waitlist, and I'm opening early access to a small "
+            "first group. You're in, and I've already created your account."
+        )
+        + _p("<strong>Step 1. Set your password.</strong>")
+        + _cta_button(set_url, "Set my password")
+        + link(set_url, safe_set)
+        + _p(
+            f"It works once and expires in 48 hours. Your account uses this email "
+            f"address, {email_html}."
+        )
+        + _p(f"<strong>Step 2. Download aanya for {label}.</strong>")
+        + link(download_url, safe_dl)
+        + _p(
+            "Please follow the steps on that page for opening the app the first "
+            f"time. {html_lib.escape(warning, quote=False)}"
+        )
+        + _p("Then sign in with your email and the password you set.")
+        + _p(
+            "It's early, so things may be rough in places. If anything breaks or "
+            "confuses you, reply to this email and tell me."
+        )
+        + _p("Thanks for being one of the first,<br>Harsh")
+    )
+    text = (
+        f"Hi {name},\n\n"
+        "You joined the aanya waitlist, and I'm opening early access to a small "
+        "first group. You're in, and I've already created your account.\n\n"
+        "Step 1. Set your password.\n"
+        f"{set_url}\n"
+        f"It works once and expires in 48 hours. Your account uses this email "
+        f"address, {email}.\n\n"
+        f"Step 2. Download aanya for {label}.\n"
+        f"{download_url}\n"
+        "Please follow the steps on that page for opening the app the first "
+        f"time. {warning}\n\n"
+        "Then sign in with your email and the password you set.\n\n"
+        "It's early, so things may be rough in places. If anything breaks or "
+        "confuses you, reply to this email and tell me.\n\n"
+        "Thanks for being one of the first,\nHarsh"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
 def _render_download_link(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
     name_html = html_lib.escape(name, quote=False)
@@ -763,6 +844,19 @@ def send_password_set(user: dict, welcome: bool = False, account_name: str | Non
         return {"ok": False, "skipped": True, "reason": reason}
     subject, html, text = _render_password_set(user if isinstance(user, dict) else {}, welcome)
     return send_email(email, subject, html, text=text, account_name=account_name)
+
+
+def send_early_access(user: dict, set_url: str, platform: str = "mac",
+                      to: str | None = None, account_name: str | None = None) -> dict:
+    """Send the personal early-access invitation. ``to`` overrides the
+    recipient (used to send a preview to the operator first)."""
+    target = (to or _user_email(user) or "").strip()
+    if not target:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_early_access(user if isinstance(user, dict) else {}, set_url, platform)
+    return send_email(target, subject, html, text=text, account_name=account_name)
 
 
 def send_download_link(
