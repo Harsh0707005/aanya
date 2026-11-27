@@ -24,7 +24,7 @@ def test_redacts_labelled_secrets():
 
 def test_redacts_bearer_and_aws_keys():
     assert "eyJhbGciOiJIUzI1NiJ9" not in redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9")
-    assert "AKIAQGX5P3NCY4WC57NB" not in redact("cred=AKIAQGX5P3NCY4WC57NB")
+    assert "AKIAIOSFODNN7EXAMPLE" not in redact("cred=AKIAIOSFODNN7EXAMPLE")
 
 
 def test_redacts_presigned_url_signature():

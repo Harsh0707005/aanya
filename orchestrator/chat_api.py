@@ -695,7 +695,8 @@ def transcribe_bytes(data: bytes, filename: str, content_type: str) -> str:
 @router.post("/upload")
 async def upload_file(file: UploadFile = File(...)) -> dict:
     """Store one uploaded file for later attachment to an /ask request."""
-    data = await file.read()
+    limit = attachments._MAX_UPLOAD_BYTES
+    data = await file.read(limit + 1)  # never hold more than the limit in memory
     if not data:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="empty file upload")
     try:
@@ -745,6 +746,11 @@ def download_file(file_id: str):
         filename=display_name,
         media_type=media_type,
         content_disposition_type="inline" if inline else "attachment",
+        # Whatever a person uploaded must never run as a page on our origin.
+        # (Not for PDFs: a sandbox policy stops the browser's PDF viewer.)
+        headers={"X-Content-Type-Options": "nosniff"} if media_type == "application/pdf" else
+                {"X-Content-Type-Options": "nosniff",
+                 "Content-Security-Policy": "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'"},
     )
 
 
