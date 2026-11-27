@@ -368,3 +368,13 @@ def test_the_early_access_email_can_bcc_the_operator(monkeypatch):
                              "https://doitaanya.com/reset-password#t=x", "mac",
                              bcc=["owner@example.com"])
     assert sent == [("r@example.com", ["owner@example.com"])]
+
+
+def test_the_early_access_email_for_someone_on_more_than_one_system():
+    user = {"email": "p@example.com", "display_name": "Parth Patel"}
+    subject, html, text = notify._render_early_access(user, "https://doitaanya.com/reset-password#t=x", "any")
+    assert "Download aanya for Mac or Windows." in text
+    assert "https://doitaanya.com/download\n" in text and "#mac" not in text and "#windows" not in text
+    assert "macOS shows a warning" in text and "More info, then Run anyway" in text
+    assert ";" not in text and "—" not in text
+    assert ">Download aanya</a>" in html

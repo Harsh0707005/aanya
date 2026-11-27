@@ -555,6 +555,14 @@ _EARLY_ACCESS_OS = {
         "macOS shows a warning at first because the app isn't signed with Apple yet. "
         "It's expected and only happens once.",
     ),
+    # For someone who ticked more than one system: the page picks theirs.
+    "any": (
+        "Mac or Windows",
+        "https://doitaanya.com/download",
+        "On a Mac, macOS shows a warning at first because the app isn't signed with "
+        "Apple yet. On Windows you may see \"Windows protected your PC\", so choose "
+        "More info, then Run anyway. Both are expected and only happen once.",
+    ),
     "windows": (
         "Windows",
         "https://doitaanya.com/download#windows",
