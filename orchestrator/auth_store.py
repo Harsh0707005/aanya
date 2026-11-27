@@ -100,6 +100,20 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_token_hash_idx ON sessions (token_hash);
 CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id);
+
+-- One-time links for setting or resetting a password. Only a SHA-256 of the
+-- token is stored, so a copy of this table cannot be used to take an account.
+CREATE TABLE IF NOT EXISTS password_tokens (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS password_tokens_hash_idx ON password_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS password_tokens_user_idx ON password_tokens (user_id);
 """
 
 # DDL run at most once per process, not on every connection — see
@@ -971,6 +985,152 @@ def revoke_session(raw_token: str) -> int:
     except Exception as exc:
         print(f"[auth_store] warning: failed to revoke session: {exc}", file=sys.stderr)
         return 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------
+# Password links (set a password / reset a forgotten one)
+# ---------------------------------------------------------------------
+
+# A link someone asked for themselves is short-lived. A link we send to
+# somebody we have just invited gets longer, since we can't know when they
+# will open the email.
+_PASSWORD_TOKEN_TTL = {
+    "reset": int(os.environ.get("AANYA_PASSWORD_RESET_TTL_SECONDS", str(60 * 60))),
+    "welcome": int(os.environ.get("AANYA_PASSWORD_WELCOME_TTL_SECONDS", str(60 * 60 * 48))),
+}
+
+
+def _can_use_password_link(user_id, status: str) -> bool:
+    """Only a normal, active account may set a password through a link. The
+    owner row has login switched off on purpose, and declined or suspended
+    accounts must not get back in this way."""
+    return status == "active" and str(user_id) != str(user_scope.OWNER_USER_ID)
+
+
+def create_password_token(user_id, purpose: str = "reset") -> str | None:
+    """Make a one-time link token for this account and return the RAW token
+    (the only place it ever exists in the clear; the caller puts it in an
+    email). Earlier unused tokens for the same account stop working, so only
+    the newest link is live. None when the account can't use one."""
+    if purpose not in _PASSWORD_TOKEN_TTL:
+        raise ValueError(f"unknown purpose: {purpose}")
+    conn = _connect()
+    if conn is None:
+        return None
+    raw = secrets.token_urlsafe(32)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM users WHERE id = %s", (user_id,))
+            row = cur.fetchone()
+            if not row or not _can_use_password_link(user_id, row[0]):
+                conn.rollback()
+                return None
+            cur.execute(
+                "UPDATE password_tokens SET used_at = now() "
+                "WHERE user_id = %s AND used_at IS NULL",
+                (user_id,),
+            )
+            cur.execute(
+                "DELETE FROM password_tokens WHERE expires_at < now() - interval '7 days'"
+            )
+            cur.execute(
+                "INSERT INTO password_tokens (id, user_id, token_hash, purpose, expires_at) "
+                "VALUES (%s, %s, %s, %s, now() + make_interval(secs => %s))",
+                (uuid.uuid4(), user_id, _hash_token(raw), purpose, _PASSWORD_TOKEN_TTL[purpose]),
+            )
+        conn.commit()
+        return raw
+    except Exception as exc:
+        conn.rollback()
+        print(f"[auth_store] warning: could not create password token: {exc}", file=sys.stderr)
+        return None
+    finally:
+        conn.close()
+
+
+def peek_password_token(raw_token: str) -> dict | None:
+    """Is this link still good? Returns who it is for without using it up.
+    None for anything unknown, used, expired, or for an account that can no
+    longer use one: the caller must not say which."""
+    raw_token = (raw_token or "").strip()
+    if not raw_token or len(raw_token) > 200:
+        return None
+    conn = _connect()
+    if conn is None:
+        raise StoreUnavailable("database unavailable")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT t.user_id, t.purpose, t.expires_at, u.email, u.display_name, u.status "
+                "FROM password_tokens t JOIN users u ON u.id = t.user_id "
+                "WHERE t.token_hash = %s AND t.used_at IS NULL AND t.expires_at > now()",
+                (_hash_token(raw_token),),
+            )
+            row = cur.fetchone()
+        if not row or not _can_use_password_link(row[0], row[5]):
+            return None
+        return {"user_id": row[0], "purpose": row[1], "expires_at": row[2],
+                "email": row[3], "display_name": row[4]}
+    except Exception as exc:
+        print(f"[auth_store] warning: could not check password token: {exc}", file=sys.stderr)
+        raise StoreUnavailable(str(exc))
+    finally:
+        conn.close()
+
+
+def set_password_with_token(raw_token: str, new_password: str) -> dict | None:
+    """Use the link: set the new password, end every signed-in session for the
+    account, and make the link (and any other open links) unusable, all in one
+    transaction. Returns {"user_id","email","display_name","purpose"} or None
+    when the link is not valid. The claim of the token is a single UPDATE, so
+    two requests racing on the same link cannot both succeed."""
+    raw_token = (raw_token or "").strip()
+    if not raw_token or len(raw_token) > 200:
+        return None
+    conn = _connect()
+    if conn is None:
+        raise StoreUnavailable("database unavailable")
+    pw_hash = hash_password(new_password)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE password_tokens SET used_at = now() "
+                "WHERE token_hash = %s AND used_at IS NULL AND expires_at > now() "
+                "RETURNING user_id, purpose",
+                (_hash_token(raw_token),),
+            )
+            claimed = cur.fetchone()
+            if not claimed:
+                conn.rollback()
+                return None
+            user_id, purpose = claimed
+            cur.execute("SELECT email, display_name, status FROM users WHERE id = %s", (user_id,))
+            user = cur.fetchone()
+            if not user or not _can_use_password_link(user_id, user[2]):
+                conn.rollback()
+                return None
+            cur.execute(
+                "UPDATE users SET password_hash = %s, updated_at = now() WHERE id = %s",
+                (pw_hash, user_id),
+            )
+            cur.execute(
+                "UPDATE sessions SET revoked_at = now() "
+                "WHERE user_id = %s AND revoked_at IS NULL",
+                (user_id,),
+            )
+            cur.execute(
+                "UPDATE password_tokens SET used_at = now() "
+                "WHERE user_id = %s AND used_at IS NULL",
+                (user_id,),
+            )
+        conn.commit()
+        return {"user_id": user_id, "email": user[0], "display_name": user[1], "purpose": purpose}
+    except Exception as exc:
+        conn.rollback()
+        print(f"[auth_store] warning: could not set password: {exc}", file=sys.stderr)
+        raise StoreUnavailable(str(exc))
     finally:
         conn.close()
 

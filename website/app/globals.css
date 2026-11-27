@@ -2014,3 +2014,7 @@ html.splash-on .site-header .brand-mark { opacity: 0; }
   .dl-button { width: 100%; justify-content: center; }
 }
 @media (prefers-reduced-motion: reduce) { .dl-panel, .dl-started { animation: none; } .dl-tab, .dl-step, .dl-check, .dl-notes-list li, .dl-progress-bar span { transition: none; } .dl-notes-list li:hover { transform: none; } }
+
+/* Show-the-password checkbox on the set-password page. */
+.field-check { display: flex; align-items: center; gap: .6rem; color: var(--text-2); font-size: var(--step--1); cursor: pointer; }
+.field-check input { width: 1.05rem; height: 1.05rem; accent-color: var(--accent); }

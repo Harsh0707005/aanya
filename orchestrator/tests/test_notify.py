@@ -504,6 +504,8 @@ def test_event_names_exact():
         "user.signup_auto_approved",
         "user.approved",
         "user.declined",
+        "user.password_reset_requested",
+        "user.password_set",
         "desktop.download_requested",
         "desktop.version_released",
     }

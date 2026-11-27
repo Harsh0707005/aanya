@@ -475,3 +475,114 @@ export function login(input: {
     password: input.password,
   }) as Promise<AuthResult>;
 }
+
+/* ----------------------------------------------------------------------
+   Setting / resetting a password through an emailed link
+   ---------------------------------------------------------------------- */
+
+export type PasswordLinkInfo =
+  | { ok: true; valid: boolean; emailHint?: string; purpose?: string }
+  | { ok: false; kind: AuthErrorKind; message: string };
+
+export type PasswordStepResult =
+  | { ok: true; message: string }
+  | { ok: false; kind: AuthErrorKind; message: string; code?: string };
+
+async function postPassword(
+  path: "/auth/password/forgot" | "/auth/password/check" | "/auth/password/reset",
+  body: Record<string, string>,
+): Promise<
+  | { status: number; payload: Record<string, unknown> }
+  | { network: true }
+> {
+  try {
+    const res = await fetch(`${AUTH_API}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      // The link's token must never travel in a Referer header.
+      referrerPolicy: "no-referrer",
+    });
+    let payload: Record<string, unknown> = {};
+    try {
+      const json: unknown = await res.json();
+      if (json && typeof json === "object") payload = json as Record<string, unknown>;
+    } catch {
+      /* no body */
+    }
+    return { status: res.status, payload };
+  } catch {
+    return { network: true };
+  }
+}
+
+const NETWORK_MESSAGE = "Could not reach aanya. Check your connection and try again.";
+
+function passwordFailure(
+  status: number,
+  payload: Record<string, unknown>,
+): { kind: AuthErrorKind; message: string; code?: string } {
+  const code = typeof payload.code === "string" ? payload.code : undefined;
+  if (status === 429) {
+    return { kind: "rate_limit", message: "Too many attempts. Wait a while and try again." };
+  }
+  if (status === 503) {
+    return { kind: "unavailable", message: "Accounts are unavailable right now, try again shortly." };
+  }
+  if (status === 422) {
+    return { kind: "validation", message: friendlyValidationDetail(payload.detail) };
+  }
+  if (typeof payload.error === "string" && payload.error) {
+    return { kind: "unknown", message: payload.error, code };
+  }
+  return { kind: "unknown", message: NETWORK_MESSAGE };
+}
+
+/** Ask for a link. The answer is the same whether or not the email has an account. */
+export async function requestPasswordReset(email: string): Promise<PasswordStepResult> {
+  const r = await postPassword("/auth/password/forgot", { email: email.trim() });
+  if ("network" in r) return { ok: false, kind: "network", message: NETWORK_MESSAGE };
+  if (r.status === 200) {
+    return {
+      ok: true,
+      message:
+        typeof r.payload.message === "string"
+          ? r.payload.message
+          : "If that email has an aanya account, we've sent a link.",
+    };
+  }
+  return { ok: false, ...passwordFailure(r.status, r.payload) };
+}
+
+/** Is this link still good? Does not use it up. */
+export async function checkPasswordLink(token: string): Promise<PasswordLinkInfo> {
+  const r = await postPassword("/auth/password/check", { token });
+  if ("network" in r) return { ok: false, kind: "network", message: NETWORK_MESSAGE };
+  if (r.status === 200) {
+    return {
+      ok: true,
+      valid: r.payload.valid === true,
+      emailHint: typeof r.payload.email_hint === "string" ? r.payload.email_hint : undefined,
+      purpose: typeof r.payload.purpose === "string" ? r.payload.purpose : undefined,
+    };
+  }
+  const f = passwordFailure(r.status, r.payload);
+  return { ok: false, kind: f.kind, message: f.message };
+}
+
+/** Set the new password with the link's token. */
+export async function setPasswordWithLink(
+  token: string,
+  password: string,
+): Promise<PasswordStepResult> {
+  const r = await postPassword("/auth/password/reset", { token, password });
+  if ("network" in r) return { ok: false, kind: "network", message: NETWORK_MESSAGE };
+  if (r.status === 200 && r.payload.ok === true) {
+    return {
+      ok: true,
+      message: typeof r.payload.message === "string" ? r.payload.message : "Your password is set.",
+    };
+  }
+  return { ok: false, ...passwordFailure(r.status, r.payload) };
+}

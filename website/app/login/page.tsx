@@ -156,6 +156,10 @@ export default function LoginPage() {
                 </button>
               </form>
 
+              <p className="auth-switch">
+                <a href="/forgot-password">Forgot your password?</a>
+              </p>
+
               {PRELAUNCH ? null : (
                 <p className="auth-switch">
                   New here? <a href="/signup">Create an account</a>

@@ -455,6 +455,99 @@ def _render_declined(user: dict) -> tuple[str, str, str]:
     return subject, _wrap_html(subject, body), text
 
 
+def _render_password_reset(user: dict, url: str) -> tuple[str, str, str]:
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name, quote=False)
+    safe_url = html_lib.escape(url, quote=True)
+    subject = "reset your aanya password"
+    body = (
+        _p(f"hi {name_html},")
+        + _p(
+            "someone asked to reset the password for your aanya account. "
+            "if that was you, use the button below to choose a new one."
+        )
+        + _cta_button(url, "set a new password")
+        + _p(
+            f'<a href="{safe_url}" '
+            f'style="color:#a8641f;text-decoration:underline;word-break:break-all;">'
+            f"{html_lib.escape(url, quote=False)}</a>"
+        )
+        + _p(
+            "the link works once and expires in one hour. if you didn't ask for "
+            "this, you can ignore this email and your password stays the same."
+        )
+        + _signoff()
+    )
+    text = (
+        f"hi {name},\n\n"
+        "someone asked to reset the password for your aanya account. "
+        "if that was you, open the link below to choose a new one.\n\n"
+        f"{url}\n\n"
+        "the link works once and expires in one hour. if you didn't ask for "
+        "this, you can ignore this email and your password stays the same.\n\n"
+        "aanya\n\nhttps://doitaanya.com/"
+    )
+    return subject, _wrap_html(subject, body), text
+
+
+def _render_password_set(user: dict, welcome: bool) -> tuple[str, str, str]:
+    """Sent right after a password is set through a link. For somebody who has
+    just been invited it also carries the download page. For a reset it is the
+    notice that the password changed, so a stranger's reset can't go unseen."""
+    name = _greeting_name(user)
+    name_html = html_lib.escape(name, quote=False)
+    email = _user_email(user)
+    email_html = html_lib.escape(email, quote=False)
+    url = _DOWNLOAD_URL
+    safe_url = html_lib.escape(url, quote=True)
+    if welcome:
+        subject = "your aanya password is set"
+        body = (
+            _p(f"hi {name_html},")
+            + _p(
+                f"your password is set. sign in to aanya with {email_html} "
+                "and the password you chose."
+            )
+            + _p("if you haven't installed it yet, the download page has the steps:")
+            + _cta_button(url, "download aanya")
+            + _p(
+                f'<a href="{safe_url}" '
+                f'style="color:#a8641f;text-decoration:underline;word-break:break-all;">'
+                f"{html_lib.escape(url, quote=False)}</a>"
+            )
+            + _p("if you didn't set this password yourself, reply to this email right away.")
+            + _signoff()
+        )
+        text = (
+            f"hi {name},\n\n"
+            f"your password is set. sign in to aanya with {email} "
+            "and the password you chose.\n\n"
+            "if you haven't installed it yet, the download page has the steps:\n"
+            f"{url}\n\n"
+            "if you didn't set this password yourself, reply to this email right away.\n\n"
+            "aanya\n\nhttps://doitaanya.com/"
+        )
+    else:
+        subject = "your aanya password was changed"
+        body = (
+            _p(f"hi {name_html},")
+            + _p(
+                "the password for your aanya account was just changed, and every "
+                "device was signed out. sign in again with the new password."
+            )
+            + _p("if this wasn't you, reply to this email right away.")
+            + _signoff()
+        )
+        text = (
+            f"hi {name},\n\n"
+            "the password for your aanya account was just changed, and every "
+            "device was signed out. sign in again with the new password.\n\n"
+            "if this wasn't you, reply to this email right away.\n\n"
+            "aanya\n\nhttps://doitaanya.com/"
+        )
+    return subject, _wrap_html(subject, body), text
+
+
 def _render_download_link(user: dict) -> tuple[str, str, str]:
     name = _greeting_name(user)
     name_html = html_lib.escape(name, quote=False)
@@ -652,6 +745,26 @@ def send_declined(user: dict, account_name: str | None = None) -> dict:
     return send_email(email, subject, html, text=text, account_name=account_name)
 
 
+def send_password_reset(user: dict, url: str, account_name: str | None = None) -> dict:
+    email = _user_email(user)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_password_reset(user if isinstance(user, dict) else {}, url)
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
+def send_password_set(user: dict, welcome: bool = False, account_name: str | None = None) -> dict:
+    email = _user_email(user)
+    if not email:
+        reason = "skipped: missing recipient email"
+        _log(reason)
+        return {"ok": False, "skipped": True, "reason": reason}
+    subject, html, text = _render_password_set(user if isinstance(user, dict) else {}, welcome)
+    return send_email(email, subject, html, text=text, account_name=account_name)
+
+
 def send_download_link(
     user_or_email: dict | str,
     account_name: str | None = None,
@@ -795,6 +908,16 @@ def _handler_approved(*, user: dict, account_name: str | None = None, **_kw) -> 
     return send_approved(user, account_name=account_name)
 
 
+def _handler_password_reset_requested(*, user: dict, url: str,
+                                      account_name: str | None = None, **_kw) -> dict:
+    return send_password_reset(user, url, account_name=account_name)
+
+
+def _handler_password_set(*, user: dict, welcome: bool = False,
+                          account_name: str | None = None, **_kw) -> dict:
+    return send_password_set(user, welcome=welcome, account_name=account_name)
+
+
 def _handler_declined(*, user: dict, account_name: str | None = None, **_kw) -> dict:
     return send_declined(user, account_name=account_name)
 
@@ -819,6 +942,8 @@ EVENTS: dict[str, Callable[..., dict]] = {
     "user.signup_auto_approved": _handler_signup_auto_approved,
     "user.approved": _handler_approved,
     "user.declined": _handler_declined,
+    "user.password_reset_requested": _handler_password_reset_requested,
+    "user.password_set": _handler_password_set,
     "desktop.download_requested": _handler_download,
     "desktop.version_released": _handler_version_released,
 }
