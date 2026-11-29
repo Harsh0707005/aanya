@@ -79,7 +79,7 @@
   // flow
   // =======================================================================
   const CLOSERS = [
-    ['((', '))', 'circle'], ['([', '])', 'stadium'], ['[(', ')]', 'db'], ['[[', ']]', 'sub'],
+    ['(((', ')))', 'dcircle'], ['((', '))', 'circle'], ['([', '])', 'stadium'], ['[(', ')]', 'db'], ['[[', ']]', 'sub'],
     ['{{', '}}', 'hex'], ['[', ']', 'rect'], ['(', ')', 'round'], ['{', '}', 'diamond'], ['>', ']', 'flag'],
   ];
   const EDGE_A = /^(<-->|-->|---|==>|===|-\.->|-\.-|--x|--o|->)(\|([^|]*)\|)?/;
@@ -91,9 +91,9 @@
     let endUsed = 0;
     function node(id, label, shape, color) {
       let n = g.nodes.get(id);
-      if (!n) { n = { id, label: null, shape: 'rect', color: null, order: g.nodes.size }; g.nodes.set(id, n); }
+      if (!n) { n = { id, label: null, shape: 'rect', color: null, explicit: false, order: g.nodes.size }; g.nodes.set(id, n); }
       if (label != null && label !== '') n.label = label;
-      if (shape) n.shape = shape;
+      if (shape) { n.shape = shape; n.explicit = true; }
       if (color != null) n.color = color;
       return n;
     }
@@ -142,9 +142,10 @@
       if ((m = /^direction\s*:?\s*([A-Za-z]{2})\s*;?$/i.exec(line))) { g.dir = m[1].toUpperCase(); continue; }
       if (/^stateDiagram/i.test(line)) { g.state = true; continue; }
       if (/^(subgraph|end|style|classDef|class|linkStyle|click|title|note\b|%%)/i.test(line)) continue;
+      if ((m = /^([^\s:\-<>]+):::([A-Za-z]+)$/.exec(line))) { const c = COLOR_NAMES[m[2].toLowerCase()]; node(m[1], null, null, c === undefined ? null : c); continue; }
       if ((m = /^state\s+"([^"]+)"\s+as\s+(\S+)/i.exec(line))) { node(m[2], m[1], 'round'); continue; }
       // "X : description" in a state diagram labels a state.
-      if (g.state && (m = /^([^\s:\-<>]+)\s*:\s*(.+)$/.exec(line)) && !/-->|->/.test(line)) { node(m[1], cleanLabel(m[2]), 'round'); continue; }
+      if (g.state && (m = /^([^\s:\-<>]+)\s*:(?!::)\s*(.+)$/.exec(line)) && !/-->|->/.test(line)) { node(m[1], cleanLabel(m[2]), 'round'); continue; }
 
       line = line.replace(/;+\s*$/, '');
       let trailing = '';
@@ -182,7 +183,7 @@
     }
     if (!g.nodes.size) return null;
     // A state diagram with only a start marker and no targets still reads fine.
-    g.nodes.forEach((n) => { if (n.label == null) n.label = n.id; });
+    g.nodes.forEach((n) => { if (n.label == null) n.label = n.id; if (g.state && !n.explicit) n.shape = 'round'; });
     if (g.nodes.size > 60) return null;
     return g;
   }
@@ -193,15 +194,14 @@
     const lines = wrap(n.label, maxChars);
     const tw = Math.max(...lines.map((l) => textWidth(l, FONT)));
     const th = lines.length * LINE_H;
-    let w = tw + 34;
-    let h = th + 22;
-    if (n.shape === 'diamond') { w = tw * 1.5 + 36; h = th * 1.7 + 26; }
-    else if (n.shape === 'circle') { const d = Math.max(w, h) + 4; w = d; h = d; }
+    let w = tw + 48;
+    let h = th + 30;
+    if (n.shape === 'diamond') { w = tw * 1.6 + 44; h = th * 1.8 + 34; }
+    else if (n.shape === 'circle' || n.shape === 'dcircle') { const d = Math.max(tw + 34, th + 28, 62) + (n.shape === 'dcircle' ? 10 : 0); w = d; h = d; }
     else if (n.shape === 'stadium') { h = Math.max(h, 40); w += 12; }
     else if (n.shape === 'db') { h += 14; }
     else if (n.shape === 'hex') { w += 22; }
-    w = Math.max(w, 72);
-    h = Math.max(h, 40);
+    if (n.shape !== 'circle' && n.shape !== 'dcircle') { w = Math.max(w, 92); h = Math.max(h, 48); }
     return { w: Math.ceil(w), h: Math.ceil(h), lines };
   }
 
@@ -209,10 +209,13 @@
     const vertical = g.dir === 'TB' || g.dir === 'TD' || g.dir === 'BT';
     const ids = [...g.nodes.keys()];
     const info = new Map();
+    const loopCount = new Map();
+    g.edges.forEach((e) => { if (e.from === e.to) loopCount.set(e.from, (loopCount.get(e.from) || 0) + 1); });
     ids.forEach((id) => {
       const n = g.nodes.get(id);
       const s = nodeSize(n, vertical);
-      info.set(id, { id, n, w: s.w, h: s.h, lines: s.lines, main: vertical ? s.h : s.w, cross: vertical ? s.w : s.h, layer: 0, dummy: false });
+      const room = (loopCount.get(id) || 0) * 56;
+      info.set(id, { id, n, w: s.w, h: s.h, lines: s.lines, main: vertical ? s.h : s.w, cross: (vertical ? s.w : s.h) + room, layer: 0, dummy: false });
     });
 
     // Cycle removal: a depth-first walk marks edges that point back up.
@@ -271,7 +274,7 @@
       const top = rev ? e.to : e.from;
       const bot = rev ? e.from : e.to;
       const path = [top];
-      for (let l = info.get(top).layer + 1; l < info.get(bot).layer; l++) {
+      for (let l = info.get(top).layer + 1; !rev && l < info.get(bot).layer; l++) {
         const id = '__d' + (dn++);
         info.set(id, { id, n: null, w: 8, h: 8, lines: [], main: 8, cross: 8, layer: l, dummy: true });
         path.push(id);
@@ -289,7 +292,7 @@
     const down = new Map();
     info.forEach((_, id) => { up.set(id, []); down.set(id, []); });
     chains.forEach((c) => {
-      if (c.self) return;
+      if (c.self || c.rev) return;
       for (let i = 0; i + 1 < c.path.length; i++) { down.get(c.path[i]).push(c.path[i + 1]); up.get(c.path[i + 1]).push(c.path[i]); }
     });
     const idx = () => { const m = new Map(); layers.forEach((L) => L.forEach((id, i) => m.set(id, i))); return m; };
@@ -312,7 +315,7 @@
     }
 
     // Cross-axis positions: pack, then pull toward neighbours without overlap.
-    const GAP = vertical ? 34 : 26;
+    const GAP = vertical ? 60 : 46;
     const c = new Map();
     layers.forEach((L) => {
       let x = 0;
@@ -341,7 +344,7 @@
     }
 
     // Main axis.
-    const LAYER_GAP = g.edges.some((e) => e.label) ? 72 : 56;
+    const LAYER_GAP = g.edges.some((e) => e.label) ? 112 : 84;
     const m = new Map();
     let at = 0;
     layers.forEach((L) => {
@@ -383,6 +386,9 @@
     switch (d.n.shape) {
       case 'diamond':
         return `<polygon class="${cls}" points="${r1(x)},${y0} ${r1(x + w / 2)},${r1(y)} ${r1(x)},${r1(y + h / 2)} ${x0},${r1(y)}"/>`;
+      case 'dcircle':
+        return `<ellipse class="${cls}" cx="${r1(x)}" cy="${r1(y)}" rx="${r1(w / 2)}" ry="${r1(h / 2)}"/>`
+          + `<ellipse class="dg-ring" cx="${r1(x)}" cy="${r1(y)}" rx="${r1(w / 2 - 6)}" ry="${r1(h / 2 - 6)}"/>`;
       case 'circle':
         return `<ellipse class="${cls}" cx="${r1(x)}" cy="${r1(y)}" rx="${r1(w / 2)}" ry="${r1(h / 2)}"/>`;
       case 'stadium':
@@ -423,8 +429,14 @@
     const L = layoutFlow(g);
     const { info, chains, vertical, back, bounds } = L;
     const PAD = 22;
-    const dx = PAD - bounds.minX;
-    const dy = PAD - bounds.minY;
+    const hasLoop = g.edges.some((e) => e.from === e.to);
+    const topRoom = hasLoop && !vertical ? 62 : 0;
+    const leftRoom = vertical && back.size ? 52 + 18 * back.size + 34 : 0;
+    const dx = PAD + leftRoom - bounds.minX;
+    const dy = PAD + topRoom - bounds.minY;
+    const ext = { maxX: bounds.maxX + dx, maxY: bounds.maxY + dy };
+    const loopIdx = {};
+    let backIdx = 0;
     const sign = g.dir === 'BT' || g.dir === 'RL' ? -1 : 1;
 
     const dagIn = new Set(); const dagOut = new Set();
@@ -443,9 +455,44 @@
       const cls = 'dg-edge' + (e.dashed ? ' dg-dash' : '') + (e.thick ? ' dg-thick' : '');
       if (c.self) {
         const d = info.get(e.from);
-        const x = d.x + d.w / 2 + dx; const y = d.y + dy;
-        edgesSvg += `<path class="${cls}" d="M${r1(x)},${r1(y - 8)} c26,-14 26,30 0,16"/>` + arrowHead(x, y + 8, -8, 2, 'dg-arrow');
-        if (e.label) labelsSvg += labelSvg(x + 30, y, e.label);
+        const k = (loopIdx[e.from] = (loopIdx[e.from] || 0) + 1);
+        const out = 36 + 18 * (k - 1);
+        if (vertical) {
+          const x = d.x + dx + d.w / 2; const y = d.y + dy;
+          edgesSvg += `<path class="${cls}" d="M${r1(x)},${r1(y - 10)} C${r1(x + out)},${r1(y - 26)} ${r1(x + out)},${r1(y + 26)} ${r1(x)},${r1(y + 10)}"/>`
+            + arrowHead(x, y + 10, -1, 0, 'dg-arrow');
+          if (e.label) { const lw = textWidth(e.label, 11.5) + 14; labelsSvg += labelSvg(x + out * 0.75 + lw / 2 + 4, y, e.label); ext.maxX = Math.max(ext.maxX, x + out + lw + 10); }
+          else ext.maxX = Math.max(ext.maxX, x + out + 8);
+        } else {
+          const x = d.x + dx; const y = d.y + dy - d.h / 2;
+          edgesSvg += `<path class="${cls}" d="M${r1(x - 11)},${r1(y + 1)} C${r1(x - 30)},${r1(y - out)} ${r1(x + 30)},${r1(y - out)} ${r1(x + 11)},${r1(y + 1)}"/>`
+            + arrowHead(x + 11, y + 1, 0, 1, 'dg-arrow');
+          if (e.label) labelsSvg += labelSvg(x, y - out * 0.75 - 12, e.label);
+        }
+        return;
+      }
+      if (c.rev) {
+        // A way back to something earlier: round the outside, not through the middle.
+        const a = info.get(e.from); const b = info.get(e.to);
+        const k = backIdx++;
+        let dpath; let lx; let ly;
+        if (vertical) {
+          // Round the LEFT of everything (self-loops sit on the right).
+          const x1 = a.x + dx - a.w / 2; const y1 = a.y + dy; const x2 = b.x + dx - b.w / 2; const y2 = b.y + dy;
+          const edge = bounds.minX + dx; const bulge = edge - 52 - 18 * k;
+          dpath = `M${r1(x1)},${r1(y1)} C${r1(bulge)},${r1(y1)} ${r1(bulge)},${r1(y2)} ${r1(x2)},${r1(y2)}`;
+          if (e.arrow) edgesSvg += arrowHead(x2, y2, 1, 0, 'dg-arrow');
+          lx = edge - 0.75 * (edge - bulge); ly = (y1 + y2) / 2;
+        } else {
+          const x1 = a.x + dx; const y1 = a.y + dy + a.h / 2; const x2 = b.x + dx; const y2 = b.y + dy + b.h / 2;
+          const edge = bounds.maxY + dy; const bulge = edge + 40 + 18 * k;
+          dpath = `M${r1(x1)},${r1(y1)} C${r1(x1)},${r1(bulge)} ${r1(x2)},${r1(bulge)} ${r1(x2)},${r1(y2)}`;
+          if (e.arrow) edgesSvg += arrowHead(x2, y2, 0, -1, 'dg-arrow');
+          lx = (x1 + x2) / 2; ly = edge + 0.75 * (bulge - edge);
+          ext.maxY = Math.max(ext.maxY, bulge + 22);
+        }
+        edgesSvg += `<path class="${cls}" d="${dpath}"/>`;
+        if (e.label) labelsSvg += labelSvg(lx, ly, e.label);
         return;
       }
       const ids = c.path;
@@ -497,8 +544,8 @@
         + d.lines.map((ln, i) => `<tspan x="${r1(d.x)}" dy="${i === 0 ? 0 : lh}">${esc(ln)}</tspan>`).join('') + '</text></g>';
     });
 
-    const W = Math.ceil(bounds.maxX - bounds.minX + PAD * 2 + 30);
-    const H = Math.ceil(bounds.maxY - bounds.minY + PAD * 2);
+    const W = Math.ceil(Math.max(ext.maxX, bounds.maxX + dx) + PAD + 8);
+    const H = Math.ceil(Math.max(ext.maxY, bounds.maxY + dy) + PAD);
     return wrapSvg('flow', W, H, edgesSvg + nodesSvg + labelsSvg);
   }
 

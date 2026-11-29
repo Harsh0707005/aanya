@@ -71,3 +71,6 @@
 .dg-lineplot { fill: none; stroke: var(--c); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
 .dg-dot { stroke: var(--panel); stroke-width: 2; }
 .dg-area { fill: color-mix(in srgb, var(--c) 16%, transparent); stroke: none; }
+
+.dg-ring { fill: none; stroke: inherit; stroke-width: 1.4; }
+.dg-node + .dg-ring { stroke: var(--text-dim); }

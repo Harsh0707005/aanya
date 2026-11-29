@@ -41,7 +41,7 @@ A[Request] --> B{Allowed?}
 B -- yes --> C(Do it)
 B -- no --> D[Say why]
 ```
-Boxes and arrows. A[box] A(rounded) A{decision} A((circle)) A[(database)]. Label an arrow with A -- text --> B. "flowchart TD" is top to bottom, "flowchart LR" left to right (use LR for 3 steps or fewer in a row, TD for longer paths). States: start with stateDiagram-v2, use [*] --> Idle and Idle --> Busy: start. Entities and relations are boxes with a labelled arrow ("owns", "has many"). Colour a box with :::ember :::blue :::amber :::green :::teal :::violet :::rose :::red :::grey when it means something (a failure, the start, the end).
+Boxes and arrows. A[box] A(rounded) A{decision} A((circle)) A[(database)]. Label an arrow with A -- text --> B. "flowchart TD" is top to bottom, "flowchart LR" left to right (use LR for 3 steps or fewer in a row, TD for longer paths). States: start with stateDiagram-v2, use [*] --> Idle and Idle --> Busy: start. Entities and relations are boxes with a labelled arrow ("owns", "has many"). Automata and state machines: use stateDiagram-v2 or circles, name each state in a word or two (q0, Idle), mark an accepting/final state with a double circle A(((q0))), start with [*] --> q0, and label every transition with its input; a transition back to the same state is written q1 --> q1: b. Colour a box with :::ember :::blue :::amber :::green :::teal :::violet :::rose :::red :::grey when it means something (a failure, the start, the end).
 
 ```sequence
 participant U as You
