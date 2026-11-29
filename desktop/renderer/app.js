@@ -2158,6 +2158,7 @@
   }
 
   let _suggestionsFetchedAt = 0;
+  let _suggestionsRetries = 0;   // looks again a few times, then waits for the next visit
   async function refreshSuggestions() {
     if (Date.now() - _suggestionsFetchedAt < 60 * 1000) return;
     _suggestionsFetchedAt = Date.now();
@@ -2166,10 +2167,13 @@
     if (!res || !Array.isArray(res.suggestions)) return;
     if (!res.personal) {
       // Being worked out on the server: look again shortly.
-      _suggestionsFetchedAt = 0;
-      setTimeout(() => { if ($('#messages-inner .suggestion-chips')) refreshSuggestions(); }, 8000);
+      if (++_suggestionsRetries <= 3) {
+        _suggestionsFetchedAt = 0;
+        setTimeout(() => { if ($('#messages-inner .suggestion-chips')) refreshSuggestions(); }, 8000);
+      }
       return;
     }
+    _suggestionsRetries = 0;
     try {
       localStorage.setItem(SUGGESTIONS_KEY, JSON.stringify({
         who: identity().email || 'local', name: res.name || null, suggestions: res.suggestions,

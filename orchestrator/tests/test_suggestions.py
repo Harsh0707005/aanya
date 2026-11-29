@@ -2,7 +2,16 @@
 
 import pytest
 
+import pytest
+
 from orchestrator import suggestions
+
+
+@pytest.fixture(autouse=True)
+def _clean_failures():
+    suggestions._FAILED_AT.clear()
+    yield
+    suggestions._FAILED_AT.clear()
 
 
 def test_parse_keeps_good_cards_and_known_icons():
@@ -55,3 +64,15 @@ def test_cached_cards_are_served_instantly(monkeypatch, tmp_path):
     again = suggestions.for_current_user(wait=False)
     assert again["suggestions"] == first["suggestions"] and len(calls) == 1
     assert time.time() - again["at"] < 60
+
+
+def test_failed_generation_is_not_retried_on_every_poll(monkeypatch):
+    calls = []
+    monkeypatch.setattr(suggestions, "_load_cached", lambda key: None)
+    monkeypatch.setattr(suggestions, "generate", lambda: calls.append(1) or None)
+    suggestions._FAILED_AT.clear()
+    for _ in range(5):
+        out = suggestions.for_current_user(wait=True)
+        assert out["personal"] is False
+    assert len(calls) == 1
+    suggestions._FAILED_AT.clear()

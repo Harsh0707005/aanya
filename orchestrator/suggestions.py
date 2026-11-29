@@ -32,6 +32,11 @@ _TIMEOUT_S = 12.0
 _CACHE: dict[str, dict] = {}
 _LOCK = threading.Lock()
 _REFRESHING: set[str] = set()
+# A person whose notes can't yet produce cards (new account, one memory) is
+# not retried for a while. The app asks again every few seconds while its empty
+# screen is open, and each ask used to start a model call.
+_NO_RETRY_S = 600.0
+_FAILED_AT: dict[str, float] = {}
 
 DEFAULTS = [
     {"text": "What can you help me with?", "icon": "chat"},
@@ -259,6 +264,9 @@ def _refresh_async(key: str, uid) -> None:
             if data:
                 data["at"] = time.time()
                 _save(key, data)
+                _FAILED_AT.pop(key, None)
+            else:
+                _FAILED_AT[key] = time.time()
         finally:
             user_scope.reset_current_user_id(token)
             with _LOCK:
@@ -275,12 +283,15 @@ def for_current_user(*, wait: bool = True) -> dict:
         if time.time() - float(cached.get("at") or 0) > _TTL_S:
             _refresh_async(key, user_scope.current_user_id())
         return {**cached, "personal": True}
+    if time.time() - _FAILED_AT.get(key, 0.0) < _NO_RETRY_S:
+        return {"name": None, "suggestions": list(DEFAULTS), "personal": False}
     if wait:
         data = generate()
         if data:
             data["at"] = time.time()
             _save(key, data)
             return {**data, "personal": True}
+        _FAILED_AT[key] = time.time()
     else:
         _refresh_async(key, user_scope.current_user_id())
     return {"name": None, "suggestions": list(DEFAULTS), "personal": False}
