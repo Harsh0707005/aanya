@@ -2,6 +2,16 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.68": {
+      "date": "2026-11-29",
+      "kind": "feature",
+      "notes": [
+        "aanya now draws when a picture explains something faster: flowcharts, state diagrams, how things connect, who talks to whom, and charts. they appear right in the chat while the answer keeps writing",
+        "drawings can be dragged around, zoomed, fitted or opened full screen, so big ones are easy to read",
+        "recorded conversations are transcribed more accurately: no more made up lines in other languages, and mixed english and german stays true to what was said"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.67": {
       "date": "2026-11-27",
       "kind": "improvement",
