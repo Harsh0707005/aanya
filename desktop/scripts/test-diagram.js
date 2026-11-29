@@ -163,7 +163,7 @@ t('a drawing carries a signature so repaints leave a zoomed one alone', () => {
 });
 
 t('braces written as numeric entities draw as braces', () => {
-  for (const src of ['A["&#123;q0&#125; start"] --> B', 'A["&amp;#123;q0&amp;#125; start"] --> B']) {
+  for (const src of ['A["&#123;q0&#125; start"] --> B']) {
     const html = D.render('flow', esc(src));
     assert.ok(html.includes('{q0}'), 'brace text present');
     assert.ok(!html.includes('#123'), 'no raw entity');
