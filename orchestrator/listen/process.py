@@ -43,8 +43,50 @@ _pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix=
 
 # Things Whisper writes when a piece holds no speech at all.
 _HALLUCINATIONS = re.compile(
-    r"^\W*(thanks? (you )?(for|so much for) watching|thank you\.?|subscribe( to (my|the) channel)?|"
-    r"please subscribe|you|bye\.?|\.+|subtitles by.*|amara\.org.*)\W*$", re.I)
+    r"^\W*(thanks? (you )?(for|so much for) watching( this video)?|thank you\.?|subscribe( to (my|the) channel)?|"
+    r"please subscribe|(don'?t forget to )?(like|and|,|\s)*subscribe.*|see you (in|at) the next (video|one|time)\W*|"
+    r"you|bye\.?|\.+|subtitles by.*|amara\.org.*|transcribed by.*|(captions?|subtitles?) (by|provided).*|"
+    r"(\d+(st|nd|rd|th)\s+day\W*)+|(okay|ok|yeah|yes|mhm|hmm+|uh+|um+|right)([\W]+(okay|ok|yeah|yes|mhm|hmm+|uh+|um+|right)){2,}\W*)\W*$",
+    re.I)
+
+_NONLATIN_LETTER = re.compile(r"[^\W\d_]", re.U)
+
+
+def nonlatin_ratio(text: str) -> float:
+    """Share of the letters that are not Latin script (Cyrillic, Hangul, ...)."""
+    letters = _NONLATIN_LETTER.findall(text or "")
+    if not letters:
+        return 0.0
+    return sum(1 for ch in letters if ord(ch) > 0x24F) / len(letters)
+
+
+_SENTENCE = re.compile(r"[^.!?。！？]+[.!?。！？]*\s*")
+_OWN_LONG_LINE_WORDS = 12
+# Words of the stock "thanks for watching / subscribe" endings, whatever length.
+_FOREIGN_STOCK = re.compile(r"перегляд|просмотр|підпис|подпис|наступн\w* відео|следующ\w* видео|수고하셨|시청|구독|ご視聴", re.I)
+_NON_LATIN_LANGS = {"hi", "ru", "uk", "ar", "ja", "ko", "zh", "ta", "te", "mr", "gu", "bn", "ur", "fa", "he", "el", "th"}
+
+
+def strip_foreign(text: str, keep_foreign: bool = False) -> str:
+    """The model sometimes answers a stretch of noise with a stock phrase in
+    another script (Ukrainian "thanks for watching", Korean "good work") and
+    sometimes glues one onto a real sentence. A short line in another script
+    is dropped, and so is a short sentence of one inside an otherwise Latin
+    line. A long run of another script is kept: that is a real conversation."""
+    text = (text or "").strip()
+    if not text or nonlatin_ratio(text) == 0.0:
+        return text
+    if nonlatin_ratio(text) > 0.5:
+        if _FOREIGN_STOCK.search(text):
+            return ""
+        return text if keep_foreign or len(text.split()) >= _OWN_LONG_LINE_WORDS else ""
+    kept = []
+    for sent in _SENTENCE.findall(text):
+        if nonlatin_ratio(sent) > 0.5 and (_FOREIGN_STOCK.search(sent)
+                                           or (not keep_foreign and len(sent.split()) < _OWN_LONG_LINE_WORDS)):
+            continue
+        kept.append(sent.strip())
+    return " ".join(kept).strip()
 
 
 # ── transcription of one piece ────────────────────────────────────────────
@@ -188,7 +230,7 @@ def real_time(t: float, table, edge: str = "start") -> float:
     return r0 + min(max(t - c0, 0.0), c1 - c0)
 
 
-def _keep(text: str, nsp: float, logprob: float) -> bool:
+def _keep(text: str, nsp: float, logprob: float, compression: float = 0.0) -> bool:
     # A line is noise only when the model is ALSO unsure of the words.
     # no_speech alone is not evidence: real speech after eight seconds of
     # silence came back at no_speech 0.61 with avg_logprob -0.25, and
@@ -196,10 +238,14 @@ def _keep(text: str, nsp: float, logprob: float) -> bool:
     # noise: " you" at 0.45 / -2.44, " Thank you." at 0.80 / -0.87.
     if not text or logprob < -1.0 or (nsp > _NO_SPEECH and logprob < -0.5):
         return False
+    # Text that repeats itself ("2nd day 4th day 6th day ...") compresses far
+    # better than speech does.
+    if compression > 2.4 and len(text.split()) >= 4:
+        return False
     return not _HALLUCINATIONS.match(text)
 
 
-def _ask_model(file_tuple, prompt: str):
+def _ask_model(file_tuple, prompt: str, language: str | None = None):
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("transcription is not set up on this server")
@@ -208,8 +254,9 @@ def _ask_model(file_tuple, prompt: str):
     options: dict = {}
     if prompt:
         options["prompt"] = prompt[-800:]
-    if _language():
-        options["language"] = _language()
+    lang = language or _language()
+    if lang:
+        options["language"] = lang
     return OpenAI(api_key=api_key).audio.transcriptions.create(
         model=_MODEL, file=file_tuple, response_format="verbose_json",
         timestamp_granularities=["word", "segment"], **options)
@@ -236,13 +283,13 @@ def looks_flat(words: list[str]) -> bool:
     return marks / len(words) < 0.04 and caps / len(words) < 0.06
 
 
-def _ask_well(file_tuple, prompt: str):
-    result = _ask_model(file_tuple, prompt)
+def _ask_well(file_tuple, prompt: str, language: str | None = None):
+    result = _ask_model(file_tuple, prompt, language)
     words = _plain_words(result)
     if prompt or not looks_flat(words):
         return result
     try:
-        again = _ask_model(file_tuple, _STYLE_PROMPT)
+        again = _ask_model(file_tuple, _STYLE_PROMPT, language)
     except Exception:  # noqa: BLE001
         return result
     w2 = _plain_words(again)
@@ -256,14 +303,18 @@ def _field(obj, key, default=None):
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
-def _read_result(result, table) -> list[dict]:
+def _read_result(result, table, keep_foreign: bool = False) -> list[dict]:
     words = [(float(_field(w, "start") or 0), float(_field(w, "end") or 0))
              for w in (getattr(result, "words", None) or [])]
     out: list[dict] = []
     segs = getattr(result, "segments", None) or []
     for seg in segs:
         text = str(_field(seg, "text") or "").strip()
-        if not _keep(text, float(_field(seg, "no_speech_prob") or 0.0), float(_field(seg, "avg_logprob") or 0.0)):
+        lp = float(_field(seg, "avg_logprob") or 0.0)
+        if not _keep(text, float(_field(seg, "no_speech_prob") or 0.0), lp, float(_field(seg, "compression_ratio") or 0.0)):
+            continue
+        text = strip_foreign(text, keep_foreign)
+        if not text or _HALLUCINATIONS.match(text):
             continue
         s0, s1 = float(_field(seg, "start") or 0), float(_field(seg, "end") or 0)
         # The first and last word inside the segment are tighter than its own edges.
@@ -272,13 +323,132 @@ def _read_result(result, table) -> list[dict]:
             s0, s1 = inside[0][0], inside[-1][1]
         if table:
             s0, s1 = real_time(s0, table, "start"), real_time(s1, table, "end")
-        out.append({"start_ms": int(s0 * 1000), "end_ms": int(max(s0, s1) * 1000), "text": text})
+        out.append({"start_ms": int(s0 * 1000), "end_ms": int(max(s0, s1) * 1000), "text": text, "lp": lp})
     if not out and not segs:
         text = str(getattr(result, "text", "") or "").strip()
+        text = strip_foreign(text, keep_foreign)
         if text and not _HALLUCINATIONS.match(text):
             start = table[0][2] if table else 0.0
             out.append({"start_ms": int(start * 1000), "end_ms": int(start * 1000), "text": text})
     return out
+
+
+# ── which language was spoken ─────────────────────────────────────────────
+#
+# Left to guess, the model decides the language of each piece on its own, and
+# a piece with a few German words in an English meeting is sometimes called
+# German: it then writes the English speech out as German it makes up
+# ("Ja, ich glaube, das ist ein guter Punkt" from English audio), or the other
+# way round, and a quiet stretch is answered with a stock phrase in
+# Ukrainian. So the language the session is mostly in is learned from the
+# pieces so far, and a piece that came back in a different language, or
+# unsure, is asked for again in that main language. Per line, the more
+# confident of the two readings is kept, so a real German aside still comes
+# out in German and the English around it in English.
+
+_LANG_CODES = {
+    "english": "en", "german": "de", "french": "fr", "spanish": "es", "italian": "it",
+    "portuguese": "pt", "dutch": "nl", "hindi": "hi", "polish": "pl", "turkish": "tr",
+    "swedish": "sv", "danish": "da", "norwegian": "no", "finnish": "fi", "czech": "cs",
+    "romanian": "ro", "russian": "ru", "ukrainian": "uk", "arabic": "ar", "japanese": "ja",
+    "korean": "ko", "chinese": "zh", "tamil": "ta", "telugu": "te", "marathi": "mr",
+    "gujarati": "gu", "bengali": "bn", "urdu": "ur",
+}
+_LANG_VOTES: dict[int, dict[str, float]] = {}
+_LANG_LOCK = threading.Lock()
+_RETRY_BELOW_LOGPROB = -0.6
+
+
+def _code(name) -> str | None:
+    n = str(name or "").strip().lower()
+    if len(n) == 2:
+        return n
+    return _LANG_CODES.get(n)
+
+
+def _vote(session_id, name, weight: float) -> None:
+    code = _code(name)
+    if session_id is None or not code or weight <= 0:
+        return
+    with _LANG_LOCK:
+        votes = _LANG_VOTES.setdefault(session_id, {})
+        votes[code] = votes.get(code, 0.0) + weight
+
+
+def primary_language(session_id) -> str | None:
+    """The language the session is mostly in: the one set for Listen, else the
+    one most of the speech so far was heard in."""
+    if _language():
+        return _language()
+    with _LANG_LOCK:
+        votes = dict(_LANG_VOTES.get(session_id) or {})
+    if not votes:
+        return None
+    return max(votes, key=votes.get)
+
+
+def _overlap(a: dict, b: dict) -> float:
+    lo = max(a["start_ms"], b["start_ms"])
+    hi = min(a["end_ms"], b["end_ms"])
+    return max(0, hi - lo) / max(1, min(a["end_ms"] - a["start_ms"], b["end_ms"] - b["start_ms"]))
+
+
+def arbitrate(own: list[dict], pinned: list[dict]) -> list[dict]:
+    """Two readings of the same audio: the model's own language guess and the
+    main language. For each stretch the more confident one wins, the main
+    language on a tie, and a stretch only one of them heard is kept."""
+    out: list[dict] = []
+    used: set[int] = set()
+    for a in own:
+        hits = [i for i, b in enumerate(pinned) if _overlap(a, b) >= 0.5]
+        if not hits:
+            out.append(a)
+            continue
+        used.update(hits)
+        bs = [pinned[i] for i in hits]
+        blp = sum(b.get("lp", -1.0) for b in bs) / len(bs)
+        if blp >= a.get("lp", -1.0) - 0.04:
+            out.extend(bs)
+        else:
+            out.append(a)
+    out.extend(b for i, b in enumerate(pinned) if i not in used and not any(_overlap(b, a) >= 0.5 for a in own))
+    out.sort(key=lambda r: r["start_ms"])
+    # The same stretch must not appear twice.
+    dedup: list[dict] = []
+    for r in out:
+        if dedup and _overlap(dedup[-1], r) >= 0.8:
+            if r.get("lp", -1.0) > dedup[-1].get("lp", -1.0):
+                dedup[-1] = r
+            continue
+        dedup.append(r)
+    return dedup
+
+
+def _read_pass(file_tuple, prompt: str, table, session_id, force: str | None = None) -> list[dict]:
+    """One piece of audio, read in the main language when the model's own
+    guess differs from it or is unsure."""
+    keep_foreign = (primary_language(session_id) or "") in _NON_LATIN_LANGS
+    result = _ask_well(file_tuple, prompt, force)
+    rows = _read_result(result, table, keep_foreign)
+    detected = _code(_field(result, "language"))
+    spoken = sum(max(0, r["end_ms"] - r["start_ms"]) for r in rows) / 1000
+    if force is None:
+        # A piece that came back in a foreign script is not evidence of what
+        # the room speaks, and a short one is a poor witness.
+        if detected and spoken >= 4 and all(nonlatin_ratio(r["text"]) < 0.5 for r in rows):
+            _vote(session_id, detected, spoken)
+    else:
+        return rows
+    main = primary_language(session_id) or None
+    unsure = bool(rows) and min(r.get("lp", 0.0) for r in rows) < _RETRY_BELOW_LOGPROB
+    if main and (detected != main or unsure):
+        try:
+            second = _read_result(_ask_well(file_tuple, prompt, main), table, keep_foreign)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[listen] warning: second reading failed: {exc}", file=sys.stderr)
+            return rows
+        return arbitrate(rows, second)
+    return rows
 
 
 _UNHEARD_MIN_S = 2.0
@@ -303,7 +473,7 @@ def unheard(spans, rows: list[dict]) -> list[tuple[float, float]]:
     return out
 
 
-def transcribe_file(path: Path, *, prompt: str = "") -> list[dict]:
+def transcribe_file(path: Path, *, prompt: str = "", session_id=None) -> list[dict]:
     """[{start_ms, end_ms, text}] for one audio file, times relative to its
     start and taken from where the sound really is in it."""
     found = speech_spans(path)
@@ -311,21 +481,23 @@ def transcribe_file(path: Path, *, prompt: str = "") -> list[dict]:
     if found is None or samples is None:
         # No ffmpeg: the model hears the file as it is and its own times are used.
         with open(path, "rb") as fh:
-            return _read_result(_ask_well((path.name, fh.read(), "audio/webm"), prompt), None)
+            return _read_pass((path.name, fh.read(), "audio/webm"), prompt, None, session_id)
     _, spans = found
     if not spans:
         return []              # nothing but silence: the model is not asked at all
     wav, table = _compact(samples, spans)
     if not table:
         return []
-    rows = _read_result(_ask_well(("piece.wav", wav, "audio/wav"), prompt), table)
+    rows = _read_pass(("piece.wav", wav, "audio/wav"), prompt, table, session_id)
     # One more go at whatever has sound but came back with no words.
     missed = unheard(spans, rows)
     if missed:
         try:
             wav2, table2 = _compact(samples, missed)
             if table2:
-                rows += _read_result(_ask_well(("piece.wav", wav2, "audio/wav"), prompt), table2)
+                # Stretches with sound and no words: ask again in the main language.
+                rows += _read_pass(("piece.wav", wav2, "audio/wav"), prompt, table2, session_id,
+                                   force=primary_language(session_id))
                 rows.sort(key=lambda r: r["start_ms"])
         except Exception as exc:  # noqa: BLE001
             print(f"[listen] warning: second pass failed: {exc}", file=sys.stderr)
@@ -458,7 +630,7 @@ def _transcribe_segment(segment_id: int) -> None:
     try:
         prompt = _hint(seg["session_id"], seg["source"])
         heard = _echo_free(seg, path) or path
-        raw = clean_lines(transcribe_file(heard, prompt=prompt), prompt)
+        raw = clean_lines(transcribe_file(heard, prompt=prompt, session_id=seg["session_id"]), prompt)
     except Exception as exc:  # noqa: BLE001
         print(f"[listen] warning: piece {segment_id} not transcribed: {exc}", file=sys.stderr)
         store.finish_segment(segment_id, status="failed", error=str(exc))
@@ -616,7 +788,7 @@ def progress(session_id: int) -> dict:
 
 _NOTES_SYSTEM = """You write the notes for a conversation that was recorded and transcribed. The reader was in the conversation, or wants to know what happened in it.
 
-Speaker labels: "You" is the person these notes are for; "Others" is everyone else on the call. Lines without a label come from one microphone in a room and may be several people. Transcription makes mistakes: use context to read past a wrong word, and never invent a name, number or decision that is not in the transcript.
+Speaker labels: "You" is the person these notes are for; "Others" is everyone else on the call. Lines without a label come from one microphone in a room and may be several people. Transcription makes mistakes: use context to read past a wrong word, and never invent a name, number or decision that is not in the transcript. A harsh remark about a person, an insult or a surprising claim is the thing a misheard line does the most harm with: leave it out of the notes unless the transcript states it plainly and more than once.
 
 Return ONLY a JSON object:
 {

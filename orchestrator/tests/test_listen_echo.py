@@ -118,7 +118,7 @@ def test_the_cleaned_piece_is_what_gets_transcribed(monkeypatch, tmp_path):
     cleaned.write_bytes(b"x")
     monkeypatch.setattr(process, "_echo_free", lambda seg, path, wait=True: cleaned)
     monkeypatch.setattr(process, "transcribe_file",
-                        lambda p, *, prompt="": seen.setdefault("path", p) and [])
+                        lambda p, *, prompt="", session_id=None: seen.setdefault("path", p) and [])
     monkeypatch.setattr(store, "segment", lambda sid: {"id": sid, "session_id": 1, "status": "pending",
                                                        "source": "mic", "file": "mic-00001.webm",
                                                        "start_ms": 0, "duration_ms": 60000})

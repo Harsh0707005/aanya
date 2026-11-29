@@ -37,7 +37,7 @@ def client(monkeypatch, tmp_path):
         "system": [{"start_ms": 3000, "end_ms": 6000, "text": "For a two year term we can go to forty thousand."}],
     }
 
-    def fake_transcribe(path, *, prompt=""):
+    def fake_transcribe(path, *, prompt="", session_id=None):
         return [dict(x) for x in said["mic" if path.name.startswith("mic") else "system"]]
 
     monkeypatch.setattr(process, "transcribe_file", fake_transcribe)
@@ -326,7 +326,7 @@ def test_a_flat_answer_is_asked_for_again(monkeypatch):
 
     calls = []
 
-    def ask(file_tuple, prompt):
+    def ask(file_tuple, prompt, language=None):
         calls.append(prompt)
         return R(flat if not prompt else good)
 
@@ -334,7 +334,7 @@ def test_a_flat_answer_is_asked_for_again(monkeypatch):
     assert process._plain_words(process._ask_well(("a", b"", "audio/wav"), "")) == good.split()
     assert calls == ["", process._STYLE_PROMPT]
     # a retry that lost half the words is not used
-    monkeypatch.setattr(process, "_ask_model", lambda f, p: R(flat if not p else "Like, you just launched."))
+    monkeypatch.setattr(process, "_ask_model", lambda f, p, l=None: R(flat if not p else "Like, you just launched."))
     assert process._plain_words(process._ask_well(("a", b"", "audio/wav"), "")) == flat.split()
 
 
@@ -414,3 +414,91 @@ def test_a_memory_says_which_conversation_it_came_from(client):
     items = memory_api._mark_imported([{"id": 987654321, "source": {"kind": "none"}}, {"id": 5, "source": {"kind": "x"}}])
     assert items[0]["source"]["kind"] == "listen" and "Vendor renewal" in items[0]["source"]["label"]
     assert items[1]["source"] == {"kind": "x"}
+
+
+# ── noise, wrong languages and lost speech (a real 18 minute meeting) ───────
+
+def test_stock_phrases_in_other_languages_and_counting_are_not_speech():
+    keep = process._keep
+    for junk in ["Дякую за перегляд!", "Дякуємо за перегляд і до зустрічі у наступному відео!",
+                 "수고하셨습니다.", "See you in the next video.", "Transcribed by https://otter.ai",
+                 "2nd day 4th day 6th day 7th day", "Okay. Okay. Okay. Okay.",
+                 "Якщо вам подобається їжа, не забудьте поставити мені лайк і підписатися на канал."]:
+        text = process.strip_foreign(junk)
+        assert not text or not keep(text, 0.1, -0.3), junk
+
+
+def test_real_speech_is_kept_and_a_stock_phrase_glued_to_it_is_cut_off():
+    assert process.strip_foreign("Дякую за перегляд! Oh, yeah, I get that. So basically it is a 360 view.") \
+        == "Oh, yeah, I get that. So basically it is a 360 view."
+    assert process.strip_foreign("Es geht um den Lieferschein, nicht um die Rechnung.") \
+        == "Es geht um den Lieferschein, nicht um die Rechnung."
+    assert process._keep("Okay.", 0.1, -0.3) and process._keep("Okay. Yeah.", 0.1, -0.3)
+    assert process._keep("Correct, otherwise it's done, right?", 0.1, -0.4)
+
+
+def test_a_long_stretch_in_another_script_is_a_conversation_not_noise():
+    hindi = "हम लोग कल मिलकर इस प्रोजेक्ट के बारे में बात करेंगे और सब कुछ तय करेंगे"
+    assert process.strip_foreign(hindi) == hindi
+
+
+def test_repeating_text_is_dropped_by_its_compression_ratio():
+    assert not process._keep("one two three four five six seven", 0.1, -0.3, 3.1)
+    assert process._keep("one two three four five six seven", 0.1, -0.3, 1.4)
+
+
+def test_the_more_confident_reading_wins_per_line():
+    own = [{"start_ms": 0, "end_ms": 4000, "text": "Ja, ich glaube, das ist ein guter Punkt", "lp": -0.9},
+           {"start_ms": 5000, "end_ms": 8000, "text": "Der Junge ist nicht dumm", "lp": -0.3}]
+    pinned = [{"start_ms": 0, "end_ms": 4100, "text": "Yes, I think that is a good point", "lp": -0.35},
+              {"start_ms": 5000, "end_ms": 8000, "text": "The boy is not dumb", "lp": -0.8}]
+    out = process.arbitrate(own, pinned)
+    assert [r["text"] for r in out] == ["Yes, I think that is a good point", "Der Junge ist nicht dumm"]
+
+
+def test_a_stretch_only_one_reading_heard_is_kept_once():
+    own = [{"start_ms": 0, "end_ms": 2000, "text": "Hello there", "lp": -0.3}]
+    pinned = [{"start_ms": 0, "end_ms": 2000, "text": "Hello there", "lp": -0.3},
+              {"start_ms": 6000, "end_ms": 9000, "text": "We need GitLab access", "lp": -0.4}]
+    out = process.arbitrate(own, pinned)
+    assert [r["text"] for r in out] == ["Hello there", "We need GitLab access"]
+
+
+def test_the_main_language_is_learned_from_long_stretches_only(monkeypatch):
+    monkeypatch.delenv("AANYA_LISTEN_LANGUAGE", raising=False)
+    process._LANG_VOTES.pop(991, None)
+    process._vote(991, "english", 40.0)
+    process._vote(991, "german", 3.0)
+    assert process.primary_language(991) == "en"
+    monkeypatch.setenv("AANYA_LISTEN_LANGUAGE", "de")
+    assert process.primary_language(991) == "de"
+
+
+def test_a_piece_that_came_back_in_another_language_is_read_again_in_the_main_one(monkeypatch):
+    monkeypatch.delenv("AANYA_LISTEN_LANGUAGE", raising=False)
+    process._LANG_VOTES.pop(992, None)
+    process._vote(992, "english", 60.0)
+    asked = []
+
+    class Res:
+        def __init__(self, language, text, lp):
+            self.language = language
+            self.words = []
+            self.segments = [{"start": 0.0, "end": 3.0, "text": text, "avg_logprob": lp,
+                              "no_speech_prob": 0.05, "compression_ratio": 1.2}]
+            self.text = text
+
+    def ask(file_tuple, prompt, language=None):
+        asked.append(language)
+        return Res("english", "We need GitLab access.", -0.3) if language == "en" else \
+            Res("german", "Wir brauchen GitLab Zugriff, das ist ein guter Punkt.", -0.9)
+
+    monkeypatch.setattr(process, "_ask_well", ask)
+    rows = process._read_pass(("p.wav", b"", "audio/wav"), "", None, 992)
+    assert asked == [None, "en"]
+    assert [r["text"] for r in rows] == ["We need GitLab access."]
+
+
+def test_a_session_spoken_in_another_script_keeps_its_short_lines():
+    assert process.strip_foreign("ठीक है", keep_foreign=True) == "ठीक है"
+    assert process.strip_foreign("ठीक है") == ""
