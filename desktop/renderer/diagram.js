@@ -26,9 +26,18 @@
   const FONT = 13;
   const LINE_H = 18;
 
+  function numericEntities(s) {
+    return s.replace(/&#(x[0-9a-f]+|\d+);/gi, (m, n) => {
+      const code = n[0] === 'x' || n[0] === 'X' ? parseInt(n.slice(1), 16) : parseInt(n, 10);
+      return code > 0 && code < 0x110000 ? String.fromCodePoint(code) : m;
+    });
+  }
   function unescapeHtml(s) {
-    return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
-      .replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
+    // Numeric entities (a brace written as &#123;) are decoded before and after
+    // the &amp; step, so a doubly escaped one (&amp;#123;) comes out as a brace too.
+    const t = numericEntities(String(s)).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+      .replace(/&amp;/g, '&');
+    return numericEntities(t);
   }
   function esc(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
