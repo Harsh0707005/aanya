@@ -1243,7 +1243,13 @@ def run(
     _effort_hint_token = _hints.set_reasoning_effort(
         _hints.effort_for_run(effort_level, _is_worker_source(source))
     )
-    _sink_token = _hints.run_sink.set(_hints.TextSink(on_text) if on_text is not None else None)
+    from . import diagrams as _diagrams
+
+    # Drawings are made by their own workers while the reply keeps streaming
+    # (diagrams.py); the scanner sits between the model's text and the caller.
+    _diag = _diagrams.Scanner(on_text)
+    _diag_token = _diagrams.current.set(_diag)
+    _sink_token = _hints.run_sink.set(_hints.TextSink(_diag.on_event) if on_text is not None else None)
     # Whether the model should think before it writes (thinking.py). Asked
     # now, so the small model answers while the context below is fetched.
     from . import thinking as _thinking
@@ -1571,6 +1577,10 @@ def run(
             _hints.run_sink.reset(_sink_token)
         except ValueError:
             _hints.run_sink.set(None)
+        try:
+            _diagrams.current.reset(_diag_token)
+        except ValueError:
+            _diagrams.current.set(None)
 
 
 # Consecutive IDENTICAL tool calls (same tool, same arguments, same result)
@@ -2140,6 +2150,12 @@ def _run_loop(
 
             # What she wrote is tidied before anyone reads it (straight
             # quotes, no dashes, stock words out). No model call; fails open.
+            try:
+                from . import diagrams as _dg
+
+                response.content = _dg.finalize_current(response.content or "", voice=voice)
+            except Exception:
+                pass
             try:
                 from .humanise import auto as _humanise_auto
 

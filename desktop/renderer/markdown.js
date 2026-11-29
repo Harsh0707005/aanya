@@ -151,6 +151,7 @@
       indent: quotes ? '' : prefix,
       quotes,
       marker: m[3],
+      info: m[4].trim(),
       char: m[3][0],
       len: m[3].length,
     };
@@ -263,9 +264,17 @@
           buf.push(stripFenceIndent(lines[i], fence));
           i++;
         }
-        if (i < lines.length) i++; // consume the closing fence
+        const closed = i < lines.length;
+        if (closed) i++; // consume the closing fence
         flushList();
         const body = buf.join('\n');
+        const lang = (fence.info || '').split(/\s+/)[0].toLowerCase();
+        if (root.AanyaDiagram && root.AanyaDiagram.isDiagramLang(lang)) {
+          if (lang === 'draw') { html += root.AanyaDiagram.render('draw', body); continue; }
+          if (!closed) { html += '<div class="dg-pending"><span class="dg-spin" aria-hidden="true"></span>Drawing…</div>'; continue; }
+          const drawn = root.AanyaDiagram.render(lang, body);
+          if (drawn) { html += drawn; continue; }
+        }
         html += `<div class="md-code-wrap"><button type="button" class="md-copy" aria-label="Copy">Copy</button><pre><code>${body}</code></pre></div>`;
         continue;
       }

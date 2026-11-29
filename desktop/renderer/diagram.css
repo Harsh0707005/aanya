@@ -1,0 +1,73 @@
+/* Drawings in the chat (see diagram.js). Colours come from classes so the
+   light/dark theme applies with no script; nothing here is an inline style. */
+.dg-wrap {
+  --dg0: var(--ember);
+  --dg1: #6ea8ff; --dg2: #f2b84b; --dg3: var(--success);
+  --dg4: #4fd1c5; --dg5: #a78bfa; --dg6: #f472b6; --dg7: var(--text-faint); --dg8: var(--danger);
+  margin: .8em 0;
+  padding: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+}
+[data-theme="light"] .dg-wrap {
+  --dg1: #2f6fdb; --dg2: #b7791f; --dg4: #0f8f86; --dg5: #6d4fd8; --dg6: #c2347a;
+}
+.dg-scroll { overflow-x: auto; padding: 6px 4px; display: flex; justify-content: center; }
+.dg-svg { display: block; max-width: 100%; height: auto; flex: none; font-family: var(--font-ui); }
+.dg-pending {
+  margin: .8em 0; padding: 22px 16px; border: 1px dashed var(--line); border-radius: 14px;
+  color: var(--text-faint); font-size: 12.5px; display: flex; align-items: center; justify-content: center; gap: 10px;
+  background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--ember) 7%, transparent) 50%, transparent 70%) var(--panel);
+  background-size: 220% 100%; animation: dg-sheen 1.6s linear infinite;
+}
+.dg-spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--ember); animation: dg-turn .8s linear infinite; }
+@keyframes dg-sheen { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+@keyframes dg-turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .dg-pending, .dg-spin { animation: none; } }
+
+.dg-edge { fill: none; stroke: var(--text-faint); stroke-width: 1.7; stroke-linecap: round; }
+.dg-dash { stroke-dasharray: 5 5; }
+.dg-thick { stroke-width: 3; }
+.dg-arrow { fill: var(--text-faint); stroke: none; }
+.dg-life { stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 3 5; }
+.dg-line { fill: none; stroke: var(--text-faint); stroke-width: 1.3; opacity: .7; }
+
+.dg-node { stroke-width: 1.6; fill: var(--bg-elevated); stroke: var(--text-faint); }
+.dg-c0 { fill: color-mix(in srgb, var(--dg0) 14%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg0) 75%, transparent); }
+.dg-c1 { fill: color-mix(in srgb, var(--dg1) 13%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg1) 70%, transparent); }
+.dg-c2 { fill: color-mix(in srgb, var(--dg2) 15%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg2) 75%, transparent); }
+.dg-c3 { fill: color-mix(in srgb, var(--dg3) 14%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg3) 75%, transparent); }
+.dg-c4 { fill: color-mix(in srgb, var(--dg4) 13%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg4) 70%, transparent); }
+.dg-c5 { fill: color-mix(in srgb, var(--dg5) 14%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg5) 70%, transparent); }
+.dg-c6 { fill: color-mix(in srgb, var(--dg6) 13%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg6) 70%, transparent); }
+.dg-c7 { fill: color-mix(in srgb, var(--dg7) 12%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg7) 70%, transparent); }
+.dg-c8 { fill: color-mix(in srgb, var(--dg8) 13%, var(--bg-elevated)); stroke: color-mix(in srgb, var(--dg8) 75%, transparent); }
+.dg-g .dg-node { transition: filter .15s; }
+.dg-g:hover .dg-node { filter: brightness(1.12); }
+.dg-start { fill: var(--text-dim); stroke: none; }
+.dg-endring { fill: none; stroke: var(--text-dim); stroke-width: 1.7; }
+
+.dg-text { fill: var(--text); font-size: 13px; font-weight: 550; }
+.dg-etext { fill: var(--text-dim); font-size: 11.5px; }
+.dg-left { text-anchor: start; }
+.dg-elabel { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+.dg-note { fill: color-mix(in srgb, var(--dg2) 12%, var(--panel)); stroke: color-mix(in srgb, var(--dg2) 55%, transparent); stroke-width: 1.2; }
+
+.dg-title { fill: var(--text); font-size: 14px; font-weight: 650; }
+.dg-grid { stroke: var(--line-soft, var(--line)); stroke-width: 1; }
+.dg-tick { fill: var(--text-faint); font-size: 11px; }
+.dg-val { fill: var(--text-dim); font-size: 11px; font-weight: 600; }
+.dg-big { fill: var(--text); font-size: 20px; font-weight: 700; }
+
+.dg-s0 { --c: var(--dg0); } .dg-s1 { --c: var(--dg1); } .dg-s2 { --c: var(--dg4); }
+.dg-s3 { --c: var(--dg2); } .dg-s4 { --c: var(--dg5); } .dg-s5 { --c: var(--dg3); }
+.dg-s6 { --c: var(--dg6); } .dg-s7 { --c: var(--dg7); } .dg-s8 { --c: var(--dg8); }
+.dg-bar, .dg-slice, .dg-sw, .dg-dot { fill: var(--c); stroke: none; }
+.dg-slice { stroke: var(--panel); stroke-width: 2; }
+.dg-bar { transition: opacity .15s; }
+.dg-bar:hover { opacity: .8; }
+.dg-lineplot { fill: none; stroke: var(--c); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.dg-dot { stroke: var(--panel); stroke-width: 2; }
+.dg-area { fill: color-mix(in srgb, var(--c) 16%, transparent); stroke: none; }

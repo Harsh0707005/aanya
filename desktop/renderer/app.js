@@ -3631,10 +3631,22 @@
       if (event.type === 'reply_start') {
         // A new model step: what was written before it was a step, not the reply.
         stream.preview = '';
+        stream.diagrams = {};
+        stream._drawSince = {};
         if (stream._writer) stream._writer.shown = 0;
         return;
       }
       stream.preview = (stream.preview || '') + (event.text || '');
+      writePreview(stream, asst, conversationId);
+      return;
+    }
+
+    // A helper finished a drawing: it takes the place of its marker and the
+    // text held at that spot carries on.
+    if (event.type === 'diagram') {
+      if (stream.answered) return;
+      stream.diagrams = stream.diagrams || {};
+      stream.diagrams[event.index] = event.markdown ? { md: event.markdown } : { failed: true };
       writePreview(stream, asst, conversationId);
       return;
     }
@@ -4435,7 +4447,21 @@
     if (w.raf) return;
     const tick = (now) => {
       w.raf = 0;
-      const target = w.target != null ? w.target : (stream.preview || '');
+      const raw = w.target != null ? w.target : (stream.preview || '');
+      // Drawings still being made hold the text at their spot (placeholder
+      // shown); a finished one takes its marker's place.
+      let held = window.AanyaDiagramStream.apply(raw, stream.diagrams);
+      if (held.waiting >= 0) {
+        const since = stream._drawSince || (stream._drawSince = {});
+        if (!since[held.waiting]) {
+          since[held.waiting] = now;
+          setTimeout(() => writePreview(stream, asst, conversationId), 46000);
+        } else if (now - since[held.waiting] > 45000) {
+          (stream.diagrams || (stream.diagrams = {}))[held.waiting] = { failed: true };
+          held = window.AanyaDiagramStream.apply(raw, stream.diagrams);
+        }
+      }
+      const target = held.text;
       if (w.shown > target.length) w.shown = target.length;
       const backlog = target.length - w.shown;
       if (backlog > 0) {
@@ -4444,6 +4470,7 @@
         // Land on a word boundary when one is close, so words appear whole.
         const sp = target.indexOf(' ', next);
         if (sp !== -1 && sp - next <= 6) next = sp + 1;
+        next = window.AanyaDiagramStream.atomicEnd(target, next);
         w.shown = next;
         paintPartial(asst, target.slice(0, w.shown));
         if (conversationId === state.currentId) maybeScroll();
