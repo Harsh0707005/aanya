@@ -344,7 +344,14 @@
     }
 
     // Main axis.
-    const LAYER_GAP = g.edges.some((e) => e.label) ? 112 : 84;
+    // Room between layers for the widest edge label, so a label never lands on a box.
+    let labelMain = 0;
+    g.edges.forEach((e) => {
+      if (!e.label) return;
+      const ls = wrap(e.label, 22);
+      labelMain = Math.max(labelMain, vertical ? ls.length * 15 + 8 : Math.max(...ls.map((l) => textWidth(l, 11.5))) + 14);
+    });
+    const LAYER_GAP = Math.max(g.edges.some((e) => e.label) ? 112 : 84, labelMain + (vertical ? 64 : 72));
     const m = new Map();
     let at = 0;
     layers.forEach((L) => {
@@ -362,11 +369,10 @@
       if (g.dir === 'BT') y = totalMain - y;
       if (g.dir === 'RL') x = totalMain - x;
       d.x = x; d.y = y;
-      if (d.dummy) return;
       minX = Math.min(minX, x - d.w / 2); maxX = Math.max(maxX, x + d.w / 2);
       minY = Math.min(minY, y - d.h / 2); maxY = Math.max(maxY, y + d.h / 2);
     });
-    return { info, chains, vertical, back, bounds: { minX, minY, maxX, maxY } };
+    return { info, chains, vertical, back, nLayers, bounds: { minX, minY, maxX, maxY } };
   }
 
   function nodeColor(g, id, dagIn, dagOut) {
@@ -426,7 +432,9 @@
   function renderFlow(src) {
     const g = parseFlow(src);
     if (!g) return null;
-    const L = layoutFlow(g);
+    let L = layoutFlow(g);
+    // A long chain left to right is wider than any column: let it run down instead.
+    if (L.vertical === false && L.nLayers > 5 && g.dir !== 'TB-forced') { g.dir = 'TB'; L = layoutFlow(g); }
     const { info, chains, vertical, back, bounds } = L;
     const PAD = 22;
     const hasLoop = g.edges.some((e) => e.from === e.to);
@@ -558,8 +566,14 @@
       + lines.map((ln, i) => `<tspan x="${r1(x)}" dy="${i === 0 ? 0 : 15}">${esc(ln)}</tspan>`).join('') + '</text></g>';
   }
 
+  function sig(str) {
+    let h = 5381;
+    for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+
   function wrapSvg(kind, W, H, inner, extra) {
-    return `<figure class="dg-wrap dg-${kind}" role="img"${extra ? ' ' + extra : ''}><div class="dg-scroll">`
+    return `<figure class="dg-wrap dg-${kind}" role="img" data-sig="${sig(inner)}"${extra ? ' ' + extra : ''}><div class="dg-scroll">`
       + `<svg class="dg-svg" xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${inner}</svg></div></figure>`;
   }
 

@@ -74,3 +74,26 @@
 
 .dg-ring { fill: none; stroke: inherit; stroke-width: 1.4; }
 .dg-node + .dg-ring { stroke: var(--text-dim); }
+
+/* Pan, zoom, full screen (diagram-ui.js). */
+.dg-wrap { position: relative; }
+.dg-scroll.dg-live { display: block; overflow: hidden; padding: 4px; cursor: grab; touch-action: none; }
+.dg-scroll.dg-live.dg-grab { cursor: grabbing; }
+.dg-live .dg-svg { max-width: none; height: auto; user-select: none; -webkit-user-select: none; }
+.dg-tools {
+  position: absolute; top: 8px; right: 8px; display: flex; align-items: center; gap: 4px;
+  padding: 3px; border-radius: 10px; background: color-mix(in srgb, var(--panel) 88%, transparent);
+  border: 1px solid var(--line); backdrop-filter: blur(6px); opacity: .55; transition: opacity .15s; z-index: 2;
+}
+.dg-wrap:hover .dg-tools, .dg-tools:focus-within, .dg-full .dg-tools { opacity: 1; }
+.dg-btn {
+  min-width: 26px; height: 26px; padding: 0 7px; border: 0; border-radius: 7px; cursor: pointer;
+  background: transparent; color: var(--text-dim); font: 600 13px var(--font-ui);
+}
+.dg-btn:hover { background: var(--panel-2); color: var(--text); }
+.dg-zoom { min-width: 38px; text-align: center; font-size: 11px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.dg-wrap.dg-full {
+  position: fixed; inset: 20px; z-index: 3000; margin: 0; border-radius: 16px;
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .55), 0 24px 80px rgba(0, 0, 0, .5); display: flex; flex-direction: column; justify-content: center;
+}
+body.dg-lock { overflow: hidden; }

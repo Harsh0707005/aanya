@@ -25,6 +25,9 @@
 
   function patch(cur, next) {
     if (cur.isEqualNode(next)) return;
+    // A drawing the reader has zoomed or panned is left alone while its content is unchanged.
+    if (cur.nodeType === 1 && next.nodeType === 1 && cur.classList.contains('dg-wrap') && next.classList.contains('dg-wrap')
+      && cur.getAttribute('data-sig') && cur.getAttribute('data-sig') === next.getAttribute('data-sig')) return;
     if (cur.nodeType === 3 || cur.nodeType === 8) {
       if (cur.nodeValue !== next.nodeValue) cur.nodeValue = next.nodeValue;
       return;

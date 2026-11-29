@@ -138,4 +138,28 @@ t('markdown: a draw block shows a placeholder', () => {
   assert.ok(h.includes('dg-pending') && h.includes('sequence diagram'));
 });
 
+t('a long left-to-right chain runs down instead of off the side, and nothing falls outside the frame', () => {
+  const chain = 'flowchart LR\n' + Array.from({ length: 8 }, (_, i) => `N${i}[Step ${i}] -- label ${i} --> N${i + 1}[Step ${i + 1}]`).join('\n')
+    + '\nS[(Shared)] -.-> N1\nS -.-> N5';
+  const html = D.render('flow', esc(chain));
+  const vb = /viewBox="0 0 (\d+) (\d+)"/.exec(html);
+  const W = +vb[1]; const H = +vb[2];
+  assert.ok(H > W, `taller than wide: ${W}x${H}`);
+  const nums = [...html.matchAll(/ (?:x|cx)="(-?[\d.]+)"/g)].map((m) => +m[1]);
+  assert.ok(nums.every((x) => x >= 0 && x <= W), 'every x inside the frame');
+  const ys = [...html.matchAll(/ (?:y|cy)="(-?[\d.]+)"/g)].map((m) => +m[1]);
+  assert.ok(ys.every((y) => y >= 0 && y <= H), 'every y inside the frame');
+  const paths = [...html.matchAll(/<path class="dg-edge[^"]*" d="([^"]+)"/g)].flatMap((m) => m[1].match(/-?\d+(?:\.\d+)?/g).map(Number));
+  assert.ok(paths.every((v) => v >= -1 && v <= Math.max(W, H) + 1), 'every edge point inside the frame');
+});
+
+t('a drawing carries a signature so repaints leave a zoomed one alone', () => {
+  const a = D.render('flow', esc('A --> B'));
+  const b = D.render('flow', esc('A --> B'));
+  const c = D.render('flow', esc('A --> C'));
+  const sg = (h) => /data-sig="([^"]+)"/.exec(h)[1];
+  assert.strictEqual(sg(a), sg(b));
+  assert.notStrictEqual(sg(a), sg(c));
+});
+
 console.log(`\n${n} passed`);

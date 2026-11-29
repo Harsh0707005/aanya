@@ -61,6 +61,8 @@ Feb: 180
 ```
 type is bar, hbar, line, area, pie or donut. Single series: Label: value lines. Several series: a "labels: Jan, Feb, Mar" line, then "series Name: 1, 2, 3" lines.
 
+Never connect a shared service (a symbol table, a logger, an error handler, a database everything uses) to every box: draw it once, linked to one box or as a separate note, or leave it out of the drawing and say so in a label. A drawing with arrows from everything to one box is unreadable.
+
 Rules: at most 12 boxes or 8 participants or 12 data points. Labels of a few words. Use only names, steps and numbers that are in the description; never invent a number or a step. If the description does not hold enough to draw something true, reply with exactly: NONE"""
 
 
