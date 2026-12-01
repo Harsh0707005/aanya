@@ -2,6 +2,16 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.69": {
+      "date": "2026-12-02",
+      "kind": "improvement",
+      "notes": [
+        "drawings now show braces in state names correctly instead of odd number codes",
+        "new accounts no longer see aanya keep asking for suggestion cards over and over",
+        "aanya stays free to talk while work runs: every errand now goes to a helper, so a long job never holds up your next message"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.68": {
       "date": "2026-11-29",
       "kind": "feature",
