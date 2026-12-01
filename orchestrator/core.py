@@ -20,6 +20,13 @@ from .providers.base import Message
 from . import stage_log, tool_selection
 from .system_prompt import datetime_block, load_stable_system_prompt, load_system_prompt  # noqa: F401
 from .tasks.runner import MANAGER_ONLY_TOOLS
+
+# The only tools the manager may call itself; everything else is dispatched.
+MANAGER_INLINE_TOOLS = {
+    "ask_user", "get_tool_schema", "share_with_user",
+    "remember", "search_memory", "update_memory", "forget",
+    "site_note", "task_note",
+}
 from .tools import all_schemas, execute, load_tools
 from .tools.registry import families as tool_families
 from .tools.registry import media_output as tool_media_output
@@ -474,6 +481,10 @@ def _execute_call(call, cancel_event=None, excluded=None) -> str:
             f"error: tool '{call.name}' is not available in this run — it is reserved "
             "for the manager loop. You are a background worker: do the work yourself "
             "with the tools you have; do not dispatch, list, check on or cancel tasks."
+        ) if call.name in MANAGER_ONLY_TOOLS else (
+            f"error: you are the manager and do not do work yourself, so '{call.name}' "
+            "was not run. Put this in start_task (a short title, the full instruction in "
+            "request) and tell the person it has started."
         )
     if call.name == "get_tool_schema" and excluded:
         wanted = [n for n in (call.arguments.get("tool_names") or []) if n not in excluded]
@@ -1198,6 +1209,19 @@ def run(
     excluded = set(exclude_tools or set())
     if not manager:
         excluded |= MANAGER_ONLY_TOOLS
+    else:
+        # The manager never does work itself: anything that is not a task
+        # control, a question to the person, or a note to memory is the
+        # workers' job. A manager busy in a long tool call blocks every
+        # message behind it (and, on the shared server, every other person's
+        # turn that waits on this one's slot).
+        try:
+            excluded |= {
+                s["name"] for s in (all_schemas() or [])
+                if s["name"] not in MANAGER_INLINE_TOOLS and s["name"] not in MANAGER_ONLY_TOOLS
+            }
+        except Exception:
+            pass
     # Shared production server: do not even offer the model tools that act on
     # the server itself (the registry refuses them regardless). Empty in dev
     # and for the owner. See tools/policy.py.
