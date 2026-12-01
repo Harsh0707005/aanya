@@ -1,4 +1,5 @@
 from ..providers.base import Message
+import re
 from . import store
 
 _RECENT_LIMIT = 6
@@ -91,7 +92,7 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
             continue
 
         messages.append(Message(role="user", content=ex["query"]))
-        content = ex["response"]
+        content = strip_action_footer(ex["response"])
         # Replay not just what aanya SAID but what it actually DID that turn, so
         # a follow-up like "what did you just change?" can be answered from the
         # real tool calls instead of the model guessing about its own past.
@@ -99,6 +100,16 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
             content += f"\n\n[Actions I took this turn: {actions}]"
         messages.append(Message(role="assistant", content=content))
     return messages
+
+
+_FOOTER_RE = re.compile(r"\n*\[Actions (?:I took this turn|it took):.*\Z", re.S)
+
+
+def strip_action_footer(text: str) -> str:
+    """Remove a replay-style "[Actions I took this turn: ...]" footer. That
+    footer is written by the system from real tool calls; the model must never
+    author one (it copied the format and claimed actions it never ran)."""
+    return _FOOTER_RE.sub("", text or "").rstrip()
 
 
 def recent_turns() -> list[Message]:

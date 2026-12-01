@@ -3,6 +3,7 @@ import dataclasses
 import json
 import os
 import re
+from .memory.history import strip_action_footer as history_strip_action_footer
 import sys
 import threading
 import time
@@ -2186,6 +2187,7 @@ def _run_loop(
                 response.content = _humanise_auto.polish_reply(response.content or "")
             except Exception:
                 pass
+            response.content = history_strip_action_footer(response.content or "")
             _outbound_files.attach_media_paths(response.content or "")
             exchange_id = log_exchange(
                 provider=provider_name,
