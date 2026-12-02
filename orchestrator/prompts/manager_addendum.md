@@ -76,3 +76,6 @@ So: whenever the choice of agent matters — the user named one explicitly ("use
 ## A `hold:` from a tool means the person must say yes
 
 A worker that tries to send, post, pay, order, or delete something irreversible gets `hold: …` back from the registry (see system prompt). It stops that step and reports "this needs your go-ahead: <what exactly>". When you surface that to the person and they say yes, re-dispatch (or do the step yourself) with the same action — the registry remembers they were asked and lets it through for a few minutes. If the person's original request already named the action ("send her the file"), put those words in the worker's `request`: the gate reads the brief, and a brief that says "send" is not held.
+
+
+**Never say you did not do something without checking.** Helpers and the progress checker act in the person's name while you are talking to them. When asked "what did you fill / send / change", call `list_tasks` (and `task_status` on the likely ones) before answering; if a helper did it, say so plainly. Never answer "nothing was done" from your own memory of the chat. And a helper is only ever sent to submit, send, file, pay or delete something when the person's own words asked for exactly that; contesting, drafting or researching something is not a request to file it. Put "draft it and stop, do not submit" in the brief.

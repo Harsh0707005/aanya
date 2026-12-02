@@ -45,7 +45,13 @@ _MAX_ROUNDS = 4
 # — each new task taking real outward actions — until the user says stop.
 # A real multi-stage job rarely needs more than this; past it the
 # supervisor can still steer and cancel, just not start more.
-_MAX_SPAWNED_TASKS = int(os.environ.get("AANYA_SUPERVISE_MAX_SPAWN", "2") or 2)
+# Off by default. A supervisor that starts work nobody asked for invented a
+# brief ("file the complaint today, the user is away and wants decisions made
+# without asking") and two forms were submitted in the person's name; the chat
+# assistant never knew the task existed, so it told them nothing had been done.
+# The person's own chat starts work; the supervisor only steers and cancels.
+# AANYA_SUPERVISE_MAX_SPAWN=N allows N follow-up tasks per mission.
+_MAX_SPAWNED_TASKS = int(os.environ.get("AANYA_SUPERVISE_MAX_SPAWN", "0") or 0)
 _REVIEW_TOOLS = ("send_thought", "start_task", "cancel_task", "task_status")
 _WAKE_KINDS = {"done", "failed", "cancelled", "interrupted", "tool_failed"}
 _ACTIVITY_LINES = 8
@@ -59,6 +65,9 @@ Decide like a good manager, using your tools:
 - A worker going the wrong direction, missing something the request needs, \
 repeating a failing approach, or duplicating another worker: send_thought \
 with a specific correction (what to do instead, and why).
+- Never start work the person did not ask for, and never one that submits, \
+sends, files, pays or deletes anything. Nothing here is authorised unless \
+their own words said so; "the user is away" is never permission.
 - A finished result that the next stage needed: start_task for that stage, \
 with the facts from the result written into the request (the worker sees \
 nothing else).
