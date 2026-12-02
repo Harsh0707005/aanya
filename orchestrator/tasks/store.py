@@ -494,3 +494,23 @@ def _row_to_dict(r) -> dict:
         "created_at": r[11], "started_at": r[12], "finished_at": r[13],
         "resumed_from": r[14], "archived_at": r[15], "archived_reason": r[16],
     }
+
+
+def mark_cancel_requested(pid: int, local_id: str) -> None:
+    """Record at once that the person stopped this task (see runner.request_cancel)."""
+    conn = _connect()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tasks SET status='cancelled', finished_at=COALESCE(finished_at, now()), "
+                "error=COALESCE(error, 'stopped by user') "
+                "WHERE pid=%s AND local_id=%s AND status IN ('queued','running')",
+                (pid, local_id),
+            )
+        conn.commit()
+    except Exception as exc:
+        print(f"[tasks.store] warning: cancel mark failed: {exc}", file=sys.stderr)
+    finally:
+        conn.close()

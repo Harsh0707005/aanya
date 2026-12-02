@@ -11,7 +11,7 @@ def _cancel_task(task_id: str) -> str:
         return f"Task {task.id} \"{task.title}\" is already {task.status.value} — nothing to cancel."
     # Signal cooperative cancellation. The worker stops at its next step boundary
     # and transitions to CANCELLED. (Only ever done because the user asked.)
-    task.cancel_event.set()
+    runner.request_cancel(task)
     return (
         f"Cancelling task {task.id} \"{task.title}\". It will stop shortly (at its next step). "
         "Tell the user it's being cancelled."

@@ -1880,7 +1880,7 @@ def cancel_task(task_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"no task '{task_id}'")
     if task.is_terminal():
         return {"cancelled": False, "status": task.status.value, "detail": "already finished"}
-    task.cancel_event.set()
+    task_runner.request_cancel(task)
     return {"cancelled": True, "status": TaskStatus.CANCELLED.value}
 
 

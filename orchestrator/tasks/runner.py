@@ -273,7 +273,7 @@ def resume_interrupted_after_restart() -> list[str]:
     Only conversation work (source 'task'): schedules and watchers fire again
     on their own. Only tasks from the last AANYA_AUTO_RESUME_HOURS (12), and at
     most twice per original task, so a task that itself brings the process
-    down cannot loop. AANYA_AUTO_RESUME=0 turns this off. Returns the new ids.
+    down cannot loop. Off unless AANYA_AUTO_RESUME=1: it re-ran outward work (filing, sending) on every launch. Returns the new ids.
     """
     global _auto_resume_done
     with _sweep_lock:
@@ -282,7 +282,7 @@ def resume_interrupted_after_restart() -> list[str]:
         _auto_resume_done = True
     _sweep_orphans_once()
     interrupted = list(_swept_rows)
-    if os.environ.get("AANYA_AUTO_RESUME", "1").strip().lower() in ("0", "false", "no", "off"):
+    if os.environ.get("AANYA_AUTO_RESUME", "0").strip().lower() in ("0", "false", "no", "off"):
         return []
     try:
         hours = float(os.environ.get("AANYA_AUTO_RESUME_HOURS", "12") or 12)
@@ -382,6 +382,18 @@ def _persist(task: Task, source: str, resumed_from: int | None = None) -> None:
         )
     except Exception:
         pass
+
+def request_cancel(task: Task) -> None:
+    """Stop a task AND record the stop durably right away. The worker only
+    writes CANCELLED when it reaches its next step, so closing aanya first left
+    the row 'running', which the next start swept to 'interrupted' and resumed:
+    a task the person had stopped came back on every launch."""
+    task.cancel_event.set()
+    try:
+        tasks_store.mark_cancel_requested(os.getpid(), task.id)
+    except Exception:
+        pass
+
 
 # Event kinds passed to the sink: "started", "done", "failed", "slow",
 # "cancelled", "tool_failed" (a tool call inside the task errored — fired at

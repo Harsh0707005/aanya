@@ -150,6 +150,7 @@ def _run_recovery(runner, monkeypatch, swept, rows):
 
 
 def test_recent_conversation_work_is_resumed(fresh_runner, monkeypatch):
+    monkeypatch.setenv("AANYA_AUTO_RESUME", "1")
     swept = [{"id": 1, "title": "a", "pid": 9, "local_id": "t1"},
              {"id": 2, "title": "b", "pid": 9, "local_id": "t2"},
              {"id": 3, "title": "c", "pid": 9, "local_id": "t3"}]
@@ -164,6 +165,7 @@ def test_recent_conversation_work_is_resumed(fresh_runner, monkeypatch):
 
 
 def test_recovery_still_works_if_a_dispatch_swept_first(fresh_runner, monkeypatch):
+    monkeypatch.setenv("AANYA_AUTO_RESUME", "1")
     swept = [{"id": 1, "title": "a", "pid": 9, "local_id": "t1"}]
     rows = [{"id": 1, "title": "a", "request": "r", "source": "task:t1:a", "user_id": None, "resumes_so_far": 0}]
     from orchestrator.tasks import store
@@ -204,3 +206,11 @@ def test_resume_chain_depth_and_window_from_the_real_table():
             assert got == {a: 0, b: 1}
         finally:
             c.execute("DELETE FROM tasks WHERE pid = %s", (pid,))
+
+
+def test_nothing_is_resumed_unless_asked(fresh_runner, monkeypatch):
+    monkeypatch.delenv("AANYA_AUTO_RESUME", raising=False)
+    from orchestrator.tasks import store
+    monkeypatch.setattr(store, "mark_orphans_interrupted",
+                        lambda: [{"id": 1, "title": "a", "pid": 9, "local_id": "t1"}])
+    assert fresh_runner.resume_interrupted_after_restart() == []
