@@ -1623,6 +1623,41 @@ _REPEAT_ABORT_AT = 6
 # fail LOUDLY with the reason instead of pretending the work is complete.
 _EMPTY_REPLY_LIMIT = 2
 
+# A reply that says an outward action is happening or done when this run called
+# no tool at all. Judged by the small model, language and wording free; only
+# asked for short tool-less replies, so ordinary chat pays nothing.
+_UNBACKED_MAX_CHARS = 600
+
+
+def _claims_unbacked_action(text: str) -> bool:
+    """True when the reply states that something is being done or was done
+    (sent, filed, checked, changed...) rather than drafting, asking or planning.
+    Fails open: any error or doubt means False."""
+    text = (text or "").strip()
+    if not text or len(text) > _UNBACKED_MAX_CHARS:
+        return False
+    try:
+        from .config import provider_for_role
+        from .providers import hints
+        from .providers.base import Message
+
+        t1 = hints.thinking.set("never")
+        t2 = hints.max_output_tokens.set(4)
+        try:
+            res = provider_for_role("utility").complete(
+                [Message(role="user", content=text)],
+                system=("Does this assistant reply state that it is performing, or has "
+                        "performed, a real action in the world (sending, filing, posting, "
+                        "checking, changing something), as opposed to drafting text, "
+                        "asking a question, giving advice or planning? Answer YES or NO."),
+            )
+            return (res.content or "").strip().upper().lstrip("*\"'` ").startswith("Y")
+        finally:
+            hints.max_output_tokens.reset(t2)
+            hints.thinking.reset(t1)
+    except Exception:
+        return False
+
 
 def _finish_reason(response) -> str:
     """Best-effort provider stop reason from the raw response, for the
@@ -2062,6 +2097,7 @@ def _run_loop(
     info = _InfoGainTracker()
     looping = False
     empty_replies = 0
+    unbacked_nudged = False
     providers_tried: list[str] = []
     failure_head = ""  # set when the run stops early for a reason other than the cap
     tools = None
@@ -2158,6 +2194,19 @@ def _run_loop(
             )))
             continue
         empty_replies = 0
+
+        if (not response.tool_calls and not action_records and not unbacked_nudged
+                and not _is_worker_source(source)
+                and _claims_unbacked_action(response.content or "")):
+            unbacked_nudged = True
+            _status("reply claims an action but no tool was called — asking for the real call")
+            messages.append(Message(role="assistant", content=response.content or ""))
+            messages.append(Message(role="user", content=(
+                "You just said an action is happening or done, but you have called no tool in "
+                "this run, so nothing was sent, filed or checked. Make the real tool call now "
+                "(or dispatch a worker). If you cannot, say plainly that it has NOT been done."
+            )))
+            continue
 
         # Re-check the instant the response arrives, BEFORE doing anything with
         # it — this is the key discard point. The provider call above can't be
