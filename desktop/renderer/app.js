@@ -2236,66 +2236,72 @@
       state.processing = !!data.processing && computeConnState() === 'ok';
       $('#processing-label').classList.toggle('show', state.processing);
       renderMessages();
-      // Every task id this conversation's persisted history mentions belongs
-      // to it — record that ownership so a later live update naming the same
-      // (possibly reused, post-restart) local id can be recognized as
-      // belonging elsewhere instead of being guessed onto this conversation.
-      //
-      // A task's status is recorded MORE THAN ONCE across a conversation (a
-      // mid-flight persist writes 'running' with no title, the terminal
-      // persist writes 'done' with one), so what matters is the LAST record
-      // per id, not the first non-terminal one. Seeding on the first
-      // 'running' record left a phantom card labelled just "t12" with a
-      // Cancel button, even though the same conversation goes on to record
-      // t12 as 'done' ("Bring api.doitaanya.com live on aanya-server + ship
-      // DMG 1.0.5"). So reduce to the latest record per id first, and only
-      // then decide whether a card should exist at all.
-      const latest = new Map();
-      for (const m of state.messages) {
-        for (const t of m.tasks || []) {
-          // A monitor/scheduled run persisted onto a message is not this
-          // conversation's task — don't learn ownership from it either.
-          if (isMonitorSourced(t)) continue;
-          const tid = normalizeTaskId(t.task_id || t.id);
-          if (!tid) continue;
-          state.taskOwners.set(tid, id);
-          latest.set(tid, t);
+      // The messages are on screen by now. Restoring the live state of other
+      // chats' running work must never replace them with a load error.
+      try {
+        // Every task id this conversation's persisted history mentions belongs
+        // to it — record that ownership so a later live update naming the same
+        // (possibly reused, post-restart) local id can be recognized as
+        // belonging elsewhere instead of being guessed onto this conversation.
+        //
+        // A task's status is recorded MORE THAN ONCE across a conversation (a
+        // mid-flight persist writes 'running' with no title, the terminal
+        // persist writes 'done' with one), so what matters is the LAST record
+        // per id, not the first non-terminal one. Seeding on the first
+        // 'running' record left a phantom card labelled just "t12" with a
+        // Cancel button, even though the same conversation goes on to record
+        // t12 as 'done' ("Bring api.doitaanya.com live on aanya-server + ship
+        // DMG 1.0.5"). So reduce to the latest record per id first, and only
+        // then decide whether a card should exist at all.
+        const latest = new Map();
+        for (const m of state.messages) {
+          for (const t of m.tasks || []) {
+            // A monitor/scheduled run persisted onto a message is not this
+            // conversation's task — don't learn ownership from it either.
+            if (isMonitorSourced(t)) continue;
+            const tid = normalizeTaskId(t.task_id || t.id);
+            if (!tid) continue;
+            state.taskOwners.set(tid, id);
+            latest.set(tid, t);
+          }
         }
+        // Even the last record can lie: a task whose owning process DIED
+        // mid-work never gets a terminal record, so its final persisted status
+        // stays 'running' forever (the "Create a new email account for Aanya
+        // (retry 1)" card was exactly this — its process died and nothing ever
+        // superseded the record). Anything seeded from history is therefore
+        // only a provisional, last-known guess: flag it `fromHistory` so the
+        // card can say so and withhold Cancel, and never let it overwrite a
+        // genuinely live entry that refreshTasks()/GET /tasks already supplied
+        // (those are fresh objects from the brain's real registry, so they
+        // carry no `fromHistory` key and keep their normal treatment).
+        for (const [tid, t] of latest) {
+          if (!t.status || isTerminal(t.status)) continue;
+          if (state.tasks.has(tid)) continue;
+          state.tasks.set(tid, {
+            id: tid,
+            title: t.title,
+            status: t.status,
+            result: t.result,
+            error: t.error,
+            conversation_id: id,
+            fromHistory: true,
+          });
+        }
+        renderTasks();
+        _restoreLiveExchanges(id);
+        _reattachLiveTasks(id);
+        if (!liveHere && state.messages.some((m) => m.pending)) watchPendingTurn(id, requestToken);
+        // Reconcile against the live task list: a fromHistory 'running' phantom
+        // or a leaked server processing flag must not keep the header lit when
+        // nothing is actually running for this conversation.
+        await reconcileProcessing();
+        // reconcileProcessing may have refreshed statuses; re-attach again so
+        // chips match the live entries, not the pre-fetch copies.
+        if (state.viewToken === requestToken && state.currentId === id) _reattachLiveTasks(id);
+      } catch (restoreErr) {
+        console.error('restoring live state after load failed', restoreErr);
       }
-      // Even the last record can lie: a task whose owning process DIED
-      // mid-work never gets a terminal record, so its final persisted status
-      // stays 'running' forever (the "Create a new email account for Aanya
-      // (retry 1)" card was exactly this — its process died and nothing ever
-      // superseded the record). Anything seeded from history is therefore
-      // only a provisional, last-known guess: flag it `fromHistory` so the
-      // card can say so and withhold Cancel, and never let it overwrite a
-      // genuinely live entry that refreshTasks()/GET /tasks already supplied
-      // (those are fresh objects from the brain's real registry, so they
-      // carry no `fromHistory` key and keep their normal treatment).
-      for (const [tid, t] of latest) {
-        if (!t.status || isTerminal(t.status)) continue;
-        if (state.tasks.has(tid)) continue;
-        state.tasks.set(tid, {
-          id: tid,
-          title: t.title,
-          status: t.status,
-          result: t.result,
-          error: t.error,
-          conversation_id: id,
-          fromHistory: true,
-        });
-      }
-      renderTasks();
-      _restoreLiveExchanges(id);
-      _reattachLiveTasks(id);
-      if (!liveHere && state.messages.some((m) => m.pending)) watchPendingTurn(id, requestToken);
-      // Reconcile against the live task list: a fromHistory 'running' phantom
-      // or a leaked server processing flag must not keep the header lit when
-      // nothing is actually running for this conversation.
-      await reconcileProcessing();
-      // reconcileProcessing may have refreshed statuses; re-attach again so
-      // chips match the live entries, not the pre-fetch copies.
-      if (state.viewToken === requestToken && state.currentId === id) _reattachLiveTasks(id);
     } catch (err) {
       if (state.viewToken !== requestToken || state.currentId !== id) return;
       if (err && err.kind === 'auth') setAuthRejected(true);
