@@ -996,6 +996,16 @@
         "first aanya desktop app for mac",
         "chat, dark and light themes, native theme sync, settings"
       ]
+    },
+    "1.0.70": {
+      "date": "2026-12-03",
+      "kind": "fix",
+      "notes": [
+        "listening no longer slows your mac down",
+        "stopped tasks stay stopped after a restart",
+        "aanya no longer says she sent something she didn't"
+      ],
+      "walkthrough": "none"
     }
   }
 }

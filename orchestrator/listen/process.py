@@ -39,6 +39,7 @@ _WAIT_FOR_PIECES_S = 600  # how long finalize waits for the last transcriptions
 _MAX_NOTE_CHARS = 90_000  # transcript handed to the notes model in one go
 _FACT_LIMIT = 5
 
+_ECHO_LOCK = threading.Lock()
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="listen-stt")
 
 # Things Whisper writes when a piece holds no speech at all.
@@ -606,7 +607,8 @@ def _echo_free(seg: dict, path: Path, wait: bool = True) -> Path | None:
         mic = _decode(path)
         if ref is None or mic is None:
             return None
-        cleaned, gain = echo.cancel(mic, ref[0], lead=ref[1])
+        with _ECHO_LOCK:  # one at a time: each takes ~1 s of CPU and ~500 MB
+            cleaned, gain = echo.cancel(mic, ref[0], lead=ref[1])
         if gain <= 0:
             return None
         import wave

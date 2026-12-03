@@ -173,12 +173,20 @@
 
   async function openSystem(mode) {
     if (mode === 'loopback') {
-      const ds = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      // Loopback sound only comes with a video request, and a full-screen capture at
+      // full rate is what makes the Mac lag. Ask for the smallest, slowest picture.
+      const ds = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 1, max: 1 }, width: { max: 160 }, height: { max: 90 } },
+        audio: true,
+      });
       const audio = ds.getAudioTracks();
       if (!audio.length) { ds.getTracks().forEach((t) => t.stop()); throw new Error('no system audio track'); }
       // The picture is not wanted. It is switched off rather than stopped:
       // on some systems ending the video ends the shared audio with it.
-      ds.getVideoTracks().forEach((t) => { try { t.enabled = false; } catch { /* ignore */ } });
+      ds.getVideoTracks().forEach((t) => {
+        try { t.enabled = false; } catch { /* ignore */ }
+        try { t.applyConstraints({ frameRate: 1, width: 160, height: 90 }).catch(() => {}); } catch { /* ignore */ }
+      });
       const s = new MediaStream(audio);
       s._keep = ds;
       return s;
