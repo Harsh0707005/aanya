@@ -400,6 +400,12 @@ class Session:
                     break
                 if cancel_event is not None and cancel_event.is_set():
                     break
+                if blocking:
+                    # The person wrote while this waited: hand control back at
+                    # once. The command keeps running in the session.
+                    from ..tasks import live_thoughts
+                    if live_thoughts.pending():
+                        break
                 now = time.monotonic()
                 if now >= deadline:
                     break

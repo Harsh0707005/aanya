@@ -891,6 +891,13 @@ def _ssm_run(client: Any, instance_id: str, commands: list, doc: str, timeout: i
     status, output, error = "Pending", "", ""
     while _time.monotonic() < deadline:
         _time.sleep(3)
+        from ..tasks import live_thoughts as _live_thoughts
+        if _live_thoughts.pending():
+            # The person wrote while this was running: hand control back now.
+            # The command keeps running on the machine; its id is returned.
+            return {"command_id": command_id, "status": "InProgress", "output": "", "stderr": "",
+                    "note": "stopped waiting because the person sent a message; the command is "
+                            "still running. Read the message, then check this command id again."}
         try:
             invocations = client.list_command_invocations(CommandId=command_id, Details=True)
         except Exception:

@@ -2236,6 +2236,7 @@
       state.processing = !!data.processing && computeConnState() === 'ok';
       $('#processing-label').classList.toggle('show', state.processing);
       renderMessages();
+      loadPendingInputs();   // questions asked while this chat was in the background
       // The messages are on screen by now. Restoring the live state of other
       // chats' running work must never replace them with a load error.
       try {
@@ -3979,7 +3980,9 @@
       if (host) return host;
     }
     for (const st of state.streams.values()) {
-      if (st.conversationId === inp.conversation_id && st.messageEl && !inp.task_id) return st.messageEl;
+      // A finished turn's element is no longer on screen (the chat was redrawn
+      // from saved history); a card put there would never be seen.
+      if (st.conversationId === inp.conversation_id && st.messageEl && st.messageEl.isConnected && !inp.task_id) return st.messageEl;
     }
     return $$('#messages-inner .msg-assistant').pop() || null;
   }

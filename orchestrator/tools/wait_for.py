@@ -21,6 +21,8 @@ import re
 import sys
 import time
 
+from ..tasks import live_thoughts as _live_thoughts
+
 from ..timeout_inspector import (
     DEFAULT_EXTENSION_GRACE_SECONDS,
     TimeoutInspectionContext,
@@ -228,6 +230,10 @@ def _wait_for(
         while slept < interval:
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
+            if _live_thoughts.pending():
+                return ("stopped waiting: the person sent a message while this wait was running. "
+                        "Read it (it is delivered to you now) and act on it; start the wait again "
+                        "afterwards if it is still needed.")
             time.sleep(min(1.0, interval - slept))
             slept += 1.0
 
