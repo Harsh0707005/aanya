@@ -2091,6 +2091,18 @@
     $('#composer-input').focus();
   }
 
+  // A turn's own exchange outlives the screen it was drawn on (it is kept on
+  // its stream and put back when you return). Whatever path put one on the
+  // wrong chat, it never stays: anything tagged for another conversation is
+  // taken off the page.
+  function purgeForeignExchanges() {
+    const inner = $('#messages-inner');
+    if (!inner) return;
+    for (const ex of inner.querySelectorAll(':scope > .exchange[data-conv]')) {
+      if (ex.dataset.conv !== (state.currentId || '')) ex.remove();
+    }
+  }
+
   function showEmptyChat(fresh) {
     // An OPEN conversation with no saved turns (e.g. the app was closed
     // before its first reply landed) must still look open: keep its title
@@ -2103,6 +2115,7 @@
     if (!(state.currentId && hasLiveStream(state.currentId))) $('#processing-label').classList.remove('show');
     const inner = $('#messages-inner');
     inner.innerHTML = '';
+    inner.dataset.conv = '';
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     const hint = fresh || !state.conversations.length
@@ -2464,6 +2477,7 @@
       if (atBottom) scrollToBottom(true);
     }
     inner.dataset.conv = state.currentId || '';
+    purgeForeignExchanges();
     renderInputsForCurrent();
   }
 
@@ -3458,6 +3472,7 @@
 
     const exchange = document.createElement('div');
     exchange.className = 'exchange';
+    exchange.dataset.conv = conversationId || '';
     exchange.dataset.createdAt = new Date().toISOString();
     // Built even when this send targets a conversation that is not on screen:
     // the stream keeps this element, and reopening the conversation mid-turn
@@ -3576,6 +3591,7 @@
     if (!stream || !event) return;
     const asst = stream.messageEl;
     const onScreen = conversationId === state.currentId;
+    if (!onScreen) purgeForeignExchanges();
 
     if (event.type === 'input_request' || event.type === 'input_resolved') {
       handleInputEvent(event);
@@ -4281,6 +4297,7 @@
     if (!res || !res.queued) return false;
     const exchange = document.createElement('div');
     exchange.className = 'exchange interjection';
+    exchange.dataset.conv = stream.conversationId || '';
     const user = document.createElement('div');
     user.className = 'msg msg-user';
     user.innerHTML = '<div class="bubble"></div><div class="msg-meta"></div>';
