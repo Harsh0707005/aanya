@@ -5866,6 +5866,9 @@
     }
     const id = normalizeTaskId(event.task_id || event.id);
     if (!id) return;
+    // Local task ids (t1, t2…) repeat across conversations. An update that
+    // names another conversation never touches a message on this screen.
+    if (event.conversation_id && asst.isConnected && event.conversation_id !== state.currentId) return;
     const prev = asst._tasks.get(id) || {};
     // Keep what an update didn't carry (a status ping usually has no title).
     const next = {
@@ -6075,6 +6078,7 @@
         const known = state.tasks.get(id);
         if (known && known.fromHistory) continue;
         if (known && taskBelongsElsewhere(asst, id, known.title)) continue;
+        if (known && known.conversation_id && known.conversation_id !== state.currentId) continue;
         let next = null;
         if (known && known.status && isTerminal(known.status)) {
           // It finished while we were not listening: show how it ended.
@@ -6276,18 +6280,17 @@
       // (explicit conversation_id OR a previously-learned owner). Missing
       // conversation_id used to skip the whole block — including the label
       // recompute — which is one path that left "aanya is working…" stuck.
-      // A message already on screen that holds this task is updated even when
-      // the event carries no owner we know: its "done" was being dropped
-      // whenever the owner was unresolved, leaving "Still working" up.
       let matched = null;
-      for (const asst of $$('.msg-assistant')) {
-        if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
-          matched = asst;
-          updateTaskChip(asst, ev);
-          break;
-        }
-      }
       if (owner && owner === state.currentId) {
+        // Only the message that started it shows it: a later message that
+        // just mentioned the task (a redirect while it ran) is left alone.
+        for (const asst of $$('.msg-assistant')) {
+          if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
+            matched = asst;
+            updateTaskChip(asst, ev);
+            break;
+          }
+        }
         if (!matched) {
           // New task for this conversation, not yet attached to any
           // message — the dispatching message is unambiguously the most
