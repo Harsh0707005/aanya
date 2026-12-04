@@ -42,8 +42,17 @@
     return parts.join('');
   }
 
+  // An odd number of ** means one is stray (the writer lost its partner). A
+  // closing mark with no opener (glued to a word, followed by a space) is
+  // dropped so it can't pair up wrongly with the next ** and bold the gaps.
+  function repairBold(text) {
+    const marks = text.match(/\*\*/g);
+    if (!marks || marks.length % 2 === 0) return text;
+    return text.replace(/(\S)\*\*(?=\s)/, '$1');
+  }
+
   function renderInline(escaped) {
-    let s = escaped
+    let s = repairBold(escaped)
       .replace(/`([^`]+)`/g, (m, c) => pathCode(c))
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>');
