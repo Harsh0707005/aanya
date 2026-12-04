@@ -4251,6 +4251,22 @@
     }
     tail.el.hidden = false;
     if (wasHidden) maybeScroll();
+    armLiveTailCheck();
+  }
+
+  // While the strip is up, check with the server every 10 s that the work it
+  // shows is still running: a "done" lost on the way must not leave it up.
+  let _liveTailCheck = null;
+  function armLiveTailCheck() {
+    if (_liveTailCheck) return;
+    _liveTailCheck = setInterval(() => {
+      if (!_liveTail || _liveTail.el.hidden) {
+        clearInterval(_liveTailCheck);
+        _liveTailCheck = null;
+        return;
+      }
+      reconcileProcessing().catch(() => {});
+    }, 10000);
   }
 
   /** Text typed while aanya is still on this conversation's reply: add it to
@@ -6243,17 +6259,18 @@
       // (explicit conversation_id OR a previously-learned owner). Missing
       // conversation_id used to skip the whole block — including the label
       // recompute — which is one path that left "aanya is working…" stuck.
-      if (owner && owner === state.currentId) {
-        // Only the message that started it shows it: a later message that
-        // just mentioned the task (a redirect while it ran) is left alone.
-        let matched = null;
-        for (const asst of $$('.msg-assistant')) {
-          if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
-            matched = asst;
-            updateTaskChip(asst, ev);
-            break;
-          }
+      // A message already on screen that holds this task is updated even when
+      // the event carries no owner we know: its "done" was being dropped
+      // whenever the owner was unresolved, leaving "Still working" up.
+      let matched = null;
+      for (const asst of $$('.msg-assistant')) {
+        if (asst._tasks && asst._tasks.has(id) && !taskBelongsElsewhere(asst, id, ev.title)) {
+          matched = asst;
+          updateTaskChip(asst, ev);
+          break;
         }
+      }
+      if (owner && owner === state.currentId) {
         if (!matched) {
           // New task for this conversation, not yet attached to any
           // message — the dispatching message is unambiguously the most
