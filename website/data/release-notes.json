@@ -2,6 +2,17 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.71": {
+      "date": "2026-12-05",
+      "kind": "fix",
+      "notes": [
+        "switching chats no longer lets one chat's answer or helper result show up in another",
+        "the still working note goes away once the helper finishes, instead of lingering",
+        "a message you send during a long wait reaches aanya right away",
+        "stray ** marks no longer bold the wrong words in replies"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.69": {
       "date": "2026-12-02",
       "kind": "improvement",
