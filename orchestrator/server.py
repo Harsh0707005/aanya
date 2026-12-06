@@ -1375,6 +1375,10 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                     # saved traces), so the chat showed it more than once.
                     if task.id in (session.preexisting_task_ids or set()):
                         return
+                    # Nor one a LATER message's turn dispatched while this
+                    # stream was still open.
+                    if activity.claimed_by_other(task.id, session):
+                        return
                     # Same banners the local terminal shows; print_task_event
                     # also mirrors into this session via activity.publish_line.
                     session.note_task(task.id)
@@ -1396,7 +1400,10 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
                     if kind == "activity":
                         # A helper an EARLIER message started reports to that
                         # message, not to this turn (same rule as its task events).
-                        if event.get("task_id") and event["task_id"] in (session.preexisting_task_ids or set()):
+                        if event.get("task_id") and (
+                            event["task_id"] in (session.preexisting_task_ids or set())
+                            or activity.claimed_by_other(event["task_id"], session)
+                        ):
                             return None
                         session.record_activity(event)
                         if scrub_for_caller:
@@ -1714,7 +1721,7 @@ def _stream_tasks_done(session: activity.ActivitySession) -> bool:
                 continue
             if not _task_for_stream(task, session):
                 continue
-            if task.id not in preexisting:
+            if task.id not in preexisting and not activity.claimed_by_other(task.id, session):
                 session.note_task(task.id)
     except Exception:
         pass

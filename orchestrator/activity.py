@@ -43,6 +43,19 @@ _current_session: contextvars.ContextVar["ActivitySession | None"] = contextvars
 )
 
 
+# task id -> the stream whose turn dispatched it (set only by note_task's
+# exact paths). Streams that merely discover tasks in their conversation must
+# not adopt one a different stream dispatched: a stream stays open for up to
+# 45 minutes, and a later message's helpers used to land in an earlier
+# message's trace, so one result showed under several messages.
+_owner: dict[str, "ActivitySession"] = {}
+
+
+def claimed_by_other(task_id: str, session: "ActivitySession") -> bool:
+    owner = _owner.get(task_id)
+    return owner is not None and owner is not session
+
+
 class ActivitySession:
     """One streaming ``/ask`` — receives activity events until closed."""
 
@@ -300,12 +313,14 @@ def note_task(task_id: str) -> None:
         return
     session = _current_session.get()
     if session is not None:
+        _owner[task_id] = session
         session.note_task(task_id)
         return
     tid = threading.get_ident()
     with _lock:
         sessions = [s for s in _sessions if s.thread_id == tid]
     for matched in sessions:
+        _owner[task_id] = matched
         matched.note_task(task_id)
 
 
@@ -326,4 +341,6 @@ def session() -> Iterator[ActivitySession]:
         with _lock:
             if s in _sessions:
                 _sessions.remove(s)
+            for k in [k for k, v in _owner.items() if v is s]:
+                _owner.pop(k, None)
         s.close()

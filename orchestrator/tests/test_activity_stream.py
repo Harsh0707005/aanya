@@ -129,6 +129,32 @@ def test_stream_tasks_done_discovers_tasks_spawned_during_the_request():
             pass
 
 
+def test_open_stream_does_not_adopt_a_helper_a_later_message_started():
+    """A stream stays open while its helper runs; a later message in the same
+    conversation dispatches its own helper. The earlier stream must not take it
+    (that put one result under several messages)."""
+    from orchestrator.tasks import runner as task_runner
+    from orchestrator.tasks.registry import TaskStatus
+    from orchestrator.server import _stream_tasks_done
+
+    with activity.session() as first, activity.session() as second:
+        first.preexisting_task_ids = set()
+        second.preexisting_task_ids = set()
+        task = task_runner.registry().create("later-message-helper", "do it")
+        try:
+            token = activity.bind_current(second)
+            try:
+                activity.note_task(task.id)  # dispatched by the second message
+            finally:
+                activity.reset_current(token)
+            assert task.id in second.task_ids
+            assert _stream_tasks_done(first) is True
+            assert task.id not in first.task_ids
+            assert activity.claimed_by_other(task.id, first)
+        finally:
+            task_runner.registry().update(task.id, status=TaskStatus.DONE, result="ok")
+
+
 def test_ask_stream_emits_activity_then_answer(client, monkeypatch):
     c, srv = client
 
