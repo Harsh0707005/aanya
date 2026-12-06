@@ -36,6 +36,15 @@ def reset_reasoning_effort(token: contextvars.Token) -> None:
         reasoning_effort.set(None)
 
 
+# Seconds a single provider request may take before it is abandoned. None = the
+# SDK default (minutes). Short calls that are normally a few seconds (looking at
+# an image) set this so one stalled request is retried instead of holding up a
+# whole task.
+request_timeout: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "aanya_request_timeout", default=None
+)
+
+
 def effort_for_run(level: str, worker: bool) -> str | None:
     """The reasoning effort a run should ask for: 'low' for a quick or
     standard turn someone is waiting on; None (the API default) for a deep

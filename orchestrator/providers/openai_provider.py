@@ -235,6 +235,9 @@ class OpenAIProvider(ModelProvider):
         if sink is not None:
             return stream_chat(self._client, self._model, openai_messages, kwargs, sink, _tool_call)
 
+        _t = _hints.request_timeout.get()
+        if _t:
+            kwargs["timeout"] = _t
         result = self._client.chat.completions.create(
             model=self._model,
             messages=openai_messages,

@@ -133,6 +133,37 @@ def capture_screen(region: str = "full") -> tuple[str | None, str | None]:
             pass
 
 
+_LOOK_TIMEOUT_S = float(os.environ.get("AANYA_LOOK_TIMEOUT", "30") or 30)
+
+
+def _complete_fast(messages, system):
+    """Looking at an image is a few seconds of work. Ask for light reasoning
+    (measured ~2x faster on the same answers) and give each request a short
+    deadline, retrying once on a stall: a hung request used to hold a whole
+    task for a minute or more per look."""
+    from .providers import hints
+
+    from .config import load_vision_provider
+
+    provider = load_vision_provider()
+    eff =hints.set_reasoning_effort(os.environ.get("AANYA_LOOK_EFFORT", "low") or None)
+    last: Exception | None = None
+    try:
+        for _ in range(2):
+            tok = hints.request_timeout.set(_LOOK_TIMEOUT_S)
+            try:
+                return provider.complete(messages, system=system)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                if "timed out" not in str(exc).lower() and "timeout" not in type(exc).__name__.lower():
+                    raise
+            finally:
+                hints.request_timeout.reset(tok)
+        raise last  # type: ignore[misc]
+    finally:
+        hints.reset_reasoning_effort(eff)
+
+
 def analyze(image_b64: str, question: str, context: str | None = None) -> str:
     """Ask a vision-capable model a question about a screenshot.
 
@@ -147,9 +178,8 @@ def analyze(image_b64: str, question: str, context: str | None = None) -> str:
     ctx = context if context is not None else on_screen_context()
     prompt = f"On-screen context: {ctx}\n\nMy question: {question}"
     try:
-        resp = load_vision_provider().complete(
-            [Message(role="user", content=prompt, images=[image_b64])],
-            system=_VISION_SYSTEM,
+        resp = _complete_fast(
+            [Message(role="user", content=prompt, images=[image_b64])], _VISION_SYSTEM
         )
         return (resp.content or "").strip() or "(the model returned no answer)"
     except Exception as exc:
@@ -181,10 +211,7 @@ def analyze_multi(images_b64: list[str], question: str, context: str | None = No
     question = (question or "").strip() or "What is shown here? Briefly describe it."
     prompt = f"On-screen context: {context}\n\nMy question: {question}" if context else question
     try:
-        resp = load_vision_provider().complete(
-            [Message(role="user", content=prompt, images=imgs)],
-            system=_VISION_SYSTEM,
-        )
+        resp = _complete_fast([Message(role="user", content=prompt, images=imgs)], _VISION_SYSTEM)
         return (resp.content or "").strip() or None
     except Exception:
         return None
