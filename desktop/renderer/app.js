@@ -1146,7 +1146,27 @@
     });
   }
 
+  // Typing with nothing else focused goes to the message box.
+  function wireTypeToCompose() {
+    document.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (!e.key || e.key.length !== 1) return;
+      const a = document.activeElement;
+      if (a && a !== document.body) {
+        const tag = a.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A'
+          || a.isContentEditable) return;
+      }
+      if (document.querySelector('.modal-backdrop.open')) return;
+      const input = $('#composer-input');
+      if (!input || input.disabled || input.readOnly || input.offsetParent === null) return;
+      if (input.closest('[inert], [hidden]')) return;
+      input.focus();
+    });
+  }
+
   function wireKeys() {
+    wireTypeToCompose();
     document.addEventListener('keydown', (e) => {
       const meta = e.metaKey || e.ctrlKey;
       if (e.key === 'Escape') {
