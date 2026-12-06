@@ -1016,6 +1016,16 @@
         if (msg) ensureCopyButton(msg);
       });
     }
+    // Copy buttons are always there, not only after a hover.
+    {
+      let queued = false;
+      const sweep = () => {
+        queued = false;
+        for (const msg of $('#messages-inner').querySelectorAll('.msg')) ensureCopyButton(msg);
+      };
+      new MutationObserver(() => { if (!queued) { queued = true; requestAnimationFrame(sweep); } })
+        .observe($('#messages-inner'), { childList: true, subtree: true });
+    }
     watchPathsIn($('#messages-inner'));
     $('#messages-inner').addEventListener('keydown', (e) => {
       const el = e.key === 'Enter' && e.target.closest && e.target.closest('.md-path');

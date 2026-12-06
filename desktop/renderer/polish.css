@@ -150,3 +150,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
   padding: 6px 14px; font: inherit; cursor: pointer;
 }
 .msg-editor-actions button.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
+
+/* Copy and edit buttons (and the time) are always visible, and big enough to hit */
+.msg-meta, .asst-time { opacity: 1 !important; min-height: 28px; gap: 4px; }
+.msg-copy { width: 28px; height: 28px; margin: -2px 0; border-radius: 8px; }
+.msg-copy svg { width: 18px; height: 18px; }
+.msg-edit { opacity: 1 !important; width: 28px; height: 28px; padding: 0; align-items: center; justify-content: center; border-radius: 8px; color: var(--text-faint); }
+.msg-edit svg { width: 18px; height: 18px; }
