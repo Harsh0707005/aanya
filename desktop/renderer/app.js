@@ -2547,7 +2547,7 @@
     btn.className = 'msg-edit';
     btn.title = 'Edit message';
     btn.setAttribute('aria-label', 'Edit message');
-    btn.textContent = '✎';
+    btn.innerHTML = Icons.edit();
     btn.addEventListener('click', () => startEdit(user, m));
     meta.prepend(btn);
   }

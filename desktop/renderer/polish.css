@@ -129,6 +129,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
   border: 0; background: none; color: var(--text-muted, var(--muted)); cursor: pointer;
   padding: 2px 6px; border-radius: 6px; font: inherit; line-height: 1;
 }
+.msg-edit { display: inline-flex; padding: 4px 6px;
+}
+.msg-edit svg { width: 17px; height: 17px; }
 .msg-edit { opacity: 0; transition: opacity .12s; }
 .msg-user:hover .msg-edit, .msg-edit:focus-visible { opacity: 1; }
 .msg-edit:hover, .msg-versions button:hover:not(:disabled) { color: var(--text); background: var(--hover); }
