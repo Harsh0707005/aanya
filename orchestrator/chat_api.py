@@ -345,6 +345,13 @@ def format_chat_messages(exchanges: list[dict]) -> list[dict]:
         resp_l = (parent.get("response") or "").lower()
         kept: list[dict] = []
         filtered_results: list[str] = []
+        # Helpers whose own lines this message's stream recorded were started
+        # by this message, whatever its reply says.
+        own_ids = {
+            str(a.get("task_id"))
+            for a in (parent.get("activity") or [])
+            if isinstance(a, dict) and a.get("task_id")
+        }
         for t in parent.get("tasks") or []:
             tid = t.get("id") or t.get("task_id")
             title = t.get("title") or ""
@@ -358,7 +365,7 @@ def format_chat_messages(exchanges: list[dict]) -> list[dict]:
                 continue
             if status in {"done", "failed", "cancelled", "interrupted"} and (
                 not title or title.lower() not in resp_l
-            ):
+            ) and str(tid) not in own_ids:
                 if t.get("result"):
                     filtered_results.append(t["result"])
                 continue
