@@ -2516,6 +2516,105 @@
     return t;
   }
 
+  /** Edit button and the "‹ 2/3 ›" switcher on one of your saved messages.
+   *  Editing starts a new version from that message: what came after the old
+   *  one is not shown to aanya and stays in the old version. */
+  function addEditControls(user, meta, m) {
+    const id = Number(m.id);
+    if (!Number.isFinite(id) || String(m.id).startsWith('pending')) return;
+    const ids = Array.isArray(m.version_ids) ? m.version_ids : [];
+    if (ids.length > 1) {
+      const at = Math.max(1, Number(m.version_index) || 1);
+      const nav = document.createElement('span');
+      nav.className = 'msg-versions';
+      const mk = (label, title, target) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.title = title;
+        b.disabled = target == null;
+        b.addEventListener('click', () => switchVersion(target));
+        return b;
+      };
+      const count = document.createElement('span');
+      count.textContent = `${at} / ${ids.length}`;
+      nav.append(mk('‹', 'Previous version', at > 1 ? ids[at - 2] : null), count,
+        mk('›', 'Next version', at < ids.length ? ids[at] : null));
+      meta.prepend(nav);
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'msg-edit';
+    btn.title = 'Edit message';
+    btn.setAttribute('aria-label', 'Edit message');
+    btn.textContent = '✎';
+    btn.addEventListener('click', () => startEdit(user, m));
+    meta.prepend(btn);
+  }
+
+  async function switchVersion(exchangeId) {
+    const cid = state.currentId;
+    if (!cid || exchangeId == null) return;
+    try {
+      await api('POST', `/conversations/${cid}/version`, { body: { exchange_id: exchangeId } });
+      await loadMessages(cid);
+    } catch (err) {
+      toast('Couldn’t switch versions.');
+    }
+  }
+
+  function startEdit(user, m) {
+    if (state.monitorView) return;
+    const busy = [...state.streams.values()].some((s) => s.conversationId === state.currentId && !s.answered);
+    if (busy) { toast('Wait for aanya to finish, or stop her first.'); return; }
+    if (user.querySelector('.msg-editor')) return;
+    const bubble = user.querySelector('.bubble');
+    const original = AanyaMarkdown.stripAttachedFileBlocks(m.query || '');
+    const box = document.createElement('div');
+    box.className = 'msg-editor';
+    const ta = document.createElement('textarea');
+    ta.value = original;
+    ta.rows = 1;
+    const row = document.createElement('div');
+    row.className = 'msg-editor-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    const send = document.createElement('button');
+    send.type = 'button';
+    send.className = 'primary';
+    send.textContent = 'Send';
+    row.append(cancel, send);
+    const note = document.createElement('div');
+    note.className = 'msg-editor-note';
+    note.textContent = 'Everything after this message will be replaced. The old version stays under the ‹ › arrows.';
+    box.append(ta, note, row);
+    const close = () => { box.remove(); if (bubble) bubble.hidden = false; };
+    if (bubble) bubble.hidden = true;
+    user.insertBefore(box, bubble ? bubble.nextSibling : user.firstChild);
+    const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; };
+    ta.addEventListener('input', fit);
+    fit();
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    cancel.addEventListener('click', close);
+    const submit = () => {
+      const text = ta.value.trim();
+      if (!text) return;
+      const exchange = user.closest('.exchange');
+      if (exchange) {
+        let el = exchange;
+        while (el) { const next = el.nextElementSibling; el.remove(); el = next; }
+      }
+      sendMessage({ text, editOf: Number(m.id), conversationId: state.currentId });
+    };
+    send.addEventListener('click', submit);
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); close(); }
+      else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+    });
+  }
+
   function hydrateExchange(m) {
     const wrap = document.createElement('div');
     wrap.className = 'exchange';
@@ -2538,6 +2637,7 @@
       meta.textContent = fmtClock(m.created_at);
       user.appendChild(meta);
       wrap.appendChild(user);
+      addEditControls(user, meta, m);
     }
     // What you added while she was still working on it, in the order sent.
     for (const extra of m.interjections || []) {
@@ -3424,7 +3524,8 @@
     const running = [...state.streams.values()].find(
       (s) => s.conversationId === targetId && !s.answered
     );
-    if (running && targetId === state.currentId) {
+    const editOf = opts && Number.isFinite(Number(opts.editOf)) ? Number(opts.editOf) : null;
+    if (running && targetId === state.currentId && !editOf) {
       // Files can't ride along into a running turn; plain text can.
       if (attachmentMeta.length) {
         toast('aanya is still on your last message. Send files once she has answered.');
@@ -3562,6 +3663,7 @@
       exchangeEl: exchange,
       answered: false,
       startedAt: Date.now(),
+      editOf,
     });
     if (onScreen) {
       state.processing = computeConnState() === 'ok';
@@ -3585,6 +3687,7 @@
         conversationId,
         text: text || displayText,
         attachments: attachmentMeta.length ? attachmentMeta : undefined,
+        editOf: editOf || undefined,
       });
       // Cleared only now that the send has actually started: if streamStart
       // rejects, the chips (and their preview URLs) are still staged for a
@@ -3784,6 +3887,11 @@
       }
       if (conversationId === state.currentId) syncProcessingLabel();
       updateSendEnabled();
+      // An edited message's new version has its real ids only once reloaded
+      // (that is what gives it its Edit button and 2/2 switcher).
+      if (stream.editOf && stream.answered && !stillRunning && conversationId === state.currentId) {
+        loadMessages(conversationId);
+      }
       if (!stream.answered) scheduleConvoIndicators();
       else if (!conversationWorking(conversationId)) markConversationFinished(conversationId);
       else scheduleConvoIndicators();

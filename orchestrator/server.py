@@ -536,6 +536,10 @@ class AskRequest(BaseModel):
     # that never send it (WhatsApp, curl) behave
     # exactly as before — core.run's own conversation_id default is None.
     conversation_id: str | None = None
+    # Set when this text replaces an earlier message of the conversation (the
+    # id of that message's exchange): a new version starts from the turn
+    # before it. Omitted = a normal new message.
+    edit_of: int | None = None
     # Uploaded file metadata from POST /upload — injected into the prompt by
     # attachments.augment_query() before core.run(). Omitted/empty = unchanged.
     attachments: list[AttachmentMeta] = Field(default_factory=list)
@@ -1061,6 +1065,7 @@ def ask(payload: AskRequest) -> AskResponse:
     # Production: per-user rate / in-flight / daily-quota admission, raising
     # 429 + Retry-After BEFORE any side effect. A no-op ticket in dev.
     _check_conversation_not_foreign(payload.conversation_id)
+    _apply_edit(payload)
     ask_ticket = ask_limits.admit()
     _ask_enter()
     inflight.begin(payload.conversation_id)
@@ -1335,6 +1340,7 @@ def _ask_stream_chunks(payload: AskRequest) -> Iterator[str]:
     caller_origin_device = _origin_device.current()
     scrub_for_caller = public_surface.should_scrub(caller_user_id)
     _check_conversation_not_foreign(payload.conversation_id)
+    _apply_edit(payload)
     # Production admission (rate / in-flight / quota) — raised here so it
     # becomes a real HTTP 429 before the SSE response starts. The ticket is
     # released by whichever ends first: the worker thread or the generator.
@@ -2124,6 +2130,18 @@ def _admin_in_production(resolved: auth_store.ResolvedUser = Depends(_resolved_u
 
     if deployment.is_production() and not resolved.is_admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="admin required")
+
+
+def _apply_edit(payload) -> None:
+    """An edited message starts a new version from the turn before it, so the
+    model and the chat never see the old message or what followed it."""
+    edit_of = getattr(payload, "edit_of", None)
+    if not edit_of or not payload.conversation_id or str(payload.conversation_id).startswith("day:"):
+        return
+    from . import conversations
+
+    if not conversations.rewind_for_edit(payload.conversation_id, int(edit_of)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="message not found")
 
 
 def _check_conversation_not_foreign(conversation_id: str | None) -> None:

@@ -33,6 +33,12 @@ ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS source TEXT;
 -- conversation list as synthetic Voice · day groups.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
+-- Edited messages keep the old version: each chat turn points at the turn it
+-- followed (0 = first message; NULL = written before branching existed, then
+-- it follows the previous such turn). `active_leaf` is the last turn of the
+-- version currently shown (NULL = the newest turn).
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS parent_id BIGINT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS active_leaf BIGINT;
 
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
@@ -80,6 +86,11 @@ def _ensure_schema(conn) -> None:
         _schema_ready = True
 
 
+def _is_worker_source(source: str | None) -> bool:
+    s = (source or "")
+    return s.startswith(("task:", "schedule:", "watcher:", "ephemeral"))
+
+
 def log_exchange(
     provider: str,
     model: str,
@@ -99,10 +110,31 @@ def log_exchange(
         with db.connect(dsn, connect_timeout=5) as conn:
             _ensure_schema(conn)
             with conn.cursor() as cur:
+                # A chat turn continues from the shown version's last turn; a
+                # background worker's own exchange is not part of that chain.
+                is_turn = bool(conversation_id) and not _is_worker_source(source)
+                parent_id = None
+                if is_turn:
+                    cur.execute(
+                        "SELECT active_leaf FROM conversations WHERE id = %s FOR UPDATE",
+                        (conversation_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is not None and row[0] is not None:
+                        parent_id = int(row[0])
+                    else:
+                        cur.execute(
+                            "SELECT id FROM exchanges WHERE conversation_id = %s "
+                            "AND COALESCE(source,'') !~ '^(task|schedule|watcher|ephemeral)' "
+                            "ORDER BY created_at DESC, id DESC LIMIT 1",
+                            (conversation_id,),
+                        )
+                        last = cur.fetchone()
+                        parent_id = int(last[0]) if last else 0
                 cur.execute(
                     "INSERT INTO exchanges "
-                    "(provider, model, query, response, actions, source, conversation_id, user_id) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    "(provider, model, query, response, actions, source, conversation_id, user_id, parent_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
                     (
                         provider,
                         model,
@@ -112,13 +144,16 @@ def log_exchange(
                         source or None,
                         conversation_id or None,
                         user_scope.stamp_user_id(),
+                        parent_id,
                     ),
                 )
                 new_id = cur.fetchone()[0]
                 if conversation_id:
                     cur.execute(
-                        "UPDATE conversations SET updated_at = now() WHERE id = %s",
-                        (conversation_id,),
+                        "UPDATE conversations SET updated_at = now()"
+                        + (", active_leaf = %s" if is_turn else "")
+                        + " WHERE id = %s",
+                        ((new_id, conversation_id) if is_turn else (conversation_id,)),
                     )
             conn.commit()
             if conversation_id:

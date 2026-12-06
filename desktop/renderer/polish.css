@@ -123,3 +123,27 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
 .set-profile-actions .hint { margin: 0; }
 .set-profile-actions .hint.is-error { color: var(--danger); }
 @media (max-width: 620px) { .set-fields { grid-template-columns: 1fr; } }
+
+/* Editing one of your messages, and switching between its versions */
+.msg-edit, .msg-versions button {
+  border: 0; background: none; color: var(--text-muted, var(--muted)); cursor: pointer;
+  padding: 2px 6px; border-radius: 6px; font: inherit; line-height: 1;
+}
+.msg-edit { opacity: 0; transition: opacity .12s; }
+.msg-user:hover .msg-edit, .msg-edit:focus-visible { opacity: 1; }
+.msg-edit:hover, .msg-versions button:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.msg-versions { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; margin-right: 6px; }
+.msg-versions button:disabled { opacity: .35; cursor: default; }
+.msg-editor { display: flex; flex-direction: column; gap: 8px; min-width: min(560px, 80vw); }
+.msg-editor textarea {
+  width: 100%; resize: none; font: inherit; color: var(--text); background: var(--bg-elev, var(--surface, transparent));
+  border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; outline: none;
+}
+.msg-editor textarea:focus { border-color: var(--text-muted, var(--border)); }
+.msg-editor-note { font-size: 12px; color: var(--text-muted, var(--muted)); }
+.msg-editor-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.msg-editor-actions button {
+  border: 1px solid var(--border); background: none; color: var(--text); border-radius: 8px;
+  padding: 6px 14px; font: inherit; cursor: pointer;
+}
+.msg-editor-actions button.primary { background: var(--text); color: var(--bg); border-color: var(--text); }

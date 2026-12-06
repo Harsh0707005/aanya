@@ -21,6 +21,8 @@ except ImportError:
     psycopg = None
 
 from . import db
+import json
+
 from . import user_scope
 
 _SCHEMA = """
@@ -51,6 +53,12 @@ ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS conversation_id TEXT;
 -- for this turn, so a reload can re-render Cursor-style steps instead of
 -- a bare assistant reply. Written by /ask/stream; ignored by history replay.
 ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS trace TEXT;
+-- Edited messages keep the old version: each chat turn points at the turn it
+-- followed (0 = first message; NULL = written before branching existed, then
+-- it follows the previous such turn). `active_leaf` is the last turn of the
+-- version currently shown (NULL = the newest turn).
+ALTER TABLE exchanges ADD COLUMN IF NOT EXISTS parent_id BIGINT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS active_leaf BIGINT;
 CREATE INDEX IF NOT EXISTS exchanges_conversation_id_idx
     ON exchanges (conversation_id);
 """
@@ -446,8 +454,137 @@ def count_conversations() -> int:
         conn.close()
 
 
-def conversation_exchanges(conversation_id: str) -> list[dict]:
-    """All exchanges in a conversation, oldest → newest."""
+def _is_worker_row(source) -> bool:
+    return (source or "").startswith(("task:", "schedule:", "watcher:", "ephemeral"))
+
+
+def _version_tree(rows: list[dict], leaf) -> dict:
+    """Work out which turns make up the version being shown.
+
+    ``rows`` are the conversation's exchanges oldest→newest. Returns the path
+    ids (first→last), each turn's alternatives (turns that follow the same
+    parent: the versions of one edited message) and every turn's parent."""
+    turns = [r for r in rows if not _is_worker_row(r.get("source"))]
+    parent: dict[int, int] = {}
+    prev_legacy = 0
+    for r in turns:
+        pid = r.get("parent_id")
+        if pid is None:
+            pid = prev_legacy
+            prev_legacy = r["id"]
+        parent[r["id"]] = int(pid)
+    by_id = {r["id"]: r for r in turns}
+    if leaf is None or int(leaf) not in by_id and int(leaf) != 0:
+        leaf = turns[-1]["id"] if turns else 0
+    path: list[int] = []
+    cur = int(leaf)
+    seen: set[int] = set()
+    while cur and cur in by_id and cur not in seen:
+        seen.add(cur)
+        path.append(cur)
+        cur = parent.get(cur, 0)
+    path.reverse()
+    siblings: dict[int, list[int]] = {}
+    for r in turns:
+        siblings.setdefault(parent[r["id"]], []).append(r["id"])
+    return {"path": path, "parent": parent, "siblings": siblings, "turns": by_id}
+
+
+def conversation_exchanges(conversation_id: str, all_rows: bool = False) -> list[dict]:
+    """The exchanges of the version of the conversation being shown, oldest →
+    newest. An edited message's older version (and everything after it) is not
+    part of it; ``all_rows`` returns every exchange regardless."""
+    rows = _conversation_rows(conversation_id)
+    if all_rows or not rows:
+        return rows
+    leaf = _active_leaf(conversation_id)
+    tree = _version_tree(rows, leaf)
+    in_path = set(tree["path"])
+    # Helpers belong to the turn that started them: drop those whose turn is
+    # on a version that isn't shown.
+    hidden: set[tuple[str, str]] = set()
+    for tid, r in tree["turns"].items():
+        if tid in in_path:
+            continue
+        try:
+            for t in (json.loads(r.get("trace") or "{}").get("tasks") or []):
+                hidden.add((str(t.get("id") or t.get("task_id")), t.get("title") or ""))
+        except Exception:
+            pass
+    out: list[dict] = []
+    for r in rows:
+        if _is_worker_row(r.get("source")):
+            src = r.get("source") or ""
+            parts = src.split(":", 2)
+            if src.startswith("task:") and len(parts) >= 2 and (parts[1], parts[2] if len(parts) > 2 else "") in hidden:
+                continue
+            out.append(r)
+        elif r["id"] in in_path:
+            sibs = tree["siblings"].get(tree["parent"][r["id"]], [r["id"]])
+            r = {**r, "version_ids": sibs, "version_index": sibs.index(r["id"]) + 1 if r["id"] in sibs else 1}
+            out.append(r)
+    return out
+
+
+def _active_leaf(conversation_id: str):
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT active_leaf FROM conversations WHERE id = %s", (conversation_id,))
+            row = cur.fetchone()
+            return row[0] if row else None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _set_active_leaf(conversation_id: str, leaf) -> bool:
+    conn = _connect()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE conversations SET active_leaf = %s WHERE id = %s", (leaf, conversation_id))
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def rewind_for_edit(conversation_id: str, exchange_id: int) -> bool:
+    """Editing a message starts a new version from the turn before it: the next
+    turn written follows that turn, so nothing after the old message is seen
+    (by the model or the chat). Returns False for an id that isn't a turn of
+    this conversation."""
+    rows = _conversation_rows(conversation_id)
+    tree = _version_tree(rows, _active_leaf(conversation_id))
+    if exchange_id not in tree["turns"]:
+        return False
+    return _set_active_leaf(conversation_id, tree["parent"][exchange_id])
+
+
+def switch_version(conversation_id: str, exchange_id: int) -> bool:
+    """Show another version of an edited message: the turn itself and, below
+    it, the most recently written chain."""
+    rows = _conversation_rows(conversation_id)
+    tree = _version_tree(rows, _active_leaf(conversation_id))
+    if exchange_id not in tree["turns"]:
+        return False
+    children: dict[int, list[int]] = {}
+    for tid, pid in tree["parent"].items():
+        children.setdefault(pid, []).append(tid)
+    leaf = exchange_id
+    while children.get(leaf):
+        leaf = max(children[leaf])
+    return _set_active_leaf(conversation_id, leaf)
+
+
+def _conversation_rows(conversation_id: str) -> list[dict]:
     conn = _connect()
     if conn is None:
         return []
@@ -456,7 +593,7 @@ def conversation_exchanges(conversation_id: str) -> list[dict]:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                SELECT id, query, response, created_at, source, actions, trace
+                SELECT id, query, response, created_at, source, actions, trace, parent_id
                 FROM exchanges
                 WHERE conversation_id = %s AND {scope_sql}
                 ORDER BY created_at ASC, id ASC
@@ -472,8 +609,9 @@ def conversation_exchanges(conversation_id: str) -> list[dict]:
                     "source": source,
                     "actions": actions,
                     "trace": trace,
+                    "parent_id": parent_id,
                 }
-                for eid, q, r, created, source, actions, trace in cur.fetchall()
+                for eid, q, r, created, source, actions, trace, parent_id in cur.fetchall()
             ]
     except Exception as exc:
         print(

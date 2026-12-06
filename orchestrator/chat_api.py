@@ -165,6 +165,20 @@ def delete_conversation(conversation_id: str) -> dict:
     }
 
 
+class _SwitchBody(BaseModel):
+    exchange_id: int
+
+
+@router.post("/conversations/{conversation_id}/version")
+def switch_conversation_version(conversation_id: str, body: _SwitchBody) -> dict:
+    """Show another version of an edited message."""
+    if conversations.get_conversation(conversation_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="conversation not found")
+    if not conversations.switch_version(conversation_id, body.exchange_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="message not found")
+    return {"ok": True}
+
+
 @router.get("/conversations/{conversation_id}/messages")
 def get_conversation_messages(conversation_id: str, include_pending: bool = False) -> dict:
     # Ownership check FIRST. conversation_exchanges() reads the raw exchange
@@ -553,6 +567,9 @@ def format_chat_messages(exchanges: list[dict]) -> list[dict]:
                 if isinstance(a, dict)
             ],
         }
+        if ex.get("version_ids") and len(ex["version_ids"]) > 1:
+            item["version_ids"] = list(ex["version_ids"])
+            item["version_index"] = ex.get("version_index") or 1
         if not item["steps"]:
             item["steps"] = _steps_from_action_rows(actions.get(ex.get("id"), []))
         item["_created_at_raw"] = ex.get("created_at")

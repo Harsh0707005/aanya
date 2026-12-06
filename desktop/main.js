@@ -1013,7 +1013,7 @@ function registerIpc() {
 
   ipcMain.handle('stream:start', async (_e, payload) => {
     if (!payload || typeof payload !== 'object') throw new Error('bad payload');
-    const { requestId, conversationId, text, attachments } = payload;
+    const { requestId, conversationId, text, attachments, editOf } = payload;
     if (typeof requestId !== 'string' || !requestId) throw new Error('requestId required');
     if (typeof conversationId !== 'string') throw new Error('conversationId required');
     if (typeof text !== 'string') throw new Error('text required');
@@ -1027,6 +1027,7 @@ function registerIpc() {
 
     const body = { text, conversation_id: conversationId };
     if (attachments) body.attachments = attachments;
+    if (Number.isFinite(Number(editOf)) && Number(editOf) > 0) body.edit_of = Number(editOf);
 
     // Fire and forget — events pushed via stream:event. The turn travels
     // over the app's one socket when it is open (lib/turn-stream.js), and
