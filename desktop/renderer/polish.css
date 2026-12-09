@@ -170,3 +170,11 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
 .md-table-wrap td.md-align-right, .md-table-wrap th.md-align-right { text-align: right; }
 .md-table-wrap td.md-align-center, .md-table-wrap th.md-align-center { text-align: center; }
 .md-table-wrap td code { white-space: normal; overflow-wrap: anywhere; }
+
+/* Sidebar collapsed: let the conversation use some of the freed space. */
+#app.sidebar-collapsed .messages-inner { max-width: 860px; }
+#app.sidebar-collapsed .msg-assistant,
+#app.sidebar-collapsed .composer,
+#app.sidebar-collapsed .composer-hint,
+#app.sidebar-collapsed .composer-attach-strip,
+#app.sidebar-collapsed .live-tail { max-width: 916px; }
