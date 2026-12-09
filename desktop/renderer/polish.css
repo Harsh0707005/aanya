@@ -157,3 +157,16 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ember); }
 .msg-copy svg { width: 18px; height: 18px; }
 .msg-edit { opacity: 1 !important; width: 28px; height: 28px; padding: 0; align-items: center; justify-content: center; border-radius: 8px; color: var(--text-faint); }
 .msg-edit svg { width: 18px; height: 18px; }
+
+/* Tables: the answer's break-anywhere rule made every column's minimum
+   width one letter, so the layout squeezed words into single characters.
+   Words stay whole; a wide table scrolls sideways instead. */
+.md-table-wrap table { table-layout: auto; width: max-content; min-width: 100%; max-width: none; }
+.md-table-wrap th, .md-table-wrap td {
+  word-break: normal; overflow-wrap: normal; hyphens: manual;
+  min-width: 7.5em; max-width: 34em; vertical-align: top; text-align: left;
+}
+.md-table-wrap th { white-space: nowrap; }
+.md-table-wrap td.md-align-right, .md-table-wrap th.md-align-right { text-align: right; }
+.md-table-wrap td.md-align-center, .md-table-wrap th.md-align-center { text-align: center; }
+.md-table-wrap td code { white-space: normal; overflow-wrap: anywhere; }
