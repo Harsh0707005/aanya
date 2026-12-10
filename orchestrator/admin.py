@@ -346,6 +346,43 @@ def get_user_conversation_messages(
     }
 
 
+@router.get("/admin/users/{user_id}/files/{file_id}")
+def get_user_file(
+    user_id: str,
+    file_id: str,
+    admin: "auth_store.ResolvedUser" = Depends(require_admin),
+):
+    """Serve one file that ``user_id`` uploaded or that aanya made for them.
+
+    Read as the file's owner (same pattern as the conversation read above), so
+    the usual per-user file check still decides, and only an admin gets here.
+    """
+    from fastapi.responses import FileResponse
+
+    from . import attachments, outbound_files
+
+    uid = _parse_user_id(user_id)
+    if auth_store.get_user_detail(uid) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
+    with user_scope.acting_as(uid):
+        path = outbound_files.resolve(file_id) or attachments.resolve_upload(file_id)
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
+    name = path.name.split("_", 1)[1] if "_" in path.name else path.name
+    media = outbound_files.guess_content_type(name)
+    inline = media.startswith("image/") or media == "application/pdf"
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if media != "application/pdf":
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'"
+    return FileResponse(
+        path,
+        filename=name,
+        media_type=media,
+        content_disposition_type="inline" if inline else "attachment",
+        headers=headers,
+    )
+
+
 @router.post("/admin/users/{user_id}/approve")
 def approve_user(
     user_id: str,

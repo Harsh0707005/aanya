@@ -8,6 +8,7 @@ import {
   PAGE_SIZE,
   adminRequest,
   fetchConversationMessages,
+  fetchUserFileBlob,
   formatConfidence,
   formatDate,
   formatDateTime,
@@ -29,6 +30,7 @@ import type {
   ConversationMessage,
   ConversationMessages,
   MemoryItem,
+  MessageFile,
   Paged,
   StatusFilter,
   UserDetail,
@@ -566,8 +568,72 @@ function Crumbs({ items }: { items: { label: string; onClick?: () => void }[] })
   );
 }
 
-function MessageTurn({ message }: { message: ConversationMessage }) {
+function FileChips({
+  files,
+  userId,
+  label,
+}: {
+  files?: MessageFile[];
+  userId: string;
+  label: string;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const list = (files ?? []).filter((f) => f && f.id);
+  if (list.length === 0) return null;
+  const open = async (f: MessageFile) => {
+    let token: string | null = null;
+    try {
+      token = localStorage.getItem(TOKEN_KEY);
+    } catch {
+      token = null;
+    }
+    if (!token) return;
+    setBusy(f.id);
+    setFailed(null);
+    const url = await fetchUserFileBlob(userId, f.id, token);
+    setBusy(null);
+    if (!url) {
+      setFailed(f.id);
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.download = f.filename || f.name || "file";
+    const image = (f.content_type || "").startsWith("image/") || f.content_type === "application/pdf";
+    if (image) a.removeAttribute("download");
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+  return (
+    <p className="admin-msg-text">
+      <span className="admin-msg-who">{label} </span>
+      {list.map((f) => (
+        <button
+          type="button"
+          key={f.id}
+          className="btn btn-ghost btn-sm"
+          disabled={busy === f.id}
+          onClick={() => void open(f)}
+          title={failed === f.id ? "Could not load this file" : undefined}
+        >
+          {f.filename || f.name || "file"}
+          {failed === f.id ? " (unavailable)" : ""}
+        </button>
+      ))}
+    </p>
+  );
+}
+
+function MessageTurn({ message, userId }: { message: ConversationMessage; userId: string }) {
   const when = formatDateTime(message.created_at);
+  // What the person sees as aanya's answer: a finished helper's result replaces
+  // the "started in the background" note the first message carries.
+  const finalText = message.outcome?.trim() || message.response;
   return (
     <li className="admin-msg">
       <div className="admin-msg-turn admin-msg-turn--user">
@@ -576,6 +642,7 @@ function MessageTurn({ message }: { message: ConversationMessage }) {
           <time dateTime={message.created_at ?? undefined}>{when}</time>
         </p>
         <p className="admin-msg-text">{message.query}</p>
+        <FileChips files={message.user_attachments} userId={userId} label="Attached:" />
       </div>
       {message.interrupted ? (
         <div className="admin-msg-turn admin-msg-turn--note">
@@ -589,11 +656,12 @@ function MessageTurn({ message }: { message: ConversationMessage }) {
             <span>aanya</span>
             <time dateTime={message.created_at ?? undefined}>{when}</time>
           </p>
-          {message.response?.trim() ? (
-            <Markdown className="admin-msg-text admin-md" text={message.response} />
+          {finalText?.trim() ? (
+            <Markdown className="admin-msg-text admin-md" text={finalText} />
           ) : (
             <p className="admin-msg-text admin-msg-text--muted">No reply recorded.</p>
           )}
+          <FileChips files={message.attachments} userId={userId} label="Files:" />
         </div>
       )}
     </li>
@@ -682,7 +750,7 @@ function ConversationView({
         ) : (
           <ol className="admin-messages" aria-label="Messages">
             {messages.map((m, i) => (
-              <MessageTurn message={m} key={`${m.id}-${i}`} />
+              <MessageTurn message={m} userId={data.user.id} key={`${m.id}-${i}`} />
             ))}
           </ol>
         )

@@ -117,7 +117,37 @@ export type ConversationMessage = {
   response: string;
   created_at: string | null;
   interrupted?: boolean;
+  /** What the person sees as aanya's answer when a helper finished the work. */
+  outcome?: string | null;
+  attachments?: MessageFile[];
+  user_attachments?: MessageFile[];
 };
+
+export type MessageFile = {
+  id: string;
+  filename?: string;
+  name?: string;
+  content_type?: string;
+  size?: number;
+};
+
+/** Fetch one of a user's files with the admin token and return a blob URL. */
+export async function fetchUserFileBlob(
+  userId: string,
+  fileId: string,
+  token: string,
+): Promise<string | null> {
+  try {
+    const res = await fetch(
+      `${AUTH_API}/admin/users/${encodeURIComponent(userId)}/files/${encodeURIComponent(fileId)}`,
+      { cache: "no-store", headers: { Authorization: `Bearer ${token}` } },
+    );
+    if (!res.ok) return null;
+    return URL.createObjectURL(await res.blob());
+  } catch {
+    return null;
+  }
+}
 
 export type ConversationSummary = {
   id: string;
