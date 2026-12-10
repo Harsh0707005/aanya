@@ -316,7 +316,11 @@ def get_user_conversation_messages(
     with user_scope.acting_as(uid):
         exchanges = conversations.conversation_exchanges(conversation_id)
         interrupted = pending_turns.interrupted(conversation_id)
-    messages = chat_api.format_chat_messages(exchanges)
+        # Helper results are looked up by task id ("t3"), which is only unique
+        # within one server run and is scoped to the effective user — so this
+        # must also run as the conversation's owner, or the admin's own "t3"
+        # (a different person's work) gets shown in this person's chat.
+        messages = chat_api.format_chat_messages(exchanges)
     # Same as the chat API endpoint: a turn that was sent but never answered (the
     # app was closed mid-reply) is shown as the user's text + interrupted flag.
     for turn in interrupted:
