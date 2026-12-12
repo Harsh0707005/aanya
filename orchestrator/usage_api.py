@@ -78,6 +78,7 @@ def all_usage(days: int = 7, _admin=Depends(require_admin)) -> dict:
         "scheduler": stats,
         "rate_limiter": limits.limiter().stats(),
         "overall": overall,
+        "month": quota.month_breakdown(),
         "users": users,
     }
 

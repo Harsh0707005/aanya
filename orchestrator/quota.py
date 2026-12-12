@@ -169,6 +169,34 @@ def _units_from_columns(input_tokens: int, cached_tokens: int, output_tokens: in
     return uncached * _W_UNCACHED + int(cached_tokens) * _W_CACHED + int(output_tokens) * _W_OUTPUT
 
 
+# ------------------------------------------------------------ dollar cost
+# What the ledger's tokens would cost at the default brain's list prices
+# (DeepSeek V4 Flash: $0.14/M uncached input, $0.0028/M cached input, $0.28/M
+# output). The ledger does not record which model answered, so a turn that fell
+# back to a dearer model is still priced at these rates: treat the figure as an
+# estimate. Override per million tokens with AANYA_COST_INPUT_PER_M,
+# AANYA_COST_CACHED_PER_M and AANYA_COST_OUTPUT_PER_M.
+_PRICE_DEFAULTS = {"input": 0.14, "cached": 0.0028, "output": 0.28}
+
+
+def _price(kind: str) -> float:
+    raw = os.environ.get(f"AANYA_COST_{kind.upper()}_PER_M", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else _PRICE_DEFAULTS[kind]
+    except ValueError:
+        return _PRICE_DEFAULTS[kind]
+
+
+def cost_usd(input_tokens: int, cached_tokens: int, output_tokens: int) -> float:
+    """Estimated dollars for these token counts (``input_tokens`` is the total
+    input, of which ``cached_tokens`` were served from cache)."""
+    cached = min(max(0, int(input_tokens)), max(0, int(cached_tokens)))
+    uncached = max(0, int(input_tokens)) - cached
+    return (
+        uncached * _price("input") + cached * _price("cached") + max(0, int(output_tokens)) * _price("output")
+    ) / 1_000_000
+
+
 # --------------------------------------------------------------- identity
 _admin_cache: dict = {}
 _ADMIN_TTL_S = 60.0
@@ -448,10 +476,11 @@ def _row_to_usage(row) -> dict:
     return {
         "input": inp, "cached": cached, "output": out, "calls": calls, "runs": runs,
         "units": _units_from_columns(inp, cached, out),
+        "cost": cost_usd(inp, cached, out),
     }
 
 
-_EMPTY = {"input": 0, "cached": 0, "output": 0, "calls": 0, "runs": 0, "units": 0.0}
+_EMPTY = {"input": 0, "cached": 0, "output": 0, "calls": 0, "runs": 0, "units": 0.0, "cost": 0.0}
 _today_cache: dict = {}
 _TODAY_TTL_S = 5.0
 
@@ -658,15 +687,75 @@ def overall_usage(days: int = 7) -> dict:
         daily.append(d)
     window = {k: sum(int(d[k]) for d in daily) for k in ("input", "cached", "output", "calls", "runs")}
     window["units"] = _units_from_columns(window["input"], window["cached"], window["output"])
+    window["cost"] = sum(float(d.get("cost") or 0) for d in daily)
     today_row = by_day.get(today_d) or {**_EMPTY, "users": 0}
     active_today = int(today_row.get("users") or 0)
-    today_out = {k: today_row[k] for k in ("input", "cached", "output", "calls", "runs", "units")}
+    today_out = {k: today_row[k] for k in ("input", "cached", "output", "calls", "runs", "units", "cost")}
     return {
         "today": today_out,
         "window": window,
         "active_users_today": active_today,
         "active_users_window": active_window,
         "daily": daily,
+    }
+
+
+def month_breakdown() -> dict:
+    """Admin view of the current UTC month: everyone's total, and for each
+    person the usage and estimated cost of every day so far (days with no
+    activity are zeros, oldest first), so the page can show who cost what on
+    which day."""
+    today_d = _utc_today()
+    start = _month_start()
+    days = [(start + timedelta(days=i)).isoformat() for i in range((today_d - start).days + 1)]
+    index = {d: i for i, d in enumerate(days)}
+    per_user: dict = {}
+    conn = _connect()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT user_id, day, input_tokens, cached_tokens, output_tokens, model_calls, runs "
+                    "FROM usage_ledger WHERE day >= %s AND day <= %s",
+                    (start, today_d),
+                )
+                for r in cur.fetchall():
+                    i = index.get(r[1].isoformat())
+                    if i is None:
+                        continue
+                    rows = per_user.setdefault(str(r[0]), [None] * len(days))
+                    rows[i] = _row_to_usage(r[2:7])
+        except Exception as exc:
+            print(f"[quota] warning: month_breakdown failed: {exc}", file=sys.stderr)
+        finally:
+            conn.close()
+
+    def blank() -> dict:
+        return {"input": 0, "cached": 0, "output": 0, "calls": 0, "runs": 0, "units": 0.0, "cost": 0.0}
+
+    users = []
+    totals = [blank() for _ in days]
+    for uid, rows in per_user.items():
+        daily = [dict(r) if r else blank() for r in rows]
+        total = blank()
+        for i, d in enumerate(daily):
+            for k in total:
+                total[k] += d[k]
+                totals[i][k] += d[k]
+        users.append({"user_id": uid, "daily": daily, "total": total})
+    month_total = blank()
+    for d in totals:
+        for k in month_total:
+            month_total[k] += d[k]
+    next_first = (start + timedelta(days=32)).replace(day=1)
+    return {
+        "start": start.isoformat(),
+        "days": days,
+        "elapsed_days": len(days),
+        "total_days": (next_first - start).days,
+        "total": month_total,
+        "daily": totals,
+        "users": users,
     }
 
 

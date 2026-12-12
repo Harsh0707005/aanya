@@ -12,6 +12,7 @@ import {
   parseAmount,
   dayLabel,
   exact,
+  money,
   percent,
   personLabel,
   type DailyUsage,
@@ -20,6 +21,7 @@ import {
   type LimitKey,
   type LimitSetting,
   type LimitValues,
+  type MonthBreakdown,
   type UsageResponse,
   type UsageUser,
   type UserUsageResponse,
@@ -316,6 +318,166 @@ function LimitsEditor({
    Page
    ------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------
+   This month: who has used how much of their allowance, and what each person
+   cost on each day so far.
+   ------------------------------------------------------------------------- */
+
+function MonthView({ month, users, today }: { month: MonthBreakdown | undefined; users: UsageUser[]; today: string }) {
+  const gridBox = useRef<HTMLDivElement | null>(null);
+  // Newest days are the interesting ones: start the table scrolled to the right.
+  useEffect(() => {
+    const el = gridBox.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [month]);
+
+  const people = useMemo(() => {
+    if (!month) return [];
+    const info = new Map(users.map((u) => [u.user_id, u]));
+    return month.users
+      .map((m) => ({ m, u: info.get(m.user_id) }))
+      .filter(({ m }) => m.total.units > 0 || (m.total.cost ?? 0) > 0)
+      .sort((a, b) => (b.m.total.cost ?? 0) - (a.m.total.cost ?? 0) || b.m.total.units - a.m.total.units);
+  }, [month, users]);
+
+  if (!month) return <p className="admin-empty admin-empty--inline">This server did not send month figures. Deploy the latest backend.</p>;
+
+  const monthName = new Date(month.start + "T00:00:00Z").toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
+  const total = month.total;
+  const cost = total.cost ?? 0;
+  const pace = month.elapsed_days > 0 ? (cost / month.elapsed_days) * month.total_days : 0;
+  const maxCell = Math.max(0, ...month.users.flatMap((m) => m.daily.map((d) => d.cost ?? 0)));
+  const maxDay = Math.max(0, ...month.daily.map((d) => d.cost ?? 0));
+  const activeToday = month.users.filter((m) => (m.daily[m.daily.length - 1]?.units ?? 0) > 0).length;
+
+  return (
+    <>
+      <div className="admin-tiles us-tiles">
+        <div className="admin-tile">
+          <span className="admin-tile-value">{money(cost)}</span>
+          <span className="admin-tile-label">Estimated cost · {monthName}</span>
+          <span className="us-tile-sub">about {money(pace)} on pace for the month</span>
+        </div>
+        <div className="admin-tile">
+          <span className="admin-tile-value">{compact(total.units)}</span>
+          <span className="admin-tile-label">Usage units</span>
+          <span className="us-tile-sub">day {month.elapsed_days} of {month.total_days}</span>
+        </div>
+        <div className="admin-tile">
+          <span className="admin-tile-value">{people.length}</span>
+          <span className="admin-tile-label">People active</span>
+          <span className="us-tile-sub">{activeToday} today</span>
+        </div>
+        <div className="admin-tile">
+          <span className="admin-tile-value">{compact(total.runs)}</span>
+          <span className="admin-tile-label">Runs</span>
+          <span className="us-tile-sub">{compact(total.calls)} model calls</span>
+        </div>
+      </div>
+      <p className="us-note mo-note">
+        Cost is an estimate from tokens at the default model&apos;s list prices ($0.14 per million fresh input, $0.0028 cached, $0.28 output). It covers
+        the main model only: coding agents, image and video generation, and the small helper calls are not counted. The month resets on the 1st (UTC).
+      </p>
+
+      <section className="us-section" aria-labelledby="mo-use-title">
+        <h2 id="mo-use-title" className="us-h2">Usage this month</h2>
+        {people.length === 0 ? (
+          <p className="admin-empty admin-empty--inline">Nobody has used aanya this month yet.</p>
+        ) : (
+          <ul className="admin-list mo-use">
+            {people.map(({ m, u }) => {
+              const exempt = !!u && (u.is_admin || u.is_owner);
+              const limit = !u || exempt ? 0 : (u.limits?.monthly_units ?? u.limit_units ?? 0);
+              const frac = limit > 0 ? m.total.units / limit : 0;
+              const hot = limit > 0 && frac >= 0.9;
+              return (
+                <li key={m.user_id} className="admin-row mo-use-row">
+                  <div className="mo-who">
+                    <span className="admin-row-email">{u ? personLabel(u) : "Unknown account"}</span>
+                    {u?.is_owner ? <span className="admin-badge admin-badge--role">Owner</span> : null}
+                    {u?.is_admin ? <span className="admin-badge admin-badge--role">Admin</span> : null}
+                  </div>
+                  <div className="mo-meter">
+                    {limit > 0 ? (
+                      <>
+                        <span className="us-share-bar" aria-hidden="true"><i className={hot ? "is-hot" : ""} style={{ width: `${Math.min(100, frac * 100)}%` }} /></span>
+                        <span className={`us-share-text${hot ? " is-hot" : ""}`}>
+                          <strong>{percent(m.total.units, limit)}</strong> of {compact(limit)} · {compact(m.total.units)} used
+                        </span>
+                      </>
+                    ) : (
+                      <span className="us-share-text"><strong>{compact(m.total.units)}</strong> units · {exempt ? "never limited" : "no limit"}</span>
+                    )}
+                  </div>
+                  <div className="mo-cost">
+                    <strong>{money(m.total.cost)}</strong>
+                    <small>{percent(m.total.cost ?? 0, cost)} of total</small>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <section className="us-section" aria-labelledby="mo-days-title">
+        <h2 id="mo-days-title" className="us-h2">Cost by person, day by day</h2>
+        {people.length === 0 ? (
+          <p className="admin-empty admin-empty--inline">Nothing to show yet.</p>
+        ) : (
+          <div className="mo-grid-box" ref={gridBox} tabIndex={0} role="region" aria-label="Estimated cost per person per day this month">
+            <table className="mo-grid">
+              <thead>
+                <tr>
+                  <th scope="col" className="mo-sticky">Person</th>
+                  {month.days.map((d) => (
+                    <th key={d} scope="col" className={d === today ? "is-today" : ""} title={dayLabel(d, today)}>{Number(d.slice(8))}</th>
+                  ))}
+                  <th scope="col" className="mo-total">Month</th>
+                </tr>
+              </thead>
+              <tbody>
+                {people.map(({ m, u }) => (
+                  <tr key={m.user_id}>
+                    <th scope="row" className="mo-sticky">{u ? personLabel(u) : "Unknown account"}</th>
+                    {m.daily.map((d, i) => {
+                      const c = d.cost ?? 0;
+                      const a = maxCell > 0 && c > 0 ? 0.12 + 0.55 * (c / maxCell) : 0;
+                      return (
+                        <td
+                          key={month.days[i]}
+                          className={c > 0 ? "has" : ""}
+                          style={a ? { background: `color-mix(in srgb, var(--accent) ${Math.round(a * 100)}%, transparent)` } : undefined}
+                          title={`${dayLabel(month.days[i], today)}: ${money(c)} · ${compact(d.units)} units`}
+                        >
+                          {c > 0 ? money(c).replace("$", "") : ""}
+                        </td>
+                      );
+                    })}
+                    <td className="mo-total"><strong>{money(m.total.cost)}</strong></td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th scope="row" className="mo-sticky">Everyone</th>
+                  {month.daily.map((d, i) => (
+                    <td key={month.days[i]} className={maxDay > 0 && (d.cost ?? 0) === maxDay ? "is-peak" : ""} title={`${dayLabel(month.days[i], today)}: ${money(d.cost)}`}>
+                      {(d.cost ?? 0) > 0 ? money(d.cost).replace("$", "") : ""}
+                    </td>
+                  ))}
+                  <td className="mo-total"><strong>{money(cost)}</strong></td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
+        <p className="us-note mo-note">Amounts are dollars. Hover a cell for the units. Darker means a costlier day for that person.</p>
+      </section>
+    </>
+  );
+}
+
 export default function AdminUsagePage() {
   const [phase, setPhase] = useState<Phase>("checking");
   const [message, setMessage] = useState("");
@@ -372,16 +534,16 @@ export default function AdminUsagePage() {
 
   const [saving, setSaving] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<{ scope: string; text: string } | null>(null);
-  type UsageTab = "overview" | "people" | "limits";
-  const [tab, setTabState] = useState<UsageTab>("overview");
+  type UsageTab = "month" | "overview" | "people" | "limits";
+  const [tab, setTabState] = useState<UsageTab>("month");
   // Remembered in the address, so a tab can be linked to or reloaded.
   useEffect(() => {
     const h = window.location.hash.replace("#", "");
-    if (h === "people" || h === "limits") setTabState(h);
+    if (h === "overview" || h === "people" || h === "limits") setTabState(h);
   }, []);
   const setTab = (t: UsageTab) => {
     setTabState(t);
-    try { window.history.replaceState(null, "", t === "overview" ? window.location.pathname : `#${t}`); } catch { /* ignore */ }
+    try { window.history.replaceState(null, "", t === "month" ? window.location.pathname : `#${t}`); } catch { /* ignore */ }
   };
 
   const saveLimits = useCallback(async (scope: string, mode: Mode, values: Record<LimitKey, number | null>) => {
@@ -487,14 +649,14 @@ export default function AdminUsagePage() {
           </header>
 
           <div className="us-tabs" role="tablist" aria-label="Usage sections">
-            {([["overview", "Overview"], ["people", "By person"], ["limits", "Limits"]] as const).map(([k, label]) => (
+            {([["month", "This month"], ["overview", "Overview"], ["people", "By person"], ["limits", "Limits"]] as const).map(([k, label]) => (
               <button key={k} type="button" role="tab" aria-selected={tab === k} className={`us-tab${tab === k ? " is-active" : ""}`} onClick={() => setTab(k)}>
                 {label}
               </button>
             ))}
           </div>
 
-          {tab !== "limits" ? (
+          {tab === "overview" || tab === "people" ? (
           <div className="admin-toolbar us-toolbar">
             <div className="us-windows" role="group" aria-label="Time window">
               {WINDOWS.map((d) => (
@@ -539,6 +701,8 @@ export default function AdminUsagePage() {
             <p className="us-note lim-people-hint">To change one person's limit, open their row under <button type="button" className="us-linkbtn" onClick={() => setTab("people")}>By person</button>.</p>
           </section>
           ) : null}
+
+          {tab === "month" ? <MonthView month={data.month} users={data.users} today={data.day} /> : null}
 
           {tab === "overview" ? (<>
           <div className={`admin-tiles us-tiles${loading ? " is-loading" : ""}`}>

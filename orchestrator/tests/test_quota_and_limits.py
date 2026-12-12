@@ -855,3 +855,41 @@ def test_admin_limits_api(client, prod, probe_users):
     assert client.put("/admin/limits/default", headers=admin, json={"enabled": True, "monthly_units": -1}).status_code == 400
     assert client.put("/admin/limits/users/not-a-user", headers=admin, json={"enabled": True}).status_code == 404
     assert client.delete("/admin/limits/default", headers=admin).status_code == 200
+
+
+def test_cost_estimate_and_month_breakdown(client, probe_users, monkeypatch):
+    """Dollar cost is priced from tokens (uncached, cached, output) and the
+    admin page's month block lists each person's cost for every day so far."""
+    monkeypatch.delenv("AANYA_COST_INPUT_PER_M", raising=False)
+    monkeypatch.delenv("AANYA_COST_CACHED_PER_M", raising=False)
+    monkeypatch.delenv("AANYA_COST_OUTPUT_PER_M", raising=False)
+    # 1M uncached input, 1M cached input, 1M output at the default prices
+    assert quota.cost_usd(2_000_000, 1_000_000, 1_000_000) == pytest.approx(0.14 + 0.0028 + 0.28)
+    monkeypatch.setenv("AANYA_COST_OUTPUT_PER_M", "1.00")
+    assert quota.cost_usd(0, 0, 1_000_000) == pytest.approx(1.0)
+    monkeypatch.setenv("AANYA_COST_OUTPUT_PER_M", "nonsense")
+    assert quota.cost_usd(0, 0, 1_000_000) == pytest.approx(0.28)
+    monkeypatch.delenv("AANYA_COST_OUTPUT_PER_M", raising=False)
+
+    http, srv = client
+    a, ahdr = _make_user(probe_users)
+    _ledger(a, input_tokens=1_000_000, cached_tokens=0, output_tokens=1_000_000, model_calls=3, runs=2)
+    r = http.get("/admin/usage?days=3", headers=OWNER)
+    assert r.status_code == 200
+    data = r.json()
+    row = {u["user_id"]: u for u in data["users"]}[str(a)]
+    assert row["today"]["cost"] == pytest.approx(0.14 + 0.28)
+    assert row["month"]["cost"] >= row["today"]["cost"] - 1e-9
+    assert data["overall"]["today"]["cost"] >= row["today"]["cost"] - 1e-9
+
+    month = data["month"]
+    today = quota._utc_today()
+    assert month["days"][0] == today.replace(day=1).isoformat() and month["days"][-1] == today.isoformat()
+    assert month["elapsed_days"] == len(month["days"]) == today.day
+    assert month["total_days"] >= 28
+    mine = {u["user_id"]: u for u in month["users"]}[str(a)]
+    assert len(mine["daily"]) == len(month["days"])
+    assert mine["daily"][-1]["cost"] == pytest.approx(0.14 + 0.28)
+    assert mine["total"]["cost"] == pytest.approx(sum(d["cost"] for d in mine["daily"]))
+    assert month["daily"][-1]["cost"] >= mine["daily"][-1]["cost"] - 1e-9
+    assert month["total"]["cost"] == pytest.approx(sum(d["cost"] for d in month["daily"]))

@@ -7,6 +7,19 @@ export type UsageBlock = {
   calls: number;
   runs: number;
   units: number;
+  /** Estimated dollars, priced at the default model's list prices. */
+  cost?: number;
+};
+
+/** The current UTC month: each person's usage and cost for every day so far. */
+export type MonthBreakdown = {
+  start: string;
+  days: string[];
+  elapsed_days: number;
+  total_days: number;
+  total: UsageBlock;
+  daily: UsageBlock[];
+  users: { user_id: string; daily: UsageBlock[]; total: UsageBlock }[];
 };
 
 export type DailyUsage = UsageBlock & { day: string; users: number };
@@ -45,6 +58,7 @@ export type UsageResponse = {
     daily: DailyUsage[];
     tasks: { running: number; queued: number };
   };
+  month?: MonthBreakdown;
   users: UsageUser[];
 };
 
@@ -109,6 +123,15 @@ export function compact(n: number): string {
 function trim(x: number): string {
   const s = x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2);
   return s.replace(/\.0+$/, "").replace(/(\.\d*[1-9])0+$/, "$1");
+}
+
+/** 0 → "$0.00", 0.004 → "<$0.01", 1.234 → "$1.23", 123.4 → "$123". */
+export function money(n: number | undefined | null): string {
+  const v = Number(n || 0);
+  if (v <= 0) return "$0.00";
+  if (v < 0.01) return "<$0.01";
+  if (v >= 100) return "$" + Math.round(v).toLocaleString();
+  return "$" + v.toFixed(2);
 }
 
 export function exact(n: number): string {
