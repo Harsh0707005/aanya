@@ -12,18 +12,9 @@ import { QuestionCard, toQuestion, type Question } from '@/components/QuestionCa
 import { Spark } from '@/components/Spark';
 import { T } from '@/components/ui';
 import { API_URL, api, authHeaders, plainError, type Upload } from '@/lib/api';
+import { fetchPage, imageIds, PAGE, seen, stillRunning, toMsgs, type Msg } from '@/lib/chatData';
 import { askStream } from '@/lib/stream';
 import { radius, space, useTheme } from '@/theme';
-
-type Msg = {
-  key: string;
-  sid?: number; // the saved message this came from
-  who: 'you' | 'aanya';
-  text: string;
-  images?: string[];
-  fresh?: boolean; // arrived in this session: gets an entrance
-  problem?: boolean;
-};
 
 // What the person sees while she works. No steps, tools or task names: only
 // that she is on it, and for how long it has been.
@@ -33,55 +24,6 @@ function waitingLine(seconds: number, background: boolean) {
   if (seconds < 14) return 'Working on it';
   if (seconds < 40) return 'Still on it';
   return 'This one takes a little longer';
-}
-
-const DONE = new Set(['done', 'failed', 'cancelled', 'interrupted']);
-const PAGE = 30;
-
-// The last page of each chat opened this session. Reopening a chat draws from
-// here at once and then checks the server quietly, so there is no blank wait.
-const seen = new Map<string, { msgs: Msg[]; hasOlder: boolean }>();
-
-// Is a helper she started for this conversation still going? Asked of the
-// server's own list of running work, which is right even when the saved
-// conversation has not caught up (the app was closed mid-reply).
-async function stillRunning(conversationId: string) {
-  try {
-    const res = await api('/tasks');
-    return ((res.tasks || []) as any[]).some((t) => String(t.conversation_id || '') === conversationId && (t.status === 'running' || t.status === 'queued'));
-  } catch {
-    return false;
-  }
-}
-
-// Saved messages -> what the chat draws. Pure, so paging and refreshing share it.
-function toMsgs(messages: any[], processing: boolean) {
-  const out: Msg[] = [];
-  let working = processing;
-  const recent = Date.now() - 3 * 3600 * 1000;
-  for (const m of messages) {
-    const sid = typeof m.id === 'number' ? m.id : undefined;
-    const q = String(m.query || '').trim();
-    if (q) out.push({ key: `q${m.id}`, sid, who: 'you', text: q, images: imageIds(m.user_attachments) });
-    if (m.pending) {
-      working = true;
-      continue;
-    }
-    const a = String(m.response || '').trim();
-    if (a) out.push({ key: `a${m.id}`, sid, who: 'aanya', text: a, images: imageIds(m.attachments) });
-    let o = String(m.outcome || '').trim();
-    const failed = /^Task failed/i.test(o) || /interrupted before it finished/i.test(o);
-    if (failed) o = "I couldn't finish that one. Tell me if you want me to try again.";
-    if (o && o !== a) out.push({ key: `o${m.id}`, sid, who: 'aanya', text: o, problem: failed });
-    const open = ((m.tasks || []) as any[]).some((t) => !DONE.has(String(t.status)));
-    if (open && !o && new Date(m.created_at || 0).getTime() > recent) working = true;
-    if (m.interrupted) out.push({ key: `i${m.id}`, sid, who: 'aanya', text: "I didn't get to answer this one. Send it again and I will.", problem: true });
-  }
-  return { out, working };
-}
-
-function imageIds(list: any[] | null | undefined) {
-  return (list || []).filter((a) => String(a?.content_type || '').startsWith('image/') && a?.id).map((a) => String(a.id));
 }
 
 // One message. Memoised on the message object: while a reply streams in, only
@@ -155,12 +97,11 @@ export default function Chat() {
   // is still working on something from an earlier visit.
   const loadHistory = useCallback(async (id: string, quiet = false) => {
     try {
-      const [res, running] = await Promise.all([api(`/conversations/${id}/messages?include_pending=true&limit=${PAGE}&lean=true`), stillRunning(id)]);
-      const parsed = toMsgs(res.messages || [], !!res.processing);
-      const out = parsed.out;
-      const working = parsed.working || running;
-      if (!quiet) setHasOlder(!!res.has_more);
-      seen.set(id, { msgs: out.map((m) => ({ ...m, fresh: false })), hasOlder: !!res.has_more });
+      // The page may already be on its way: tapping a chat starts the fetch
+      // before this screen exists.
+      const res = await fetchPage(id, quiet);
+      const out = res.msgs;
+      if (!quiet) setHasOlder(res.hasOlder);
       setMsgs((cur) => {
         if (!quiet) return out;
         const prev = new Map(cur.map((x) => [x.key, x]));
@@ -177,7 +118,11 @@ export default function Chat() {
           return old && old.text === x.text ? old : x;
         });
       });
-      setRemote(working);
+      // The server's live list of running work decides. The saved record is
+      // only a fallback for when that list can't be read: it can stay marked
+      // unfinished after the work is done, which left this line up for good.
+      const live = await stillRunning(id);
+      setRemote(res.working || (live === null ? res.maybe : live));
     } catch (e) {
       if (!quiet) setMsgs([{ key: 'err', who: 'aanya', text: plainError(e), problem: true }]);
     } finally {
@@ -324,7 +269,7 @@ export default function Chat() {
         setBackground(0);
         // Work from this or an earlier message may still be going after the
         // reply ends; if so the chat keeps waiting for it.
-        if (id) stillRunning(id).then((on) => on && setRemote(true));
+        if (id) stillRunning(id).then((on) => setRemote(on === true));
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

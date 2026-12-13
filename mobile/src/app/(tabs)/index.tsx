@@ -7,6 +7,7 @@ import { Icon } from '@/components/Icon';
 import { Spark } from '@/components/Spark';
 import { Card, Press, T, useTopPad } from '@/components/ui';
 import { api } from '@/lib/api';
+import { prefetch } from '@/lib/chatData';
 import { firstName, useAuth } from '@/lib/auth';
 import { ago, greeting } from '@/lib/time';
 import { radius, space, useTheme } from '@/theme';
@@ -93,7 +94,7 @@ export default function Today() {
             </T>
           </View>
           {notes.map((n) => (
-            <Press key={n.id} onPress={() => noteChat && router.push({ pathname: '/chat/[id]', params: { id: noteChat, title: 'From aanya' } })}>
+            <Press key={n.id} onPressIn={() => noteChat && prefetch(noteChat)} onPress={() => noteChat && router.push({ pathname: '/chat/[id]', params: { id: noteChat, title: 'From aanya' } })}>
               <Card style={{ padding: space.lg, gap: space.sm }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <Spark size={12} />
@@ -134,7 +135,7 @@ export default function Today() {
           <T v="title">Pick up where you left off</T>
           <Card>
             {recent.map((c, i) => (
-              <Press key={c.id} dim onPress={() => router.push({ pathname: '/chat/[id]', params: { id: c.id, title: c.title } })}>
+              <Press key={c.id} dim onPressIn={() => prefetch(c.id)} onPress={() => router.push({ pathname: '/chat/[id]', params: { id: c.id, title: c.title } })}>
                 <View style={{ paddingVertical: 14, paddingHorizontal: space.lg, borderTopWidth: i ? 1 : 0, borderColor: t.line, gap: 2 }}>
                   <T v="callout" numberOfLines={1}>{c.title}</T>
                   <T v="caption" tone="ink3">{ago(c.updated_at)}</T>

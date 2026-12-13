@@ -6,6 +6,7 @@ import { Icon } from '@/components/Icon';
 import { Spark } from '@/components/Spark';
 import { Empty, Press, T, useTopPad } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
+import { prefetch } from '@/lib/chatData';
 import { ago } from '@/lib/time';
 import { space, useTheme } from '@/theme';
 
@@ -30,6 +31,8 @@ export default function Chats() {
       const rows = (res.conversations || []) as Convo[];
       setItems((cur) => (offset ? [...cur, ...rows.filter((r) => !cur.some((c) => c.id === r.id))] : rows));
       setMore(!!res.has_more);
+      // The chats most likely to be opened next are fetched now, so they open at once.
+      if (!offset) rows.slice(0, 4).forEach((r) => prefetch(r.id));
       setProblem('');
     } catch (e) {
       // Keep what is already on screen; only say so when there is nothing.
@@ -88,7 +91,7 @@ export default function Chats() {
       renderItem={({ item }) => {
         const hers = item.source === 'initiative';
         return (
-          <Press dim onPress={() => router.push({ pathname: '/chat/[id]', params: { id: item.id, title: item.title } })} onLongPress={() => remove(item)} accessibilityHint="Hold to delete">
+          <Press dim onPressIn={() => prefetch(item.id)} onPress={() => router.push({ pathname: '/chat/[id]', params: { id: item.id, title: item.title } })} onLongPress={() => remove(item)} accessibilityHint="Hold to delete">
             <View style={{ paddingHorizontal: space.gutter, paddingVertical: 14, flexDirection: 'row', alignItems: 'center', gap: space.md }}>
               {hers ? <Spark size={16} /> : null}
               <View style={{ flex: 1, gap: 2, borderBottomWidth: 0 }}>

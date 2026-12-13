@@ -8,6 +8,13 @@ import { useTheme, radius, space } from '@/theme';
 // shown as written.
 const mono = Platform.select({ ios: 'Menlo', default: 'monospace' });
 
+// A bare address is shown as its site name; the full address is still what opens.
+function shortLink(url: string) {
+  const m = /^https?:\/\/(?:www\.)?([^/?#]+)(.*)$/.exec(url);
+  if (!m) return url;
+  return m[2] && m[2] !== '/' ? `${m[1]} ↗` : m[1];
+}
+
 function inline(text: string, t: ReturnType<typeof useTheme>, key: string): ReactNode[] {
   const out: ReactNode[] = [];
   const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)\s]+\)|\*[^*\s][^*]*\*|(?<![\w])_[^_\s][^_]*_(?![\w])|https?:\/\/[^\s)]+)/g;
@@ -35,7 +42,7 @@ function inline(text: string, t: ReturnType<typeof useTheme>, key: string): Reac
     } else if (tok.startsWith('http'))
       out.push(
         <Text key={k} style={{ color: t.ember }} onPress={() => Linking.openURL(tok).catch(() => {})}>
-          {tok.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '')}
+          {shortLink(tok)}
         </Text>,
       );
     else out.push(<Text key={k} style={{ fontStyle: 'italic' }}>{tok.slice(1, -1)}</Text>);
