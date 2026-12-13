@@ -1,16 +1,23 @@
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } from 'expo-audio';
+import * as Clipboard from 'expo-clipboard';
+import * as DocumentPicker from 'expo-document-picker';
+import { File, Paths } from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useEffect, useRef, useState } from 'react';
-import { StyleSheet, TextInput, View } from 'react-native';
+import { Modal, StyleSheet, TextInput, View, type GestureResponderEvent } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { plainError, uploadFile, type Upload } from '@/lib/api';
 import { EASE_OUT, radius, space, useTheme } from '@/theme';
 import { Icon } from './Icon';
+import { MessageMenu, type MenuAction, type MenuAt } from './MessageMenu';
 import { Press, T } from './ui';
 
-type Picked = { uri: string; name: string; type: string; upload?: Upload; failed?: boolean };
+type Picked = { uri: string; name: string; type: string; size?: number; upload?: Upload; failed?: boolean };
+const isImage = (p: Picked) => p.type.startsWith('image/');
+const sizeText = (n?: number) => (!n ? '' : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
 export function Composer({
   onSend,
@@ -36,6 +43,9 @@ export function Composer({
   const [listening, setListening] = useState(false);
   const [hearing, setHearing] = useState(false);
   const [note, setNote] = useState('');
+  const [menu, setMenu] = useState<{ at: MenuAt; actions: MenuAction[] } | null>(null);
+  const [viewing, setViewing] = useState<Picked | null>(null);
+  const insets = useSafeAreaInsets();
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const input = useRef<any>(null);
 
@@ -50,12 +60,11 @@ export function Composer({
   const uploading = files.some((f) => !f.upload && !f.failed);
   const ready = (text.trim().length > 0 || files.some((f) => f.upload)) && !uploading && !busy;
 
-  async function pick() {
-    const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85, allowsMultipleSelection: true, selectionLimit: 4 });
-    if (res.canceled) return;
-    const added: Picked[] = res.assets.map((a, i) => ({ uri: a.uri, name: a.fileName || `photo-${Date.now()}-${i}.jpg`, type: a.mimeType || 'image/jpeg' }));
-    setFiles((f) => [...f, ...added]);
-    for (const p of added) {
+  // Whatever the source, an attachment is shown at once and uploaded behind it.
+  function add(items: Picked[]) {
+    if (!items.length) return;
+    setFiles((f) => [...f, ...items.filter((p) => !f.some((x) => x.uri === p.uri))].slice(0, 8));
+    for (const p of items) {
       uploadFile(p.uri, p.name, p.type)
         .then((upload) => setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, upload } : x))))
         .catch((e) => {
@@ -63,6 +72,42 @@ export function Composer({
           setFiles((f) => f.map((x) => (x.uri === p.uri ? { ...x, failed: true } : x)));
         });
     }
+  }
+
+  async function pickPhotos() {
+    const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85, allowsMultipleSelection: true, selectionLimit: 4 });
+    if (!res.canceled) add(res.assets.map((a, i) => ({ uri: a.uri, name: a.fileName || `photo-${Date.now()}-${i}.jpg`, type: a.mimeType || 'image/jpeg', size: a.fileSize })));
+  }
+
+  async function pickFiles() {
+    const res = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
+    if (!res.canceled) add(res.assets.map((a) => ({ uri: a.uri, name: a.name || 'file', type: a.mimeType || 'application/octet-stream', size: a.size })));
+  }
+
+  // A photo copied in another app. iOS shows its own "pasted from" notice.
+  async function pastePhoto() {
+    try {
+      const img = await Clipboard.getImageAsync({ format: 'jpeg', jpegQuality: 0.9 });
+      const data = img?.data?.replace(/^data:image\/\w+;base64,/, '');
+      if (!data) return setNote('There is no photo on the clipboard.');
+      const file = new File(Paths.cache, `pasted-${Date.now()}.jpg`);
+      file.write(data, { encoding: 'base64' });
+      add([{ uri: file.uri, name: file.name, type: 'image/jpeg', size: file.size ?? undefined }]);
+    } catch {
+      setNote("Couldn't read the clipboard.");
+    }
+  }
+
+  // The + button: photos, files, and the clipboard's photo when there is one.
+  async function openMenu(e: GestureResponderEvent) {
+    const at = { x: e.nativeEvent.pageX, y: e.nativeEvent.pageY, mine: false };
+    const actions: MenuAction[] = [
+      { label: 'Photos', icon: 'photo', onPress: pickPhotos },
+      { label: 'Files', icon: 'file', onPress: pickFiles },
+    ];
+    const copied = await Clipboard.hasImageAsync().catch(() => false);
+    if (copied) actions.push({ label: 'Paste photo', icon: 'paste', onPress: pastePhoto });
+    setMenu({ at, actions });
   }
 
   async function mic() {
@@ -103,6 +148,11 @@ export function Composer({
     }
   }
 
+  const remove = (f: Picked) => {
+    setFiles((x) => x.filter((y) => y.uri !== f.uri));
+    setViewing(null);
+  };
+
   function send() {
     if (!ready) return;
     onSend(text.trim(), files.filter((f) => f.upload).map((f) => f.upload!) as Upload[]);
@@ -132,16 +182,32 @@ export function Composer({
           </View>
         ) : null}
         {files.length ? (
-          <View style={{ flexDirection: 'row', gap: 8, padding: 6 }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, padding: 6 }}>
             {files.map((f) => (
-              <Press key={f.uri} onPress={() => setFiles((x) => x.filter((y) => y.uri !== f.uri))} accessibilityLabel="Remove photo">
-                <Image source={{ uri: f.uri }} style={{ width: 56, height: 56, borderRadius: 12, opacity: f.upload ? 1 : 0.45 }} />
-              </Press>
+              <View key={f.uri}>
+                <Press onPress={() => setViewing(f)} accessibilityLabel={`Preview ${f.name}`}>
+                  {isImage(f) ? (
+                    <Image source={{ uri: f.uri }} style={{ width: 60, height: 60, borderRadius: 12, opacity: f.upload ? 1 : 0.5 }} />
+                  ) : (
+                    <View style={{ height: 60, maxWidth: 190, paddingHorizontal: 12, borderRadius: 12, backgroundColor: t.sunken, flexDirection: 'row', alignItems: 'center', gap: 8, opacity: f.upload ? 1 : 0.5 }}>
+                      <Icon name="file" color={t.ink2} size={22} weight={1.7} />
+                      <View style={{ flexShrink: 1 }}>
+                        <T v="caption" numberOfLines={1} style={{ fontWeight: '600', color: t.ink }}>{f.name}</T>
+                        <T v="caption" tone={f.failed ? 'danger' : 'ink3'}>{f.failed ? "Couldn't add" : f.upload ? sizeText(f.size) : 'Adding…'}</T>
+                      </View>
+                    </View>
+                  )}
+                </Press>
+                <Press onPress={() => remove(f)} hitSlop={10} accessibilityLabel={`Remove ${f.name}`}
+                  style={{ position: 'absolute', top: -7, right: -7, width: 22, height: 22, borderRadius: 11, backgroundColor: t.ink, alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: t.surface }}>
+                  <Icon name="close" color={t.bg} size={11} weight={3} />
+                </Press>
+              </View>
             ))}
           </View>
         ) : null}
         <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 2 }}>
-          <Press dim onPress={pick} accessibilityLabel="Add a photo" style={styles.side}>
+          <Press dim onPress={openMenu} accessibilityLabel="Add a photo or file" style={styles.side}>
             <Icon name="plus" color={t.ink2} />
           </Press>
           <TextInput
@@ -179,6 +245,36 @@ export function Composer({
           </Animated.View>
         </View>
       </View>
+      <MessageMenu at={menu?.at ?? null} actions={menu?.actions ?? []} onClose={() => setMenu(null)} />
+      {/* Tap an attachment to see it properly before sending, and to take it off. */}
+      <Modal visible={!!viewing} transparent animationType="fade" onRequestClose={() => setViewing(null)} statusBarTranslucent>
+        <View style={{ flex: 1, backgroundColor: 'rgba(8,9,12,0.94)', paddingTop: insets.top + 8, paddingBottom: insets.bottom + 16 }}>
+          <View style={{ flexDirection: 'row', justifyContent: 'flex-end', paddingHorizontal: 16 }}>
+            <Press onPress={() => setViewing(null)} accessibilityLabel="Close preview" style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.14)', alignItems: 'center', justifyContent: 'center' }}>
+              <Icon name="close" color="#ffffff" size={18} weight={2.4} />
+            </Press>
+          </View>
+          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+            {viewing && isImage(viewing) ? (
+              <Image source={{ uri: viewing.uri }} contentFit="contain" style={{ width: '100%', height: '100%' }} />
+            ) : viewing ? (
+              <View style={{ alignItems: 'center', gap: 14 }}>
+                <View style={{ width: 96, height: 96, borderRadius: 24, backgroundColor: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center' }}>
+                  <Icon name="file" color="#ffffff" size={44} weight={1.4} />
+                </View>
+                <T v="heading" style={{ color: '#ffffff', textAlign: 'center' }}>{viewing.name}</T>
+                <T v="callout" style={{ color: 'rgba(255,255,255,0.6)' }}>{sizeText(viewing.size)}</T>
+              </View>
+            ) : null}
+          </View>
+          <View style={{ alignItems: 'center' }}>
+            <Press haptic="light" onPress={() => viewing && remove(viewing)} accessibilityLabel="Remove this attachment" style={{ height: 46, paddingHorizontal: 22, borderRadius: 23, backgroundColor: 'rgba(255,255,255,0.14)', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Icon name="close" color="#ff8a94" size={16} weight={2.6} />
+              <T v="heading" style={{ color: '#ff8a94' }}>Remove</T>
+            </Press>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }

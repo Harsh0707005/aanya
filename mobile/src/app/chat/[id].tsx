@@ -7,6 +7,7 @@ import { AppState, FlatList, Platform, Pressable, View, type GestureResponderEve
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
+import { Icon } from '@/components/Icon';
 import { ConnectCard } from '@/components/ConnectCard';
 import { SourcesPill } from '@/components/Sources';
 import { KeyboardLift, useKeyboardOpen } from '@/components/KeyboardLift';
@@ -48,6 +49,12 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
     return (
       <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
         {images}
+        {(item.files || []).map((name, i) => (
+          <View key={`${name}${i}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: t.bubble, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, maxWidth: 260 }}>
+            <Icon name="file" color={t.ink2} size={18} weight={1.8} />
+            <T v="callout" numberOfLines={1} style={{ flexShrink: 1 }}>{name}</T>
+          </View>
+        ))}
         {item.text ? (
           <Pressable onLongPress={(e) => onMenu(item, e, box.current)} delayLongPress={280} accessibilityHint="Hold for copy, quote and edit">
             <View ref={box} collapsable={false} style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
@@ -228,7 +235,8 @@ export default function Chat() {
         setHead((h) => drop(h));
         setMsgs((m) => (head.some((x) => x.sid === editOf) ? [] : drop(m)));
       }
-      const mine: Msg = { key: key(), who: 'you', text, fresh: true };
+      const sentNames = files.filter((f) => !String(f.content_type || '').startsWith('image/')).map((f) => f.filename);
+      const mine: Msg = { key: key(), who: 'you', text, fresh: true, files: sentNames.length ? sentNames : undefined };
       const replyKey = key();
       setMsgs((m) => [...m, mine]);
       setBusy(true);

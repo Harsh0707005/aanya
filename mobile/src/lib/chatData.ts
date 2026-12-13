@@ -7,6 +7,7 @@ export type Msg = {
   who: 'you' | 'aanya';
   text: string;
   images?: string[];
+  files?: string[]; // names of attached files that are not pictures
   fresh?: boolean; // arrived in this session: gets an entrance
   problem?: boolean;
   connect?: ConnectRequest[]; // apps she asked to have connected in this reply
@@ -14,6 +15,10 @@ export type Msg = {
 
 export const PAGE = 30;
 const DONE = new Set(['done', 'failed', 'cancelled', 'interrupted']);
+
+export function fileNames(list: any[] | null | undefined) {
+  return (list || []).filter((a) => !String(a?.content_type || '').startsWith('image/')).map((a) => String(a?.filename || a?.name || 'file'));
+}
 
 export function imageIds(list: any[] | null | undefined) {
   return (list || []).filter((a) => String(a?.content_type || '').startsWith('image/') && a?.id).map((a) => String(a.id));
@@ -42,7 +47,8 @@ export function toMsgs(messages: any[], processing: boolean) {
   for (const m of messages) {
     const sid = typeof m.id === 'number' ? m.id : undefined;
     const q = String(m.query || '').trim();
-    if (q) out.push({ key: `q${m.id}`, sid, who: 'you', text: q, images: imageIds(m.user_attachments) });
+    const sentFiles = fileNames(m.user_attachments);
+    if (q || sentFiles.length || imageIds(m.user_attachments).length) out.push({ key: `q${m.id}`, sid, who: 'you', text: q, images: imageIds(m.user_attachments), files: sentFiles.length ? sentFiles : undefined });
     if (m.pending) {
       working = true;
       continue;
