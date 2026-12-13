@@ -1387,3 +1387,13 @@ def test_messages_can_be_paged_and_trimmed_for_a_phone(monkeypatch):
     assert [m["id"] for m in older["messages"]] == [2, 3, 4] and older["has_more"] is True
     last = chat_api.get_conversation_messages("c1", limit=3, before=2)
     assert [m["id"] for m in last["messages"]] == [1] and last["has_more"] is False
+
+
+def test_lean_message_lists_apps_to_connect():
+    from orchestrator import chat_api
+
+    m = {"id": 1, "query": "q", "response": "a", "tasks": [{"id": "t1", "status": "done", "activity": ["┃ t1 x connect app slack: Slack · Work"]}],
+         "activity": ["→ thinking", "\x1b[2mconnect app gmail: Gmail\x1b[0m", {"text": "connect app gmail: Gmail"}, "using app notion: Notion · Read page"]}
+    lean = chat_api._lean_message(m)
+    assert lean["connect"] == [{"slug": "gmail", "name": "Gmail", "account": None}, {"slug": "slack", "name": "Slack", "account": "Work"}]
+    assert "connect" not in chat_api._lean_message({"id": 2, "query": "q", "response": "a", "activity": ["→ thinking"]})

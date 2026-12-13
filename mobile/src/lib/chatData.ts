@@ -1,4 +1,5 @@
 import { api } from './api';
+import type { ConnectRequest } from './apps';
 
 export type Msg = {
   key: string;
@@ -8,6 +9,7 @@ export type Msg = {
   images?: string[];
   fresh?: boolean; // arrived in this session: gets an entrance
   problem?: boolean;
+  connect?: ConnectRequest[]; // apps she asked to have connected in this reply
 };
 
 export const PAGE = 30;
@@ -46,7 +48,7 @@ export function toMsgs(messages: any[], processing: boolean) {
       continue;
     }
     const a = String(m.response || '').trim();
-    if (a) out.push({ key: `a${m.id}`, sid, who: 'aanya', text: a, images: imageIds(m.attachments) });
+    if (a) out.push({ key: `a${m.id}`, sid, who: 'aanya', text: a, images: imageIds(m.attachments), connect: Array.isArray(m.connect) && m.connect.length ? m.connect : undefined });
     let o = String(m.outcome || '').trim();
     const failed = /^Task failed/i.test(o) || /interrupted before it finished/i.test(o);
     if (failed) o = "I couldn't finish that one. Tell me if you want me to try again.";

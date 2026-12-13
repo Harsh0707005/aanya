@@ -3,6 +3,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useRef, useState } from 'react';
 import { Alert, FlatList, RefreshControl, View } from 'react-native';
 import { Icon } from '@/components/Icon';
+import { RowsSkeleton } from '@/components/Skeleton';
 import { Spark } from '@/components/Spark';
 import { Empty, Press, T, useTopPad } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
@@ -87,7 +88,7 @@ export default function Chats() {
           </Press>
         </View>
       }
-      ListEmptyComponent={loaded ? <Empty title={problem ? "Couldn't load your chats" : 'No chats yet'} body={problem || 'Start one and it will be kept here.'} /> : undefined}
+      ListEmptyComponent={loaded ? <Empty title={problem ? "Couldn't load your chats" : 'No chats yet'} body={problem || 'Start one and it will be kept here.'} /> : <RowsSkeleton />}
       renderItem={({ item }) => {
         const hers = item.source === 'initiative';
         return (

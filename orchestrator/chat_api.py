@@ -260,9 +260,38 @@ def get_conversation_messages(conversation_id: str, include_pending: bool = Fals
 _LEAN_DROP = ("actions", "activity", "steps", "interjections")
 
 
+_CONNECT_LINE = re.compile(r"connect app ([a-z0-9_-]+):\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def _connect_requests(m: dict) -> list[dict]:
+    """Apps aanya asked to have connected during this message, read from its
+    activity lines ("connect app gmail: Gmail · Work"), one per app + account.
+    A lean client has no activity lines, so it gets this short list instead."""
+    lines: list = list(m.get("activity") or [])
+    for t in m.get("tasks") or []:
+        lines.extend(t.get("activity") or [])
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in lines:
+        text = item if isinstance(item, str) else str((item or {}).get("text") or (item or {}).get("message") or "")
+        hit = _CONNECT_LINE.search(re.sub(r"\x1b\[[0-9;]*m", "", text))
+        if not hit:
+            continue
+        parts = [p.strip() for p in re.split(r"\s+·\s+", hit.group(2))]
+        req = {"slug": hit.group(1).lower(), "name": parts[0] or hit.group(1), "account": " · ".join(parts[1:]) or None}
+        key = (req["slug"], (req["account"] or "").lower())
+        if key not in seen:
+            seen.add(key)
+            out.append(req)
+    return out
+
+
 def _lean_message(m: dict) -> dict:
     out = {k: v for k, v in m.items() if k not in _LEAN_DROP}
     out["tasks"] = [{"id": t.get("id"), "status": t.get("status")} for t in (m.get("tasks") or [])]
+    connect = _connect_requests(m)
+    if connect:
+        out["connect"] = connect
     return out
 
 

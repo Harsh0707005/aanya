@@ -4,6 +4,7 @@ import { RefreshControl, ScrollView, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { QuestionCard, toQuestion, type Question } from '@/components/QuestionCard';
 import { Icon } from '@/components/Icon';
+import { RowsSkeleton } from '@/components/Skeleton';
 import { Spark } from '@/components/Spark';
 import { Card, Press, T, useTopPad } from '@/components/ui';
 import { api } from '@/lib/api';
@@ -76,6 +77,8 @@ export default function Today() {
           </View>
         </Press>
       </View>
+
+      {!loaded ? <RowsSkeleton rows={4} inset={0} /> : null}
 
       {questions.length ? (
         <Animated.View entering={enter(0)} style={{ gap: space.md }}>

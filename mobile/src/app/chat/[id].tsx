@@ -6,13 +6,18 @@ import { AppState, FlatList, Platform, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
+import { ConnectCard } from '@/components/ConnectCard';
+import { SourcesPill } from '@/components/Sources';
 import { KeyboardLift, useKeyboardOpen } from '@/components/KeyboardLift';
 import { Markdown } from '@/components/Markdown';
 import { QuestionCard, toQuestion, type Question } from '@/components/QuestionCard';
+import { ChatSkeleton } from '@/components/Skeleton';
 import { Spark } from '@/components/Spark';
 import { T } from '@/components/ui';
 import { API_URL, api, authHeaders, plainError, type Upload } from '@/lib/api';
 import { fetchPage, imageIds, PAGE, seen, stillRunning, toMsgs, type Msg } from '@/lib/chatData';
+import { parseConnectLine, type ConnectRequest } from '@/lib/apps';
+import { sourcesIn } from '@/lib/sources';
 import { askStream } from '@/lib/stream';
 import { radius, space, useTheme } from '@/theme';
 
@@ -28,10 +33,11 @@ function waitingLine(seconds: number, background: boolean) {
 
 // One message. Memoised on the message object: while a reply streams in, only
 // the row being written is drawn again, however long the chat is.
-const Bubble = memo(function Bubble({ item }: { item: Msg }) {
+const Bubble = memo(function Bubble({ item, onConnected }: { item: Msg; onConnected: (name: string) => void }) {
   const t = useTheme();
   const reduced = useReducedMotion();
   const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
+  const sources = useMemo(() => (item.who === 'aanya' ? sourcesIn(item.text) : []), [item.who, item.text]);
   const images = (item.images || []).map((id) => (
     <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} recyclingKey={id} style={{ width: 220, height: 220, borderRadius: radius.md, backgroundColor: t.sunken }} />
   ));
@@ -51,6 +57,10 @@ const Bubble = memo(function Bubble({ item }: { item: Msg }) {
     <Animated.View entering={enter} style={{ gap: space.md }}>
       <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
       {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
+      {(item.connect || []).map((req) => (
+        <ConnectCard key={`${req.slug}|${req.account || ''}`} req={req} onConnected={onConnected} />
+      ))}
+      {sources.length >= 2 ? <SourcesPill sources={sources} /> : null}
     </Animated.View>
   );
 });
@@ -78,6 +88,7 @@ export default function Chat() {
   const [loading, setLoading] = useState(!!cid && !cached);
   const abort = useRef<AbortController | null>(null);
   const started = useRef(false);
+  const sendRef = useRef<(text: string, files: Upload[]) => void>(() => {});
   const seq = useRef(0);
   const key = () => `m${Date.now()}-${seq.current++}`;
 
@@ -219,10 +230,17 @@ export default function Chat() {
         abort.current = controller;
         let answered = false;
         let sawTask = false;
+        const wants: ConnectRequest[] = [];
         await askStream(
           { text, conversation_id: id!, attachments: files },
           (e) => {
-            if (e.type === 'reply_start') {
+            if (e.type === 'activity') {
+              const req = parseConnectLine(String((e as any).text || ''));
+              if (req && !wants.some((w) => w.slug === req.slug && (w.account || '') === (req.account || ''))) {
+                wants.push(req);
+                if (answered) paint({ connect: wants.slice() });
+              }
+            } else if (e.type === 'reply_start') {
               partial = '';
             } else if (e.type === 'reply_delta') {
               partial += e.text || '';
@@ -230,7 +248,7 @@ export default function Chat() {
             } else if (e.type === 'answer') {
               answered = true;
               partial = String(e.answer || '');
-              paint({ images: imageIds(e.attachments) });
+              paint({ images: imageIds(e.attachments), connect: wants.length ? wants.slice() : undefined });
               setBusy(false);
               Haptics.selectionAsync().catch(() => {});
               loadQuestions(id);
@@ -276,6 +294,8 @@ export default function Chat() {
     [cid, loadQuestions, loadHistory],
   );
 
+  sendRef.current = send;
+
   // A suggestion tapped on the home screen arrives as ?q= and is sent at once.
   useEffect(() => {
     if (params.q && !started.current) send(String(params.q), []);
@@ -284,7 +304,9 @@ export default function Chat() {
 
   const waiting = busy || background > 0 || remote;
   const data = useMemo(() => [...head, ...msgs].reverse(), [head, msgs]);
-  const renderItem = useCallback(({ item }: { item: Msg }) => <Bubble item={item} />, []);
+  // Connecting an app from a card tells her so, and she picks the work back up.
+  const onConnected = useCallback((name: string) => sendRef.current(`I've connected ${name}. Please carry on.`, []), []);
+  const renderItem = useCallback(({ item }: { item: Msg }) => <Bubble item={item} onConnected={onConnected} />, [onConnected]);
 
   return (
     <KeyboardLift header style={{ backgroundColor: t.bg }}>
@@ -311,7 +333,11 @@ export default function Chat() {
           </View>
         }
         ListEmptyComponent={
-          loading ? undefined : (
+          loading ? (
+            <View style={{ transform: [{ scaleY: -1 }] }}>
+              <ChatSkeleton />
+            </View>
+          ) : (
             <View style={{ alignItems: 'center', gap: space.md, paddingVertical: 80, transform: [{ scaleY: -1 }] }}>
               <Spark size={34} />
               <T v="title" style={{ textAlign: 'center' }}>What can I do for you?</T>

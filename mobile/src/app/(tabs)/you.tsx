@@ -2,7 +2,10 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { useCallback, useState } from 'react';
 import { Alert, ScrollView, View } from 'react-native';
+import { AppLogo } from '@/components/ConnectCard';
+import { Icon } from '@/components/Icon';
 import { Card, Row, T, useTopPad } from '@/components/ui';
+import { isConnected, type AppInfo } from '@/lib/apps';
 import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { space, useTheme } from '@/theme';
@@ -12,13 +15,13 @@ export default function You() {
   const topPad = useTopPad();
   const router = useRouter();
   const { user, signOut } = useAuth();
-  const [apps, setApps] = useState<number | null>(null);
+  const [apps, setApps] = useState<AppInfo[] | null>(null);
   const [watching, setWatching] = useState<number | null>(null);
   const [left, setLeft] = useState<number | null>(null);
 
   useFocusEffect(
     useCallback(() => {
-      api('/connectors/apps?limit=40').then((r) => setApps(((r.apps || []) as any[]).filter((a) => a.status === 'connected' || (a.accounts || []).some((x: any) => x.status === 'connected' || x.status === 'active')).length)).catch(() => {});
+      api('/connectors/apps?limit=40').then((r) => setApps(((r.apps || []) as AppInfo[]).filter(isConnected))).catch(() => {});
       api('/monitors').then((r) => setWatching((r.monitors || []).length + ((r.scheduled || []) as any[]).filter((s) => s.status !== 'disabled' && s.status !== 'done').length)).catch(() => {});
       api('/usage').then((r) => setLeft(r.monthly ? Math.round(r.monthly.remaining_percent) : null)).catch(() => {});
     }, []),
@@ -39,7 +42,25 @@ export default function You() {
 
       <Card>
         <Row title="About you" detail="Name, city and time zone she uses" onPress={() => router.push('/profile')} />
-        <Row title="Your apps" detail={apps == null ? 'Mail, calendar, notes and more' : apps ? `${apps} connected` : 'None connected yet'} onPress={() => router.push('/apps')} />
+        <Row
+          title="Your apps"
+          detail={apps == null ? 'Mail, calendar, notes and more' : apps.length ? `${apps.length} connected` : 'Connect mail, calendar, notes and more'}
+          onPress={() => router.push('/apps')}
+          right={
+            apps && apps.length ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <View style={{ flexDirection: 'row' }}>
+                  {apps.slice(0, 3).map((a, i) => (
+                    <View key={a.slug} style={{ marginLeft: i ? -8 : 0 }}>
+                      <AppLogo slug={a.slug} logo={a.logo} size={28} />
+                    </View>
+                  ))}
+                </View>
+                <Icon name="chevron" color={t.ink3} size={16} />
+              </View>
+            ) : undefined
+          }
+        />
         <Row title="Keeping an eye on" detail={watching == null ? 'Things she checks for you' : watching ? `${watching} thing${watching === 1 ? '' : 's'}` : 'Nothing right now'} onPress={() => router.push('/watching')} last />
       </Card>
 

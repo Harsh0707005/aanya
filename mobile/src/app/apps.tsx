@@ -1,24 +1,25 @@
-import * as Haptics from 'expo-haptics';
-import { Image } from 'expo-image';
-import * as WebBrowser from 'expo-web-browser';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, FlatList, TextInput, View } from 'react-native';
+import { FlatList, TextInput, View } from 'react-native';
+import { AppLogo } from '@/components/ConnectCard';
+import { Icon } from '@/components/Icon';
+import { RowsSkeleton } from '@/components/Skeleton';
 import { Empty, Press, T } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
+import { isConnected, liveAccounts, type AppInfo } from '@/lib/apps';
 import { radius, space, useTheme } from '@/theme';
 
-type App = { slug: string; name: string; logo?: string; description?: string; status?: string; connect?: string; connect_hint?: string | null; accounts?: { id: string; name?: string; status?: string }[] };
-
-const isOn = (a: App) => a.status === 'connected' || (a.accounts || []).some((x) => x.status === 'connected' || x.status === 'active');
-
+// Connected apps first, as a short list you manage; everything else below it,
+// found by search. Tapping any app slides up its own sheet, where connecting
+// and disconnecting happen.
 export default function Apps() {
   const t = useTheme();
-  const [apps, setApps] = useState<App[]>([]);
+  const router = useRouter();
+  const [apps, setApps] = useState<AppInfo[]>([]);
   const [q, setQ] = useState('');
   const [cursor, setCursor] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [problem, setProblem] = useState('');
-  const [pending, setPending] = useState<string | null>(null);
   const ask = useRef(0);
 
   const load = useCallback(async (search: string, after?: string | null) => {
@@ -41,46 +42,24 @@ export default function Apps() {
     return () => clearTimeout(timer);
   }, [q, load]);
 
-  async function connect(app: App) {
-    setPending(app.slug);
-    try {
-      const res = await api(`/connectors/apps/${app.slug}/connect`, { body: {} });
-      if (res.redirect_url) {
-        // The sign-in happens on that app's own page. aanya never sees the password.
-        await WebBrowser.openAuthSessionAsync(res.redirect_url, 'aanya://connected');
-        await load(q.trim());
-        Haptics.selectionAsync().catch(() => {});
-      }
-    } catch (e) {
-      Alert.alert("Couldn't start that", plainError(e));
-    } finally {
-      setPending(null);
-    }
-  }
+  // Coming back from an app's sheet: its state may have changed.
+  const first = useRef(true);
+  useFocusEffect(
+    useCallback(() => {
+      if (first.current) first.current = false;
+      else load(q.trim());
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [load]),
+  );
 
-  function manage(app: App) {
-    Alert.alert(app.name, 'Connected. aanya can use it when you ask her to.', [
-      { text: 'Keep', style: 'cancel' },
-      {
-        text: 'Disconnect',
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            await api(`/connectors/apps/${app.slug}/disconnect`, { body: {} });
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-            load(q.trim());
-          } catch (e) {
-            Alert.alert("Couldn't disconnect", plainError(e));
-          }
-        },
-      },
-    ]);
-  }
+  const mine = apps.filter(isConnected);
+  const rest = apps.filter((a) => !isConnected(a));
+  const open = (a: AppInfo) => router.push({ pathname: '/app-detail', params: { slug: a.slug, name: a.name } });
 
   return (
     <FlatList
       style={{ flex: 1, backgroundColor: t.bg }}
-      data={apps}
+      data={rest}
       keyExtractor={(a) => a.slug}
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
@@ -88,31 +67,51 @@ export default function Apps() {
       onEndReachedThreshold={0.5}
       contentContainerStyle={{ paddingBottom: 40 }}
       ListHeaderComponent={
-        <View style={{ padding: space.gutter, gap: space.md }}>
-          <T tone="ink2">Connect the apps you already use and she can read, write and act in them for you.</T>
-          <TextInput value={q} onChangeText={setQ} placeholder="Search apps" placeholderTextColor={t.ink3} autoCorrect={false} clearButtonMode="while-editing" returnKeyType="search"
-            style={{ height: 46, borderRadius: radius.md, backgroundColor: t.surface, borderWidth: 1, borderColor: t.line, paddingHorizontal: space.lg, fontSize: 17, color: t.ink }} />
+        <View style={{ paddingHorizontal: space.gutter, paddingTop: space.md, gap: space.lg }}>
+          <View style={{ height: 46, borderRadius: radius.md, backgroundColor: t.surface, borderWidth: 1, borderColor: t.line, paddingHorizontal: space.md, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Icon name="search" color={t.ink3} size={18} />
+            <TextInput value={q} onChangeText={setQ} placeholder="Search 1,000+ apps" placeholderTextColor={t.ink3} autoCorrect={false} clearButtonMode="while-editing" returnKeyType="search" style={{ flex: 1, fontSize: 17, color: t.ink, height: 44 }} />
+          </View>
+          {mine.length ? (
+            <View style={{ gap: space.sm }}>
+              <T v="caption" tone="ink3" style={{ fontWeight: '600' }}>Connected</T>
+              <View style={{ backgroundColor: t.surface, borderRadius: radius.lg, borderWidth: 1, borderColor: t.line }}>
+                {mine.map((a, i) => {
+                  const n = liveAccounts(a).length;
+                  return (
+                    <Press key={a.slug} dim onPress={() => open(a)}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md, padding: space.md, borderTopWidth: i ? 1 : 0, borderColor: t.line }}>
+                        <AppLogo slug={a.slug} logo={a.logo} size={40} />
+                        <View style={{ flex: 1 }}>
+                          <T v="heading" numberOfLines={1}>{a.name}</T>
+                          <T v="caption" tone="ink3" numberOfLines={1}>{n > 1 ? `${n} accounts` : liveAccounts(a)[0]?.name || 'Connected'}</T>
+                        </View>
+                        <Icon name="chevron" color={t.ink3} size={16} />
+                      </View>
+                    </Press>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
+          {rest.length ? <T v="caption" tone="ink3" style={{ fontWeight: '600' }}>{q ? 'Results' : mine.length ? 'Add another' : 'Popular'}</T> : null}
         </View>
       }
-      ListEmptyComponent={loaded ? <Empty title={problem ? "Couldn't load apps" : 'No app by that name'} body={problem || 'Try a shorter search.'} /> : undefined}
-      renderItem={({ item }) => {
-        const on = isOn(item);
-        return (
-          <View style={{ paddingHorizontal: space.gutter, paddingVertical: 12, flexDirection: 'row', alignItems: 'center', gap: space.md }}>
-            <View style={{ width: 44, height: 44, borderRadius: 11, backgroundColor: '#ffffff', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: t.line }}>
-              {item.logo ? <Image source={{ uri: item.logo }} style={{ width: 28, height: 28 }} contentFit="contain" /> : <T v="heading" style={{ color: '#15171c' }}>{item.name.charAt(0)}</T>}
-            </View>
+      ListEmptyComponent={!loaded ? <RowsSkeleton tile rows={8} /> : !mine.length ? <Empty title={problem ? "Couldn't load apps" : 'No app by that name'} body={problem || 'Try a shorter search.'} /> : undefined}
+      renderItem={({ item }) => (
+        <Press dim onPress={() => open(item)}>
+          <View style={{ paddingHorizontal: space.gutter, paddingVertical: 10, flexDirection: 'row', alignItems: 'center', gap: space.md }}>
+            <AppLogo slug={item.slug} logo={item.logo} size={40} />
             <View style={{ flex: 1, gap: 1 }}>
               <T v="heading" numberOfLines={1}>{item.name}</T>
-              <T v="caption" tone="ink3" numberOfLines={1}>{on ? 'Connected' : item.description || ''}</T>
+              <T v="caption" tone="ink3" numberOfLines={1}>{item.description || item.category || ''}</T>
             </View>
-            <Press haptic="light" disabled={pending === item.slug} onPress={() => (on ? manage(item) : connect(item))} accessibilityLabel={on ? `Manage ${item.name}` : `Connect ${item.name}`}
-              style={{ height: 36, paddingHorizontal: 16, borderRadius: 18, justifyContent: 'center', backgroundColor: on ? t.emberSoft : t.ink }}>
-              <T v="callout" style={{ fontWeight: '600', color: on ? t.ember : t.bg }}>{pending === item.slug ? '…' : on ? 'On' : 'Connect'}</T>
-            </Press>
+            <View style={{ width: 30, height: 30, borderRadius: 15, backgroundColor: t.sunken, alignItems: 'center', justifyContent: 'center' }}>
+              <Icon name="plus" color={t.ink2} size={16} />
+            </View>
           </View>
-        );
-      }}
+        </Press>
+      )}
     />
   );
 }

@@ -2,6 +2,7 @@ import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useState } from 'react';
 import { Alert, ScrollView, Switch, TextInput, View } from 'react-native';
+import { RowsSkeleton } from '@/components/Skeleton';
 import { Card, Empty, Press, T, useTopPad } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
 import { ago } from '@/lib/time';
@@ -189,7 +190,9 @@ export default function Memory() {
             ))}
           </Card>
         </View>
-      ) : loaded && !problem ? (
+      ) : !loaded ? (
+        <RowsSkeleton rows={5} />
+      ) : !problem ? (
         <Empty title="Nothing here yet" body="She fills this in as you talk. You can always tell her something to remember." />
       ) : null}
     </ScrollView>

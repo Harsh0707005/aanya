@@ -1,4 +1,4 @@
-import * as Linking from 'expo-linking';
+import * as WebBrowser from 'expo-web-browser';
 import { memo, useMemo, type ReactNode } from 'react';
 import { Platform, ScrollView, Text, View } from 'react-native';
 import { useTheme, radius, space } from '@/theme';
@@ -7,6 +7,10 @@ import { useTheme, radius, space } from '@/theme';
 // bold / italic / code, links, fenced code and small tables. Anything else is
 // shown as written.
 const mono = Platform.select({ ios: 'Menlo', default: 'monospace' });
+
+function openLink(url: string) {
+  WebBrowser.openBrowserAsync(url, { presentationStyle: WebBrowser.WebBrowserPresentationStyle.PAGE_SHEET }).catch(() => {});
+}
 
 // A bare address is shown as its site name; the full address is still what opens.
 function shortLink(url: string) {
@@ -35,13 +39,13 @@ function inline(text: string, t: ReturnType<typeof useTheme>, key: string): Reac
     else if (tok.startsWith('[')) {
       const mm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok)!;
       out.push(
-        <Text key={k} style={{ color: t.ember }} onPress={() => Linking.openURL(mm[2]).catch(() => {})}>
+        <Text key={k} style={{ color: t.ember }} onPress={() => openLink(mm[2])}>
           {mm[1]}
         </Text>,
       );
     } else if (tok.startsWith('http'))
       out.push(
-        <Text key={k} style={{ color: t.ember }} onPress={() => Linking.openURL(tok).catch(() => {})}>
+        <Text key={k} style={{ color: t.ember }} onPress={() => openLink(tok)}>
           {shortLink(tok)}
         </Text>,
       );

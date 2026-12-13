@@ -58,6 +58,8 @@ function Gate() {
         <Stack.Screen name="watching" options={{ title: 'Keeping an eye on' }} />
         <Stack.Screen name="profile" options={{ title: 'About you' }} />
         <Stack.Screen name="edit-memory" options={{ ...sheet, sheetAllowedDetents: [0.6, 1] }} />
+        <Stack.Screen name="sources" options={{ ...sheet, sheetAllowedDetents: [0.5, 1] }} />
+        <Stack.Screen name="app-detail" options={{ ...sheet, sheetAllowedDetents: [0.62, 1] }} />
       </Stack>
     </>
   );
