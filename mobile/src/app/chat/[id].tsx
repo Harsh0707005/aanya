@@ -38,6 +38,18 @@ function waitingLine(seconds: number, background: boolean) {
 const DONE = new Set(['done', 'failed', 'cancelled', 'interrupted']);
 const PAGE = 30;
 
+// Is a helper she started for this conversation still going? Asked of the
+// server's own list of running work, which is right even when the saved
+// conversation has not caught up (the app was closed mid-reply).
+async function stillRunning(conversationId: string) {
+  try {
+    const res = await api('/tasks');
+    return ((res.tasks || []) as any[]).some((t) => String(t.conversation_id || '') === conversationId && (t.status === 'running' || t.status === 'queued'));
+  } catch {
+    return false;
+  }
+}
+
 // Saved messages -> what the chat draws. Pure, so paging and refreshing share it.
 function toMsgs(messages: any[], processing: boolean) {
   const out: Msg[] = [];
@@ -138,8 +150,10 @@ export default function Chat() {
   // is still working on something from an earlier visit.
   const loadHistory = useCallback(async (id: string, quiet = false) => {
     try {
-      const res = await api(`/conversations/${id}/messages?include_pending=true&limit=${PAGE}&lean=true`);
-      const { out, working } = toMsgs(res.messages || [], !!res.processing);
+      const [res, running] = await Promise.all([api(`/conversations/${id}/messages?include_pending=true&limit=${PAGE}&lean=true`), stillRunning(id)]);
+      const parsed = toMsgs(res.messages || [], !!res.processing);
+      const out = parsed.out;
+      const working = parsed.working || running;
       if (!quiet) setHasOlder(!!res.has_more);
       setMsgs((cur) => {
         if (!quiet) return out;
@@ -302,6 +316,9 @@ export default function Chat() {
       } finally {
         setBusy(false);
         setBackground(0);
+        // Work from this or an earlier message may still be going after the
+        // reply ends; if so the chat keeps waiting for it.
+        if (id) stillRunning(id).then((on) => on && setRemote(true));
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
