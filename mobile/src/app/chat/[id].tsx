@@ -35,10 +35,11 @@ function waitingLine(seconds: number, background: boolean) {
 
 // One message. Memoised on the message object: while a reply streams in, only
 // the row being written is drawn again, however long the chat is.
-const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; onConnected: (name: string) => void; onMenu: (m: Msg, e: GestureResponderEvent) => void }) {
+const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; onConnected: (name: string) => void; onMenu: (m: Msg, e: GestureResponderEvent, box: any) => void }) {
   const t = useTheme();
   const reduced = useReducedMotion();
   const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
+  const box = useRef<any>(null);
   const sources = useMemo(() => (item.who === 'aanya' ? sourcesIn(item.text) : []), [item.who, item.text]);
   const images = (item.images || []).map((id) => (
     <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} recyclingKey={id} style={{ width: 220, height: 220, borderRadius: radius.md, backgroundColor: t.sunken }} />
@@ -48,8 +49,8 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
       <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
         {images}
         {item.text ? (
-          <Pressable onLongPress={(e) => onMenu(item, e)} delayLongPress={280} accessibilityHint="Hold for copy, quote and edit">
-            <View style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
+          <Pressable onLongPress={(e) => onMenu(item, e, box.current)} delayLongPress={280} accessibilityHint="Hold for copy, quote and edit">
+            <View ref={box} collapsable={false} style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
               <T>{item.text}</T>
             </View>
           </Pressable>
@@ -59,8 +60,10 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   }
   return (
     <Animated.View entering={enter} style={{ gap: space.md }}>
-      <Pressable onLongPress={(e) => onMenu(item, e)} delayLongPress={280} accessibilityHint="Hold for copy and quote">
-        <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
+      <Pressable onLongPress={(e) => onMenu(item, e, box.current)} delayLongPress={280} accessibilityHint="Hold for copy and quote">
+        <View ref={box} collapsable={false}>
+          <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
+        </View>
       </Pressable>
       {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
       {(item.connect || []).map((req) => (
@@ -331,8 +334,8 @@ export default function Chat() {
   const onConnected = useCallback((name: string) => sendRef.current(`I've connected ${name}. Please carry on.`, []), []);
   // Hold a message: copy it, quote it in your next message, or (your own,
   // once saved) edit it, which starts the conversation again from that point.
-  const [menu, setMenu] = useState<{ at: MenuAt; actions: MenuAction[] } | null>(null);
-  const onMenu = useCallback((m: Msg, e: GestureResponderEvent) => {
+  const [menu, setMenu] = useState<{ at: MenuAt; actions: MenuAction[]; msg: Msg } | null>(null);
+  const onMenu = useCallback((m: Msg, e: GestureResponderEvent, box: any) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     const actions: MenuAction[] = [
       { label: 'Copy', icon: 'copy', onPress: () => { Clipboard.setStringAsync(m.text).catch(() => {}); Haptics.selectionAsync().catch(() => {}); } },
@@ -340,7 +343,10 @@ export default function Chat() {
       { label: 'Select text', icon: 'select', onPress: () => router.push({ pathname: '/select-text', params: { text: m.text } }) },
     ];
     if (m.who === 'you' && typeof m.sid === 'number') actions.push({ label: 'Edit', icon: 'edit', onPress: () => setContext({ kind: 'edit', text: m.text, sid: m.sid }) });
-    setMenu({ at: { x: e.nativeEvent.pageX, y: e.nativeEvent.pageY, mine: m.who === 'you' }, actions });
+    const at: MenuAt = { x: e.nativeEvent.pageX, y: e.nativeEvent.pageY, mine: m.who === 'you' };
+    // Where the message sits on screen, so it can be shown lifted above the blur.
+    if (box?.measureInWindow) box.measureInWindow((x: number, y: number, w: number, h: number) => setMenu({ at: w > 0 ? { ...at, rect: { x, y, w, h } } : at, actions, msg: m }));
+    else setMenu({ at, actions, msg: m });
   }, [router]);
   const renderItem = useCallback(({ item }: { item: Msg }) => <Bubble item={item} onConnected={onConnected} onMenu={onMenu} />, [onConnected, onMenu]);
 
@@ -396,7 +402,20 @@ export default function Chat() {
       <View style={{ paddingBottom: keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6 }}>
         <Composer onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} />
       </View>
-      <MessageMenu at={menu?.at ?? null} actions={menu?.actions ?? []} onClose={() => setMenu(null)} />
+      <MessageMenu
+        at={menu?.at ?? null}
+        actions={menu?.actions ?? []}
+        onClose={() => setMenu(null)}
+        preview={
+          !menu ? null : menu.msg.who === 'you' ? (
+            <View style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
+              <T>{menu.msg.text}</T>
+            </View>
+          ) : (
+            <Markdown text={menu.msg.text} />
+          )
+        }
+      />
     </KeyboardLift>
   );
 }
