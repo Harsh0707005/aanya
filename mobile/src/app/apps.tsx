@@ -6,7 +6,7 @@ import { Icon } from '@/components/Icon';
 import { RowsSkeleton } from '@/components/Skeleton';
 import { Empty, Press, T } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
-import { isConnected, liveAccounts, type AppInfo } from '@/lib/apps';
+import { isConnected, liveAccounts, remember, type AppInfo } from '@/lib/apps';
 import { radius, space, useTheme } from '@/theme';
 
 // Connected apps first, as a short list you manage; everything else below it,
@@ -27,6 +27,7 @@ export default function Apps() {
     try {
       const res = await api(`/connectors/apps?limit=30${search ? `&search=${encodeURIComponent(search)}` : ''}${after ? `&cursor=${encodeURIComponent(after)}` : ''}`);
       if (mine !== ask.current) return; // a newer search already answered
+      remember(res.apps || []);
       setApps((cur) => (after ? [...cur, ...(res.apps || [])] : res.apps || []));
       setCursor(res.next_cursor || null);
       setProblem('');

@@ -5,7 +5,7 @@ import { Alert, ScrollView, View } from 'react-native';
 import { AppLogo } from '@/components/ConnectCard';
 import { Icon } from '@/components/Icon';
 import { Card, Row, T, useTopPad } from '@/components/ui';
-import { isConnected, type AppInfo } from '@/lib/apps';
+import { isConnected, remember, type AppInfo } from '@/lib/apps';
 import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { space, useTheme } from '@/theme';
@@ -21,7 +21,7 @@ export default function You() {
 
   useFocusEffect(
     useCallback(() => {
-      api('/connectors/apps?limit=40').then((r) => setApps(((r.apps || []) as AppInfo[]).filter(isConnected))).catch(() => {});
+      api('/connectors/apps?limit=40').then((r) => (remember(r.apps || []), setApps(((r.apps || []) as AppInfo[]).filter(isConnected)))).catch(() => {});
       api('/monitors').then((r) => setWatching((r.monitors || []).length + ((r.scheduled || []) as any[]).filter((s) => s.status !== 'disabled' && s.status !== 'done').length)).catch(() => {});
       api('/usage').then((r) => setLeft(r.monthly ? Math.round(r.monthly.remaining_percent) : null)).catch(() => {});
     }, []),

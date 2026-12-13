@@ -6,7 +6,7 @@ import { AppLogo } from '@/components/ConnectCard';
 import { Icon } from '@/components/Icon';
 import { Button, Press, T } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
-import { connectApp, liveAccounts, type Account, type AppInfo } from '@/lib/apps';
+import { connectApp, known, liveAccounts, type Account, type AppInfo } from '@/lib/apps';
 import { radius, space, useTheme } from '@/theme';
 
 // One app: what it is, the accounts connected, and the one action that makes
@@ -16,14 +16,16 @@ export default function AppDetail() {
   const router = useRouter();
   const p = useLocalSearchParams<{ slug: string; name?: string }>();
   const slug = String(p.slug);
-  const [app, setApp] = useState<AppInfo | null>(null);
+  const [app, setApp] = useState<AppInfo | null>(known.get(slug) ?? null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const [label, setLabel] = useState('');
 
   const load = useCallback(async () => {
     try {
-      setApp(await api<AppInfo>(`/connectors/apps/${slug}`));
+      const fresh = await api<AppInfo>(`/connectors/apps/${slug}`);
+      known.set(slug, fresh);
+      setApp(fresh);
     } catch (e) {
       setNote(plainError(e));
     }
@@ -83,7 +85,7 @@ export default function AppDetail() {
         <AppLogo slug={slug} logo={app?.logo} size={72} />
         <View style={{ alignItems: 'center', gap: 4 }}>
           <T v="title" style={{ textAlign: 'center' }}>{name}</T>
-          {about ? <T v="callout" tone="ink3" style={{ textAlign: 'center', maxWidth: 340 }}>{about}</T> : null}
+          {about ? <T v="callout" tone="ink3" style={{ textAlign: 'center', maxWidth: 340 }}>{about}</T> : !app ? <View style={{ height: 63 }} /> : null}
         </View>
       </View>
 

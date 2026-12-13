@@ -18,6 +18,11 @@ export type AppInfo = {
 };
 export type ConnectRequest = { slug: string; name: string; account?: string | null };
 
+// Apps already seen in a list this session. An app's sheet opens with these
+// details in place and only then checks the server, so nothing pops in late.
+export const known = new Map<string, AppInfo>();
+export const remember = (apps: AppInfo[]) => apps.forEach((a) => a?.slug && known.set(a.slug, a));
+
 export const logoFor = (slug: string) => `https://logos.composio.dev/api/${encodeURIComponent(slug.toLowerCase())}`;
 
 const live = (s?: string) => s === 'connected' || s === 'active';
