@@ -1,6 +1,6 @@
 import * as WebBrowser from 'expo-web-browser';
 import { memo, useMemo, type ReactNode } from 'react';
-import { Platform, ScrollView, Text, View } from 'react-native';
+import { Platform, ScrollView, Text, View, type GestureResponderEvent } from 'react-native';
 import { useTheme, radius, space } from '@/theme';
 
 // The light markdown aanya's replies use: paragraphs, short headings, lists,
@@ -102,7 +102,10 @@ function parse(src: string): Block[] {
   return blocks;
 }
 
-export const Markdown = memo(function Markdown({ text, color }: { text: string; color?: string }) {
+// `onHold` is attached to the text itself, not to a wrapper around the whole
+// reply: a wrapper takes the touch and a table or code block inside it can no
+// longer be swiped sideways.
+export const Markdown = memo(function Markdown({ text, color, onHold }: { text: string; color?: string; onHold?: (e: GestureResponderEvent) => void }) {
   const t = useTheme();
   const base = { fontSize: 17, lineHeight: 25, letterSpacing: -0.2, color: color ?? t.ink };
   const blocks = useMemo(() => parse(text), [text]);
@@ -110,19 +113,19 @@ export const Markdown = memo(function Markdown({ text, color }: { text: string; 
     <View style={{ gap: 10 }}>
       {blocks.map((b, i) => {
         const key = `b${i}`;
-        if (b.k === 'p') return <Text key={key} style={base}>{inline(b.text, t, key)}</Text>;
-        if (b.k === 'h') return <Text key={key} style={[base, { fontWeight: '600', marginTop: 4 }]}>{inline(b.text, t, key)}</Text>;
+        if (b.k === 'p') return <Text key={key} onLongPress={onHold} style={base}>{inline(b.text, t, key)}</Text>;
+        if (b.k === 'h') return <Text key={key} onLongPress={onHold} style={[base, { fontWeight: '600', marginTop: 4 }]}>{inline(b.text, t, key)}</Text>;
         if (b.k === 'li')
           return (
             <View key={key} style={{ flexDirection: 'row', gap: 10, marginTop: -4 }}>
               <Text style={[base, { color: t.ink3, minWidth: 14, fontVariant: ['tabular-nums'] }]}>{b.mark}</Text>
-              <Text style={[base, { flex: 1 }]}>{inline(b.text, t, key)}</Text>
+              <Text onLongPress={onHold} style={[base, { flex: 1 }]}>{inline(b.text, t, key)}</Text>
             </View>
           );
         if (b.k === 'code')
           return (
             <ScrollView key={key} horizontal showsHorizontalScrollIndicator={false} style={{ backgroundColor: t.sunken, borderRadius: radius.sm }} contentContainerStyle={{ padding: space.md }}>
-              <Text selectable style={{ fontFamily: mono, fontSize: 14, lineHeight: 20, color: t.ink }}>{b.text}</Text>
+              <Text onLongPress={onHold} style={{ fontFamily: mono, fontSize: 14, lineHeight: 20, color: t.ink }}>{b.text}</Text>
             </ScrollView>
           );
         return (
@@ -131,7 +134,7 @@ export const Markdown = memo(function Markdown({ text, color }: { text: string; 
               {b.rows.map((r, ri) => (
                 <View key={ri} style={{ flexDirection: 'row', backgroundColor: ri === 0 ? t.sunken : 'transparent', borderTopWidth: ri ? 1 : 0, borderColor: t.line }}>
                   {r.map((c, ci) => (
-                    <Text key={ci} style={{ width: 132, padding: 10, fontSize: 14, lineHeight: 19, color: t.ink, fontWeight: ri === 0 ? '600' : '400' }}>
+                    <Text key={ci} onLongPress={onHold} style={{ width: 132, padding: 10, fontSize: 14, lineHeight: 19, color: t.ink, fontWeight: ri === 0 ? '600' : '400' }}>
                       {inline(c, t, `${key}-${ri}-${ci}`)}
                     </Text>
                   ))}

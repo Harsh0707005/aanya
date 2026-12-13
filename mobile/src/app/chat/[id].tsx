@@ -41,6 +41,7 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   const reduced = useReducedMotion();
   const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
   const box = useRef<any>(null);
+  const hold = useCallback((e: GestureResponderEvent) => onMenu(item, e, box.current), [onMenu, item]);
   const sources = useMemo(() => (item.who === 'aanya' ? sourcesIn(item.text) : []), [item.who, item.text]);
   const images = (item.images || []).map((id) => (
     <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} recyclingKey={id} style={{ width: 220, height: 220, borderRadius: radius.md, backgroundColor: t.sunken }} />
@@ -67,11 +68,9 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   }
   return (
     <Animated.View entering={enter} style={{ gap: space.md }}>
-      <Pressable onLongPress={(e) => onMenu(item, e, box.current)} delayLongPress={280} accessibilityHint="Hold for copy and quote">
-        <View ref={box} collapsable={false}>
-          <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
-        </View>
-      </Pressable>
+      <View ref={box} collapsable={false} accessibilityHint="Hold for copy and quote">
+        <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} onHold={hold} />
+      </View>
       {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
       {(item.connect || []).map((req) => (
         <ConnectCard key={`${req.slug}|${req.account || ''}`} req={req} onConnected={onConnected} />
