@@ -135,6 +135,7 @@ def test_run_loop_with_code_profile_refuses_then_delegates(monkeypatch):
     """A code-profile worker that hand-reads past the refusal point gets
     refused results, and a cursor_agent call still goes through."""
     monkeypatch.setenv("AANYA_NO_LEARN", "1")
+    monkeypatch.setenv("AANYA_PLAN_GATE", "0")   # this test is about the hand-work guard alone
     monkeypatch.setattr(core, "coding_agent_available", lambda: True)
     calls_made = []
 

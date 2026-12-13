@@ -38,13 +38,21 @@ class Sandbox:
         self.calls: list[dict] = []
         self.usage: dict = {}
         self.blocked: list[str] = []
+        self.turn = 0                 # model responses with tool calls so far
+        self.turn_sizes: list[int] = []
         self._lock = threading.Lock()
+
+    def note_turn(self, n_calls: int) -> None:
+        with self._lock:
+            self.turn += 1
+            self.turn_sizes.append(int(n_calls))
 
     def intercept(self, tool: str, arguments: dict) -> str | None:
         """Record the call; return the stub result, a block notice, or None to
         let the real tool run."""
         with self._lock:
-            self.calls.append({"tool": tool, "args": dict(arguments or {}), "at": time.time()})
+            self.calls.append({"tool": tool, "args": dict(arguments or {}), "at": time.time(),
+                               "turn": self.turn})
         if tool in self.stubs:
             stub = self.stubs[tool]
             return stub(arguments) if callable(stub) else str(stub)
@@ -79,6 +87,14 @@ def current() -> Sandbox | None:
 def intercept(tool: str, arguments: dict) -> str | None:
     sb = _active.get()
     return None if sb is None else sb.intercept(tool, arguments)
+
+
+def note_turn(n_calls: int) -> None:
+    """Called by core when a model response carrying n tool calls is about to
+    run, so steering tests can grade how many calls went out together."""
+    sb = _active.get()
+    if sb is not None:
+        sb.note_turn(n_calls)
 
 
 def note_usage(usage_totals: dict | None) -> None:

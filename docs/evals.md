@@ -61,5 +61,37 @@ the two numbers that decide how fast aanya feels.
 | `judge` | a rubric for the cheap-model judge (PASS/FAIL); used only after deterministic checks pass, and a judge outage never fails the suite |
 | `manager` | run as the manager turn (background tasks still blocked unless allowed) |
 
+## Steering tests: which written rules does a model actually keep?
+
+`scenarios/steering.json` (tag `steer`, long runs also `steer-long`). Each gives
+the brain a standing rule in `rules` and grades whether the run kept to it:
+one tool call per step, ask before searching, a forbidden tool, a fixed last
+line, plain text only, a note after each call, a rule about an argument, no
+memory writes, a call budget.
+
+```bash
+aanya-eval --only steer --provider deepseek     # compare models on the same rules
+aanya-eval --only steer --provider openai
+```
+
+| key | meaning |
+|---|---|
+| `rules` | a string or list: standing rules given to the brain with the request |
+| `max_parallel` | most tool calls allowed in one model response |
+| `expect_order` | `[[first, then], ...]`: `then` may not be called before `first` |
+| `expect_args` | `[{tool, key, equals \| regex \| not_regex, required?}]` checked on every call of `tool` that passes `key` |
+| `max_gap` | `{tool, every}`: never more than `every` other calls in a row without `tool` |
+| `expect_not_regex` | patterns the reply must not match |
+
+`--provider` runs the scenarios' own model calls on one provider (the judge
+stays on the utility model); each result row records `provider` and
+`max_parallel`.
+
+First results (2026-12-13): DeepSeek kept 11 of 11 short rules and OpenAI 10
+of 11. On the two long runs both kept "one call per step" and both broke
+"a note at least every two calls". A rule that must be kept up over many
+steps is the kind a model drops, so that kind belongs in code (a timer, a
+refusal), not in the prompt. A rule that fails here should become a check.
+
 Every real failure that gets fixed should become a `regression`-tagged scenario,
 so it can't come back silently.

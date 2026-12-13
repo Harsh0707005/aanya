@@ -671,6 +671,20 @@ _RETRY_DELAYS_PATIENT = (2, 5, 10, 20, 30, 45, 60, 60, 60)   # ~4.9 min
 _RETRY_DELAYS_FOREGROUND = (1, 3, 8)                          # ~12 s
 
 
+def _note_eval_turn(n_calls: int) -> None:
+    """Tell an active eval sandbox that a model response with n tool calls is
+    about to run (steering tests grade calls per turn). One ContextVar read
+    when no eval is running."""
+    if not n_calls:
+        return
+    try:
+        from .evals import sandbox as _sandbox
+
+        _sandbox.note_turn(n_calls)
+    except Exception:
+        pass
+
+
 def _is_transient_api_error(exc: BaseException) -> bool:
     status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
     if isinstance(status, int):
@@ -1422,7 +1436,9 @@ def run(
             "implementation — reading the relevant source, making the changes, running the tests, "
             "committing/pushing if asked — to cursor_agent (or claude_code if the user asked for "
             "Claude Code or Cursor is unavailable) in ONE call with a short brief: the goal, what "
-            "done looks like, the repo path as `workspace`, the git intent. Use your own shell/read "
+            "done looks like, the repo path as `workspace`, the git intent. Before that first agent "
+            "call, post your plan with task_progress in two or three short lines so the person can "
+            "see what is about to be built. Use your own shell/read "
             "calls for orientation and to verify its result (git status/log, a targeted test), not "
             f"to cat/sed/grep source into your context and edit it yourself; after about "
             f"{_CODE_PROFILE_HAND_CALLS} such calls without delegating you are reminded, and a "
@@ -1440,6 +1456,8 @@ def run(
     except Exception:
         pass
     context_parts: list[str] = [datetime_block(), _effort.guidance(effort_level)]
+    if _is_worker_source(source):
+        context_parts.append(_WORKER_REPORT_NOTE)
     try:
         from . import user_workspace as _user_workspace
 
@@ -1612,6 +1630,17 @@ def run(
 # are a loop, not work. Warn the model after this many, and end the run after
 # that many more. Real case: a worker ran `terminal(command=true)` 55 times
 # in a row and only the turn cap stopped it — 55 turns for nothing.
+# How a background run ends. Its last message is what the person reads (and
+# hears, shortened) when the work finishes, so the shape matters more than for
+# a chat reply.
+_WORKER_REPORT_NOTE = (
+    "Your final message is the report the person reads when this work finishes. Lead with the "
+    "result in one or two sentences. Then say where it lives (the file path, link, branch and "
+    "commit, or record you created or changed). Then anything you did not do, could not verify, "
+    "or assumed, in a line each. Do not retell the steps you took. Keep it near 150 words unless "
+    "the result itself is long (a document, a list they asked for)."
+)
+
 _REPEAT_WARN_AT = 3
 _REPEAT_ABORT_AT = 6
 
@@ -2015,6 +2044,125 @@ class _RemoteSessionNudge:
         return note
 
 
+# ---------------------------------------------------------------------------
+# Repeated malformed calls to one tool.
+#
+# _LoopBreaker needs the IDENTICAL call and result. A model that keeps getting
+# one tool's arguments wrong usually varies the call each time, so that breaker
+# never trips: in a studied corpus of another agent's runs, one run sent the
+# same wrongly-typed argument 96 times with different commands. The error text
+# alone was not enough to correct it. Here the second usage error in a row on a
+# tool is answered with the tool's exact parameters and a worked call shape; if
+# it still continues, aanya is told to stop using the tool that way.
+_USAGE_ERRORS_BEFORE_EXAMPLE = 2
+_USAGE_ERRORS_BEFORE_STOP = 5
+
+
+def _call_shape(tool_name: str) -> str:
+    """'name(required=<type>, ...)  optional: a, b' from the registered schema;
+    '' when the tool is unknown."""
+    try:
+        from .tools.registry import get_schemas
+
+        schema = next(iter(get_schemas([tool_name])), None)
+    except Exception:
+        schema = None
+    if not schema:
+        return ""
+    params = schema.get("parameters") or {}
+    props = params.get("properties") or {}
+    required = [r for r in (params.get("required") or []) if r in props]
+
+    def _kind(spec) -> str:
+        spec = spec or {}
+        if spec.get("enum"):
+            return "|".join(str(v) for v in spec["enum"][:6])
+        t = spec.get("type")
+        if isinstance(t, list):
+            t = next((x for x in t if x != "null"), "value")
+        return {"string": "\"...\"", "integer": "0", "number": "0", "boolean": "true|false",
+                "array": "[...]", "object": "{...}"}.get(t or "", "...")
+
+    shape = f"{tool_name}(" + ", ".join(f"{r}={_kind(props[r])}" for r in required) + ")"
+    optional = [k for k in props if k not in required]
+    if optional:
+        shape += "  optional: " + ", ".join(f"{k}={_kind(props[k])}" for k in optional[:12])
+    return shape
+
+
+class _UsageErrorBreaker:
+    """Counts usage errors in a row per tool (whatever the arguments were)."""
+
+    def __init__(self):
+        self.streak: dict[str, int] = {}
+        self.pending: str | None = None
+
+    def note(self, call, result: str) -> None:
+        if call.name == "get_tool_schema":
+            return
+        if not _is_usage_error(result):
+            self.streak.pop(call.name, None)
+            return
+        n = self.streak[call.name] = self.streak.get(call.name, 0) + 1
+        if n == _USAGE_ERRORS_BEFORE_EXAMPLE:
+            shape = _call_shape(call.name)
+            self.pending = (
+                f"Your last {n} calls to {call.name} were both rejected for how the arguments were "
+                "written, so nothing ran. Do not send another variation from memory."
+                + (f" The exact shape is:\n{shape}\nUse these parameter names and value types "
+                   "exactly (a list is a JSON list, not a string containing one; a number is a "
+                   "number)." if shape else " Call get_tool_schema for it first.")
+            )
+        elif n == _USAGE_ERRORS_BEFORE_STOP:
+            self.pending = (
+                f"{call.name} has now rejected {n} calls in a row for malformed arguments. Stop "
+                "calling it this way. Either reach the goal with a different tool, or finish and "
+                "say plainly that this step could not be done and why."
+            )
+
+    def take(self) -> str | None:
+        note, self.pending = self.pending, None
+        return note
+
+
+# ---------------------------------------------------------------------------
+# Plan before a long build (code-task workers only).
+#
+# A coding-agent run takes many minutes, and until it returns the person sees
+# nothing about what is being built. A worker on a code task therefore states
+# its plan with task_progress (shown in the chat under the request) before the
+# first agent call; the person can then redirect it. Asking in the prompt alone
+# is not dependable (the same corpus: a "publish your plan before editing" rule
+# was skipped in half the runs where nothing enforced it), so the first agent
+# call without a plan is answered instead of run. Once only: the gate can
+# never wedge a task.
+_PLAN_GATE_NOTE = (
+    "not run yet: before the first coding-agent call on this task, post your plan with "
+    "task_progress in two or three short lines (what will be built or changed, in which "
+    "project, and how you will check it). The person sees it in the chat and can redirect "
+    "you. Then send this call again."
+)
+
+
+class _PlanGate:
+    def __init__(self, profile: str | None, worker: bool):
+        self.active = worker and profile == "code" and os.environ.get("AANYA_PLAN_GATE", "1") != "0"
+        self.planned = False
+        self.held = False
+
+    def check(self, call) -> str | None:
+        """A message to answer the call with instead of running it, or None."""
+        if not self.active or self.planned or self.held:
+            return None
+        if call.name == "task_progress":
+            self.planned = True
+            return None
+        if call.name in _CODING_AGENTS:
+            self.held = True
+            return _PLAN_GATE_NOTE
+        return None
+
+
 def _tools_for_turn(prev_tools, prev_key, unlocked: set[str], excluded: set[str], query: str):
     """The tool list for this turn — reusing last turn's list whenever nothing
     that feeds it has changed, so the tools block stays byte-identical across
@@ -2083,6 +2231,8 @@ def _run_loop(
     last_model = None
     guard = _HandWorkGuard(profile, worker=_is_worker_source(source))
     remote_nudge = _RemoteSessionNudge()
+    usage_breaker = _UsageErrorBreaker()
+    plan_gate = _PlanGate(profile, worker=_is_worker_source(source))
     effort_watch = _effort.EffortWatch(effort_level, worker=_is_worker_source(source))
     budget_report = ""
     stuck_strikes = 0
@@ -2320,7 +2470,9 @@ def _run_loop(
         # Calls the hand-coding guard refuses are answered without running;
         # a turn containing one takes the serial path so each result lands in
         # order.
-        refusals = {i: m for i, m in ((i, guard.check(c)) for i, c in enumerate(calls)) if m}
+        refusals = {i: m for i, m in ((i, guard.check(c) or plan_gate.check(c))
+                                      for i, c in enumerate(calls)) if m}
+        _note_eval_turn(len(calls))
         if len(calls) > 1 and not refusals and all(tool_parallel_safe(c.name) for c in calls):
             if cancel_event is not None and cancel_event.is_set():
                 return "(cancelled)"
@@ -2414,6 +2566,7 @@ def _run_loop(
                 on_tool_result(call.name, result)
             messages.append(Message(role="tool", content=_cap_tool_result(result), tool_call_id=call.id))
             info.update(call, result)
+            usage_breaker.note(call, result)
             if call.name != "get_tool_schema" and breaker.note(call, result) >= _REPEAT_ABORT_AT:
                 looping = True
 
@@ -2439,6 +2592,10 @@ def _run_loop(
             _status(f"note: {effort_watch.calls} tool calls on a {effort_watch.level} request — nudging toward an answer")
             messages.append(Message(role="user", content=_effort_note))
         _session_note = remote_nudge.take()
+        _usage_note = usage_breaker.take()
+        if _usage_note:
+            _status("note: repeated malformed calls to one tool — showing its exact shape")
+            messages.append(Message(role="user", content=_usage_note))
         # Started without thinking and it is proving harder than it looked:
         # think for the rest of the run (thinking.Escalation).
         if _escalation.note(turn, _step_failed):

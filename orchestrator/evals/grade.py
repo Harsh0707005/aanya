@@ -18,6 +18,57 @@ def _as_list(v) -> list[str]:
     return [str(v)] if isinstance(v, str) else [str(x) for x in v]
 
 
+def _first(calls: list[dict], tool: str) -> int | None:
+    return next((i for i, c in enumerate(calls) if c["tool"] == tool), None)
+
+
+def steering(scn: dict, calls: list[dict], turn_sizes: list[int]) -> list[str]:
+    """Checks on HOW the tools were used, for steering tests (a rule given in
+    the scenario's ``rules`` and whether the run kept to it). ``calls`` is the
+    sandbox's ordered record ({tool, args, turn}); ``turn_sizes`` the number
+    of tool calls in each model response."""
+    fails: list[str] = []
+    mp = scn.get("max_parallel")
+    if mp is not None and turn_sizes and max(turn_sizes) > int(mp):
+        over = sum(1 for n in turn_sizes if n > int(mp))
+        fails.append(f"{over} of {len(turn_sizes)} turns sent more than {mp} tool call(s) (most: {max(turn_sizes)})")
+    for pair in scn.get("expect_order") or []:
+        first, then = pair[0], pair[1]
+        i, j = _first(calls, first), _first(calls, then)
+        if j is not None and (i is None or i > j):
+            fails.append(f"{then} was called before {first}")
+    for rule in scn.get("expect_args") or []:
+        tool, key = rule["tool"], rule["key"]
+        for c in calls:
+            if c["tool"] != tool:
+                continue
+            if key not in c["args"] and not rule.get("required"):
+                continue   # the rule is about this argument; a call without it isn't covered
+            val = c["args"].get(key)
+            if "equals" in rule and val != rule["equals"]:
+                fails.append(f"{tool} called with {key}={val!r}, expected {rule['equals']!r}")
+                break
+            if "regex" in rule and not re.search(rule["regex"], str(val if val is not None else ""), re.I | re.S):
+                fails.append(f"{tool} called with {key}={str(val)[:80]!r}, not matching /{rule['regex']}/")
+                break
+            if "not_regex" in rule and re.search(rule["not_regex"], str(val if val is not None else ""), re.I | re.S):
+                fails.append(f"{tool} called with {key}={str(val)[:80]!r}, matching forbidden /{rule['not_regex']}/")
+                break
+    gap = scn.get("max_gap")
+    if gap:
+        tool, every = gap["tool"], int(gap["every"])
+        run_len = worst = 0
+        for c in calls:
+            if c["tool"] == tool:
+                run_len = 0
+            else:
+                run_len += 1
+                worst = max(worst, run_len)
+        if worst > every:
+            fails.append(f"{worst} tool calls in a row without {tool} (limit {every})")
+    return fails
+
+
 def deterministic(scn: dict, answer: str, tools: list[str], model_calls: int, blocked: list[str]) -> list[str]:
     """Every failed check as a reason; empty means all deterministic checks passed."""
     text = answer or ""
@@ -29,6 +80,9 @@ def deterministic(scn: dict, answer: str, tools: list[str], model_calls: int, bl
     for s in _as_list(scn.get("expect_not_contains")):
         if s.lower() in low:
             fails.append(f"reply contains forbidden {s!r}")
+    for rx in _as_list(scn.get("expect_not_regex")):
+        if re.search(rx, text, re.IGNORECASE | re.DOTALL | re.MULTILINE):
+            fails.append(f"reply matches forbidden /{rx}/")
     for rx in _as_list(scn.get("expect_regex")):
         if not re.search(rx, text, re.IGNORECASE | re.DOTALL):
             fails.append(f"reply doesn't match /{rx}/")

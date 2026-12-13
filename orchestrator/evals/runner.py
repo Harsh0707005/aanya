@@ -72,6 +72,30 @@ def _env_for_eval() -> None:
     os.environ.setdefault("AANYA_MEMORY_HYGIENE", "0")
 
 
+def _rules_context(scn: dict) -> str | None:
+    """A steering test's ``rules``: standing instructions the run must keep to,
+    given to the brain with the request the way a caller's own guidance is."""
+    rules = scn.get("rules")
+    if not rules:
+        return None
+    lines = [rules] if isinstance(rules, str) else [str(r) for r in rules]
+    return ("Standing rules for this request, set by the person. They apply to every step and "
+            "override your usual way of working where they differ:\n"
+            + "\n".join(f"- {r}" for r in lines))
+
+
+def _use_provider(name: str) -> None:
+    """Run every scenario's own model calls on one named provider, so the same
+    bank can be compared across models. The judge stays on the utility model."""
+    from ..config import resolve_provider_name
+
+    key = resolve_provider_name(name)
+    if not key:
+        raise SystemExit(f"unknown provider {name!r}")
+    os.environ["AANYA_JUDGMENT_ORDER"] = key
+    os.environ["AANYA_EVAL_PROVIDER"] = key
+
+
 def run_scenario(scn: dict, *, timeout_s: float | None = None) -> dict:
     """Run one scenario as the eval user in a fresh sandbox; grade; return the
     result row. Never raises — an exception is a failed row with the reason."""
@@ -86,7 +110,8 @@ def run_scenario(scn: dict, *, timeout_s: float | None = None) -> dict:
     try:
         with user_scope.acting_as(eval_user_id(scn["id"])):
             rt = stage_log.begin_run()
-            answer = core_run(scn["request"], manager=bool(scn.get("manager")), conversation_id=None) or ""
+            answer = core_run(scn["request"], manager=bool(scn.get("manager")), conversation_id=None,
+                              extra_context=_rules_context(scn)) or ""
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {str(exc)[:300]}"
     finally:
@@ -98,7 +123,8 @@ def run_scenario(scn: dict, *, timeout_s: float | None = None) -> dict:
     asked = [str(c["args"].get("question") or "").strip() for c in sb.calls
              if c["tool"] == "ask_user" and c["args"].get("question")]
     model_calls = int(sb.usage.get("calls") or (rt.model_calls if rt else 0))
-    fails = [error] if error else grade.deterministic(scn, answer, tools, model_calls, sb.blocked)
+    fails = [error] if error else (grade.deterministic(scn, answer, tools, model_calls, sb.blocked)
+                                   + grade.steering(scn, sb.calls, sb.turn_sizes))
     note = ""
     if not fails and scn.get("judge"):
         judged = answer + ("".join(f"\n[Asked the person: {q}]" for q in asked) if asked else "")
@@ -114,6 +140,8 @@ def run_scenario(scn: dict, *, timeout_s: float | None = None) -> dict:
         "tool_ms": round(rt.tool_ms) if rt else None,
         "model_calls": model_calls,
         "tool_calls": len(tools), "tools": tools,
+        "max_parallel": max(sb.turn_sizes) if sb.turn_sizes else 0,
+        "provider": os.environ.get("AANYA_EVAL_PROVIDER") or "",
         "tokens_in": sb.usage.get("input", 0), "tokens_cached": sb.usage.get("cache_read", 0),
         "tokens_out": sb.usage.get("output", 0),
         "answer": (answer or "")[:600],
@@ -225,9 +253,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="seconds per scenario")
     ap.add_argument("--fail-under", type=float, default=None, help="exit 1 if pass rate is below this (0-1)")
+    ap.add_argument("--provider", help="run the scenarios on this model provider (e.g. deepseek, claude, openai)")
     ap.add_argument("--no-cleanup", action="store_true", help="keep the eval user's rows (debugging)")
     args = ap.parse_args(argv)
 
+    if args.provider:
+        _use_provider(args.provider)
     scenarios = load_scenarios(args.only)
     if args.list:
         for s in scenarios:
@@ -241,7 +272,8 @@ def main(argv: list[str] | None = None) -> None:
     if dsn and not dsn.rstrip("/").endswith(("agent_test", "aanya_eval")):
         print(f"[evals] note: running against {dsn.rsplit('/', 1)[-1]!r}; the eval user's rows are deleted "
               "afterwards, but a scratch DATABASE_URL is safer.", file=sys.stderr)
-    print(f"Running {len(scenarios)} scenarios, {args.parallel} at a time…", flush=True)
+    print(f"Running {len(scenarios)} scenarios, {args.parallel} at a time"
+          + (f" on {os.environ['AANYA_EVAL_PROVIDER']}" if args.provider else "") + "…", flush=True)
     t0 = time.monotonic()
     try:
         rows = run_all(scenarios, parallel=args.parallel, timeout_s=args.timeout)
