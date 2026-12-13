@@ -4,6 +4,8 @@ The Expo (React Native) app for iPhone and Android. It talks to the same server 
 
 ## Run it
 
+Needs Node 22.13 or newer (24.3+ also works). On Node 20 `expo start` crashes with `Promise.withResolvers is not a function`.
+
 ```bash
 cd mobile
 npm install
