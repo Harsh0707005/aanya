@@ -5,6 +5,7 @@ import * as SystemUI from 'expo-system-ui';
 import { useEffect } from 'react';
 import { View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { useReducedMotion } from 'react-native-reanimated';
 import { Spark } from '@/components/Spark';
 import { AuthProvider, useAuth } from '@/lib/auth';
@@ -65,9 +66,11 @@ function Gate() {
 export default function Root() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <AuthProvider>
-        <Gate />
-      </AuthProvider>
+      <KeyboardProvider>
+        <AuthProvider>
+          <Gate />
+        </AuthProvider>
+      </KeyboardProvider>
     </GestureHandlerRootView>
   );
 }
