@@ -2,8 +2,7 @@ import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useState } from 'react';
 import { Alert, ScrollView, Switch, TextInput, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Card, Empty, Press, T } from '@/components/ui';
+import { Card, Empty, Press, T, useTopPad } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
 import { ago } from '@/lib/time';
 import { EASE_OUT, radius, space, useTheme } from '@/theme';
@@ -23,7 +22,7 @@ function howOften(strength: number, fading?: boolean) {
 
 export default function Memory() {
   const t = useTheme();
-  const insets = useSafeAreaInsets();
+  const topPad = useTopPad();
   const router = useRouter();
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [tab, setTab] = useState('about');
@@ -97,7 +96,7 @@ export default function Memory() {
   }
 
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: t.bg }} contentInsetAdjustmentBehavior="automatic" automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: insets.top + 28, paddingBottom: 48, gap: space.xl }}>
+    <ScrollView style={{ flex: 1, backgroundColor: t.bg }} contentInsetAdjustmentBehavior="automatic" automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: topPad, paddingBottom: 48, gap: space.xl }}>
       <View style={{ paddingHorizontal: space.gutter, gap: 6 }}>
         <T v="display" accessibilityRole="header">Memory</T>
         <T tone="ink2">What aanya knows about you. Fix anything she got wrong.</T>

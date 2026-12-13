@@ -1,8 +1,8 @@
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useNavigation } from 'expo-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, FlatList, View } from 'react-native';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState, FlatList, Platform, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
@@ -17,6 +17,7 @@ import { radius, space, useTheme } from '@/theme';
 
 type Msg = {
   key: string;
+  sid?: number; // the saved message this came from
   who: 'you' | 'aanya';
   text: string;
   images?: string[];
@@ -35,10 +36,66 @@ function waitingLine(seconds: number, background: boolean) {
 }
 
 const DONE = new Set(['done', 'failed', 'cancelled', 'interrupted']);
+const PAGE = 30;
+
+// Saved messages -> what the chat draws. Pure, so paging and refreshing share it.
+function toMsgs(messages: any[], processing: boolean) {
+  const out: Msg[] = [];
+  let working = processing;
+  const recent = Date.now() - 3 * 3600 * 1000;
+  for (const m of messages) {
+    const sid = typeof m.id === 'number' ? m.id : undefined;
+    const q = String(m.query || '').trim();
+    if (q) out.push({ key: `q${m.id}`, sid, who: 'you', text: q, images: imageIds(m.user_attachments) });
+    if (m.pending) {
+      working = true;
+      continue;
+    }
+    const a = String(m.response || '').trim();
+    if (a) out.push({ key: `a${m.id}`, sid, who: 'aanya', text: a, images: imageIds(m.attachments) });
+    let o = String(m.outcome || '').trim();
+    const failed = /^Task failed/i.test(o) || /interrupted before it finished/i.test(o);
+    if (failed) o = "I couldn't finish that one. Tell me if you want me to try again.";
+    if (o && o !== a) out.push({ key: `o${m.id}`, sid, who: 'aanya', text: o, problem: failed });
+    const open = ((m.tasks || []) as any[]).some((t) => !DONE.has(String(t.status)));
+    if (open && !o && new Date(m.created_at || 0).getTime() > recent) working = true;
+    if (m.interrupted) out.push({ key: `i${m.id}`, sid, who: 'aanya', text: "I didn't get to answer this one. Send it again and I will.", problem: true });
+  }
+  return { out, working };
+}
 
 function imageIds(list: any[] | null | undefined) {
   return (list || []).filter((a) => String(a?.content_type || '').startsWith('image/') && a?.id).map((a) => String(a.id));
 }
+
+// One message. Memoised on the message object: while a reply streams in, only
+// the row being written is drawn again, however long the chat is.
+const Bubble = memo(function Bubble({ item }: { item: Msg }) {
+  const t = useTheme();
+  const reduced = useReducedMotion();
+  const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
+  const images = (item.images || []).map((id) => (
+    <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} recyclingKey={id} style={{ width: 220, height: 220, borderRadius: radius.md, backgroundColor: t.sunken }} />
+  ));
+  if (item.who === 'you') {
+    return (
+      <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
+        {images}
+        {item.text ? (
+          <View style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
+            <T selectable>{item.text}</T>
+          </View>
+        ) : null}
+      </Animated.View>
+    );
+  }
+  return (
+    <Animated.View entering={enter} style={{ gap: space.md }}>
+      <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
+      {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
+    </Animated.View>
+  );
+});
 
 export default function Chat() {
   const t = useTheme();
@@ -49,6 +106,10 @@ export default function Chat() {
   const params = useLocalSearchParams<{ id: string; q?: string; title?: string }>();
   const [cid, setCid] = useState<string | null>(params.id && params.id !== 'new' ? String(params.id) : null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
+  // Earlier pages, loaded as the person scrolls up.
+  const [head, setHead] = useState<Msg[]>([]);
+  const [hasOlder, setHasOlder] = useState(false);
+  const loadingOlder = useRef(false);
   const [busy, setBusy] = useState(false);
   const [background, setBackground] = useState(0);
   const [seconds, setSeconds] = useState(0);
@@ -73,39 +134,28 @@ export default function Chat() {
     } catch {}
   }, []);
 
-  // Reads the saved conversation. Also tells us whether she is still working
-  // on something from an earlier visit, so the chat can wait for it.
+  // Reads the newest page of the saved conversation. Also tells us whether she
+  // is still working on something from an earlier visit.
   const loadHistory = useCallback(async (id: string, quiet = false) => {
     try {
-      const res = await api(`/conversations/${id}/messages?include_pending=true`);
-      const out: Msg[] = [];
-      let working = !!res.processing;
-      const recent = Date.now() - 3 * 3600 * 1000;
-      for (const m of (res.messages || []) as any[]) {
-        const q = String(m.query || '').trim();
-        if (q) out.push({ key: `q${m.id}`, who: 'you', text: q, images: imageIds(m.user_attachments) });
-        if (m.pending) {
-          working = true;
-          continue;
-        }
-        const a = String(m.response || '').trim();
-        if (a) out.push({ key: `a${m.id}`, who: 'aanya', text: a, images: imageIds(m.attachments) });
-        let o = String(m.outcome || '').trim();
-        const failed = /^Task failed/i.test(o) || /interrupted before it finished/i.test(o);
-        if (failed) o = "I couldn't finish that one. Tell me if you want me to try again.";
-        if (o && o !== a) out.push({ key: `o${m.id}`, who: 'aanya', text: o, problem: failed });
-        const open = ((m.tasks || []) as any[]).some((t) => !DONE.has(String(t.status)));
-        if (open && !o && new Date(m.created_at || 0).getTime() > recent) working = true;
-        if (m.interrupted) out.push({ key: `i${m.id}`, who: 'aanya', text: "I didn't get to answer this one. Send it again and I will.", problem: true });
-      }
+      const res = await api(`/conversations/${id}/messages?include_pending=true&limit=${PAGE}&lean=true`);
+      const { out, working } = toMsgs(res.messages || [], !!res.processing);
+      if (!quiet) setHasOlder(!!res.has_more);
       setMsgs((cur) => {
         if (!quiet) return out;
-        const had = new Set(cur.map((x) => x.key));
+        const prev = new Map(cur.map((x) => [x.key, x]));
+        const had = prev;
         // Only a result that was not here before counts as arriving; the rest
         // is the same conversation under its saved ids.
         const isNew = (x: Msg) => x.key.startsWith('o') && !had.has(x.key) && !cur.some((c) => c.who === 'aanya' && c.text === x.text);
         if (out.some(isNew)) Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-        return out.map((x) => (isNew(x) ? { ...x, fresh: true } : x));
+        // Keep the same object for a message that has not changed, so its row
+        // is not drawn again on every check.
+        return out.map((x) => {
+          if (isNew(x)) return { ...x, fresh: true };
+          const old = prev.get(x.key);
+          return old && old.text === x.text ? old : x;
+        });
       });
       setRemote(working);
     } catch (e) {
@@ -114,6 +164,23 @@ export default function Chat() {
       setLoading(false);
     }
   }, []);
+
+  const loadOlder = useCallback(async () => {
+    if (!cid || !hasOlder || loadingOlder.current) return;
+    const ids = [...head, ...msgs].map((m) => m.sid).filter((n): n is number => typeof n === 'number');
+    if (!ids.length) return;
+    loadingOlder.current = true;
+    try {
+      const res = await api(`/conversations/${cid}/messages?limit=${PAGE}&lean=true&before=${Math.min(...ids)}`);
+      const { out } = toMsgs(res.messages || [], false);
+      setHead((h) => [...out, ...h]);
+      setHasOlder(!!res.has_more);
+    } catch {
+      // Scrolling up again retries.
+    } finally {
+      loadingOlder.current = false;
+    }
+  }, [cid, hasOlder, head, msgs]);
 
   useEffect(() => {
     if (cid && !started.current) {
@@ -248,7 +315,8 @@ export default function Chat() {
   }, []);
 
   const waiting = busy || background > 0 || remote;
-  const data = msgs.slice().reverse();
+  const data = useMemo(() => [...head, ...msgs].reverse(), [head, msgs]);
+  const renderItem = useCallback(({ item }: { item: Msg }) => <Bubble item={item} />, []);
 
   return (
     <KeyboardLift header style={{ backgroundColor: t.bg }}>
@@ -285,30 +353,15 @@ export default function Chat() {
             </View>
           )
         }
-        renderItem={({ item }) => {
-          const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
-          const images = (item.images || []).map((id) => (
-            <Image key={id} source={{ uri: `${API_URL}/files/${id}`, headers: authHeaders() }} contentFit="cover" transition={160} style={{ width: 220, height: 220, borderRadius: radius.md, backgroundColor: t.sunken }} />
-          ));
-          if (item.who === 'you') {
-            return (
-              <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
-                {images}
-                {item.text ? (
-                  <View style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
-                    <T selectable>{item.text}</T>
-                  </View>
-                ) : null}
-              </Animated.View>
-            );
-          }
-          return (
-            <Animated.View entering={enter} style={{ gap: space.md }}>
-              <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
-              {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
-            </Animated.View>
-          );
-        }}
+        renderItem={renderItem}
+        initialNumToRender={10}
+        maxToRenderPerBatch={6}
+        updateCellsBatchingPeriod={40}
+        windowSize={9}
+        removeClippedSubviews={Platform.OS === 'android'}
+        onEndReached={loadOlder}
+        onEndReachedThreshold={0.6}
+        ListFooterComponent={hasOlder ? <View style={{ alignItems: 'center', paddingVertical: space.md }}><Spark size={14} live /></View> : undefined}
       />
       <View style={{ paddingBottom: keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6 }}>
         <Composer onSend={send} busy={busy} autoFocus={!cid && !params.q} />

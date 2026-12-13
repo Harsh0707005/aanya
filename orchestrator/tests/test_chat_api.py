@@ -1361,3 +1361,29 @@ def test_format_chat_messages_redirect_turn_does_not_repeat_task(monkeypatch):
     assert [t["id"] for t in msgs[0]["tasks"]] == ["t1"]
     assert msgs[1]["tasks"] == []
     assert not msgs[1].get("outcome")
+
+
+def test_messages_can_be_paged_and_trimmed_for_a_phone(monkeypatch):
+    """limit keeps the newest messages, before pages back, lean drops what only
+    the desktop draws; without them the response is as before."""
+    from orchestrator import chat_api, conversations
+
+    rows = [{"id": i, "query": f"q{i}", "response": f"a{i}", "activity": ["x"], "steps": [1], "actions": "z",
+             "tasks": [{"id": "t1", "status": "done", "activity": ["long"], "steps": [1]}]} for i in range(1, 8)]
+    monkeypatch.setattr(conversations, "get_conversation", lambda cid: {"id": cid})
+    monkeypatch.setattr(conversations, "conversation_exchanges", lambda cid: [])
+    monkeypatch.setattr(chat_api, "format_chat_messages", lambda ex: [dict(r) for r in rows])
+
+    full = chat_api.get_conversation_messages("c1")
+    assert [m["id"] for m in full["messages"]] == [1, 2, 3, 4, 5, 6, 7]
+    assert full["has_more"] is False and "steps" in full["messages"][0]
+
+    page = chat_api.get_conversation_messages("c1", limit=3, lean=True)
+    assert [m["id"] for m in page["messages"]] == [5, 6, 7] and page["has_more"] is True
+    assert "steps" not in page["messages"][0] and "activity" not in page["messages"][0]
+    assert page["messages"][0]["tasks"] == [{"id": "t1", "status": "done"}]
+
+    older = chat_api.get_conversation_messages("c1", limit=3, before=5, lean=True)
+    assert [m["id"] for m in older["messages"]] == [2, 3, 4] and older["has_more"] is True
+    last = chat_api.get_conversation_messages("c1", limit=3, before=2)
+    assert [m["id"] for m in last["messages"]] == [1] and last["has_more"] is False

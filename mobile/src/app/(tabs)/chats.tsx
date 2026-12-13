@@ -2,10 +2,9 @@ import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useRef, useState } from 'react';
 import { Alert, FlatList, RefreshControl, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Icon } from '@/components/Icon';
 import { Spark } from '@/components/Spark';
-import { Empty, Press, T } from '@/components/ui';
+import { Empty, Press, T, useTopPad } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
 import { ago } from '@/lib/time';
 import { space, useTheme } from '@/theme';
@@ -14,7 +13,7 @@ type Convo = { id: string; title: string; updated_at: string; source?: string; m
 
 export default function Chats() {
   const t = useTheme();
-  const insets = useSafeAreaInsets();
+  const topPad = useTopPad();
   const router = useRouter();
   const [items, setItems] = useState<Convo[]>([]);
   const [more, setMore] = useState(false);
@@ -76,7 +75,7 @@ export default function Chats() {
       onEndReached={() => more && load(items.length)}
       onEndReachedThreshold={0.4}
       refreshControl={<RefreshControl refreshing={refreshing} tintColor={t.ink3} onRefresh={async () => { setRefreshing(true); await load(0); setRefreshing(false); }} />}
-      contentContainerStyle={{ paddingTop: insets.top + 28, paddingBottom: 40 }}
+      contentContainerStyle={{ paddingTop: topPad, paddingBottom: 40 }}
       ListHeaderComponent={
         <View style={{ paddingHorizontal: space.gutter, paddingBottom: space.lg, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between' }}>
           <T v="display" accessibilityRole="header">Chats</T>

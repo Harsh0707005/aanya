@@ -1,5 +1,5 @@
 import * as Linking from 'expo-linking';
-import { memo, type ReactNode } from 'react';
+import { memo, useMemo, type ReactNode } from 'react';
 import { Platform, ScrollView, Text, View } from 'react-native';
 import { useTheme, radius, space } from '@/theme';
 
@@ -94,7 +94,7 @@ function parse(src: string): Block[] {
 export const Markdown = memo(function Markdown({ text, color }: { text: string; color?: string }) {
   const t = useTheme();
   const base = { fontSize: 17, lineHeight: 25, letterSpacing: -0.2, color: color ?? t.ink };
-  const blocks = parse(text);
+  const blocks = useMemo(() => parse(text), [text]);
   return (
     <View style={{ gap: 10 }}>
       {blocks.map((b, i) => {

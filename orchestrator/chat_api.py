@@ -180,7 +180,9 @@ def switch_conversation_version(conversation_id: str, body: _SwitchBody) -> dict
 
 
 @router.get("/conversations/{conversation_id}/messages")
-def get_conversation_messages(conversation_id: str, include_pending: bool = False) -> dict:
+def get_conversation_messages(conversation_id: str, include_pending: bool = False,
+                              limit: int | None = None, before: int | None = None,
+                              lean: bool = False) -> dict:
     # Ownership check FIRST. conversation_exchanges() reads the raw exchange
     # log by conversation id alone (the `exchanges` table has no user_id and
     # the query has no scope clause), so without this any authenticated user
@@ -234,10 +236,32 @@ def get_conversation_messages(conversation_id: str, include_pending: bool = Fals
 
     if public_surface.should_scrub():
         messages = public_surface.scrub_messages(messages)
+    # A phone on a slow link opens a long conversation a page at a time:
+    # ``limit`` keeps the newest N messages (``before`` = only those older than
+    # that message id) and ``lean`` drops what only the desktop draws (steps,
+    # activity lines, helper logs). Omitted, the response is unchanged.
+    has_more = False
+    if before is not None:
+        messages = [m for m in messages if isinstance(m.get("id"), int) and m["id"] < before]
+    if limit is not None and limit > 0 and len(messages) > limit:
+        has_more = True
+        messages = messages[-min(int(limit), 200):]
+    if lean:
+        messages = [_lean_message(m) for m in messages]
     return {
         "messages": messages,
         "processing": inflight.is_processing(conversation_id),
+        "has_more": has_more,
     }
+
+
+_LEAN_DROP = ("actions", "activity", "steps", "interjections")
+
+
+def _lean_message(m: dict) -> dict:
+    out = {k: v for k, v in m.items() if k not in _LEAN_DROP}
+    out["tasks"] = [{"id": t.get("id"), "status": t.get("status")} for t in (m.get("tasks") or [])]
+    return out
 
 
 def _iso(stamp) -> str | None:

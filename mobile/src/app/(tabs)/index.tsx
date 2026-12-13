@@ -2,11 +2,10 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useState } from 'react';
 import { RefreshControl, ScrollView, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { QuestionCard, toQuestion, type Question } from '@/components/QuestionCard';
 import { Icon } from '@/components/Icon';
 import { Spark } from '@/components/Spark';
-import { Card, Press, T } from '@/components/ui';
+import { Card, Press, T, useTopPad } from '@/components/ui';
 import { api } from '@/lib/api';
 import { firstName, useAuth } from '@/lib/auth';
 import { ago, greeting } from '@/lib/time';
@@ -17,7 +16,7 @@ type Convo = { id: string; title: string; updated_at: string; source?: string };
 
 export default function Today() {
   const t = useTheme();
-  const insets = useSafeAreaInsets();
+  const topPad = useTopPad();
   const router = useRouter();
   const reduced = useReducedMotion();
   const { user } = useAuth();
@@ -60,7 +59,7 @@ export default function Today() {
       style={{ flex: 1, backgroundColor: t.bg }}
       contentInsetAdjustmentBehavior="automatic"
       refreshControl={<RefreshControl refreshing={refreshing} tintColor={t.ink3} onRefresh={async () => { setRefreshing(true); await load(); setRefreshing(false); }} />}
-      contentContainerStyle={{ paddingTop: insets.top + 28, paddingHorizontal: space.gutter, paddingBottom: 48, gap: space.xxl }}>
+      contentContainerStyle={{ paddingTop: topPad, paddingHorizontal: space.gutter, paddingBottom: 48, gap: space.xxl }}>
       <View style={{ gap: space.xl }}>
         <View style={{ gap: space.md }}>
           <Spark size={26} />

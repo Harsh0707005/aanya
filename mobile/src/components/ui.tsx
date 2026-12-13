@@ -1,7 +1,8 @@
 import * as Haptics from 'expo-haptics';
 import { useState, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text as RNText, View, type PressableProps, type StyleProp, type TextProps, type ViewStyle } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text as RNText, View, type PressableProps, type StyleProp, type TextProps, type ViewStyle } from 'react-native';
 import Animated, { useReducedMotion } from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { EASE_OUT, font, radius, space, useTheme } from '@/theme';
 import { Icon } from './Icon';
 
@@ -153,4 +154,12 @@ export function Empty({ title, body }: { title: string; body: string }) {
       </T>
     </View>
   );
+}
+
+// Space above a tab's title. On iOS the scroll view already keeps clear of the
+// status bar (contentInsetAdjustmentBehavior="automatic"), so adding the safe
+// area again leaves a tall empty band. Android and web need it added here.
+export function useTopPad() {
+  const insets = useSafeAreaInsets();
+  return Platform.OS === 'ios' ? 12 : insets.top + 20;
 }

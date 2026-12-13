@@ -2,15 +2,14 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { useCallback, useState } from 'react';
 import { Alert, ScrollView, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Card, Row, T } from '@/components/ui';
+import { Card, Row, T, useTopPad } from '@/components/ui';
 import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { space, useTheme } from '@/theme';
 
 export default function You() {
   const t = useTheme();
-  const insets = useSafeAreaInsets();
+  const topPad = useTopPad();
   const router = useRouter();
   const { user, signOut } = useAuth();
   const [apps, setApps] = useState<number | null>(null);
@@ -27,7 +26,7 @@ export default function You() {
 
   const initial = (user?.display_name || user?.email || 'a').trim().charAt(0).toUpperCase();
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: t.bg }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={{ paddingTop: insets.top + 28, paddingHorizontal: space.gutter, paddingBottom: 48, gap: space.xl }}>
+    <ScrollView style={{ flex: 1, backgroundColor: t.bg }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={{ paddingTop: topPad, paddingHorizontal: space.gutter, paddingBottom: 48, gap: space.xl }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.lg }}>
         <View style={{ width: 64, height: 64, borderRadius: 32, backgroundColor: t.emberSoft, alignItems: 'center', justifyContent: 'center' }}>
           <T v="title" tone="ember">{initial}</T>
