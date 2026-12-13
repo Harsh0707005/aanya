@@ -51,7 +51,8 @@ function Gate() {
           contentStyle: { backgroundColor: t.bg },
           animation: reduced ? 'fade' : 'default',
         }}>
-        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        {/* The title is what the back button's hold menu shows for this level. */}
+        <Stack.Screen name="(tabs)" options={{ headerShown: false, title: 'aanya' }} />
         <Stack.Screen name="sign-in" options={{ headerShown: false, animation: 'fade' }} />
         <Stack.Screen name="chat/[id]" options={{ title: '' }} />
         <Stack.Screen name="apps" options={{ title: 'Your apps' }} />
