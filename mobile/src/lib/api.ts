@@ -11,21 +11,21 @@ export function setSignedOutHandler(fn: (() => void) | null) {
   onSignedOut = fn;
 }
 
-async function storeGet(): Promise<string | null> {
+async function storeGet(key = TOKEN_KEY): Promise<string | null> {
   try {
-    if (Platform.OS === 'web') return globalThis.localStorage?.getItem(TOKEN_KEY) ?? null;
-    return await SecureStore.getItemAsync(TOKEN_KEY);
+    if (Platform.OS === 'web') return globalThis.localStorage?.getItem(key) ?? null;
+    return await SecureStore.getItemAsync(key);
   } catch {
     return null;
   }
 }
-async function storeSet(value: string | null) {
+async function storeSet(value: string | null, key = TOKEN_KEY) {
   try {
     if (Platform.OS === 'web') {
-      if (value) globalThis.localStorage?.setItem(TOKEN_KEY, value);
-      else globalThis.localStorage?.removeItem(TOKEN_KEY);
-    } else if (value) await SecureStore.setItemAsync(TOKEN_KEY, value);
-    else await SecureStore.deleteItemAsync(TOKEN_KEY);
+      if (value) globalThis.localStorage?.setItem(key, value);
+      else globalThis.localStorage?.removeItem(key);
+    } else if (value) await SecureStore.setItemAsync(key, value);
+    else await SecureStore.deleteItemAsync(key);
   } catch {
     // Storage being unavailable only means signing in again next launch.
   }
@@ -38,6 +38,22 @@ export async function loadToken(): Promise<string | null> {
 export async function saveToken(value: string | null) {
   token = value;
   await storeSet(value);
+  if (!value) await storeSet(null, USER_KEY);
+}
+
+// Who is signed in, kept beside the session so the app can open straight away
+// next launch without waiting on the network.
+const USER_KEY = 'aanya.user';
+export async function loadSavedUser<T>(): Promise<T | null> {
+  try {
+    const raw = await storeGet(USER_KEY);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+export async function saveUser(user: unknown) {
+  await storeSet(user ? JSON.stringify(user) : null, USER_KEY);
 }
 export function getToken() {
   return token;

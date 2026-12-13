@@ -2,7 +2,7 @@ import { BricolageGrotesque_500Medium, BricolageGrotesque_600SemiBold, useFonts 
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
@@ -17,7 +17,15 @@ function Gate() {
   const segments = useSegments();
   const router = useRouter();
   const reduced = useReducedMotion();
-  const [fonts] = useFonts({ BricolageGrotesque_500Medium, BricolageGrotesque_600SemiBold });
+  // The heading font is a nicety. If it fails to load, or takes more than a
+  // couple of seconds, carry on with the system font and never sit on the launch screen.
+  const [fontsLoaded, fontError] = useFonts({ BricolageGrotesque_500Medium, BricolageGrotesque_600SemiBold });
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setWaited(true), 2500);
+    return () => clearTimeout(timer);
+  }, []);
+  const fonts = fontsLoaded || !!fontError || waited;
 
   useEffect(() => {
     SystemUI.setBackgroundColorAsync(t.bg).catch(() => {});

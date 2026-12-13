@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api, loadToken, saveToken, setSignedOutHandler } from './api';
+import { api, loadSavedUser, loadToken, saveToken, saveUser, setSignedOutHandler } from './api';
 
 export type User = { id: string; email: string; display_name: string; status: string; is_admin?: boolean };
 
@@ -20,20 +20,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
 
   const refresh = useCallback(async () => {
-    const who = await api<{ user: User }>('/auth/whoami');
+    const who = await api<{ user: User }>('/auth/whoami', { timeoutMs: 8000 });
     setUser(who.user);
+    saveUser(who.user);
   }, []);
 
   useEffect(() => {
     setSignedOutHandler(() => setUser(null));
     (async () => {
+      // Never hold the launch screen on the network. With a saved session the
+      // app opens at once as the person it last knew, and the check with the
+      // server runs behind it: a refused session signs them out (api() does
+      // that), a slow or missing connection changes nothing.
       const token = await loadToken();
-      if (token) {
+      const saved = token ? await loadSavedUser<User>() : null;
+      if (saved) setUser(saved);
+      if (token && !saved) {
         try {
           await refresh();
         } catch {
-          // Offline at launch keeps the session; a refused one was cleared by api().
+          // No saved identity and no answer: the sign-in screen is the honest place to be.
         }
+      } else if (token) {
+        refresh().catch(() => {});
       }
       setReady(true);
     })();
@@ -48,6 +57,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       signIn: async (email, password) => {
         const res = await api<{ user: User; token: string }>('/auth/login', { body: { email, password }, auth: false });
         await saveToken(res.token);
+        await saveUser(res.user);
         setUser(res.user);
       },
       signUp: async (name, email, password) => {
@@ -57,6 +67,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         });
         if (res.token) {
           await saveToken(res.token);
+          await saveUser(res.user);
           setUser(res.user);
           return false;
         }
