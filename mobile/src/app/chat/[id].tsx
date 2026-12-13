@@ -2,7 +2,7 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useNavigation } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FlatList, View } from 'react-native';
+import { AppState, FlatList, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
@@ -27,12 +27,14 @@ type Msg = {
 // What the person sees while she works. No steps, tools or task names: only
 // that she is on it, and for how long it has been.
 function waitingLine(seconds: number, background: boolean) {
-  if (background) return 'Working on it. You can leave, the result will be here.';
+  if (background) return 'Still working on this. The answer will appear here.';
   if (seconds < 4) return 'Thinking';
   if (seconds < 14) return 'Working on it';
   if (seconds < 40) return 'Still on it';
   return 'This one takes a little longer';
 }
+
+const DONE = new Set(['done', 'failed', 'cancelled', 'interrupted']);
 
 function imageIds(list: any[] | null | undefined) {
   return (list || []).filter((a) => String(a?.content_type || '').startsWith('image/') && a?.id).map((a) => String(a.id));
@@ -51,6 +53,8 @@ export default function Chat() {
   const [background, setBackground] = useState(0);
   const [seconds, setSeconds] = useState(0);
   const [questions, setQuestions] = useState<Question[]>([]);
+  // Work started on an earlier visit that is still going on the server.
+  const [remote, setRemote] = useState(false);
   const [loading, setLoading] = useState(!!cid);
   const abort = useRef<AbortController | null>(null);
   const started = useRef(false);
@@ -69,22 +73,43 @@ export default function Chat() {
     } catch {}
   }, []);
 
-  const loadHistory = useCallback(async (id: string) => {
+  // Reads the saved conversation. Also tells us whether she is still working
+  // on something from an earlier visit, so the chat can wait for it.
+  const loadHistory = useCallback(async (id: string, quiet = false) => {
     try {
-      const res = await api(`/conversations/${id}/messages`);
+      const res = await api(`/conversations/${id}/messages?include_pending=true`);
       const out: Msg[] = [];
+      let working = !!res.processing;
+      const recent = Date.now() - 3 * 3600 * 1000;
       for (const m of (res.messages || []) as any[]) {
         const q = String(m.query || '').trim();
         if (q) out.push({ key: `q${m.id}`, who: 'you', text: q, images: imageIds(m.user_attachments) });
+        if (m.pending) {
+          working = true;
+          continue;
+        }
         const a = String(m.response || '').trim();
         if (a) out.push({ key: `a${m.id}`, who: 'aanya', text: a, images: imageIds(m.attachments) });
-        const o = String(m.outcome || '').trim();
-        if (o && o !== a) out.push({ key: `o${m.id}`, who: 'aanya', text: o });
+        let o = String(m.outcome || '').trim();
+        const failed = /^Task failed/i.test(o) || /interrupted before it finished/i.test(o);
+        if (failed) o = "I couldn't finish that one. Tell me if you want me to try again.";
+        if (o && o !== a) out.push({ key: `o${m.id}`, who: 'aanya', text: o, problem: failed });
+        const open = ((m.tasks || []) as any[]).some((t) => !DONE.has(String(t.status)));
+        if (open && !o && new Date(m.created_at || 0).getTime() > recent) working = true;
         if (m.interrupted) out.push({ key: `i${m.id}`, who: 'aanya', text: "I didn't get to answer this one. Send it again and I will.", problem: true });
       }
-      setMsgs(out);
+      setMsgs((cur) => {
+        if (!quiet) return out;
+        const had = new Set(cur.map((x) => x.key));
+        // Only a result that was not here before counts as arriving; the rest
+        // is the same conversation under its saved ids.
+        const isNew = (x: Msg) => x.key.startsWith('o') && !had.has(x.key) && !cur.some((c) => c.who === 'aanya' && c.text === x.text);
+        if (out.some(isNew)) Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        return out.map((x) => (isNew(x) ? { ...x, fresh: true } : x));
+      });
+      setRemote(working);
     } catch (e) {
-      setMsgs([{ key: 'err', who: 'aanya', text: plainError(e), problem: true }]);
+      if (!quiet) setMsgs([{ key: 'err', who: 'aanya', text: plainError(e), problem: true }]);
     } finally {
       setLoading(false);
     }
@@ -100,11 +125,29 @@ export default function Chat() {
   }, []);
 
   useEffect(() => {
-    if (!busy && !background) return;
+    if (!busy && !background && !remote) return;
     setSeconds(0);
     const timer = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(timer);
-  }, [busy, background]);
+  }, [busy, background, remote]);
+
+  // Came back to a chat where she is still working: keep checking until the
+  // result is saved, then show it. Also check again when the app is reopened.
+  useEffect(() => {
+    if (!cid || busy || background > 0) return;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') loadHistory(cid, true);
+    });
+    if (!remote) return () => sub.remove();
+    const timer = setInterval(() => {
+      loadHistory(cid, true);
+      loadQuestions(cid);
+    }, 4000);
+    return () => {
+      sub.remove();
+      clearInterval(timer);
+    };
+  }, [cid, remote, busy, background, loadHistory, loadQuestions]);
 
   // While something is running in the background she may need a decision.
   useEffect(() => {
@@ -143,6 +186,7 @@ export default function Chat() {
         const controller = new AbortController();
         abort.current = controller;
         let answered = false;
+        let sawTask = false;
         await askStream(
           { text, conversation_id: id!, attachments: files },
           (e) => {
@@ -159,6 +203,7 @@ export default function Chat() {
               Haptics.selectionAsync().catch(() => {});
               loadQuestions(id);
             } else if (e.type === 'task') {
+              sawTask = true;
               if (e.status === 'started' || e.status === 'queued') setBackground((n) => n + (e.status === 'started' ? 1 : 0));
               if (e.status === 'done' || e.status === 'failed' || e.status === 'cancelled') {
                 setBackground((n) => Math.max(0, n - 1));
@@ -177,6 +222,7 @@ export default function Chat() {
           },
           controller.signal,
         );
+        if (sawTask) loadHistory(id!, true);
         if (!answered && !partial) {
           partial = 'The connection dropped before I could answer. Send it again?';
           paint({ problem: true });
@@ -192,7 +238,7 @@ export default function Chat() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cid, loadQuestions],
+    [cid, loadQuestions, loadHistory],
   );
 
   // A suggestion tapped on the home screen arrives as ?q= and is sent at once.
@@ -201,7 +247,7 @@ export default function Chat() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const waiting = busy || background > 0;
+  const waiting = busy || background > 0 || remote;
   const data = msgs.slice().reverse();
 
   return (
@@ -222,7 +268,7 @@ export default function Chat() {
               <Animated.View entering={FadeIn.duration(200)} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 }} accessibilityLiveRegion="polite">
                 <Spark size={18} live />
                 <T v="callout" tone="ink3">
-                  {waitingLine(seconds, !busy && background > 0)}
+                  {waitingLine(seconds, !busy && (background > 0 || remote))}
                 </T>
               </Animated.View>
             ) : null}
