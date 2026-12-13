@@ -32,6 +32,11 @@ export default function AppDetail() {
     load();
   }, [load]);
 
+  // The whole description, never cut with dots. The server sends at most 200
+  // characters, which can stop mid-sentence: then keep the full sentences.
+  const raw = (app?.description || '').trim();
+  const lastStop = Math.max(raw.lastIndexOf('. '), raw.lastIndexOf('! '), raw.lastIndexOf('? '));
+  const about = /[.!?]$/.test(raw) || raw.length < 190 ? raw : lastStop > 40 ? raw.slice(0, lastStop + 1) : raw;
   const accounts = liveAccounts(app);
   const name = app?.name || String(p.name || '');
   const another = accounts.length > 0;
@@ -78,7 +83,7 @@ export default function AppDetail() {
         <AppLogo slug={slug} logo={app?.logo} size={72} />
         <View style={{ alignItems: 'center', gap: 4 }}>
           <T v="title" style={{ textAlign: 'center' }}>{name}</T>
-          {app?.description ? <T v="callout" tone="ink3" numberOfLines={3} style={{ textAlign: 'center', maxWidth: 320 }}>{app.description}</T> : null}
+          {about ? <T v="callout" tone="ink3" style={{ textAlign: 'center', maxWidth: 340 }}>{about}</T> : null}
         </View>
       </View>
 
