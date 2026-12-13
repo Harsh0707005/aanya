@@ -33,7 +33,7 @@ function Gate() {
   if (!ready || !fonts) {
     return (
       <View style={{ flex: 1, backgroundColor: t.bg, alignItems: 'center', justifyContent: 'center' }}>
-        <Spark size={36} live />
+        <Spark size={56} live />
       </View>
     );
   }
@@ -59,6 +59,8 @@ function Gate() {
         <Stack.Screen name="watching" options={{ title: 'Keeping an eye on' }} />
         <Stack.Screen name="profile" options={{ title: 'About you' }} />
         <Stack.Screen name="edit-memory" options={{ ...sheet, sheetAllowedDetents: [0.6, 1] }} />
+        <Stack.Screen name="select-text" options={{ ...sheet, sheetAllowedDetents: [0.6, 1] }} />
+        <Stack.Screen name="help" options={{ title: 'Help' }} />
         <Stack.Screen name="sources" options={{ ...sheet, sheetAllowedDetents: [0.5, 1] }} />
         <Stack.Screen name="app-detail" options={{ ...sheet, sheetAllowedDetents: [0.62, 1] }} />
       </Stack>

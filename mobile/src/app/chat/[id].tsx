@@ -1,9 +1,9 @@
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
-import { useLocalSearchParams, useNavigation } from 'expo-router';
+import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActionSheetIOS, Alert, AppState, FlatList, Platform, Pressable, View } from 'react-native';
+import { AppState, FlatList, Platform, Pressable, View, type GestureResponderEvent } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
@@ -11,6 +11,7 @@ import { ConnectCard } from '@/components/ConnectCard';
 import { SourcesPill } from '@/components/Sources';
 import { KeyboardLift, useKeyboardOpen } from '@/components/KeyboardLift';
 import { Markdown } from '@/components/Markdown';
+import { MessageMenu, type MenuAction, type MenuAt } from '@/components/MessageMenu';
 import { QuestionCard, toQuestion, type Question } from '@/components/QuestionCard';
 import { ChatSkeleton } from '@/components/Skeleton';
 import { Spark } from '@/components/Spark';
@@ -34,7 +35,7 @@ function waitingLine(seconds: number, background: boolean) {
 
 // One message. Memoised on the message object: while a reply streams in, only
 // the row being written is drawn again, however long the chat is.
-const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; onConnected: (name: string) => void; onMenu: (m: Msg) => void }) {
+const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; onConnected: (name: string) => void; onMenu: (m: Msg, e: GestureResponderEvent) => void }) {
   const t = useTheme();
   const reduced = useReducedMotion();
   const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
@@ -47,7 +48,7 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
       <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
         {images}
         {item.text ? (
-          <Pressable onLongPress={() => onMenu(item)} delayLongPress={280} accessibilityHint="Hold for copy, quote and edit">
+          <Pressable onLongPress={(e) => onMenu(item, e)} delayLongPress={280} accessibilityHint="Hold for copy, quote and edit">
             <View style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
               <T>{item.text}</T>
             </View>
@@ -58,7 +59,7 @@ const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; 
   }
   return (
     <Animated.View entering={enter} style={{ gap: space.md }}>
-      <Pressable onLongPress={() => onMenu(item)} delayLongPress={280} accessibilityHint="Hold for copy and quote">
+      <Pressable onLongPress={(e) => onMenu(item, e)} delayLongPress={280} accessibilityHint="Hold for copy and quote">
         <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
       </Pressable>
       {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
@@ -74,6 +75,7 @@ export default function Chat() {
   const t = useTheme();
   const insets = useSafeAreaInsets();
   const nav = useNavigation();
+  const router = useRouter();
   const reduced = useReducedMotion();
   const keyboardOpen = useKeyboardOpen();
   const params = useLocalSearchParams<{ id: string; q?: string; title?: string }>();
@@ -329,20 +331,17 @@ export default function Chat() {
   const onConnected = useCallback((name: string) => sendRef.current(`I've connected ${name}. Please carry on.`, []), []);
   // Hold a message: copy it, quote it in your next message, or (your own,
   // once saved) edit it, which starts the conversation again from that point.
-  const onMenu = useCallback((m: Msg) => {
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    const canEdit = m.who === 'you' && typeof m.sid === 'number';
-    const actions: [string, () => void][] = [
-      ['Copy', () => { Clipboard.setStringAsync(m.text).catch(() => {}); Haptics.selectionAsync().catch(() => {}); }],
-      ['Quote', () => setContext({ kind: 'quote', text: m.text.length > 600 ? `${m.text.slice(0, 600)}…` : m.text })],
+  const [menu, setMenu] = useState<{ at: MenuAt; actions: MenuAction[] } | null>(null);
+  const onMenu = useCallback((m: Msg, e: GestureResponderEvent) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    const actions: MenuAction[] = [
+      { label: 'Copy', icon: 'copy', onPress: () => { Clipboard.setStringAsync(m.text).catch(() => {}); Haptics.selectionAsync().catch(() => {}); } },
+      { label: 'Quote', icon: 'quote', onPress: () => setContext({ kind: 'quote', text: m.text.length > 600 ? `${m.text.slice(0, 600)}…` : m.text }) },
+      { label: 'Select text', icon: 'select', onPress: () => router.push({ pathname: '/select-text', params: { text: m.text } }) },
     ];
-    if (canEdit) actions.push(['Edit', () => setContext({ kind: 'edit', text: m.text, sid: m.sid })]);
-    if (Platform.OS === 'ios') {
-      ActionSheetIOS.showActionSheetWithOptions({ options: [...actions.map((a) => a[0]), 'Cancel'], cancelButtonIndex: actions.length }, (i) => actions[i]?.[1]());
-    } else {
-      Alert.alert('', undefined, [...actions.map(([text, onPress]) => ({ text, onPress })), { text: 'Cancel', style: 'cancel' as const }]);
-    }
-  }, []);
+    if (m.who === 'you' && typeof m.sid === 'number') actions.push({ label: 'Edit', icon: 'edit', onPress: () => setContext({ kind: 'edit', text: m.text, sid: m.sid }) });
+    setMenu({ at: { x: e.nativeEvent.pageX, y: e.nativeEvent.pageY, mine: m.who === 'you' }, actions });
+  }, [router]);
   const renderItem = useCallback(({ item }: { item: Msg }) => <Bubble item={item} onConnected={onConnected} onMenu={onMenu} />, [onConnected, onMenu]);
 
   return (
@@ -361,7 +360,7 @@ export default function Chat() {
             ))}
             {waiting ? (
               <Animated.View entering={FadeIn.duration(200)} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 }} accessibilityLiveRegion="polite">
-                <Spark size={18} live />
+                <Spark size={26} live />
                 <T v="callout" tone="ink3">
                   {waitingLine(seconds, !busy && (background > 0 || remote))}
                 </T>
@@ -376,7 +375,7 @@ export default function Chat() {
             </View>
           ) : (
             <View style={{ alignItems: 'center', gap: space.md, paddingVertical: 80, transform: [{ scaleY: -1 }] }}>
-              <Spark size={34} />
+              <Spark size={48} />
               <T v="title" style={{ textAlign: 'center' }}>What can I do for you?</T>
               <T v="callout" tone="ink3" style={{ textAlign: 'center', maxWidth: 280 }}>
                 Ask a question, hand me a task, or tell me what to keep an eye on.
@@ -392,11 +391,12 @@ export default function Chat() {
         removeClippedSubviews={Platform.OS === 'android'}
         onEndReached={loadOlder}
         onEndReachedThreshold={0.6}
-        ListFooterComponent={hasOlder ? <View style={{ alignItems: 'center', paddingVertical: space.md }}><Spark size={14} live /></View> : undefined}
+        ListFooterComponent={hasOlder ? <View style={{ alignItems: 'center', paddingVertical: space.md }}><Spark size={24} live /></View> : undefined}
       />
       <View style={{ paddingBottom: keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6 }}>
         <Composer onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} />
       </View>
+      <MessageMenu at={menu?.at ?? null} actions={menu?.actions ?? []} onClose={() => setMenu(null)} />
     </KeyboardLift>
   );
 }

@@ -18,6 +18,7 @@ type Item = { href: string; label: string; icon: string; badge?: "pending"; /** 
 const ITEMS: Item[] = [
   { href: "/admin", label: "People", icon: "users", badge: "pending", match: ["/admin", "/admin/waitlist", "/admin/whatsapp"] },
   { href: "/admin/usage", label: "Usage and limits", icon: "chart", match: ["/admin/usage"] },
+  { href: "/admin/feedback", label: "Feedback", icon: "chat", match: ["/admin/feedback"] },
   { href: "/admin/logs", label: "Logs", icon: "terminal", match: ["/admin/logs"] },
 ];
 

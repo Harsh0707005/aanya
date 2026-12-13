@@ -94,7 +94,7 @@ export default function Chats() {
         return (
           <Press dim onPressIn={() => prefetch(item.id)} onPress={() => router.push({ pathname: '/chat/[id]', params: { id: item.id, title: item.title } })} onLongPress={() => remove(item)} accessibilityHint="Hold to delete">
             <View style={{ paddingHorizontal: space.gutter, paddingVertical: 14, flexDirection: 'row', alignItems: 'center', gap: space.md }}>
-              {hers ? <Spark size={16} /> : null}
+              {hers ? <Spark size={24} /> : null}
               <View style={{ flex: 1, gap: 2, borderBottomWidth: 0 }}>
                 <T numberOfLines={1} style={hers ? { fontWeight: '600' } : undefined}>{item.title}</T>
                 <T v="caption" tone="ink3">{hers ? 'Things she looked into for you' : ago(item.updated_at)}</T>

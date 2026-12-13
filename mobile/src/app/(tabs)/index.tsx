@@ -64,7 +64,7 @@ export default function Today() {
       contentContainerStyle={{ paddingTop: topPad, paddingHorizontal: space.gutter, paddingBottom: 48, gap: space.xxl }}>
       <View style={{ gap: space.xl }}>
         <View style={{ gap: space.md }}>
-          <Spark size={26} />
+          <Spark size={40} />
           <T v="display" accessibilityRole="header">
             {greeting()}
             {name ? `,\n${name}.` : '.'}
@@ -100,7 +100,7 @@ export default function Today() {
             <Press key={n.id} onPressIn={() => noteChat && prefetch(noteChat)} onPress={() => noteChat && router.push({ pathname: '/chat/[id]', params: { id: noteChat, title: 'From aanya' } })}>
               <Card style={{ padding: space.lg, gap: space.sm }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Spark size={12} />
+                  <Spark size={18} />
                   <T v="caption" tone="ember" style={{ fontWeight: '600', flex: 1 }} numberOfLines={1}>
                     {n.message ? n.topic || n.title : n.topic || 'For you'}
                   </T>

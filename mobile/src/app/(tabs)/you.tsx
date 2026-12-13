@@ -18,11 +18,13 @@ export default function You() {
   const [apps, setApps] = useState<AppInfo[] | null>(null);
   const [watching, setWatching] = useState<number | null>(null);
   const [left, setLeft] = useState<number | null>(null);
+  const [replies, setReplies] = useState(0);
 
   useFocusEffect(
     useCallback(() => {
       api('/connectors/apps?limit=40').then((r) => (remember(r.apps || []), setApps(((r.apps || []) as AppInfo[]).filter(isConnected)))).catch(() => {});
       api('/monitors').then((r) => setWatching((r.monitors || []).length + ((r.scheduled || []) as any[]).filter((s) => s.status !== 'disabled' && s.status !== 'done').length)).catch(() => {});
+      api('/feedback').then((r) => setReplies(Number(r.unread) || 0)).catch(() => {});
       api('/usage').then((r) => setLeft(r.monthly ? Math.round(r.monthly.remaining_percent) : null)).catch(() => {});
     }, []),
   );
@@ -78,7 +80,7 @@ export default function You() {
 
       <Card>
         <Row title="aanya on your computer" detail="The desktop app lets her work in your files and apps" onPress={() => WebBrowser.openBrowserAsync('https://doitaanya.com/download')} />
-        <Row title="Help" onPress={() => WebBrowser.openBrowserAsync('https://doitaanya.com')} last />
+        <Row title="Help" detail={replies ? `${replies} new repl${replies === 1 ? 'y' : 'ies'} from the team` : 'Ask aanya, or send the team a note'} onPress={() => router.push('/help')} last />
       </Card>
 
       <Card>

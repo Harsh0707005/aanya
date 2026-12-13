@@ -2046,3 +2046,12 @@ html.splash-on .site-header .brand-mark { opacity: 0; }
 /* Show-the-password checkbox on the set-password page. */
 .field-check { display: flex; align-items: center; gap: .6rem; color: var(--text-2); font-size: var(--step--1); cursor: pointer; }
 .field-check input { width: 1.05rem; height: 1.05rem; accent-color: var(--accent); }
+
+/* Admin: feedback inbox */
+.fb-filters { display: flex; gap: .4rem; flex-wrap: wrap; }
+.fb-row { align-items: flex-start; }
+.fb-text { margin: .45rem 0 .35rem; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; max-width: 70ch; }
+.fb-reply { margin: .6rem 0 0; padding: .6rem .8rem; border-left: 3px solid var(--accent, #c2542d); background: var(--surface-2, rgba(127,127,127,.08)); border-radius: 0 .5rem .5rem 0; white-space: pre-wrap; max-width: 70ch; }
+.fb-compose { margin-top: .7rem; display: grid; gap: .5rem; max-width: 70ch; }
+.fb-compose textarea { width: 100%; padding: .65rem .8rem; border-radius: .6rem; border: 1px solid var(--line-strong); background: var(--surface); color: inherit; font: inherit; resize: vertical; }
+.fb-actions { display: flex; gap: .4rem; margin-top: .6rem; flex-wrap: wrap; }

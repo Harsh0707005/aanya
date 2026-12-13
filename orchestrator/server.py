@@ -104,6 +104,7 @@ from .password_reset import router as password_router
 from .github_link import router as github_router
 from .admin import router as admin_router
 from .waitlist import router as waitlist_router
+from . import feedback
 from . import limits as ask_limits
 from .usage_api import router as usage_router
 from .logs import router as logs_router
@@ -768,6 +769,9 @@ app.include_router(github_router)
 app.include_router(admin_router)
 # Public join (rate-limited, no auth) + admin-only list; see waitlist.py.
 app.include_router(waitlist_router)
+# Help and feedback: the person's own messages (auth) + the admin inbox; see feedback.py.
+app.include_router(feedback.router)
+app.include_router(feedback.user_routes(_require_auth))
 # Per-user quota / worker-slot visibility (/usage, /admin/usage) and the 429
 # handlers for rate-limit + quota refusals (production only — see limits.py).
 app.include_router(usage_router)
