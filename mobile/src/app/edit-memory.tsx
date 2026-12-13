@@ -1,7 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useState } from 'react';
-import { Alert, TextInput, View } from 'react-native';
+import { Alert, ScrollView, TextInput, View } from 'react-native';
 import { Button, Press, T } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
 import { radius, space, useTheme } from '@/theme';
@@ -29,7 +29,7 @@ export default function EditMemory() {
   }
 
   return (
-    <View style={{ flex: 1, padding: space.xl, paddingTop: 34, gap: space.lg }}>
+    <ScrollView automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: space.xl, paddingTop: 34, gap: space.lg }}>
       <View style={{ gap: 4 }}>
         <T v="title">What she remembers</T>
         <T v="callout" tone="ink3">Change the wording and she will use the new version from now on.</T>
@@ -50,6 +50,6 @@ export default function EditMemory() {
           <T v="heading" tone="danger">Forget this</T>
         </Press>
       </View>
-    </View>
+    </ScrollView>
   );
 }

@@ -3,10 +3,10 @@ import { Image } from 'expo-image';
 import { useLocalSearchParams, useNavigation } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FlatList, View } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
+import { KeyboardLift, useKeyboardOpen } from '@/components/KeyboardLift';
 import { Markdown } from '@/components/Markdown';
 import { QuestionCard, toQuestion, type Question } from '@/components/QuestionCard';
 import { Spark } from '@/components/Spark';
@@ -43,6 +43,7 @@ export default function Chat() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation();
   const reduced = useReducedMotion();
+  const keyboardOpen = useKeyboardOpen();
   const params = useLocalSearchParams<{ id: string; q?: string; title?: string }>();
   const [cid, setCid] = useState<string | null>(params.id && params.id !== 'new' ? String(params.id) : null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
@@ -204,7 +205,7 @@ export default function Chat() {
   const data = msgs.slice().reverse();
 
   return (
-    <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={0} style={{ flex: 1, backgroundColor: t.bg }}>
+    <KeyboardLift header style={{ backgroundColor: t.bg }}>
       <FlatList
         inverted
         data={data}
@@ -263,9 +264,9 @@ export default function Chat() {
           );
         }}
       />
-      <View style={{ paddingBottom: insets.bottom ? insets.bottom - 6 : 6 }}>
+      <View style={{ paddingBottom: keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6 }}>
         <Composer onSend={send} busy={busy} autoFocus={!cid && !params.q} />
       </View>
-    </KeyboardAvoidingView>
+    </KeyboardLift>
   );
 }

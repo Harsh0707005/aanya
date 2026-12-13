@@ -97,7 +97,7 @@ export default function Memory() {
   }
 
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: t.bg }} contentInsetAdjustmentBehavior="automatic" keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: insets.top + 28, paddingBottom: 48, gap: space.xl }}>
+    <ScrollView style={{ flex: 1, backgroundColor: t.bg }} contentInsetAdjustmentBehavior="automatic" automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: insets.top + 28, paddingBottom: 48, gap: space.xl }}>
       <View style={{ paddingHorizontal: space.gutter, gap: 6 }}>
         <T v="display" accessibilityRole="header">Memory</T>
         <T tone="ink2">What aanya knows about you. Fix anything she got wrong.</T>

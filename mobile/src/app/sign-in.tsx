@@ -3,7 +3,7 @@ import { Image } from 'expo-image';
 import * as WebBrowser from 'expo-web-browser';
 import { useRef, useState } from 'react';
 import { ScrollView, TextInput, View } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import { KeyboardLift } from '@/components/KeyboardLift';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, Press, T } from '@/components/ui';
@@ -51,7 +51,7 @@ export default function SignIn() {
   }
 
   return (
-    <KeyboardAvoidingView behavior="padding" style={{ flex: 1, backgroundColor: t.bg }}>
+    <KeyboardLift style={{ backgroundColor: t.bg }}>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', paddingHorizontal: space.xxl, paddingTop: insets.top + 24, paddingBottom: insets.bottom + 24, gap: space.xxl }}>
         <Animated.View entering={enter(0)} style={{ gap: space.lg }}>
           <Image source={require('../../assets/icon.png')} style={{ width: 60, height: 60, borderRadius: 15 }} />
@@ -97,6 +97,6 @@ export default function SignIn() {
           </>
         )}
       </ScrollView>
-    </KeyboardAvoidingView>
+    </KeyboardLift>
   );
 }

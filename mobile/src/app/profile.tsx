@@ -1,7 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import { useEffect, useState } from 'react';
 import { ScrollView, TextInput, View } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import { KeyboardLift } from '@/components/KeyboardLift';
 import { Button, Card, T } from '@/components/ui';
 import { api, plainError } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -57,7 +57,7 @@ export default function Profile() {
   }
 
   return (
-    <KeyboardAvoidingView behavior="padding" style={{ flex: 1, backgroundColor: t.bg }}>
+    <KeyboardLift header style={{ backgroundColor: t.bg }}>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: space.gutter, gap: space.lg }}>
         <Card>
           {FIELDS.map(([k, label, hint], i) => (
@@ -71,6 +71,6 @@ export default function Profile() {
         {note ? <T v="callout" tone="ink3">{note}</T> : null}
         {!editable ? <T v="callout" tone="ink3">These details can't be changed for this account.</T> : changed ? <Button label="Save" busy={busy} onPress={save} /> : null}
       </ScrollView>
-    </KeyboardAvoidingView>
+    </KeyboardLift>
   );
 }
