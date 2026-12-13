@@ -21,6 +21,7 @@ export default function AppDetail() {
   // The account whose name is being edited, and the text typed so far.
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  const [label, setLabel] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -45,15 +46,18 @@ export default function AppDetail() {
   const another = accounts.length > 0;
   const full = accounts.length >= (app?.max_accounts || 10);
 
-  // Connecting never asks for a name first: the account gets one ("Account 2")
-  // and can be renamed afterwards by tapping it.
+  // The first account connects straight away. Another one is named first
+  // (Work, Personal), so she can be told which to use. Any name can be changed
+  // later by tapping it.
   async function connect() {
+    if (another && !label.trim()) return setNote('Give this account a short name first, like Work or Personal.');
     setBusy(true);
     setNote('');
     try {
-      const result = await connectApp(slug);
+      const result = await connectApp(slug, another ? { name: label.trim() } : {});
       await load();
-      if (result !== 'connected') setNote("That didn't finish. Try again when you're ready.");
+      if (result === 'connected') setLabel('');
+      else setNote("That didn't finish. Try again when you're ready.");
     } catch (e) {
       setNote(plainError(e));
     } finally {
@@ -126,14 +130,18 @@ export default function AppDetail() {
 
       {!full ? (
         <View style={{ gap: space.md }}>
+          {another ? (
+            <TextInput value={label} onChangeText={setLabel} placeholder="Name for another account, like Work" placeholderTextColor={t.ink3} returnKeyType="done" maxLength={40}
+              style={{ height: 50, borderRadius: radius.md, backgroundColor: t.surface, borderWidth: 1, borderColor: t.line, paddingHorizontal: space.lg, fontSize: 17, color: t.ink }} />
+          ) : null}
           {app?.connect_hint && !another ? <T v="callout" tone="ink3" style={{ textAlign: 'center' }}>{app.connect_hint.replace(/Composio's page|the connect page/gi, 'the next page')}</T> : null}
-          <Button kind={another ? 'quiet' : 'primary'} label={another ? 'Add another account' : `Connect ${name}`} busy={busy} onPress={connect} />
+          {!another || label.trim() ? <Button label={another ? 'Add this account' : `Connect ${name}`} busy={busy} onPress={connect} /> : null}
           {!another ? <T v="caption" tone="ink3" style={{ textAlign: 'center' }}>You sign in on {name}'s own page. aanya never sees your password.</T> : null}
         </View>
       ) : null}
 
       {note ? <T v="callout" tone="ink3" style={{ textAlign: 'center' }}>{note}</T> : null}
-      {accounts.length > 1 ? <T v="caption" tone="ink3" style={{ textAlign: 'center' }}>Tap a name to rename it, so you can tell her which account to use.</T> : null}
+      {accounts.length ? <T v="caption" tone="ink3" style={{ textAlign: 'center' }}>Tap an account's name to rename it.</T> : null}
     </ScrollView>
   );
 }
