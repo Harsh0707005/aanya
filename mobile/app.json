@@ -19,7 +19,7 @@
     "android": {
       "package": "app.aanya.mobile",
       "adaptiveIcon": {
-        "backgroundColor": "#0e0f12",
+        "backgroundColor": "#080806",
         "foregroundImage": "./assets/android-icon-foreground.png"
       },
       "predictiveBackGestureEnabled": false

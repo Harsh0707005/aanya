@@ -1,0 +1,108 @@
+name: Mobile Android APK
+
+# Builds the phone app's Android APK on GitHub's own machine (it already has
+# Java and the Android SDK), so nothing has to be installed locally and the
+# source is not sent to any other build service.
+#
+# Run it from the Actions tab, or:  gh workflow run mobile-android.yml
+# Then download it:                 gh run download <run id> -n aanya-android
+#
+# Signing. An Android update only installs over the previous app when both are
+# signed with the same key. With the four ANDROID_KEYSTORE_* secrets set, the
+# APK is signed with that key. Without them it is signed with the template's
+# shared debug key: fine for trying the app, not for giving to other people.
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: Server the app talks to
+        default: https://api.doitaanya.com
+        required: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      EXPO_PUBLIC_API_URL: ${{ inputs.api_url || 'https://api.doitaanya.com' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Generate the Android project
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Use the release key when one is set
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "No release key set: signing with the template's debug key." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+          {
+            echo "AANYA_STORE_FILE=release.keystore"
+            echo "AANYA_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "AANYA_KEY_ALIAS=$KEY_ALIAS"
+            echo "AANYA_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> android/gradle.properties
+          # Point the release build at that key instead of the debug one.
+          python3 - <<'PY'
+          import re
+          p = 'android/app/build.gradle'
+          s = open(p).read()
+          s = s.replace("signingConfigs {", """signingConfigs {
+                  release {
+                      storeFile file(AANYA_STORE_FILE)
+                      storePassword AANYA_STORE_PASSWORD
+                      keyAlias AANYA_KEY_ALIAS
+                      keyPassword AANYA_KEY_PASSWORD
+                  }""", 1)
+          head, sep, tail = s.partition("buildTypes {")
+          tail = re.sub(r"(release\s*\{[^}]*?)signingConfig signingConfigs\.debug", r"\1signingConfig signingConfigs.release", tail, count=1, flags=re.S)
+          open(p, 'w').write(head + sep + tail)
+          PY
+          echo "Signed with the release key." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the APK
+        working-directory: mobile/android
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
+
+      - name: Name it
+        id: name
+        run: |
+          VERSION=$(node -p "require('./app.json').expo.version")
+          OUT="aanya-$VERSION-$(git rev-parse --short HEAD).apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$OUT"
+          echo "file=$OUT" >> "$GITHUB_OUTPUT"
+          echo "Built $OUT ($(du -h "$OUT" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aanya-android
+          path: mobile/${{ steps.name.outputs.file }}
+          retention-days: 30
+          if-no-files-found: error
