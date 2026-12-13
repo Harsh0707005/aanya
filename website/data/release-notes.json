@@ -2,6 +2,19 @@
   "schema": 1,
   "walkthroughsFrom": "1.0.23",
   "versions": {
+    "1.0.72": {
+      "date": "2026-12-13",
+      "kind": "feature",
+      "notes": [
+        "aanya now looks into things for you on her own: she notices what you are after from your chats and writes to you in a new From aanya chat when she finds something worth your time",
+        "a new Looking out for tab in Memory shows what she is keeping an eye out for, with a switch to stop any of it",
+        "you can edit a message you already sent; the old version stays under the arrows",
+        "typing with nothing selected goes straight to the message box",
+        "copy and edit buttons are always visible and easier to hit",
+        "wide tables scroll sideways instead of squeezing their columns"
+      ],
+      "walkthrough": "none"
+    },
     "1.0.71": {
       "date": "2026-12-05",
       "kind": "fix",

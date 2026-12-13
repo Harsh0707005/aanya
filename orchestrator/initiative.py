@@ -29,7 +29,7 @@ The limits, which are the only fixed rules:
 - every message says where the idea came from;
 - off switch per person (set_enabled) and for the process (AANYA_INITIATIVE).
 
-AANYA_INITIATIVE = owner (default: the owner only) | all | off.
+AANYA_INITIATIVE = all (default: every person) | owner (the owner only) | off.
 """
 
 from __future__ import annotations
@@ -116,8 +116,8 @@ _run_lock = threading.Lock()   # one thinking pass at a time in this process
 
 
 def mode() -> str:
-    v = os.environ.get("AANYA_INITIATIVE", "owner").strip().lower()
-    return v if v in ("owner", "all", "off") else "owner"
+    v = os.environ.get("AANYA_INITIATIVE", "all").strip().lower()
+    return v if v in ("owner", "all", "off") else "all"
 
 
 def _daily_max() -> int:
