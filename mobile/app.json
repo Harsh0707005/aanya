@@ -1,0 +1,55 @@
+{
+  "expo": {
+    "name": "aanya",
+    "slug": "aanya",
+    "scheme": "aanya",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "app.aanya.mobile",
+      "infoPlist": {
+        "CADisableMinimumFrameDurationOnPhone": true,
+        "NSMicrophoneUsageDescription": "aanya uses the microphone when you hold the mic button to speak a message.",
+        "NSPhotoLibraryUsageDescription": "aanya opens your photos when you choose one to send her."
+      }
+    },
+    "android": {
+      "package": "app.aanya.mobile",
+      "adaptiveIcon": {
+        "backgroundColor": "#0e0f12",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "aanya uses the microphone when you hold the mic button to speak a message."
+        }
+      ],
+      "expo-font",
+      "expo-web-browser",
+      "expo-image",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "aanya opens your photos when you choose one to send her."
+        }
+      ],
+      "expo-asset"
+    ],
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

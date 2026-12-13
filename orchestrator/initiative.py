@@ -876,6 +876,9 @@ def overview() -> dict:
                       for i in list_interests()],
         "recent": [{"id": d["id"], "title": d["title"], "why": d["why"], "status": d["status"],
                     "reaction": d["reaction"], "topic": d["topic"],
+                    # What she told them, for a client that shows her notes
+                    # outside the chat (the phone's home screen).
+                    "message": d["message"] if d["status"] == "delivered" else None,
                     "created_at": d["created_at"].isoformat() if d["created_at"] else None}
                    for d in recent_initiatives()],
     }
