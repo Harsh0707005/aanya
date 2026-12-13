@@ -38,6 +38,10 @@ function waitingLine(seconds: number, background: boolean) {
 const DONE = new Set(['done', 'failed', 'cancelled', 'interrupted']);
 const PAGE = 30;
 
+// The last page of each chat opened this session. Reopening a chat draws from
+// here at once and then checks the server quietly, so there is no blank wait.
+const seen = new Map<string, { msgs: Msg[]; hasOlder: boolean }>();
+
 // Is a helper she started for this conversation still going? Asked of the
 // server's own list of running work, which is right even when the saved
 // conversation has not caught up (the app was closed mid-reply).
@@ -117,10 +121,11 @@ export default function Chat() {
   const keyboardOpen = useKeyboardOpen();
   const params = useLocalSearchParams<{ id: string; q?: string; title?: string }>();
   const [cid, setCid] = useState<string | null>(params.id && params.id !== 'new' ? String(params.id) : null);
-  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const cached = params.id && params.id !== 'new' ? seen.get(String(params.id)) : undefined;
+  const [msgs, setMsgs] = useState<Msg[]>(cached?.msgs ?? []);
   // Earlier pages, loaded as the person scrolls up.
   const [head, setHead] = useState<Msg[]>([]);
-  const [hasOlder, setHasOlder] = useState(false);
+  const [hasOlder, setHasOlder] = useState(cached?.hasOlder ?? false);
   const loadingOlder = useRef(false);
   const [busy, setBusy] = useState(false);
   const [background, setBackground] = useState(0);
@@ -128,7 +133,7 @@ export default function Chat() {
   const [questions, setQuestions] = useState<Question[]>([]);
   // Work started on an earlier visit that is still going on the server.
   const [remote, setRemote] = useState(false);
-  const [loading, setLoading] = useState(!!cid);
+  const [loading, setLoading] = useState(!!cid && !cached);
   const abort = useRef<AbortController | null>(null);
   const started = useRef(false);
   const seq = useRef(0);
@@ -155,6 +160,7 @@ export default function Chat() {
       const out = parsed.out;
       const working = parsed.working || running;
       if (!quiet) setHasOlder(!!res.has_more);
+      seen.set(id, { msgs: out.map((m) => ({ ...m, fresh: false })), hasOlder: !!res.has_more });
       setMsgs((cur) => {
         if (!quiet) return out;
         const prev = new Map(cur.map((x) => [x.key, x]));
@@ -198,7 +204,7 @@ export default function Chat() {
 
   useEffect(() => {
     if (cid && !started.current) {
-      loadHistory(cid);
+      loadHistory(cid, !!cached);
       loadQuestions(cid);
     }
     return () => abort.current?.abort();

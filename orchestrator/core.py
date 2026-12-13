@@ -983,11 +983,18 @@ def _profile_line(profile: dict | None) -> str:
         parts.append(f"time zone {profile['timezone']}")
     if profile.get("gender"):
         parts.append(f"gender: {profile['gender']}")
-    if profile.get("language"):
-        parts.append(f"preferred language: {profile['language']}")
-    if not parts:
-        return ""
-    return " They told us in their account settings: " + "; ".join(parts) + "."
+    line = " They told us in their account settings: " + "; ".join(parts) + "." if parts else ""
+    # The language is a choice they made, not a fact about them: it decides
+    # what you reply in, whatever language their message happens to be in.
+    language = str(profile.get("language") or "").strip()
+    if language:
+        line += (
+            f" They chose {language} as the language you reply in. Write your replies "
+            f"in {language}, in its own script, even when their message is in another "
+            "language. Keep names, code, commands and quoted text as they are. Use "
+            "another language only when they ask for it in this conversation."
+        )
+    return line
 
 
 def _person_block() -> str:

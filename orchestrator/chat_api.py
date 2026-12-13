@@ -234,8 +234,6 @@ def get_conversation_messages(conversation_id: str, include_pending: bool = Fals
             })
     from . import public_surface
 
-    if public_surface.should_scrub():
-        messages = public_surface.scrub_messages(messages)
     # A phone on a slow link opens a long conversation a page at a time:
     # ``limit`` keeps the newest N messages (``before`` = only those older than
     # that message id) and ``lean`` drops what only the desktop draws (steps,
@@ -246,6 +244,10 @@ def get_conversation_messages(conversation_id: str, include_pending: bool = Fals
     if limit is not None and limit > 0 and len(messages) > limit:
         has_more = True
         messages = messages[-min(int(limit), 200):]
+    # Cleaned after the page is cut, so a long conversation is not cleaned in
+    # full to show its last screen.
+    if public_surface.should_scrub():
+        messages = public_surface.scrub_messages(messages)
     if lean:
         messages = [_lean_message(m) for m in messages]
     return {

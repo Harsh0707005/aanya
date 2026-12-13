@@ -85,4 +85,4 @@ def test_aanya_is_told_the_details_and_sees_a_change_at_once(client):
     c.patch("/auth/profile", headers=me, json={"city": "Pune", "country": "India", "language": "Hindi"})
     with user_scope.acting_as(uid):
         line = core._person_block()
-    assert "lives in Pune, India" in line and "preferred language: Hindi" in line and "Maya Rao" in line
+    assert "lives in Pune, India" in line and "Write your replies in Hindi" in line and "Maya Rao" in line
