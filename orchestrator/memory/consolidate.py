@@ -457,6 +457,9 @@ def _consolidate() -> None:
     skipped_ids: set[int] = set()
     kept: list[dict] = []
     for ex in exchanges:
+        if learning_gate.never_learn(ex.get("source")):
+            skipped_ids.add(ex["id"])
+            continue
         if learning_gate.is_repeating_source(ex.get("source")):
             errs = _exchange_had_errors(ex["id"], ex.get("user_id"))
             from .. import user_scope as _us

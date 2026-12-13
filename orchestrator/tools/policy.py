@@ -71,6 +71,8 @@ _PLATFORM = {
     "machines", "remote_shell",
     # read-only shared know-how (orchestrator/global_memory), the same for everyone
     "global_knowledge",
+    # the caller's own list of what aanya keeps an eye out for (orchestrator/initiative.py)
+    "interests",
     # learn mode: drives the caller's OWN Mac over their device link; sessions are user-scoped
     "learn_mode",
     # listening: records on the caller's OWN computer over their device link; conversations are user-scoped

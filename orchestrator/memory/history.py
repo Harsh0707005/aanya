@@ -72,6 +72,14 @@ def _exchanges_to_messages(exchanges: list[dict]) -> list[Message]:
         actions = ex.get("actions")
         source = ex.get("source") or ""
 
+        if source == "aanya:initiative":
+            # A note she sent on her own (orchestrator/initiative.py): there is
+            # no user turn behind it, so it replays as her message alone.
+            messages.append(Message(role="assistant", content=(
+                "[I sent this to them on my own initiative, without being asked]\n" + (ex["response"] or ""))))
+            continue
+        if source.startswith("initiative:"):
+            continue   # her own background look-up; what she told them is the note above
         if source.startswith(("task:", "schedule:", "watcher:")):
             # A background worker, a scheduled job, or a fired watcher ran
             # this — it was NOT something the user said in conversation, so
@@ -154,7 +162,7 @@ def user_messages_since(conversation_id: str | None, since: float = 0.0, limit: 
     out = []
     for ex in conv.conversation_exchanges(conversation_id):
         src = str(ex.get("source") or "")
-        if src.split(":", 1)[0] in ("task", "schedule", "watcher", "ephemeral"):
+        if src.split(":", 1)[0] in ("task", "schedule", "watcher", "ephemeral", "initiative", "aanya"):
             continue
         created = ex.get("created_at")
         try:
@@ -214,6 +222,8 @@ def recent_work() -> str:
             stamp = stamp.astimezone()
         when = _ago(now - stamp)
         source = row["source"]
+        if source.startswith(("initiative:", "aanya:")):
+            continue   # her own unasked look-ups are not "what they were working on"
         if source.startswith(("task:", "schedule:", "watcher:")):
             label = source.split(":", 2)[2] if source.count(":") >= 2 else source
             if source.startswith("schedule:"):

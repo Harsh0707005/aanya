@@ -61,6 +61,16 @@ def source_kind(source) -> str:
     return (str(source or "").split(":", 1)[0]) or "user"
 
 
+# Her own self-started look-ups and the notes she sends about them
+# (orchestrator/initiative.py): never a source of memories, lessons or saved
+# workflows about the person. What she found on the web is not something they said.
+_NEVER_LEARN_KINDS = ("initiative", "aanya")
+
+
+def never_learn(source) -> bool:
+    return source_kind(source) in _NEVER_LEARN_KINDS
+
+
 def is_repeating_source(source) -> bool:
     return source_kind(source) in _REPEATING_SOURCE_KINDS
 
@@ -106,6 +116,8 @@ def should_learn(
     """True when learner `kind` ('reflect' | 'capture' | 'consolidate') should
     run on this exchange. Records the sighting either way, so a later call for
     the same request text knows it has been seen."""
+    if never_learn(source):
+        return False
     if not is_repeating_source(source):
         return True
     h = request_hash(query)

@@ -741,6 +741,10 @@ app.include_router(chat_router, dependencies=[Depends(_require_auth)])
 # Bring memory over from another assistant (/memory/imports). Same auth.
 app.include_router(memory_import_router, dependencies=[Depends(_require_auth)])
 app.include_router(memory_router, dependencies=[Depends(_require_auth)])
+# aanya's own initiative: interests and self-started look-ups (/initiative). Same auth.
+from .initiative_api import router as initiative_router  # noqa: E402
+
+app.include_router(initiative_router, dependencies=[Depends(_require_auth)])
 # Learn mode (teach by demonstration): upload / list / delete recordings. Same auth.
 app.include_router(learn_router, dependencies=[Depends(_require_auth)])
 app.include_router(listen_router, dependencies=[Depends(_require_auth)])
@@ -3282,6 +3286,15 @@ def main() -> None:
     from .schedules import runner as schedule_runner
 
     schedule_runner.start_background()
+    # She thinks, at irregular times, about whether anything is worth doing for
+    # each person unasked (orchestrator/initiative.py). Here in main(), not the
+    # app startup hook, so test clients never start it.
+    try:
+        from . import initiative
+
+        initiative.start_background()
+    except Exception as exc:
+        print(f"[server] initiative loop did not start: {exc}", file=sys.stderr, flush=True)
     # Watchers marked running come back on their own after a reboot.
     try:
         from .watchers import keeper as watcher_keeper

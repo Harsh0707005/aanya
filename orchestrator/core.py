@@ -621,7 +621,7 @@ def _provider_is_patched() -> bool:
     return load_provider is not _ORIGINAL_LOAD_PROVIDER
 
 
-_WORKER_SOURCE_KINDS = ("task", "schedule", "watcher", "ephemeral")
+_WORKER_SOURCE_KINDS = ("task", "schedule", "watcher", "ephemeral", "initiative")
 
 
 def _worth_learning_from(source, query: str, action_records: list[dict], exchange_id: int) -> bool:

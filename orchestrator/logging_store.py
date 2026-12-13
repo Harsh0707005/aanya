@@ -88,7 +88,7 @@ def _ensure_schema(conn) -> None:
 
 def _is_worker_source(source: str | None) -> bool:
     s = (source or "")
-    return s.startswith(("task:", "schedule:", "watcher:", "ephemeral"))
+    return s.startswith(("task:", "schedule:", "watcher:", "initiative:", "ephemeral"))
 
 
 def log_exchange(

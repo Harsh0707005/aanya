@@ -4189,6 +4189,23 @@
     } catch { /* notifications unavailable */ }
   }
 
+  /** aanya looked into something on her own and wrote to the person about it
+   *  (her "From aanya" chat). Show it now if that chat is open, otherwise put
+   *  the chat at the top of the list and raise one notice. */
+  function handleInitiativeNote(ev) {
+    const cid = ev && ev.conversation_id;
+    if (!cid) return;
+    try { loadConversations(true); } catch { /* the list refreshes on its next load */ }
+    const looking = cid === state.currentId && document.hasFocus() && !document.hidden;
+    if (cid === state.currentId) { try { loadMessages(cid); } catch { /* ignore */ } }
+    if (looking) return;
+    const body = String(ev.text || '').replace(/\s+/g, ' ').trim();
+    try {
+      const n = new Notification('aanya found something for you', { body: body.length > 140 ? `${body.slice(0, 139)}…` : body, silent: false });
+      n.onclick = () => { window.focus(); openConversation(cid); };
+    } catch { /* notifications unavailable */ }
+  }
+
   function notifyNeedsYou(inp) {
     const looking = inp.conversation_id === state.currentId && document.hasFocus() && !document.hidden;
     if (looking) return;
@@ -6308,6 +6325,7 @@
       try { AanyaOffice.handleWsEvent(ev); } catch (err) { console.error('office', err); }
     }
     if (ev.type === 'aanya') return;
+    if (ev.type === 'initiative') { handleInitiativeNote(ev); return; }
     if (ev.type === 'input_request' || ev.type === 'input_resolved') {
       handleInputEvent(ev);
       return;

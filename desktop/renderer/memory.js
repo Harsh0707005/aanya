@@ -38,6 +38,7 @@
     { key: 'places', label: 'Places' },
     { key: 'routines', label: 'Routines' },
     { key: 'documents', label: 'Documents' },
+    { key: 'radar', label: 'Looking out for' },
     { key: 'map', label: 'Map' },
   ];
   var EMPTY = {
@@ -53,7 +54,7 @@
   var state = {
     open: false, ready: false, tab: 'about', q: '', summary: null,
     items: [], total: 0, nextOffset: null, loading: false, error: '', errorDetail: '',
-    places: [], routines: [], documents: [],
+    places: [], routines: [], documents: [], radar: null,
     editing: null, confirmDelete: null, busy: {}, searchTimer: null, ro: null, seq: 0,
     graph: null,
   };
@@ -237,6 +238,7 @@
     if (key === 'routines') return s.routines;
     if (key === 'documents') return s.documents;
     if (key === 'review') return s.needs_review;
+    if (key === 'radar') return state.radar && state.radar.interests ? state.radar.interests.length : null;
     var row = (s.sections || []).find(function (x) { return x.key === key; });
     return row ? row.count : null;
   }
@@ -365,6 +367,40 @@
       '<div class="mm-actions">' + del + '</div></article>';
   }
 
+  // What she keeps an eye out for and looks into on her own (/initiative).
+  function radarHtml() {
+    var r = state.radar;
+    if (!r) return '';
+    if (!r.available) {
+      return '<p class="mm-muted">aanya looking into things on her own is not switched on for your account yet.</p>';
+    }
+    var head = '<div class="mm-card"><p class="mm-text">' +
+      (r.enabled
+        ? 'From what you ask, aanya notes what you want or like right now. Now and then she looks into one of these on her own, and writes to you in the “From aanya” chat only when she finds something worth your time. She can only look things up; she never sends, books or buys anything this way.'
+        : 'aanya is not looking into anything on her own right now.') + '</p>' +
+      '<div class="mm-actions"><button type="button" class="mm-btn mm-btn-small" data-act="radar-switch" data-on="' + (r.enabled ? '0' : '1') + '">' +
+      (r.enabled ? 'Stop doing this' : 'Let her do this') + '</button>' +
+      (r.conversation_id ? '<button type="button" class="mm-linkbtn" data-act="radar-chat">Open “From aanya”</button>' : '') +
+      '</div></div>';
+    var kinds = { want: 'Something you want', like: 'Something you like', ongoing: 'Something you have going on' };
+    var items = (r.interests || []).map(function (i) {
+      var meta = (kinds[i.kind] || '') + (i.last_seen ? ' · Came up ' + day(i.last_seen) : '') +
+        (i.times_acted ? ' · Looked into it ' + i.times_acted + (i.times_acted === 1 ? ' time' : ' times') : '') +
+        (i.fading ? ' · Fading, since it has not come up lately' : '');
+      return '<article class="mm-card"><div class="mm-place-name">' + esc(i.topic) + '</div>' +
+        (i.detail ? '<p class="mm-text mm-text-dim">' + esc(i.detail) + '</p>' : '') +
+        '<div class="mm-meta"><span>' + esc(meta) + (devMode() ? ' · #' + i.id + ' · ' + i.strength : '') + '</span></div>' +
+        '<div class="mm-actions"><button type="button" class="mm-linkbtn" data-act="radar-drop" data-id="' + i.id + '">Stop looking into this</button></div></article>';
+    }).join('');
+    if (!items) items = '<p class="mm-muted">Nothing yet. As you ask for things, she works out what you are after and lists it here.</p>';
+    var outcome = { delivered: 'Told you', silent: 'Found nothing worth telling you', failed: 'Could not finish', running: 'Looking now' };
+    var recent = (r.recent || []).slice(0, 8).map(function (d) {
+      return '<li><span class="mm-text">' + esc(d.title) + '</span> <span class="mm-text-dim">· ' + esc(outcome[d.status] || d.status) +
+        (d.created_at ? ' · ' + day(d.created_at) : '') + (d.why ? ' · ' + esc(d.why) : '') + '</span></li>';
+    }).join('');
+    return head + items + (recent ? '<div class="mm-card"><div class="mm-place-name">What she looked into on her own lately</div><ul class="mm-radar-recent">' + recent + '</ul></div>' : '');
+  }
+
   function renderList() {
     if (!els.list) return;
     var isFacts = FACT_TABS.indexOf(state.tab) >= 0 || state.tab === 'review';
@@ -392,6 +428,8 @@
       rows = state.places.length ? state.places.map(placeCard).join('') : (state.loading || state.error ? '' : '<p class="mm-muted">' + EMPTY.places + '</p>');
     } else if (state.tab === 'routines') {
       rows = state.routines.length ? state.routines.map(function (r) { return simpleCard('routine', r); }).join('') : (state.loading || state.error ? '' : '<p class="mm-muted">' + EMPTY.routines + '</p>');
+    } else if (state.tab === 'radar') {
+      rows = radarHtml();
     } else if (state.tab === 'documents') {
       rows = state.documents.length ? state.documents.map(function (r) { return simpleCard('document', r); }).join('') : (state.loading || state.error ? '' : '<p class="mm-muted">' + EMPTY.documents + '</p>');
     }
@@ -456,6 +494,8 @@
       });
     } else if (tab === 'places') {
       p = api('GET', '/memory/places').then(function (d) { if (seq === state.seq) state.places = (d && d.places) || []; });
+    } else if (tab === 'radar') {
+      p = api('GET', '/initiative').then(function (d) { if (seq === state.seq) { state.radar = d || null; } });
     } else if (tab === 'routines') {
       p = api('GET', '/memory/routines').then(function (d) { if (seq === state.seq) state.routines = (d && d.routines) || []; });
     } else {
@@ -547,6 +587,16 @@
         if (body.note) p.notes = p.notes.filter(function (n) { return n.text !== body.note; });
         state.places = state.places.filter(function (x) { return x !== p || (body.note && x.notes.length); });
       }), 'Couldn’t forget that. Please try again.');
+    } else if (act === 'radar-drop') {
+      withBusy('i' + id, api('DELETE', '/initiative/interests/' + id).then(function (d) { state.radar = d || state.radar; }),
+        'Couldn’t change that. Please try again.');
+    } else if (act === 'radar-switch') {
+      withBusy('iswitch', api('PATCH', '/initiative', { enabled: t.getAttribute('data-on') === '1' }).then(function (d) { state.radar = d || state.radar; }),
+        'Couldn’t change that. Please try again.');
+    } else if (act === 'radar-chat') {
+      if (state.radar && state.radar.conversation_id && window.AanyaChat && window.AanyaChat.openConversation) {
+        close(); window.AanyaChat.openConversation(state.radar.conversation_id);
+      }
     } else if (act === 'routine-delete' || act === 'document-delete') {
       state.confirmDelete = act.split('-')[0] + ':' + id; renderList();
     } else if (act === 'routine-delete-yes' || act === 'document-delete-yes') {

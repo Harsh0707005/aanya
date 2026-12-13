@@ -17,7 +17,7 @@ from ..memory import scratchpad
 from .base import Tool
 from .registry import register
 
-_WORKER_PREFIXES = ("task:", "schedule:", "watcher:")
+_WORKER_PREFIXES = ("task:", "schedule:", "watcher:", "initiative:")
 
 
 def _context() -> tuple[str | None, str | None, str | None]:

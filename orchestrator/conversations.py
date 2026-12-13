@@ -455,7 +455,7 @@ def count_conversations() -> int:
 
 
 def _is_worker_row(source) -> bool:
-    return (source or "").startswith(("task:", "schedule:", "watcher:", "ephemeral"))
+    return (source or "").startswith(("task:", "schedule:", "watcher:", "initiative:", "ephemeral"))
 
 
 def _version_tree(rows: list[dict], leaf) -> dict:

@@ -255,3 +255,7 @@ html[data-theme="light"] .mg, body[data-theme="light"] .mg, .theme-light .mg {
 .mg-fact:first-child { border-top: 0; }
 .mg-foot { margin: 4px 0 0; font-size: 11.5px; color: var(--text-faint, var(--text-dim)); }
 .mg-open { justify-self: start; }
+
+/* Looking out for: what she looked into on her own lately */
+.mm-radar-recent { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 1.45; }
+.mm-radar-recent .mm-text-dim { color: var(--text-dim); }
