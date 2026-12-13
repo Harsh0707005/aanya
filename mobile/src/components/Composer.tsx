@@ -2,7 +2,7 @@ import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } fr
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, TextInput, View } from 'react-native';
 import Animated from 'react-native-reanimated';
 import { plainError, uploadFile, type Upload } from '@/lib/api';
@@ -18,7 +18,12 @@ export function Composer({
   initial = '',
   autoFocus,
   placeholder = 'Ask aanya',
+  context,
+  onClearContext,
 }: {
+  // A message being quoted or edited, shown above the box until sent or cleared.
+  context?: { kind: 'quote' | 'edit'; text: string } | null;
+  onClearContext?: () => void;
   onSend: (text: string, files: Upload[]) => void;
   busy?: boolean;
   initial?: string;
@@ -33,6 +38,14 @@ export function Composer({
   const [note, setNote] = useState('');
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const input = useRef<any>(null);
+
+  // Editing puts the old words in the box; quoting just opens the keyboard.
+  useEffect(() => {
+    if (!context) return;
+    if (context.kind === 'edit') setText(context.text);
+    const timer = setTimeout(() => input.current?.focus(), 60);
+    return () => clearTimeout(timer);
+  }, [context]);
 
   const uploading = files.some((f) => !f.upload && !f.failed);
   const ready = (text.trim().length > 0 || files.some((f) => f.upload)) && !uploading && !busy;
@@ -106,6 +119,18 @@ export function Composer({
         </T>
       ) : null}
       <View style={{ backgroundColor: t.surface, borderRadius: radius.xl, borderWidth: StyleSheet.hairlineWidth, borderColor: t.line, paddingHorizontal: 6, paddingVertical: 6 }}>
+        {context ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 10, paddingRight: 2, paddingTop: 2, paddingBottom: 6 }}>
+            <View style={{ width: 3, alignSelf: 'stretch', borderRadius: 2, backgroundColor: t.ember }} />
+            <View style={{ flex: 1 }}>
+              <T v="caption" tone="ember" style={{ fontWeight: '600' }}>{context.kind === 'edit' ? 'Editing your message' : 'Quoting'}</T>
+              {context.kind === 'quote' ? <T v="caption" tone="ink3" numberOfLines={2}>{context.text}</T> : null}
+            </View>
+            <Press dim onPress={() => { if (context.kind === 'edit') setText(''); onClearContext?.(); }} accessibilityLabel="Cancel" style={styles.side}>
+              <Icon name="close" color={t.ink3} size={18} />
+            </Press>
+          </View>
+        ) : null}
         {files.length ? (
           <View style={{ flexDirection: 'row', gap: 8, padding: 6 }}>
             {files.map((f) => (

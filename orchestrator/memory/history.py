@@ -120,6 +120,20 @@ def strip_action_footer(text: str) -> str:
     return _FOOTER_RE.sub("", text or "").rstrip()
 
 
+# For text a person reads. Unlike strip_action_footer (which trusts that the
+# footer is the end of a reply), this removes only the note itself, wherever it
+# sits, and keeps anything written after it: the note runs to the end of its
+# paragraph. Replies saved before the model was stopped from copying the note
+# still contain it.
+_NOTE_RE = re.compile(r"\n*\[Actions (?:I took(?: this turn)?|it took):.*?(?=\n[ \t]*\n|\Z)", re.S)
+
+
+def hide_action_notes(text: str) -> str:
+    if not text or "[Actions " not in text:
+        return text or ""
+    return _NOTE_RE.sub("", text).strip()
+
+
 def recent_turns() -> list[Message]:
     """Recent exchanges (bounded by count and recency) replayed as ordinary
     conversation turns, so a follow-up like "and what about X" naturally has

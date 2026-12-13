@@ -1,8 +1,9 @@
+import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useNavigation } from 'expo-router';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, FlatList, Platform, View } from 'react-native';
+import { ActionSheetIOS, Alert, AppState, FlatList, Platform, Pressable, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown, useReducedMotion } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Composer } from '@/components/Composer';
@@ -33,7 +34,7 @@ function waitingLine(seconds: number, background: boolean) {
 
 // One message. Memoised on the message object: while a reply streams in, only
 // the row being written is drawn again, however long the chat is.
-const Bubble = memo(function Bubble({ item, onConnected }: { item: Msg; onConnected: (name: string) => void }) {
+const Bubble = memo(function Bubble({ item, onConnected, onMenu }: { item: Msg; onConnected: (name: string) => void; onMenu: (m: Msg) => void }) {
   const t = useTheme();
   const reduced = useReducedMotion();
   const enter = item.fresh ? (reduced ? FadeIn.duration(160) : FadeInDown.duration(260)) : undefined;
@@ -46,16 +47,20 @@ const Bubble = memo(function Bubble({ item, onConnected }: { item: Msg; onConnec
       <Animated.View entering={enter} style={{ alignSelf: 'flex-end', maxWidth: '86%', gap: 6, alignItems: 'flex-end' }}>
         {images}
         {item.text ? (
-          <View style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
-            <T selectable>{item.text}</T>
-          </View>
+          <Pressable onLongPress={() => onMenu(item)} delayLongPress={280} accessibilityHint="Hold for copy, quote and edit">
+            <View style={{ backgroundColor: t.bubble, borderRadius: 22, borderBottomRightRadius: 8, paddingHorizontal: 16, paddingVertical: 10 }}>
+              <T>{item.text}</T>
+            </View>
+          </Pressable>
         ) : null}
       </Animated.View>
     );
   }
   return (
     <Animated.View entering={enter} style={{ gap: space.md }}>
-      <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
+      <Pressable onLongPress={() => onMenu(item)} delayLongPress={280} accessibilityHint="Hold for copy and quote">
+        <Markdown text={item.text} color={item.problem ? t.ink2 : undefined} />
+      </Pressable>
       {images.length ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{images}</View> : null}
       {(item.connect || []).map((req) => (
         <ConnectCard key={`${req.slug}|${req.account || ''}`} req={req} onConnected={onConnected} />
@@ -83,6 +88,9 @@ export default function Chat() {
   const [background, setBackground] = useState(0);
   const [seconds, setSeconds] = useState(0);
   const [questions, setQuestions] = useState<Question[]>([]);
+  const [context, setContext] = useState<{ kind: 'quote' | 'edit'; text: string; sid?: number } | null>(null);
+  const contextRef = useRef(context);
+  contextRef.current = context;
   // Work started on an earlier visit that is still going on the server.
   const [remote, setRemote] = useState(false);
   const [loading, setLoading] = useState(!!cid && !cached);
@@ -202,6 +210,19 @@ export default function Chat() {
   const send = useCallback(
     async (text: string, files: Upload[]) => {
       started.current = true;
+      const ctx = contextRef.current;
+      setContext(null);
+      const editOf = ctx?.kind === 'edit' ? ctx.sid : undefined;
+      if (ctx?.kind === 'quote') text = `${ctx.text.split('\n').map((l) => `> ${l}`).join('\n')}\n\n${text}`;
+      // An edit replaces that message and everything after it.
+      if (editOf !== undefined) {
+        const drop = (list: Msg[]) => {
+          const at = list.findIndex((m) => m.sid === editOf);
+          return at < 0 ? list : list.slice(0, at);
+        };
+        setHead((h) => drop(h));
+        setMsgs((m) => (head.some((x) => x.sid === editOf) ? [] : drop(m)));
+      }
       const mine: Msg = { key: key(), who: 'you', text, fresh: true };
       const replyKey = key();
       setMsgs((m) => [...m, mine]);
@@ -232,7 +253,7 @@ export default function Chat() {
         let sawTask = false;
         const wants: ConnectRequest[] = [];
         await askStream(
-          { text, conversation_id: id!, attachments: files },
+          { text, conversation_id: id!, attachments: files, ...(editOf !== undefined ? { edit_of: editOf } : {}) },
           (e) => {
             if (e.type === 'activity') {
               const req = parseConnectLine(String((e as any).text || ''));
@@ -272,7 +293,6 @@ export default function Chat() {
           },
           controller.signal,
         );
-        if (sawTask) loadHistory(id!, true);
         if (!answered && !partial) {
           partial = 'The connection dropped before I could answer. Send it again?';
           paint({ problem: true });
@@ -288,10 +308,11 @@ export default function Chat() {
         // Work from this or an earlier message may still be going after the
         // reply ends; if so the chat keeps waiting for it.
         if (id) stillRunning(id).then((on) => setRemote(on === true));
+        if (id) loadHistory(id, true);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cid, loadQuestions, loadHistory],
+    [cid, head, loadQuestions, loadHistory],
   );
 
   sendRef.current = send;
@@ -306,7 +327,23 @@ export default function Chat() {
   const data = useMemo(() => [...head, ...msgs].reverse(), [head, msgs]);
   // Connecting an app from a card tells her so, and she picks the work back up.
   const onConnected = useCallback((name: string) => sendRef.current(`I've connected ${name}. Please carry on.`, []), []);
-  const renderItem = useCallback(({ item }: { item: Msg }) => <Bubble item={item} onConnected={onConnected} />, [onConnected]);
+  // Hold a message: copy it, quote it in your next message, or (your own,
+  // once saved) edit it, which starts the conversation again from that point.
+  const onMenu = useCallback((m: Msg) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    const canEdit = m.who === 'you' && typeof m.sid === 'number';
+    const actions: [string, () => void][] = [
+      ['Copy', () => { Clipboard.setStringAsync(m.text).catch(() => {}); Haptics.selectionAsync().catch(() => {}); }],
+      ['Quote', () => setContext({ kind: 'quote', text: m.text.length > 600 ? `${m.text.slice(0, 600)}…` : m.text })],
+    ];
+    if (canEdit) actions.push(['Edit', () => setContext({ kind: 'edit', text: m.text, sid: m.sid })]);
+    if (Platform.OS === 'ios') {
+      ActionSheetIOS.showActionSheetWithOptions({ options: [...actions.map((a) => a[0]), 'Cancel'], cancelButtonIndex: actions.length }, (i) => actions[i]?.[1]());
+    } else {
+      Alert.alert('', undefined, [...actions.map(([text, onPress]) => ({ text, onPress })), { text: 'Cancel', style: 'cancel' as const }]);
+    }
+  }, []);
+  const renderItem = useCallback(({ item }: { item: Msg }) => <Bubble item={item} onConnected={onConnected} onMenu={onMenu} />, [onConnected, onMenu]);
 
   return (
     <KeyboardLift header style={{ backgroundColor: t.bg }}>
@@ -358,7 +395,7 @@ export default function Chat() {
         ListFooterComponent={hasOlder ? <View style={{ alignItems: 'center', paddingVertical: space.md }}><Spark size={14} live /></View> : undefined}
       />
       <View style={{ paddingBottom: keyboardOpen ? 2 : insets.bottom ? insets.bottom - 6 : 6 }}>
-        <Composer onSend={send} busy={busy} autoFocus={!cid && !params.q} />
+        <Composer onSend={send} busy={busy} autoFocus={!cid && !params.q} context={context} onClearContext={() => setContext(null)} />
       </View>
     </KeyboardLift>
   );

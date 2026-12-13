@@ -110,13 +110,13 @@ export const Markdown = memo(function Markdown({ text, color }: { text: string; 
     <View style={{ gap: 10 }}>
       {blocks.map((b, i) => {
         const key = `b${i}`;
-        if (b.k === 'p') return <Text key={key} selectable style={base}>{inline(b.text, t, key)}</Text>;
+        if (b.k === 'p') return <Text key={key} style={base}>{inline(b.text, t, key)}</Text>;
         if (b.k === 'h') return <Text key={key} style={[base, { fontWeight: '600', marginTop: 4 }]}>{inline(b.text, t, key)}</Text>;
         if (b.k === 'li')
           return (
             <View key={key} style={{ flexDirection: 'row', gap: 10, marginTop: -4 }}>
               <Text style={[base, { color: t.ink3, minWidth: 14, fontVariant: ['tabular-nums'] }]}>{b.mark}</Text>
-              <Text selectable style={[base, { flex: 1 }]}>{inline(b.text, t, key)}</Text>
+              <Text style={[base, { flex: 1 }]}>{inline(b.text, t, key)}</Text>
             </View>
           );
         if (b.k === 'code')

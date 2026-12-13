@@ -13,7 +13,7 @@ export type StreamEvent =
 // One turn. The server keeps the stream open after the answer while work it
 // started in the background is still going, so the result arrives here too.
 export async function askStream(
-  body: { text: string; conversation_id: string; attachments?: Upload[] },
+  body: { text: string; conversation_id: string; attachments?: Upload[]; edit_of?: number },
   onEvent: (e: StreamEvent) => void,
   signal?: AbortSignal,
 ) {

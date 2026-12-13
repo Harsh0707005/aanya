@@ -1397,3 +1397,15 @@ def test_lean_message_lists_apps_to_connect():
     lean = chat_api._lean_message(m)
     assert lean["connect"] == [{"slug": "gmail", "name": "Gmail", "account": None}, {"slug": "slack", "name": "Slack", "account": "Work"}]
     assert "connect" not in chat_api._lean_message({"id": 2, "query": "q", "response": "a", "activity": ["→ thinking"]})
+
+
+def test_action_notes_are_not_shown_to_people():
+    from orchestrator.memory.history import hide_action_notes
+
+    end = "I'll send the file.\n\n[Actions I took this turn: task_status(task_id=t16); run_shell(command=ls [a-z]*)]"
+    assert hide_action_notes(end) == "I'll send the file."
+    cut = "Done.\n\n[Actions I took this turn: run_shell(command=cd ~/x && awk '/^<a id=...)"
+    assert hide_action_notes(cut) == "Done."
+    mid = "First part.\n\n[Actions it took: web_search(query=x)]\n\nSecond part stays."
+    assert hide_action_notes(mid) == "First part.\n\nSecond part stays."
+    assert hide_action_notes("Nothing to hide [Actions are fine].") == "Nothing to hide [Actions are fine]."

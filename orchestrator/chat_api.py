@@ -25,6 +25,8 @@ from pydantic import BaseModel
 
 from . import attachments, conversations, outbound_files
 
+from .memory.history import hide_action_notes
+
 router = APIRouter()
 
 # Dispatch-ack phrasing used when the manager stream was aborted (trace NULL)
@@ -594,6 +596,9 @@ def format_chat_messages(exchanges: list[dict]) -> list[dict]:
         raw_query = ex.get("query") or ""
         raw_response = ex.get("response") or ""
         cleaned, ack = _strip_start_task_chatter(raw_response)
+        # The system's own "[Actions I took this turn: ...]" note is for the
+        # model. Older replies have a copy of it written into the text.
+        cleaned = hide_action_notes(cleaned)
         activity = list(trace.get("activity") or [])
         if ack and not _activity_has_ack_line(activity, ack):
             activity = [ack] + activity
@@ -612,7 +617,7 @@ def format_chat_messages(exchanges: list[dict]) -> list[dict]:
             "activity": activity,
             "tasks": list(trace.get("tasks") or []),
             "steps": list(trace.get("steps") or []),
-            "outcome": trace.get("outcome"),
+            "outcome": hide_action_notes(trace.get("outcome") or "") or None,
             "attachments": list(trace.get("attachments") or []),
             # Messages the person added while this reply was still being worked on.
             "interjections": [str(x) for x in (trace.get("interjections") or []) if x],
